@@ -275,7 +275,7 @@ The sidebar Settings control's pointer target and hover shade are the visible wo
 
 ### Interface and owner checks
 
-Cases live in the owner tests and the [Session UI invariants](../invariants/session-ui.md); frame captures are required inputs, and none of these checks is physical-terminal evidence.
+Cases live in the owner tests; frame captures are required inputs, and none of these checks is physical-terminal evidence.
 
 | Contract | Canonical checks | Limits and exceptions |
 | --- | --- | --- |
