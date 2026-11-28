@@ -289,7 +289,7 @@ test "schema 66 migration freezes actual effort emission and prior admitted fall
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE operation_id=101 AND previous_reasoning_effort='high' AND effort_source_revision=?1 AND effort_update=?2 AND resolution_code IS NULL", .{ source, @intFromBool(emitted) }));
             if (choice == .legacy_new_choice) {
                 if (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE field='reasoning_effort_refused'", .{}) == 0) {
-                    try store_testing.exec(&storage, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,report_message,refused_operation_id) VALUES('d8mv7p',30,0,2,'reasoning_effort_refused',1793781802,'refused',99)", .{});
+                    try store_testing.exec(&storage, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES('d8mv7p',30,0,2,'reasoning_effort_refused',1793781802,'refused',99)", .{});
                 }
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session s WHERE session_ref='d8mv7p' AND " ++ configuration_domain.reasoningEffortOverrideSql("s") ++ "='xhigh'", .{}));
                 try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT effort_source_revision FROM session_revision WHERE session_ref='d8mv7p' AND revision=3", .{}));
@@ -299,7 +299,7 @@ test "schema 66 migration freezes actual effort emission and prior admitted fall
     };
 }
 
-test "the previous Store format preserves change rows and admits bounded effort refusal text after migration" {
+test "the previous Store format preserves change rows and carries a saved effort refusal line into its report" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -339,17 +339,22 @@ test "the previous Store format preserves change rows and admits bounded effort 
         defer _ = c.sqlite3_close(raw);
         try std.testing.expectEqual(store_schema.schema_version, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'", .{}));
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p' AND position=6 AND ordinal=0 AND revision=2 AND field='reasoning_effort' AND changed_at=1793781800 AND report_message IS NULL", .{}));
-        const insert = try sqlite.prepare(raw, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,report_message,refused_operation_id) VALUES('d8mv7p',8,0,2,'reasoning_effort_refused',1793781801,?1,99)");
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p' AND position=6 AND ordinal=0 AND revision=2 AND field='reasoning_effort' AND changed_at=1793781800 AND provider_text IS NULL", .{}));
+        const insert = try sqlite.prepare(raw, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES('d8mv7p',8,0,2,'reasoning_effort_refused',1793781801,?1,99)");
         defer _ = c.sqlite3_finalize(insert);
         const maximum = @import("../../outcome_code.zig").max_report_bytes;
         try sqlite.bindText(insert, 1, &@as([maximum + 1]u8, @splat('x')));
         try std.testing.expectEqual(c.SQLITE_CONSTRAINT, c.sqlite3_step(insert));
         try std.testing.expectEqual(c.SQLITE_CONSTRAINT_CHECK, c.sqlite3_extended_errcode(raw));
         _ = c.sqlite3_reset(insert);
-        try sqlite.bindText(insert, 1, "unsupported_value: high is not supported");
+        try sqlite.bindText(insert, 1, "unsupported_value: high is not supported\xe2\x80\xa6");
         try sqlite.expectDone(insert);
         try std.testing.expectEqual(@as(u64, 2), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p'", .{}));
+        try sqlite.exec(raw, "DROP TABLE session_change_report");
+        inline for (store_schema.migrations) |step| if (step.from == 99) {
+            inline for (step.sqlite) |sql| try sqlite.exec(raw, sql ++ ";");
+        };
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change_report WHERE session_ref='d8mv7p' AND position=8 AND report_code IS NULL AND report_message='unsupported_value: high is not supported' AND report_code_cut=0 AND report_message_cut=1", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
     }
     try storage.open(std.testing.io, path, root);
@@ -361,7 +366,7 @@ test "the previous Store format preserves change rows and admits bounded effort 
     try std.testing.expectEqual(protocol.SessionField.reasoning_effort_refused, page.items[1].value.session_changed.field);
     try std.testing.expectEqualStrings("", page.items[1].value.session_changed.report.code.text.slice());
     try std.testing.expectEqualStrings("unsupported_value: high is not supported", page.items[1].value.session_changed.report.message.text.slice());
-    try std.testing.expect(!page.items[1].value.session_changed.report.message.cut);
+    try std.testing.expect(page.items[1].value.session_changed.report.message.cut);
 }
 
 test "schema 57 refusal rows migrate to wire 10 without changing command identity" {

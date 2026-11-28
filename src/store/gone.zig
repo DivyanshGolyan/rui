@@ -61,6 +61,7 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "session_change(session_ref)->session", .session_not_found },
     .{ "session_change(session_ref,revision)->session_revision", .undecided },
     .{ "session_change(refused_operation_id,session_ref,revision)->model_operation", .undecided },
+    .{ "session_change_report(session_ref,position,ordinal)->session_change", .undecided },
     .{ "message_admission(session_ref)->session", .session_not_found },
     .{ "message_admission(command_key)->core_command", .undecided },
     .{ "message_admission(content_id)->content", .content_unavailable },

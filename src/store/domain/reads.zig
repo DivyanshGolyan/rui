@@ -1263,7 +1263,7 @@ const approval_request = rsql.Read(.{
 });
 
 const session_change = rsql.Read(.{
-    .sql = "SELECT c.revision,c.field,c.changed_at,c.report_code,c.report_message,c.report_code_cut,c.report_message_cut,CASE WHEN c.field='provider' THEN r.provider END AS provider FROM session_change c JOIN session_revision r ON r.session_ref=c.session_ref AND r.revision=c.revision WHERE c.session_ref=?1 AND c.position=?2 AND c.ordinal=?3",
+    .sql = "SELECT c.revision,c.field,c.changed_at,g.report_code,g.report_message,coalesce(g.report_code_cut,0) AS report_code_cut,coalesce(g.report_message_cut,0) AS report_message_cut,CASE WHEN c.field='provider' THEN r.provider END AS provider FROM session_change c JOIN session_revision r ON r.session_ref=c.session_ref AND r.revision=c.revision LEFT JOIN session_change_report g ON g.session_ref=c.session_ref AND g.position=c.position AND g.ordinal=c.ordinal WHERE c.session_ref=?1 AND c.position=?2 AND c.ordinal=?3",
     .Args = struct { session: []const u8, position: u64, ordinal: u64 },
     .Row = struct { revision: rsql.Positive, field: session_settings.SessionField, changed_at: rsql.Positive, report_code: ?Bounded(failure_report.max_part_bytes), report_message: ?Bounded(failure_report.max_stored_bytes), report_code_cut: bool, report_message_cut: bool, provider: *?connection.Name },
     .cardinality = .optional,

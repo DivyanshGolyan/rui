@@ -1389,7 +1389,7 @@ test "schema 66 MySQL migration freezes actual effort emission and prior admitte
         const expected = std.fmt.comptimePrint("\n 1:1 1:1 null 1:0\n 2:99 1:2 3:low 1:{d}\n 3:100 1:2 4:high 1:0\n 3:101 1:{d} 4:high 1:{d}", .{ @intFromBool(!legacy_codec), source, @intFromBool(emitted) });
         try std.testing.expectEqualStrings(expected, rows.written());
         if (choice == .legacy_new_choice) {
-            try load(name, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,report_message,refused_operation_id) VALUES('d8mv7p',30,0,2,'reasoning_effort_refused',1793781802,'refused',99)", false);
+            try load(name, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES('d8mv7p',30,0,2,'reasoning_effort_refused',1793781802,'refused',99)", false);
             rows.clearRetainingCapacity();
             try writeResultNamed(comptime "SELECT " ++ @import("domain/configuration.zig").reasoningEffortOverrideSql("s") ++ " FROM " ++ name ++ ".session s WHERE s.session_ref='d8mv7p'", &rows.writer);
             try std.testing.expectEqualStrings("\n 5:xhigh", rows.written());

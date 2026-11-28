@@ -71,7 +71,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 97, .digest = 0x3a4f2e911f30dd94 },
     .{ .schema_version = 98, .digest = 0x33aaf4fc84c93236 },
     .{ .schema_version = 99, .digest = 0x4fa780a816aec326 },
-    .{ .schema_version = 100, .digest = 0x1703f218c4673ce1 },
+    .{ .schema_version = 100, .digest = 0x5e6531aa1d5e540c },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1167,25 +1167,19 @@ pub const migrations = [_]Migration{
             "UPDATE turn SET outcome_content_id=NULL WHERE outcome_code<>'completed' AND outcome_content_id IS NOT NULL",
         },
     },
-    // A refused effort change keeps the provider's report as a code and a message with cut flags, as a failed Turn does since 99.
-    // The line saved before 100 becomes the message with no code, and a "…" at its end becomes the cut flag (#2282 W7).
+    // A refused effort change keeps the provider's report as a code and a message with cut flags in a side table, as a failed Turn
+    // does since 99. `session_change.provider_text` stays for a later format to drop (a drop ships a release after its replacement):
+    // new refusals write '' there, and the line saved before 100 becomes the message with no code, where a "…" at its end becomes
+    // the cut flag instead (#2282 W7).
     .{
         .from = 99,
         .sqlite = &.{
-            "ALTER TABLE session_change RENAME TO session_change_before_100",
-            "CREATE TABLE session_change(\n session_ref TEXT NOT NULL REFERENCES session(session_ref),\n position INTEGER NOT NULL CHECK(position>0),\n ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n revision INTEGER NOT NULL CHECK(revision>1),\n field TEXT NOT NULL CHECK((field='provider' OR field='model' OR field='instructions' OR field='tools' OR field='loaded_tools' OR field='permission_mode' OR field='output_schema' OR field='compaction_trigger' OR field='output_reservation' OR field='reasoning_effort' OR field='label' OR field='reasoning_effort_refused' OR field='app_tools')),\n changed_at INTEGER NOT NULL CHECK(changed_at>0),\n report_code TEXT CHECK(report_code IS NULL OR length(CAST(report_code AS BLOB)) BETWEEN 1 AND 256),\n report_message TEXT CHECK(report_message IS NULL OR length(CAST(report_message AS BLOB)) BETWEEN 1 AND 520),\n report_code_cut INTEGER NOT NULL DEFAULT 0 CHECK(report_code_cut IN (0,1)),\n report_message_cut INTEGER NOT NULL DEFAULT 0 CHECK(report_message_cut IN (0,1)),\n refused_operation_id INTEGER,\n PRIMARY KEY(session_ref,position,ordinal),\n UNIQUE(session_ref,revision,field),\n FOREIGN KEY(session_ref,revision) REFERENCES session_revision(session_ref,revision),\n FOREIGN KEY(refused_operation_id,session_ref,revision) REFERENCES model_operation(operation_id,session_ref,effort_source_revision),\n CHECK(field='reasoning_effort_refused' OR report_code IS NULL AND report_message IS NULL),\n CHECK((field='reasoning_effort_refused')=(refused_operation_id IS NOT NULL))\n) STRICT, WITHOUT ROWID",
-            "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,report_message,report_message_cut,refused_operation_id) SELECT session_ref,position,ordinal,revision,field,changed_at,CASE WHEN length(CAST(provider_text AS BLOB))>3 AND substr(CAST(provider_text AS BLOB),-3)=x'e280a6' THEN CAST(substr(CAST(provider_text AS BLOB),1,length(CAST(provider_text AS BLOB))-3) AS TEXT) WHEN length(CAST(provider_text AS BLOB))>0 THEN provider_text END,COALESCE(length(CAST(provider_text AS BLOB))>3 AND substr(CAST(provider_text AS BLOB),-3)=x'e280a6',0),refused_operation_id FROM session_change_before_100",
-            "DROP TABLE session_change_before_100",
-            "CREATE INDEX session_change_refused_operation ON session_change(refused_operation_id,session_ref,revision)",
+            "CREATE TABLE session_change_report(\n session_ref TEXT NOT NULL,\n position INTEGER NOT NULL CHECK(position>0),\n ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n report_code TEXT CHECK(report_code IS NULL OR length(CAST(report_code AS BLOB)) BETWEEN 1 AND 256),\n report_message TEXT CHECK(report_message IS NULL OR length(CAST(report_message AS BLOB)) BETWEEN 1 AND 520),\n report_code_cut INTEGER NOT NULL DEFAULT 0 CHECK(report_code_cut IN (0,1)),\n report_message_cut INTEGER NOT NULL DEFAULT 0 CHECK(report_message_cut IN (0,1)),\n PRIMARY KEY(session_ref,position,ordinal),\n FOREIGN KEY(session_ref,position,ordinal) REFERENCES session_change(session_ref,position,ordinal),\n CHECK(report_code IS NOT NULL OR report_message IS NOT NULL)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_change_report(session_ref,position,ordinal,report_message,report_message_cut) SELECT session_ref,position,ordinal,CASE WHEN length(CAST(provider_text AS BLOB))>3 AND substr(CAST(provider_text AS BLOB),-3)=x'e280a6' THEN CAST(substr(CAST(provider_text AS BLOB),1,length(CAST(provider_text AS BLOB))-3) AS TEXT) ELSE provider_text END,length(CAST(provider_text AS BLOB))>3 AND substr(CAST(provider_text AS BLOB),-3)=x'e280a6' FROM session_change WHERE provider_text IS NOT NULL AND length(CAST(provider_text AS BLOB))>0",
         },
         .mysql = &.{
-            "ALTER TABLE session_change ADD COLUMN report_code TEXT AFTER changed_at, ADD COLUMN report_message TEXT AFTER report_code, ADD COLUMN report_code_cut TINYINT NOT NULL DEFAULT 0 AFTER report_message, ADD COLUMN report_message_cut TINYINT NOT NULL DEFAULT 0 AFTER report_code_cut, ADD CHECK(report_code IS NULL OR OCTET_LENGTH(report_code) BETWEEN 1 AND 256), ADD CHECK(report_message IS NULL OR OCTET_LENGTH(report_message) BETWEEN 1 AND 520), ADD CHECK(report_code_cut IN (0,1)), ADD CHECK(report_message_cut IN (0,1)), ADD CHECK((field='reasoning_effort_refused' OR report_code IS NULL AND report_message IS NULL))",
-            "UPDATE session_change SET report_message=CONVERT(CASE WHEN OCTET_LENGTH(provider_text)>3 AND RIGHT(CAST(provider_text AS BINARY),3)=0xE280A6 THEN SUBSTRING(CAST(provider_text AS BINARY),1,OCTET_LENGTH(provider_text)-3) ELSE CAST(provider_text AS BINARY) END USING utf8mb4),report_message_cut=(OCTET_LENGTH(provider_text)>3 AND RIGHT(CAST(provider_text AS BINARY),3)=0xE280A6) WHERE provider_text IS NOT NULL AND OCTET_LENGTH(provider_text)>0",
-            "SET @rui_change_ddl=(SELECT CONCAT('ALTER TABLE session_change ',GROUP_CONCAT(CONCAT('DROP CHECK `',REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', '),', DROP COLUMN provider_text') FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_change' AND tc.CONSTRAINT_TYPE='CHECK' AND LOCATE('provider_text',cc.CHECK_CLAUSE)>0)",
-            "PREPARE rui_change FROM @rui_change_ddl",
-            "EXECUTE rui_change",
-            "DEALLOCATE PREPARE rui_change",
-            "SET @rui_change_ddl=NULL",
+            "CREATE TABLE session_change_report(\n session_ref VARCHAR(6) NOT NULL,\n position BIGINT NOT NULL,\n ordinal BIGINT NOT NULL,\n report_code TEXT,\n report_message TEXT,\n report_code_cut TINYINT NOT NULL DEFAULT 0,\n report_message_cut TINYINT NOT NULL DEFAULT 0,\n PRIMARY KEY(session_ref,position,ordinal),\n FOREIGN KEY(session_ref,position,ordinal) REFERENCES session_change(session_ref,position,ordinal),\n CHECK(position>0),\n CHECK(ordinal>=0),\n CHECK(report_code IS NULL OR OCTET_LENGTH(report_code) BETWEEN 1 AND 256),\n CHECK(report_message IS NULL OR OCTET_LENGTH(report_message) BETWEEN 1 AND 520),\n CHECK(report_code_cut IN (0,1)),\n CHECK(report_message_cut IN (0,1)),\n CHECK(report_code IS NOT NULL OR report_message IS NOT NULL)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "INSERT INTO session_change_report(session_ref,position,ordinal,report_message,report_message_cut) SELECT session_ref,position,ordinal,CONVERT(CASE WHEN OCTET_LENGTH(provider_text)>3 AND RIGHT(CAST(provider_text AS BINARY),3)=0xE280A6 THEN SUBSTRING(CAST(provider_text AS BINARY),1,OCTET_LENGTH(provider_text)-3) ELSE CAST(provider_text AS BINARY) END USING utf8mb4),OCTET_LENGTH(provider_text)>3 AND RIGHT(CAST(provider_text AS BINARY),3)=0xE280A6 FROM session_change WHERE provider_text IS NOT NULL AND OCTET_LENGTH(provider_text)>0",
         },
     },
 };

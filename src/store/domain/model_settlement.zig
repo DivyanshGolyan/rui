@@ -318,10 +318,16 @@ const refused_effort_source = rsql.Read(.{
     .cardinality = .optional,
 });
 
+// The empty `provider_text` keeps the retained column's refusal CHECK true until a later format drops it; the report is its own row.
 const insert_effort_refusal = rsql.Write(.{
-    .sql = "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,report_code,report_message,report_code_cut,report_message_cut,refused_operation_id) " ++
-        "VALUES(@session(?1),?2,0,?3,'reasoning_effort_refused',@now,?4,?5,?6,?7,?8)",
-    .Args = struct { session: rsql.SessionHead, position: u64, revision: u64, report_code: ?[]const u8, report_message: ?[]const u8, report_code_cut: bool, report_message_cut: bool, operation: u64 },
+    .sql = "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES(@session(?1),?2,0,?3,'reasoning_effort_refused',@now,'',?4)",
+    .Args = struct { session: rsql.SessionHead, position: u64, revision: u64, operation: u64 },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
+});
+
+const insert_effort_refusal_report = rsql.Write(.{
+    .sql = "INSERT INTO session_change_report(session_ref,position,ordinal,report_code,report_message,report_code_cut,report_message_cut) VALUES(@session(?1),?2,0,?3,?4,?5,?6)",
+    .Args = struct { session: rsql.SessionHead, position: u64, report_code: ?[]const u8, report_message: ?[]const u8, report_code_cut: bool, report_message_cut: bool },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
@@ -333,15 +339,14 @@ const invalidate_effort_prefix = rsql.Write(.{
 
 fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, operation: u64, report: *const failure_report.Report) !void {
     const position = try (try a.positions(session)).take(1);
-    a.write(insert_effort_refusal, .{
+    a.write(insert_effort_refusal, .{ .session = session, .position = position, .revision = revision, .operation = operation });
+    if (!report.isEmpty()) a.write(insert_effort_refusal_report, .{
         .session = session,
         .position = position,
-        .revision = revision,
         .report_code = if (report.code.text.len == 0) null else report.code.text.slice(),
         .report_message = if (report.message.text.len == 0) null else report.message.text.slice(),
         .report_code_cut = report.code.cut,
         .report_message_cut = report.message.cut,
-        .operation = operation,
     });
     a.write(invalidate_effort_prefix, .{ .session = session });
 }
