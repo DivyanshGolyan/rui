@@ -64,6 +64,7 @@ pub const Previous = struct {
 pub const CompactionFacts = struct {
     previous: ?Previous = null,
     trigger: ?u64,
+    /// The Session's pinned codec compacts (codecs.compacts). A codec that does not never gets a compaction Operation.
     compacts: bool,
     context_changed: bool,
     usage_tokens: ?u64,

@@ -18,6 +18,8 @@ pub const Entry = struct {
     cli: ?Cli,
     digest: enum { always, unless_omitted } = .always,
     column: []const u8,
+    /// Added after the refused marker: its revision tag follows `reasoning_effort_refused`, so the tags before it
+    /// never move (revision tags are append-only).
     since_refused: bool = false,
 };
 
@@ -34,9 +36,13 @@ pub const entries = [_]Entry{
     .{ .field = "output_reservation", .spec = "outputReservation", .kind = .decimal_policy, .nullable = true, .cli = .{ .name = "output-reservation" }, .column = "output_reservation" },
     .{ .field = "reasoning_effort", .spec = "effort", .kind = .{ .choice = 16 }, .nullable = true, .cli = .{ .name = "reasoning-effort" }, .column = "reasoning_effort" },
     .{ .field = "label", .spec = "label", .kind = .{ .text = 100 }, .nullable = true, .cli = .{ .name = "label" }, .column = "label" },
+    // The declared app tools of a lane root: the document is validated by tool_record.app_tools, saved as a tool set
+    // and read back as the declared list. Only a lane root may declare them (a child refuses by name).
     .{ .field = "app_tools", .spec = "appTools", .kind = .app_tools, .nullable = true, .cli = null, .digest = .unless_omitted, .column = "app_tool_set_id", .since_refused = true },
 };
 
+/// The CLI spelling of a Session setting: every grammar, requirement and
+/// repair line names the option through this, never a literal.
 pub fn cliName(comptime field: []const u8) []const u8 {
     for (entries) |entry| if (std.mem.eql(u8, entry.field, field)) {
         return (entry.cli orelse @compileError("setting has no CLI option: " ++ field)).name;
@@ -49,6 +55,8 @@ pub const relations = [_]Entry{
 };
 pub const spec_entries = entries ++ relations;
 
+/// Revision tags in order: the settings before the refused marker, the marker, then the settings added after it.
+/// A tag's ordinal is its position here, so new settings only append after the marker.
 pub const revision_fields = blk: {
     var names: []const []const u8 = &.{};
     for (entries) |entry| if (!entry.since_refused and !std.mem.eql(u8, entry.field, "workspace")) {
@@ -73,6 +81,7 @@ test "Session settings revision tags retain persisted names ordinals and backing
     const expected = @typeInfo(Before).@"enum";
     const actual = @typeInfo(SessionField).@"enum";
     try std.testing.expect(expected.tag_type == actual.tag_type);
+    // The marker takes the ordinal after the eleven settings it followed, and app_tools the next: later settings append.
     try std.testing.expectEqual(expected.field_names.len + 2, actual.field_names.len);
     inline for (expected.field_names, actual.field_names[0..expected.field_names.len], expected.field_values, actual.field_values[0..expected.field_names.len]) |old, new, old_value, new_value| {
         try std.testing.expectEqualStrings(old, new);
