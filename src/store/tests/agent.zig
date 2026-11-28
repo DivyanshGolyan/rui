@@ -327,8 +327,6 @@ test "start_agent narrows configured tool names including unloaded MCP members" 
     }.run);
 }
 
-/// A peer send records its words ("Messaged ", "Started ") on its own action, then the Session it reached, and finishes as `sent`.
-/// A failed send to a Session that exists still names it: "× Messaged X".
 fn expectFailedOutcomeLine(storage: *Store, action_id: u64, words: []const u8, session: []const u8) !void {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code='failed' AND outcome_text=?2 AND outcome_link_at=?3 AND outcome_link_session=?4 AND outcome_completion=1", .{ action_id, words, @as(u64, words.len), session }));
 }
@@ -720,9 +718,6 @@ test "child ending forward is the single durable owed fact across recovery for e
     }.run);
 }
 
-/// Format 66 rows for the ending upgrade, in the shape the shipped steps leave at 66: a parent Session, and the child
-/// Session's two completed Turns from the baseline. Turn 1's ending is delivered. Turn 3's ending is owed, and its
-/// forward row exists only when the test keeps pending forwards.
 fn endingRows66(comptime keep_pending_forward: bool, comptime suppress_message: bool) [:0]const u8 {
     const keep_forward = if (keep_pending_forward) "INSERT INTO session_forward(forward_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at) VALUES(2,'parent','d8mv7p',2,3,NULL,0,NULL);" else "";
     return comptime std.fmt.comptimePrint("{s}{s}{s}", .{
@@ -809,8 +804,6 @@ test "the step to format 95 gives a call that already sent or started the line i
     }.run);
 }
 
-/// Format 95 rows for the sender-side record's removal: a peer Message that took a position in its sender's feed, and a refused
-/// send saved beside the sender's next position.
 fn senderRecord95() history.Start {
     @setEvalBranchQuota(100_000);
     return .{ .format = 95, .sql = history.FormatSql.neutral(
@@ -860,8 +853,6 @@ test "configure parent inherits binding without a task, uses the create round bu
             child.configuration.parent.state = .value;
             try child.configuration.parent.value.set(parent.slice());
             var meter: RoundMeter = .{ .storage = &storage };
-            // COM_QUERY counts belong to one connection; replay reconnects reset them.
-            // Measure only the ordinary path whose budget is asserted below.
             if (!case.rerun) meter.start();
             const reconnects_before = if (case.rerun) storage.engine.mysql.state.testing_shape.reconnects else 0;
             const result = try storage.configure(&child, .{});
@@ -1166,8 +1157,6 @@ test "start_agent validates its model before parent tool authority" {
     }.run);
 }
 
-// SES-22: a child's app lane is its creator's lane whether it is attached or detached, a root is its own lane, and
-// configure after creation and a replayed creation keep the lane fixed. Each engine runs the same Store API calls.
 fn expectAppLane(storage: *Store, session: []const u8, lane: []const u8) !void {
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND app_lane=?2", .{ session, lane }));
 }
@@ -1206,7 +1195,6 @@ test "SES-22 a child's app lane is its creator's lane when attached or detached,
             const grandchild = (try storage.configure(&grandchild_command, .{})).accepted.session;
             try expectAppLane(&storage, grandchild.slice(), root.slice());
 
-            // A configure after creation changes the child's settings and never its lane.
             var label_command: wire_request.ConfigureCommand = .{};
             try label_command.key.set("lane-attached-label");
             try label_command.session.set(attached.slice());
@@ -1215,13 +1203,11 @@ test "SES-22 a child's app lane is its creator's lane when attached or detached,
             try std.testing.expect((try storage.configure(&label_command, .{})) == .accepted);
             try expectAppLane(&storage, attached.slice(), root.slice());
 
-            // Replaying the creation answers the same Session and leaves its lane as it was.
             const replay = try storage.configure(&attached_command, .{});
             try std.testing.expect(replay.accepted.replayed);
             try std.testing.expectEqualStrings(attached.slice(), replay.accepted.session.slice());
             try expectAppLane(&storage, attached.slice(), root.slice());
 
-            // A detached child started by the root's start_agent call takes the root's lane too.
             try submitTestMessage(&storage, &tmp, "lane-detached-message", "lane-detached-key", root.slice(), "start a child");
             const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1248,7 +1234,6 @@ test "SES-22 a child's app lane is its creator's lane when attached or detached,
     }.run);
 }
 
-/// The text a report's presentation line reads as: its words, with a Session it names standing as its label or its ID.
 fn reportedLine(out: []u8, presentation: std.json.ObjectMap) ![]const u8 {
     const line = presentation.get("line").?.object;
     var writer = std.Io.Writer.fixed(out);
@@ -1261,9 +1246,6 @@ fn reportedLine(out: []u8, presentation: std.json.ObjectMap) ![]const u8 {
     return writer.buffered();
 }
 
-/// Every reader of a Session's calls at once: Activity's call rows and tool rows, the report's Actions and a Message's recovery.
-/// `expected` is the line of each of the sender's four Session-naming calls, in order; `recovered` that of the recovery Session's
-/// second call. An error is what every reader that meets a call it cannot show returns.
 fn expectSubjectLines(storage: *Store, tmp: *std.testing.TmpDir, sender: []const u8, expected: [4][]const u8, recovered: []const u8) !void {
     var request: protocol.ActivityPage = .{ .kinds = .initMany(&.{.call}) };
     try request.session.set(sender);
@@ -1290,8 +1272,6 @@ fn expectSubjectLines(storage: *Store, tmp: *std.testing.TmpDir, sender: []const
     try std.testing.expectEqualStrings(recovered, recovery.calls[0].description.?.slice());
 }
 
-/// One Store holding a sender's four Session-naming calls (a message_agent and a read_transcript call naming a peer, and each naming
-/// a Session that does not exist) and a Session whose Message has two recovered calls, to which the recovery reader is pointed.
 const SubjectFixture = struct {
     sender: protocol.Bounded(protocol.max_session_bytes),
     peer: protocol.Bounded(protocol.max_session_bytes),
@@ -1344,7 +1324,6 @@ const SubjectFixture = struct {
         };
     }
 
-    /// Makes the recovery Session's second call a call to `name` naming `subject` (none: its own Session).
     fn recovered(self: *const SubjectFixture, storage: *Store, name: u64, subject: ?[]const u8) !void {
         if (subject) |named| return store_testing.exec(storage, "UPDATE model_tool_call SET name_content_id=?1,label=NULL,subject=?2 WHERE operation_id=?3 AND call_ordinal=1", .{ name, named, self.recovery_model.operation_id });
         try store_testing.exec(storage, "UPDATE model_tool_call SET name_content_id=?1,label=NULL,subject=NULL WHERE operation_id=?2 AND call_ordinal=1", .{ name, self.recovery_model.operation_id });
@@ -1360,13 +1339,11 @@ test "TPR-4 every reader derives a Session-naming call's line from its saved sub
             const fixture = try SubjectFixture.open(case, &tmp, &storage);
             defer storage.close() catch unreachable;
             const sender = fixture.sender.slice();
-            // A peer that exists reads under its label; one that does not reads under its ID.
             const known = [4][]const u8{ "Message Review the WAL", "Message zzzzzz", "Read Review the WAL's transcript", "Read zzzzzz's transcript" };
             try fixture.recovered(&storage, fixture.message_name, fixture.peer.slice());
             try expectSubjectLines(&storage, &tmp, sender, known, "Message Review the WAL");
             try fixture.recovered(&storage, fixture.transcript_name, "zzzzzz");
             try expectSubjectLines(&storage, &tmp, sender, known, "Read zzzzzz's transcript");
-            // The line is derived: renaming the peer changes every reader, and a call with no subject reads its own Session.
             try store_testing.exec(&storage, "UPDATE session SET label='Fix the cache' WHERE session_ref=?1", .{fixture.peer.slice()});
             try fixture.recovered(&storage, fixture.transcript_name, fixture.peer.slice());
             try expectSubjectLines(&storage, &tmp, sender, .{ "Message Fix the cache", "Message zzzzzz", "Read Fix the cache's transcript", "Read zzzzzz's transcript" }, "Read Fix the cache's transcript");
@@ -1379,7 +1356,6 @@ test "TPR-4 every reader derives a Session-naming call's line from its saved sub
 const CallDamage = enum { subject, name };
 const CallReader = enum { activity, report, recovery };
 
-/// A Store damaged one way, read one way: the reader refuses it.
 fn Damaged(comptime damage: CallDamage, comptime reader: CallReader) type {
     return struct {
         fn run(case: *store_testing.Case) !void {
@@ -1388,7 +1364,6 @@ fn Damaged(comptime damage: CallDamage, comptime reader: CallReader) type {
             var storage: Store = undefined;
             const fixture = try SubjectFixture.open(case, &tmp, &storage);
             defer storage.close() catch unreachable;
-            // A subject that is not a Session ID (a line break); a name longer than a tool's, from a Message of 100 bytes.
             const long_session = try configureTestSession(&storage, "line-long");
             try submitTestMessage(&storage, &tmp, "line-long-input", "line-long-message", long_session.slice(), &@as([100]u8, @splat('x')));
             const long_name = try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE command_key='line-long-message'", .{});

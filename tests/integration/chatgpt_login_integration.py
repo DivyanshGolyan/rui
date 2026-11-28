@@ -145,7 +145,6 @@ def logout(url, **variables):
 
 
 def named_file_present(path):
-    """Whether a named sign-in's record still holds a signed-in account (signing out empties it)."""
     return path.exists() and "state=signed_out" not in path.read_text()
 
 
@@ -437,7 +436,6 @@ def run():
         assert credential_facts(device_file)["state"] == "ready"
         fixture.stop_host(host)
         host = None
-        # A named sign-in keeps its own record and leaves the built-ins and the saved default alone.
         built_in_before = credential_file.read_bytes() if credential_file.exists() else None
         default_before = saved_default()
         work_file = credential_dir / "work.json"
@@ -474,15 +472,12 @@ def run():
         again = subprocess.run([str(fixture.RUI), "auth", "logout", "chatgpt", "--connection", "work", "--test-chatgpt-fixture-endpoint", url],
                                capture_output=True, text=True, timeout=30)
         assert (again.returncode, again.stdout) == (0, "Rui: Not signed in as work; nothing changed.\n"), again
-        # A name's grammar is refused on both commands before anything is touched.
         for argv in (["login", "openai", "--connection", "work"], ["login", "chatgpt", "--connection", "Work"],
                      ["login", "chatgpt", "--connection", "2fa"], ["logout", "chatgpt", "--connection", "codex"],
                      ["logout", "chatgpt", "--connection", "2fa"]):
             bad = subprocess.run([str(fixture.RUI), "auth", *argv, "--test-chatgpt-fixture-endpoint", url],
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
             assert bad.returncode == 2 and "Nothing was changed" in bad.stderr, (argv, bad)
-        # A ready device-code record under the name is not replaced by a browser login, and
-        # logging out of it signs it out locally without asking the issuer to revoke anything.
         codex_fixture.credentials(work_file)
         device_before = work_file.read_bytes()
         crossed = subprocess.run([str(fixture.RUI), "auth", "login", "chatgpt", "--connection", "work", "--test-chatgpt-fixture-endpoint", url],
@@ -495,7 +490,6 @@ def run():
         assert (device_out.returncode, device_out.stderr) == (0, ""), device_out
         assert device_out.stdout.startswith("Rui: Signed out of ChatGPT as work with a device code"), device_out
         assert len(endpoint.revoke_requests) == revoked_before and credential_facts(work_file)["state"] == "signed_out"
-        # An unreadable record is not signed out and says so.
         work_file.write_text("not a credential\n")
         work_file.chmod(0o600)
         broken = subprocess.run([str(fixture.RUI), "auth", "logout", "chatgpt", "--connection", "work", "--test-chatgpt-fixture-endpoint", url],

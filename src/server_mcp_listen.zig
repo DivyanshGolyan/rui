@@ -1,7 +1,3 @@
-//! Every server's `subscriptions/listen` stream, owned by the re-list owner on the execution thread. The pure
-//! rules are `mcp/listen.zig`; this shell owns the transport cells and applies the core's effects. Its only
-//! output is the set of servers to list again: it never touches a slot, the Store or the tool set.
-
 const std = @import("std");
 const hs = @import("host_settings.zig");
 const listen = @import("mcp/listen.zig");
@@ -23,7 +19,6 @@ pub const Listen = struct {
         return .{ .allocator = allocator, .servers = servers, .seed = seed };
     }
 
-    /// Closes every open stream: a client cancel is a close.
     pub fn deinit(self: *Listen) void {
         for (&self.cells) |*cell| {
             if (cell.*) |open| open.close(self.allocator);
@@ -31,8 +26,6 @@ pub const Listen = struct {
         }
     }
 
-    /// Drains each open stream into its line, closes the streams the line no longer holds, and opens every closed
-    /// line that is due. Returns the servers to list again, one per acknowledgment or list-change notice.
     pub fn service(self: *Listen, now_ms: u64) Asked {
         var asked: Asked = .empty;
         for (0..self.servers.len) |index| {
@@ -57,7 +50,6 @@ pub const Listen = struct {
         return asked;
     }
 
-    /// The earliest time a closed or opening line needs service again, or null.
     pub fn wakeAt(self: *const Listen) ?u64 {
         var earliest: ?u64 = null;
         for (self.lines[0..self.servers.len]) |*line| {
@@ -67,7 +59,6 @@ pub const Listen = struct {
         return earliest;
     }
 
-    /// A client asked for this server again: a refusing server is probed once more.
     pub fn reprobe(self: *Listen, index: usize) void {
         self.lines[index].reprobe();
     }
@@ -76,7 +67,6 @@ pub const Listen = struct {
         return self.lines[index].state;
     }
 
-    /// Closes the cell once its line no longer holds a stream.
     fn settleCell(self: *Listen, index: usize) void {
         if (self.lines[index].holdsStream()) return;
         if (self.cells[index]) |open| open.close(self.allocator);

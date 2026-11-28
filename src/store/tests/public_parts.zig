@@ -1,4 +1,3 @@
-//! INS-9: the certified parts list of a Session-scoped Message or Action owner.
 const std = @import("std");
 const tools = @import("../../tools.zig");
 const content_value = @import("../../content_value.zig");
@@ -14,8 +13,6 @@ const Session = @import("../../bounded.zig").Bounded(@import("../../session_id.z
 const png = @embedFile("../../codecs/fixtures/image-input/pixel.png");
 const jpeg = @embedFile("../../testing/fixtures/input-baseline.jpg");
 
-/// An independent spelling of the Store content digest: SHA-256 over the
-/// eight-byte big-endian domain length, the `rui/content/v1` domain and the bytes.
 fn expectedDigest(bytes: []const u8) [32]u8 {
     const domain = "rui/content/v1";
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
@@ -27,7 +24,6 @@ fn expectedDigest(bytes: []const u8) [32]u8 {
     return hash.finalResult();
 }
 
-/// The fixture images' dimensions, read from their PNG IHDR and JPEG SOF0 headers.
 const Expected = struct { bytes: []const u8, image: ?struct { format: @import("../../input_media.zig").Format, width: u32, height: u32, name: ?[]const u8 = null } = null };
 
 fn mixedParts(name: *input_parts.Name) ![5]testing.MessagePart {
@@ -51,8 +47,6 @@ const many_expected: [input_parts.max_parts]Expected = @splat(.{ .bytes = "x" })
 
 const Outcome = union(enum) { listed, refused: anyerror };
 
-/// Walks the list as the Host does: one Store step per call, each within one round.
-/// Checks the certified head comes once, before part 0, then every part in order.
 fn expectList(storage: *core.Store, session: Session, owner: content_value.Owner, expected: []const Expected, outcome: Outcome) !void {
     var reader = try public_parts.Reader.init(session, owner);
     defer reader.deinit();
@@ -101,7 +95,6 @@ fn expectList(storage: *core.Store, session: Session, owner: content_value.Owner
     try std.testing.expect(!storage.isFenced());
 }
 
-/// The indexed open serves the same part the list certified, with its exact bytes.
 fn expectPartBytes(storage: *core.Store, session: Session, owner: content_value.Owner, ordinal: u32, bytes: []const u8) !void {
     const location = try storage.openPublicPart(session.slice(), owner, ordinal, 0);
     try std.testing.expectEqual(@as(u64, bytes.len), location.reference.length);
@@ -121,9 +114,6 @@ fn expectPartBytes(storage: *core.Store, session: Session, owner: content_value.
 const Value = enum { text, mixed, many };
 const Damage = enum { none, manifest_bytes, missing_last, extra_index_row, wrong_identity, private_part };
 
-/// Three Sessions share one deduplicated parts value. `own` receives one Message
-/// and resolves the Action; `peer` receives a second Message that `own` sent.
-/// `stranger` holds neither.
 const World = struct {
     storage: core.Store,
     own: Session,
@@ -160,7 +150,6 @@ fn build(world: *World, case: *testing.Case, tmp: *std.testing.TmpDir, value: Va
     world.sent = try testing.queryU64(storage, "SELECT admission_id FROM message_admission WHERE command_key=?1", .{"public-sent"});
     try testing.exec(storage, "UPDATE message_admission SET source_kind=2,sender_session_ref=?1 WHERE admission_id=?2", .{ world.own.slice(), world.sent });
     world.content = try testing.queryU64(storage, "SELECT content_id FROM message_admission WHERE admission_id=?1", .{world.received});
-    // Deduplication: both Messages and the Resolution hold one content row.
     try std.testing.expectEqual(world.content, try testing.queryU64(storage, "SELECT content_id FROM message_admission WHERE admission_id=?1", .{world.sent}));
     try std.testing.expectEqual(world.content, try testing.queryU64(storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{world.action}));
 }
@@ -220,7 +209,6 @@ test "INS-9 public parts list certifies then yields every part" {
                     .{ .session = world.own, .owner = .{ .action = 0 }, .outcome = absent },
                 };
                 for (reads, 0..) |read, read_index| {
-                    // A fenced Store refuses everything after its first fault.
                     if (world.storage.isFenced()) break;
                     expectList(&world.storage, read.session, read.owner, expected, read.outcome) catch |err| {
                         std.debug.print("INS-9 {t} value, {t} damage, read {d}: {t}\n", .{ value, kind, read_index, err });
@@ -234,7 +222,6 @@ test "INS-9 public parts list certifies then yields every part" {
 }
 
 test "seed CLI mixed parts fixture" {
-    // INS-10: seed the Store the CLI part reads observe.
     const path = std.c.getenv("RUI_PARTS_SEED_DIR") orelse return;
     const directory = try std.Io.Dir.openDirAbsolute(std.testing.io, std.mem.span(path), .{});
     defer directory.close(std.testing.io);

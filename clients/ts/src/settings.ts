@@ -11,7 +11,6 @@ type Input<T> = T extends { value: string } ? T | string
 
 /** The generated Host document, with pipe-only secret strings and byte-array paths. */
 export type HostSettings = Omit<Input<components["schemas"]["HostSettings"]>, "presets"> & {
-	/** Uses the same friendly Session spec and writer as sessions.create. */
 	/** Connect-time presets take every agent setting but `appTools`: a lane root declares app tools on create or configure. */
 	presets?: Record<string, Omit<AgentSpec, "appTools">>;
 };

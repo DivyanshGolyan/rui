@@ -102,9 +102,6 @@ pub fn checks(root: Value, head: watch.Digest, out: *Checks) !Page {
             const conclusion = try string(try field(item, "conclusion"));
             break :blk if (std.mem.eql(u8, conclusion, "success")) .success else if (std.mem.eql(u8, conclusion, "neutral")) .neutral else if (std.mem.eql(u8, conclusion, "skipped")) .skipped else if (std.mem.eql(u8, conclusion, "failure") or std.mem.eql(u8, conclusion, "timed_out") or std.mem.eql(u8, conclusion, "cancelled") or std.mem.eql(u8, conclusion, "action_required") or std.mem.eql(u8, conclusion, "startup_failure") or std.mem.eql(u8, conclusion, "stale")) .failure else return error.InvalidResponse;
         } else if (std.mem.eql(u8, status, "queued") or std.mem.eql(u8, status, "in_progress") or std.mem.eql(u8, status, "waiting") or std.mem.eql(u8, status, "requested") or std.mem.eql(u8, status, "pending")) .pending else return error.InvalidResponse;
-        // Neither app/name nor suite/name establishes that two run IDs are
-        // attempts of the same job. Keep distinct IDs, so an ambiguous success
-        // cannot hide a failure. An update to the same run retains its ID.
         if (id > std.math.maxInt(i64)) return error.InvalidResponse;
         const when: i64 = @intCast(id);
         try out.append(.{ .source = .check_run, .identity = identity("check-run", idstr), .updated_at = when, .id = id, .state = state });
@@ -201,7 +198,6 @@ test "PRW-5 remote responses normalize to typed checks and reviews" {
     result.len = 0;
     _ = try reviews(review_doc.value, @splat(0xbb), &result);
     try std.testing.expect(!result.items[0].applicable);
-    // A review by a deleted account has a null user and must not fail the observation.
     var ghost_doc = try std.json.parseFromSlice(Value, a, "[{\"id\":4,\"user\":null,\"state\":\"APPROVED\",\"commit_id\":\"" ++ sha ++ "\",\"submitted_at\":\"2026-01-01T00:00:00Z\"}]", .{});
     defer ghost_doc.deinit();
     result.len = 0;

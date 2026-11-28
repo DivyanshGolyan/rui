@@ -1873,7 +1873,6 @@ def prove_one_reply():
     class TrackedSocket(Tracked, original_socket):
         pass
 
-    # unix_stream() builds os_semantics' own socket class, which socket.socket's patch cannot reach.
     class TrackedUnixStream(Tracked, os_semantics._UnixStream):
         pass
 

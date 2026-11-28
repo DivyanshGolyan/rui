@@ -92,7 +92,6 @@ pub const Engine = union(Kind) {
         };
     }
 
-    /// Counts a MySQL identity pass in test builds. Access passes are the Store's count (Store.testingAccessPasses).
     pub inline fn noteIdentityPass(e: *Engine) void {
         if (@import("builtin").is_test) switch (e.*) {
             .sqlite => {},
@@ -262,8 +261,6 @@ pub const Engine = union(Kind) {
         };
     }
 
-    /// Makes every commit so far durable. A MySQL commit is durable when it
-    /// returns, so only SQLite has work here.
     pub inline fn settle(e: *Engine, synced: *u32) Failure!void {
         return switch (e.*) {
             .sqlite => |*s| s.settle(synced),
@@ -340,7 +337,6 @@ pub const ContentSink = union(Kind) {
     }
 };
 
-/// Refuses an argument the column it is bound to would refuse; compiles to nothing for a statement that binds no column.
 pub inline fn admit(comptime S: type, args: *const S.Args) error{ColumnRuleRefused}!void {
     if (comptime !@hasDecl(S, "bound_columns")) return;
     const info = @typeInfo(S.Args).@"struct";
@@ -355,9 +351,6 @@ pub inline fn admit(comptime S: type, args: *const S.Args) error{ColumnRuleRefus
     if (comptime !S.guarded) try admitRow(S, args);
 }
 
-/// Refuses an inserted row a CHECK rule of its table would refuse, when the statement binds every column the rule reads: the same
-/// rule value that renders the CHECK is evaluated over the bound values, so the Host answers before the engine is asked and no round trip is added.
-/// A rule that reads a column the statement does not bind (a literal, an expression) is left to the engine's own CHECK.
 fn admitRow(comptime S: type, args: *const S.Args) error{ColumnRuleRefused}!void {
     if (comptime S.bound_columns.len == 0) return;
     const table = comptime tableNamed(S.bound_columns[0].table);
@@ -382,8 +375,6 @@ fn tableNamed(comptime name: []const u8) schema.Table {
     }
 }
 
-/// The rule-relevant value of a bound argument, or null for a type whose every value the language already keeps inside any rule.
-/// Takes the argument by pointer: the octets it returns point into it.
 fn valueOf(comptime T: type, value: *const T) ?column_rules.Value {
     if (T == []const u8) return .{ .octets = value.* };
     if (T == rsql.Bytes) return .{ .octets = value.bytes };

@@ -1,6 +1,3 @@
-//! One nonblocking input pump, shared by detached launch and checked-handoff
-//! forwarding. Every step drains BOTH bounded diagnostic readers before one
-//! partial write; callers retain their existing readiness/deadline policies.
 const std = @import("std");
 const settings_handoff = @import("host_settings_handoff.zig");
 extern fn rui_launch_input_pipe(*c_int, *c_int) c_int;
@@ -74,8 +71,6 @@ pub const Transfer = struct {
     }
 };
 
-/// Consume and close the anonymous descriptor before any service/workload can
-/// inherit it. No public source lookup or resolved value enters this decoder.
 pub fn readHandoff(gpa: std.mem.Allocator, io: std.Io, fd: c_int) !settings_handoff.Owned {
     defer _ = std.c.close(fd);
     if (std.c.fcntl(fd, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) < 0) return error.SettingsInvalid;
@@ -118,7 +113,7 @@ test "frozen launch input consumes EOF and closes valid malformed and truncated 
         _ = std.c.close(pipe.writer);
         pipe.writer = -1;
         const fd = pipe.reader;
-        pipe.reader = -1; // readHandoff owns and closes it on every exit.
+        pipe.reader = -1;
         if (i == 0) {
             var read = try readHandoff(gpa, std.testing.io, fd);
             defer read.deinit(gpa);

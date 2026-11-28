@@ -1,4 +1,3 @@
-"""Coverage-owner properties and promotion's normalization boundary."""
 from itertools import chain, combinations
 import unittest
 
@@ -14,9 +13,6 @@ def powerset(items):
 
 class CoverageTest(unittest.TestCase):
     def test_normalization_properties(self):
-        # Exhaust the interacting broad/unit/fixture rules, then vary every
-        # other CHECK_COVERS member both alone and at the check-promotion edge.
-        # The literal 34-target powerset has 17,179,869,184 subsets.
         interacting = ({"test", "test-native", "test-store", "check", "check-full", "rsql-table"}
                        | FIXTURE_COVERS.keys() | set().union(*FIXTURE_COVERS.values()) | {"unrelated-target"})
         ordinary = CHECK_COVERS - interacting
@@ -36,7 +32,6 @@ class CoverageTest(unittest.TestCase):
                 self.assertLessEqual(selected & never_covered, result, selected)
 
     def test_normalization_golden_cases(self):
-        # Expected outcomes taken from select() at main 9b57aa17.
         cases = (
             (set(), set()),
             ({"test-native", "test-store"}, {"test"}),

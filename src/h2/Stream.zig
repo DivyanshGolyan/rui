@@ -9,10 +9,6 @@ pub const State = enum(u8) { idle = 0, prepared, pending, open, finished, collec
 prev: ?*Record,
 next: ?*Record,
 last_activity_ns: u64,
-/// The owned request field block (see `FieldBlock`), exact length. nghttp2
-/// references it without copying, so outside the caller it holds the only
-/// copy of a credential that was not borrowed. Held while a replay is possible, then zeroed and
-/// freed at the first response frame.
 fields: ?[*]u8,
 fields_len: u32,
 endpoint: u8,
@@ -166,7 +162,6 @@ pub const Event = union(enum) {
     body_done,
     response_started,
     end_stream,
-    /// A response status line or header block; `apply` classifies it.
     status: u16,
     body_failed,
     body_advanced: u64,
@@ -174,17 +169,12 @@ pub const Event = union(enum) {
     body_retired,
 };
 
-/// What an event decided that its caller must act on. Handlers with nothing to decide discard it.
 pub const Effect = struct {
-    /// The event set a flag that was unset: `response_started`, `body_retired`.
     changed: bool = false,
-    /// The body is sent and the response has started, so the body retires now: `body_done`, `response_started`.
     retire_body: bool = false,
-    /// The head kind a `status` event classified, for the caller to deliver.
     head: ?HeadKind = null,
 };
 
-/// The one decision table for the lifecycle: each event asserts the state it leaves and writes the next state and its fields.
 pub fn apply(self: *Record, event: Event) Effect {
     var effect: Effect = .{};
     switch (event) {
@@ -471,7 +461,6 @@ test "CM-70 a stream record moves through its lifecycle only by applying events,
         try std.testing.expectEqual(State.pending, record.state);
         try std.testing.expectEqual(@as(u64, 500), record.last_activity_ns);
 
-        // From pending, finish and cancel are both legal.
         var from_pending = record;
         _ = from_pending.apply(.{ .finish = .body_failed });
         try std.testing.expectEqual(State.finished, from_pending.state);
@@ -508,7 +497,6 @@ test "CM-70 a stream record moves through its lifecycle only by applying events,
             _ = cancelled_open.apply(.cancel);
             try std.testing.expectEqual(State.cancelled, cancelled_open.state);
 
-            // Events inside an open stream set only their own fields and leave the lifecycle state alone.
             var sent = opened;
             _ = sent.apply(.request_sent);
             try std.testing.expect(sent.flags.request_sent);
@@ -535,7 +523,6 @@ test "CM-70 a stream record moves through its lifecycle only by applying events,
             try std.testing.expectEqual(@as(u64, 10), sank.sink_written);
             try std.testing.expectEqual(@as(u64, 950), sank.last_activity_ns);
 
-            // A status line classifies the head: interim leaves the final status unset, the first final sets it, and later heads are trailers.
             var head = opened;
             try std.testing.expectEqual(@as(?HeadKind, .interim), head.apply(.{ .status = 103 }).head);
             try std.testing.expect(!head.flags.final_seen);
@@ -546,7 +533,6 @@ test "CM-70 a stream record moves through its lifecycle only by applying events,
             try std.testing.expectEqual(@as(?HeadKind, .trailers), head.apply(.{ .status = 0 }).head);
             try std.testing.expectEqual(@as(u16, 200), head.status);
 
-            // The body retires once both the body is sent and the response has started, whichever comes last.
             var body_first = opened;
             try std.testing.expect(!body_first.apply(.body_done).retire_body);
             const started_late = body_first.apply(.response_started);

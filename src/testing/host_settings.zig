@@ -15,8 +15,6 @@ fn checkPreset(allocator: std.mem.Allocator, object: std.json.ObjectMap) error{O
     };
 }
 
-/// The Host's own header names (`provider.hostField`) are owned by the shell;
-/// this table names none, so the stand-in refuses no header.
 fn noHostField(_: []const u8) bool {
     return false;
 }
@@ -208,10 +206,6 @@ fn expectRefusal(gpa: std.mem.Allocator, text: []const u8, path: []const u8, rea
     try std.testing.expectEqual(@as(usize, 0), settings.connections.entries.len);
 }
 
-// SH-153 is the connections document's admission: the parser's refusals name
-// the entry and field, and a name is unique and not a sign-in's. SH-154 is
-// this slice's served shape: each shape another Rui version serves is refused
-// by name at seal, and nothing else is.
 test "HST connections: SH-153 two valid entries parse, seal and round-trip through write" {
     const gpa = std.testing.allocator;
     const text = try connectionDocument(gpa, &.{ alpha_connection, beta_connection });

@@ -117,8 +117,6 @@ pub const HistoricalEntry = struct {
     content: ?HistoricalContent = null,
     input: ?HistoricalInput = null,
     requested_model: ?Bounded(model_capability.max_model_bytes) = null,
-    /// The Wire of the producing revision (its connection and dialect): an output item's, or an
-    /// Operation's, which the effort boundary compares with the request's Binding.
     producer_wire: ?replay_binding.Wire = null,
     source_action: ?SourceAction = null,
     sender: ?Bounded(session_id.max_reference_bytes) = null,
@@ -126,11 +124,8 @@ pub const HistoricalEntry = struct {
     tool_set_id: u64 = 0,
     declares: bool = false,
 
-    /// The Binding of the producing revision: its Wire and requested model. Null for an entry
-    /// that carries no producer.
     pub fn producerBinding(entry: *const HistoricalEntry) ?replay_binding.Binding {
         const wire = entry.producer_wire orelse return null;
-        // Borrow the model from the entry, not from a copy: the Binding's slice must outlive this call.
         const model = if (entry.requested_model) |*value| value else return null;
         return replay_wire.bindingOf(wire, model.slice());
     }
@@ -221,7 +216,6 @@ pub const RequestPage = struct {
         closed: [2]bool = .{ false, false },
         array: output_format.PartArray = .none,
         text: ?MessageText = null,
-        /// How this item enters the request (decide): `neutral` withholds every bag.
         replay: replay_binding.Replay = .exact,
     };
 
@@ -472,8 +466,6 @@ pub const RequestPage = struct {
         return output;
     }
 
-    /// The next part the item sends. A `neutral` item sends its visible text only: opaque
-    /// blocks and empty text parts are skipped, since they carry no neutral meaning.
     pub fn nextOutputPart(self: *RequestPage) !?HistoricalPart {
         std.debug.assert(self.active and self.output_parts != null);
         while (true) {
@@ -742,7 +734,6 @@ fn providerToolOf(a: *ReadAccess, view: *RequestPage, out: *HistoricalTool) !voi
     out.owner = .provider;
 }
 
-/// The Binding a request built from `settings` is for.
 pub fn requestBinding(settings: *const HistoricalSettings) replay_binding.Binding {
     return replay_wire.bindingOf(replay_wire.wireOf(settings.provider, settings.codec), settings.model.slice());
 }
@@ -984,10 +975,6 @@ pub const SettingsRead = struct {
     }
 };
 
-// readPage sits on the engine's deepest stack chain. Each exit used to build its
-// own copy of the page's Read exchange, and each question's reader inlined its
-// locals into the same frame; one keepRead per outcome and out-of-line readers
-// keep the frame small.
 pub noinline fn readPage(self: *Store, page: *RequestPage) !void {
     const read = page.read.?;
     std.debug.assert(read.answer == null);
@@ -999,7 +986,6 @@ pub noinline fn readPage(self: *Store, page: *RequestPage) !void {
     if (answer) |value| page.keepRead(.{ .question = question, .answer = value }) else page.read = null;
 }
 
-// Returns null when the question's reader settles the page itself.
 noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPage.Question) !?RequestPage.Answer {
     return switch (question) {
         .settings => |out| answer: {
@@ -1728,9 +1714,6 @@ const Page = struct {
         return @ptrCast(&page.row);
     }
 
-    // A yielded image name stays in the existing row scratch until ask copies
-    // it. The read exchange uses the preceding bytes, and Cursor decodes its
-    // own rows; no Page row is decoded between this write and the consumer.
     fn messagePart(page: *Page) *HistoricalInputPart {
         const offset = comptime std.mem.alignForward(usize, @sizeOf(RequestPage.Read), @alignOf(HistoricalInputPart));
         comptime std.debug.assert(@alignOf(HistoricalInputPart) <= row_align and offset + @sizeOf(HistoricalInputPart) <= row_bytes);

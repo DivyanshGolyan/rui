@@ -37,7 +37,6 @@ pub const Ingress = struct {
     received: u64 = 0,
     lexical: enum { plain, string, escape } = .plain,
     content_state: enum { metadata, awaiting_quote, awaiting_schema, awaiting_part, capturing, capturing_schema, capturing_part } = .metadata,
-    /// The JSON value the awaited document must be; set with `awaiting_schema`.
     schema_root: @import("schema_json.zig").Root = .object,
     parts_capture: ?@import("InputCapture.zig") = null,
     parts_loan: ?@import("InputCapture.zig").Loan = null,
@@ -269,9 +268,6 @@ pub const Ingress = struct {
         return request;
     }
 
-    /// Moves every captured document of a configuration out of its capture slots and returns how many moved.
-    /// Each configuration document a request can hold is listed here once, so a document captured for a field
-    /// that no branch takes cannot leave the count unmatched.
     fn takeConfiguration(self: *Ingress, configuration: *Configuration) usize {
         var moved: usize = 0;
         for ([_]*ContentField{ &configuration.instructions, &configuration.output_schema, &configuration.app_tools }) |field| {
@@ -313,8 +309,6 @@ pub fn pollExchange(io: std.Io, fd: std.posix.fd_t, events: i16, deadline: ?i128
     }
 }
 
-/// Decodes a JSON part string directly into the ordered capture. Image data
-/// is standard padded base64; text is validated by InputCapture as UTF-8.
 const PartSink = struct {
     capture: *@import("InputCapture.zig"),
     image: bool,
@@ -594,7 +588,6 @@ test "creating Message content sealing peaks at five descriptors with its socket
     var text = ContentField{};
     errdefer text.removeTemporaryContent(io) catch unreachable;
     try captureForTest(&text, options, 3, "\"text\"");
-    // The app tools document is the fourth content slot a request can hold, so a request holds it beside the others.
     var app_tools = ContentField{};
     errdefer app_tools.removeTemporaryContent(io) catch unreachable;
     try captureForTest(&app_tools, options, 4, "\"app_tools\"");

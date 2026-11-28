@@ -431,7 +431,6 @@ def resolved_sqlite_routing(root):
 
 
 def private_saved_interfaces(root):
-    """Untrusted saved interfaces receive neither discovery nor request bytes."""
     home = pathlib.Path(root) / "private-interface-home"
     home.mkdir(mode=0o700)
     for engine in ("sqlite", "mysql"):
@@ -456,7 +455,6 @@ def private_saved_interfaces(root):
                         capture_output=True, env={**os.environ, "HOME": str(home)}, timeout=15)
                     assert request.returncode != 0, request
                     if engine == "mysql":
-                        # The pre-existing opaque-id door enforces the same rule.
                         legacy = subprocess.run([RUI, "host", "status", "--store", "0123456789abcdef0123456789abcdef"],
                             text=True, capture_output=True,
                             env={**os.environ, "HOME": str(home), "RUI_RUNTIME_DIR": str(runtime)}, timeout=15)

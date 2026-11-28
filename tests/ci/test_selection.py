@@ -38,15 +38,12 @@ POLICY_UNITS = {
     "locality": "test_client_locality", "formal": "test_formal_models",
     "promotion": "test_promotion", "store": "test_store_engine_boundary",
 }
-# Declared in the table after the original six; each reads only the repo paths its table entry names.
 NEW_POLICY_UNITS = ("promotion", "store")
-# One path per unit that the unit's own inputs cover, so a change to that input runs the unit.
 POLICY_PROBES = {
     "driver": "tests/integration/check.sh", "admission": "build.zig", "publication": "tests/ci/release_publication.py",
     "artifact": "tests/ci/build_artifact.py", "locality": "src/cli.zig", "formal": "tests/formal/mysql_ownership/MysqlOwnership.tla",
     "promotion": "tests/ci/promotion.py", "store": "src/store/schema.zig",
 }
-# Repo paths in a module's source: the string literals that name a file or directory of the repository.
 REPO_PATH = re.compile(r"(?:src|release|docs|tests|research|clients|screen-emulator|\.github|\.claude)/\S+"
                        r"|build(?:\.zig\S*|/\S*)|install\.sh|openapi\.json|README\.md")
 
@@ -493,8 +490,6 @@ class BuildModuleTest(unittest.TestCase):
 
 
 class DeepModulesSelectionTest(unittest.TestCase):
-    """The module lint reads every production source, so no src/ change may skip it (sketch-a risk 6)."""
-
     def test_every_production_source_selects_deep_modules_on_the_pr_tier_and_in_promotion(self):
         from ci_plan import plan
         from docs_only import ChangeKind
@@ -529,7 +524,6 @@ class DeepModulesSelectionTest(unittest.TestCase):
 
 class SelectionTest(unittest.TestCase):
     def test_ordered_message_capture_selects_provider_and_capture_witnesses(self):
-        # CI-75: touched Message capture owners select their real provider witness.
         for path in ("src/InputCapture.zig", "src/client.zig", "src/mutation_answer.zig",
                      "src/cli_args.zig", "src/cli_grammar.zig", "tests/integration/cli_image_integration.py"):
             with self.subTest(path=path):
@@ -705,7 +699,6 @@ class SelectionTest(unittest.TestCase):
                         self.assertEqual(result["upgrade_required"], upgrade_required)
 
     def test_host_endpoint_and_census_owners_run_the_previous_release_upgrade(self):
-        # #2120 moved the endpoint layout and only Promote's running-upgrade check saw the break.
         for path in ("src/host_endpoint.zig", "src/host_restart_all.zig"):
             with self.subTest(path=path):
                 self.assertTrue(select([path], "review", AVAILABLE)["upgrade_required"])
@@ -1188,8 +1181,6 @@ class SelectionTest(unittest.TestCase):
     def test_bash_lifecycle_values_keep_portable_and_native_owner_checks(self):
         for path in ("src/BashLifecycle.zig", "src/deadline.zig"):
             result = select([path], "review", AVAILABLE)
-            # Core tools settle through the Store-only tool_delivery, so only the
-            # native root compiles these values, not the Store root.
             native = sorted(["bash-integration", "bash-lifecycle-integration", "bash-owner-integration",
                              "bash-recovery-integration", "test-logic", "test-native"])
             self.assertEqual(result["native_targets"], native, path)
@@ -1198,7 +1189,6 @@ class SelectionTest(unittest.TestCase):
     def test_codex_credential_values_keep_portable_and_native_owner_checks(self):
         for path in ("src/codex_credential_policy.zig", "src/codex_token_wire.zig"):
             result = select([path], "review", AVAILABLE)
-            # Core runner conformance tests reach Host credentials through settlement.
             native = sorted(["chatgpt-login-integration", "chatgpt-plan-integration", "codex-credential-integration",
                              "codex-h2-integration", "codex-integration", "test", "test-logic"])
             self.assertEqual(result["native_targets"], native)
@@ -1319,8 +1309,6 @@ class SelectionTest(unittest.TestCase):
 
     def test_start_receipt_helper_selects_its_public_human_cli_fixture(self):
         helper = "tests/integration/start_receipt_cases.py"
-        # Include the added source before its first commit, then let the normal
-        # import reader discover the edge from the actual entry point.
         names = subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0")
         root = Path(__file__).resolve().parents[2]
         graph = Graph({name for name in (*names, helper) if name and (root / name).is_file()},
@@ -1780,13 +1768,11 @@ fi
                     self.assertEqual(pr_job.count('uses: ./.github/actions/setup'), 1)
                     workflow = workflow.replace(pr_job, pr_job.replace("publish-caches: 'false'", ''), 1)
                 if path.name == 'qualification-tier.yml':
-                    # The memory gate only restores: it measures a release archive and publishes no caches.
                     memory = re.search(r'(?ms)^  memory:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                     self.assertEqual(memory.count("publish-caches: 'false'"), 1)
                     self.assertEqual(memory.count('uses: ./.github/actions/setup'), 1)
                     workflow = workflow.replace(memory, memory.replace("publish-caches: 'false'", ''), 1)
                 if path.name == 'promote.yml':
-                    # The manual bisect replays old commits: its one setup restores and never publishes.
                     bisect = re.search(r'(?ms)^  bisect:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                     self.assertEqual(bisect.count("publish-caches: 'false'"), 1)
                     self.assertEqual(bisect.count('uses: ./.github/actions/setup'), 1)
@@ -1942,8 +1928,6 @@ fi
 
 
 class FakeClock:
-    """Time that moves only when a wait sleeps, so a 30 second disposal budget costs no real time."""
-
     def __init__(self):
         self.now = 0.0
 
@@ -1958,7 +1942,6 @@ class FullCheckPartitionTest(unittest.TestCase):
     @staticmethod
     def wait_for_group_retirement(group, deadline, clock=time):
         def live_members():
-            # The census is a real watchdog: the fake clock can leave a tiny remainder that real ps would miss.
             census = subprocess.run(["ps", "-axo", "pgid=,stat="], capture_output=True,
                                     text=True, check=True, timeout=30)
             return [state for pgid, state in (row.split() for row in census.stdout.splitlines())
@@ -2065,12 +2048,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                        HOLD_FIXTURE=hold, TEST_PART=part, CHECK_TIMING=str(int(timing)),
                        RUI_TEST_PAUSE_SOCKET_BINARY="pause-socket")
             if python_delay:
-                # One real slow start per interpreter role, each claimed by an O_EXCL marker. check.sh runs
-                # three kinds of python3 -: the version probe (first no-argv start, never reads the clock),
-                # then run_timed's started probe (no arguments, reads the clock) and record probe (four
-                # arguments, reads the clock). The version and started probes both have len(sys.argv) 1, so
-                # the version role is claimed at startup, before any clock read; started and record are claimed
-                # at their clock read, which only they make.
                 (root / "sitecustomize.py").write_text(
                     "import os, sys, time\n"
                     f"DELAY = {python_delay!r}\n"
@@ -2180,8 +2157,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                                     "host_stop_integration.py": "host-stop",
                                     "human_cli_integration.py:renderer": "human-cli-renderer",
                                 }
-                                # Release each peer only once the driver waits on it, in the driver's own order.
-                                # A peer the driver fails to drain is still held when the isolated cases start.
                                 for name in holds:
                                     def held_wait_started(held_name=held_names[name]):
                                         self.assertIsNone(process.poll())
@@ -2214,8 +2189,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                             except BaseException as cleanup:
                                 failure.add_note(f"driver kill failed: {cleanup!r}")
                         try:
-                            # A real watchdog for the leader's reap. The disposal budget is on the injected
-                            # clock, so it is not a real timeout; the leader was just SIGKILLed and reaps at once.
                             process.wait(timeout=30)
                             failure.add_note(f"driver_pid={process.pid}, returncode={process.returncode}")
                         except BaseException as cleanup:
@@ -2227,13 +2200,9 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                             failure.add_note(f"driver group retirement unconfirmed: {cleanup!r}")
                         try:
                             if retired:
-                                # Once the group has retired its pipes close at once. The 10 s real watchdog is
-                                # only a backstop for a pipe held by a process that left the group.
                                 stdout, stderr = process.communicate(timeout=10)
                                 failure.add_note(f"stdout: {stdout!r}\nstderr: {stderr!r}")
                             else:
-                                # A surviving group keeps its pipes open by design, so close ours rather than
-                                # waiting for a drain that cannot finish.
                                 process.stdout.close()
                                 process.stderr.close()
                                 failure.add_note("stdout: not drained, driver group unretired")
@@ -2263,7 +2232,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
         self.assertEqual(lines[-1], "host_allocator_test.py release")
         records = self.records(result)
         self.assertEqual(records[-1][:2], ("host-allocator", "42"))
-        # Every case is timed, not only the last one: a bound on any probe reads elapsed=unavailable.
         self.assertEqual(len(records), len(lines), result.stdout + result.stderr)
 
     def test_driver_deadline_reaps_and_preserves_the_original_failure(self):
@@ -2332,8 +2300,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                     self.assertIn("injected diagnostic read failure" if fault == "diagnostic"
                                   else "driver group retirement unconfirmed", notes)
                 finally:
-                    # Every subtest reaps its driver group, whichever fault it injected, so a slow real
-                    # retirement cannot leak the group. The 30 s wait is a real watchdog, not the fake budget.
                     raised = getattr(rejected, "exception", None)
                     if raised is not None and raised.__notes__:
                         driver = re.search(r"driver_pid=(\d+)", "\n".join(raised.__notes__))
@@ -2344,7 +2310,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                                 shutil.rmtree(note.removeprefix("retained driver root: "))
 
     def test_root_disposal_requires_the_whole_group_to_retire(self):
-        # CI-99: a fixture root stays until its held process group retires.
         run, rmtree = subprocess.run, shutil.rmtree
         mkdtemp = tempfile.mkdtemp
         for delivery in ("delayed", "lost"):
@@ -2386,7 +2351,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                         wait_for(lambda: (fixture_root / "wait.native").exists(),
                                  "driver to finish launching its batch", interval=.005, timeout=20)
                     except BaseException:
-                        # Release peers that may have started before the activity fixture did.
                         (fixture_root / "activity_integration.py.release.started").touch()
                         raise
                     process.kill()
@@ -2530,7 +2494,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
         return {name for name, status, _ in records if status == "42"}
 
     def test_parallel_gate_drains_native_and_execution_peers(self):
-        # One run holds all twelve peers. Each is released only after the driver waits on it, in driver order.
         peers = ("native", "admission_integration.sh", "dispatch_integration.py",
                  "bash_owner_integration.py", "bash_integration.py", "peer_integration.py",
                  "bash_lifecycle_integration.py",
@@ -2545,9 +2508,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             result, lines = self.run_part(part)
             self.assertEqual(result.returncode, 0)
             complete[part] = set(lines)
-        # Batch members fail together, one run per part: each still runs, each failure is recorded against its
-        # own name, and the part exits 1. Isolated members fail in their own run, so an isolated failure cannot
-        # hide a batch-only fault behind the same exit status.
         callers_batch = ("human_cli_integration.py preference_policy_integration.py session_list_integration.py "
                          "conversation_page_integration.py activity_integration.py host_status_integration.py "
                          "host_stop_integration.py terminal_restoration_integration.py canonical_failure_integration.py")
@@ -2566,7 +2526,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertEqual(self.failed_records(result, lines), failed)
                 self.assertEqual(set(lines), complete[part])
-        # The serial parts stop at the first failing case, so each group needs its own witness.
         for part, fixture, name in (("all", "dispatch_integration.py", "dispatch"),
                                     ("all", "host_status_integration.py", "host-status"),
                                     ("all", "host_allocator_test.py", "host-allocator"),
@@ -2594,9 +2553,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                 self.assertEqual(records["host-launch"], "0")
 
     def test_clock_failure_preserves_fixture_results(self):
-        # Each clock mode runs with no failure and with failing fixtures. The serial part stops at its failing
-        # fixture, so only preference-policy is reached; the batch parts run every member, and host-launch is
-        # isolated, so both fail. Each member's record is checked by name, not as a set of statuses.
         batch_fail = "preference_policy_integration.py host_launch_integration.py"
         batch_failed = {"preference-policy", "host-launch"}
         for clock_error in ("start", "finish"):
@@ -2615,8 +2571,6 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
 
 
 class PolicySelfCheckTableTest(unittest.TestCase):
-    """The POLICY_SELF_CHECKS table is the only owner of which policy modules a change skips."""
-
     def skipped(self, paths, phase="development"):
         return set(short_names(select(paths, phase, AVAILABLE)["policy_skips"]))
 
@@ -2665,7 +2619,6 @@ class PolicySelfCheckTableTest(unittest.TestCase):
                 source = (Path(__file__).parent / f"{unit}.py").read_text()
                 literals = {node.value for node in ast.walk(ast.parse(source))
                             if isinstance(node, ast.Constant) and isinstance(node.value, str)}
-                # A directory literal is covered when a file under it is an input.
                 unnamed = sorted(value for value in literals if REPO_PATH.fullmatch(value)
                                  and not (matches(value, table[unit]) or matches(f"{value}/x", table[unit])))
                 self.assertEqual(unnamed, [], f"{unit} names paths none of its declared inputs match")
@@ -2673,7 +2626,6 @@ class PolicySelfCheckTableTest(unittest.TestCase):
 
 MANIFEST = (ROOT / "build.zig.zon").read_text()
 PR_ROOTS = sorted(PR_UNIT_ROOTS)
-# build.zig.zon is a deep-modules input, so a manifest change also runs it on the PR.
 MANIFEST_PR_SET = sorted(PR_UNIT_ROOTS | {"deep-modules"})
 BUILD_MODULE_PATHS = tuple(BUILD_MODULES)
 CONTENT_RULE_PATHS = tuple(pattern for patterns, _ in CONTENT_RULES.values() for pattern in patterns)
@@ -2711,7 +2663,6 @@ class LinkedDependencySelectionTest(unittest.TestCase):
         self.assertIn("0.2.5", yaml["url"])
 
     def test_each_package_selects_exactly_the_targets_its_link_set_names(self):
-        """For every linked package, a hash edit selects the targets whose link set names it."""
         links = tree_graph().links
         self.assertTrue(links, "build/link_table.json records no link sets")
         for package in sorted({name for packages in links.values() for name in packages}):
@@ -2723,10 +2674,8 @@ class LinkedDependencySelectionTest(unittest.TestCase):
                 result = self.manifest_change(MANIFEST, bumped)
                 linkers = {target for target, packages in links.items() if package in packages} & set(AVAILABLE)
                 expected = linkers & CI_RUNNABLE
-                # The targets the bump adds over a manifest edit that changes no dependency (the rules it always had).
                 baseline = set(self.manifest_change(MANIFEST, MANIFEST.replace('.version = "0.1.0"', '.version = "0.1.1"', 1))["targets"])
                 added = set(result["targets"]) - baseline
-                # Exact: every CI-runnable linker the bump adds is selected (or covered), and it adds nothing beyond them.
                 self.assertEqual({target for target in expected - baseline if not covers(target, set(result["targets"]))}, set())
                 self.assertEqual({target for target in added if not covers(target, expected | {"test"})}, set())
                 self.assertEqual({root for root in PR_UNIT_ROOTS if root in linkers} - set(result["fast_targets"]), set())
@@ -2782,10 +2731,6 @@ class LinkedDependencySelectionTest(unittest.TestCase):
                 self.assertFalse(graph.targets(path))
 
     def test_every_tracked_path_is_classified_or_selects_the_full_pr_set(self):
-        """Sweeps git ls-files: a path no owner classifies may never select less than the full PR set.
-
-        Documentation and tooling are declared small: each selects no PR target, so a change to one never widens.
-        """
         graph = tree_graph()
         rules = [patterns for patterns, *_ in RULES] + [patterns for patterns, *_ in LIVE_RULES]
         failures = []
@@ -2812,8 +2757,6 @@ class LinkedDependencySelectionTest(unittest.TestCase):
 
 
 class SuspectAttributionTest(unittest.TestCase):
-    """The selector's reach for real paths, at the working tree the selector tests read."""
-
     @classmethod
     def setUpClass(cls):
         cls.graph = tree_graph()
@@ -2838,12 +2781,10 @@ class SuspectAttributionTest(unittest.TestCase):
                 self.assertEqual(matches(path, own), expected)
 
     def test_the_verify_rui_skill_reaches_no_build_target_its_consumers_are_policy_tests(self):
-        # Its scripts are read by tests/ci/test_verify_rui*.py, which the policy suite runs; no fixture or unit root imports them.
         self.assertEqual(self.reach(".claude/skills/verify-rui/scripts/verify-rui"), {})
         self.assertEqual(self.reach(".claude/skills/verify-rui/scripts/frames.json"), {})
 
     def test_host_memory_is_attribution_only_over_its_domain(self):
-        """CI-93: host-memory is DIRECT for its own script, GRAPH for Host graph paths, and no selection names it."""
         from select_tests import PR_SELECTED_TARGETS, PROMOTION_CORE_TARGETS, PROMOTION_EXTRA_TARGETS
         cases = (
             ("tests/ci/host_memory.py", "host-memory", DIRECT),

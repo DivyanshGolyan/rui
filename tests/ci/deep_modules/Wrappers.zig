@@ -1,9 +1,3 @@
-//! Wrappers (deep-modules U10): functions whose whole body only passes a call or a field
-//! on. A forwarder is `return target(params...)` or `return self.f.m(params...)`, with the
-//! parameters in order. An accessor is `return self.f`, `return &self.f` or `self.f = p`.
-//! The shape is read from the AST; each name resolves through the References that
-//! `collect` already made, so a name means what it means everywhere else in the lint.
-
 const Wrappers = @This();
 
 const std = @import("std");
@@ -18,16 +12,10 @@ const ItemId = Items.ItemId;
 const FileId = Sources.FileId;
 
 pub const Wrapper = union(enum) {
-    /// A call to `target` with the parameters in order. `fields` are the fields of self
-    /// that the call goes through (`self.f.m(...)` has `f`); none for a plain call.
     forwarder: struct { target: ItemId, fields: []const ItemId },
-    /// A method that hands out or writes fields of self. `lent` are the fields it lends
-    /// by reference or writes; `copied` are the fields it returns by value. `to_read` says
-    /// the lent pointer is const, so a caller can only read through it.
     accessor: struct { lent: []const ItemId, copied: []const ItemId, to_read: bool },
 };
 
-/// Every wrapper among `items`' functions, keyed by function.
 pub fn find(arena: Allocator, items: *const Items.Items, sources: *const Sources, refs: []const References.Reference) Allocator.Error!std.AutoHashMapUnmanaged(ItemId, Wrapper) {
     var named: std.AutoHashMapUnmanaged(u64, ItemId) = .empty;
     for (refs) |ref| try named.put(arena, tokenKey(ref.file, ref.token), ref.item);
@@ -45,14 +33,12 @@ fn tokenKey(file: FileId, token: Ast.TokenIndex) u64 {
     return (@as(u64, @backingInt(file)) << 32) | token;
 }
 
-/// The function's parameter names, in order, and its return type expression.
 const Signature = struct { names: []const Ast.TokenIndex, return_type: ?Ast.Node.Index };
 
 const Ctx = struct {
     arena: Allocator,
     items: *const Items.Items,
     sources: *const Sources,
-    /// The item each name token resolves to, from the References.
     by_token: std.AutoHashMapUnmanaged(u64, ItemId),
 
     fn wrapperOf(cx: Ctx, id: ItemId) Allocator.Error!?Wrapper {
@@ -94,7 +80,6 @@ const Ctx = struct {
         return cx.items.get(id).kind == .function;
     }
 
-    /// `return target(params...)` or `return self.f.m(params...)`.
     fn forwarder(cx: Ctx, id: ItemId, value: Ast.Node.Index, sig: Signature) Allocator.Error!?Wrapper {
         const item = cx.items.get(id);
         const tree = &cx.sources.files[@backingInt(item.file)].ast;
@@ -123,7 +108,6 @@ const Ctx = struct {
         }
     }
 
-    /// `return self.f` (a copy) or `return &self.f` (a borrow).
     fn handsOut(cx: Ctx, id: ItemId, value: Ast.Node.Index, sig: Signature) Allocator.Error!?Wrapper {
         const item = cx.items.get(id);
         const tree = &cx.sources.files[@backingInt(item.file)].ast;
@@ -139,7 +123,6 @@ const Ctx = struct {
         return .{ .accessor = .{ .lent = &.{}, .copied = try cx.arena.dupe(ItemId, &.{field}), .to_read = false } };
     }
 
-    /// `self.f = p`, with `p` another parameter.
     fn setter(cx: Ctx, id: ItemId, statement: Ast.Node.Index, sig: Signature) Allocator.Error!?Wrapper {
         const item = cx.items.get(id);
         const tree = &cx.sources.files[@backingInt(item.file)].ast;
@@ -156,7 +139,6 @@ const Ctx = struct {
         return null;
     }
 
-    /// The field of self that `node` names as `self.f`, when `id` takes self.
     fn selfField(cx: Ctx, id: ItemId, node: Ast.Node.Index) ?ItemId {
         const item = cx.items.get(id);
         if (!item.takesSelf()) return null;
@@ -181,7 +163,6 @@ const Ctx = struct {
     }
 };
 
-/// Whether the return type names a const, so a pointer it returns is read-only.
 fn returnsConst(tree: *const Ast, sig: Signature) bool {
     const return_type = sig.return_type orelse return false;
     for (tree.firstToken(return_type)..tree.lastToken(return_type) + 1) |token| {
@@ -190,7 +171,6 @@ fn returnsConst(tree: *const Ast, sig: Signature) bool {
     return false;
 }
 
-/// Whether the call arguments are exactly the names, in order: each is an identifier with that name.
 fn argsAre(tree: *const Ast, args: []const Ast.Node.Index, names: []const Ast.TokenIndex) bool {
     if (args.len != names.len) return false;
     for (args, names) |arg, name| {

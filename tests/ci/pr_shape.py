@@ -14,7 +14,6 @@ from screens_comment import MARKER
 
 
 def summary_sketch(body):
-    """Whether Summary contains a nonempty, closed Markdown code fence."""
     summary, content = False, False
     fence = None
     for line in body.splitlines():
@@ -34,15 +33,11 @@ def summary_sketch(body):
 
 
 def ui_paths(graph):
-    # build/product.zig builds cli.zig, whose full-screen entry is Overview.
-    # Overview owns TerminalApp, Root and SessionScreen; production edges omit
-    # test-only imports. Shared Host dependencies are deliberately excluded.
     return graph.closure(graph.production, ["src/Overview.zig"]) - graph.host - graph.tests
 
 
 @cache
 def revision_ui_paths(revision):
-    """Also classify removed UI files using the base tree, through the same graph owner."""
     from select_tests import Graph
 
     archive = subprocess.check_output(["git", "archive", revision, "src", "tests/integration"])
@@ -52,7 +47,6 @@ def revision_ui_paths(revision):
 
 
 def visible_lines(body):
-    """Return lines outside HTML comments and fenced code blocks."""
     lines, fence, comment = [], None, False
     for line in body.splitlines():
         if fence:
@@ -81,7 +75,6 @@ def visible_lines(body):
 
 
 def screen_evidence(body):
-    # A plain link to an image is not an embed.
     lines = visible_lines(body)
     visible = "\n".join(lines)
     if re.search(r"^No screen change:[ \t]*\S[^\n]*$", visible, re.M):
@@ -94,7 +87,6 @@ GOAL_LINE = re.compile(r"^(?:Goal:|Fixes(?=[ \t]))")
 
 
 def goal_lines(body):
-    """Text after each visible goal line's prefix. `Fixes #N ...` closes #N on merge; `Goal: #N ...` keeps it open."""
     return [line[match.end():] for line in visible_lines(body or "") if (match := GOAL_LINE.match(line))]
 
 
@@ -144,18 +136,11 @@ def screen_refusal(body) -> str | None:
 
 
 def frames_captured(directory) -> bool:
-    """verify-rui frames wrote this directory's ordered index.html."""
     return bool(directory) and os.path.isfile(os.path.join(directory, "index.html"))
 
 
 def ready_refusal(changed_paths, body, *, base=None, repo=None, number=None, frames=None,
                   needs=None, sticky=None) -> str | None:
-    """Everything admission will say about a PR's body, asked when the PR opens and when it turns ready.
-
-    Screens are on hand when verify-rui captured frames for this head (`frames`, checked at open) or the
-    bot's screenshot comment is on the PR (checked at ready). `needs` and `sticky` are the owners' functions,
-    replaceable so a test need not patch them.
-    """
     if reason := refusal(changed_paths, body, base=base):
         return reason
     needs, sticky = needs or screens_required, sticky or sticky_screen_evidence
@@ -186,7 +171,6 @@ def live_body(env_body) -> str:
 
 
 def sticky_screen_evidence(repo=None, number=None) -> bool:
-    """Accept a bot screenshot comment only for the current PR head."""
     repo, number = repo or os.environ.get("GITHUB_REPOSITORY"), number or os.environ.get("PR_NUMBER")
     if not repo or not number:
         return False
@@ -229,7 +213,6 @@ def main():
                 print(f"screens_required={str(required).lower()}", file=f)
         reason = refusal(paths, body, base=base)
     if reason:
-        # The annotation is what admission_notice.py comments on the PR.
         print("::error::" + reason.replace("%", "%25").replace("\n", "%0A"), file=sys.stderr)
         return 1
     return 0

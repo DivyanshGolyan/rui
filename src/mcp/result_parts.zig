@@ -10,7 +10,6 @@ pub const Block = union(enum) {
     other: []const u8,
 };
 
-/// Input is a value from a checked JSON document. String contents remain escaped.
 pub fn classify(block: []const u8) Block {
     if (document.kind(block) != .object) return .{ .other = block };
     const kind = document.member(block, "type") orelse return .{ .other = block };
@@ -30,8 +29,6 @@ pub fn classify(block: []const u8) Block {
     return .{ .other = block };
 }
 
-/// Decodes JSON string contents and standard padded base64 in bounded windows.
-/// A nonempty window is required; an empty returned slice means end of input.
 pub const Decoder = struct {
     data: []const u8,
     at: usize = 0,

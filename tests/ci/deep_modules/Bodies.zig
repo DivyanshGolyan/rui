@@ -1,9 +1,3 @@
-//! Which item holds each token and node of a file (deep-modules U9 support). One sweep
-//! per file gives every token its innermost enclosing declaration: an item (function,
-//! constant, type or field), or a nested function, which is not an item and passes its
-//! code on to the item it sits in. Test declarations hold nothing. Infer and Captures
-//! then scan one function's own nodes instead of every node of the file.
-
 const Bodies = @This();
 
 const std = @import("std");
@@ -17,21 +11,14 @@ const FileId = Sources.FileId;
 
 const none = std.math.maxInt(u32);
 
-/// Per item: the nodes of its file whose own code is that function (header and body,
-/// without nested declarations), in node order. Empty for other kinds.
 nodes: []const []const Ast.Node.Index,
-/// Per file and token: the item that holds the token, or `none` inside a test.
 holders: []const []const u32,
-/// Per file and node: the function item whose own code holds the node, or `none`.
 functions: []const []const u32,
 
-/// The item whose code holds `token` of `file`; null inside a test declaration.
 pub fn holder(self: *const Bodies, file: FileId, token: Ast.TokenIndex) ?ItemId {
     return toItem(self.holders[@backingInt(file)][token]);
 }
 
-/// The function item whose own code holds `node` of `file`; null for a nested function's
-/// code, for a test, and for code outside any function.
 pub fn function(self: *const Bodies, file: FileId, node: Ast.Node.Index) ?ItemId {
     return toItem(self.functions[@backingInt(file)][@backingInt(node)]);
 }
@@ -40,8 +27,6 @@ fn toItem(id: u32) ?ItemId {
     return if (id == none) null else @fromBackingInt(id);
 }
 
-/// A declaration's span, and what it holds: an item (`item`), a nested function (`none`),
-/// or a test (`test_decl`). `decl` is the node the span belongs to.
 const Frame = struct {
     first: Ast.TokenIndex,
     last: Ast.TokenIndex,
@@ -50,8 +35,6 @@ const Frame = struct {
     test_decl: bool,
 };
 
-/// Every file's tokens and nodes are assigned in one sweep each, so the cost is linear in
-/// the file's size times its nesting depth, not in functions times nodes.
 pub fn collect(arena: Allocator, sources: *const Sources, items: *const Items.Items) Allocator.Error!Bodies {
     const per_file = try arena.alloc(std.ArrayList(ItemId), sources.files.len);
     for (per_file) |*list| list.* = .empty;
@@ -73,8 +56,6 @@ pub fn collect(arena: Allocator, sources: *const Sources, items: *const Items.It
 
 const Sweep = struct { holders: []const u32, functions: []const u32 };
 
-/// One file's sweep. Frames are sorted outermost first, so a token's last writer is its
-/// innermost frame. `lists` gets each function node, in node order.
 fn sweep(arena: Allocator, items: *const Items.Items, ast: *const Ast, file_items: []const ItemId, lists: []std.ArrayList(Ast.Node.Index)) Allocator.Error!Sweep {
     const token_count = ast.tokens.len;
     var frames: std.ArrayList(Frame) = .empty;

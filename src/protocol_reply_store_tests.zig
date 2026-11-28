@@ -65,8 +65,6 @@ test "a Session with message_agent keeps it through its list row and report, as 
     try std.testing.expectEqual(@as(usize, 1), sink.core_calls);
 }
 
-/// The Zig field of protocol_reply.Current.Settings that carries an entry. The
-/// connection entry is named for its wire key there; every other entry keeps its field name.
 fn settingsField(comptime entry: anytype) []const u8 {
     return if (comptime std.mem.eql(u8, entry.field, "provider")) "connection" else entry.field;
 }

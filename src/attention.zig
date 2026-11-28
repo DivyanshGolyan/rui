@@ -264,7 +264,6 @@ test "SUI-21 status_delivery" {
     try statusCase2();
     try statusCase3();
     try statusCase4();
-    // Only the work's own state decides, so a Session whose state asks for an approval is blocked.
     var seen: ?Attention = null;
     const asking: Work = .{ .state = .{ .approval = .{ .since = 1 } }, .first_action = 1 };
     try std.testing.expectEqual(Kind.approval, observe(&seen, asking).?);

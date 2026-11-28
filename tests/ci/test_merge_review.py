@@ -21,7 +21,6 @@ def refusal(comments, reviews=()):
 
 class MergeReviewTest(unittest.TestCase):
     def test_pull_requests_merged_with_no_review_are_refused(self):
-        # #2302 and #2289 merged on 2026-11-25 while Codex answered only "failed" and its usage-limit notice.
         for number in ("2302", "2289"):
             with self.subTest(pr=number):
                 reason = refusal(copy.deepcopy(FIXTURES[number]))
@@ -42,7 +41,6 @@ class MergeReviewTest(unittest.TestCase):
         self.assertIn("has no completed review", refusal([forged]))
 
     def test_a_bare_codex_receipt_is_not_a_review(self):
-        # landing.md: a "no major issues" receipt alone is not clean.
         receipt = {"user": {"login": "chatgpt-codex-connector[bot]"}, "author_association": "NONE",
                    "created_at": "2026-11-25T10:00:00Z",
                    "body": "<!-- codex-review-receipt:v1 -->\n**Reviewed commit:** `7ba38bdf89`"}

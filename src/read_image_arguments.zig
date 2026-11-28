@@ -7,9 +7,6 @@ pub fn valid(source: anytype) !bool {
     return parseInto(source, null);
 }
 
-/// Validates the same typed boundary used when the authorized Action runs.
-/// The optional destination belongs to the caller; validation alone retains
-/// only byte counts and UTF-8 state, never a second path or complete JSON.
 pub fn parse(source: anytype, out: *Path) !bool {
     return parseInto(source, out);
 }
@@ -142,7 +139,6 @@ test "read_image typed arguments accept only one bounded local path string" {
     @memcpy(excessive[9 + 4097 ..], "\"}");
     var oversized: Source = .{ .bytes = &excessive };
     try std.testing.expect(!try parse(&oversized, &path));
-    // Put a raw UTF-8 scalar and JSON escape at a scanner window boundary.
     for ([_][]const u8{ "é.png", "\\u00e9.png", "\\u0000.png", "://image.png" }) |suffix| {
         var bytes: [512]u8 = undefined;
         @memcpy(bytes[0..9], "{\"path\":\"");

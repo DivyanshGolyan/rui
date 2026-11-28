@@ -25,23 +25,16 @@ pub const Account = struct {
 
 pub const Reader = enum { command_line, conversation, overview };
 
-/// The provider table's display names and sign-in commands, read by the shell.
-/// An empty login means the provider has no sign-in command in this terminal.
-/// This is the only source of provider names and commands in the report.
 pub const Names = struct {
-    /// Indexed by provider, in the enum's order.
     shown: [provider_count][]const u8,
     login: [provider_count][]const u8,
-    /// Every provider's wire name, joined with `|`.
     choices: []const u8,
 
-    /// The label a connection name is shown under: a built-in provider's own, else the name itself.
     pub fn shownFor(self: *const Names, name: []const u8) []const u8 {
         const provider = provider_route.builtInOf(connection.Name.parse(name) orelse return name) orelse return name;
         return self.shown[@backingInt(provider)];
     }
 
-    /// The sign-in command a connection name is pointed at; only a built-in provider has one.
     pub fn loginFor(self: *const Names, name: []const u8) []const u8 {
         const provider = provider_route.builtInOf(connection.Name.parse(name) orelse return "") orelse return "";
         return self.login[@backingInt(provider)];
@@ -50,30 +43,23 @@ pub const Names = struct {
 
 const provider_count = @typeInfo(protocol.Provider).@"enum".field_names.len;
 
-/// Saved-default values the shell reads from product defaults.
 pub const Defaults = struct {
     permission_mode: []const u8,
     recommended_model: []const u8,
 };
 
-/// Where the Store's Host reads the OpenAI API key from, when a source was found.
 pub const KeySource = union(enum) { file: []const u8, env: []const u8 };
 
-/// The Store's Host inspect result for the OpenAI key, as the shell copies it.
 pub const Inspected = struct {
     readiness: provider_selection.Readiness,
     key_source: ?KeySource = null,
 };
 
-/// The OpenAI readiness and key source one Store reads, with the local readiness for every other provider.
 pub const Overlay = struct {
     readiness: provider_selection.Readinesses,
     key_source: ?KeySource = null,
 };
 
-/// The one rule for the OpenAI key as a Store's Host reads it: the inspect result overrides the local
-/// OpenAI readiness only when it names the key source the Host reads. Otherwise the local
-/// readiness stands and no source is reported.
 pub fn overlayStore(local: provider_selection.Readinesses, inspected: ?Inspected) Overlay {
     var overlay: Overlay = .{ .readiness = local };
     const info = inspected orelse return overlay;
@@ -98,7 +84,6 @@ pub const Facts = struct {
     defaults: Defaults,
 };
 
-/// The command-line form is JSON; every other reader gets text.
 pub fn wantsJson(facts: *const Facts) bool {
     return facts.reader == .command_line;
 }
@@ -343,7 +328,6 @@ test "CLI-30 the defaults report is a function of its facts" {
     const Readiness = provider_selection.Readiness;
     const states = std.enums.values(Readiness);
 
-    // Sign-in lines: every ChatGPT plan and device state pair, output compared whole.
     {
         const signed_in = "ChatGPT: signed in (remote acceptance not checked).\n";
         const plan_renew = "ChatGPT: a renewal did not finish; sign in again with `rui auth login chatgpt`.\n";
@@ -394,7 +378,6 @@ test "CLI-30 the defaults report is a function of its facts" {
         }
     }
 
-    // Accounts: email, expiry, both or neither show only for a usable plan; an unusable plan ignores the account.
     {
         const accounts = [_]?Account{
             null,
@@ -435,7 +418,6 @@ test "CLI-30 the defaults report is a function of its facts" {
         }
     }
 
-    // OpenAI key line for every readiness state, with the plan and device signed out.
     {
         const lines = [_]struct { Readiness, []const u8 }{
             .{ .configured, "OpenAI API key: saved locally (remote acceptance not checked).\n" },
@@ -456,7 +438,6 @@ test "CLI-30 the defaults report is a function of its facts" {
         }
     }
 
-    // OpenAI key source: the Store's configured or default source is named, with its path or variable name.
     {
         const sourced = [_]struct { Readiness, KeySource, []const u8 }{
             .{ .configured, .{ .file = "/keys/openai.key" }, "OpenAI API key: found in file /keys/openai.key (remote acceptance not checked).\n" },
@@ -472,7 +453,6 @@ test "CLI-30 the defaults report is a function of its facts" {
             try writeSignIns(&output, &readiness, null, &names, row[1]);
             try std.testing.expect(std.mem.endsWith(u8, output.buffered(), row[2]));
         }
-        // An unreadable key names its source when one is known; without a source it keeps the login sentence.
         const unreadable_rows = [_]struct { Readiness, ?KeySource, []const u8 }{
             .{ .credential_error, .{ .file = "/keys/openai.key" }, "OpenAI API key: /keys/openai.key is unreadable, not owner-only or not one key; fix that file.\n" },
             .{ .refresh_required, .{ .file = "/keys/openai.key" }, "OpenAI API key: /keys/openai.key is unreadable, not owner-only or not one key; fix that file.\n" },
@@ -490,7 +470,6 @@ test "CLI-30 the defaults report is a function of its facts" {
             try std.testing.expect(got.len >= row[2].len);
             try std.testing.expectEqualStrings(row[2], got[got.len - row[2].len ..]);
         }
-        // JSON carries the source as an object for file and env, and null when none was found.
         const json_cases = [_]struct { ?KeySource, []const u8 }{
             .{ .{ .file = "/keys/openai.key" }, "\"openai_key_source\":{\"file\":\"/keys/openai.key\"},\"next_session\"" },
             .{ .{ .env = "RUI_OPENAI_KEY" }, "\"openai_key_source\":{\"env\":\"RUI_OPENAI_KEY\"},\"next_session\"" },
@@ -506,7 +485,6 @@ test "CLI-30 the defaults report is a function of its facts" {
         }
     }
 
-    // Host line: every provider served, then each provider unserved in turn, with and without a sign-in command.
     {
         var buffer: [512]u8 = undefined;
         try std.testing.expectEqualStrings("Host: serves ChatGPT (device code), OpenAI, ChatGPT (credentials checked locally, not by status).\n", hostProvidersLine(protocol.connectionsOfRoutes(.{ .codex = .endpoint, .openai = .endpoint, .chatgpt = .endpoint }), &names, &buffer));
@@ -531,7 +509,6 @@ test "CLI-30 the defaults report is a function of its facts" {
         }
     }
 
-    // Next Session by readiness: one usable provider is selected with the recommended model; two ask for a choice.
     inline for (@typeInfo(protocol.Provider).@"enum".field_names) |name| {
         const provider = std.meta.stringToEnum(protocol.Provider, name).?;
         var readiness = provider_selection.Readinesses.initFill(.missing);
@@ -561,7 +538,6 @@ test "CLI-30 the defaults report is a function of its facts" {
         try std.testing.expect(std.mem.indexOf(u8, json.buffered(), "\"next_session\":{\"status\":\"choose_provider\"}") != null);
     }
 
-    // Saved selection, Store and availability across every reader: the early return, the Store line and both writers.
     const hostile_store = "/a\"b\n";
     const selections = [_]struct {
         provider: []const u8,
@@ -622,7 +598,6 @@ test "CLI-30 the defaults report is a function of its facts" {
         try std.testing.expect(std.mem.indexOf(u8, text_out, "Host: unavailable; setup does not start it.\n") != null);
     };
 
-    // Values: notifications, reasoning effort and permission mode, each with its default text and JSON when unset.
     const Effort = @typeInfo(@FieldType(preference_document.Values, "reasoning_effort")).optional.child;
     const Permission = @typeInfo(@FieldType(preference_document.Values, "permission_mode")).optional.child;
     const efforts = std.enums.values(Effort);
@@ -653,7 +628,6 @@ test "CLI-30 the defaults report is a function of its facts" {
         try std.testing.expect(std.mem.indexOf(u8, json.buffered(), mode_json) != null);
     };
 
-    // The wire document itself, with the Host read as unavailable and nothing saved.
     var wire_readiness = provider_selection.Readinesses.initFill(.missing);
     const wire_facts: Facts = .{ .changed = false, .values = .{}, .store = "/home/test/.local/share/rui/store", .saved_store = false, .store_available = false, .readiness = &wire_readiness, .host = .store_unavailable, .names = names, .defaults = defaults };
     var output: [8192]u8 = undefined;
@@ -673,30 +647,25 @@ test "Store overlay reports the OpenAI key source only when the Store names one"
     var local = provider_selection.Readinesses.initFill(.missing);
     local.set(provider_route.nameOf(.openai), .configured);
 
-    // No inspect result (the inspect failed, or there is no Store): the local readiness stands, with no source.
     const none = overlayStore(local, null);
     try std.testing.expectEqual(Readiness.configured, none.readiness.get(provider_route.nameOf(.openai)));
     try std.testing.expectEqual(@as(?Tag, null), tagOf(none.key_source));
 
-    // A configured file source overrides the local readiness and is reported.
     const configured = overlayStore(local, .{ .readiness = .configured, .key_source = .{ .file = "/keys/configured.key" } });
     try std.testing.expectEqual(Readiness.configured, configured.readiness.get(provider_route.nameOf(.openai)));
     try std.testing.expectEqual(@as(?Tag, .file), tagOf(configured.key_source));
     try std.testing.expectEqualStrings("/keys/configured.key", configured.key_source.?.file);
 
-    // A missing file source overrides a readable local key: the Store's Host reads no key.
     const absent = overlayStore(local, .{ .readiness = .missing, .key_source = .{ .file = "/keys/absent.key" } });
     try std.testing.expectEqual(Readiness.missing, absent.readiness.get(provider_route.nameOf(.openai)));
     try std.testing.expectEqual(@as(?Tag, .file), tagOf(absent.key_source));
     try std.testing.expectEqualStrings("/keys/absent.key", absent.key_source.?.file);
 
-    // An unreadable environment source overrides the local readiness and is reported.
     const unreadable = overlayStore(local, .{ .readiness = .credential_error, .key_source = .{ .env = "RUI_OPENAI_KEY" } });
     try std.testing.expectEqual(Readiness.credential_error, unreadable.readiness.get(provider_route.nameOf(.openai)));
     try std.testing.expectEqual(@as(?Tag, .env), tagOf(unreadable.key_source));
     try std.testing.expectEqualStrings("RUI_OPENAI_KEY", unreadable.key_source.?.env);
 
-    // Explicit providers that omit openai name no source: the local readiness stands.
     const omitted = overlayStore(local, .{ .readiness = .missing, .key_source = null });
     try std.testing.expectEqual(Readiness.configured, omitted.readiness.get(provider_route.nameOf(.openai)));
     try std.testing.expectEqual(@as(?Tag, null), tagOf(omitted.key_source));

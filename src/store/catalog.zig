@@ -1,6 +1,3 @@
-//! The Store's tables, columns and indexes as values, and the rule text that partial indexes carry.
-//! It imports no Store file (only `std` and the policy files that bound its values), so rule values and the schema's
-//! renderers can read it without a circle; `schema.zig` re-exports it and owns how each engine spells it.
 const std = @import("std");
 const session_settings = @import("../session_settings.zig");
 const session_id = @import("../session_id.zig");
@@ -45,7 +42,6 @@ pub inline fn resolutionIs(comptime column: []const u8, comptime resolution: tur
 
 pub const Octets = struct { min: u32 = 0, max: u32 };
 
-/// Inclusive integer bounds of an `.int` column; an absent `max` is unbounded above.
 pub const Range = struct { min: i64, max: ?i64 = null };
 
 pub const ColumnType = union(enum) {
@@ -61,11 +57,9 @@ pub const Column = struct {
     type: ColumnType,
     nullable: bool = false,
     default: ?[]const u8 = null,
-    /// The column's own value rules, rendered into its CHECK and held by the Host when a value is bound (`column_rules.zig`).
     range: ?Range = null,
     initial: ?[]const u8 = null,
     charset: ?[]const u8 = null,
-    /// What no column value expresses: a rule over this column and others.
     check: ?r.Expr = null,
     read_by: ReadBy = .recipient,
     engines: Engines = .all,
@@ -123,7 +117,6 @@ pub fn references(comptime column: []const u8, comptime table: []const u8, compt
 }
 
 const provider_column: Column = .{ .name = "provider", .type = .{ .text = .{ .min = 1, .max = 16 } }, .check = r.all(&.{ r.call(.initial, &.{ r.field("provider"), r.literal("a-z") }), r.call(.charset, &.{ r.field("provider"), r.literal("a-z0-9_-") }) }) };
-/// The wire grammar a revision's bags were written by (codec_abi.Dialect's codecs); each revision freezes its own.
 const codec_column: Column = .{ .name = "codec", .type = .{ .text = .{ .min = 3, .max = 40 } } };
 const codec_options_column: Column = .{ .name = "codec_options", .type = .{ .bytes = .{ .min = 1, .max = 512 } }, .nullable = true };
 const tool_set_column: Column = .{ .name = "tool_set_id", .type = .int, .range = .{ .min = 1 } };
@@ -141,7 +134,6 @@ const meta_keys = blk: {
 };
 pub const content_chunk_bytes = 128 * 1024;
 
-/// Every rule value below is built by comptime calls, so the table asks for the budget they need.
 pub const tables = blk: {
     @setEvalBranchQuota(200_000);
     break :blk [_]Table{
@@ -213,7 +205,6 @@ pub const tables = blk: {
                     .type = .{ .text = .{ .min = 0, .max = tool_defs.max_server_bytes } },
                     .check = r.all(&.{ r.call(.charset, &.{ r.field("server"), r.literal("A-Za-z0-9_-") }), r.any(&.{ r.all(&.{ r.compare(.eq, r.field("owner"), r.literal("mcp")), r.compare(.gt, r.call(.octets, &.{r.field("server")}), r.literal(0)) }), r.all(&.{ r.compare(.ne, r.field("owner"), r.literal("mcp")), r.compare(.eq, r.call(.octets, &.{r.field("server")}), r.literal(0)) }) }) }),
                 },
-                // App policy: the zero policy ('' and 0) on every other owner, so their rows and digests are unchanged.
                 .{
                     .name = "replay",
                     .type = .{ .text = .{ .min = 0, .max = 6 } },
@@ -361,7 +352,6 @@ pub const tables = blk: {
                 .{ .name = "revision", .type = .int, .range = .{ .min = 0 } },
                 .{ .name = "created", .type = .flag },
                 .{ .name = "command_seq", .type = .int, .range = .{ .min = 1 } },
-                // Bits of required_settings.Setting: set exactly with a missing_settings rejection.
                 .{ .name = "missing_settings", .type = .int, .nullable = true, .check = r.any(&.{ r.all(&.{ r.isNull(r.field("missing_settings")), r.compare(.ne, r.field("code"), r.literal("missing_settings")) }), r.all(&.{ r.isNotNull(r.field("missing_settings")), r.compare(.eq, r.field("code"), r.literal("missing_settings")), r.between(r.field("missing_settings"), r.literal(1), r.literal(7)) }) }) },
             },
             .primary_key = &.{"command_seq"},
@@ -771,8 +761,6 @@ pub const tables = blk: {
             },
             .without_rowid = true,
         },
-        // One string a hosted call named, in provider order: a search's query, each of its `queries`, or the url of an open or find.
-        // The strings are public content; the line a reader shows is derived from them and never stored.
         .{
             .name = "hosted_target",
             .columns = &.{
@@ -871,9 +859,6 @@ pub const tables = blk: {
                 .{ .name = "background_content_id", .type = .int, .nullable = true, .sqlite_added = true, .holds = .value },
                 .{ .name = "background_position", .type = .int, .nullable = true, .check = r.any(&.{ r.group(r.all(&.{ r.isNull(r.field("background_content_id")), r.isNull(r.field("background_position")) })), r.group(r.all(&.{ r.isNotNull(r.field("background_content_id")), r.isNotNull(r.field("background_position")), r.compare(.gt, r.field("background_position"), r.literal(0)), r.any(&.{ r.isNull(r.field("acceptance_position")), r.compare(.lt, r.field("background_position"), r.field("acceptance_position")) }) })) }), .sqlite_added = true },
                 .{ .name = "background_at", .type = .int, .nullable = true, .check = r.any(&.{ r.group(r.all(&.{ r.isNull(r.field("background_position")), r.isNull(r.field("background_at")) })), r.group(r.all(&.{ r.isNotNull(r.field("background_position")), r.isNotNull(r.field("background_at")), r.compare(.gt, r.field("background_at"), r.literal(0)) })) }), .sqlite_added = true },
-                // What a tool said about itself when it resolved the call: the words of its row around one Session it
-                // names (NULL: the row keeps its call line), where in the words that Session belongs, and whether the
-                // call handed work on (1) or just finished (0). No foreign key: the line is a record of what the call said.
                 .{ .name = "outcome_text", .type = .{ .text = .{ .min = 0, .max = 200 } }, .nullable = true, .sqlite_added = true },
                 .{ .name = "outcome_link_at", .type = .int, .nullable = true, .sqlite_added = true, .range = .{ .min = 0 } },
                 .{ .name = "outcome_link_session", .type = .{ .text = .{ .min = 1, .max = 128 } }, .nullable = true, .sqlite_added = true },

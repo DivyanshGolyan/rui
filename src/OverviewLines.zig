@@ -102,7 +102,6 @@ test "overview header draws no counts view name or Host-stopped band" {
 }
 
 pub const Settings = struct {
-    /// What the screen decides before each draw.
     pub const Props = struct {
         selected: bool = false,
         memory: ?overview_view.Memory = null,
@@ -128,7 +127,6 @@ pub const Settings = struct {
         return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
     }
 
-    /// Runs the semantic Settings action selected by the screen focus owner.
     pub fn activate(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
         const self: *Settings = @ptrCast(@alignCast(raw));
         try self.on_click(self.userdata, ctx, .settings);
@@ -300,17 +298,14 @@ test "SUI-195 the settings line uses the inputs it was last given, all of them a
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 2 }, .cell_size = .{} };
     const caps: overview_view.Caps = .{ .depth = .direct };
 
-    // Memory shows on the second line, and the selection turns the first row's ground to the selection's.
     settings.present(.{ .selected = true, .caps = caps, .memory = .{ .rui = 38 * overview_view.mib, .tools = 120 * overview_view.mib } });
     var frame = try settings.widget().draw(draw_ctx);
     try std.testing.expect(std.mem.indexOf(u8, try cells(arena.allocator(), frame, 1), "38 MB") != null);
     const selected_style = frame.readCell(5, 1).style;
-    // Presenting again with nothing replaces every input: the memory and the selection are gone.
     settings.present(.{ .caps = caps });
     frame = try settings.widget().draw(draw_ctx);
     try std.testing.expect(std.mem.indexOf(u8, try cells(arena.allocator(), frame, 1), "MB") == null);
     try std.testing.expect(!std.meta.eql(selected_style, frame.readCell(5, 1).style));
-    // An available update is offered, and presenting without it withdraws the offer.
     settings.present(.{ .caps = caps, .available = .{ .schema = 77, .patch = 0 } });
     frame = try settings.widget().draw(draw_ctx);
     try std.testing.expect(settings.update_target != null);

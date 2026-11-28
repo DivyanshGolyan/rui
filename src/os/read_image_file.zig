@@ -1,7 +1,3 @@
-//! Acquire a regular image source. Linux pins the inode before opening for I/O.
-//! macOS rejects special paths before opening and checks the opened handle;
-//! a device swapped into the path between stat and open can still be opened,
-//! but its handle is rejected before any read.
 const std = @import("std");
 
 const builtin = @import("builtin");
@@ -11,8 +7,6 @@ pub const available = switch (builtin.os.tag) {
     else => false,
 };
 
-/// Return an owned regular-file handle resolved relative to the frozen Workspace
-/// or directly by absolute path. Unsupported platforms acquire no handles.
 pub fn open(io: std.Io, workspace: []const u8, path: []const u8) !std.Io.File {
     if (!available) return error.SafeImageReadUnsupported;
     var directory: ?std.Io.Dir = null;
@@ -42,10 +36,6 @@ fn openLinux(io: std.Io, parent: std.Io.Dir, path: []const u8) !std.Io.File {
     return source;
 }
 
-/// The path check rejects existing special files without opening them. The
-/// handle check rejects a replacement before reading; NONBLOCK prevents a
-/// substituted FIFO from waiting for a writer. Device-open side effects during
-/// the stat/open race remain possible on this portable path.
 fn openPortable(io: std.Io, parent: std.Io.Dir, path: []const u8) !std.Io.File {
     if ((try parent.statFile(io, path, .{})).kind != .file) return error.ImageNotRegular;
     const source: std.Io.File = .{ .handle = try std.posix.openat(parent.handle, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0), .flags = .{ .nonblocking = true } };
@@ -82,8 +72,6 @@ test "read_image regular acquisition rejects directories missing files and devic
     const address = try fixture.address("image.sock", &buffer);
     var listener = try address.listen(std.testing.io, .{});
     defer listener.deinit(std.testing.io);
-    // Removing the pinned-kind check makes the Linux procfs reopen fail
-    // instead of rejecting the socket at this assertion.
     try std.testing.expectError(error.ImageNotRegular, open(std.testing.io, fixture.root[0..fixture.root_len], "image.sock"));
 }
 
@@ -131,8 +119,6 @@ test "read_image portable acquisition rejects special and missing paths before o
     const address = try fixture.address("image.sock", &buffer);
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
-    // A socket cannot be opened as a file. Without the pre-open kind check,
-    // openat fails instead of reporting ImageNotRegular at this assertion.
     try std.testing.expectError(error.ImageNotRegular, openPortable(io, fixture.dir, "image.sock"));
 }
 

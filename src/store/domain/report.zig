@@ -217,10 +217,6 @@ pub fn archiveState(a: *ReadAccess, session: []const u8) !session_archive.State 
     return archiveStateFromIntent(row);
 }
 
-/// The first Message admission of the Session row `session` (joined onto `FROM session`): the earlier of the
-/// first turn's first admission (`first_bound`) and the earliest pending admission with no turn
-/// (`first_unbound`), chosen as `first_pick`. Each candidate is one indexed keyed read per row, and the pick is
-/// one join on that row, so a column of the first Message reads its admission once per row.
 pub const first_admission_join = " LEFT JOIN message_admission first_bound ON first_bound.admission_id=" ++
     "(SELECT t.first_admission_id FROM turn t @index(turn_session_latest) WHERE t.session_ref=session.session_ref ORDER BY t.turn_id LIMIT 1)" ++
     " LEFT JOIN message_admission first_unbound ON first_unbound.admission_id=" ++
@@ -229,13 +225,8 @@ pub const first_admission_join = " LEFT JOIN message_admission first_bound ON fi
     " LEFT JOIN message_admission first_pick ON first_pick.admission_id=(CASE WHEN first_unbound.admission_id IS NULL " ++
     "OR (first_bound.admission_id IS NOT NULL AND first_bound.admission_id<=first_unbound.admission_id) " ++
     "THEN first_bound.admission_id ELSE first_unbound.admission_id END) AND first_pick.session_ref=session.session_ref";
-/// The admission column of `first_admission_join`: the Session's first Message, or NULL when it has none.
 pub const first_admission_column = "first_pick.admission_id";
-/// The projection of the first Message through `first_admission_join`'s `first_pick`, for a statement whose row is
-/// the Session. The content join is LEFT, so a Session with no first Message keeps its row with NULL columns.
-/// The first Message's position and admission, for a row that also names the Message's sender and time.
 pub const first_pick_position_columns = "first_pick.admission_id AS first_admission,first_pick.admission_position AS first_position";
-/// The first Message's content metadata, read through `first_pick_content_join`.
 pub const first_pick_content_columns = "first_content.byte_length AS first_length,first_content.digest AS first_digest," ++
     "first_content.private AS first_private,first_content.form AS first_form";
 pub const first_pick_columns = first_pick_position_columns ++ ",first_pick.admitted_at AS first_admitted_at," ++
@@ -263,8 +254,6 @@ pub const FirstCandidates = struct {
     }
 };
 
-/// The newest person Message's admission time of the Session `session` names (a bound parameter or an outer column),
-/// so a page statement correlates it on each row's Session rather than on a parameter bound once.
 pub fn personMessageSql(comptime session: []const u8) []const u8 {
     return "SELECT admitted_at FROM message_admission @index(message_admission_person) " ++
         "WHERE session_ref=" ++ session ++ " AND " ++ sourced_input.personSql("message_admission") ++ " ORDER BY admission_position DESC LIMIT 1";
@@ -517,28 +506,20 @@ comptime {
     if (Quota.max_bytes > store_schema.content_chunk_bytes) @compileError("a quota diagnostic is more than one content chunk");
 }
 
-/// The latest Turn's FROM and WHERE for the Session ref `session`: WorkLatest and work_rows' latest probe render it.
 fn latestTurnFromSql(comptime session: []const u8) []const u8 {
     return "FROM turn t @index(turn_session_latest) JOIN model_operation o ON o.operation_id=t.operation_id " ++
         "WHERE t.session_ref=" ++ session ++ " ORDER BY t.turn_id DESC LIMIT 1";
 }
-
-// The stage rules, each spelled once. The staged statements render them and so do the work_rows probes, so the two
-// reads cannot disagree on what an Action, a result, a Message or a stop is.
 
 const unresolved_action = "a.resolution_code IS NULL";
 const awaiting_action = unresolved_action ++ " AND a.authorized=0";
 const running_action = unresolved_action ++ " AND a.attempt_ordinal=1";
 const decided_action = unresolved_action ++ " AND r.permission_mode=0";
 
-/// One scalar aggregate over the Actions of `operation` that satisfy `predicate`. The predicate may name `r`, the
-/// Action's session_revision, only when the caller's statement joins it.
 fn actionProbeSql(comptime select: []const u8, comptime operation: []const u8, comptime predicate: []const u8) []const u8 {
     return "(SELECT " ++ select ++ " FROM action_operation a WHERE a.parent_operation_id=" ++ operation ++ " AND " ++ predicate ++ ")";
 }
 
-/// One result branch of a Session's Operation: the foreground results, or the background ones. The latest Resolution
-/// is the highest acceptance position across the two branches, and positions are unique per Session.
 fn resultBranchSql(comptime columns: []const u8, comptime session: []const u8, comptime operation: []const u8, comptime background: bool) []const u8 {
     return if (background)
         "SELECT " ++ columns ++ " FROM action_operation @index(action_operation_background_results) WHERE session_ref=" ++ session ++
@@ -548,19 +529,10 @@ fn resultBranchSql(comptime columns: []const u8, comptime session: []const u8, c
             " AND parent_operation_id=" ++ operation ++ " AND acceptance_position IS NOT NULL AND background_position IS NULL";
 }
 
-/// The newest result of one branch, as a probe's one row.
 fn resultLatestSql(comptime columns: []const u8, comptime session: []const u8, comptime operation: []const u8, comptime background: bool) []const u8 {
     return resultBranchSql(columns, session, operation, background) ++ " ORDER BY acceptance_position DESC LIMIT 1";
 }
 
-/// The Session's newest Resolution for `operation`'s Actions, as one scalar: the background head when it is newer than
-/// the foreground head, else the foreground head. Positions are unique per Session, so one branch holds the newest.
-/// The background probe is bounded below by the foreground head's position, so it alone decides between the branches:
-/// one probe per branch reads resolved_at, plus the foreground position the bound needs. The foreground probes walk
-/// action_operation_session_results in acceptance order; action_operation_background_results is in background order, so
-/// the one background probe sorts its Operation's background results. A result has a resolved_at (an accepted Action is
-/// resolved), so a NULL from the background probe means no newer background result. WorkActions and the work_rows render
-/// it, so both name the latest Resolution the same way.
 fn latestResolutionAtSql(comptime session: []const u8, comptime operation: []const u8) []const u8 {
     const foreground_position = "(" ++ resultLatestSql("acceptance_position", session, operation, false) ++ ")";
     const newer_background = resultBranchSql("resolved_at", session, operation, true) ++
@@ -568,29 +540,23 @@ fn latestResolutionAtSql(comptime session: []const u8, comptime operation: []con
     return "coalesce((" ++ newer_background ++ "),(" ++ resultLatestSql("resolved_at", session, operation, false) ++ "))";
 }
 
-/// The decided Action's session_revision join: the revision its permission_revision names. WorkActions and the work_rows
-/// render it, as a LEFT JOIN and a JOIN, so one owner spells the join.
 const session_revision_of_action = "session_revision r ON r.session_ref=a.session_ref AND r.revision=a.permission_revision";
 
-/// The oldest Action running on `operation`, joined to its call. The staged WorkOldest and the work_rows probe render it.
 fn oldestRunningSql(comptime columns: []const u8, comptime joins: []const u8, comptime operation: []const u8) []const u8 {
     return "SELECT " ++ columns ++ " FROM action_operation a JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++ joins ++
         "WHERE a.parent_operation_id=" ++ operation ++ " AND " ++ running_action ++ " ORDER BY a.attempt_at,a.action_id LIMIT 1";
 }
 
-/// The oldest Message of `session` not yet in a Turn and admitted after `cutoff`.
 fn pendingAfterSql(comptime columns: []const u8, comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
     return "SELECT " ++ columns ++ " FROM message_admission @index(message_admission_session_pending) WHERE session_ref=" ++ session ++
         " AND turn_id IS NULL AND admission_id>" ++ cutoff ++ " ORDER BY admission_id LIMIT 1";
 }
 
-/// The newest Message of `session` not yet in a Turn and admitted at or before `cutoff`: the excluded one.
 fn excludedByCutoffSql(comptime columns: []const u8, comptime session: []const u8, comptime cutoff: []const u8) []const u8 {
     return "SELECT " ++ columns ++ " FROM message_admission @index(message_admission_session_pending) WHERE session_ref=" ++ session ++
         " AND turn_id IS NULL AND admission_id<=" ++ cutoff ++ " ORDER BY admission_id DESC LIMIT 1";
 }
 
-/// The stop that selects the Session's Messages from `admission` on: the first by cutoff, then position.
 fn stopAfterSql(comptime columns: []const u8, comptime session: []const u8, comptime admission: []const u8) []const u8 {
     return "SELECT " ++ columns ++ " FROM session_stop @index(session_stop_exclusion) WHERE session_ref=" ++ session ++
         " AND admission_cutoff>=" ++ admission ++ " ORDER BY admission_cutoff,position LIMIT 1";
@@ -598,8 +564,6 @@ fn stopAfterSql(comptime columns: []const u8, comptime session: []const u8, comp
 
 const work_latest = WorkLatest(struct { session: []const u8 }, "?1");
 
-/// The latest-Turn select list over the Turn alias `turn` and its Operation alias `operation`, for the Session ref
-/// `session`. WorkLatest and the one-statement work_rows render it, so both reads share one set of columns.
 fn latestColumnsSql(comptime turn: []const u8, comptime operation: []const u8, comptime session: []const u8) []const u8 {
     const t = turn ++ ".";
     const o = operation ++ ".";
@@ -645,8 +609,6 @@ const WorkLatestRow = struct {
     stopped_at: ?rsql.Positive,
 };
 
-/// The oldest approval awaiting a decision on `session`'s Session row, or NULL. Its Turn may have ended, when the
-/// action is background. Read by WorkRead's first_action and by the list's settings row, so one rule answers both.
 pub fn firstApprovalSql(comptime session: []const u8) []const u8 {
     return "SELECT approval.action_id FROM action_operation approval " ++
         "JOIN model_operation source_operation ON source_operation.operation_id=approval.parent_operation_id " ++
@@ -773,16 +735,10 @@ const work_stop = rsql.Read(.{
     .cardinality = .each,
 });
 
-// The one-statement work read: one row per Session, every staged stage's columns as keyed probes on the Session ref.
-// Each stage's slice of the row is decoded by WorkRead.decode through the staged keep and step. The action probes
-// are gated on the live Operation `L`, so an ended or missing Turn reads no action rows.
 const work_session_ref = "work_session.session_ref";
 const work_live_operation = "(CASE WHEN work_turn.outcome_code IS NULL THEN work_turn.operation_id END)";
-// The Session's stop cutoff, 0 with no stop. The stop cutoff owner is command.sessionStopCutoffSql.
 const work_cutoff = "coalesce((" ++ command_domain.sessionStopCutoffSql(work_session_ref) ++ "),0)";
 
-/// The work select list over the outer Session alias `work_session` and the keyed joins in work_joins. work_rows and the
-/// Session list's creator-subtree read render it, so one owner spells a Session's work columns.
 pub const work_columns = latestColumnsSql("work_turn", "work_operation", work_session_ref) ++ "," ++
     "(" ++ firstApprovalSql(work_session_ref) ++ ") AS first_action," ++
     actionProbeSql("count(*)", work_live_operation, "a.action_id IS NOT NULL") ++ " AS actions_total," ++
@@ -801,7 +757,6 @@ pub const work_columns = latestColumnsSql("work_turn", "work_operation", work_se
     "work_stop.command_key IS NOT NULL AS stop_found,work_stop.position AS stop_position,work_stop.stopped_at AS stop_at," ++
     "work_session.obligation_since AS owed_since";
 
-/// The keyed joins work_columns reads, after `FROM session work_session` or a join that names `work_session`.
 pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.turn_id " ++ latestTurnFromSql(work_session_ref) ++ ") " ++
     "LEFT JOIN model_operation work_operation ON work_operation.operation_id=work_turn.operation_id " ++
     "LEFT JOIN action_operation work_running ON work_running.action_id=(" ++ oldestRunningSql("a.action_id", "", work_live_operation) ++ ") " ++
@@ -812,13 +767,9 @@ pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.
     "LEFT JOIN message_admission work_excluded ON work_excluded.admission_id=(" ++ excludedByCutoffSql("admission_id", work_session_ref, work_cutoff) ++ ") " ++
     "LEFT JOIN session_stop work_stop ON work_stop.command_key=(" ++ stopAfterSql("command_key", work_session_ref, "work_excluded.admission_id") ++ ") ";
 
-/// The statement source, with no `@index` marks (the plan tests render it).
 pub const work_rows_source = "SELECT work_session.session_ref AS work_ref," ++ work_columns ++ " FROM session work_session " ++ work_joins ++
     "WHERE work_session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8)";
 
-/// Up to a page of Sessions' work, every stage at once: one row per Session found, in no promised order, each carrying
-/// its own ref. Unused slots are empty and match no Session. WorkRows queues it and matches each row to its Session
-/// through page_slots; a single Session binds one slot.
 pub const work_rows = rsql.Read(.{
     .sql = page_slots.statement(work_rows_source),
     .Args = page_slots.Args,
@@ -826,15 +777,11 @@ pub const work_rows = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// The work of up to a page of Sessions in one work_rows statement. Each row decodes into `decoded` (it is over 1 KiB)
-/// and is replayed at once into the WorkRead of the slot its Session ref names; page_slots refuses an unknown, second
-/// or missing row. `reads` is borrowed from queue until the statement's round runs.
 pub const WorkRows = struct {
     decoded: work_rows.Row = undefined,
     reads: []WorkRead = &.{},
     slots: page_slots.PageSlots(error{ CorruptStore, ActionReadFailed }) = .{},
 
-    /// Queues the work of `reads`, each a fresh WorkRead of its Session ref. An empty `reads` queues nothing.
     pub fn queue(rows: *WorkRows, a: *ReadAccess, reads: []WorkRead) error{CorruptStore}!void {
         rows.reads = reads;
         try rows.slots.bind("session", reads);
@@ -900,8 +847,6 @@ pub const WorkRow = struct {
     owed_since: ?u64,
 };
 
-/// `Head`'s fields followed by WorkRow's fields in order: the row of a statement that selects its own columns, then
-/// work_columns. rsql's column-order check ties the field order to the select list.
 pub fn WithWork(comptime Head: type) type {
     const head = @typeInfo(Head).@"struct";
     const work = @typeInfo(WorkRow).@"struct";
@@ -920,7 +865,6 @@ pub fn WithWork(comptime Head: type) type {
     return @Struct(.auto, null, &names, &types, &attrs);
 }
 
-// WithWork of no head is WorkRow, field for field and in order.
 comptime {
     const made = @typeInfo(WithWork(struct {})).@"struct";
     const work = @typeInfo(WorkRow).@"struct";
@@ -930,8 +874,6 @@ comptime {
     }
 }
 
-/// Asserts at compile time that `Row` carries every WorkRow field at WorkRow's type, so WorkRead.decode reads a
-/// WithWork row exactly as it reads a WorkRow.
 fn checkWorkFields(comptime Row: type) void {
     const work = @typeInfo(WorkRow).@"struct";
     for (work.field_names, work.field_types) |name, Field| {
@@ -1148,10 +1090,6 @@ pub const WorkRead = struct {
         return session_work.derive(inputs);
     }
 
-    /// The one writer of `first_action`: the oldest approval awaiting a decision on the Session. The approval read
-    /// (the cutoff stage, once a Turn is read) and the actions aggregate carry the same column, so both call this.
-    /// The cutoff stage's approval gate, the one rule for when that stage reads or takes first_action: no ahead counts
-    /// and a latest Turn. queue reads the approval under it, advance and decode take it under it.
     fn cutoffApprovalDue(w: *const WorkRead) bool {
         return w.ahead == null and w.inputs.latest != null;
     }
@@ -1160,11 +1098,6 @@ pub const WorkRead = struct {
         w.inputs.first_action = optional(first);
     }
 
-    /// Replays the staged read over one row that carries the work columns: a `work_rows` row or any WithWork row. Each
-    /// stage keeps the slice of the row its own statement would have returned, through the same keep and step, so the
-    /// transitions and refusals are the staged machine's. A missing row is the caller's refusal. The actions and owed
-    /// "no row" refusals cannot occur: their aggregate or scalar always returns a row, so the decoder has no branch for
-    /// them.
     pub fn decode(w: *WorkRead, row: anytype) error{ CorruptStore, ActionReadFailed }!void {
         comptime checkWorkFields(@TypeOf(row.*));
         std.debug.assert(w.stage == .latest and w.ahead == null);
@@ -1188,8 +1121,6 @@ pub const WorkRead = struct {
         }
     }
 
-    /// countRow's effect for one row the decoder built: a build refusal becomes the stage's failure, and a keep
-    /// refusal is countRow's own.
     fn feed(w: *WorkRead, count: *reads_domain.RowCount, built: anytype) void {
         const stage_row = built catch |err| {
             count.rows += 1;
@@ -1272,8 +1203,6 @@ pub const WorkRead = struct {
 
 const optional = rsql.Positive.optional;
 
-/// A stage-gated work column, which WorkRow carries as a plain integer: the stage that reads it converts it here, so
-/// a damaged value in a stage the staged read never reaches is not refused. Zero is refused as rsql refuses it.
 fn optionalPositive(value: ?u64) error{CorruptStore}!?rsql.Positive {
     const present = value orelse return null;
     if (present == 0 or present > std.math.maxInt(i64)) return error.CorruptStore;
@@ -1621,7 +1550,6 @@ fn failedOnFirst(a: *const ReadAccess, comptime L: type) bool {
     return if (@hasDecl(L, "FirstRead")) a.failedOn(L.FirstRead) else false;
 }
 
-/// The Full projection of a stored Message or Action value: text to inline, or parts with their owner.
 fn stored(id: rsql.Positive, metadata: content_domain.content_metadata.Row, owner: ?content_value.Owner) error{CorruptStore}!session_report.Stored {
     return switch (try content_parts.publicValue(&metadata, owner)) {
         .text => |reference| .{ .text = .{ .id = id.get(), .length = reference.length, .digest = reference.digest } },
@@ -1998,7 +1926,6 @@ pub const Conversation = struct {
                 .source_catalog_position = optional(row.source_catalog_position),
                 .source_skill_position = optional(row.source_skill_position),
                 .source_operation = optional(row.source_operation_id),
-                // Only a Message entry has an owner; any other entry holding parts fences.
                 .content = try content_parts.publicValue(&.{ .byte_length = row.content_length, .digest = row.content_digest, .private = false, .form = row.content_form }, if (row.entry_kind == 1) .{ .message = (row.source_admission_id orelse return error.CorruptStore).get() } else null),
             },
         };
@@ -2077,8 +2004,6 @@ const Operations = struct {
     pub const S = full_operations;
     pub const failed = error.OperationReadFailed;
     pub const list = session_report.FullList.model_operations;
-    // Keep names with each retained row until resolution content can stream after the query.
-    // Two retained rows and the decode row fit the Store's existing report scratch.
     pub const kept_rows = 2;
     pub const State = struct { names: [tool_name.max_offered_tools][]const u8 = undefined };
 

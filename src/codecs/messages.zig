@@ -1,37 +1,3 @@
-//! The `anthropic-messages/1` codec: Anthropic's Messages API, streamed.
-//!
-//! A functional core: imports only std, codec_abi and codecs/json.zig, and names
-//! no model and no provider. It is served by codecs.zig, but no provider pins it yet.
-//! `compacts` is false for it: this wire has no provider compaction, so a compaction
-//! Operation is never admitted to it (see docs/contracts/model-io.md).
-//!
-//! Stream interpretation has two steps, using Unit 1's `normalize` hook:
-//!   normalize:      raw SSE events -> fragments that assemble whole events. A
-//!                   content block arrives as many deltas; its fragments build one
-//!                   block object, and `content_block_stop` makes it one whole event.
-//!                   `message_stop` is one whole `rui.completed` event built from
-//!                   the Stream. `error` is one whole event copied verbatim. A
-//!                   violation is one whole `rui.invalid` event. Either one that
-//!                   arrives inside an open block discards that block first (the
-//!                   normalized `discard`), so it is classified as it is between
-//!                   blocks. `message_start`, `message_delta`, `ping` and unknown
-//!                   types add nothing.
-//!   interpretEvent: reads only whole events and answers the grammar. An open block
-//!                   at the end of the stream is the codec's `finish` to name.
-//!
-//! Document shapes assembled by normalize. Concatenating the escaped bodies of
-//! JSON strings yields the escaped body of the concatenated string, so every
-//! assembled string is a sequence of spans with no decoding:
-//!   {"type":"thinking","thinking":"<Σ thinking_delta>","signature":"<Σ signature_delta>"}
-//!   {"type":"redacted_thinking","data":"…"}            (copied whole from content_block_start)
-//!   {"type":"text","text":"<Σ text_delta>"}
-//!   {"type":"tool_use","id":"…","name":"…","input_json":"<Σ partial_json>"}
-//!   {"type":"rui.completed","id":"…","model":"…","stop_reason":"…"[,"refusal":{…}],"usage":{…}}
-//!   {"type":"rui.invalid","reason":"<Reason tag>"}
-//!
-//! `input_json` is a JSON string whose decoded value is the arguments' JSON text,
-//! exactly what Responses stores for `arguments`: one neutral form for both families.
-
 const std = @import("std");
 const codec_abi = @import("../codec_abi.zig");
 const json = @import("json.zig");
@@ -43,15 +9,10 @@ pub const dialect: codec_abi.Dialect = .anthropic_messages;
 
 pub const manifest: codec_abi.Manifest = .{
     .observe = .{
-        // Anthropic's correlation header. No served-model header (the served
-        // model is `message.model` in `message_start`) and no turn routing.
         .request_id = "request-id",
     },
 };
 
-/// Protocol headers only. The credential header is not the codec's: it is
-/// `Authorization: Bearer` on a gateway and `x-api-key` on
-/// Anthropic's own API, a fact of the connection (#1862, connection_needs.zig).
 pub const RequestHeader = enum(u8) { accept, @"anthropic-version" };
 
 pub fn requestHeaders(settings: *const codec_abi.Settings, out: *codec_abi.Headers) void {
@@ -61,14 +22,11 @@ pub fn requestHeaders(settings: *const codec_abi.Settings, out: *codec_abi.Heade
     out.add(RequestHeader.@"anthropic-version", "2023-06-01");
 }
 
-/// Bounds of the copies a Stream keeps. A longer value is a provider fault, not truncated.
 const max_id_bytes = 128;
 const max_category_bytes = 128;
 const max_explanation_bytes = 512;
-/// Room for the whole `rui.completed` event, rendered in the Stream.
 const max_completed_bytes = 1536;
 
-/// A bounded copy of escaped JSON string contents.
 fn Buffer(comptime capacity_bytes: usize) type {
     return struct {
         const capacity = capacity_bytes;
@@ -91,13 +49,11 @@ pub const Stop = enum(u8) { none, end_turn, tool_use, refusal, max_tokens, model
 pub const Stream = struct {
     operation: codec_abi.Operation,
     phase: enum(u8) { before_start, started, in_block, between_blocks, stopping, stopped } = .before_start,
-    /// Bytes appended since the last whole event: the offsets a whole block's ranges use.
     document: u64 = 0,
     next_index: u64 = 0,
     block: enum(u8) { none, text, thinking, redacted, tool_use } = .none,
     block_index: u64 = 0,
     signature: bool = false,
-    /// Bytes of the open tool_use's `input_json` body so far.
     arguments: u64 = 0,
     id: Buffer(max_id_bytes) = .{},
     model: Buffer(codec_abi.max_model_bytes) = .{},
@@ -106,7 +62,6 @@ pub const Stream = struct {
     cache_read: ?u64 = null,
     output: ?u64 = null,
     stop: Stop = .none,
-    /// A refusal's `stop_details`: category and explanation, each null when the provider sent null.
     details: struct {
         category: ?Buffer(max_category_bytes) = null,
         explanation: ?Buffer(max_explanation_bytes) = null,
@@ -117,12 +72,10 @@ pub const Stream = struct {
 };
 
 pub fn begin(operation: codec_abi.Operation) Stream {
-    // A compaction Operation never reaches this codec (`compacts` is false).
     std.debug.assert(operation == .assistant_response);
     return .{ .operation = operation };
 }
 
-/// The reason a stream that ends without a whole completion names, or null when it stopped.
 pub fn finish(stream: *const Stream) ?Reason {
     return switch (stream.phase) {
         .stopped => null,
@@ -131,16 +84,12 @@ pub fn finish(stream: *const Stream) ?Reason {
     };
 }
 
-/// This wire has no provider compaction: `compaction_trigger` declines and no Operation is compaction.
 pub const compacts = false;
 
-/// This wire declares no tools for a compaction request: `declare_open` declines.
 pub fn declaresTools() bool {
     return false;
 }
 
-/// Effort is written on each request as top-level `output_config`, not as a history item, so no
-/// effort change is ever refused as an item; an invalid effort fails the request like any other 400.
 pub fn effortChangeRefused(scratch: *const ClassifyScratch, status: u16, body: []const u8) bool {
     _ = scratch;
     _ = status;
@@ -148,43 +97,26 @@ pub fn effortChangeRefused(scratch: *const ClassifyScratch, status: u16, body: [
     return false;
 }
 
-// ---------------------------------------------------------------------------
-// Request encoding
-// ---------------------------------------------------------------------------
-
-/// Resumable state at every history-element boundary (the history memo's carry).
-/// The Messages wire groups blocks into alternating role messages, so the carry is
-/// "which role message is open and what separator comes next". A memo copy ends
-/// inside an open message; the next request resumes there and appends, byte-identical
-/// to a rebuild. Closing the open message "depends on being last" and happens at
-/// `tools_start`, after `history_end`.
 pub const Carry = struct {
     messages: enum(u8) { unopened, first, comma } = .unopened,
     open: Open = .none,
-    /// Whether the open message's content array already holds a block.
     block: enum(u8) { first, comma } = .first,
-    /// Whether the tools array is open: `tools_start` closes the messages, then `tool` items open it.
     tools_open: bool = false,
-    /// Inside an image group, whether a part was written, so the next one needs a comma.
-    /// An image group spans several elements, so this is carry, not a fact of one element.
     part_comma: bool = false,
 };
 
 const Open = enum(u8) { none, user, assistant };
 
 pub fn initial(starting_effort: ?codec_abi.Effort) Carry {
-    _ = starting_effort; // effort is top-level per request on this wire
+    _ = starting_effort;
     return .{};
 }
 
 pub const Encoder = struct {
     carry: Carry,
-    /// The current Operation's effort, from the last `operation` or `effort_update`
-    /// item. It is not carry: it is a fact of this request, not of the span.
     effort: ?codec_abi.Effort = null,
     effort_seen: bool = false,
     item: enum(u8) { none, reasoning, message, call } = .none,
-    /// Inside an output item: whether a block was written (message) or a member (reasoning).
     member: bool = false,
     digits: [10]u8 = undefined,
 
@@ -192,7 +124,6 @@ pub const Encoder = struct {
         out.len = 0;
         switch (header.item) {
             .settings => |*settings| {
-                // The Messages wire requires max_tokens; an unset limit cannot be sent.
                 if (settings.output_limit == 0) return error.Declined;
                 out.literal("{\"model\":\"");
                 out.content(0, .json_string_v1);
@@ -202,14 +133,12 @@ pub const Encoder = struct {
                 out.literal(",\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\"}");
             },
             .message => |author| {
-                // The Session's instructions arrive before history_start: they are the top-level system prompt.
                 if (author == .instruction and self.carry.messages == .unopened) {
                     out.literal(",\"system\":\"");
                     out.content(0, .json_string_v1);
                     out.literal("\"");
                     return;
                 }
-                // Mid-history instructions are user text: mid-conversation `role:"system"` messages are refused by some models.
                 self.ensure(.user, out);
                 out.literal("{\"type\":\"text\",\"text\":\"");
                 if (header.has(1)) {
@@ -222,13 +151,11 @@ pub const Encoder = struct {
             .output_open => |output| {
                 self.member = false;
                 switch (output.kind) {
-                    // A thinking or redacted block: `type` lives in the bag and is written at close.
                     .reasoning => {
                         self.ensure(.assistant, out);
                         out.literal("{");
                         self.item = .reasoning;
                     },
-                    // A message's block opens at its first part, so an empty message writes nothing.
                     .message => self.item = .message,
                     .function_call => {
                         self.ensure(.assistant, out);
@@ -240,7 +167,6 @@ pub const Encoder = struct {
                         out.content(2, .verbatim);
                         self.item = .call;
                     },
-                    // Neither is produced by this family, and replay omits them across families.
                     .compaction, .web_search_call => return error.Declined,
                 }
             },
@@ -254,7 +180,7 @@ pub const Encoder = struct {
                 },
                 .message => {
                     if (part.kind != .output_text and part.kind != .refusal) return error.Declined;
-                    if (!header.has(0)) return error.Declined; // opaque parts never reach a foreign family
+                    if (!header.has(0)) return error.Declined;
                     if (self.member) {
                         out.literal("},{\"type\":\"text\",\"text\":\"");
                     } else {
@@ -269,8 +195,6 @@ pub const Encoder = struct {
             },
             .output_close => {
                 switch (self.item) {
-                    // thinking: `"thinking":…` then the bag (`"type":"thinking","signature":…`);
-                    // redacted: the bag alone, which carries the whole block.
                     .reasoning => {
                         if (!self.member and !header.has(0)) return error.Declined;
                         if (header.has(0)) {
@@ -279,7 +203,6 @@ pub const Encoder = struct {
                         }
                         out.literal("}");
                     },
-                    // A message with no block wrote nothing, so closing it writes nothing.
                     .message => if (self.member) {
                         if (header.has(0)) {
                             out.literal(",");
@@ -308,8 +231,7 @@ pub const Encoder = struct {
                 out.literal("\"}");
             },
             .image_message_open => |author| {
-                _ = author; // both authors are user content on this wire
-                // ensure() already wrote the separator for the first part.
+                _ = author;
                 self.ensure(.user, out);
                 self.carry.part_comma = false;
             },
@@ -339,7 +261,6 @@ pub const Encoder = struct {
                 out.base64(0);
                 out.literal("\"}}");
             },
-            // Effort is top-level on this wire, so an effort change costs the cache, as on `openai-responses/3`.
             .operation => |effort| {
                 self.effort = effort;
                 self.effort_seen = true;
@@ -354,10 +275,8 @@ pub const Encoder = struct {
                 self.carry.messages = .first;
             },
             .history_end => {},
-            // No provider compaction on this wire (`compacts` is false).
             .compaction_trigger => return error.Declined,
             .tools_start => {
-                // The history needs a message; the open message closes here, then the array.
                 if (self.carry.messages != .comma) return error.Declined;
                 out.literal(if (self.carry.open != .none) "]}]" else "]");
                 self.carry.open = .none;
@@ -374,10 +293,8 @@ pub const Encoder = struct {
                 out.content(2, .verbatim);
                 out.literal("}");
             },
-            // Hosted web search is a connection fact; no Messages connection runs it.
             .web_search => return error.Declined,
             .text_format => {
-                // Decline before writing anything: a declined item must leave no partial output.
                 if (!self.effort_seen) return error.Declined;
                 if (self.carry.tools_open) {
                     out.literal("]");
@@ -402,11 +319,6 @@ pub const Encoder = struct {
         }
     }
 
-    /// Makes `role` the open message and writes the separator its next block needs.
-    /// Consecutive same-role elements (tool results then a user message, or a
-    /// reasoning item then a call) share one message, which also keeps all of one
-    /// response's tool results in one user message, as the wire requires, and a
-    /// thinking block ahead of its tool_use.
     fn ensure(self: *Encoder, role: Open, out: *codec_abi.Pieces) void {
         if (self.carry.open == role) {
             if (self.carry.block == .comma) out.literal(",");
@@ -428,7 +340,6 @@ pub const Encoder = struct {
         self.carry.block = .comma;
     }
 
-    /// Separates the parts of one image group (a user message's or a tool result's content).
     fn partSeparator(self: *Encoder, out: *codec_abi.Pieces) void {
         if (self.carry.part_comma) out.literal(",");
         self.carry.part_comma = true;
@@ -447,12 +358,6 @@ fn effortWithSchema(effort: codec_abi.Effort) []const u8 {
     };
 }
 
-// ---------------------------------------------------------------------------
-// Scanning one raw or whole event
-// ---------------------------------------------------------------------------
-
-/// A named position in an event: one object path, at most three keys deep. Raw
-/// stream events and whole events share the table; a path is matched only where it occurs.
 const Slot = enum {
     type,
     index,
@@ -552,28 +457,22 @@ fn pathOf(slot: Slot) []const []const u8 {
 const max_path = 3;
 const max_key_bytes = 32;
 
-/// What one slot's value was: how often it occurred, its shape and its place.
 const Member = struct {
     count: u8 = 0,
     kind: json.Kind = .literal,
     literal: ?json.Literal = null,
-    /// Where the value began (its opening byte).
     start: u64 = 0,
-    /// Strings: the escaped contents. Other values: the whole value.
     range: Range = .{ .start = 0, .length = 0 },
     digits: json.Digits = .plain,
     integer: ?u64 = null,
-    /// The decoded text of a string, kept when it is short enough.
     text: [json.max_text_bytes]u8 = undefined,
     text_len: ?u8 = null,
 
-    /// The decoded text of a string member, or null when it is not a short string.
     fn decoded(self: *const Member) ?[]const u8 {
         if (self.kind != .string) return null;
         return self.text[0..(self.text_len orelse return null)];
     }
 
-    /// The value of a plain, non-negative integer that fits the counts Rui keeps, else null.
     fn plainCount(self: *const Member) ?u64 {
         if (self.count != 1 or self.kind != .number or self.digits != .plain) return null;
         const value = self.integer orelse return null;
@@ -581,13 +480,9 @@ const Member = struct {
     }
 };
 
-/// Walks one event: the keys at each depth, which slot each open value belongs to,
-/// and every slot's value.
 const Scan = struct {
     const unmatched: u8 = 0xff;
 
-    /// Decoded key text at each depth. `unmatched` where the key is too long or
-    /// the value sits inside an array.
     keys: [max_path + 1][max_key_bytes]u8 = undefined,
     key_len: [max_path + 1]u8 = @splat(unmatched),
     current: [max_path + 1]?Slot = @splat(null),
@@ -609,7 +504,6 @@ const Scan = struct {
 
     pub fn begin(self: *Scan, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
         if (depth == 0 or depth > max_path) return;
-        // An element of an array has no key of its own: a stale key must not match it.
         if (reader.arrays.isSet(depth - 1)) self.key_len[depth] = unmatched;
         const slot = self.slotAt(depth) orelse {
             self.current[depth] = null;
@@ -685,8 +579,6 @@ fn reasonError(reason: Reason) anyerror {
     };
 }
 
-/// The reason an error names: a Reason this codec returns, or the JSON reader's own
-/// error names, which are Reason tags too. Anything else is a malformed output.
 fn reasonOf(err: anyerror) Reason {
     @setEvalBranchQuota(100_000);
     inline for (@typeInfo(Reason).@"enum".field_names) |name| {
@@ -696,7 +588,6 @@ fn reasonOf(err: anyerror) Reason {
     return .malformed_provider_output;
 }
 
-/// A required member: present exactly once, or the reason it is not.
 fn required(scan: *const Scan, slot: Slot) anyerror!*const Member {
     const member = scan.values.getPtrConst(slot);
     return switch (member.count) {
@@ -706,7 +597,6 @@ fn required(scan: *const Scan, slot: Slot) anyerror!*const Member {
     };
 }
 
-/// An optional member: null when absent, the member when present once.
 fn optional(scan: *const Scan, slot: Slot) anyerror!?*const Member {
     const member = scan.values.getPtrConst(slot);
     return switch (member.count) {
@@ -716,14 +606,12 @@ fn optional(scan: *const Scan, slot: Slot) anyerror!?*const Member {
     };
 }
 
-/// A required string's escaped contents.
 fn contents(scan: *const Scan, slot: Slot) anyerror!Range {
     const member = try required(scan, slot);
     if (member.kind != .string) return reasonError(.expected_json_string);
     return member.range;
 }
 
-/// A required member's plain integer, which must equal `expected`.
 fn expectIndex(scan: *const Scan, slot: Slot, expected: u64) anyerror!void {
     const member = try required(scan, slot);
     if (member.plainCount() != expected) return reasonError(.invalid_provider_index);
@@ -733,14 +621,9 @@ fn rangeBytes(data: []const u8, range: Range) []const u8 {
     return data[@intCast(range.start)..][0..@intCast(range.length)];
 }
 
-// ---------------------------------------------------------------------------
-// Normalize: raw SSE events into fragments and whole events
-// ---------------------------------------------------------------------------
-
 const EventType = enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, @"error", ping };
 const BlockType = enum { text, thinking, redacted_thinking, tool_use };
 
-/// The rui.invalid whole event for a violation: one comptime literal per reason.
 fn invalidText(reason: Reason) []const u8 {
     @setEvalBranchQuota(100_000);
     return switch (reason) {
@@ -748,8 +631,6 @@ fn invalidText(reason: Reason) []const u8 {
     };
 }
 
-/// What a violation does: one whole rui.invalid event, which interpretEvent fails with that
-/// reason. Inside an open block it discards the block's partial fragments first.
 fn violation(stream: *Stream, out: *codec_abi.Normalized, reason: Reason) void {
     out.* = .{ .discard = stream.phase == .in_block };
     if (out.discard) stream.document = 0;
@@ -768,7 +649,6 @@ fn emitCopy(stream: *Stream, out: *codec_abi.Normalized, range: Range) void {
     stream.document += range.length;
 }
 
-/// The phase error an out-of-order event names: late after the message stopped, otherwise contradictory.
 fn orderError(stream: *const Stream) anyerror {
     return reasonError(if (stream.phase == .stopped) .late_provider_output else .contradictory_provider_output);
 }
@@ -782,7 +662,6 @@ fn normalizeEvent(stream: *Stream, data: []const u8, out: *codec_abi.Normalized)
     try scanEvent(stream, data);
     const type_member = try required(&stream.scan, .type);
     if (type_member.kind != .string) return reasonError(.expected_json_string);
-    // An event type this codec does not name is dropped: the wire documents new event types.
     const event = std.meta.stringToEnum(EventType, type_member.decoded() orelse return) orelse return;
     switch (event) {
         .ping => {},
@@ -793,7 +672,6 @@ fn normalizeEvent(stream: *Stream, data: []const u8, out: *codec_abi.Normalized)
         .message_delta => try messageDelta(stream, data),
         .message_stop => try messageStop(stream, out),
         .@"error" => {
-            // An error is one whole event, copied verbatim. Inside an open block it discards that block first.
             out.discard = stream.phase == .in_block;
             if (out.discard) stream.document = 0;
             out.copy(.{ .start = 0, .length = data.len });
@@ -819,8 +697,6 @@ fn messageStart(stream: *Stream, data: []const u8) anyerror!void {
     stream.phase = .started;
 }
 
-/// A count member, or null when the member is absent or not a plain integer. The count
-/// is then absent from the output, never an error: Rui's usage is a report, not a failure.
 fn optionalCount(scan: *const Scan, slot: Slot) anyerror!?u64 {
     const member = (try optional(scan, slot)) orelse return null;
     return member.plainCount();
@@ -915,7 +791,6 @@ fn blockStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!void {
             emitLiteral(stream, out, "\"}");
         },
         .redacted => {},
-        // A call with no argument bytes is the empty object, as Responses reads it.
         .tool_use => emitLiteral(stream, out, if (stream.arguments == 0) "{}\"}" else "\"}"),
         .none => return orderError(stream),
     }
@@ -957,7 +832,6 @@ fn messageDelta(stream: *Stream, data: []const u8) anyerror!void {
     stream.phase = .stopping;
 }
 
-/// A refusal detail: null when absent or JSON null; a bounded copy otherwise.
 fn detailCopy(comptime Buf: type, data: []const u8, scan: *const Scan, slot: Slot) anyerror!?Buf {
     const member = (try optional(scan, slot)) orelse return null;
     if (member.kind == .literal and member.literal == .null_value) return null;
@@ -1014,10 +888,6 @@ fn writeCount(writer: *std.Io.Writer, count: ?u64) std.Io.Writer.Error!void {
     if (count) |value| try writer.print("{d}", .{value}) else try writer.writeAll("null");
 }
 
-// ---------------------------------------------------------------------------
-// Interpret: whole events into grammar answers
-// ---------------------------------------------------------------------------
-
 pub const InterpretScratch = struct {
     reader: json.Reader = undefined,
     scan: Scan = .{},
@@ -1064,8 +934,6 @@ fn verdict(scratch: *InterpretScratch, data: []const u8, at: *codec_abi.At) anye
     };
 }
 
-/// A block as one item. Blocks have no provider id, so `added` is never sent: the whole
-/// block is the item, and its identity is its ordinal.
 fn item(data: []const u8, kind: codec_abi.OutputKind, call: [3]Range) Verdict {
     return .{ .item = .{
         .kind = kind,
@@ -1121,7 +989,6 @@ fn usageCounts(scan: *const Scan) ?codec_abi.Usage {
     return .{ .uncached = input, .cache_read = cache_read, .cache_write = cache_write, .output = output };
 }
 
-/// A string member's escaped contents, or null when the member is absent or JSON null.
 fn optionalRange(scan: *const Scan, slot: Slot) anyerror!?Range {
     const member = (try optional(scan, slot)) orelse return null;
     if (member.kind == .literal and member.literal == .null_value) return null;
@@ -1134,7 +1001,6 @@ fn report(range: ?Range) ?codec_abi.ReportRange {
     return .{ .escape = .json_string_v1, .start = value.start, .length = value.length };
 }
 
-/// The provider's error event, classified by the table `classify` shares (see errorOutcome).
 fn streamError(data: []const u8, scan: *const Scan, at: *codec_abi.At) anyerror!Verdict {
     at.* = .{ .stage = .event, .output_index = null };
     const kind = try contents(scan, .error_type);
@@ -1148,8 +1014,6 @@ fn streamError(data: []const u8, scan: *const Scan, at: *codec_abi.At) anyerror!
     } };
 }
 
-/// What an error object means, shared by the stream's error event and HTTP error bodies.
-/// Raw byte compares: the names involved carry no escapes.
 const Outcome = struct { overflow: bool = false, refusal: ?codec_abi.Refusal = null };
 
 fn errorOutcome(kind: []const u8, code: ?[]const u8, message: []const u8) Outcome {
@@ -1163,9 +1027,6 @@ fn errorOutcome(kind: []const u8, code: ?[]const u8, message: []const u8) Outcom
     return .{};
 }
 
-/// Walks one assembled block (or nothing else): the members in document order, as the
-/// grammar reads them. Neutral members are written from the call or the item and are
-/// not returned; everything else is the bag, and the text is the part.
 pub fn nextMember(document: []const u8, cursor: *codec_abi.Cursor) ?codec_abi.Member {
     switch (cursor.scope) {
         .output => return null,
@@ -1200,7 +1061,6 @@ fn partOf(cursor: *codec_abi.Cursor, document: []const u8, found: Found, kind: c
 
 const BlockVariant = enum { text, thinking, redacted_thinking, tool_use };
 
-/// The block's `type`, found among its members (the shapes the codec writes put it first, a copied redacted block need not).
 fn blockType(document: []const u8) ?BlockVariant {
     var offset: u64 = 0;
     while (nextKey(document, offset)) |found| {
@@ -1216,8 +1076,6 @@ const Found = struct { start: u64, key: Range, value: u64, end: u64 };
 
 const zero_range: Range = .{ .start = 0, .length = 0 };
 
-/// The next member of the object at `from`, or null at its close. The document is a
-/// codec-built, already validated object: every key is a string, every value complete.
 fn nextKey(document: []const u8, from: u64) ?Found {
     var at: usize = @intCast(from);
     while (at < document.len and document[at] != '"' and document[at] != '}') at += 1;
@@ -1229,7 +1087,6 @@ fn nextKey(document: []const u8, from: u64) ?Found {
     return .{ .start = at, .key = key.contents, .value = value, .end = end };
 }
 
-/// This family offers no hosted tools, so no item is a hosted call.
 pub fn hostedCall(document: []const u8, item_value: *const codec_abi.OutputItem) codec_abi.HostedCall {
     _ = .{ document, item_value };
     unreachable;
@@ -1240,18 +1097,11 @@ pub fn nextHostedTarget(document: []const u8, call: *const codec_abi.HostedCall,
     unreachable;
 }
 
-// ---------------------------------------------------------------------------
-// HTTP error bodies
-// ---------------------------------------------------------------------------
-
-/// The scratch an HTTP error body is read into: the stream's Scan, so both share one table.
 pub const ClassifyScratch = struct {
     reader: json.Reader = undefined,
     scan: Scan = .{},
 };
 
-/// Classifies an error body `{"type":"error","error":{"type":…,"message":…}}` by the table the stream's
-/// error event uses. A body that is not that shape reports nothing and classifies as no outcome.
 pub fn classify(scratch: *ClassifyScratch, body: []const u8, out: *codec_abi.ErrorBody) void {
     out.* = .{ .context_overflow = false, .refusal = null, .resets_at = null, .report = .{ .code = null, .message = null } };
     scratch.scan = .{};
@@ -1264,10 +1114,6 @@ pub fn classify(scratch: *ClassifyScratch, body: []const u8, out: *codec_abi.Err
     out.refusal = outcome.refusal;
     out.report = .{ .code = report(kind), .message = report(message) };
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 const start_message = "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-x\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":2,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}";
 
@@ -1294,12 +1140,6 @@ test "MSG-10 a block's fragments never exceed the raw events it came from" {
     try std.testing.expect(fragment_bytes <= raw_bytes);
 }
 
-// ---------------------------------------------------------------------------
-// Request encoding tests
-// ---------------------------------------------------------------------------
-
-/// One history element for the encoder: its header and the bytes of its handles, as
-/// the shell supplies them (escaped bodies for json_string_v1, raw for verbatim).
 const Step = struct {
     header: codec_abi.ItemHeader,
     strings: [codec_abi.max_handles][]const u8,
@@ -1315,7 +1155,6 @@ fn settingsItem(output_limit: u32) codec_abi.Item {
     return .{ .settings = .{ .effort = null, .session_affinity = @splat(0), .output_limit = output_limit, .model_length = 0 } };
 }
 
-/// Writes each element's pieces, resolving handles from the step's strings.
 fn encodeSteps(encoder: *Encoder, steps: []const Step, out: *std.Io.Writer) !void {
     for (steps) |*one| {
         var pieces: codec_abi.Pieces = .{ .len = 0 };
@@ -1339,8 +1178,6 @@ fn expectEncoding(steps: []const Step, expected: []const u8) !void {
     try std.testing.expectEqualStrings(expected, out.buffered());
 }
 
-/// A whole request: instructions, a user turn, a thinking block and a tool call, the
-/// tool's result, a final answer, one tool, a schema at high effort, and an image.
 const request_steps = [_]Step{
     step(settingsItem(4096), 0b1, .{ "claude-x", "", "" }),
     step(.{ .operation = .high }, 0, no_strings),
@@ -1368,16 +1205,13 @@ test "MSG-11 the widest elements fit the piece budget, and each writes its expec
     try encoder.encodeItem(&.{ .item = settingsItem(1), .handles = 0b1 }, &pieces);
     try encoder.encodeItem(&.{ .item = .history_start, .handles = 0 }, &pieces);
     try encoder.encodeItem(&.{ .item = .{ .message = .user }, .handles = 0b1 }, &pieces);
-    // A tool call after an assistant role switch: two separator pieces, then the block's six.
     try encoder.encodeItem(&.{ .item = .{ .output_open = .{ .kind = .function_call, .phase = .unphased, .omit_reasoning_text = false } }, .handles = 0b111 }, &pieces);
     try std.testing.expectEqual(@as(u8, 8), pieces.len);
     try encoder.encodeItem(&.{ .item = .output_close, .handles = 0 }, &pieces);
-    // A user message with two text parts after an assistant role switch: the separator, then five.
     try encoder.encodeItem(&.{ .item = .{ .message = .user }, .handles = 0b11 }, &pieces);
     try std.testing.expectEqual(@as(u8, 7), pieces.len);
 }
 
-/// An image group spans several elements: its parts' separator is carry.
 const image_steps = [_]Step{
     step(settingsItem(1), 0b1, .{ "m", "", "" }),
     step(.history_start, 0, no_strings),
@@ -1390,7 +1224,6 @@ const image_steps = [_]Step{
     step(.request_end, 0, no_strings),
 };
 
-/// Every element boundary that is a memo boundary resumes byte-identically.
 fn expectResumes(steps: []const Step) !void {
     var full_buffer: [4096]u8 = undefined;
     var full: std.Io.Writer = .fixed(&full_buffer);
@@ -1403,7 +1236,6 @@ fn expectResumes(steps: []const Step) !void {
         var first_out: std.Io.Writer = .fixed(&first_buffer);
         var first: Encoder = .{ .carry = initial(null) };
         try encodeSteps(&first, steps[0..cut], &first_out);
-        // A cut inside an output item is not a memo boundary: its open state is not carry.
         if (first.item != .none) continue;
         checked += 1;
 
@@ -1458,13 +1290,11 @@ test "MSG-15 an empty message writes nothing, and what the wire cannot take is d
     try encoder.encodeItem(&.{ .item = .output_close, .handles = 0 }, &pieces);
     try std.testing.expectEqual(@as(u8, 0), pieces.len);
 
-    // No output_limit: the wire requires max_tokens, so the request cannot be sent.
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = settingsItem(0), .handles = 0b1 }, &pieces));
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .compaction_trigger, .handles = 0 }, &pieces));
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .declare_open, .handles = 0 }, &pieces));
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .web_search, .handles = 0 }, &pieces));
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .{ .output_open = .{ .kind = .compaction, .phase = .unphased, .omit_reasoning_text = false } }, .handles = 0 }, &pieces));
-    // A format with no effort operation before it has nothing to declare.
     try std.testing.expectError(error.Declined, encoder.encodeItem(&.{ .item = .text_format, .handles = 0b1 }, &pieces));
 }
 
@@ -1488,7 +1318,6 @@ test "MSG-16 an HTTP error body classifies by the table the stream's error event
     classify(&scratch, spend, &out);
     try std.testing.expectEqual(@as(?codec_abi.Refusal, .quota), out.refusal);
 
-    // A body that is not an error object classifies as no outcome and reports nothing.
     classify(&scratch, "{\"type\":\"other\"}", &out);
     try std.testing.expect(!out.context_overflow);
     try std.testing.expectEqual(@as(?codec_abi.Refusal, null), out.refusal);

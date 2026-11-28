@@ -174,10 +174,6 @@ const LivePages = struct {
     action: LiveCandidates = .{},
 };
 
-/// Merges the three live statements by created_seq and keeps the first page. Each statement holds its
-/// first list_limit rows, so the first page of the union is complete. A Session can be in both archiving
-/// candidate sets; created_seq is unique per Session, so its two rows are adjacent and the second is dropped.
-/// `more` is exact: it is set only when a further distinct Session follows the page.
 fn mergeLive(live: *const LivePages, page: *ListPage) !void {
     if (live.active.failure) |err| return err;
     if (live.turn.failure) |err| return err;
@@ -232,7 +228,6 @@ const ListPage = struct {
     }
 };
 
-// Deadline changes are read facts, so they share the listing revision owner.
 const retry_crossings = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key FROM model_operation o @index(model_operation_retry_due) " ++
         "JOIN turn t ON t.operation_id=o.operation_id AND t.outcome_code IS NULL " ++
@@ -279,11 +274,6 @@ pub fn retryCrossings(a: *ReadAccess, from: u64, now: u64, crossings: *RetryCros
     return if (next) |row| row.retry_due_at_ms else null;
 }
 
-// The Archived window: one statement per page, newest archive first. The page is the keyed range of
-// session_tab, bounded by LIMIT N+1, so `more` is exact in the direction read. Each row joins its first
-// Message once (report.zig's first_admission_join: the same rule as FirstCandidates) and names it as the
-// live row does (report.zig's firstMessage). The prefix is that Message's first 512 bytes, raw, and only when it
-// is inline Text; a parts-form first Message leaves it NULL and its line comes from the overview's parts read.
 const archived_page_capacity = session_list.max_window_rows + 1;
 
 const archived_columns = "session.archive_seq,session.session_ref,ostop.stopped_at,session.label," ++
@@ -310,7 +300,6 @@ const archived_window_join = " FROM session @index(session_tab) LEFT JOIN core_c
     "LEFT JOIN session_stop ostop ON ostop.command_key=ocmd.command_key" ++ report_domain.first_admission_join ++
     report_domain.first_pick_content_join ++ " ";
 
-/// The statement sources, with `@index` marks as written (the MySQL plan test renders them).
 pub const archived_newest_source = "SELECT " ++ archived_columns ++ archived_window_join ++
     "WHERE session.archive_seq<?1 AND (" ++ archive_membership.stateSql("session") ++ ")='archived' " ++
     "ORDER BY session.archive_seq DESC LIMIT ?2";
@@ -333,7 +322,6 @@ pub const archived_oldest_page = rsql.Read(.{
 });
 
 const ArchivedPage = struct {
-    /// One row is over 1 KiB, so it decodes in place here and is copied into `rows`.
     decoded: ArchivedWindowRow = undefined,
     rows: [archived_page_capacity]ArchivedWindowRow = undefined,
     count: usize = 0,
@@ -349,14 +337,11 @@ const ArchivedPage = struct {
         return true;
     }
 
-    /// Resets the small fields only: a whole-struct store would write all 37 KB of rows.
     fn reset(page: *ArchivedPage) void {
         page.count = 0;
         page.failure = null;
     }
 
-    /// Settles a page read with one row beyond `size`: refuses a damaged read, keeps `size` rows and says whether
-    /// the extra row was there.
     fn settle(page: *ArchivedPage, size: usize) error{CorruptStore}!bool {
         if (page.failure) |err| return err;
         const beyond = page.count > size;
@@ -368,22 +353,17 @@ const ArchivedPage = struct {
         return page.rows[0..page.count];
     }
 
-    /// The keys of the newest and the oldest held row, null when none is held.
     fn edges(page: *const ArchivedPage) struct { first: ?u64, last: ?u64 } {
         if (page.count == 0) return .{ .first = null, .last = null };
         return .{ .first = page.rows[0].archive_seq.get(), .last = page.rows[page.count - 1].archive_seq.get() };
     }
 };
 
-/// The raw leading bytes of an inline Text first Message, whole UTF-8 scalars only. A screen's line rule is the
-/// screen's.
 fn firstPrefix(blob: ?*const rsql.Blob(session_list.max_first_prefix_bytes)) ?[]const u8 {
     const bytes = utf8_validation.completePrefix((blob orelse return null).slice());
     return if (bytes.len == 0) null else bytes;
 }
 
-/// Reads one Archived window page in one round. `head` and `below` read newest first; `above` and `tail`
-/// read oldest first from their key and are returned newest first.
 fn readArchivedWindow(a: *ReadAccess, window: session_list.ArchivedWindow, generation: u64, page: *ArchivedPage, visitor: anytype) !void {
     page.reset();
     const cursor = window.cursor;
@@ -408,7 +388,6 @@ fn readArchivedWindow(a: *ReadAccess, window: session_list.ArchivedWindow, gener
     } else if (oldest_above) |above| {
         a.readEach(archived_oldest_page, .{ .above = above, .limit = size + 1 }, size + 1, page);
         try store_access.runAs(a, error.SessionReadFailed);
-        // The oldest-first read keeps the rows nearest the cursor; the extra row is further away.
         more_above = try page.settle(size);
         more_below = std.meta.activeTag(cursor) == .above;
         std.mem.reverse(ArchivedWindowRow, page.held());
@@ -437,21 +416,13 @@ fn readArchivedWindow(a: *ReadAccess, window: session_list.ArchivedWindow, gener
     } });
 }
 
-/// The page buffers of one Session list read: an Archived window page is about 37 KB. The caller allocates
-/// them before the Store queue runs the read, so the read's frame stays inside the Host stack budget, and a
-/// failed allocation is an ordinary refusal that never reaches the held Store. The read resets each buffer
-/// it uses, so the caller may hand them in unfilled.
 pub const Scratch = struct {
     archived: ArchivedPage = .{},
     page: ListPage = .{},
     live: LivePages = .{},
-    /// The changed seeds of a since-delta page, in ID order, found before its ancestor statements queue.
     changed: [change_ring.capacity]change_ring.Id = undefined,
-    /// The settings rows of one page, read in its row round beside its work rows.
     list_rows: ListRows = .{},
-    /// The work rows of one page, read in its row round beside its settings rows and decoded as they arrive.
     work_rows: report_domain.WorkRows = .{},
-    /// The creator-subtree fold of one page: the descendant row being decoded, its WorkRead and the page's totals.
     subtree: SubtreeFold = .{},
 };
 
@@ -496,9 +467,6 @@ fn readAllSessions(a: *ReadAccess, request: *const session_list.ListSessions, ge
         .{ .last = .{ .delta = .full, .since = since } });
 }
 
-// One statement walks the creator chains of up to session_list_page_size changed seeds. Each chain carries its own
-// origin (the seed), so the cycle test asks each chain separately: a chain that reaches a root must not hide a
-// cycle in a chain batched beside it. Same workspace and archive filters as descendant_work.
 pub const changed_ancestors_source = "WITH RECURSIVE ancestors(origin,session_ref,creator_ref) AS (" ++
     "SELECT seed.session_ref,session.session_ref,session.creator_ref FROM session JOIN session seed ON seed.creator_ref=session.session_ref " ++
     "WHERE seed.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR session.workspace=?9)" ++ archive_membership.filterSql("session", "?10") ++
@@ -525,8 +493,6 @@ const changed_ancestors = rsql.Read(.{
     .compound = true,
 });
 
-/// Binds one batch of seeds by value, so no seed bytes outlive this call. Unused slots are empty and match no
-/// Session.
 fn changedAncestorArgs(seeds: []const change_ring.Id, workspace: ?[]const u8, archive: session_archive.Filter) !changed_ancestors.Args {
     const slots = try page_slots.refSlots(seeds);
     return .{
@@ -585,9 +551,6 @@ fn readChangedSessions(a: *ReadAccess, request: *const session_list.ListSessions
     const self = a.store;
     const after: ?*const change_ring.Id = if (request.changed) |*changed| &changed.after_reference else null;
     var candidates: ChangedCandidates = .{ .after = after };
-    // Every changed seed is named first, then the seeds go in batches of session_list_page_size, one statement per
-    // batch. All statements queue into one round, but on SQLite a statement repeated in one pass forces the next, so C
-    // seeds take ceil(C/8) passes there (tests.pass_budgets pins the C <= 8 case). Each batch binds its seeds by value.
     const seeds = self.changes.changed(since, through, workspace, null, &scratch.changed);
     const scope: ?[]const u8 = if (request.workspace) |*workspace_scope| workspace_scope.slice() else null;
     var first: usize = 0;
@@ -609,9 +572,6 @@ fn readChangedSessions(a: *ReadAccess, request: *const session_list.ListSessions
         .{ .last = .{ .delta = .changed, .since = next } });
 }
 
-/// The clock facts of the Session whose ref is the SQL expression `session`: its latest Turn's start and its approval
-/// entry and exit times. The list row renders it over `session.session_ref` and the creator-subtree read over each
-/// descendant's own ref.
 fn clockColumnsSql(comptime session: []const u8) []const u8 {
     const latest_turn = "(SELECT turn_id FROM turn WHERE session_ref=" ++ session ++ " ORDER BY turn_id DESC LIMIT 1)";
     return "(SELECT COALESCE((SELECT e.recorded_at FROM conversation_entry e WHERE e.source_admission_id=t.first_admission_id AND e.entry_kind=1)," ++
@@ -628,13 +588,6 @@ fn clockColumnsSql(comptime session: []const u8) []const u8 {
         "AND pending.approval_position IS NOT NULL AND pending.authorized=0 AND pending.resolution_code IS NULL)) AS clock_approval_left_at";
 }
 
-/// The creator subtree of up to session_list_page_size page roots, every descendant with its own clock facts and
-/// work columns, in one statement. Each descendant row carries its origin (the page root it descends from); root rows
-/// are dropped, since the roots' work is the page's own work_rows read. The walk is unbounded and has no order: the fold
-/// is a max and two counts, and a truncated walk would report wrong counts. Each row carries its root's creator, and a
-/// row that is that creator flags a cycle: the root's creator is in its own subtree. Every creator cycle the walk can
-/// reach runs through a root, and it shows on a non-root row, because a Session is never its own creator (schema CHECK).
-/// The statement source, with `@index` marks as written (the plan tests render it).
 pub const descendant_work_source = "WITH RECURSIVE descendants(origin,root_creator,session_ref,workspace_digest,workspace) AS (" ++
     "SELECT session.session_ref,session.creator_ref,session.session_ref,session.workspace_digest,session.workspace FROM session " ++
     "WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8) AND (?9 IS NULL OR (session.workspace_digest=?10 AND session.workspace=?9))" ++ archive_membership.filterSql("session", "?11") ++
@@ -675,7 +628,6 @@ pub const descendant_work = rsql.Read(.{
     .compound = true,
 });
 
-/// Binds a page's roots by value, so no root bytes outlive this call. Unused slots are empty and match no Session.
 fn subtreeArgs(request: *const session_list.ListSessions, roots: []const change_ring.Id) !descendant_work.Args {
     const slots = try page_slots.refSlots(roots);
     return .{
@@ -699,9 +651,6 @@ const Rollup = struct {
     descendant_needs_you_count: u64 = 0,
 };
 
-/// Folds each creator descendant into its page root's Rollup as the subtree statement streams it: its row decodes
-/// into `decoded`, its work replays through WorkRead.decode, and only the totals outlive the row. It lives in Scratch,
-/// since the row is over 1 KiB. `roots` and `totals` are borrowed from readRows until the round runs.
 const SubtreeFold = struct {
     decoded: descendant_work.Row = undefined,
     work: WorkRead = undefined,
@@ -723,7 +672,6 @@ const SubtreeFold = struct {
         var index: usize = 0;
         while (index < self.roots.len and !std.mem.eql(u8, row.origin.slice(), &self.roots[index])) : (index += 1) {}
         if (index == self.roots.len) return error.CorruptStore;
-        // The ref is borrowed from `decoded`; the fold finishes before the next row overwrites it.
         self.work = .{ .session = row.session_ref.slice() };
         try self.work.decode(row);
         const work = try self.work.work(row.created_at.get(), self.now_ms);
@@ -742,12 +690,6 @@ const settings_columns = "session.session_ref,session.archive_seq,session.parent
 
 const awaiting_join = " LEFT JOIN action_operation awaiting ON awaiting.action_id=(" ++ report_domain.firstApprovalSql("session.session_ref") ++ ") ";
 
-/// The settings rows of up to session_list_page_size Sessions: one row per Session found, in no promised order, each
-/// carrying its own ref. Unused slots are empty and match no Session. Its first Message and first awaiting approval
-/// are correlated joins on each row's Session ref, so the statement queues in the page's row round. A Session with no
-/// first Message keeps its row, with NULL first-Message columns. The IN list holds only bound refs (MySQL seeks the
-/// session key for each; an IN list holding a UNION made it scan session, see livePageSql).
-/// The statement source, with `@index` marks as written (the MySQL plan test renders it).
 pub const list_rows_source = "SELECT " ++ settings_columns ++ report_domain.first_pick_columns ++ " FROM session" ++ report_domain.first_admission_join ++
     report_domain.first_pick_content_join ++ awaiting_join ++ " WHERE session.session_ref IN (?1,?2,?3,?4,?5,?6,?7,?8)";
 
@@ -795,14 +737,11 @@ const ListScratch = struct {
     rollups: [session_list.session_list_page_size]Rollup,
 };
 
-/// The settings rows of one page in one list_rows statement. Each row decodes into `decoded` (it is over 1 KiB) and is
-/// copied into the slot its Session ref names; page_slots refuses an unknown, second or missing row.
 const ListRows = struct {
     decoded: ListRow = undefined,
     rows: [session_list.session_list_page_size]ListRow = undefined,
     slots: page_slots.PageSlots(error{CorruptStore}) = .{},
 
-    /// Queues the settings of `references`. An empty page queues nothing, so it adds no statement to the round.
     fn queue(rows: *ListRows, a: *ReadAccess, references: []const change_ring.Id) error{CorruptStore}!void {
         try rows.slots.bind(null, references);
         if (rows.slots.args()) |args| a.readEach(list_rows, args, std.math.maxInt(u64), rows);
@@ -821,9 +760,6 @@ const ListRows = struct {
     }
 };
 
-/// Reads one page of rows in one round: the creator subtree of every row with its descendants' work, streamed into
-/// the subtree fold, then the page's work rows and settings rows, one statement each over the page's refs. Each row is
-/// matched to its Session by the ref it carries. Then the rows are shaped from the settings read.
 noinline fn readRows(a: *ReadAccess, request: *const session_list.ListSessions, scratch: *Scratch, references: []const change_ring.Id, visitor: anytype) !void {
     const now_ms = try store_core.readUnixMilliseconds(a.store.io);
     try visitor.head();
@@ -832,8 +768,6 @@ noinline fn readRows(a: *ReadAccess, request: *const session_list.ListSessions, 
     const now = std.math.cast(u64, now_ms) orelse return error.IntegerOutOfRange;
     const rollups = list.rollups[0..references.len];
     @memset(rollups, .{});
-    // Only the small fields are set: `decoded` and `work` are each written before they are read, and assigning the
-    // whole fold would put its 2 KiB row on this frame.
     const subtree = &scratch.subtree;
     subtree.roots = references;
     subtree.totals = rollups;
@@ -854,7 +788,6 @@ noinline fn readRows(a: *ReadAccess, request: *const session_list.ListSessions, 
 
 const ShownRow = struct { reference: *const change_ring.Id, work: *const WorkRead };
 
-/// Shapes each row from its settings read. No round runs here: every statement was queued and run before.
 noinline fn readRowSettings(a: *ReadAccess, rows: []const ShownRow, settings: []ListRow, rollups: []const Rollup, now_ms: u64, visitor: anytype) !void {
     const read_version: change_ring.Token = .{ .instance = a.store.instance, .generation = a.store.commitGeneration() };
     for (settings[0..rows.len], 0..) |*row, index| {
@@ -904,9 +837,6 @@ fn rowValues(rows: []const ShownRow, rollups: []const Rollup, index: usize, now_
     const names = try report_domain.sortedToolNames(if (row.tools) |*tools| tools.slice() else null, sorted);
     row.label = saved_label.labelWords(row.label);
     const work = try rows[index].work.work(row.created_at.get(), now_ms);
-    // The settings join and the work row's first_action read one fact, the oldest approval awaiting a decision. Both
-    // reads run in one round over one snapshot, so a disagreement means the Store is corrupt. U3 put both in one round;
-    // the later PR that retires the staged machine can drop one of the two reads (Q2).
     if ((if (row.first_awaiting_action) |id| id.get() else null) != work.first_action) return error.CorruptStore;
     const permission_mode = try configuration_domain.permissionMode(row.permission_mode);
     const first_message = try report_domain.firstMessage(row, if (row.first_admission) |admission| admission.get() else 0);

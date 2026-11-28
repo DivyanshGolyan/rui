@@ -174,7 +174,6 @@ pub const ContentReader = struct {
     }
 };
 
-// Bytes and parts have separate digest domains, so identity lookup needs no form filter.
 pub const lookup_content = rsql.Read(.{
     .sql = "SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3",
     .Args = struct { digest: [32]u8, length: u64, private: bool },
@@ -248,8 +247,6 @@ pub fn importSlot(a: anytype, value: *Import) !ContentSlot {
 }
 
 fn acquireSlot(a: anytype, value: *Import, policy: enum { tracked, sequential }) !ContentSlot {
-    // Earlier imports in this transaction may have inserted this identity
-    // after its lookup, including before a sequential captured part.
     adoptInserted(a, value);
     if (value.found) |row| return .{ .id = @intCast(row.content_id.get()), .existing = true };
     const id = try insertRow(a, value);
@@ -297,7 +294,6 @@ const lookup_public = rsql.Read(.{
 });
 
 pub fn contentIdOf(a: anytype, reference: ContentReference, private: bool) !i64 {
-    // The Content identity key is unique; there cannot be a second matching row.
     const First = struct {
         row: ?lookup_public.Row = null,
         pub fn visit(self: *@This(), row: *const lookup_public.Row) bool {

@@ -1,4 +1,3 @@
-//! Frozen MCP block classification for the independent excerpt oracle.
 const document = @import("document.zig");
 
 pub const Image = struct { data: []const u8, mime: []const u8 };
@@ -9,7 +8,6 @@ pub const Block = union(enum) {
     other: []const u8,
 };
 
-/// Input is a value from a checked JSON document. String contents remain escaped.
 pub fn classify(block: []const u8) Block {
     if (document.kind(block) != .object) return .{ .other = block };
     const kind = document.member(block, "type") orelse return .{ .other = block };

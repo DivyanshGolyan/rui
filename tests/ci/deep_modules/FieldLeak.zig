@@ -1,10 +1,3 @@
-//! `field-leak` (deep-modules U14, deslop's leaks.rs): code that works on a field of a type
-//! it is not part of. Zig has no private fields, so the file is the boundary. A type guards a
-//! field when its own file works on it (writes, borrows, indexes or calls a method on it) and
-//! no other file uses it at all. Each field of a guarding type that code outside its file and
-//! tangle works on, directly or through a getter, is known outside it. Reading a value is no
-//! leak. Fields that hold nothing play no part.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Circle = @import("Circle.zig");
@@ -17,10 +10,8 @@ const ItemId = Items.ItemId;
 const NodeId = Sources.NodeId;
 const ThingId = Graph.ThingId;
 
-/// The uses of each field by code outside its type and tangle, by index into `graph.uses`.
 const Outside = std.AutoArrayHashMapUnmanaged(ItemId, std.ArrayList(u32));
 
-/// The field-leak diagnostics of `graph`, limited to `scope` when it is set.
 pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, graph: *const Graph.Graph, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
     const fields = try fieldsByThing(arena, items, graph);
     var outside: Outside = .empty;
@@ -66,8 +57,6 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
     return found.items;
 }
 
-/// Each thing's fields that hold something, in item order: the fields of a type that
-/// is a thing of the graph, whose type's items are part of it.
 fn fieldsByThing(arena: Allocator, items: *const Items.Items, graph: *const Graph.Graph) Allocator.Error![]const []const ItemId {
     const lists = try arena.alloc(std.ArrayList(ItemId), graph.things.len);
     @memset(lists, .empty);
@@ -83,7 +72,6 @@ fn fieldsByThing(arena: Allocator, items: *const Items.Items, graph: *const Grap
     return out;
 }
 
-/// The uses in `indexes` that are not plain reads of the field.
 fn leaking(arena: Allocator, graph: *const Graph.Graph, indexes: std.ArrayList(u32)) Allocator.Error![]const u32 {
     var out: std.ArrayList(u32) = .empty;
     for (indexes.items) |index| {
@@ -104,8 +92,6 @@ fn anyFromInScope(sources: *const Sources, refs: []const References.Reference, g
     return false;
 }
 
-/// What a picture of a leak of `field` says of the other `fields` of its type: those also
-/// known outside, and those it keeps.
 fn otherFields(arena: Allocator, items: *const Items.Items, graph: *const Graph.Graph, fields: []const ItemId, field: ItemId, outside: *const Outside) Allocator.Error![]const []const u8 {
     var known: std.ArrayList([]const u8) = .empty;
     var kept: std.ArrayList([]const u8) = .empty;
@@ -124,7 +110,6 @@ fn otherFields(arena: Allocator, items: *const Items.Items, graph: *const Graph.
     return out.items;
 }
 
-/// One use of a leaked field, at its place in the source.
 const Site = struct { at: Diagnostic.Location, from: NodeId, note: []const u8, order: usize };
 
 fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, graph: *const Graph.Graph, thing: ThingId, field: ItemId, uses: []const u32, others: []const []const u8) Allocator.Error!Diagnostic.Diagnostic {
@@ -190,7 +175,6 @@ fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Ite
     };
 }
 
-/// The modules with their places, most first, the rest of them counted as one.
 fn modulesShown(arena: Allocator, tallies: []const Diagnostic.Tally) Allocator.Error![]const Diagnostic.Tally {
     if (tallies.len <= Diagnostic.held_in_mind) return tallies;
     const shown = try arena.alloc(Diagnostic.Tally, Diagnostic.held_in_mind + 1);
@@ -202,7 +186,6 @@ fn modulesShown(arena: Allocator, tallies: []const Diagnostic.Tally) Allocator.E
     return shown;
 }
 
-/// `src/Composer.zig:47:28: `Composer.draw` borrows `area`, through `getter``.
 fn note(arena: Allocator, sources: *const Sources, items: *const Items.Items, usage: Graph.Use, reference: References.Reference) Allocator.Error![]const u8 {
     const holder = items.get(reference.holder);
     const holder_name = try std.fmt.allocPrint(arena, "{s}.{s}", .{ Circle.moduleLabel(sources, holder.home), try Circle.itemName(arena, items, reference.holder) });

@@ -17,7 +17,6 @@ pub const OutputRecordTag = enum(u8) {
     member = 10,
     action = 11,
     pattern = 12,
-    /// One target of a hosted call, in provider order, after its `action` record and before its `pattern`.
     target = 13,
 };
 

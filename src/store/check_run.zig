@@ -1,7 +1,3 @@
-//! Runs the Store check statements against a SQLite Store file and says which rules its rows break.
-//!
-//! The file is opened read-only, so a check can never change a Store, and only when it holds this build's format:
-//! another format has other tables, and a statement over them would fail or lie.
 const std = @import("std");
 const schema = @import("schema.zig");
 const sqlite = @import("sqlite.zig");
@@ -10,26 +6,18 @@ const history = @import("history.zig");
 const c = sqlite.c;
 
 pub const Result = struct {
-    /// Statements run: one per rule and reference.
     checked: usize = 0,
-    /// Statements that counted at least one violating row.
     breaking: usize = 0,
-    /// Violating rows over all statements; a row that breaks two rules counts twice.
     rows: u64 = 0,
 };
 
-/// How a check ended. Only a failed write to `out` or `refusal` is an error: everything about the Store is an outcome.
 pub const Outcome = union(enum) {
     checked: Result,
-    /// The file could not be opened read-only (missing, locked by a running Host, or needing WAL recovery).
     open_failed,
-    /// The Store holds another format; `refusal` says which.
     format_mismatch,
-    /// A statement did not run: the file is damaged or not a Rui Store.
     check_failed,
 };
 
-/// Writes `name<TAB>rows` for every rule or reference that has violators, in the catalog's order, to `out`.
 pub fn checkSqlite(database_path: [:0]const u8, out: *std.Io.Writer, refusal: *std.Io.Writer) error{WriteFailed}!Outcome {
     var raw: ?*c.sqlite3 = null;
     defer _ = c.sqlite3_close(raw);
@@ -55,8 +43,6 @@ pub fn checkSqlite(database_path: [:0]const u8, out: *std.Io.Writer, refusal: *s
     return .{ .checked = result };
 }
 
-/// Every check statement of `dialect`, each under a `-- name` comment line, for a database team to run read-only through
-/// its own client: the Host never connects to a MySQL Store for the check.
 pub fn writeStatements(comptime dialect: @import("rsql.zig").Dialect, out: *std.Io.Writer) error{WriteFailed}!void {
     for (comptime store_check.checks(dialect)) |check| try out.print("-- {s}\n{s};\n", .{ check.name, check.sql });
 }
@@ -64,7 +50,6 @@ pub fn writeStatements(comptime dialect: @import("rsql.zig").Dialect, out: *std.
 pub const broken_row_lines = "content_part.ordinal\t1\ncontent_part#0\t1\ncontent_part(content_id)->content\t1\ncontent_part(part_content_id)->content\t1\n";
 const test_broken_row = "PRAGMA ignore_check_constraints=ON;PRAGMA foreign_keys=OFF;INSERT INTO content_part(content_id,ordinal,part_content_id) VALUES(5,-1,5)";
 
-/// A Store file of `format` in `tmp`, with the row the check's tests break four rules with when `broken`.
 pub fn storeFileForTesting(tmp: *std.testing.TmpDir, io: std.Io, format: u32, broken: bool) ![:0]u8 {
     var built = try history.build(io, .sqlite, tmp, &.{ .format = format, .baseline_rows = false });
     defer built.deinit();

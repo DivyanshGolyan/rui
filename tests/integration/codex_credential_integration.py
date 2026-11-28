@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Native cross-process mutation of Rui's credential owner, without live tokens."""
 
 import os
 import pathlib

@@ -102,9 +102,6 @@ const Family = struct {
     }
 };
 
-/// Alternates the two families, `first` leading, so one family that does
-/// not work costs at most every other attempt (RFC 8305 section 4).
-/// Returns how many addresses `out` holds.
 fn interleave(first: []const Address, second: []const Address, out: []Address) usize {
     var count: usize = 0;
     var index: usize = 0;

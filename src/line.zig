@@ -1,32 +1,16 @@
-//! The line: one held, notification-only connection per client.
-//!
-//! This core holds one Line's state and its frame grammar over plain values. It
-//! reads no socket, Store or clock. The shell (`line_intake.zig`) reads and writes
-//! the bytes this core returns, walks the change ring into `absorb`, and passes
-//! time in as `now_ms`.
-//!
-//! A frame is a 4-byte big-endian length and a JSON object with a `type`.
-//! App to Host: `{"type":"watch","sessions":"all"}` or
-//! `{"type":"watch","sessions":["k7m2qx"]}`. Host to app: `hello`, `changed`,
-//! `resync`, `failed` and `ping`. A nudge carries no saved fact: the app reads its
-//! own feed from its own cursor.
-
 const std = @import("std");
 const session_id = @import("session_id.zig");
 
 pub const Id = [session_id.bytes]u8;
 const DirtySet = std.bit_set.StaticBitSet(max_watched);
 
-/// Pool size. Lines are served on intake and are outside its exchange capacity.
 pub const capacity = 16;
 pub const max_watched = 256;
 pub const max_frame_bytes = 16 * 1024;
 pub const ping_interval_ms = 20_000;
-/// How long a closing line waits for its `failed` frame to drain before the shell closes it.
 pub const close_grace_ms = 1_000;
 pub const out_bytes = 8 * 1024;
 
-/// Output held back for the frames that must always fit: `failed` and `ping`.
 const reserve_bytes = 256;
 const max_dirty_any = 32;
 const max_payload_bytes = 256;
@@ -46,31 +30,25 @@ pub const Failure = enum {
 pub const Watch = union(enum) { all, sessions: usize };
 
 pub const Line = struct {
-    /// Unique for the Host's life; assigned by the shell at open.
     token: u64 = 0,
     watch_all: bool = false,
     watched_len: u16 = 0,
-    /// Sorted, deduplicated. Bit `i` of `dirty` names `watched[i]`.
     watched: [max_watched]Id = undefined,
     dirty: DirtySet = std.mem.zeroes(DirtySet),
-    /// Under `watch_all`: changed Sessions not yet sent. Overflow becomes `resync`.
     dirty_any: [max_dirty_any]Id = undefined,
     dirty_any_len: u8 = 0,
     resync_owed: bool = false,
-    /// The change ring generation through which this line's dirty state is current.
     seen: u64 = 0,
     last_frame_ms: u64 = 0,
     failure_owed: ?Failure = null,
     closing: bool = false,
     close_by_ms: u64 = 0,
-    /// Pending output is `out[out_start..out_end]`. It never holds more than `out_bytes`.
     out_start: u16 = 0,
     out_end: u16 = 0,
     out: [out_bytes]u8 = undefined,
     in_len: u16 = 0,
     in: [max_frame_bytes + frame_prefix]u8 = undefined,
 
-    /// Sets the state of a line the shell has just accepted. Leaves the buffers alone.
     pub fn init(self: *Line, token: u64, seen: u64, now_ms: u64) void {
         self.token = token;
         self.watch_all = false;
@@ -88,7 +66,6 @@ pub const Line = struct {
         self.in_len = 0;
     }
 
-    /// The upgrade reply, then `hello`. Called once, on an empty output buffer.
     pub fn begin(self: *Line, instance: [16]u8, now_ms: u64) void {
         std.debug.assert(self.out_start == 0 and self.out_end == 0);
         @memcpy(self.out[0..switching_protocols.len], switching_protocols);
@@ -100,13 +77,10 @@ pub const Line = struct {
         self.last_frame_ms = now_ms;
     }
 
-    /// Where the shell reads app bytes. Bytes beyond this slice cannot be read yet.
     pub fn inputRoom(self: *Line) []u8 {
         return self.in[self.in_len..];
     }
 
-    /// Accepts `count` bytes written into `inputRoom`, applies every complete frame,
-    /// and keeps the rest. A malformed frame is a protocol error; the shell closes the line.
     pub fn received(self: *Line, count: usize) error{ProtocolError}!void {
         std.debug.assert(count <= self.in.len - self.in_len);
         self.in_len += @intCast(count);
@@ -125,7 +99,6 @@ pub const Line = struct {
         self.in_len = @intCast(rest);
     }
 
-    /// A commit touched `session` after `seen`. Only a watched Session is noted.
     pub fn absorb(self: *Line, session: Id) void {
         if (self.closing or self.resync_owed) return;
         if (self.watch_all) {
@@ -143,7 +116,6 @@ pub const Line = struct {
         self.dirty.set(index);
     }
 
-    /// The change ring no longer covers `seen`: the app must re-read everything.
     pub fn wrap(self: *Line, newest: u64) void {
         self.seen = newest;
         self.resync_owed = true;
@@ -151,13 +123,10 @@ pub const Line = struct {
         self.dirty_any_len = 0;
     }
 
-    /// A walk completed through `newest`.
     pub fn advance(self: *Line, newest: u64) void {
         self.seen = newest;
     }
 
-    /// Queues what is owed, while the output has room. Coalesced: one `changed`
-    /// per Session however many commits touched it. Pings only an idle line.
     pub fn pump(self: *Line, now_ms: u64) void {
         if (self.failure_owed) |why| {
             var payload: [max_payload_bytes]u8 = undefined;
@@ -190,8 +159,6 @@ pub const Line = struct {
         }
     }
 
-    /// Stops reading and owes `failed {why}`, then the shell closes the line.
-    /// Pending nudges are dropped: the failure supersedes them.
     pub fn fail(self: *Line, why: Failure, now_ms: u64) void {
         if (self.closing) return;
         self.closing = true;
@@ -202,7 +169,6 @@ pub const Line = struct {
         self.dirty_any_len = 0;
     }
 
-    /// Output the socket has not taken yet.
     pub fn pending(self: *const Line) []const u8 {
         return self.out[self.out_start..self.out_end];
     }
@@ -216,7 +182,6 @@ pub const Line = struct {
         }
     }
 
-    /// True once the line is closing and its `failed` frame has left the buffer.
     pub fn drained(self: *const Line) bool {
         return self.closing and self.failure_owed == null and self.out_start == self.out_end;
     }
@@ -225,14 +190,11 @@ pub const Line = struct {
         return self.closing and now_ms >= self.close_by_ms;
     }
 
-    /// Whether the shell should ask the socket for writability.
     pub fn wantsWrite(self: *const Line) bool {
         return self.out_start != self.out_end or self.failure_owed != null or
             (!self.closing and (self.resync_owed or self.firstDirtyPeek()));
     }
 
-    /// The time the shell must wake for this line when nothing else happens. Null
-    /// while output waits on the socket, which wakes the shell itself.
     pub fn deadline(self: *const Line) ?u64 {
         if (self.closing) return self.close_by_ms;
         if (self.out_start != self.out_end) return null;
@@ -256,7 +218,6 @@ pub const Line = struct {
         self.out_end = @intCast(pending_bytes);
     }
 
-    /// Appends one frame. The caller checked `roomFor` first.
     fn frame(self: *Line, payload: []const u8) void {
         const end: usize = self.out_end;
         std.mem.writeInt(u32, self.out[end..][0..frame_prefix], @intCast(payload.len), .big);
@@ -303,7 +264,6 @@ pub const Line = struct {
                 self.watched_len = 0;
                 self.dirty.unsetAll();
                 self.dirty_any_len = 0;
-                // Every Session is unknown to the line, so the app re-reads everything.
                 self.resync_owed = true;
             },
             .sessions => |count| {
@@ -318,8 +278,6 @@ pub const Line = struct {
                 self.watched_len = @intCast(kept);
                 self.dirty.unsetAll();
                 self.dirty_any_len = 0;
-                // Catch-up: a commit before this watch is not replayed, so each watched
-                // Session is nudged once and the app reads its feed from there.
                 for (0..kept) |index| self.dirty.set(index);
             },
         }
@@ -330,8 +288,6 @@ pub const Line = struct {
     }
 };
 
-/// Strict grammar for the one App to Host frame in this part: exactly these keys in
-/// this order, no escapes, and whitespace only between tokens.
 pub fn parseWatch(payload: []const u8, sessions: *[max_watched]Id) error{ProtocolError}!Watch {
     var cursor: Cursor = .{ .bytes = payload };
     try cursor.expect("{");
@@ -402,8 +358,6 @@ const Cursor = struct {
     }
 };
 
-// Tests. Each names the rule it owns; the shell's socket tests live in line_intake.zig.
-
 fn watchSessions(line: *Line, sessions: []const []const u8, now_ms: u64) !void {
     var payload: [max_frame_bytes]u8 = undefined;
     var length: usize = 0;
@@ -427,7 +381,6 @@ fn pushFrame(line: *Line, body: []const u8, now_ms: u64) !void {
     _ = now_ms;
 }
 
-/// Decodes the pending output into payload strings, then consumes it.
 fn expectFrames(line: *Line, expected: []const []const u8) !void {
     const bytes = line.pending();
     var index: usize = 0;

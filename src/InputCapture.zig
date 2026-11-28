@@ -135,7 +135,6 @@ pub fn end(self: *InputCapture) !void {
     return self.finishPart(null);
 }
 
-/// Validate a wire-declared MIME after the image data and metadata arrive.
 pub fn endImage(self: *InputCapture, assertion: media.Format) !void {
     errdefer self.apply(.refused);
     const pending = self.pending orelse return error.NoInputPart;

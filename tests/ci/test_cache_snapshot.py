@@ -15,7 +15,6 @@ import cache_snapshot as snapshot
 def write_executable(directory, name, *, companion=True):
     directory.mkdir(parents=True)
     executable = directory / name
-    # Independent ELF64 ABI fixture, with one complete PT_LOAD header.
     executable.write_bytes(struct.pack("<16sHHIQQQIHHHHHH",
         b"\x7fELF\x02\x01\x01" + b"\0" * 9, 2, 62, 1, 0x400078,
         64, 0, 0, 64, 56, 1, 0, 0, 0)
@@ -28,7 +27,6 @@ def write_executable(directory, name, *, companion=True):
 
 
 def decode_manifests(outputs, command):
-    """Stand-in for zig cache-cat over the fixture's own manifest-to-output map."""
     return "\n".join('.{\n    .input_hash = "' + Path(path).name + '",\n'
                      '    .files = .{},\n    .discovered_hash = "' + outputs[path] + '",\n}'
                      for path in command[2:])
@@ -169,7 +167,6 @@ class SnapshotTest(unittest.TestCase):
         prefix = self.current_prefix()
         obsolete = self.executable("c" * 32)
         self.add_manifest(self.roots[0], "d" * 32, "c" * 32)
-        # Give the historical executable different valid content from current.
         with (obsolete / "rui-debug-check").open("ab") as out:
             out.write(b"old revision")
         report = snapshot.audit(*self.roots, prefixes=[prefix])
@@ -366,8 +363,6 @@ class SnapshotTest(unittest.TestCase):
             path = root / "h" / ("c" * 32)
             path.touch()
             placeholders.append(path)
-        # The official decoder must never give an empty placeholder an owner.
-        # The mock has no output mapping for these paths, so decoding fails.
         report = self.audit()
         self.assertEqual(report["unfinalized_manifests"], list(map(str, placeholders)))
         self.assertEqual(report["manifests"], 1)
@@ -544,7 +539,6 @@ class PublicationTest(unittest.TestCase):
         return path
 
     def publisher_cache(self, name, read):
-        """One restored-and-compiled cache: (local, global, expected removals by rule)."""
         unread = snapshot.UNREAD_NS
         local, global_cache = self.root / name / "local", self.root / name / "global"
         for root in (local, global_cache):
@@ -584,7 +578,6 @@ class PublicationTest(unittest.TestCase):
         return local, global_cache, owners, dict(read=[old_test, old_cli, library], cli=[old_cli]), kept
 
     def test_current_full_llvm_producer_can_prepare_a_save(self):
-        """CI-30: a qualified main producer publishes only the linked outputs its build read, failing closed."""
         for event in ("push", "workflow_dispatch", "workflow_call", "schedule"):
             for part in ("all", "rest"):
                 for gate in ("check", "check-full"):
@@ -594,12 +587,10 @@ class PublicationTest(unittest.TestCase):
                         self.write()
                         self.assertEqual(snapshot.publication_prefix(self.env), self.root / "rui-compiled-build/bin")
         unread = snapshot.UNREAD_NS
-        # The probe writes a mark only when a read moved the access time forward.
         for after, expected in ((unread + 1, True), (unread + 10**18, True), (unread, False),
                                 (unread - 1, False), (0, False)):
             with self.subTest(probe_after=after):
                 self.assertIs(snapshot.reads_move_atime(unread, after), expected)
-        # Liveness is only the manifests still at the mark, and only with a usable mark.
         atimes = {"a" * 32: unread, "b" * 32: unread + 1, "c" * 32: unread - 1, "d" * 32: 0}
         for record in (None, {}, {"atime": False}, {"atime": None}, {"atime": 1}, {"atime": "true"},
                        [], "scalar", 42):
@@ -609,7 +600,6 @@ class PublicationTest(unittest.TestCase):
         self.assertEqual(snapshot.unread_names(usable, atimes), {"a" * 32},
                          "advanced, backwards and zeroed access times all count as read")
         self.assertEqual(snapshot.unread_names(usable, {}), set())
-        # The real mark on this filesystem follows the probe's decision.
         probe = self.root / "probe"
         (probe / "h").mkdir(parents=True)
         self.manifest(probe, "a" * 32, "b" * 32, unread + 1)
@@ -624,7 +614,6 @@ class PublicationTest(unittest.TestCase):
             self.assertEqual(snapshot.unread_manifests(probe, record), set())
         else:
             self.assertIsNone(snapshot.unread_manifests(probe, record))
-        # Only linked outputs are eligible: executables or libraries, unit objects, in-directory aliases.
         classes = self.root / "classes"
         for index, (names, expected) in enumerate(((("test", "test_zcu.o"), True),
                                                    (("sqlite3.o",), False), (("libcrypto.a",), False),
@@ -640,7 +629,6 @@ class PublicationTest(unittest.TestCase):
         escaping = write_executable(classes / ("e" * 32), "test")
         (escaping / "alias").symlink_to("../" + "0" * 32 + "/test")
         self.assertFalse(snapshot.linked_output(escaping), "aliases stay inside the directory")
-        # Publication: a usable mark removes every unread linked output; without one, only old CLIs.
         key = self.env["RUI_CACHE_BUILD_KEY"]
         for state in ("usable", "missing", "false"):
             with self.subTest(mark=state):
@@ -659,7 +647,6 @@ class PublicationTest(unittest.TestCase):
                     self.assertFalse(owners[directory].exists(), "owners go with their outputs")
                 for directory in kept:
                     self.assertTrue(directory.exists(), directory)
-        # A mark that missed the producer's current output declines publication and removes nothing.
         local, global_cache, owners, removed, kept = self.publisher_cache("missed", unread + 1)
         mark.write_text(json.dumps(dict(atime=True, marked=13)))
         os.utime(owners[kept[-3]], ns=(unread, 0))

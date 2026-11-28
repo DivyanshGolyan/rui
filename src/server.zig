@@ -137,8 +137,6 @@ const StopSignals = struct {
 };
 
 const Intake = struct {
-    /// What the intake admits under, copied from the Host once: the Host instance, the intake capacity and send
-    /// buffer, and the scratch facts its exchanges read.
     facts: Facts,
     replies: *Replies,
     store: *Store,
@@ -154,7 +152,6 @@ const Intake = struct {
     stdin: ?std.posix.fd_t = null,
     lifetime: host_settings.Interface.Lifetime = .detached,
     deadline_armed: bool = false,
-    /// Held lines, outside `intake_capacity`; served on this thread only.
     lines: line_intake.Pool = .{},
 
     const Facts = struct {
@@ -168,8 +165,6 @@ const Intake = struct {
         scratch_used: *const std.atomic.Value(u64),
     };
 
-    /// The intake over the Host's `shared` pointers and start-time `facts`, answering through `replies`. It starts no
-    /// workers; `init` adds them.
     fn parts(shared: server_replies.Shared, facts: server_replies.Facts, send_buffer_bytes: ?u32, replies: *Replies) Intake {
         return .{
             .facts = .{
@@ -189,9 +184,6 @@ const Intake = struct {
         };
     }
 
-    /// Upgrades an exchange whose headers named `GET /v1/line`. Lines are refused while
-    /// the Store is fenced or the Host stops. The ring's lock is held only to read its
-    /// newest generation and open the waker, not to allocate the line.
     fn upgradeLine(self: *Intake, exchange: *Exchange, leftover: []const u8) !void {
         if (exchange.header.instance) |identity| {
             if (!std.mem.eql(u8, &identity, &self.facts.instance)) return error.HostInstanceChanged;
@@ -604,7 +596,6 @@ const Intake = struct {
         }
     };
 
-    /// Takes ownership of `wake` (from openIntakeWake) only when it succeeds.
     fn init(self: *Intake, shared: server_replies.Shared, facts: server_replies.Facts, send_buffer_bytes: ?u32, replies: *Replies, wake: [2]std.posix.fd_t) !void {
         self.* = parts(shared, facts, send_buffer_bytes, replies);
         self.wake = wake;
@@ -723,17 +714,12 @@ const Intake = struct {
         _ = std.c.alarm(product_defaults.host_shutdown_seconds);
     }
 
-    /// The lines' share of an intake pass before polling: drains the wake pipe, re-arms
-    /// the commit waker, walks the ring's copy into each line, and fails every line once
-    /// the Store is fenced or the Host stops.
     fn serveLineWake(self: *Intake) void {
         var bytes: [256]u8 = undefined;
         var woke = false;
         while (std.c.read(self.wake[0], &bytes, bytes.len) > 0) woke = true;
         self.lines.rearm();
         if (self.lines.count == 0) return;
-        // A pass with no wake byte has no commit to walk: a commit that is not yet
-        // drained writes its byte after its record, so it is seen on a later pass.
         if (woke) {
             self.store.lockChanges();
             self.lines.capture(self.store.changes);
@@ -963,7 +949,6 @@ fn descriptorTransport(served: *const providers.Providers) descriptor_capacity.T
 
 extern "c" fn rui_write_readiness(fd: c_int, bytes: [*]const u8, length: usize) c_int;
 
-/// MCP calls and one re-list per configured server can hold sockets at once.
 const mcp_socket_capacity = @import("server_mcp.zig").capacity + host_settings.max_mcp_servers;
 
 fn reserveMcpDescriptors(requirement: *descriptor_capacity.Requirement) !void {
@@ -1088,11 +1073,8 @@ pub noinline fn serve(
     if (diagnostics) |*writer| try recordCapacity(writer, intake_capacity, descriptor_requirement.total, descriptor_limit_text);
     var startup_failure: []const u8 = "startup_error";
     errdefer if (diagnostics) |*writer| writer.record("failed", startup_failure);
-    // On the heap: each server's published view would otherwise sit in the serve frame, whose
-    // chain the main-thread stack ceiling bounds.
     const mcp_relist = try allocator.create(server_mcp_relist.Relist);
     defer allocator.destroy(mcp_relist);
-    // The Host's instance id is drawn once, here, and seeds the ttl re-list jitter, so Hosts' re-lists do not fall in step.
     var instance: protocol.InstanceId = undefined;
     try std.Io.randomSecure(io, &instance);
     mcp_relist.* = server_mcp_relist.Relist.init(allocator, mcp_servers, std.mem.readInt(u64, instance[0..8], .little));
@@ -1103,7 +1085,6 @@ pub noinline fn serve(
         return err;
     };
     defer storage.close() catch |err| stderr.print("rui: Store close failed: {s}\n", .{@errorName(err)});
-    // Registered after the Store's close, so it runs first: the endpoint retires before the Store closes and the lease releases.
     defer endpoint.retire() catch |err| stderr.print("rui: retained stale socket after cleanup failure: {s}\n", .{@errorName(err)});
     return finishServing(storage, failure, serveOpened(
         io,
@@ -1134,11 +1115,6 @@ pub noinline fn serve(
     ));
 }
 
-/// Takes what each Store kind needs before the Store opens. A SQLite Host
-/// holds its Store's lease; the endpoint waits for `openStore`, so a Store it
-/// refuses leaves the socket and interface directory untouched. A MySQL Host
-/// has no Store lock before its open, so it claims the endpoint first, then
-/// takes its lease, which keeps any census from removing the directory beside it.
 noinline fn acquireLease(
     io: std.Io,
     lease: *platform.StoreLease,
@@ -1157,10 +1133,6 @@ noinline fn acquireLease(
     if (!settings.interface.dir.anchored) try lease.paths.socket.set(socket_path);
 }
 
-/// Opens the Store, then, for SQLite, claims the endpoint. Each engine's claim
-/// happens in exactly one place, and a failed open or claim gives back what
-/// this call took. The caller owns the endpoint's retire and the Store's close
-/// once this returns.
 noinline fn openStore(
     io: std.Io,
     storage: *store_module.Store,
@@ -1172,7 +1144,6 @@ noinline fn openStore(
     mysql_url: ?*MysqlUrl,
     diagnostics: ?*HostDiagnostics,
 ) !void {
-    // A MySQL endpoint was claimed by `acquireLease`; a refused open gives it back here.
     errdefer if (mysql_url != null) endpoint.retire() catch {};
     try openStoreForHost(io, storage, lease, served, limits, has_mcp, mysql_url, diagnostics);
     if (mysql_url != null) return;
@@ -1184,8 +1155,6 @@ fn claimEndpoint(io: std.Io, directory: []const u8) !host_endpoint.Endpoint {
     return host_endpoint.claim(io, try .init(directory));
 }
 
-/// A stopping Host's socket goes as soon as its listener closes; the endpoint
-/// stays reserved until the Host exits.
 fn unbind(endpoint: *host_endpoint.Endpoint) void {
     endpoint.unbind() catch |err| stderr.print("rui: retained stale socket after cleanup failure: {s}\n", .{@errorName(err)});
 }
@@ -1754,8 +1723,6 @@ const HeaderReader = struct {
             error.UnknownRoute;
     }
 
-    /// The upgrade request: `Upgrade: rui-line/1`, a `Connection` token `Upgrade`, the wire
-    /// version, and an optional Host instance. A body or a framing header is refused.
     fn parseLineFields(bytes: []const u8) !Header {
         var fields = std.mem.splitSequence(u8, bytes, "\r\n");
         _ = fields.next() orelse return error.InvalidRequestLine;
@@ -1872,7 +1839,6 @@ fn linePair() ![2]c_int {
     return sockets;
 }
 
-/// Upgrade headers, then `frame` as one length-prefixed app frame in the same write.
 fn lineRequest(buffer: []u8, instance: []const u8, frame: []const u8) ![]const u8 {
     var length = (try std.fmt.bufPrint(buffer, "GET /v1/line HTTP/1.1\r\nUpgrade: rui-line/1\r\nConnection: Upgrade\r\nX-Rui-Wire-Version: {s}\r\nX-Rui-Host-Instance: {s}\r\n\r\n", .{ protocol.wire_version, instance })).len;
     if (frame.len != 0) {
@@ -1883,7 +1849,6 @@ fn lineRequest(buffer: []u8, instance: []const u8, frame: []const u8) ![]const u
     return buffer[0..length];
 }
 
-/// Reads what the peer has queued on a nonblocking socket. Empty means nothing yet.
 fn drainPeer(fd: c_int, out: []u8) []u8 {
     var used: usize = 0;
     while (used < out.len) {
@@ -1894,14 +1859,12 @@ fn drainPeer(fd: c_int, out: []u8) []u8 {
     return out[0..used];
 }
 
-/// Writes out a refused exchange's reply the way the loop does on POLLOUT.
 fn finishReply(exchange: *Intake.Exchange) !void {
     const reply = exchange.reply.?;
     var rounds: usize = 0;
     while (!(try reply.advance(exchange.fd))) : (rounds += 1) std.debug.assert(rounds < 8);
 }
 
-/// One intake pass over the lines, as the loop runs it: the wake work, then poll and service.
 fn passLines(intake: *Intake, now_ms: u64) !void {
     intake.serveLineWake();
     intake.polls.clearRetainingCapacity();
@@ -1911,7 +1874,6 @@ fn passLines(intake: *Intake, now_ms: u64) !void {
     intake.lines.reap(now_ms);
 }
 
-/// Writes one upgrade request, with `frame` as leftover app bytes, to a client peer.
 fn sendRequest(fd: c_int, buffer: []u8, instance: []const u8, frame: []const u8) !void {
     const bytes = try lineRequest(buffer, instance, frame);
     try std.testing.expectEqual(bytes.len, @as(usize, @intCast(std.c.write(fd, bytes.ptr, bytes.len))));
@@ -1950,7 +1912,6 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     storage.commitSubscriber().store(&intake.lines.subscriber, .release);
     defer storage.commitSubscriber().store(null, .release);
 
-    // Four connections: the open line, a wrong Host instance, a stopping Host, a fenced Store.
     const pairs = [_][2]c_int{ try linePair(), try linePair(), try linePair(), try linePair() };
     defer for (pairs) |pair| {
         _ = std.c.close(pair[1]);
@@ -1962,7 +1923,6 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     var configure = try store_module.testingCompleteConfiguration("line-host-first", "", root, "model-a");
     _ = try storage.configure(&configure, .{});
 
-    // The upgrade answers 101 and hello. The watch of every Session rides in the same write.
     const watch_all = "{\"type\":\"watch\",\"sessions\":\"all\"}";
     try sendRequest(pairs[0][1], &request, line_test_instance, watch_all);
     try intake.accept(pairs[0][0]);
@@ -1973,11 +1933,9 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     try std.testing.expect(std.mem.startsWith(u8, opened, "HTTP/1.1 101 Switching Protocols"));
     try std.testing.expect(std.mem.indexOf(u8, opened, "{\"type\":\"hello\"") != null);
 
-    // A commit writes one wake byte, and the line answers with a changed frame naming the new Session.
     configure.key.set("line-host-second") catch unreachable;
     const second = (try storage.configure(&configure, .{})).accepted.session;
     try std.testing.expectEqual(@as(usize, 1), drainPeer(wake[0], &wake_bytes).len);
-    // The byte was counted above; put it back so the pass sees the wake it announces.
     try std.testing.expectEqual(@as(isize, 1), std.c.write(wake[1], "x", 1));
     const walks_before_commit = intake.lines.captures;
     try passLines(&intake, 0);
@@ -1986,7 +1944,6 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     try std.testing.expect(std.mem.indexOf(u8, changed, "{\"type\":\"changed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, changed, second.slice()) != null);
 
-    // With nothing committed, a pass sends nothing and writes no wake byte.
     try passLines(&intake, 0);
     try std.testing.expectEqual(@as(usize, 0), drainPeer(pairs[0][1], &sink).len);
     try std.testing.expectEqual(@as(usize, 0), drainPeer(wake[0], &wake_bytes).len);
@@ -1994,7 +1951,6 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     try passLines(&intake, 0);
     try std.testing.expectEqual(walks, intake.lines.captures);
 
-    // A different Host instance is refused with 409 and leaves the open line alone.
     try sendRequest(pairs[1][1], &request, "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "");
     try intake.accept(pairs[1][0]);
     intake.exchanges.items[1].read() catch |err| intake.exchanges.items[1].fail(err);
@@ -2002,7 +1958,6 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     try std.testing.expect(std.mem.startsWith(u8, drainPeer(pairs[1][1], &sink), "HTTP/1.1 409"));
     try std.testing.expectEqual(@as(usize, 1), intake.lines.count);
 
-    // A stopping Host refuses a new line with 503, then fails the open line with its own frame and closes it.
     _ = host.lifecycle.advance(.stopping);
     try sendRequest(pairs[2][1], &request, line_test_instance, "");
     try intake.accept(pairs[2][0]);
@@ -2013,7 +1968,6 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     try std.testing.expect(std.mem.indexOf(u8, drainPeer(pairs[0][1], &sink), "{\"type\":\"failed\",\"code\":\"host_stopping\"}") != null);
     try std.testing.expectEqual(@as(usize, 0), intake.lines.count);
 
-    // A fenced Store refuses an upgrade with the canonical store failure, not a busy reply.
     host_parts.attach(&host, undefined);
     storage.fenced.store(true, .release);
     try sendRequest(pairs[3][1], &request, line_test_instance, "");
@@ -3737,7 +3691,6 @@ test "MCP socket capacity is reserved beside model and Bash descriptors" {
     try std.testing.expectEqual(before.inherited, requirement.inherited);
 }
 
-/// Prepares a test request the way an exchange does, with the header's drop and instance and request number 0.
 fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_request.Request, offer: ?*SessionEnvironments.Offer, parts: ?@import("InputCapture.zig").Loan) !void {
     try replies.prepare(reply, .{
         .socket = -1,
@@ -3752,8 +3705,6 @@ fn prepareTest(replies: *Replies, reply: *Reply, header: Header, request: *wire_
     });
 }
 
-/// The body a prepared reply sends, read back through a socket pair; it sends the whole reply and leaves it
-/// for the caller to deinit.
 fn sentBody(allocator: std.mem.Allocator, reply: *Reply) ![]u8 {
     const wire = try server_reply.sentWire(std.testing.io, allocator, reply);
     defer allocator.free(wire);
@@ -3938,9 +3889,6 @@ test "inline skills suggestions answer heap exhaustion as busy, not a catalog re
 }
 
 test "SH-51 a route that cannot serve a parts value refuses it as ordinary and leaves the Host serving" {
-    // A Session holds both parts producers: a compound Message and a read_image Resolution.
-    // Readers project them; every text-only route refuses a parts value and both parts routes
-    // refuse a text value as ordinary 409s. Only a Store that fenced itself fences dispatch.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
@@ -3985,7 +3933,6 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
     var retention = output_retention.Queue.initialize(host.io, root, .{ .used = &host.scratch_used, .limit = 9000 }, &.{});
     host.retention = &retention;
     const head = "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"";
-    // Each row expects a status and can require a substring in its response body.
     const Read = struct { path: []const u8, body: []const u8, status: []const u8 = "200", has: ?[]const u8 = null };
     const result_position = try store_module.testing.queryU64(&storage, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{selected.action_id});
     const text_admission = try store_module.testing.queryU64(&storage, "SELECT admission_id FROM message_admission WHERE command_key=?1", .{"parts-task"});
@@ -4005,15 +3952,12 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
         .{ .path = "read-action-arguments", .body = try std.fmt.allocPrint(arena, head ++ "read_action_arguments\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ session.slice(), selected.action_id }) },
         .{ .path = "read-action-call-id", .body = try std.fmt.allocPrint(arena, head ++ "read_action_call_id\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\"}}", .{ session.slice(), selected.action_id }) },
         .{ .path = "read-result", .body = try std.fmt.allocPrint(arena, head ++ "read_result\",\"store\":\"s\",\"key\":\"parts-message\"}}", .{}), .status = "409", .has = "result_not_ready" },
-        // Text-only routes on a parts Message and a parts Action Resolution.
         .{ .path = "activity-content", .body = try std.fmt.allocPrint(arena, head ++ "activity_content\",\"store\":\"s\",\"session\":\"{s}\",\"position\":\"{d}\",\"ordinal\":\"0\"}}", .{ session.slice(), admission_position }), .status = "409", .has = "ContentIsParts" },
         .{ .path = "activity-content", .body = try std.fmt.allocPrint(arena, head ++ "activity_content\",\"store\":\"s\",\"session\":\"{s}\",\"position\":\"{d}\",\"ordinal\":\"0\"}}", .{ session.slice(), message_position }), .status = "409", .has = "ContentIsParts" },
         .{ .path = "activity-content", .body = try std.fmt.allocPrint(arena, head ++ "activity_content\",\"store\":\"s\",\"session\":\"{s}\",\"position\":\"{d}\",\"ordinal\":\"1\"}}", .{ session.slice(), result_position }), .status = "409", .has = "ContentIsParts" },
         .{ .path = "read-action", .body = try std.fmt.allocPrint(arena, head ++ "read_action\",\"store\":\"s\",\"session\":\"{s}\",\"action\":\"{d}\",\"offset\":\"1\"}}", .{ session.slice(), selected.action_id }), .status = "400", .has = "invalid_cursor" },
-        // Both parts routes on a text value.
         .{ .path = "public-parts", .body = try std.fmt.allocPrint(arena, head ++ "public_parts\",\"store\":\"s\",\"session\":\"{s}\",\"owner\":{{\"message\":\"{d}\"}}}}", .{ session.slice(), text_admission }), .status = "409", .has = "ContentIsText" },
         .{ .path = "public-part-content", .body = try std.fmt.allocPrint(arena, head ++ "public_part_content\",\"store\":\"s\",\"session\":\"{s}\",\"owner\":{{\"message\":\"{d}\"}},\"part\":\"0\",\"start\":\"0\"}}", .{ session.slice(), text_admission }), .status = "409", .has = "ContentIsText" },
-        // A completed text result still streams after the ordinary refusals.
         .{ .path = "read-result", .body = try std.fmt.allocPrint(arena, head ++ "read_result\",\"store\":\"s\",\"key\":\"parts-task\"}}", .{}), .has = "Done." },
     };
     const Answer = struct { status: []const u8, body: []const u8 };
@@ -4061,7 +4005,6 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
         }
     }
 
-    // A Store that fails its own read fences, and so does the Host.
     try store_module.testingFailReadsOf(&storage, "action_operation");
     const failed = try exchangeRead(&host, arena, reads[0]);
     try std.testing.expect(std.mem.indexOf(u8, failed.body, "canonical_store_failure") != null);
@@ -4069,8 +4012,6 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
 }
 
 test "INS-11 public part content windows" {
-    // A Message holds a 5000-byte Text part and a named PNG part. The Host lists them,
-    // serves each part's exact bytes in windows and streams, and refuses everything else.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
@@ -4143,7 +4084,6 @@ test "INS-11 public part content windows" {
             try std.testing.expectEqual(.ready, intake.state);
             const reply = try intake.ensureReply();
             intake.prepare() catch |err| intake.fail(err);
-            // Every answer here fits the socket buffer, so delivery completes without a reader.
             try sendReply(serving.io, sockets[0], reply);
             var received: std.ArrayList(u8) = .empty;
             var chunk: [4096]u8 = undefined;
@@ -4158,7 +4098,6 @@ test "INS-11 public part content windows" {
     }.run;
     const head = "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"";
 
-    // The list: the manifest and every part, certified, in one report.
     const list = try exchange(&host, arena, "public-parts", try std.fmt.allocPrint(arena, head ++ "public_parts\",\"store\":\"s\",\"session\":\"{s}\",\"owner\":{{\"message\":\"{d}\"}}}}", .{ own.slice(), mixed }));
     try std.testing.expect(std.mem.startsWith(u8, list.header, "HTTP/1.1 200 "));
     const expected_list = try std.fmt.allocPrint(arena, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"public_parts\",\"session\":\"{s}\",\"value\":{{\"type\":\"parts\",\"bytes\":\"{d}\",\"sha256\":\"{s}\",\"owner\":{{\"message\":\"{d}\"}}}},\"parts\":[" ++
@@ -4199,7 +4138,6 @@ test "INS-11 public part content windows" {
             try std.testing.expectEqualStrings(try std.fmt.allocPrint(arena, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"parts_unavailable\",\"code\":\"{s}\"}}", .{read.refusal}), answer.body);
         }
     }
-    // The list refuses the same owners the part read does.
     for ([_][2][]const u8{ .{ own.slice(), text_message }, .{ foreign.slice(), message } }, [_][]const u8{ "ContentIsText", "ContentNotFound" }) |pair, code| {
         const answer = try exchange(&host, arena, "public-parts", try std.fmt.allocPrint(arena, head ++ "public_parts\",\"store\":\"s\",\"session\":\"{s}\",\"owner\":{s}}}", .{ pair[0], pair[1] }));
         try std.testing.expect(std.mem.indexOf(u8, answer.body, code) != null and std.mem.startsWith(u8, answer.header, "HTTP/1.1 409 "));
@@ -4347,7 +4285,6 @@ test "startup publishes every first list in one merge, so a tool moving between 
             return Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"" ++ name ++ "\",\"inputSchema\":{\"type\":\"object\"}}]}}");
         }
     }.of;
-    // First run: a lists search, b lists other. Second run: search moved to b and a lists find.
     const rounds = [_][2][]const u8{ .{ reply("search"), reply("other") }, .{ reply("find"), reply("search") } };
     for (rounds, [_][]const u8{ "a", "b" }) |round, search_owner| {
         var a: Script = .{ .reply = round[0] };
@@ -4384,7 +4321,6 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     try testing.testingStoreToolSet(&storage, &tmp, std.testing.io, null);
     defer storage.close() catch unreachable;
 
-    // Start a listener to learn a port, then close it: the server is down at startup.
     var down: Script = .{ .reply = "" };
     try down.start();
     down.stop();
@@ -4400,14 +4336,12 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     try std.testing.expect(storage.hostTools().host_tool_set.find("remote_lookup") == null);
     try std.testing.expectEqual(relist.Last.failed, owner.slots[0].last);
 
-    // The server comes up on a new port; the same configured entry now points at it.
     const description = "remote page";
     var up: Script = .{ .reply = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"remote_lookup\",\"description\":\"" ++ description ++ "\",\"inputSchema\":{\"type\":\"object\"}}]}}") };
     try up.start();
     defer up.stop();
     try servers[0].url.set(try std.fmt.bufPrint(&url, "http://127.0.0.1:{d}/mcp", .{up.port}));
 
-    // Before the retry time nothing is due; at the retry time the list begins and lands.
     const retry_at = owner.slots[0].retry_at_ms;
     var publish_failure: ?anyerror = null;
     try std.testing.expect(!owner.service(&storage, retry_at - 1, &publish_failure));
@@ -4416,7 +4350,6 @@ test "a server that was down at startup is listed by a backoff retry and the nex
     try std.testing.expectEqual(relist.Last.listed, owner.slots[0].last);
     try std.testing.expect(storage.hostTools().host_tool_set.find("remote_lookup") != null);
 
-    // An Operation admitted afterwards is offered the retried tool.
     var session: protocol.Bounded(protocol.max_session_bytes) = .{};
     var cwd: [protocol.max_workspace_bytes]u8 = undefined;
     var configure = try testing.completeConfiguration("retry-mcp-config", "", try testing.canonicalCwd(std.testing.io, &cwd), "model-a");
@@ -4500,10 +4433,6 @@ test "the Host's stop signals reach its handler until serve restores the previou
 }
 
 test "a stop signal handler racing detach never writes to the closed or a reused wake socket" {
-    // Rounds never wait for a hammer to be scheduled: those waits made the
-    // test's length the scheduler's, past its timeout on two starved cores
-    // (#1943). Scheduling now sets only how often a hammer lands in a round's
-    // window; a detach that does not wait still fails here run after run.
     const Hammer = struct {
         stop: std.atomic.Value(bool) = .init(false),
 
@@ -4545,7 +4474,6 @@ test "a stop signal handler racing detach never writes to the closed or a reused
 const MutationWitness = server_replies.MutationWitness;
 
 test "mutation decoder preserves base bytes and the entire command domain" {
-    // Only the version is normalized; an incorrect actual version is refused.
     var version_probe = MutationWitness.Hash.init(.{});
     try std.testing.expectError(error.TestUnexpectedResult, MutationWitness.hashResponse(&version_probe, "{\"version\":\"" ++ protocol.next_wire_version ++ "\",\"type\":\"configuration_reply\"}"));
     try MutationWitness.hashResponse(&version_probe, "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"configuration_reply\"}");
@@ -4588,8 +4516,6 @@ test "mutation decoder preserves base bytes and the entire command domain" {
                 }
             }
         }
-        // Other renderer branches: skills reload, idle stop, restored/unpinned
-        // intent, final Action selection, and initial Session allocation.
         var alternate = accepted;
         switch (kind) {
             .configure => alternate.accepted.skills = .unchanged,
@@ -4619,8 +4545,6 @@ test "mutation decoder preserves base bytes and the entire command domain" {
             try std.testing.expectError(error.InvalidResponse, MutationWitness.reply.decodeMutationReply(.{ .status = 200, .body = response.slice() }, "", binding).answer);
             try MutationWitness.hashResponse(&hash, response.slice());
             try MutationWitness.observe(&hash, response.slice(), 200, "", binding);
-            // Creation now requires a resolved receipt. Keep the legacy missing
-            // receipt probe above and witness a valid creation independently.
             var configuration: @import("creation_receipt.zig").Configuration = .{
                 .connection = @import("connection.zig").Name.parse("openai").?,
                 .model = .{},
@@ -4672,15 +4596,6 @@ test "mutation decoder preserves base bytes and the entire command domain" {
     try std.testing.expectEqual(@as(u16, 0xff), covered);
 }
 
-// Each symbol below is captured by the old decoders at 5472ccf5, independently
-// of command_spec's field tables. Keep the baseline artifact frozen; accepted
-// behavior changes are explicit exceptions in the comparison below.
-// Rows: label, then unedited outcome and set/remove/null for each listed field.
-// a/A = accepted, r/R = rejected (uppercase = replayed), c = conflict,
-// f = CanonicalStoreFailure, h = HostInvocationFailed, i = InvalidResponse,
-// o = InvalidObservation, b = RequestBindingMismatch, x = absent.
-// Captured with: zb zig build -j1 test -Dtest-filter="reply decoder frozen field domain"
-// in an isolated git archive of 5472ccf5; 102 rows cover 11,856 outcomes.
 const ReplyDomainWitness = struct {
     const reply = @import("protocol_reply.zig");
     const fixture = @embedFile("fixtures/command-reply-domain.txt");
@@ -4831,12 +4746,7 @@ const ReplyDomainWitness = struct {
         for (expected, actual, 0..) |base, got, index| {
             const field = if (index == 0) null else fields[(index - 1) / 3];
             const edit = if (index == 0) 0 else (index - 1) % 3;
-            // Slice 3 intentionally closes the old session_pin rejection/conflict
-            // hole: a present pinned value is accepted-only, even for its owner.
-            // An old successful or binding-mismatch Message work reply now needs
-            // the three required Host-derived members before it can be decoded.
             const missing_work = if (legacy_work) |missing| missing[index] else false;
-            // Adding an input receipt to a rejected Message observation now invalidates the reply.
             const rejected_message_input = std.mem.eql(u8, label, "observation/message/rejected") and edit == 0 and
                 field != null and field.?.path.len == 2 and std.mem.eql(u8, field.?.path[0], "observation") and
                 std.mem.eql(u8, field.?.path[1], "input");
@@ -4860,7 +4770,6 @@ const ReplyDomainWitness = struct {
         }
     }
 
-    // Keep the runtime edit sweeps out of the per-command inline expansions.
     noinline fn checkMutation(
         lines: *std.mem.SplitIterator(u8, .scalar),
         body: []const u8,

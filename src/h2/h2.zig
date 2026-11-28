@@ -9,7 +9,6 @@ const Origin = @import("Origin.zig");
 const tls_client = @import("tls_client");
 const url_value = @import("url");
 
-/// Loopback fixtures share the transport's existing peer and wire counters.
 pub const testing = if (@import("builtin").is_test) struct {
     pub const Peer = @import("testing/Peer.zig");
 } else struct {};
@@ -29,9 +28,6 @@ pub const openssl_version = "3.6.5";
 
 pub const max_url_bytes = url_value.max_url_bytes;
 pub const max_host_bytes = url_value.max_host_bytes;
-/// The most endpoints one client holds: a served connection each (16 at most, `connection.max_served`),
-/// that connection's model listing each (16 more) and the models.dev catalog (1).
-/// provider.Reactor checks that this covers the served set and every listing slot.
 pub const max_endpoints = 33;
 pub const max_fields = 16;
 pub const owned_fields = [_][]const u8{ "content-length", "accept-encoding", "connection", "keep-alive", "proxy-connection", "transfer-encoding", "upgrade", "te", "host" };

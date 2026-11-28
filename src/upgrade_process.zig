@@ -7,9 +7,6 @@ pub fn check(cancellation: ?*const client.Cancellation) error{Cancelled}!void {
     if (cancellation) |token| if (token.stopped.load(.acquire)) return error.Cancelled;
 }
 
-/// The existing file-held upgrade interposition, with an acknowledgement so
-/// fixtures order peers by a reached transition rather than a scheduling race.
-/// No gate variable means no effects. The fixture owns both temporary names.
 pub fn waitForTestGate(allocator: std.mem.Allocator, io: std.Io, selected_gate: ?[]const u8, cancellation: ?*const client.Cancellation, timeout: std.Io.Duration) !void {
     const gate = selected_gate orelse return;
     try check(cancellation);
@@ -37,12 +34,9 @@ pub fn waitForTestGate(allocator: std.mem.Allocator, io: std.Io, selected_gate: 
 
 pub const Result = std.process.RunResult;
 
-/// Per-invocation context, never a mutation of the coordinator process. The
-/// caller owns the map through completion (including cancellation/reaping).
 pub const Context = struct {
     environ_map: ?*const std.process.Environ.Map = null,
     cwd: std.process.Child.Cwd = .inherit,
-    /// Opaque checked settings handoff, transported only through private stdin.
     input: ?[]const u8 = null,
 };
 
@@ -147,8 +141,6 @@ pub fn output(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8
     return result.stdout;
 }
 
-/// One upgrade run owns the working address family and its final diagnostic.
-/// No family preference survives the run or changes the system resolver.
 pub const Download = struct {
     family: policy.Family = .automatic,
     stderr: ?[]u8 = null,
@@ -224,7 +216,6 @@ test "upgrade process download failure retains only the last attempt's diagnosti
     const allocator = std.testing.allocator;
     var diagnostic: Download = .{};
     defer diagnostic.deinit(allocator);
-    // The first attempt's exit 6 is retried; only the retry's stderr survives.
     try std.testing.expectError(error.ReleaseDownloadFailed, downloadFixture(allocator,
         \\#!/bin/sh
         \\for argument; do [ "$argument" = --ipv4 ] && { printf 'retry earlier line\nretry last failure\n' >&2; exit 28; }; done
@@ -236,7 +227,6 @@ test "upgrade process download failure retains only the last attempt's diagnosti
     var writer = std.Io.Writer.fixed(&buffer);
     try diagnostic.write(&writer);
     try std.testing.expectEqualStrings("retry last failure\n", writer.buffered());
-    // A later failed download replaces (and frees) the previous capture.
     try std.testing.expectError(error.ReleaseDownloadFailed, downloadFixture(allocator, "#!/bin/sh\nprintf replacement >&2; exit 1\n", &diagnostic));
     try std.testing.expectEqualStrings("replacement", diagnostic.stderr.?);
     try std.testing.expectError(error.UpgradeChildFailed, output(allocator, std.testing.io, &.{ "sh", "-c", "exit 1" }, null, 1024));
@@ -415,9 +405,7 @@ test "upgrade test gate is opt-in, acknowledges only held gates and bounds cance
     defer allocator.free(entered);
     var token: client.Cancellation = .{};
     token.requestStop();
-    // Unset gate is inert, even for an already cancelled caller.
     try waitForTestGate(allocator, io, null, &token, .fromSeconds(0));
-    // A released/absent gate creates no acknowledgement.
     try waitForTestGate(allocator, io, gate, null, .fromSeconds(0));
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, entered, .{}));
     const file = try std.Io.Dir.cwd().createFile(io, gate, .{});
@@ -426,7 +414,6 @@ test "upgrade test gate is opt-in, acknowledges only held gates and bounds cance
     try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, entered, .{}));
     try std.testing.expectError(error.Timeout, waitForTestGate(allocator, io, gate, null, .fromSeconds(0)));
     _ = try std.Io.Dir.cwd().statFile(io, entered, .{});
-    // The held input still belongs to the fixture, including on timeout.
     _ = try std.Io.Dir.cwd().statFile(io, gate, .{});
 }
 

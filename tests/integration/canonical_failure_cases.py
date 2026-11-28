@@ -144,8 +144,6 @@ def binding_cases(state):
     home.mkdir(mode=0o700)
     store = home / "store"
     host = fixture.start_host(store, None)
-    # ADM-19 owns the mutation and corruption matrix. This witness checks
-    # that the real client binds the reply to its generated capture.
     route = "/v1/message"
     try:
         session = fixture.configure(home, store, "binding-session", None, "gpt-6-sol")

@@ -85,10 +85,8 @@ test "MCP settlement saves one decoded presentation line or the tool name" {
                     .decoded_arguments = line.arguments,
                 }});
                 errdefer std.debug.print("MCP arguments: {s}\n", .{line.arguments});
-                // The call keeps the label the model gave, or with none the tool's name, which is what the call has always read as.
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE label=?1 AND subject IS NULL", .{line.expected}));
                 const page = try store_core.activityPageForTesting(&storage, .{ .session = session });
-                // A call whose arguments are not one JSON object is rejected: it is no Action, so Activity counts no call.
                 if (page.aggregates.?.call_activity.count == 1) {
                     try std.testing.expectEqualStrings(line.expected, page.aggregates.?.call_activity.entries[0].presentation.line.?.words.slice());
                 } else {
@@ -341,10 +339,8 @@ test "MCP promotion keeps old frozen Operations eligible without hiding finite w
     }.run);
 }
 
-/// One saved call of the line matrix: the tool, its arguments and the line every reader derives for it (null: no line).
 const LineCase = struct { name: []const u8, arguments: []const u8, expected: ?[]const u8 };
 
-/// Settles `cases` as one Operation's calls on `session` and returns nothing; the readers are asked afterwards.
 fn settleLineCases(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, prefix: []const u8, cases: []const LineCase) !void {
     var key: [32]u8 = undefined;
     const input = try std.fmt.bufPrint(&key, "{s}-input", .{prefix});
@@ -363,8 +359,6 @@ fn settleLineCases(storage: *Store, tmp: *std.testing.TmpDir, session: []const u
     try settleCallsForTesting(storage, tmp, binding, prefix, calls[0..cases.len]);
 }
 
-/// A Session's calls as Activity shows them: every call is a `call` row whose `description` is its line, and a rejected call is
-/// also a `tool_result` row whose presentation carries it. Each case's line is checked on both, the rejected ones in order.
 fn expectActivityLines(storage: *Store, session: []const u8, cases: []const LineCase, rejected: []const bool) !void {
     var request: protocol.ActivityPage = .{ .kinds = .initMany(&.{.call}) };
     try request.session.set(session);
@@ -376,7 +370,6 @@ fn expectActivityLines(storage: *Store, session: []const u8, cases: []const Line
             try std.testing.expectEqualStrings(expected, call.description.?.slice());
         } else try std.testing.expect(call.description == null);
     }
-    // A rejected call's result is published once every call of its Operation is fulfilled, so only a Session of rejected calls has them.
     var count: usize = 0;
     for (rejected) |yes| count += @intFromBool(yes);
     if (count != cases.len) return;
@@ -418,7 +411,6 @@ test "TPR-4 a call reads its line from its tool, whether a tool served it and th
             var workspace: [protocol.max_workspace_bytes]u8 = undefined;
             const cwd = try canonicalCwd(std.testing.io, &workspace);
 
-            // A Session that offers Bash, a core tool, an MCP tool: each call is accepted, or rejected for what it carried.
             var offered = try completeConfiguration("line-offered", "", cwd, "model-a");
             offered.configuration.tools = try .of(&.{ "bash", "fetch_page", "find_tools" });
             offered.configuration.permission_mode.state = .value;
@@ -437,8 +429,6 @@ test "TPR-4 a call reads its line from its tool, whether a tool served it and th
             try settleLineCases(&storage, &tmp, offered_session.slice(), "line-offered-calls", &offered_cases);
             try expectActivityLines(&storage, offered_session.slice(), &offered_cases, &offered_rejected);
 
-            // A Session that offers nothing: a Bash call that said what it did keeps those words, a core tool keeps its own,
-            // and an MCP tool nothing served has none.
             var bare = try completeConfiguration("line-bare", "", cwd, "model-a");
             bare.configuration.tools = try .of(&.{});
             const bare_session = (try storage.configure(&bare, .{})).accepted.session;
@@ -453,7 +443,6 @@ test "TPR-4 a call reads its line from its tool, whether a tool served it and th
             try settleLineCases(&storage, &tmp, bare_session.slice(), "line-bare-calls", &bare_cases);
             try expectActivityLines(&storage, bare_session.slice(), &bare_cases, &bare_rejected);
 
-            // A lane root that declares an app tool: its call saves no label, so it has no line.
             const declaration = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
             var lane = try completeConfiguration("line-lane", "", cwd, "model-a");
             lane.configuration.tools = try .of(&.{});

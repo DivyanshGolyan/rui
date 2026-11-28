@@ -4,9 +4,6 @@ import { test } from "node:test";
 import { Session } from "../src/sessions.ts";
 import { scriptedLink, settle } from "./scripted-line.ts";
 
-// A Session's watch crosses its attached tree: the Host nudges the root when a child's commit reaches the root's feed.
-// Each nudge below plays one such commit, so each read sees the page the Host would serve then.
-
 test("follow crosses attached tree work after the root Turn ended and yields a forwarded approval", { timeout: 5000 }, async () => {
 	let pages = 0;
 	const controller = new AbortController();

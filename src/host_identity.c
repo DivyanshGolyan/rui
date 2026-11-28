@@ -79,8 +79,6 @@ static int canonical(const char *path, struct identity *result) {
 }
 
 #if defined(__linux__)
-/* A directory descriptor never retargets a reused PID. All subsequent proc
- * reads are relative to this descriptor, including the final fingerprint. */
 static int read_proc(int directory, const char *name, unsigned char *data, size_t cap, size_t *length) {
     int fd = openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) return errno;
@@ -289,9 +287,6 @@ static void status_field(const char *line, const char *field, unsigned long long
 }
 #endif
 
-/* What Activity Monitor calls Memory on macOS (phys_footprint). Linux has no
- * footprint; anonymous and shared resident pages plus swap come closest, as
- * plain RSS also counts shared file pages. */
 int rui_process_footprint(int pid, unsigned long long *bytes) {
     if (!bytes) return EINVAL;
     *bytes = 0;

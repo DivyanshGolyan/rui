@@ -1,4 +1,3 @@
-"""The deep-modules allowance ratchet: size growth fails, renames and shrinkage pass."""
 import os
 from pathlib import Path
 import subprocess
@@ -25,7 +24,6 @@ class GrowthTest(unittest.TestCase):
         self.assertEqual(allowance.growth(TANGLE_BASE, TANGLE_BASE), [])
 
     def test_renamed_members_and_files_pass(self):
-        # Same entries and member counts under new names: a behavior-neutral refactor.
         renamed = "tangle a,b,x\ntangle d,y\n"
         self.assertEqual(allowance.growth(TANGLE_BASE, renamed), [])
         moved = "module-cycle src/x.zig,src/y.zig\n"
@@ -94,8 +92,6 @@ DIAGNOSTIC = """pub const Lint = enum {
 
 
 class NewLintTest(unittest.TestCase):
-    """CI-103: a lint the merge base does not have starts from a baseline; one it has may not grow."""
-
     def test_lint_names_reads_the_enum_members(self):
         self.assertEqual(allowance.lint_names(DIAGNOSTIC), {"module-cycle", "tangle", "field-leak", "shallow-module"})
         self.assertIsNone(allowance.lint_names("const x = 1;\n"))
@@ -121,8 +117,6 @@ class NewLintTest(unittest.TestCase):
 
 
 class CheckTest(unittest.TestCase):
-    """The merge-base wiring, against a temporary repository whose origin/main is its first commit."""
-
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

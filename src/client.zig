@@ -114,7 +114,7 @@ pub const Requests = struct {
         const carried: ?Environment = if (captured.target == .message) environment else null;
         if (carried) |value| if (value.bytes() > protocol.max_environment_bytes) return .fail(null, error.EnvironmentTooLarge);
         const paths = captured.resolvePaths(self.io) catch |err| return .fail(.store, err);
-        captured.paths = paths; // retain the invocation's route for failure reporting
+        captured.paths = paths;
         const reply = switch (sendSource(self, &paths, std.meta.activeTag(captured.target).route(), self.mutation_timing, captured.length, &captured.file, null, null, carried, reply_buffer, null)) {
             .done => |reply| reply,
             .failed => |failure| return .fail(failure.step, failure.err),
@@ -156,7 +156,6 @@ pub const Requests = struct {
         return self.observeMessageAt(&paths, address);
     }
 
-    /// The same answer on a route the caller already resolved, so a worker's reads share one Store.
     pub fn observeMessageAt(self: Requests, paths: *const platform.Paths, address: *const protocol_reply.MessageAddress) !protocol_reply.ObservationReply {
         var buffer: ObservationBuffer = .{};
         const reply = try self.observeCommandAt(paths, address.key.slice(), null, &buffer, null);
@@ -236,8 +235,6 @@ pub const Requests = struct {
         return readReportResponse(self, fd, sink, reply_buffer);
     }
 
-    /// One Archived window page of at most `window.rows` rows from `window.cursor` (`head`, `tail`, `below` or `above`); the reply is read
-    /// with `protocol_reply.ArchivedWindowPage.read`.
     pub fn listArchivedWindow(self: Requests, store_path: []const u8, window: session_list.ArchivedWindow, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
         reply_buffer.len = 0;
         try self.check();
@@ -292,14 +289,12 @@ pub const Requests = struct {
         return readActionContent(self, &paths, session, action_id, protocol.read_action_call_id_request, "/v1/read-action-call-id", destination, reply_buffer);
     }
 
-    /// Refuses an invalid target before resolving the Store selector, so a bad target never touches the Store.
     fn actionContentPaths(self: Requests, store_path: []const u8, session: []const u8, action_id: u64) !platform.Paths {
         try self.check();
         if (!protocol.validSessionId(session) or action_id == 0) return error.InvalidTarget;
         return resolveClientPaths(self.io, store_path);
     }
 
-    /// Validates the Activity request before resolving its worker-owned route.
     pub fn resolveActivityRoute(self: Requests, store_path: []const u8, session: []const u8, cursor: protocol_reply.ActivityCursor) !platform.Paths {
         try self.check();
         try protocol_reply.validateIdentityInputs("", session);
@@ -337,8 +332,6 @@ pub const Requests = struct {
         };
     }
 
-    /// Asks the Host to list `server` (or every configured server when null) again. The reply
-    /// names each asked server and the generation it was given; `toolsStatus` reports when it lands.
     pub fn reloadTools(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, server: ?[]const u8) !ToolsAsked {
         try self.check();
         const paths = try resolveClientPaths(self.io, store_path);
@@ -355,7 +348,6 @@ pub const Requests = struct {
         return parseToolsAsked(gpa, reply);
     }
 
-    /// Reads every configured server's list status: its state, last outcome, finished generation and tool count.
     pub fn toolsStatus(self: Requests, gpa: std.mem.Allocator, store_path: []const u8) !ToolsStatus {
         try self.check();
         const paths = try resolveClientPaths(self.io, store_path);
@@ -417,8 +409,6 @@ pub const Requests = struct {
         return protocol_reply.decodeSkillSuggestions(gpa, sink.bytes.items, prefix);
     }
 
-    /// The owner's whole certified part list, streamed into `sink` (a report scratch file);
-    /// decode it with `protocol_reply.PublicPartsReply`.
     pub fn readPublicParts(self: Requests, store_path: []const u8, session: []const u8, owner: content_value.Owner, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
         reply_buffer.len = 0;
         try self.check();
@@ -440,7 +430,6 @@ pub const Requests = struct {
         return readReportResponse(self, fd, sink, reply_buffer);
     }
 
-    /// One part's whole stream; its length and digest must match the certified `part`.
     pub fn readPublicPartContent(self: Requests, store_path: []const u8, session: []const u8, owner: content_value.Owner, part: content_value.Part, sink: anytype) !?protocol_reply.ReadFailure {
         const fd = try self.openPublicPart(store_path, session, owner, part);
         defer closeSocket(self.io, fd);
@@ -453,7 +442,6 @@ pub const Requests = struct {
         return readPublicContentResponse(self, fd, .{ .bytes = part.reference.length, .digest = part.reference.digest }, sink);
     }
 
-    /// The first line of one Text part; the stream's length must match the certified `part`.
     pub fn readPublicPartPrefix(self: Requests, store_path: []const u8, session: []const u8, owner: content_value.Owner, part: content_value.Part, buffer: []u8) !protocol_reply.ActivityPrefixReply {
         const fd = try self.openPublicPart(store_path, session, owner, part);
         defer closeSocket(self.io, fd);
@@ -522,8 +510,6 @@ pub const Requests = struct {
     }
 };
 
-/// A Session read capability. A bound route borrows Paths for the worker's lifetime;
-/// it exposes only the read operations used by Session presentation.
 pub const SessionReads = struct {
     requests: Requests,
     session: []const u8,
@@ -545,8 +531,6 @@ pub const SessionReads = struct {
         return self.session;
     }
 
-    /// Standalone Displays retain their caller-provided context; a bound worker
-    /// keeps its original route and read context through the whole stream.
     pub fn withStandaloneRequests(self: SessionReads, requests: Requests) SessionReads {
         return switch (self.route) {
             .selected => .{ .requests = requests, .session = self.session, .route = self.route },
@@ -684,7 +668,6 @@ pub const MessageInput = struct {
     operands: []const MessageOperand = &.{},
     operand_stdin: OperandStdin = .process,
     configuration: ?ConfigureInput = null,
-    /// Refuse the Message unless the Session's provider is served (the Host checks it at admission).
     require_model: bool = false,
 };
 
@@ -747,14 +730,12 @@ pub const ObservationBuffer = protocol.CommandObservationBuffer;
 pub const HostStopInput = struct {
     store: []const u8,
     instance: protocol.InstanceId,
-    /// Asks for a draining pause of this many seconds (1..86400).
     drain_seconds: ?u32 = null,
     drop_reply: ?[]const u8 = null,
 };
 
 pub const HostStopResult = union(enum) {
     acknowledged,
-    /// A draining pause is in force until this Unix time in milliseconds.
     draining: u64,
     instance_changed,
     unavailable,
@@ -811,19 +792,13 @@ pub fn hostStatus(io: std.Io, store_path: []const u8) protocol_reply.HostStatus 
     return hostStatusUntil(io, store_path, null);
 }
 
-/// Platform derives placement; only this wire client resolves MySQL identity.
-/// Legacy opaque-id/runtime selections and saved-directory selections converge
-/// on the same Paths value before any mutation is encoded.
 pub fn resolveClientPaths(io: std.Io, supplied: []const u8) !platform.Paths {
     var paths = try platform.resolveClientPaths(io, supplied);
     if (paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice())) try resolveMysqlIdentity(io, &paths);
     return paths;
 }
 
-/// Startup callers can bound the entire readiness loop, including each probe.
 pub fn hostStatusUntil(io: std.Io, store_path: []const u8, deadline: ?i128) protocol_reply.HostStatus {
-    // Observation discovers identity in its one bounded Host-info exchange.
-    // Mutation resolution would do an eager, separately timed exchange here.
     const paths = platform.resolveClientPaths(io, store_path) catch |err| return switch (err) {
         error.FileNotFound => .unavailable,
         else => .access_failure,
@@ -831,9 +806,6 @@ pub fn hostStatusUntil(io: std.Io, store_path: []const u8, deadline: ?i128) prot
     return hostStatusAt(io, &paths, deadline);
 }
 
-// A flat socket is only a read-only hint when the current endpoint is absent
-// and the SQLite Store is owned. All lifecycle decisions still authenticate
-// its peer and confirm the Host through the ordinary upgrade observation.
 fn upgradePaths(io: std.Io, paths: *const platform.Paths) platform.Paths {
     var buffer: [platform.max_socket_path_bytes]u8 = undefined;
     const legacy = platform.legacySocketForCanonical(paths.host_directory.slice(), &buffer) catch return paths.*;
@@ -885,8 +857,6 @@ pub fn observeHostProcessAt(io: std.Io, paths: *const platform.Paths, deadline: 
     };
 }
 
-/// A wire mismatch is not readiness. Only Upgrade's pinned-process owner may
-/// use its same-connection peer PID to replace an obsolete terminal client.
 pub const HostProcessReading = union(enum) {
     ready: ObservedHost,
     incompatible: c_int,
@@ -906,15 +876,10 @@ pub fn observeHostProcessForUpgrade(io: std.Io, store_path: []const u8, deadline
     };
 }
 
-/// What an upgrade reads of one running Host. `foreign` marks a Host on another
-/// wire: its facts are the `host status` envelope its own executable prints, and
-/// it is stopped by that executable's `host pause`. No per-wire decoder exists.
 pub const HostControlObservation = struct {
     foreign: bool,
     facts: StatusFacts,
     pid: c_int,
-    /// Local discovery routing, never wire Store identity. Most direct readers
-    /// already hold DIR; socket discovery must retain it for restart-all.
     host_directory: @import("host_settings.zig").OsBytes(protocol.max_store_bytes) = .{},
 
     pub fn directory(self: *const HostControlObservation) []const u8 {
@@ -922,7 +887,6 @@ pub const HostControlObservation = struct {
     }
 };
 
-/// The facts an upgrade decision reads from a Host, whichever wire it speaks.
 pub const StatusFacts = struct {
     instance: protocol.InstanceId,
     store: protocol.Bounded(protocol.max_store_bytes) = .{},
@@ -936,16 +900,10 @@ pub fn observeHostForUpgrade(allocator: std.mem.Allocator, io: std.Io, store_pat
     return observeHostForUpgradeAt(allocator, io, &selected, hostObservationDeadline(io, deadline), .{});
 }
 
-/// `until` is the shared discovery budget for the socket exchange and, after a
-/// wrong-wire reply, for the foreign read.
 fn observeHostForUpgradeAt(allocator: std.mem.Allocator, io: std.Io, paths: *const platform.Paths, until: i128, foreign: ForeignHostReader) !HostControlObservation {
-    // One current-wire exchange either observes the Host or advertises the wire
-    // it speaks. Another wire is read through its own executable, so every
-    // supported Host costs one socket exchange inside the shared discovery budget (#1835).
     return switch (try readHostControlAt(io, paths, until, .upgrade)) {
         .compatible => |observed| .{ .foreign = false, .facts = statusOf(observed.info), .pid = observed.pid, .host_directory = observed.host_directory },
         .incompatible => |peer| foreign_observation: {
-            // The DIR the caller holds addresses the Host's own `host status`.
             if (paths.host_directory.len == 0) return error.HostDirectoryUnavailable;
             const facts = try readForeignHost(allocator, io, peer.pid, paths.host_directory.slice(), until, foreign);
             break :foreign_observation .{ .foreign = true, .facts = facts, .pid = peer.pid, .host_directory = paths.host_directory };
@@ -953,8 +911,6 @@ fn observeHostForUpgradeAt(allocator: std.mem.Allocator, io: std.Io, paths: *con
     };
 }
 
-/// The replaceable parts of a foreign read. Production reads the Host's own
-/// `host status` and the pid's kernel generation; tests substitute either one.
 pub const ForeignHostReader = struct {
     status: *const fn (allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128) anyerror!StatusFacts = readForeignHostStatus,
     generation: *const fn (pid: c_int) anyerror!u64 = @import("host_identity.zig").generation,
@@ -964,8 +920,6 @@ fn statusOf(info: protocol_reply.HostInfoFacts) StatusFacts {
     return .{ .instance = info.instance, .store = info.store, .active_capacity = info.active_capacity, .settings_digest = info.settings_digest };
 }
 
-/// Reads a Host on another wire through the executable that runs it. The
-/// executable is the pid's own snapshot, and the pid must keep its generation.
 fn readForeignHost(allocator: std.mem.Allocator, io: std.Io, pid: c_int, directory: []const u8, until: i128, reader: ForeignHostReader) !StatusFacts {
     const identity = @import("host_identity.zig");
     var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = allocator };
@@ -976,9 +930,6 @@ fn readForeignHost(allocator: std.mem.Allocator, io: std.Io, pid: c_int, directo
     return facts;
 }
 
-/// The one reader of a foreign Host's facts: its executable's public `host
-/// status --store DIR`, decoded by parseUpgradeStatus. The envelope's own
-/// version is not checked; any failure leaves the Host unobserved, never stopped.
 pub fn readForeignHostStatus(allocator: std.mem.Allocator, io: std.Io, executable: []const u8, directory: []const u8, until: i128) !StatusFacts {
     if (until <= std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds) return error.TransferInactive;
     const processes = try std.process.run(allocator, io, .{
@@ -995,20 +946,11 @@ pub fn readForeignHostStatus(allocator: std.mem.Allocator, io: std.Io, executabl
 
 const foreign_status_limit = 64 * 1024;
 
-/// What one listed socket showed. `unanswered` is a refusal or missing socket
-/// at connect, after the retry: nothing accepted, so the census looks at its
-/// endpoint once more. Every failure after a connection is an error instead.
 pub const SocketObservation = union(enum) { unanswered: anyerror, observed: HostControlObservation };
 
-/// A refused connect is retried until `refused_until` (default: 200 ms from
-/// now) for a Host that bound its socket but is not listening yet. A census
-/// passes one shared window for every socket, so sockets that refuse cost one
-/// window in total, not one each.
 pub fn observeHostForUpgradeAtSocket(allocator: std.mem.Allocator, io: std.Io, socket_path: []const u8, deadline: ?i128, refused_until: ?i128) !SocketObservation {
     const until = hostObservationDeadline(io, deadline);
     const address = try std.Io.net.UnixAddress.init(socket_path);
-    // Retrying a refusal stops at the window; each attempt still has its own
-    // bounded connect, so a closed window leaves exactly one attempt.
     const connect_until = @min(until, refused_until orelse refusedConnectWindow(io));
     const fd = connection: {
         while (true) {
@@ -1041,8 +983,6 @@ pub fn observeHostForUpgradeAtSocket(allocator: std.mem.Allocator, io: std.Io, s
         return error.HostServeArgumentsUnreadable;
     };
     const supplied = sources.dir orelse return error.HostServeStoreMissing;
-    // A relative argv path is not relative to this client. Without a verified
-    // canonical identity, report it rather than probing a guessed Store.
     if (!std.fs.path.isAbsolute(supplied)) return error.HostServeStoreRelative;
     const paths = try resolveClientPaths(io, supplied);
     if (!std.mem.eql(u8, paths.socket.slice(), socket_path)) return error.HostSocketStoreMismatch;
@@ -1051,8 +991,6 @@ pub fn observeHostForUpgradeAtSocket(allocator: std.mem.Allocator, io: std.Io, s
     return .{ .observed = observed };
 }
 
-/// Authenticate the process at the saved DIR socket without decoding its wire
-/// or resolving MySQL identity. The caller owns (and must wipe) the snapshot.
 pub fn observeUpgradePeer(allocator: std.mem.Allocator, io: std.Io, directory: []const u8, deadline: ?i128) !@import("host_identity.zig").Snapshot {
     const paths = try platform.resolveClientPaths(io, directory);
     const selected = upgradePaths(io, &paths);
@@ -1063,8 +1001,6 @@ pub fn observeUpgradePeer(allocator: std.mem.Allocator, io: std.Io, directory: [
     return identity.snapshot(allocator, try identity.peer(fd));
 }
 
-/// The public status envelope, not a foreign Host wire decoder. Additive fields
-/// are harmless; the envelope's version is a wire version, not a build identity.
 pub fn parseUpgradeStatus(allocator: std.mem.Allocator, bytes: []const u8) !?StatusFacts {
     if (bytes.len > 64 * 1024) return null;
     const Envelope = struct {
@@ -1088,7 +1024,6 @@ pub fn parseUpgradeStatus(allocator: std.mem.Allocator, bytes: []const u8) !?Sta
     };
     facts.store.set(value.store orelse return null) catch return null;
     if (value.settings_digest) |text| {
-        // The spelling the Host's own status writes: 64 lowercase hex digits.
         if (text.len != 64) return null;
         for (text) |byte| if (!std.ascii.isDigit(byte) and !(byte >= 'a' and byte <= 'f')) return null;
         var digest: @import("host_settings_handoff.zig").Digest = undefined;
@@ -1098,16 +1033,11 @@ pub fn parseUpgradeStatus(allocator: std.mem.Allocator, bytes: []const u8) !?Sta
     return facts;
 }
 
-/// Read-only census results. A process-table PID is only a hint; observations
-/// below authenticate the resolved socket and confirm the hinted generation.
-/// Paths are OS bytes and are owned independently of the temporary snapshots.
 pub const UpgradeCandidate = struct {
     socket: ?[]const u8 = null,
     directory: ?[]const u8 = null,
     pid: ?c_int = null,
     generation: ?u64 = null,
-    /// `unanswered` holds a socket that refused or vanished at connect until
-    /// `settleUnansweredSockets` decides it. Callers never see `unanswered`.
     result: union(enum) { observed: HostControlObservation, failed: anyerror, unanswered: anyerror },
 
     pub fn deinit(self: UpgradeCandidate, allocator: std.mem.Allocator) void {
@@ -1123,8 +1053,6 @@ fn knownUpgradeSocket(candidates: []const UpgradeCandidate, socket: []const u8) 
     return false;
 }
 
-/// Takes ownership on success. Keep one result for a socket found by both
-/// census routes, preferring authenticated facts over an earlier failed hint.
 fn appendUpgradeCandidate(allocator: std.mem.Allocator, candidates: *std.ArrayList(UpgradeCandidate), candidate: UpgradeCandidate) !void {
     if (candidate.socket) |socket| {
         for (candidates.items) |*existing| {
@@ -1142,10 +1070,6 @@ fn appendUpgradeCandidate(allocator: std.mem.Allocator, candidates: *std.ArrayLi
     try candidates.append(allocator, candidate);
 }
 
-/// Union the endpoint census (which removes every endpoint it proves dead)
-/// with same-user process hints. A vanished or unreadable unrelated process is
-/// not a Host failure. Once argv identifies a Host, unreadable required
-/// sources are an explained per-Host failure instead.
 pub fn discoverUpgradeHosts(allocator: std.mem.Allocator, io: std.Io, cancellation: ?*const Cancellation) ![]UpgradeCandidate {
     const requests: Requests = .{ .io = io, .cancellation = cancellation };
     try requests.check();
@@ -1156,8 +1080,6 @@ pub fn discoverUpgradeHosts(allocator: std.mem.Allocator, io: std.Io, cancellati
     }
     const sockets = try host_endpoint.census(allocator, io);
     defer host_endpoint.freeSockets(allocator, sockets);
-    // One window for the whole census: sockets that refuse cost 200 ms in
-    // total, not 200 ms each, one after another, before any restart.
     const refused_until = refusedConnectWindow(io);
     for (sockets) |socket| {
         try requests.check();
@@ -1200,7 +1122,6 @@ pub fn discoverUpgradeHosts(allocator: std.mem.Allocator, io: std.Io, cancellati
         var snapshot = identity.snapshot(allocator, pid) catch continue;
         defer snapshot.deinit(allocator);
         if (snapshot.argv.len < 3 or !std.mem.eql(u8, snapshot.argv[1], "host") or !std.mem.eql(u8, snapshot.argv[2], "serve")) continue;
-        // A socket census may have already authenticated this same Host.
         var known = false;
         for (candidates.items) |candidate| if (candidate.result == .observed and candidate.result.observed.pid == pid and candidate.generation == snapshot.started) {
             known = true;
@@ -1225,9 +1146,6 @@ pub fn discoverUpgradeHosts(allocator: std.mem.Allocator, io: std.Io, cancellati
             if (knownUpgradeSocket(candidates.items, paths.socket.slice())) break :result .{ .failed = error.HostPeerPidMismatch };
             var peer = observeUpgradePeer(allocator, io, directory, null) catch |err| {
                 if (err != error.FileNotFound) break :result .{ .failed = err };
-                // No endpoint where this build derives it: a Host of a release
-                // that served elsewhere. Read it through its own executable,
-                // as a Host on another wire is, rather than through a path.
                 break :result if (readMovedHost(allocator, io, pid, paths.selector())) |observed| .{ .observed = observed } else |failure| .{ .failed = failure };
             };
             defer peer.deinit(allocator);
@@ -1248,10 +1166,6 @@ fn readMovedHost(allocator: std.mem.Allocator, io: std.Io, pid: c_int, directory
     return observed;
 }
 
-/// Looks once more at the endpoint of each socket still unanswered after the
-/// process census, which a Host process resolving to it has replaced: one
-/// proven dead since goes, as the census would have removed it; any other
-/// stays a per-Host failure.
 fn settleUnansweredSockets(allocator: std.mem.Allocator, io: std.Io, candidates: *std.ArrayList(UpgradeCandidate)) void {
     var index: usize = 0;
     while (index < candidates.items.len) {
@@ -1269,8 +1183,6 @@ fn settleUnansweredSockets(allocator: std.mem.Allocator, io: std.Io, candidates:
     }
 }
 
-/// The one rule for an unanswered socket, given what a fresh look at its
-/// endpoint found.
 fn settleUnanswered(candidate: *UpgradeCandidate, sighting: host_endpoint.Sighting) enum { keep, drop } {
     const err = switch (candidate.result) {
         .unanswered => |err| err,
@@ -1285,10 +1197,6 @@ fn settleUnanswered(candidate: *UpgradeCandidate, sighting: host_endpoint.Sighti
     }
 }
 
-/// Process generation and retirement are independent of runtime/Store leases.
-/// A successful same-user census (which includes ps itself) proves absence;
-/// unknown, truncated or failed observations never do. Zombies have retired
-/// even when a foreground caller has not yet reaped them.
 pub fn upgradeGenerationRetired(allocator: std.mem.Allocator, io: std.Io, pid: c_int, started: u64, deadline: i128) !bool {
     const identity = @import("host_identity.zig");
     const before = identity.generation(pid) catch null;
@@ -1327,11 +1235,8 @@ fn retirementReading(bytes: []const u8, pid: c_int, started: u64, before: ?u64, 
     return before != started and after != started;
 }
 
-/// How long socket discovery retries a refused connect to a Store whose lease
-/// is still held: a live Host's full backlog refuses until it accepts.
 const refused_connect_retry_ns = 200 * std.time.ns_per_ms;
 
-/// The end of one refused-connect retry window starting now.
 pub fn refusedConnectWindow(io: std.Io) i128 {
     return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + refused_connect_retry_ns;
 }
@@ -1341,7 +1246,6 @@ fn hostObservationDeadline(io: std.Io, deadline: ?i128) i128 {
     return @min(probe_end, deadline orelse probe_end);
 }
 
-/// Current-wire Host information read through the socket of `store_path`.
 fn readHostControl(io: std.Io, store_path: []const u8, deadline: ?i128, mode: HostObservationMode) !HostControlReading {
     const paths = try resolveClientPaths(io, store_path);
     return readHostControlAt(io, &paths, deadline, mode);
@@ -1441,9 +1345,6 @@ test "upgrade Host observation validates exact foreign rejection envelopes" {
 }
 
 test "SH-99 upgrade Host observation reads the current wire in one exchange and refuses bad envelopes" {
-    // Another wire is observed through its own executable (`host status`), which an
-    // in-process fixture cannot run: that path is covered by readForeignHostStatus tests
-    // and by the previous-release upgrade gate. Here every case stops at the envelope.
     const released_wire = "22";
     const Mode = enum {
         current,
@@ -1550,7 +1451,6 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
         }
     };
     const Observed = union(enum) { current: HostControlObservation, incompatible: c_int };
-    // The foreign reader a wrong-wire mode substitutes for the Host's own executable.
     const ForeignFake = struct {
         var mode: Mode = .current;
         var calls: usize = 0;
@@ -1695,11 +1595,9 @@ test "SH-99 upgrade Host observation reads the current wire in one exchange and 
                         try std.testing.expect(reading.current.foreign);
                         try std.testing.expectEqual(std.c.getpid(), reading.current.pid);
                         try std.testing.expectEqual(@as(usize, 1), ForeignFake.calls);
-                        // DIR, not the socket or Store identity, addresses the reader's `--store`.
                         try std.testing.expectEqualStrings(root, ForeignFake.directory_buffer[0..ForeignFake.directory_len]);
                         try std.testing.expectEqual(@as(usize, 17), reading.current.facts.active_capacity);
                         try std.testing.expectEqual(@as(u8, 15), reading.current.facts.instance[15]);
-                        // The foreign read shares the discovery budget, which an explicit caller deadline bounds.
                         try std.testing.expectEqual(ForeignFake.budget, ForeignFake.until_seen);
                         try std.testing.expect(ForeignFake.until_seen <= ForeignFake.cap);
                     },
@@ -1869,8 +1767,6 @@ fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) proto
     if (reply.status == 503) return if (protocol_reply.validHostUnavailable(reply.body)) .owned_unavailable else .incompatible;
     if (reply.status != 200) return .incompatible;
     if (paths.kind == .mysql and !@import("store_id.zig").valid(paths.store_identity.slice())) {
-        // Empty-Store host-info already exists for MySQL discovery. Learn only
-        // a shaped identity and validate the entire existing response grammar.
         var memory: [protocol.max_host_info_response_bytes * 2]u8 = undefined;
         var fixed: std.heap.FixedBufferAllocator = .init(&memory);
         const hint = std.json.parseFromSliceLeaky(struct { store: []const u8 }, fixed.allocator(), reply.body, .{ .ignore_unknown_fields = true }) catch return .incompatible;
@@ -1880,7 +1776,6 @@ fn readHostInfo(io: std.Io, paths: *const platform.Paths, deadline: ?i128) proto
     return protocol_reply.parseHostInfo(reply.body, paths.store_identity.slice()) catch .incompatible;
 }
 
-/// Resolve an opaque identity through the existing private socket, never a login.
 pub fn resolveMysqlIdentity(io: std.Io, paths: *platform.Paths) !void {
     switch (hostStatusAt(io, paths, null)) {
         .ready => |ready| paths.store_identity = ready.store,
@@ -2206,8 +2101,6 @@ pub const Replay = union(enum) {
     },
 };
 
-// Local routing is deliberately outside the immutable wire request. Both
-// generated and explicit captures publish this private companion first.
 const CaptureRouting = struct {
     const Path = @import("host_settings.zig").OsBytes(protocol.max_store_bytes);
     const Runtime = @import("host_settings.zig").OsBytes(@import("host_settings.zig").max_runtime_dir_bytes);
@@ -2290,8 +2183,6 @@ pub const CapturedRecord = struct {
     }
 };
 
-// Both retransmission and bounded read-only inspection use this route owner.
-// Identity is a binding assertion, never a substitute for a present selector.
 fn resolveCapturedPaths(io: std.Io, store_identity: []const u8, retained: ?platform.Paths, routing: CaptureRouting) !platform.Paths {
     const paths = retained orelse try routing.resolve(io, store_identity);
     if (!paths.store_identity.eql(store_identity)) return error.RequestBindingMismatch;
@@ -2403,8 +2294,6 @@ const CapturedText = struct {
     }
 };
 
-// Validate and hash image bytes while parsing a saved request, without retaining
-// the base64 text or reopening the caller's source file.
 const CapturedImage = struct {
     bytes: u64,
     digest: [32]u8,
@@ -2691,7 +2580,6 @@ fn writeMessageCapture(io: std.Io, paths: *const platform.Paths, input: MessageI
     return runCapture(io, paths, &location, input.session, .message, input_failure, writeMessageRequest, .{ paths.store_identity.slice(), location.key, input });
 }
 
-/// A creating Message's Configure condition and an addressed Message's own condition both name the same wire field.
 fn messageRequireModel(input: MessageInput) bool {
     return input.require_model or if (input.configuration) |configuration| configuration.require_model else false;
 }
@@ -2860,8 +2748,6 @@ const Capture = struct {
         const name = try CaptureRouting.name(self.final_name.slice(), &name_buffer);
         var temporary_buffer: [std.Io.Dir.max_name_bytes]u8 = undefined;
         const temporary = try std.fmt.bufPrint(&temporary_buffer, ".{s}.routing.tmp", .{self.final_name.slice()});
-        // The existing request lock is held and its final request is absent.
-        // Only an orphan from an interrupted capture can be replaced here.
         for ([_][]const u8{ temporary, name }) |orphan| self.parent.deleteFile(self.io, orphan) catch |err| switch (err) {
             error.FileNotFound => {},
             else => return err,
@@ -2881,7 +2767,6 @@ const Capture = struct {
         }
         try self.parent.renamePreserve(temporary, self.parent, name, self.io);
         self.routing_published = true;
-        // Routing must be durable before the request marker can become visible.
         try self.syncParent();
         return route;
     }
@@ -2905,8 +2790,6 @@ const Capture = struct {
     }
 
     fn syncParent(self: *const Capture) !void {
-        // Borrow the directory descriptor; File.sync is the same fsync syscall
-        // through the invocation's I/O owner, without taking descriptor custody.
         const parent_file: std.Io.File = .{ .handle = self.parent.handle, .flags = .{ .nonblocking = false } };
         parent_file.sync(self.io) catch return error.RecordDirectorySyncFailed;
     }
@@ -2955,7 +2838,6 @@ const Capture = struct {
         try self.write("{");
         var separator: []const u8 = "";
         inline for (@import("session_settings.zig").spec_entries) |entry| {
-            // ConfigureInput has no appTools field: the Zig CLI has no option for it, and only the TypeScript client sends it.
             if (comptime entry.kind == .app_tools) continue;
             const value = @field(input, entry.field);
             const present = switch (entry.kind) {
@@ -3734,10 +3616,8 @@ fn readResultResponseSink(
     return .{ .answer = .{ .bytes = head.content_length } };
 }
 
-/// One server the reload asked, with the generation it was given.
 pub const ToolsAsked = struct {
     pub const Ask = struct { server: Bounded(@import("tool_record.zig").max_server_bytes) = .{}, generation: u64 = 0 };
-    /// The Host that took the ask. Its generations restart at 0 when a new Host starts.
     instance: protocol.InstanceId = @splat(0),
     len: usize = 0,
     items: [@import("host_settings.zig").max_mcp_servers]Ask = @splat(.{}),
@@ -3747,7 +3627,6 @@ pub const ToolsAsked = struct {
     }
 };
 
-/// One configured server's list status, as `tools_status` reports it.
 pub const ToolServerStatus = struct {
     server: Bounded(@import("tool_record.zig").max_server_bytes) = .{},
     state: @import("mcp/relist.zig").State = .idle,
@@ -3759,7 +3638,6 @@ pub const ToolServerStatus = struct {
 };
 
 pub const ToolsStatus = struct {
-    /// The Host that replied.
     instance: protocol.InstanceId = @splat(0),
     len: usize = 0,
     items: [@import("host_settings.zig").max_mcp_servers]ToolServerStatus = @splat(.{}),
@@ -3769,10 +3647,8 @@ pub const ToolsStatus = struct {
     }
 };
 
-/// How an asked list ended, once it has landed.
 pub const ToolOutcome = enum { listed, failed };
 
-/// One asked server's latest outcome and tool count, in asked order.
 pub const ToolsOutcomes = struct {
     pub const Row = struct { server: Bounded(@import("tool_record.zig").max_server_bytes) = .{}, outcome: ToolOutcome = .listed, tools: u64 = 0, left_out: u64 = 0 };
     len: usize = 0,
@@ -3785,9 +3661,6 @@ pub const ToolsOutcomes = struct {
 
 pub const ToolsProgress = enum { waiting, landed };
 
-/// The one owner of whether asked lists have landed and what they reported. `status` is null until a status reply
-/// has been read. An empty ask has landed at once, with no status read. Otherwise every asked server must have landed
-/// (see `serverLanded`) before `outcomes` is filled with each server's latest outcome, in asked order.
 pub fn toolsProgress(asked: *const ToolsAsked, status: ?*const ToolsStatus, outcomes: *ToolsOutcomes) error{InvalidResponse}!ToolsProgress {
     outcomes.len = 0;
     if (asked.len == 0) return .landed;
@@ -3805,9 +3678,6 @@ pub fn toolsProgress(asked: *const ToolsAsked, status: ?*const ToolsStatus, outc
     return .landed;
 }
 
-/// True once `ask` has landed in the Host that replied. The same Host landed it once its finished generation reaches
-/// the ask's. A different Host (its instance differs) has restarted its generations, so its startup list counts once
-/// any list has finished. A row with no server, or one that reports `never` once landed, is an invalid reply.
 pub fn serverLanded(asked: *const ToolsAsked, status: *const ToolsStatus, ask: ToolsAsked.Ask) error{InvalidResponse}!bool {
     const row = try statusRow(status, ask.server.slice());
     const landed = if (std.mem.eql(u8, &asked.instance, &status.instance))
@@ -3877,7 +3747,6 @@ fn parseToolsStatus(gpa: std.mem.Allocator, reply: []const u8) !ToolsStatus {
     return out;
 }
 
-/// The reply body of a report request. `refusal` maps a command reply (a refusal, not a report) to its typed error.
 fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator, comptime refusal: anytype) ![]u8 {
     const Sink = struct {
         bytes: std.ArrayList(u8) = .empty,
@@ -3895,9 +3764,6 @@ fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator
     };
 }
 
-/// A tools refusal. A 503 that a control command reads as an unavailable Host (`hostStatus`, the same
-/// `validHostUnavailable` test) is not a protocol error: a Host out of connection capacity is busy and worth
-/// asking again, and a fenced Host is stopping.
 fn toolsRefusal(reply: protocol_reply.CommandReply) error{ UnknownMcpServer, HostStopped, HostBusy, InvalidResponse } {
     const Refusal = struct { type: []const u8 = "", code: []const u8 = "" };
     var storage: [protocol.max_control_error_response_bytes * 2]u8 = undefined;
@@ -3909,7 +3775,6 @@ fn toolsRefusal(reply: protocol_reply.CommandReply) error{ UnknownMcpServer, Hos
     return error.InvalidResponse;
 }
 
-/// A model-list refusal is always a protocol error.
 fn modelListRefusal(reply: protocol_reply.CommandReply) error{InvalidResponse} {
     _ = reply;
     return error.InvalidResponse;
@@ -4120,7 +3985,6 @@ test "upgrade Host observation headers preserve strict framing and the current w
 test "WIR-5 foreign Host status decodes through its own executable" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    // The released envelope: its own version is not ours, fields we do not read are ignored.
     const released = "{\"version\":\"" ++ "22" ++ "\",\"type\":\"host_status\",\"status\":\"ready\",\"store\":\"/host\",\"instance\":\"000102030405060708090a0b0c0d0e0f\",\"active_capacity\":\"17\",\"intake_capacity\":\"10\",\"descriptor_limit\":null,\"started_at\":\"1792918800\",\"custody_occupied\":\"3\",\"paused\":true,\"settings_digest\":\"" ++ "abababababababababababababababababababababababababababababababab" ++ "\",\"capabilities\":{\"bash\":true},\"diagnostics\":\"/host/diagnostics\",\"future\":[1,2]}";
     const facts = (try parseUpgradeStatus(allocator, released)).?;
     try std.testing.expectEqualStrings("/host", facts.store.slice());
@@ -4143,7 +4007,6 @@ test "WIR-5 foreign Host status decodes through its own executable" {
         "{\"type\":\"host_status\"",
     }) |invalid| try std.testing.expect(try parseUpgradeStatus(allocator, invalid) == null);
 
-    // The executable is run as `<exe> host status --store DIR`; anything else is refused.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -4246,7 +4109,6 @@ test "observation transport enforces its own bound independently of ordinary rep
     const writer = try std.Thread.spawn(.{}, Writer.run, .{&producer});
     var observation: ObservationBuffer = .{};
     const read = readCommandResponseRequest(.{ .io = std.testing.io }, sockets[0], &observation, .{}, null);
-    // If reading failed, wake a writer that may be blocked on a full socket.
     _ = socket_os.shutdown(sockets[0], std.c.SHUT.RD);
     writer.join();
     if (producer.failure) |err| return err;
@@ -4277,10 +4139,6 @@ test "Host processing wait starts inactivity only after the first response byte"
     try std.testing.expectEqual(@as(u16, 200), head.status);
 }
 
-/// A fake Host that sends `rest` only if the client is still reading two
-/// seconds later. A working deadline returns long before that, so no thread
-/// stall lets the rest arrive in time; a broken one reads the rest and fails
-/// at once instead of waiting out a fallback inactivity (#1989).
 const LateRest = struct {
     given_up: std.Io.Event = .unset,
     thread: std.Thread = undefined,
@@ -4335,9 +4193,6 @@ test "response deadlines include partial header and body" {
 }
 
 test "mutation response progress renews inactivity through header and body" {
-    // Each gap leaves 600 ms of the 1 s inactivity unused, so a stalled
-    // producer or reader still lands inside it; the 1.2 s total exceeds one
-    // window only if progress renews it (#1989).
     const sockets = try socketPair();
     defer closeTestDescriptor(sockets[0]);
     const Producer = struct {
@@ -4966,8 +4821,6 @@ test "capture retransmits complete original bytes after a lost reply" {
         Peer.failure = null;
         const peer = try std.Thread.spawn(.{}, Peer.serve, .{ sockets[1], expected, response });
         var buffer: ReplyBuffer = .{};
-        // Only the silent Host tests the wait; a short one elsewhere lets a
-        // stalled close or reply read as silence (#1989).
         const timing: ResponseTiming = if (response == .silent) .{ .inactivity_ms = 200, .wait_for_first_byte = false } else .mutation;
         const sent = (Requests{ .io = connected_io, .mutation_timing = timing }).sendCaptured(&captured, .empty, &buffer);
         const result = sent.get();
@@ -6737,8 +6590,6 @@ test "socket upgrade discovery shares one refusal window and settles an unanswer
     const refused_at = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
     try std.testing.expectEqual(error.ConnectionRefused, (try observeHostForUpgradeAtSocket(allocator, io, socket, null, null)).unanswered);
     try std.testing.expect(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - refused_at >= refused_connect_retry_ns);
-    // A census's shared window that has already closed buys no retry: a
-    // refused socket answers at once, so such sockets cost one window.
     const shared_at = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
     try std.testing.expectEqual(error.ConnectionRefused, (try observeHostForUpgradeAtSocket(allocator, io, socket, null, shared_at)).unanswered);
     try std.testing.expect(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds - shared_at < 25 * std.time.ns_per_ms);
@@ -6748,12 +6599,10 @@ test "socket upgrade discovery shares one refusal window and settles an unanswer
         for (candidates.items) |candidate| candidate.deinit(allocator);
         candidates.deinit(allocator);
     }
-    // While its holder lives, an unanswered socket is a failure and stays.
     try candidates.append(allocator, .{ .socket = try allocator.dupe(u8, socket), .result = .{ .unanswered = error.ConnectionRefused } });
     settleUnansweredSockets(allocator, io, &candidates);
     try std.testing.expectEqual(error.ConnectionRefused, candidates.items[0].result.failed);
     _ = try std.Io.Dir.cwd().statFile(io, socket, .{ .follow_symlinks = false });
-    // Once its holder is gone, the next look proves it dead and removes it.
     candidates.items[0].result = .{ .unanswered = error.ConnectionRefused };
     endpoint.held.?.dir.close(io);
     endpoint.held = null;
@@ -6848,7 +6697,6 @@ test "an unanswered socket goes only when a fresh look proves its endpoint dead,
     const rows = [_]Row{
         .{ .candidate = .{ .socket = "/refused/rui.sock", .result = .{ .unanswered = error.ConnectionRefused } }, .dead = .dropped, .alive = .failed },
         .{ .candidate = .{ .socket = "/vanished/rui.sock", .result = .{ .unanswered = error.FileNotFound } }, .dead = .dropped, .alive = .failed },
-        // Same error names after a connection: a live Host whose Store vanished.
         .{ .candidate = .{ .socket = "/accepted/rui.sock", .result = .{ .failed = error.FileNotFound } }, .dead = .failed, .alive = .failed },
         .{ .candidate = .{ .socket = "/old-wire/rui.sock", .result = .{ .failed = error.WrongWireVersion } }, .dead = .failed, .alive = .failed },
         .{ .candidate = .{ .socket = "/silent/rui.sock", .result = .{ .failed = error.TransferInactive } }, .dead = .failed, .alive = .failed },
@@ -6884,9 +6732,6 @@ test "upgrade process retirement covers macOS zombie generations and living clea
         after: ?u64,
         retired: bool,
     };
-    // These injected observations run on every OS. Darwin's arg=0 query cannot
-    // identify an unreaped zombie; arg=1 retains its start time like /proc does.
-    // A census Z without that identity is deliberately NOT sufficient proof.
     for ([_]Case{
         .{ .name = "alive", .census = "42 S\n80 R\n", .before = generation, .after = generation, .retired = false },
         .{ .name = "living cleanup tail", .census = "42 Sl+\n80 R\n", .before = generation, .after = generation, .retired = false },
@@ -6939,11 +6784,8 @@ test "client upgrade retirement observes a live tail then an unreaped exit" {
     };
     var wait: Wait = .{ .gpa = gpa, .io = io, .pid = pid, .started = started, .until = until.raw.nanoseconds };
     try @import("test_poll").waitUntil(io, until, &wait, Wait.ready);
-    // Still unreaped: Darwin must retain the exact generation for a zombie,
-    // not merely make the census-based decision table pass.
     try std.testing.expectEqual(started, try @import("host_identity.zig").generation(pid));
     _ = try child.wait(io);
-    // PID absence uses the same complete-census proof, not kill(pid, 0).
     try std.testing.expect(try upgradeGenerationRetired(gpa, io, pid, started, @import("test_poll").after(io, .fromSeconds(5)).raw.nanoseconds));
 }
 
@@ -7064,8 +6906,6 @@ test "capture routing round trips six placements without conflating selector and
             try pending.await(io);
             future = null;
         }
-        // An operator edit that points DIR to another SQLite database must not
-        // redirect the immutable request, even though placement can be resolved.
         if (kind != .mysql) {
             const changed = try std.fmt.allocPrint(gpa, "{{\"store\":{{\"sqlite\":{{\"dir\":\"{s}/different\"}}}}}}", .{root});
             defer gpa.free(changed);
@@ -7185,7 +7025,6 @@ test "capture routing publication faults preserve request custody and never repl
         } else {
             try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "request.json", .{}));
             try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "request.json.routing", .{}));
-            // A crashed pre-request publisher can leave an orphan companion.
             try tmp.dir.writeFile(io, .{ .sub_path = "request.json.routing", .data = "orphan", .flags = .{ .permissions = .fromMode(0o600) } });
             var retried = try captureSessionStop(io, .{ .store = root, .session = "k7m2qx" }, .{ .explicit = .{ .record = path, .key = "stable" } });
             retried.close(io);
@@ -7207,7 +7046,6 @@ test "capture routing retains OS bytes and legacy opaque runtime without storing
     const root = tmp.root[0..tmp.root_len];
     const directory = try std.fs.path.join(gpa, &.{ root, "host-\xff" });
     defer gpa.free(directory);
-    // This tests the local codec, not SQLite's UTF-8 wire identity rule.
     var initial = try platform.resolveClientPaths(io, root);
     try initial.host_directory.set(directory);
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -7619,7 +7457,6 @@ test "tools reload and status replies parse into typed rows with the Host instan
 
 test "tools refusals map an unknown server, a fenced Host and a busy Host to their own errors, and any other refusal to a protocol error" {
     try std.testing.expectEqual(error.UnknownMcpServer, toolsRefusal(.{ .status = 400, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"unknown_mcp_server\"}" }));
-    // The same 503 a control command reads as unavailable is not a protocol error: fenced is stopping, capacity is busy.
     try std.testing.expectEqual(error.HostStopped, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"host_unavailable\",\"code\":\"dispatch_fenced\"}" }));
     try std.testing.expectEqual(error.HostBusy, toolsRefusal(.{ .status = 503, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"busy\",\"code\":\"ordinary_capacity_exhausted\"}" }));
     try std.testing.expectEqual(error.InvalidResponse, toolsRefusal(.{ .status = 400, .body = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"dispatch_fenced\"}" }));

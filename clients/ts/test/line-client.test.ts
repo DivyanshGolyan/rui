@@ -6,12 +6,8 @@ import { WIRE_VERSION } from "../src/transport.ts";
 import { nextKeys } from "./scripted-line.ts";
 import { emptyPage, failureOf, info, openScriptedLine } from "./scripted-host.ts";
 
-// TS-14 at the client: how the line's frames become feed reads. The scripted Host's line queue holds the frames of each
-// attempt; `wait` holds the queue until the test sends SIGUSR1, so each frame arrives when the test releases it.
-
 const SESSION = "k7m2qx";
 
-/** A feed page holding `rows` (position, key), in order, with the cursor at the last position. */
 function pageOf(rows: [number, string][]): string {
 	const last = rows.at(-1)?.[0] ?? 0;
 	return JSON.stringify({
@@ -22,7 +18,6 @@ function pageOf(rows: [number, string][]): string {
 	});
 }
 
-/** The keys of the next `count` entries, or a failure that names `what` when none arrive in `ms`. */
 async function keysWithin(watch: AsyncIterator<unknown>, count: number, what: string, ms = 3000): Promise<string[]> {
 	let timer: NodeJS.Timeout | undefined;
 	const deadline = new Promise<never>((_, reject) => {
@@ -35,7 +30,6 @@ async function keysWithin(watch: AsyncIterator<unknown>, count: number, what: st
 	}
 }
 
-/** Releases the Host's queue (SIGUSR1 until the rows land) and returns the keys of the next `count` entries. */
 async function releaseAndRead(rui: Rui, watch: AsyncIterator<unknown>, count: number, what: string, ms = 3000): Promise<string[]> {
 	const pulse = setInterval(() => {
 		if (rui.pid !== undefined) try { process.kill(rui.pid, "SIGUSR1"); } catch { /* the Host is restarting */ }

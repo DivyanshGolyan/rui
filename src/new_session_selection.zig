@@ -15,8 +15,6 @@ pub const Intent = struct {
         return self.store == null or self.provider == null or self.model == null;
     }
 
-    /// Whether the command line names a provider or model, which makes a wide
-    /// launch's binding explicit.
     pub fn namesBinding(self: Intent) bool {
         return self.provider != null or self.model != null;
     }
@@ -47,14 +45,12 @@ pub const Snapshot = struct {
         return self.resolveWith(self.intent.provider, readiness);
     }
 
-    /// The binding when the caller does not prompt: `usable` names every served provider the caller may select.
     pub fn resolveUnprompted(self: *const Snapshot, usable: *const provider_selection.Readinesses) !Binding {
         if (self.intent.provider) |name| if (provider_selection.passesThrough(name, usable)) return self.resolveUnknown(name);
         const provider = self.intent.provider orelse if (self.defaults.provider.len == 0) @as([]const u8, product_defaults.provider) else null;
         return (try self.resolveWith(provider, usable)).?;
     }
 
-    /// A name this client does not know locally goes to the Host unchanged, with the model the shared owner gives it.
     fn resolveUnknown(self: *const Snapshot, name: []const u8) !Binding {
         const unknown = try provider_selection.resolveUnknown(
             name,
@@ -109,7 +105,6 @@ test "CM-61 new Session store destination takes the explicit store, else the sav
         }
     }
 
-    // A snapshot keeps the saved store it was taken with, and a later snapshot takes the new one, shorter or longer.
     for ([_][2][]const u8{
         .{ "/long-before-choice", "/s" },
         .{ "/s", "/a-much-longer-after-choice" },
@@ -129,7 +124,6 @@ test "CM-61 new Session store destination takes the explicit store, else the sav
         try std.testing.expectEqualStrings(paths[1], after.path);
     }
 
-    // An unavailable saved store is still the destination; an explicit store bypasses it; no store and no saved store take the home default.
     var snapshot: Snapshot = .{ .intent = .{}, .defaults = .{} };
     try snapshot.defaults.store.set("/unavailable-saved-store");
     var fallback: [128]u8 = undefined;
@@ -147,7 +141,6 @@ test "CM-61 new Session store destination takes the explicit store, else the sav
     try std.testing.expect(!home.saved);
     try std.testing.expectEqualStrings("/home/test/.local/share/rui/store", home.path);
 
-    // A named store is used as given however long, and a relative home is refused when no store is named.
     const long_raw_path = @as([std.Io.Dir.max_path_bytes + 1]u8, @splat('x'));
     snapshot.intent.store = &long_raw_path;
     try std.testing.expectEqualStrings(&long_raw_path, (try snapshot.destination("relative-home", &fallback)).path);
@@ -175,7 +168,6 @@ test "CM-58 new Session binding takes a usable served name, and an unprompted ca
         } else try std.testing.expectEqual(@as(?Binding, null), saved_bound);
     }
 
-    // Ready and unready built-ins: a saved unready provider binds nothing, and no saved provider with two ready asks.
     var both: provider_selection.Readinesses = .initFill(.configured);
     var none_saved: Snapshot = .{ .intent = .{}, .defaults = .{} };
     try std.testing.expectEqual(@as(?Binding, null), try none_saved.resolve(&both));
@@ -184,7 +176,6 @@ test "CM-58 new Session binding takes a usable served name, and an unprompted ca
     both.set(provider_route.nameOf(.openai), .missing);
     try std.testing.expectEqual(@as(?Binding, null), try none_saved.resolve(&both));
 
-    // Unprompted: the caller's usable set decides; explicit, then saved, then the product provider.
     var usable: provider_selection.Readinesses = .initFill(.configured);
     usable.set(alpha, .configured);
     var snapshot: Snapshot = .{ .intent = .{ .provider = "alpha" }, .defaults = .{} };
@@ -196,7 +187,6 @@ test "CM-58 new Session binding takes a usable served name, and an unprompted ca
     try snapshot.defaults.provider.set("gone");
     try std.testing.expectError(error.UnsupportedSelectionProvider, snapshot.resolveUnprompted(&usable));
 
-    // An explicit name bypasses a stale saved provider, and a binding taken earlier keeps its values when the saved defaults change.
     var stale: Snapshot = .{ .intent = .{ .provider = "alpha" }, .defaults = .{} };
     try stale.defaults.provider.set("gone");
     try std.testing.expectEqualStrings("alpha", (try stale.resolveUnprompted(&usable)).provider.slice());
@@ -214,7 +204,6 @@ test "CM-60 model precedence: a known or unknown name takes its explicit, saved-
     var usable: provider_selection.Readinesses = .initFill(.missing);
     usable.set(known, .configured);
     const Model = enum { explicit, saved_matching, saved_other, absent };
-    // "alpha" is served and usable here; "beta" is a name this caller does not know, so it passes through to the Host.
     for ([_][]const u8{ "alpha", "beta" }) |name| for (std.enums.values(Model)) |model_case| {
         var snapshot: Snapshot = .{ .intent = .{ .provider = name }, .defaults = .{} };
         if (model_case == .explicit) snapshot.intent.model = "explicit-model";
@@ -230,7 +219,6 @@ test "CM-60 model precedence: a known or unknown name takes its explicit, saved-
             .explicit, .absent => {},
         }
         if (std.mem.eql(u8, name, "alpha")) {
-            // A known name takes its recommended model when neither an explicit nor a matching saved model names one.
             const binding = try snapshot.resolveUnprompted(&usable);
             try std.testing.expectEqualStrings(name, binding.provider.slice());
             switch (model_case) {
@@ -239,7 +227,6 @@ test "CM-60 model precedence: a known or unknown name takes its explicit, saved-
                 .saved_other, .absent => try std.testing.expect(binding.model.slice().len != 0),
             }
         } else switch (model_case) {
-            // An unknown name takes only an explicit or matching saved model; with neither it is refused by name.
             .explicit => try std.testing.expectEqualStrings("explicit-model", (try snapshot.resolveUnprompted(&usable)).model.slice()),
             .saved_matching => try std.testing.expectEqualStrings("saved-model", (try snapshot.resolveUnprompted(&usable)).model.slice()),
             .saved_other, .absent => try std.testing.expectError(error.ConnectionModelRequired, snapshot.resolveUnprompted(&usable)),

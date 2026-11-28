@@ -1,11 +1,3 @@
-//! Test code (deep-modules): the functions that only tests run. `References` skips `test`
-//! declarations, but not the helpers and fixtures tests are built from. A function is test
-//! code when its body names `std.testing` (directly or through a `testing` alias), and no
-//! other function is: a rule that reads one function's own tokens cannot be fooled by
-//! names, receivers or recursion. A helper that such a function calls stays production,
-//! and so does any function nobody uses, because the lint cannot tell an entry point from
-//! dead code.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Bodies = @import("Bodies.zig");
@@ -13,7 +5,6 @@ const Items = @import("Items.zig");
 const References = @import("References.zig");
 const Sources = @import("Sources.zig");
 
-/// `refs` without the references that test code holds.
 pub fn production(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference) Allocator.Error![]const References.Reference {
     const bodies = try Bodies.collect(arena, sources, items);
     const marked = try mark(arena, sources, items, &bodies);
@@ -24,10 +15,6 @@ pub fn production(arena: Allocator, sources: *const Sources, items: *const Items
     return kept.items;
 }
 
-/// Whether the body of `function` uses `std.testing`: the path itself, or the file's alias
-/// `const testing = std.testing`. A parameter, field or declaration that happens to be named
-/// `testing` is not that, and neither is a `test` declaration nested in the function: only the
-/// tokens `Bodies` gives to the function count.
 fn namesStdTesting(ast: *const std.zig.Ast, items: *const Items.Items, bodies: *const Bodies, function: Items.Item, id: Items.ItemId) bool {
     const aliased = fileAliasesTesting(ast, items, function);
     var token = ast.firstToken(function.decl);
@@ -54,7 +41,6 @@ fn fileAliasesTesting(ast: *const std.zig.Ast, items: *const Items.Items, functi
     return std.mem.eql(u8, ast.getNodeSource(alias.alias_of orelse return false), "std.testing");
 }
 
-/// By ItemId: whether the item is a function that uses `std.testing`.
 fn mark(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]bool {
     const marked = try arena.alloc(bool, items.list.len);
     for (items.list, marked, 0..) |item, *flag, index| {

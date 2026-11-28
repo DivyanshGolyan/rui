@@ -346,30 +346,20 @@ pub fn messageHasImage(self: *const Self) bool {
     return (self.input.messageImage(ticket) catch unreachable) != null;
 }
 
-/// Holds the accepted Message `ticket` under `key` until the queue shows it, and retires the
-/// original. Reached from `apply` once the queue has taken the Message's receipt, which names the
-/// canonical `store` that took it.
 pub fn holdAccepted(self: *Self, ticket: Input.Ticket, key: [36]u8, store: protocol.Bounded(protocol.max_store_bytes)) void {
     std.debug.assert(self.settled_message == null);
     self.settled_message = .{ .ticket = ticket, .key = key, .store = store };
     self.retire();
 }
 
-/// What the Host's one answer for a held accepted Message's key says about it.
 pub const Verdict = enum {
-    /// A Turn took the Message, so its row belongs to the conversation whether or not the loaded page holds it.
     taken,
     queued,
-    /// Cancelled before any Turn took it.
     stopped,
-    /// An answer that is not this Message's.
     unverified,
-    /// The selector now names a Store other than the one that took the Message, so no read here can settle it.
     elsewhere,
 };
 
-/// The route and key of the one read that settles the held accepted Message. The receipt's canonical
-/// Store travels with it: the read is made only on that Store, never on whatever a selector names now.
 pub const Probe = struct { store: protocol.Bounded(protocol.max_store_bytes), key: [36]u8 };
 
 pub fn acceptedProbe(self: *const Self) ?Probe {
@@ -377,8 +367,6 @@ pub fn acceptedProbe(self: *const Self) ?Probe {
     return if (held.store.len == 0) null else .{ .store = held.store, .key = held.key };
 }
 
-/// `observed` is the Host's validated answer for the key and Session: queued ahead of any Turn, taken
-/// into one, or cancelled without one.
 pub fn verdict(observed: protocol_reply.CommandObservation) Verdict {
     if (observed.status != .accepted or observed.kind != .message) return .unverified;
     return switch (observed.state orelse return .unverified) {
@@ -389,8 +377,6 @@ pub fn verdict(observed: protocol_reply.CommandObservation) Verdict {
     };
 }
 
-/// Settles the held Message `key` on `answer` through the one local transition.
-/// False when the loaded page already accounted for it, so the answer adds nothing.
 pub fn settleAccepted(self: *Self, key: [36]u8, answer: Verdict) bool {
     const held = self.settled_message orelse return false;
     if (!std.mem.eql(u8, &held.key, &key)) return false;
@@ -402,7 +388,6 @@ pub fn settleAccepted(self: *Self, key: [36]u8, answer: Verdict) bool {
     return true;
 }
 
-/// Applies the single local presentation transition and releases only a matching settled loan.
 pub fn observe(self: *Self, event: queue_lifecycle.Event) struct { await_adoption: bool, stopped: bool } {
     const held = self.messageKey();
     const next = queue_lifecycle.step(self.queue, event);
@@ -485,7 +470,6 @@ fn submit(raw: *anyopaque, task: *Task) !void {
     self.reply = try task.requests().sendCaptured(&self.captured.?, self.environment, &self.reply_buffer).get();
 }
 
-/// The request's capture is sent: from here its outcome is known only through its reply.
 pub fn markPublished(self: *Self) void {
     self.publication = .published;
 }

@@ -213,7 +213,6 @@ class ScreenEvidenceTest(unittest.TestCase):
             self.assertIn(path, paths)
         self.assertFalse(paths & graph.host)
         self.assertFalse(paths & graph.tests)
-        # New imports join the rule automatically; no path list to update.
         graph = type("Graph", (), dict(production={"src/Overview.zig": {"src/new_screen.zig", "src/shared.zig"}},
                      host={"src/shared.zig"}, tests=set(), closure=staticmethod(select_tests.Graph.closure)))()
         self.assertEqual(pr_shape.ui_paths(graph), {"src/Overview.zig", "src/new_screen.zig"})
@@ -302,7 +301,6 @@ class PrShapeMainTest(unittest.TestCase):
                 changed.assert_not_called()
 
     def test_screens_mode_accepts_only_current_bot_sticky_images_scr_4(self):
-        # SCR-4: sticky evidence must be from the bot, match HEAD and contain an image.
         self._screens_mode_accepts_rendered_screenshot_table()
         self._screens_mode_paginates_comments_and_fails_closed_on_api_error()
         head = "a" * 40

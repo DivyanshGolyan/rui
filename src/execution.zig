@@ -335,8 +335,6 @@ pub const CustodyPool = struct {
         return null;
     }
 
-    /// The execution thread owns launch and this scan. A refusal is attempted
-    /// once; neither its receipt nor its original deadline is reset by polling.
     pub fn nextBackgroundDue(self: *CustodyPool, observed: std.Io.Clock.Timestamp, threshold_ms: u64) ?attempt.ActionAttemptBinding {
         for (self.records) |*record| {
             if (record.state.load(.acquire) != .attached or record.binding != .action or record.delivered.load(.acquire) or record.background_checked) continue;
@@ -505,7 +503,6 @@ pub const CustodyPool = struct {
         return count;
     }
 
-    /// Effects still running or about to launch; retained cleanup is not counted.
     pub fn running(self: *const CustodyPool) usize {
         var count: usize = 0;
         for (self.records) |*record| {

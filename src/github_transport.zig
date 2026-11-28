@@ -24,7 +24,6 @@ fn check(io: std.Io, deadline: Deadline, cancel: Cancel) !void {
 fn environment(allocator: std.mem.Allocator, source: *const std.process.Environ.Map) !std.process.Environ.Map {
     var env: std.process.Environ.Map = .init(allocator);
     errdefer env.deinit();
-    // Preserve the Host's gh profile and keyring context, but not ambient tokens.
     for ([_][]const u8{ "PATH", "HOME", "GH_CONFIG_DIR", "XDG_CONFIG_HOME", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR" }) |key| {
         if (source.get(key)) |value| try env.put(key, value);
     }
@@ -33,8 +32,6 @@ fn environment(allocator: std.mem.Allocator, source: *const std.process.Environ.
     return env;
 }
 
-// Bounded output is read directly into caller-owned private memory. Neither
-// stderr nor command output is logged, even on failure.
 fn helper(io: std.Io, env: *const std.process.Environ.Map, argv: []const []const u8, output: []u8, deadline: Deadline, cancel: Cancel) !usize {
     return helperWithClock(io, env, argv, output, deadline, cancel, RealHelperClock{});
 }
@@ -55,8 +52,6 @@ fn helperWithClock(io: std.Io, env: *const std.process.Environ.Map, argv: []cons
     var child = std.process.spawn(io, .{ .argv = argv, .environ_map = env, .stdin = .ignore, .stdout = .pipe, .stderr = .pipe, .pgid = 0 }) catch return error.GhUnavailable;
     defer {
         if (child.id) |pid| {
-            // The helper starts its own group; terminate helpers it spawned as
-            // well as the direct child before reaping the latter.
             _ = process.signalGroup(pid, .KILL);
             var status: c_int = undefined;
             while (std.c.waitpid(pid, &status, 0) < 0) {
@@ -141,7 +136,6 @@ pub const Accounts = struct {
     }
 };
 
-/// `gh` is the executable to run: the Host passes `"gh"`, found on its own PATH; a test names a fake by path.
 pub fn discover(allocator: std.mem.Allocator, io: std.Io, source: *const std.process.Environ.Map, deadline: Deadline, cancel: Cancel, gh: []const u8) !Accounts {
     var env = try environment(allocator, source);
     defer env.deinit();
@@ -173,7 +167,6 @@ fn parseAccounts(allocator: std.mem.Allocator, input: []const u8) !Accounts {
         const login = entry.object.get("login") orelse return error.AccountDiscoveryFailed;
         const state = entry.object.get("state") orelse return error.AccountDiscoveryFailed;
         if (login != .string or state != .string) return error.AccountDiscoveryFailed;
-        // An account that cannot be bound is not offered; it must not hide the others.
         if (!descriptor.validLogin(login.string) or !std.mem.eql(u8, state.string, "success")) continue;
         var duplicate = false;
         for (names.items) |name| if (std.ascii.eqlIgnoreCase(name, login.string)) {
@@ -293,8 +286,6 @@ const Receiver = struct {
     }
 };
 
-// The response is private worker data; callers must reduce it before publishing.
-// Redirects are returned as status codes and never followed.
 pub fn get(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, etag: ?[]const u8, deadline: Deadline, cancel: Cancel) !Response {
     return getAt(allocator, io, secret, endpoint, etag, deadline, cancel, "https://api.github.com", h2.proxyFromEnvironment());
 }
@@ -506,7 +497,6 @@ test "PRW-30 gh helper deadline covers a running child and a child that closes i
 
 test "PRW-82 response release frees only storage the response owns" {
     const a = std.testing.allocator;
-    // A 304 or empty 200 duplicates a zero-length body: no storage, dangling pointer.
     var empty: Response = .{ .status = 304, .body = try a.dupe(u8, ""), .etag = try a.dupe(u8, "\"v1\"") };
     empty.deinit(a);
     var owned: Response = .{ .status = 200, .body = try a.dupe(u8, "{}"), .link = try a.dupe(u8, "next") };

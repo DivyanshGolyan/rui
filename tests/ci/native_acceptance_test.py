@@ -1,4 +1,3 @@
-"""Exercise the real Zig acceptance I/O owner without compiling Rui."""
 import os
 from pathlib import Path
 import shutil
@@ -123,8 +122,6 @@ with socket.create_connection(("127.0.0.1", int(os.environ["OVERLAP_PORT"])), ti
                 with self.subTest(buffered=buffered), socket.socket() as server:
                     server.bind(("127.0.0.1", 0))
                     server.listen(2)
-                    # Cold build-runner setup precedes the first peer. Only
-                    # the second peer's wait measures acceptance overlap.
                     server.settimeout(120)
                     command = ["zig", "build", "overlap", "-j2", "--summary", "all",
                                "-Dbuffered=" + str(buffered).lower()]
@@ -147,7 +144,6 @@ with socket.create_connection(("127.0.0.1", int(os.environ["OVERLAP_PORT"])), ti
                             observed = len(started) == 2
                             for peer in peers:
                                 peer.sendall(b"1" if observed else b"0")
-                            # The peer records the coordinator's observation before exiting.
                             output, _ = process.communicate(timeout=20)
                             self.assertEqual(observed, buffered, output)
                             self.assertEqual(process.returncode == 0, buffered, output)

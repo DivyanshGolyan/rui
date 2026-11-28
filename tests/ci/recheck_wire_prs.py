@@ -76,7 +76,6 @@ class WireGate:
 
 
 def wire_gate(run, jobs):
-    """The job that reads the release for this run, and whether the run's own workflow has the wire step."""
     latest = [job for job in jobs if job["run_id"] == run["id"] and job["run_attempt"] == run["run_attempt"]]
     admission = [job for job in latest if job["name"] == ADMISSION_JOB]
     if len(admission) > 1:

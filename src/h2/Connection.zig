@@ -437,11 +437,6 @@ fn startTrustedSession(self: *Connection) ?Failure {
     return self.startSession();
 }
 
-/// Our SETTINGS refuse push, grant each stream `stream_window_bytes` and
-/// advertise a header list limit of `max_field_block_bytes`. RFC 9113
-/// counts 32 bytes more per field than `onHeader`'s check, so a peer that
-/// keeps to it never trips that check. The
-/// connection window is set once the peer's stream limit is known.
 fn startSession(self: *Connection) ?Failure {
     var session: ?*c.nghttp2_session = null;
     if (c.nghttp2_session_client_new3(&session, self.env.callbacks, self, self.env.session_options, null) != 0)
@@ -759,9 +754,6 @@ pub fn retire(self: *Connection) void {
 pub fn close(self: *Connection, mode: enum { goaway, abrupt }) void {
     if (self.session) |session| {
         if (mode == .goaway and (self.state == .ready or self.state == .draining)) {
-            // GOAWAY may only follow whole frames, and a blocked TLS write
-            // must be retried with the same bytes, so a connection with
-            // bytes still unsent just closes.
             if (self.unsent.len == 0 and c.nghttp2_session_terminate_session(session, c.NGHTTP2_NO_ERROR) == 0) {
                 var data: [*c]const u8 = undefined;
                 const packed_len = c.nghttp2_session_mem_send2(session, &data);

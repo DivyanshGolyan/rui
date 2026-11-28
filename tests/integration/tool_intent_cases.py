@@ -1,4 +1,3 @@
-"""Configured and loaded tool intent through Chat info and public inspection."""
 from contextlib import contextmanager
 import json
 import os
@@ -193,7 +192,6 @@ def edit_cases(*, engine="sqlite"):
             picker_close(screen)
             assert_reachability_refusal(w, screen, session, allowed, loaded, before["revision"], handles,
                                         f"{engine}-{columns}-remove-find-tools")
-            # Chat info retains the Allowed tools focus after a rejected save.
             picker_open(screen, tools_focused=True)
             screen.wait(lambda frame: "✓ find_tools" in frame and "read_transcript" in frame,
                         "rejected edit reopened from saved intent")
@@ -262,7 +260,6 @@ def frozen_offer_case(engine="sqlite"):
                 assert (w.workspace / "frozen-offer").read_text() == "frozen-offer", "the original offered Bash call was rejected"
                 assert len(w.endpoint.requests) == 3, w.endpoint.requests
                 continuation = json.loads(w.endpoint.requests[1])
-                # Historical additional_tools declarations retain the immutable provider prefix.
                 outputs = [item for item in continuation["input"] if item.get("type") == "function_call_output"]
                 assert len(outputs) == 1 and outputs[0]["call_id"] == "frozen-call", outputs
                 final_request = json.loads(w.endpoint.requests[2])

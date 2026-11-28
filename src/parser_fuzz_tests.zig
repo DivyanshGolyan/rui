@@ -162,10 +162,6 @@ fn eventTranscript(body: []const u8, capacity: u8, split: Split, out: *std.Io.Wr
     }
 }
 
-/// The event stream interpretation of the HTML standard over bytes: one
-/// whole leading byte order mark is ignored, lines end at CRLF, CR or LF,
-/// and a line the body ends inside, with its event, is dropped. Data past
-/// `capacity` is refused as soon as it is read, line ended or not.
 fn referenceEvents(body: []const u8, capacity: u8, out: *std.Io.Writer) !void {
     var rest = body;
     if (std.mem.startsWith(u8, rest, "\xef\xbb\xbf")) rest = rest[3..];

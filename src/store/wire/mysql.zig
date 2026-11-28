@@ -291,8 +291,6 @@ pub const Client = struct {
         if (nonce_tail[nonce_len - 8] != 0) return error.ProtocolViolation;
         self.nonce[0..8].* = nonce_head[0..8].*;
         self.nonce[8..].* = nonce_tail[0 .. nonce_len - 8].*;
-        // The server's default plugin needs no check: the response names
-        // caching_sha2_password, and a server that wants another switches.
         _ = try cursor.nulString();
 
         if (self.options.transport != .tcp_tls) {
@@ -363,9 +361,6 @@ pub const Client = struct {
                     else => return error.ProtocolViolation,
                 }
             },
-            // AuthSwitchRequest: accepted only for caching_sha2_password with
-            // a fresh nonce, which happens when the account's plugin is that
-            // and the server's default is not.
             0xFE => {
                 if (self.state.auth != .scramble_sent) return error.ProtocolViolation;
                 var cursor: Cursor = .{ .bytes = payload[1..] };
@@ -395,8 +390,6 @@ pub const Client = struct {
                 self.state = .ready;
                 return .{ .consumed = consumed, .event = .{ .err = try parseErr(payload) } };
             },
-            // 0xFB asks for a LOCAL INFILE, which the client never enables;
-            // 0xFE is never a statement's first packet.
             0xFB, 0xFE => return error.ProtocolViolation,
             else => {
                 var cursor: Cursor = .{ .bytes = payload };
@@ -433,8 +426,6 @@ pub const Client = struct {
     fn readRowStart(self: *Client, in: []const u8) Error!Step {
         if (in.len < header_len + 1) return .more;
         _ = try payloadLen(in);
-        // A row's first byte is a value's length prefix, never 0xFE (a value
-        // of 16 MiB or more) or 0xFF; those open the terminating OK or an ERR.
         switch (in[header_len]) {
             0xFE => {
                 const payload = try self.packet(in) orelse return .more;
@@ -578,7 +569,6 @@ fn parseErr(payload: []const u8) Error!ServerError {
     var cursor: Cursor = .{ .bytes = payload[1..] };
     const code = try cursor.int(u16);
     var sql_state: [5]u8 = "HY000".*;
-    // A server refusing the connection before the handshake sends no state.
     if (payload.len >= 9 and payload[3] == '#') sql_state = (try cursor.take(6))[1..6].*;
     return .{ .code = code, .sql_state = sql_state, .message = cursor.rest() };
 }

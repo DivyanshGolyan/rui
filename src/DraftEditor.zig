@@ -10,13 +10,6 @@ area: TextArea,
 rejected: ?keymap.Refusal = null,
 edits: u32 = 0,
 paste_appends: bool = false,
-/// Which refusals lock the draft. Set only through `init`/`initLocked`.
-/// `every_refusal` locks on any refusal until the owner releases it.
-/// `pastes_only` locks only on a refused paste; a typed refusal is only
-/// reported through `.refused`. Enter, or a key that changes the text,
-/// acknowledges a pastes_only lock.
-/// `line_refusals_release` is `every_refusal` except that a refusal this
-/// editor returns as `.refused` with a line-ending reason releases at once.
 lock: Lock = .every_refusal,
 
 pub const Lock = enum { every_refusal, pastes_only, line_refusals_release };
@@ -30,7 +23,6 @@ pub fn init(buffer: []u8) Editor {
     return .{ .area = area };
 }
 
-/// The lock policy is fixed at construction; the owner never sets `lock` directly.
 pub fn initLocked(buffer: []u8, lock: Lock) Editor {
     var editor: Editor = .init(buffer);
     editor.lock = lock;
@@ -128,14 +120,12 @@ fn finishPaste(self: *Editor, reason: TextArea.EndReason) KeyOutcome {
     return .none;
 }
 
-/// A typed refusal under `pastes_only` never locks: it is only reported.
 fn typedRefusal(self: *Editor, reason: keymap.Refusal) KeyOutcome {
     if (self.lock == .pastes_only) return .{ .refused = reason };
     self.reject(reason);
     return .none;
 }
 
-/// Typed text in a field locked by a refused paste acknowledges it.
 fn acknowledgeLock(self: *Editor) void {
     if (self.lock == .pastes_only and self.rejected != null) self.release();
 }
@@ -191,7 +181,6 @@ fn key(self: *Editor, value: vaxis.Key) KeyOutcome {
     const press = keypress.classify(value);
     if (self.lock == .pastes_only and self.rejected != null and acknowledges(press)) {
         self.release();
-        // An acknowledgement always redraws, so the owner drops its transient report.
         if (std.meta.activeTag(press) == .enter) return .redraw;
         const outcome = self.pressKey(press);
         return if (outcome == .none) .redraw else outcome;
@@ -199,9 +188,6 @@ fn key(self: *Editor, value: vaxis.Key) KeyOutcome {
     return self.pressKey(press);
 }
 
-/// Enter, or a key that changes the text, acknowledges a pastes_only lock. Caret
-/// moves do not. An edit that changes nothing (Backspace at the start) still
-/// acknowledges, because the person tried to edit.
 fn acknowledges(press: keymap.Press) bool {
     return switch (press) {
         .enter, .text, .control => true,
@@ -365,7 +351,6 @@ test "SUI-12 typed bytes give the draft and caret" {
             var storage: [128]u8 = undefined;
             var editor: Editor = .init(&storage);
             var safe = split;
-            // Keep incomplete UTF-8 and terminal sequences in the input buffer.
             while (safe > 0 and !std.unicode.utf8ValidateSlice(case.typed[0..safe])) safe -= 1;
             if (std.mem.lastIndexOfScalar(u8, case.typed[0..safe], 0x1b)) |esc| {
                 if (safe == esc + 1) {
@@ -464,7 +449,6 @@ test "SUI-63 DraftEditor lock policy: pastes_only locks only refused pastes; Ent
             .every_refusal => switch (fault) {
                 .paste_overflow => .{ .refused = .paste_overflow },
                 .paste_edit_rejected => .{ .refused = .edit_rejected },
-                // The bytes that fit are kept, so the edit still reports a redraw.
                 .typed_overflow => .redraw,
                 else => .none,
             },
@@ -480,7 +464,6 @@ test "SUI-63 DraftEditor lock policy: pastes_only locks only refused pastes; Ent
         try std.testing.expectEqual(locked, editor.rejected != null);
         if (fault != .typed_overflow) try std.testing.expectEqualStrings("keptTAIL", editor.text());
 
-        // The ack is checked against the text as the fault left it: a typed overflow keeps the bytes that fit.
         const retained_len = editor.text().len;
         var retained: [32]u8 = undefined;
         @memcpy(retained[0..retained_len], editor.text());
@@ -494,7 +477,6 @@ test "SUI-63 DraftEditor lock policy: pastes_only locks only refused pastes; Ent
         };
         var stream: Typing = .{};
         const outcome = stream.send(&editor, bytes);
-        // Only pastes_only releases, and only for an acknowledging key; a caret move leaves the lock.
         const acknowledged = locked and lock == .pastes_only and ack != .arrow_left;
         try std.testing.expectEqual(locked and !acknowledged, editor.rejected != null);
         if (acknowledged) switch (ack) {
@@ -514,7 +496,6 @@ test "SUI-63 DraftEditor lock policy: pastes_only locks only refused pastes; Ent
             },
             .arrow_left => {},
         } else if (locked) {
-            // Nothing else reaches the text or caret while the draft is locked.
             try std.testing.expectEqualStrings(retained[0..retained_len], editor.text());
             try std.testing.expectEqual(caret, editor.cursor());
             if (ack == .enter) try std.testing.expect(outcome == .refused) else try std.testing.expectEqual(Editor.KeyOutcome.none, outcome);

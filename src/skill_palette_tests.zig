@@ -74,14 +74,12 @@ test "the Palette bolds each row's match, in both its name and its description, 
             const selected_plain = widget_style.of(caps, .{ .background = .selection });
             const selected_strong = widget_style.of(caps, .{ .bold = true, .background = .selection });
             const strong = widget_style.of(caps, .{ .bold = true, .background = .ground });
-            // `/review-help`: both occurrences of `help` bold, the rest plain.
             for (0.."/review-help".len) |col| {
                 const cell = surface.readCell(@intCast(col + 2), 0);
                 try std.testing.expectEqual(col >= "/review-".len, cell.style.bold);
                 try std.testing.expectEqual(if (cell.style.bold) selected_strong else selected_plain, cell.style);
             }
             for (0.."Help review".len) |col| try std.testing.expectEqual(if (col < 4) selected_strong else selected_plain, surface.readCell(@intCast(column + 2 + col), 0).style);
-            // `/triage`: the name plain, `help` in its description bold.
             for (0.."/triage".len) |col| try std.testing.expect(!surface.readCell(@intCast(col + 2), 1).style.bold);
             const at = column + "Ask for ".len;
             for (0..column + "Ask for help sorting".len) |col| {
@@ -106,7 +104,6 @@ test "the Palette maps description matches through normalization and clipping wi
         unicode_bold: usize,
         ascii_bold: usize,
     };
-    // Display strings and cell intervals are independent of the fitter's result.
     const cases = [_]Case{
         .{ .source = "界 Verify the project", .room = 40, .unicode_text = "界 Verify the project", .ascii_text = "? Verify the project", .unicode_start = 3, .ascii_start = 2, .unicode_bold = 6, .ascii_bold = 6 },
         .{ .source = "界 Verify the project", .room = 12, .unicode_text = "界 Verify t…", .ascii_text = "? Verify th.", .unicode_start = 3, .ascii_start = 2, .unicode_bold = 6, .ascii_bold = 6 },

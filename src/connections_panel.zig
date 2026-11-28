@@ -1,14 +1,9 @@
-//! The Connections reference in app settings: a block per served connection with the sign-in it uses and the usage the
-//! Host last saw it report, each window drawn as a bar. It is read-only text over host_info's facts, so nothing here reaches the Host.
-//! A usage window is named by its length in minutes, never by its slot, because which slot carries which window is the provider's choice.
-//! Every row is its own short fact so the longest one still fits the narrowest dialog (40 columns).
 const std = @import("std");
 const connection = @import("connection.zig");
 const protocol = @import("protocol.zig");
 const Panel = @import("widgets/Panel.zig");
 
 const max_line = 96;
-/// A name row, a sign-in row, two windows of a bar and a reset row each, and a blank row between connections.
 const lines_per_connection = 7;
 const max_lines = connection.max_served * lines_per_connection;
 const bar_cells = 10;
@@ -28,7 +23,6 @@ pub const Rows = struct {
         self.len += 1;
     }
 
-    /// The rows to draw for `facts` at Unix second `now`, in served order, with a blank row between connections.
     pub fn build(rows: *Rows, facts: []const protocol.ConnectionFact, now: u64, unicode: bool) []const Panel.Field {
         rows.len = 0;
         for (facts[0..@min(facts.len, connection.max_served)], 0..) |fact, index| {
@@ -38,7 +32,6 @@ pub const Rows = struct {
             rows.add(rows.names[index][0..name.len], "", .{});
             const reading = fact.usage orelse {
                 rows.add("", "  {s}", .{fact.label.slice()});
-                // A browser sign-in sends no usage headers; any other connection simply has not reported yet.
                 rows.add("", "  {s}", .{if (fact.route == .chatgpt_plan) "no usage for browser sign-ins" else "no usage seen yet"});
                 continue;
             };
@@ -74,7 +67,6 @@ fn nameWidth(minutes: u64) usize {
     return out.buffered().len;
 }
 
-/// `weekly  █████░░░░░  47%`: the window's name padded to `name_width`, a ten-cell bar and the percent used; a window at its limit reads `full`.
 fn writeBar(out: *std.Io.Writer, window: protocol.UsageWindow, name_width: usize, unicode: bool) std.Io.Writer.Error!void {
     const start = out.end;
     try writeName(out, window.minutes);
@@ -89,19 +81,15 @@ fn writeBar(out: *std.Io.Writer, window: protocol.UsageWindow, name_width: usize
     }
 }
 
-/// A window's name from its length: the two lengths people know by name, else the length itself.
 fn writeName(out: *std.Io.Writer, minutes: u64) std.Io.Writer.Error!void {
     if (minutes == 10080) return out.writeAll("weekly");
     if (minutes == 300) return out.writeAll("5-hour");
-    // The longest name a row has room for is `1438559-minute`; a longer window is named only by its order of magnitude.
     if (minutes >= max_named_days * 1440) return out.writeAll("999+ day");
     if (minutes % 1440 == 0) return out.print("{d}-day", .{minutes / 1440});
     if (minutes % 60 == 0) return out.print("{d}-hour", .{minutes / 60});
     return out.print("{d}-minute", .{minutes});
 }
 
-/// The two largest whole units of a span: `3 d 4 h`, `2 h 5 m`, `7 m`; a span under a minute reads `< 1 m` and one of 1000 days or more `over 999 d`,
-/// so the longest span still fits the row of the longest window name in the narrowest dialog.
 fn writeSpan(out: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
     const days = seconds / 86400;
     const hours = seconds % 86400 / 3600;
@@ -170,10 +158,8 @@ test "SUI-183 the Connections reference draws each window as a bar named by its 
 
 test "SUI-183 every Connections row fits the narrowest dialog for the longest name, label and window" {
     const now: u64 = 1_800_000_000;
-    // The narrowest settings dialog is 40 columns wide (a 46-column terminal); a row is its own text plus a one-column margin.
     const width = 40;
     const worst: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 14 * 1440 + 60, .reset_at = now + 99 * 86400 + 23 * 3600 };
-    // The longest names the minutes domain can produce: the widest named length, the first unnamed one and the largest value.
     const long_minutes: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 999 * 1440 - 1, .reset_at = now + 99 * 86400 + 23 * 3600 };
     const unnamed: protocol.UsageWindow = .{ .used_percent = 0, .minutes = std.math.maxInt(u64), .reset_at = null };
     const facts = [_]protocol.ConnectionFact{

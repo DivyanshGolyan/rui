@@ -1,4 +1,3 @@
-"""CI-84 and CI-85: statement table comparison and input fingerprint policy."""
 import re
 import tempfile
 import unittest
@@ -7,7 +6,6 @@ from pathlib import Path
 from rsql_table import fingerprint_error, render, table_error
 
 PRODUCT = 'pub const rsql_table_inputs = [_][]const u8{ "a.zig", "b.zig" };\n'
-# sha256(b"a.zig\0one\0b.zig\0two\0")[:16], written out rather than computed by the code under test.
 CURRENT = "d1311121114a1397a0efc2efd738bfd9"
 
 

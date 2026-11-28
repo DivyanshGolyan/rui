@@ -420,8 +420,6 @@ test "a long user Message shows two non-blank lines and what it hides" {
     try std.testing.expectError(error.ContentLengthMismatch, body.feed("abcd"));
 }
 
-/// The mark comes from the row's Sign and the words after it from its Code; the Store and `tool_presentation`
-/// decided both, so this surface only joins them.
 fn toolState(presentation: protocol.ToolPresentation) struct { mark: marks.Mark, glyph: []const u8, suffix: []const u8, style: Style } {
     const suffix: []const u8 = switch (presentation.code) {
         inline else => |code| if (comptime code.words()) |words| " · " ++ words else "",
@@ -485,7 +483,6 @@ test "list rows share chat heading marks except unmarked finished Sessions" {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         for ([_]bool{ true, false }) |unicode_script| {
-            // No colour, so a working row holds its still mark (#1938) and the shared glyph shows.
             const caps: overview.Caps = .{ .unicode = unicode_script, .depth = .none };
             try std.testing.expect(!overview.Lines.spins(&state, 0, caps));
             const row = (try overview.Lines.at(arena.allocator(), &state, 0, 80, caps, 4)).?.segments;
@@ -509,9 +506,6 @@ test "list rows share chat heading marks except unmarked finished Sessions" {
     try std.testing.expect(seen.eql(states));
 }
 
-/// The glyph that leads a row, tagged so the viewport hangs the row's wrapped lines under its text. A mark that
-/// needs the person is quoted: its wrapped lines draw the bar, so what follows it, command text included,
-/// cannot pass for Rui's own label.
 fn leader(sink: anytype, mark: marks.Mark, glyph: []const u8, colour: bool) !void {
     try sink.feed(if (mark == .needs_you) Text.quoted_leader_on else Text.leader_on);
     try sink.feed(Style.fromTone(marks.marks.get(mark).tone).code(colour));
@@ -536,8 +530,6 @@ fn toolHeadingWith(presentation: protocol.ToolPresentation, sink: anytype, colou
     try sink.feed("\n");
 }
 
-/// A row's words, with a referenced Session drawn as a link. The one place a Line becomes terminal text.
-/// `resume_style` is what follows a link, so a heading and a peer row can each keep their own styling.
 fn writeLine(sink: anytype, line: ?protocol.ToolLine, resume_style: []const u8) !void {
     const shown = line orelse {
         var escaped: Escaped(@TypeOf(sink)) = .{ .sink = sink, .text = .{ .mode = .label } };
@@ -799,7 +791,6 @@ const ArgumentSource = struct {
 pub fn renderPermissionArguments(io: std.Io, scratch: std.Io.File, sink: anytype, colour: bool, unicode_script: bool, tool: *const ActionTool) !void {
     return switch (try tool.runner()) {
         .bash => request(io, scratch, sink, colour, unicode_script),
-        // An app call needs ask-mode approval like an MCP call, so its card shows the tool request.
         .mcp, .read_image, .github_pr_watch, .app => toolRequest(io, scratch, sink, colour, unicode_script, tool),
         .core, .provider => error.InvalidObservation,
     };
@@ -1250,8 +1241,6 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
     if (comptime std.meta.hasMethod(@TypeOf(sink), "userMessage")) try sink.userMessage(false);
 }
 
-/// Opens the display of the value an activity entry shows. A parts value reads its
-/// certified list into `scratch`, which the returned Display borrows.
 fn open(reads: client.SessionReads, scratch: std.Io.File, item: protocol.ActivityItem, value: content_value.Value) !value_reads.Display {
     return switch (try value_reads.Display.openActivity(reads, item.position, item.ordinal, value, scratch)) {
         .display => |display| display,
@@ -1287,7 +1276,6 @@ test "SUI-125 a tool heading draws its line's words, a linked Session and the ma
     const cases = [_]Case{
         .{ .before = "Messaged ", .after = "", .label = "", .code = .succeeded, .completion = .sent, .expected = "→ Messaged " ++ link ++ "k7m2qx" ++ resume_style },
         .{ .before = "Messaged ", .after = "", .label = "Review\x1b[2m the WAL", .code = .succeeded, .completion = .sent, .expected = "→ Messaged " ++ link ++ "Review\\x1b[2m the WAL" ++ resume_style },
-        // A tool chooses how a success reads; a failure keeps the failure mark whatever it chose.
         .{ .before = "Messaged ", .after = "", .label = "", .code = .failed, .completion = .sent, .expected = "× Messaged " ++ link ++ "k7m2qx" ++ resume_style },
         .{ .before = "Messaged ", .after = "", .label = "", .code = .succeeded, .completion = .done, .expected = "✓ Messaged " ++ link ++ "k7m2qx" ++ resume_style },
         .{ .before = "Read ", .after = "'s transcript", .label = "", .code = .timed_out, .completion = .done, .expected = "× Read " ++ link ++ "k7m2qx" ++ resume_style ++ "'s transcript · timed out" },
@@ -1380,7 +1368,6 @@ fn ending(sink: anytype, end: Ending, colour: bool) !void {
     try sink.feed("\n");
 }
 
-/// The quiet line for a change of connection. Only that change has a row: its `provider` fact is set for that field alone.
 fn switched(sink: anytype, change: protocol.ActivityItem.SessionChanged, colour: bool) !void {
     const name = change.provider orelse return;
     try leader(sink, .sent, marks.marks.get(.sent).unicode, colour);
@@ -1542,7 +1529,6 @@ pub fn visibleMessage(value: protocol.ActivityItem.Message) bool {
     return value.origin.personFacing();
 }
 
-/// `scratch` holds the part list of a parts value while its row draws.
 pub fn render(requests: client.Requests, store: []const u8, session: []const u8, scratch: std.Io.File, provider: ?@import("connection.zig").Name, item: protocol.ActivityItem, held: bool, sink: anytype, colour: bool, home: []const u8, destination: Destination, fold: Fold) !bool {
     return renderWith(client.SessionReads.selected(requests, store, session), scratch, provider, item, held, sink, colour, home, destination, fold);
 }
@@ -1602,7 +1588,6 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             }
         },
         .session_changed => |change| try switched(sink, change, colour),
-        // A kind whose role is `detail` draws nothing in the conversation; a kind that gains the conversation role fails to compile here.
         inline .call, .approval_requested, .compacted, .model_call, .instruction, .skill => |_, kind| comptime std.debug.assert(activity_read.roleOf(kind) == .detail),
     }
     return false;

@@ -49,8 +49,6 @@ const std = @import("std");
 const tool = @import("built_in_tool.zig");
 const ToolsField = @import("command_input.zig").ToolsField;
 
-/// A picker edit owns the names the person saw, through asynchronous capture.
-/// Admission remains responsible for membership, reachability and availability.
 pub const ToolEdit = struct {
     allowed: ToolsField = .{ .state = .value },
     loaded: ToolsField = .{ .state = .value },
@@ -162,7 +160,6 @@ test "tool picker adds allowed builtins without widening loaded intent" {
         var edited: ToolEdit = .{};
         try edited.replaceBuiltIns(&allowed, &loaded, case.selected);
         try std.testing.expectEqualStrings(case.want_allowed, edited.allowed.names.slice());
-        // Admission decides reachability; the picker never loads newly allowed names.
         try std.testing.expect(edited.loaded.eql(&loaded));
     }
 }

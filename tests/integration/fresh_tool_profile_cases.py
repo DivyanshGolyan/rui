@@ -68,7 +68,7 @@ def references(w):
 
 def fresh_callers(world, engine):
     allowed = DEFAULTS.tools.split(",")
-    loaded = allowed  # a fresh Session loads every tool it allows
+    loaded = allowed
     replies = {name: answer(name) for name in ("configured", "started", "tui-new", "tui-wide")}
     with world("fresh-tool-profile", replies) as w:
         configured = w.session()
@@ -115,7 +115,6 @@ def restrictions_and_resume(world, engine):
     replies = {f"restricted-{index}": answer(f"restricted-{index}") for index in range(len(cases))}
     replies["narrowed-fresh"] = answer("narrowed-fresh")
     with world("restricted-tool-profile", replies) as w:
-        # A fresh Session's loaded set equals its tools, so a tools-only update keeps them equal.
         narrowed = w.session()
         original = profile(w, narrowed, DEFAULTS.tools.split(","), DEFAULTS.tools.split(","))
         w.run("session", "configure", "--session", narrowed, "--tools", "bash,skill,start_agent")
@@ -154,7 +153,7 @@ def restrictions_and_resume(world, engine):
 
 def discovery(world, engine):
     allowed = DEFAULTS.tools.split(",")
-    loaded = ["bash", "find_tools"]  # a fresh Session loads everything, so discovery needs an explicit subset
+    loaded = ["bash", "find_tools"]
     with world("tool-profile-discovery") as w:
         w.endpoint.responses_by_input = None
         for name, args, words, initial, final, offered, tools in (

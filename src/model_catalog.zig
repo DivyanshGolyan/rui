@@ -33,8 +33,6 @@ pub fn builtinInstructions(model: []const u8) BuiltinInstructions {
 
 pub const ImageCapability = enum { supported, unsupported, unknown };
 
-// The generated snapshot owns image facts. Saved catalog rows do not carry
-// modalities, so a refresh cannot turn missing evidence into a capability.
 pub fn imageCapability(model: []const u8) ImageCapability {
     const snapshot = @import("model_catalog_snapshot.zig");
     if (containsId(&snapshot.image_supported_ids, model)) return .supported;
@@ -101,7 +99,6 @@ pub const Efforts = std.enums.EnumSet(ReasoningEffort);
 pub const Entry = struct {
     id: []const u8,
     context_window: ?u32,
-    /// The most output tokens the model takes (models.dev `limit.output`); null when unknown.
     output_limit: ?u32 = null,
     efforts: Efforts,
     openai_listed: bool,

@@ -442,7 +442,6 @@ test "SUI-35 App screens retain one pane of cells in the cell arena" {
         screen.content_gutter = gutter;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        // Allow temporary draw allocations as well as the cells retained in the frame.
         const storage = try std.testing.allocator.alignedAlloc(u8, .of(vaxis.Cell), 65536 + 4 * @as(usize, width) * height * @sizeOf(vaxis.Cell));
         defer std.testing.allocator.free(storage);
         var cell_arena: std.heap.FixedBufferAllocator = .init(storage);

@@ -153,8 +153,6 @@ const indexed = blk: {
     for (std.enums.values(Mode)) |mode| {
         const table = tables.getPtr(mode);
         for (std.enums.values(Background)) |ground| {
-            // The day card rounds to pure white (231), which the cloth never uses; it keeps the
-            // ground's entry instead, and the scrim alone sets it apart.
             table.backgrounds.set(ground, if (mode == .dark and ground == .selection) 238 else if (mode == .light and ground == .raised) nearestIndex(light.ground) else nearestIndex(background(mode, .direct, ground).direct));
             var colours = std.enums.EnumArray(Text, u8).initUndefined();
             for (std.enums.values(Text)) |role| {

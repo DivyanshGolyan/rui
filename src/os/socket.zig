@@ -72,7 +72,6 @@ pub fn listen(fd: std.c.fd_t, backlog: u31) bool {
     return std.c.listen(fd, backlog) == 0;
 }
 
-/// Bytes received and not yet read: FIONREAD, whose request number differs.
 pub fn unreadBytes(fd: std.c.fd_t) ?c_int {
     const fionread = if (builtin.os.tag.isDarwin()) 0x4004667f else std.os.linux.T.FIONREAD;
     var bytes: c_int = 0;

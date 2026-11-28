@@ -177,7 +177,6 @@ def allocated(response):
 
 
 def assistant_session_link_journey(installed, store, home, workspace, session_a, session_b, empty, missing, endpoint):
-    # SUI-26: the rendered Assistant link carries its exact Session through the feed.
     from human_cli_fixture import keyed_frame, read_terminal, terminal_capture
     from terminal_process import terminal_process
     from terminal_screen import chat_footer_shown
@@ -242,7 +241,6 @@ def assistant_session_link_journey(installed, store, home, workspace, session_a,
             footer = footer_of(direct)
             assert footer == linked_footers[label], (label, footer, linked_footers[label])
 
-    # Reopening reads the saved Assistant answer and still follows its link.
     with terminal_process([str(installed), "session", "resume", "--store", str(store), session_a], env=env) as (caller, master):
         frame = keyed_frame(master, b"", lambda screen, x, y: showing(screen, x, y) and "Open worker" in screen, chat=A_LABEL)
         keyed_frame(master, pointer(frame, "Open worker"), showing, chat=B_LABEL)
@@ -279,7 +277,6 @@ def session_link_journey(installed, store, home, session_a):
         click = f"\x1b[<0;{column};{row + 1}M\x1b[<0;{column};{row + 1}m".encode()
         keyed_frame(master, click, showing, chat=B_LABEL)
         keyed_frame(master, b"\x1b", showing, chat=A_LABEL)
-        # Ctrl-O follows the last openable item, which is now the Assistant answer's final link.
         keyed_frame(master, b"\x0f", showing, chat=STOPPED_LABEL)
         keyed_frame(master, b"\x1b", showing, chat=A_LABEL)
         keyed_frame(master, b"\x1b", lambda frame, x, y: overview_title(frame))
@@ -668,8 +665,6 @@ def stdin_start_contract():
         assert stopped["answer"]["status"] == "accepted", stopped
         assert fixture.observe(store, "first")["result"] == {"status": "cancelled", "code": "session_stopped"}
         socket = pathlib.Path(host.rui_ready_fields["socket"])
-        # A crashed Host leaves its socket behind; the offline cases below need that stale socket,
-        # so crash it rather than stop it (a clean stop retires the endpoint).
         fixture.crash_host(host, state, "stdin-start-crash")
         host = None
         assert socket.is_socket(), socket

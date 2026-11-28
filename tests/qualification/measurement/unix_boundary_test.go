@@ -13,19 +13,12 @@ import (
 	"testing"
 )
 
-// unixSocketCalls are the net functions that open an AF_UNIX socket when they name "unix"
-// as the network. ListenUnix and DialUnix always do, so they match without a literal.
 var unixSocketCalls = map[string]bool{
 	"Listen": true, "ListenUnix": true, "Dial": true, "DialTimeout": true, "DialUnix": true,
 }
 
-// unixOwnerCalls are the only calls allowed to open a Unix socket: the measurement package's
-// owners. Their bodies are the one place that checks the 104-byte path (#1948).
 var unixOwnerCalls = map[string]bool{"ListenUnix": true, "DialUnix": true}
 
-// unixBoundaryScan reports every Unix socket call in one parsed file that is not inside a
-// measurement owner, and counts the owner calls it found. Only literal "unix" networks are
-// matched for Listen, Dial and DialTimeout; a network held in a variable is not seen.
 func unixBoundaryScan(fset *token.FileSet, file *ast.File, path string) (violations []string, owned int) {
 	ownerFile := filepath.Base(path) == "measurement.go" && filepath.Base(filepath.Dir(path)) == "measurement"
 	for _, decl := range file.Decls {
@@ -56,8 +49,6 @@ func unixBoundaryScan(fset *token.FileSet, file *ast.File, path string) (violati
 	return violations, owned
 }
 
-// isOwnerCall reports measurement.ListenUnix and measurement.DialUnix, the owners as other
-// packages reach them.
 func isOwnerCall(selector *ast.SelectorExpr) bool {
 	receiver, ok := selector.X.(*ast.Ident)
 	return ok && receiver.Name == "measurement" && unixOwnerCalls[selector.Sel.Name]
@@ -72,8 +63,6 @@ func isUnixLiteral(expression ast.Expr) bool {
 	return err == nil && value == "unix"
 }
 
-// TestUnixSocketCallsStayInTheMeasurementOwners walks every Go file in tests/qualification
-// and refuses a Unix socket call outside ListenUnix or DialUnix (#1948).
 func TestUnixSocketCallsStayInTheMeasurementOwners(t *testing.T) {
 	var violations []string
 	owned, files := 0, 0
@@ -110,8 +99,6 @@ func TestUnixSocketCallsStayInTheMeasurementOwners(t *testing.T) {
 	}
 }
 
-// TestUnixSocketScanRefusesACallOutsideTheOwners plants violations and an owner call in
-// fixture sources, so the scan is shown to refuse what it claims to refuse.
 func TestUnixSocketScanRefusesACallOutsideTheOwners(t *testing.T) {
 	parse := func(path, source string) (*token.FileSet, *ast.File) {
 		fset := token.NewFileSet()

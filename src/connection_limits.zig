@@ -1,11 +1,7 @@
-//! Which served connections are at a usage limit right now, from the readings `host_info` carries.
-//! A reading is a fact about when it was seen: a window at its limit whose reset time has passed no longer limits anything.
 const std = @import("std");
 const connection_names = @import("connection_names.zig");
 const protocol = @import("protocol.zig");
 
-/// Whether `reading` shows a window at its limit that has not yet reset at Unix second `now`.
-/// A window that gives no reset time stays limiting until a newer reading replaces it.
 pub fn limited(reading: ?protocol.UsageReading, now: u64) bool {
     const seen = reading orelse return false;
     inline for (.{ seen.primary, seen.secondary }) |maybe| if (maybe) |window| {
@@ -14,7 +10,6 @@ pub fn limited(reading: ?protocol.UsageReading, now: u64) bool {
     return false;
 }
 
-/// The names in `facts` that are limited at `now`.
 pub fn limitedNames(facts: []const protocol.ConnectionFact, now: u64) connection_names.NameSet {
     var names: connection_names.NameSet = .{};
     for (facts) |fact| if (limited(fact.usage, now)) names.insert(fact.name) catch unreachable;

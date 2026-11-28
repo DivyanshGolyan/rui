@@ -31,7 +31,6 @@ def image(record, repo, pr, head, gen, label):
 
 
 def render(diff, repo, pr, head, gen, base, shots=()):
-    """Build a bounded Markdown comment from the shots diff manifest."""
     groups = {key: diff[key] for key in ('changed', 'new', 'removed', 'failed')}
     counts = f"{len(groups['changed'])} changed, {len(groups['new'])} new, {diff['same_count']} unchanged, {len(groups['failed'])} failed"
     header = f'{MARKER} gen={gen} -->\n## Screens\n\nHead: `{text(head)}`  \nBase: `{text(base)}`\n\n{counts}\n'

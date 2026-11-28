@@ -1,12 +1,9 @@
-"""Client policy moves to the Host; inherited exceptions can only shrink."""
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-# Also support the documented root invocation:
-# python3 -m unittest tests/ci/test_client_locality.py
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from client_locality import (

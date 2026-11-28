@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Schema-change rules a migration step is checked against, and the per-release scoreboard.
-
-`check` fails when a step this branch adds to `schema.migrations` breaks a mechanical rule of the Store format
-contract (docs/contracts/store.md, "Schema-change rules"). `scoreboard` prints, for each release, what its formats
-cost a database team. Both read `schema.migrations` through release_numbers.migration_steps.
-"""
 import re
 import sys
 from pathlib import Path
@@ -12,7 +6,6 @@ from pathlib import Path
 from release_numbers import (SCHEMA, ZIG_STRING, git, main_base, migration_steps, schema_version, zig_string_value)
 
 ROOT = Path(__file__).resolve().parents[2]
-# The tables rebuilt most often (issue #2367): a new fact goes in a side table, never a new column here.
 SIDE_TABLE_ONLY = ("core_command", "model_operation", "tool_record", "message_admission")
 ALTER = re.compile(r"ALTER TABLE (\w+) ", re.IGNORECASE)
 RENAME = re.compile(r"ALTER TABLE \w+ RENAME TO ", re.IGNORECASE)
@@ -31,7 +24,6 @@ COPY_FORCING = re.compile(r"\bADD\s+(?:CHECK|FOREIGN KEY|UNIQUE|INDEX|KEY|CONSTR
 
 
 def statements(step, dialect):
-    """The SQL texts of one step's `.sqlite` or `.mysql` list, as migration_steps returns the step."""
     marker = f".{dialect}=&.{{"
     if marker not in step:
         return []
@@ -42,13 +34,11 @@ def statements(step, dialect):
 
 
 def added_to(sql):
-    """The table an `ALTER TABLE ... ADD COLUMN` statement adds a column to, else None."""
     match = ALTER.match(sql)
     return match[1] if match and ADD_COLUMN.search(sql) else None
 
 
 def created_columns(sql):
-    """The (table, column names) a `CREATE TABLE t(...)` statement defines, else None."""
     match = CREATE.match(sql)
     if match is None:
         return None
@@ -58,18 +48,10 @@ def created_columns(sql):
 
 
 def new_steps(base, head):
-    """The steps `head` adds or edits beyond `base`, both as migration_steps returns them: an edit of an unreleased
-    step counts as much as a new one."""
     return {start: text for start, text in head.items() if base.get(start) != text}
 
 
 def side_table_violations(steps, base=None):
-    """Each way a step gives a SIDE_TABLE_ONLY table a column, as (from, dialect, table).
-
-    SQLite adds a column by rebuilding the table (rename aside, CREATE TABLE, INSERT ... SELECT), so a CREATE TABLE
-    column the INSERT never lists is a new column; MySQL adds one by ALTER ... ADD COLUMN or by building a new table
-    and renaming it over the old one. `base` maps from to the step main carries, so a statement main already has is
-    not charged to this branch."""
     found = []
     for start, step in sorted(steps.items()):
         old = {dialect: set(statements((base or {}).get(start, ""), dialect)) for dialect in ("sqlite", "mysql")}
@@ -98,8 +80,6 @@ def side_table_message(start, dialect, table):
 
 
 def copy_forcing(step):
-    """Count of tables a MySQL step adds a column to and also gives a CHECK, foreign key, key, index or MODIFY,
-    in the same statement or another statement of the step: each is a full table copy."""
     texts = statements(step, "mysql")
     added = {table for sql in texts if (table := added_to(sql))}
     return sum(1 for table in added
@@ -107,15 +87,10 @@ def copy_forcing(step):
 
 
 def rebuilds(step):
-    """Count of SQLite table rebuilds in a step: each rebuild renames the old table aside."""
     return sum(1 for sql in statements(step, "sqlite") if RENAME.match(sql))
 
 
 def scoreboard(releases):
-    """One row per release after the first, from [(tag, schema.zig source), ...] oldest first.
-
-    Each row: tag, formats shipped since the previous release, steps shipped, SQLite table rebuilds, MySQL
-    statements the database team applies, and the MySQL tables a step adds a column to and also gives a CHECK, key or MODIFY, which copy the table."""
     rows = []
     for (_, before), (tag, after) in zip(releases, releases[1:]):
         low, high = schema_version(before), schema_version(after)

@@ -44,8 +44,6 @@ const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
 const entering_fixtures = [_][]const u8{ "prefixSealForTesting", "readSessionForTesting", "readToolDigestsForTesting" };
-// Budgets measured inside another entry point's round: an Archived window or a changed page is a readSessionList request, so it
-// enters the Store through readSessionList and has no Store function of its own.
 const dispatched_points = [_]EntryPoint{ .readArchivedWindow, .readChangedSessionList };
 
 test "every function that enters the Store has a round budget" {
@@ -183,8 +181,6 @@ test "MySQL round shape subtracts the entry baseline from every component" {
     try std.testing.expectEqual(delta.expected(), delta.queries);
 }
 
-// SH-110's pass check, over its whole domain: a pinned point keeps its budget at exactly its passes, one more or one fewer
-// fails it, and an unpinned point is not checked.
 test "SH-110 a pass budget holds only at its exact passes, and pins every Session list entry point" {
     for ([_]EntryPoint{ .readSessionList, .readArchivedWindow, .readChangedSessionList }) |point| {
         const budget = pass_budgets.get(point) orelse return error.ListPointUnpinned;

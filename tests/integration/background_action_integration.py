@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Focused background Action final delivery on a real Host and scripted provider."""
 import os
 import sys
 import tempfile

@@ -26,7 +26,6 @@ const PreparationFailure = union(enum) { ordinary: result_fault.Failure, result_
 
 const Active = struct {
     attempt: action_attempt.Attempt = undefined,
-    /// Taken from the admitted Parts, so later settlement never reaches through Host.
     store: *store.Store = undefined,
     profile: @import("tool_record.zig").Profile = undefined,
     preparation_failure: ?PreparationFailure = null,
@@ -151,8 +150,6 @@ pub const Calls = struct {
     }
 };
 
-/// A completed read cannot be relabelled as a file failure when sealing or
-/// publication fails. Recovery reports the original Attempt as indeterminate.
 fn publish(active: *Active) void {
     const result = active.result.?;
     const value = switch (result.finish()) {
@@ -257,7 +254,6 @@ noinline fn prepare(results: tool_result.Results, active: *Active) !void {
         .authority, .handoff => |err| return if (active.preparation_failure != null) err else active.recordFailure(.{ .store = err }),
     }
     active.length = (active.source.?.stat(results.io) catch |err| return active.recordFailure(.{ .source = err })).size;
-    // Keep declared-size rejection ahead of Result allocation and scratch.
     _ = image_intake.preflight(active.length, null, .{}) catch |err| return active.recordFailure(.{ .source = err });
     active.file_source = .{ .io = results.io, .file = active.source.?, .length = active.length };
     active.result = results.create(active.attempt.binding.action_id, active.profile) catch |err| return active.recordResultCreationFailure(err);
@@ -266,7 +262,6 @@ noinline fn prepare(results: tool_result.Results, active: *Active) !void {
         .failed => |fault| return active.recordFailure(fault),
         .rejected => |rejection| switch (rejection) {
             .failure => |fault| return active.recordFailure(fault),
-            // One image with no preceding or following text always fits layout.
             .reason => unreachable,
         },
         .kept => unreachable,
@@ -352,7 +347,6 @@ fn testReadImage(cases: []const TestCase) !void {
         var queue = retention.Queue.initialize(std.testing.io, root, .{ .used = &used, .limit = limit }, &retained);
         defer queue.cleanupAll();
         var records: [1]execution.CustodyRecord = @splat(.{});
-        // The first allocation admits Active; fail Result.create after admission.
         var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = 1 });
         var host: Fixture = .{ .io = std.testing.io, .allocator = if (case == .result_allocation or case == .empty_allocation or case == .oversized_allocation) failing.allocator() else std.testing.allocator, .lease = undefined, .store = &storage, .retention = &queue };
         var host_parts: TestParts = undefined;
@@ -376,7 +370,6 @@ fn testReadImage(cases: []const TestCase) !void {
                 else => return error.TestUnexpectedResult,
             }
             if (case == .payload_capacity or case == .stop_between_ticks) {
-                // A real multi-window file must yield before a second read.
                 try std.testing.expect(calls.service(results));
                 try std.testing.expect(calls.any());
                 try std.testing.expectEqual(@as(u64, InputCapture.window_bytes), active.file_source.offset);
@@ -391,7 +384,6 @@ fn testReadImage(cases: []const TestCase) !void {
                 active.result.?.capture.?.io.vtable = &capture_vtable;
             }
             if (case == .snapshot) {
-                // Replacement after acquisition cannot redirect the snapshot.
                 try tmp.dir.rename("image.png", tmp.dir, "original.png", std.testing.io);
                 try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "image.png", .data = "replacement" });
             }
@@ -436,8 +428,6 @@ fn testReadImage(cases: []const TestCase) !void {
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NULL", .{selected.action_id}));
             if (case != .shutdown) try std.testing.expect(!parts.lifecycle.launchAllowed());
             if (case == .publication) try std.testing.expect(storage.isFenced());
-            // Recovery runs under a fresh Store owner, never through a
-            // canonical fault fence or a retained source descriptor.
             try tmp.dir.deleteFile(std.testing.io, "image.png");
             try storage.close();
             storage_open = false;
@@ -471,8 +461,6 @@ fn testReadImage(cases: []const TestCase) !void {
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM content WHERE digest=?1 AND byte_length=?2", .{ testing.Blob{ .bytes = &protocol.contentDigest(png) }, png.len }));
             try std.testing.expectEqual(@as(u64, 1), try testing.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN content result ON result.content_id=action.resolution_content_id WHERE action.action_id=?1 AND result.form=1", .{selected.action_id}));
         }
-        // A resolved or recovered Action is never selected again, even when
-        // its original pathname is gone or now names different bytes.
         try std.testing.expect(try storage.nextAction(.read_image, .{ .free_credit = .one, .mcp_open = true }) == null);
     }
 }

@@ -25,8 +25,6 @@ pub fn refusal(phase: Phase) state_marks.Say {
     };
 }
 
-/// An incompatible window cannot continue, so it relaunches whatever guidance remains
-/// (the guidance is written first); a compatible one leaves its screen for guidance.
 pub fn relaunch(outcome: Outcome, has_guidance: bool) bool {
     return switch (outcome) {
         .unchanged => false,

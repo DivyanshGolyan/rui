@@ -80,7 +80,6 @@ test "read_transcript descriptions stream IDs and never reject runtime arguments
         const offered = Offered{ .names = "read_transcript" };
         const facts = try inspectCall(&name, "read_transcript".len, &arguments, &offered);
         try std.testing.expectEqual(@as(?protocol.ProposalRejection, null), classifyCall(&facts));
-        // The call keeps the Session it named; its line is derived from that.
         const line = (try tool_line.of(.{ .name = "read_transcript", .subject = facts.subject() })).?;
         var out: [256]u8 = undefined;
         var writer = std.Io.Writer.fixed(&out);

@@ -71,7 +71,6 @@ def is_overview(frame):
 
 
 def conversation_of(screen, label):
-    """The chat `label` is open: the terminal title names it and the chat footer, which never does, is drawn."""
     return lambda frame: names_chat(screen.title, label) and chat_footer_shown(frame)
 
 
@@ -125,8 +124,6 @@ def opening_and_views():
             screen.keys(b"\x1b[B" * 6 + b"\r")
             panel = screen.wait(lambda frame: "earlier message" in frame and "tool output" in frame, "the keys panel")
             assert all(stale not in panel for stale in ("/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice")), panel
-            # Settings is a dialog: alpha's row stays visible, faded, beside the card's stitched
-            # edges, and neither the faded name nor the dialog's line on that row opens it.
             under = panel.split("\n")[alpha_row - 1]
             edges = [col for col, char in enumerate(under) if char in "\u2506|"]
             assert len(edges) == 2 and "alpha" in under[:edges[0]], (under, panel)
@@ -165,7 +162,6 @@ def flat_list():
             screen.wait(lambda frame: "What shall we work on?" in frame and not is_overview(frame), "New Session opens chat")
             listed = back_to_overview(screen, *peers_by_label)
             lines = listed.split("\n")
-            # The lead sent each peer its first Message, so every peer nests under it.
             assert all(re.match(r"   [│╰]   peer-[0-6] ", lines[row_of(listed, peer) - 1]) for peer in peers_by_label), listed
             label = max(peers_by_label, key=lambda peer: row_of(listed, peer))
             click_label(screen, listed, label)

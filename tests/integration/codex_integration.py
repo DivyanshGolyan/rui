@@ -276,7 +276,6 @@ def run():
         fixture.stop_host(host)
         host = None
 
-        # EXR-61
         handoff = PauseGate("model.before_handoff")
         host = start(stop_store, url, "--test-phase-trace", pause=handoff)
         diagnostics = HostDiagnostics(host)

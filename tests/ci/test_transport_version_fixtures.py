@@ -8,7 +8,6 @@ ROOT = Path(__file__).resolve().parents[2]
 OWNER_FILE = "src/h2/h2.zig"
 OWNER = re.compile(r'^pub const nghttp2_version = "([^"]+)";$', re.MULTILINE)
 SCANNED = (("tests/integration", (".py", ".sh", ".go")), ("tests/qualification", (".py", ".sh", ".go")))
-# "nghttp2": "1.70.0" covers Python dicts and Go map literals; nghttp2=1.70.0 covers readiness lines.
 PINNED = re.compile(r'''["']nghttp2["']\s*[:=]\s*["'](\d+\.\d+\.\d+)["']|\bnghttp2=(\d+\.\d+\.\d+)\b''')
 ALLOWED_FAKES = {"9.9.9"}
 

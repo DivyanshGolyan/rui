@@ -148,7 +148,6 @@ def defaults(home, *args, success=True, environment=None):
 
 
 def saved_fields(path, *keys):
-    """Values of the named lines in a saved preferences file, after its version line."""
     lines = path.read_text().splitlines()
     fields = dict(line.split("=", 1) for line in lines[1:])
     return tuple(fields[key] for key in keys)
@@ -182,8 +181,6 @@ def help_case():
             dispose_all(lambda: os.close(input_read), lambda: os.close(input_write))
 
 
-# These Hosts start against a catalog that refuses every connection, so no result depends on reaching models.dev.
-# The one line a refused catalog may print is the whole of what startup is allowed to write to stderr.
 OFFLINE_CATALOG = ("--set", "models.catalogUrl=" + host_process.UNREACHABLE_CATALOG)
 CATALOG_ONLY_NOTICE = re.compile(r"(rui: models\.dev catalog unavailable \(\w+\); the saved catalog stands\n)?")
 
@@ -297,7 +294,6 @@ def compiled_model_cases():
 def preference_edits(home, store):
     saved = home / ".config/rui/preferences"
     original = saved.read_bytes()
-    # CLI grammar owns the conflicting option refusals; CLI-22 and CLI-23 own content edits.
     for flags in (("--clear-model", "--model", "gpt-6-luna"),
                   ("--model", "gpt-6-luna", "--clear-model"), ("--model", "")):
         defaults(home, *flags, success=False)
@@ -865,7 +861,6 @@ def chatgpt_method(master):
 
 def sign_in_focus(master, keys, previous, target):
     capture = terminal_capture(master)
-    # The Sign-in card draws a stitched side before its items, so the label's indent counts from there.
     items = [row.lstrip().removeprefix("┆") for row in capture.completed.splitlines()]
     rows = [item for item in items if item.lstrip().startswith(previous + " ")]
     assert len(rows) == 1, (previous, capture.completed)
@@ -1023,8 +1018,6 @@ int fsync(int fd) {
 }
 """)
         subprocess.run(os_semantics.shared_library_command(source, library), check=True)
-        # Routing must be durable before the immutable request is published.
-        # The second sync seals that request; its failure must retain both files.
         for sync_at in (1, 2):
             before = set(json.loads(run(home, "request", "list")))
             failed = subprocess.run([str(fixture.RUI), *map(str, args)],
@@ -1733,7 +1726,6 @@ def provider_line_cases():
                         assert "connection=codex\n" in (config / "preferences").read_text()
                     else:
                         assert not (config / "preferences").exists()
-                        # Sign-in saves its key as the connection named openai.
                         entry = next(item for item in json.loads((selected_store / "host.json").read_text())["connections"] if item["name"] == "openai")
                         assert entry["credential"]["kind"] == "key" and entry["credential"]["source"]["kind"] == "file", entry
                         key_path = pathlib.Path(entry["credential"]["source"]["path"])
@@ -2913,7 +2905,6 @@ def main(selected="all"):
         try:
             read_terminal(master, "› ")
             pasted = "a" * 4095 + "\n" + "b" * 4091 + " word"
-            # Finding F5: retain timing so the 64 KiB paste's 29.7 s can be compared.
             started = time.monotonic()
             terminal_bulk(master, "\x1b[200~" + pasted + "\x1b[201~\x1b\x7f", "paste accepted", timeout=60)
             print(f"editor 8 KiB paste: {time.monotonic() - started:.2f}s")
@@ -3044,7 +3035,6 @@ def main(selected="all"):
                         lambda: stop_process(entered, timeout=5),
                         lambda: proxy.close() if proxy is not None else None,
                         lambda: close_pty(master), lambda: close_pty(slave))
-        # host_stop_integration.signal_stop owns the SIGINT and SIGHUP variants.
         for stop_signal in (signal.SIGTERM,):
             master, slave = open_pty()
             entered = spawn([str(fixture.RUI), "session", "resume", "--store", str(store),

@@ -16,15 +16,12 @@ const store_module = @import("store.zig");
 const Lifecycle = server_host.Lifecycle;
 const Probes = server_host.Probes;
 
-/// The parts a served Host carried, with the fields and defaults tests set by name. Tests build one
-/// as a literal and hand it to the testing_parts helpers of the owners that take Shared and Settings.
 pub const Fixture = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
     lease: *platform.StoreLease,
     store: *store_module.Store,
     lifecycle: *Lifecycle = undefined,
-    /// Set by TestParts.attach before any owner reads probes.
     probes: *Probes = undefined,
     instance: protocol.InstanceId = undefined,
     limits: server_host.Limits = .{},

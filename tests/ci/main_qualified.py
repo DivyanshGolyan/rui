@@ -41,13 +41,9 @@ from report_issue import gh
 
 CONTEXT = "main-qualified"
 CREATOR = "github-actions[bot]"
-# Green records Qualify main wrote stay publishable until their archives expire (seven days).
 WORKFLOWS = (".github/workflows/main-qualifier.yml", ".github/workflows/promote.yml")
 PLATFORMS = ("linux-x86_64", "linux-arm64", "darwin-arm64")
-# What Release publishes from a qualifying run (release-build.yml uploads them).
-# The memory table is part of what Release publishes: the qualification tier uploads it beside the archives.
 RELEASE_ARTIFACTS = frozenset({*(f"rui-{platform}" for platform in PLATFORMS), "rui-npm", "rui-digests", "rui-host-memory"})
-# Publication and its retries must finish before the archives expire.
 EXPIRY_MARGIN = timedelta(hours=2)
 RUN_URL = re.compile(r"/actions/runs/([1-9][0-9]*)$")
 VERSION = re.compile(r"release (\S+)$")
@@ -73,7 +69,6 @@ def api(path, *fields, method="GET"):
 
 
 def run_of(repository, run_id, request=api):
-    """The qualifying run, or None when GitHub no longer has it (HTTP 404); other errors raise."""
     try:
         return request(f"repos/{repository}/actions/runs/{run_id}")
     except subprocess.CalledProcessError as failure:
@@ -83,7 +78,6 @@ def run_of(repository, run_id, request=api):
 
 
 def describe(state, version):
-    """The status description; parse() reads the version back from it."""
     if state != "success":
         return {"failure": "Full tier failed; see the run", "error": "Not finished; the next run qualifies again",
                 "pending": "Qualifying"}[state]
@@ -91,7 +85,6 @@ def describe(state, version):
 
 
 def parse(statuses):
-    """The newest record GitHub Actions wrote among a commit's statuses, newest first."""
     for status in statuses:
         if status.get("context") != CONTEXT or (status.get("creator") or {}).get("login") != CREATOR:
             continue
@@ -106,14 +99,12 @@ def record_of(repository, sha):
 
 
 def verdict(results):
-    """Success only when every tier succeeded; any failure is red; otherwise unfinished."""
     if results and all(result == "success" for result in results):
         return "success"
     return "failure" if "failure" in results else "error"
 
 
 def last_green(commits, record):
-    """The newest commit, of first-parent COMMITS newest first, with a green record."""
     for sha in commits:
         found = record(sha)
         if found is not None and found.state == "success":
@@ -122,7 +113,6 @@ def last_green(commits, record):
 
 
 def first_parent(base, head):
-    """First-parent commits after BASE up to HEAD, newest first."""
     return git("rev-list", "--first-parent", f"{base}..{head}").split()
 
 
@@ -139,7 +129,6 @@ def stable(head):
 
 
 def reusable(record, run, artifacts, planned, sha, now):
-    """Why the green RECORD's archives cannot be published for SHA, or None when they can."""
     if record is None or record.state != "success":
         return "no green record"
     if run is None or run.get("head_sha") != sha or run.get("path", "").split("@")[0] not in WORKFLOWS:
@@ -155,15 +144,11 @@ def reusable(record, run, artifacts, planned, sha, now):
 
 
 def plan(sha):
-    """The version release.py would plan for SHA now, or empty when a release already includes it."""
     import release
     return release.plan(sha) or ""
 
 
 def choose(main, sha, commits, record, publishable, scheduled=False):
-    """Promote's commit among COMMITS after stable (newest, main first) and its green record when
-    PUBLISHABLE(record, commit) finds no reason to qualify again: (commit, record or None, reason).
-    A SCHEDULED run whose commit failed promotes nothing: (None, the red record, reason)."""
     if sha in ("", main):
         chosen = main
     elif sha == "qualified":
@@ -192,12 +177,10 @@ def choose(main, sha, commits, record, publishable, scheduled=False):
 
 
 def skipped(base, red):
-    """Promote's outputs for a scheduled run over a red HEAD: nothing promoted, and the red record's run named."""
     return {"head": "", "base": base, "size": "0", "reuse": "false", "run": "", "version": "", "red_run": red.run_id}
 
 
 def promoted(base, head, size, own):
-    """Promote's outputs for a commit it publishes or qualifies: no red_run, since the head is not red."""
     outputs = {"head": head, "base": base, "size": str(size), "reuse": "false", "run": "", "version": ""}
     if own is not None:
         outputs.update(reuse="true", run=own.run_id, version=own.version)

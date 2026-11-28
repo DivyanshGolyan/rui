@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Real producer replies through the existing Current CLI consumer boundary."""
 import json
 import re
 import tempfile

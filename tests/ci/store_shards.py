@@ -34,7 +34,6 @@ import host_process
 import live_engines
 import unit_test_metadata as metadata
 
-# RUI_UNIT_SHARD_COUNT overrides the process count for experiments (Store and native).
 SHARD_COUNT = int(os.environ.get("RUI_UNIT_SHARD_COUNT", "4"))
 if SHARD_COUNT < 1:
     raise ValueError("RUI_UNIT_SHARD_COUNT must be a positive integer")
@@ -43,7 +42,6 @@ END = re.compile(rb"(?:^|\n)(OK|SKIP|FAIL[^\n]*)\r?\n")
 
 
 class TerminalTimes:
-    """Consume stock-runner terminal output as it arrives, including partial lines."""
     def __init__(self, names, on_start=None):
         self.names = names
         self.on_start = on_start
@@ -151,8 +149,6 @@ def execute(binary, arguments, environ, timeout, label, stop=None, test_timeout=
             except ValueError as error:
                 status, diagnostic = 1, str(error)
     finally:
-        # A test can leave descendants holding the output pipe. Own and reap the
-        # entire process group on timeout, failure, cancellation and completion.
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -161,9 +157,6 @@ def execute(binary, arguments, environ, timeout, label, stop=None, test_timeout=
         process.stdout.close()
     failures = [(name, "failed" + state.removeprefix("FAIL"))
                 for name, _, state in parser.results if state.startswith("FAIL")]
-    # A terminal runner can die without a FAIL record. Its last exact metadata
-    # marker identifies the interrupted test; peer cancellation does not make
-    # that innocent test a new failure.
     if status and not interrupted and parser.active:
         how = active_failure
         if status < 0:
@@ -181,8 +174,6 @@ def execute(binary, arguments, environ, timeout, label, stop=None, test_timeout=
 def merge_records(paths, destination):
     counts = {}
     for path in paths:
-        # Every process that shadows SQL must produce its own record. Never let
-        # a missing record be covered by another shard's successful counters.
         current = live_engines.parse_record(Path(path).read_text())
         if not current or any(value < 0 for value in current.values()):
             raise ValueError(f"invalid MySQL dialect record: {path}")
@@ -198,12 +189,10 @@ def merge_records(paths, destination):
 
 
 def root_of(name):
-    # Mirrors src/unit_test_partition.zig owner(): one table holds both roots.
     return "store" if name.startswith("store.") else "native"
 
 
 def write_times(path, measured):
-    """Replace one root's recorded seconds and keep the other root's entries."""
     roots = {root_of(name) for name in measured}
     if len(roots) != 1:
         raise ValueError("measurement must name tests of exactly one unit root")
@@ -230,10 +219,6 @@ def report(result):
         for name, seconds in observed:
             print(f"{result.label} slow test: {seconds:.3f}s observed; {name}", flush=True)
         return
-    # Emit the same per-test envelope as Zig's server runner. Each envelope owns
-    # its actual binary command, even inside check.sh or another Python process.
-    # Indent captured terminal output once: it stays readable without being
-    # parsed a second time as independent, unowned FAIL/crash records.
     for index, (name, how) in enumerate(result.failures):
         print(f"error: '{name}' {how}", file=sys.stderr)
         if index == 0 and result.diagnostic:
@@ -276,11 +261,6 @@ MYSQL_ONLY = "RUI_STORE_MYSQL_ONLY"
 
 
 def split_mysql(environ):
-    """A PR's Store run as (SQLite-only environment, MySQL environment for the listed tests), or None.
-
-    MYSQL_ONLY names test prefixes (select_tests.mysql_test_modules). The whole root runs on SQLite; only those
-    tests also run on live MySQL. Promotion sets no MYSQL_ONLY and runs every test on both engines.
-    """
     prefixes = environ.get(MYSQL_ONLY, "").strip()
     if not prefixes or not environ.get(live_engines.MYSQL_SOCKET):
         return None
@@ -303,7 +283,6 @@ def run(binary, arguments, timeout, mode, environ, output=None):
         return run(binary, arguments, timeout, mode, sqlite, output) or run(binary, arguments, timeout, mode, mysql, output)
     started = time.monotonic()
     record = environ.get(live_engines.MYSQL_RECORD)
-    # A filtered MySQL pass is small, and every shard must write its own record (merge_records): one process.
     count = 1 if environ.get("RUI_UNIT_ONLY") else SHARD_COUNT if mode in ("run", "native") else 1
     stop = threading.Event()
     test_timeout = duration(environ["RUI_UNIT_TEST_TIMEOUT"]) if environ.get("RUI_UNIT_TEST_TIMEOUT") else None
@@ -320,8 +299,6 @@ def run(binary, arguments, timeout, mode, environ, output=None):
             if mode in ("run", "native"):
                 child["RUI_UNIT_SHARD"] = f"{index}/{count}"
             if record:
-                # Store records join into the acceptance record. Native shards write
-                # informational records beside it: a shard that never opens MySQL writes none.
                 if mode == "run":
                     path = str(Path(directory) / f"record-{index}")
                 elif mode == "native":
@@ -333,7 +310,6 @@ def run(binary, arguments, timeout, mode, environ, output=None):
                 records.append(path)
             label = f"{'Store' if mode == 'run' else 'Native'} shard {index + 1}/{count}" if mode in ("run", "native") else mode
             jobs.append((child, label))
-        # Clear previous acceptance before any child starts.
         if record and mode != "native":
             Path(live_engines.accepted(record) if mode == "run" else record).unlink(missing_ok=True)
         results = []

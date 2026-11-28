@@ -1,4 +1,3 @@
-"""Frames `host restart` and `serves` steps: serve validation, launch verification, restore ordering."""
 import copy
 import json
 from pathlib import Path
@@ -67,19 +66,16 @@ class HostServeValidationTest(unittest.TestCase):
 
 
 class FakeHostProcesses:
-    """One Store with at most one serving Host. It supplies the `rui host` replies and the
-    process probes (spawn, Store holder, clock, sleep) that launch_host and stop_host take."""
-
     def __init__(self, root, race=(), exits=(), child_providers=None, fail_spawn=0):
         self.store = root / 'store'
-        self.serving = None                # {'pid': int, 'providers': {...}}
-        self.race = list(race)             # Hosts another process starts right after a spawn
-        self.exits = set(exits)            # children that lose the Store and exit at once
+        self.serving = None
+        self.race = list(race)
+        self.exits = set(exits)
         self.child_providers = child_providers
-        self.fail_spawn = fail_spawn       # the next N spawns raise SystemExit
+        self.fail_spawn = fail_spawn
         self.pauses = 0
         self.pause_keeps_serving = False
-        self.spawned = []                  # argv of each spawn
+        self.spawned = []
         self.next_pid = 100
         self.now = 0.0
 
@@ -154,7 +150,6 @@ class LaunchVerificationTest(unittest.TestCase):
         return fake, run
 
     def test_launch_retries_after_losing_the_store_to_another_host(self):
-        # The TUI starts its own Host right after our first child spawns; that child exits.
         fake, run = self.make(race=[1000], exits=[100])
         self.launch(run, serve=('codex',), processes=fake)
         self.assertEqual(fake.serving['pid'], 101)
@@ -240,7 +235,7 @@ class HostRestartRuntimeTest(unittest.TestCase):
         fake, run = self.make()
         self.steps(run, self.terminal(), [{'host': 'restart', 'serve': ['openai']}, {'host': 'start'}], processes=fake)
         self.restore(run, processes=fake)
-        self.assertEqual(len(fake.spawned), 2)  # restart and start only; the restore is skipped
+        self.assertEqual(len(fake.spawned), 2)
         self.assertIsNone(run.frame_served)
 
     def test_restore_is_noop_without_restart(self):
