@@ -1,6 +1,12 @@
+//! Read-only Connections reference over host_info's facts; nothing here reaches the Host. A window is named by its length
+//! in minutes, never by its slot, because the provider chooses which slot carries which window. Each row is its own short
+//! fact, so the longest one still fits the narrowest dialog.
 const std = @import("std");
+const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
 const connection = @import("connection.zig");
 const protocol = @import("protocol.zig");
+const provider_route = @import("provider_route.zig");
 const Panel = @import("widgets/Panel.zig");
 
 const max_line = 96;
@@ -14,7 +20,10 @@ pub const Rows = struct {
     fields: [max_lines]Panel.Field = undefined,
     lines: [max_lines][max_line]u8 = undefined,
     names: [connection.max_served][connection.max_name_bytes]u8 = undefined,
+    labels: [connection.max_served][connection.max_label_bytes]u8 = undefined,
+    spans: [connection.max_served]Panel.Block = undefined,
     len: usize = 0,
+    span_count: usize = 0,
 
     fn add(self: *Rows, label: []const u8, comptime format: []const u8, args: anytype) void {
         var out: std.Io.Writer = .fixed(&self.lines[self.len]);
@@ -25,38 +34,53 @@ pub const Rows = struct {
 
     pub fn build(rows: *Rows, facts: []const protocol.ConnectionFact, now: u64, unicode: bool) []const Panel.Field {
         rows.len = 0;
-        for (facts[0..@min(facts.len, connection.max_served)], 0..) |fact, index| {
+        rows.span_count = @min(facts.len, connection.max_served);
+        for (facts[0..rows.span_count], 0..) |fact, index| {
             if (index > 0) rows.add("", "", .{});
-            const name = fact.name.slice();
-            @memcpy(rows.names[index][0..name.len], name);
-            rows.add(rows.names[index][0..name.len], "", .{});
-            const reading = fact.usage orelse {
-                rows.add("", "  {s}", .{fact.label.slice()});
-                rows.add("", "  {s}", .{if (fact.route == .chatgpt_plan) "no usage for browser sign-ins" else "no usage seen yet"});
-                continue;
-            };
-            var age_bytes: [32]u8 = undefined;
-            var age: std.Io.Writer = .fixed(&age_bytes);
-            writeAge(&age, now -| reading.observed_at) catch {};
-            rows.add("", "  {s} {s} {s}", .{ fact.label.slice(), if (unicode) "·" else "-", age.buffered() });
-            var widest: usize = 0;
-            inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
-                widest = @max(widest, nameWidth(window.minutes));
-            };
-            inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
-                var bytes: [max_line]u8 = undefined;
-                var out: std.Io.Writer = .fixed(&bytes);
-                writeBar(&out, window, widest, unicode) catch {};
-                rows.add("", "  {s}", .{out.buffered()});
-                if (window.reset_at) |at| {
-                    var span_bytes: [32]u8 = undefined;
-                    var span: std.Io.Writer = .fixed(&span_bytes);
-                    writeSpan(&span, at -| now) catch {};
-                    rows.add("", "{s}resets in {s}", .{ indent[0 .. 4 + @min(widest, indent.len - 4)], span.buffered() });
-                }
-            };
+            const first = rows.len;
+            rows.addConnection(index, fact, now, unicode);
+            rows.spans[index] = .{ .first = first, .end = rows.len };
         }
         return rows.fields[0..rows.len];
+    }
+
+    pub fn blocks(rows: *const Rows) []const Panel.Block {
+        return rows.spans[0..rows.span_count];
+    }
+
+    fn addConnection(rows: *Rows, index: usize, fact: protocol.ConnectionFact, now: u64, unicode: bool) void {
+        // Copied, because the fields outlive this call's fact.
+        const name = fact.name.slice();
+        @memcpy(rows.names[index][0..name.len], name);
+        rows.add(rows.names[index][0..name.len], "", .{});
+        const label = fact.label.slice();
+        @memcpy(rows.labels[index][0..label.len], label);
+        rows.fields[rows.len - 1].right = rows.labels[index][0..label.len];
+        const reading = fact.usage orelse {
+            // A browser sign-in sends no usage headers; any other connection simply has not reported yet.
+            rows.add("", "  {s}", .{if (fact.route == .chatgpt_plan) "no usage for browser sign-ins" else "no usage seen yet"});
+            return;
+        };
+        var age_bytes: [32]u8 = undefined;
+        var age: std.Io.Writer = .fixed(&age_bytes);
+        writeAge(&age, now -| reading.observed_at) catch {};
+        rows.add("", "  {s}", .{age.buffered()});
+        var widest: usize = 0;
+        inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
+            widest = @max(widest, nameWidth(window.minutes));
+        };
+        inline for (.{ reading.primary, reading.secondary }) |maybe| if (maybe) |window| {
+            var bytes: [max_line]u8 = undefined;
+            var out: std.Io.Writer = .fixed(&bytes);
+            writeBar(&out, window, widest, unicode) catch {};
+            rows.add("", "  {s}", .{out.buffered()});
+            if (window.reset_at) |at| {
+                var span_bytes: [32]u8 = undefined;
+                var span: std.Io.Writer = .fixed(&span_bytes);
+                writeSpan(&span, at -| now) catch {};
+                rows.add("", "{s}resets in {s}", .{ indent[0 .. 4 + @min(widest, indent.len - 4)], span.buffered() });
+            }
+        };
     }
 };
 
@@ -84,12 +108,14 @@ fn writeBar(out: *std.Io.Writer, window: protocol.UsageWindow, name_width: usize
 fn writeName(out: *std.Io.Writer, minutes: u64) std.Io.Writer.Error!void {
     if (minutes == 10080) return out.writeAll("weekly");
     if (minutes == 300) return out.writeAll("5-hour");
+    // A row has room for names up to `1438559-minute`; a longer window is named only by its order of magnitude.
     if (minutes >= max_named_days * 1440) return out.writeAll("999+ day");
     if (minutes % 1440 == 0) return out.print("{d}-day", .{minutes / 1440});
     if (minutes % 60 == 0) return out.print("{d}-hour", .{minutes / 60});
     return out.print("{d}-minute", .{minutes});
 }
 
+/// The two largest whole units of a span: `3 d 4 h`, `2 h 5 m`, `7 m`. Sized so the longest span fits the longest window name's row.
 fn writeSpan(out: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
     const days = seconds / 86400;
     const hours = seconds % 86400 / 3600;
@@ -109,14 +135,30 @@ fn writeAge(out: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
 }
 
 fn served(name: []const u8, label: []const u8, route: protocol.Route, usage: ?protocol.UsageReading) protocol.ConnectionFact {
-    return .{ .name = connection.Name.parse(name).?, .label = @import("provider_route.zig").Label.parse(label).?, .route = route, .usage = usage };
+    return .{ .name = connection.Name.parse(name).?, .label = provider_route.Label.parse(label).?, .route = route, .usage = usage };
+}
+
+fn rowCells(field: Panel.Field) usize {
+    var width: usize = 1 + cellCount(field.label);
+    if (field.label.len > 0 and field.value.len > 0) width += 3;
+    width += cellCount(field.value);
+    if (field.right) |right| width += 2 + cellCount(right);
+    return width;
+}
+
+fn cellCount(value: []const u8) usize {
+    var cells: usize = 0;
+    var each = std.unicode.Utf8View.initUnchecked(value).iterator();
+    while (each.nextCodepoint()) |_| cells += 1;
+    return cells;
 }
 
 fn text(field: Panel.Field, buffer: []u8) []const u8 {
+    if (field.right) |right| return std.fmt.bufPrint(buffer, "{s}|{s}|{s}", .{ field.label, field.value, right }) catch unreachable;
     return std.fmt.bufPrint(buffer, "{s}|{s}", .{ field.label, field.value }) catch unreachable;
 }
 
-test "SUI-183 the Connections reference draws each window as a bar named by its length and says when a connection shows no usage" {
+test "SUI-183 the Connections reference draws each connection as a block with its kind on the name row and each window as a bar named by its length" {
     const now: u64 = 1_800_000_000;
     const week: protocol.UsageWindow = .{ .used_percent = 47.4, .minutes = 10080, .reset_at = now + 3 * 86400 + 4 * 3600 + 59 };
     const full: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 300, .reset_at = now + 7 * 60 };
@@ -128,23 +170,21 @@ test "SUI-183 the Connections reference draws each window as a bar named by its 
         served("odd", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now - 5, .primary = odd, .secondary = null }),
     };
     const expected = [_][]const u8{
-        "work|",
-        "|  ChatGPT (device code) · 12 m ago",
+        "work||ChatGPT (device code)",
+        "|  12 m ago",
         "|  weekly  █████░░░░░  47%",
         "|          resets in 3 d 4 h",
         "|  5-hour  ██████████  full",
         "|          resets in 7 m",
         "|",
-        "home|",
-        "|  ChatGPT",
+        "home||ChatGPT",
         "|  no usage for browser sign-ins",
         "|",
-        "lab|",
-        "|  ChatGPT (device code)",
+        "lab||ChatGPT (device code)",
         "|  no usage seen yet",
         "|",
-        "odd|",
-        "|  ChatGPT (device code) · just now",
+        "odd||ChatGPT (device code)",
+        "|  just now",
         "|  90-minute  ░░░░░░░░░░  3%",
     };
     var rows: Rows = .{};
@@ -156,8 +196,33 @@ test "SUI-183 the Connections reference draws each window as a bar named by its 
     try std.testing.expectEqualStrings("|  weekly  #####-----  47%", text(ascii.build(&facts, now, false)[2], &buffer));
 }
 
+test "SUI-183 the Connections blocks cover each connection's rows in served order for zero, one, many and sixteen connections" {
+    const now: u64 = 1_800_000_000;
+    const served_name = [_][]const u8{ "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b0", "b1", "b2", "b3", "b4", "b5" };
+    var facts: [connection.max_served]protocol.ConnectionFact = undefined;
+    var rows: Rows = .{};
+    try std.testing.expectEqual(@as(usize, 0), rows.build(facts[0..0], now, true).len);
+    try std.testing.expectEqual(@as(usize, 0), rows.blocks().len);
+    facts[0] = served("a0", "ChatGPT", .chatgpt_plan, null);
+    _ = rows.build(facts[0..1], now, true);
+    try std.testing.expectEqualSlices(Panel.Block, &.{.{ .first = 0, .end = 2 }}, rows.blocks());
+    for ([_]usize{ 3, connection.max_served }) |count| {
+        for (served_name[0..count], 0..) |name, index| facts[index] = served(name, "ChatGPT", .chatgpt_plan, null);
+        const shown = rows.build(facts[0..count], now, true);
+        const blocks = rows.blocks();
+        try std.testing.expectEqual(count, blocks.len);
+        try std.testing.expectEqual(count * 2 + (count - 1), shown.len);
+        for (blocks, 0..) |block, index| {
+            try std.testing.expectEqual(index * 3, block.first);
+            try std.testing.expectEqual(index * 3 + 2, block.end);
+            try std.testing.expectEqualStrings(served_name[index], shown[block.first].label);
+        }
+    }
+}
+
 test "SUI-183 every Connections row fits the narrowest dialog for the longest name, label and window" {
     const now: u64 = 1_800_000_000;
+    // 40 columns is the narrowest settings dialog (a 46-column terminal).
     const width = 40;
     const worst: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 14 * 1440 + 60, .reset_at = now + 99 * 86400 + 23 * 3600 };
     const long_minutes: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 999 * 1440 - 1, .reset_at = now + 99 * 86400 + 23 * 3600 };
@@ -170,11 +235,48 @@ test "SUI-183 every Connections row fits the narrowest dialog for the longest na
     var rows: Rows = .{};
     for ([_]bool{ true, false }) |unicode| {
         for (rows.build(&facts, now, unicode)) |field| {
-            var cells: usize = 0;
-            var each = std.unicode.Utf8View.initUnchecked(field.value).iterator();
-            while (each.nextCodepoint()) |_| cells += 1;
             if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
-            try std.testing.expect(1 + field.label.len + (if (field.label.len > 0 and field.value.len > 0) @as(usize, 3) else 0) + cells <= width);
+            try std.testing.expect(rowCells(field) <= width);
+        }
+    }
+}
+
+test "SUI-209 a Connections name is drawn whole and its sign-in label fits what the name leaves, for every name and label length at the narrowest and a wide dialog" {
+    const now: u64 = 1_800_000_000;
+    for ([_]u16{ 40, 100 }) |width| {
+        for (1..connection.max_name_bytes + 1) |name_len| {
+            for (1..connection.max_label_bytes + 1) |label_len| {
+                var name_bytes: [connection.max_name_bytes]u8 = undefined;
+                var label_bytes: [connection.max_label_bytes]u8 = undefined;
+                for (name_bytes[0..name_len], 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
+                for (label_bytes[0..label_len], 0..) |*byte, index| byte.* = 'A' + @as(u8, @intCast(index % 26));
+                const name = name_bytes[0..name_len];
+                const label = label_bytes[0..label_len];
+                const facts = [_]protocol.ConnectionFact{served(name, label, .chatgpt_device, null)};
+                var rows: Rows = .{};
+                const fields = rows.build(&facts, now, true);
+                var list: Panel.KeyList = .{ .fields = fields, .blocks = rows.blocks() };
+
+                var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                defer arena.deinit();
+                const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 2 }, .cell_size = .{} };
+                const surface = try list.widget().draw(ctx);
+
+                for (name, 0..) |byte, index| {
+                    const cell = surface.readCell(@intCast(1 + index), 0);
+                    try std.testing.expectEqualStrings(&.{byte}, cell.char.grapheme);
+                }
+                const name_end = 1 + name_len;
+                const fits = name_end + 2 + label_len <= width;
+                const right_start: usize = if (fits) width - label_len else name_end + 2;
+                if (fits) try std.testing.expect(right_start >= name_end + 2);
+                var visible: usize = 0;
+                while (visible < label_len and right_start + visible < width) : (visible += 1) {
+                    const cell = surface.readCell(@intCast(right_start + visible), 0);
+                    try std.testing.expectEqualStrings(&.{label[visible]}, cell.char.grapheme);
+                }
+                try std.testing.expectEqual(@min(label_len, width - right_start), visible);
+            }
         }
     }
 }
@@ -187,11 +289,6 @@ test "SUI-183 a reset row fits the narrowest dialog for every window name agains
     for (lengths) |minutes| for (resets) |reset_at| for ([_]bool{ true, false }) |unicode| {
         const window: protocol.UsageWindow = .{ .used_percent = 100, .minutes = minutes, .reset_at = reset_at };
         const facts = [_]protocol.ConnectionFact{served("abcdefghijklmnop", "ChatGPT (device code)", .chatgpt_device, .{ .observed_at = now, .primary = window, .secondary = window })};
-        for (rows.build(&facts, now, unicode)) |field| {
-            var cells: usize = 0;
-            var each = std.unicode.Utf8View.initUnchecked(field.value).iterator();
-            while (each.nextCodepoint()) |_| cells += 1;
-            try std.testing.expect(1 + field.label.len + (if (field.label.len > 0 and field.value.len > 0) @as(usize, 3) else 0) + cells <= 40);
-        }
+        for (rows.build(&facts, now, unicode)) |field| try std.testing.expect(rowCells(field) <= 40);
     };
 }
