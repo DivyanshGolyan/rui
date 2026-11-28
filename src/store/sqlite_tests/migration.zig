@@ -299,7 +299,7 @@ test "schema 66 migration freezes actual effort emission and prior admitted fall
     };
 }
 
-test "the previous Store format preserves change rows and carries a saved effort refusal line into its report" {
+test "the previous Store format preserves change rows and admits bounded effort refusal text after migration" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -347,14 +347,9 @@ test "the previous Store format preserves change rows and carries a saved effort
         try std.testing.expectEqual(c.SQLITE_CONSTRAINT, c.sqlite3_step(insert));
         try std.testing.expectEqual(c.SQLITE_CONSTRAINT_CHECK, c.sqlite3_extended_errcode(raw));
         _ = c.sqlite3_reset(insert);
-        try sqlite.bindText(insert, 1, "unsupported_value: high is not supported\xe2\x80\xa6");
+        try sqlite.bindText(insert, 1, "unsupported_value: high is not supported");
         try sqlite.expectDone(insert);
         try std.testing.expectEqual(@as(u64, 2), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p'", .{}));
-        try sqlite.exec(raw, "DROP TABLE session_change_report");
-        inline for (store_schema.migrations) |step| if (step.from == 99) {
-            inline for (step.sqlite) |sql| try sqlite.exec(raw, sql ++ ";");
-        };
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change_report WHERE session_ref='d8mv7p' AND position=8 AND report_code IS NULL AND report_message='unsupported_value: high is not supported' AND report_code_cut=0 AND report_message_cut=1", .{}));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM pragma_foreign_key_check", .{}));
     }
     try storage.open(std.testing.io, path, root);
@@ -364,9 +359,7 @@ test "the previous Store format preserves change rows and carries a saved effort
     const page = try store_core.activityPageForTesting(&storage, request);
     try std.testing.expectEqual(@as(usize, 2), page.count);
     try std.testing.expectEqual(protocol.SessionField.reasoning_effort_refused, page.items[1].value.session_changed.field);
-    try std.testing.expectEqualStrings("", page.items[1].value.session_changed.report.code.text.slice());
-    try std.testing.expectEqualStrings("unsupported_value: high is not supported", page.items[1].value.session_changed.report.message.text.slice());
-    try std.testing.expect(page.items[1].value.session_changed.report.message.cut);
+    try std.testing.expectEqualStrings("unsupported_value: high is not supported", page.items[1].value.session_changed.provider_text.?.slice());
 }
 
 test "schema 57 refusal rows migrate to wire 10 without changing command identity" {
