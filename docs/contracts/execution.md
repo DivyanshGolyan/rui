@@ -20,7 +20,7 @@ More than one `final_answer` is malformed, an unknown phase is unsupported, and 
 The `partial_answer` item shape follows a [pinned first-party Codex SSE fixture](https://github.com/openai/codex/blob/970111f6cb62cc02fe36a82ea7d71b37a2889c97/codex-rs/codex-api/src/sse/responses.rs#L759-L798), a synthetic fixture and not a live capture.
 Its `end_turn:false` does not relax the requirement for a final answer or Tool Calls.
 
-An empty or whitespace-only selected answer completes the Turn with an empty result, not a failure; nonblank text is the result byte-exact.
+A completed response without Tool Calls whose selected answer is empty or whitespace-only produces an empty result, not a failure, and completes the Turn only when no queued input remains; nonblank text is the result byte-exact.
 
 A **Tool Call** is one trustworthy model-proposed invocation, classified against the proposing Operation's frozen Tool Catalog in the same admission transaction.
 An unknown tool, malformed argument JSON, wrong shape or deterministic descriptor failure gets an immutable rejection result owned by that call, with no Action, Permission Request, Attempt or custody.
