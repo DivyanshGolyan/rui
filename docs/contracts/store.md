@@ -64,6 +64,7 @@ Migration choices a reader of the step text cannot recover:
 - Step 96 does not carry a hosted web search's saved sentence; old items read "Search the web".
 - Step 97 removes the sender-side record of a peer send, which the call's tool row replaces; a saved refusal's command row is unchanged, so replays answer as before.
 - Step 99 moves a saved failure line into `outcome_report_message` with no code, strips a trailing cut mark into the cut flag, and clears `outcome_content_id` on every Turn that did not complete, because a saved line cannot be split back into its parts (Divyansh, 2026-11-28).
+- Step 100 does the same for a refused effort change: the saved `provider_text` line becomes `report_message` with no code, a trailing cut mark becomes `report_message_cut`, and the column is dropped (#2282 W7).
 - [Session provenance](sessions.md#session-provenance) owns the creator rules of steps 80 and 88.
 
 A column's own value rules (an integer range, an octet length, a closed tag set, a charset or an initial) are values of its `schema.Column`, which owns each rule once: the same value renders the CHECK and is evaluated by `column_rules.accepts` through `engine.admit` before any statement is sent, so no round trip is added.

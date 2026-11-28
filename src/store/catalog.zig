@@ -408,7 +408,10 @@ pub const tables = blk: {
                 .{ .name = "revision", .type = .int, .check = r.compare(.gt, r.field("revision"), r.literal(1)) },
                 .{ .name = "field", .type = .{ .tag = session_settings.revision_fields } },
                 .{ .name = "changed_at", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "provider_text", .type = .{ .text = .{ .min = 0, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true },
+                .{ .name = "report_code", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_part_bytes } }, .nullable = true },
+                .{ .name = "report_message", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true },
+                .{ .name = "report_code_cut", .type = .flag, .default = "0" },
+                .{ .name = "report_message_cut", .type = .flag, .default = "0" },
                 .{ .name = "refused_operation_id", .type = .int, .nullable = true },
             },
             .primary_key = &.{ "session_ref", "position", "ordinal" },
@@ -419,7 +422,10 @@ pub const tables = blk: {
                 .{ .columns = &.{ "refused_operation_id", "session_ref", "revision" }, .references = "model_operation", .referenced = &.{ "operation_id", "session_ref", "effort_source_revision" } },
             },
             .checks = &.{
-                r.compare(.eq, r.compare(.eq, r.field("field"), r.literal("reasoning_effort_refused")), r.isNotNull(r.field("provider_text"))),
+                r.any(&.{
+                    r.compare(.eq, r.field("field"), r.literal("reasoning_effort_refused")),
+                    r.all(&.{ r.isNull(r.field("report_code")), r.isNull(r.field("report_message")) }),
+                }),
                 r.compare(.eq, r.compare(.eq, r.field("field"), r.literal("reasoning_effort_refused")), r.isNotNull(r.field("refused_operation_id"))),
             },
             .without_rowid = true,

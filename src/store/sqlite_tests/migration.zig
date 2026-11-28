@@ -339,8 +339,8 @@ test "the previous Store format preserves change rows and admits bounded effort 
         defer _ = c.sqlite3_close(raw);
         try std.testing.expectEqual(store_schema.schema_version, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
         try std.testing.expectEqual(@as(u64, 0), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'", .{}));
-        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p' AND position=6 AND ordinal=0 AND revision=2 AND field='reasoning_effort' AND changed_at=1793781800 AND provider_text IS NULL", .{}));
-        const insert = try sqlite.prepare(raw, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES('d8mv7p',8,0,2,'reasoning_effort_refused',1793781801,?1,99)");
+        try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p' AND position=6 AND ordinal=0 AND revision=2 AND field='reasoning_effort' AND changed_at=1793781800 AND report_message IS NULL", .{}));
+        const insert = try sqlite.prepare(raw, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,report_message,refused_operation_id) VALUES('d8mv7p',8,0,2,'reasoning_effort_refused',1793781801,?1,99)");
         defer _ = c.sqlite3_finalize(insert);
         const maximum = @import("../../outcome_code.zig").max_report_bytes;
         try sqlite.bindText(insert, 1, &@as([maximum + 1]u8, @splat('x')));
@@ -359,7 +359,9 @@ test "the previous Store format preserves change rows and admits bounded effort 
     const page = try store_core.activityPageForTesting(&storage, request);
     try std.testing.expectEqual(@as(usize, 2), page.count);
     try std.testing.expectEqual(protocol.SessionField.reasoning_effort_refused, page.items[1].value.session_changed.field);
-    try std.testing.expectEqualStrings("unsupported_value: high is not supported", page.items[1].value.session_changed.provider_text.?.slice());
+    try std.testing.expectEqualStrings("", page.items[1].value.session_changed.report.code.text.slice());
+    try std.testing.expectEqualStrings("unsupported_value: high is not supported", page.items[1].value.session_changed.report.message.text.slice());
+    try std.testing.expect(!page.items[1].value.session_changed.report.message.cut);
 }
 
 test "schema 57 refusal rows migrate to wire 10 without changing command identity" {

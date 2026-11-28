@@ -4415,9 +4415,8 @@ test "a refused effort change retries without the update and later Operations ke
         const classified = interpretErrorResponse(&testing_decode, .@"openai-responses/2", std.testing.io, error_body, body.len, 400, &provider_failure);
         const decision = execution.transferDecision(.{ .transport_finished = .{ .disposition = .permanent_http, .http_status = 400 } }, classified);
         try std.testing.expectEqual(execution.FailureKind.effort_change_refused, decision.fail.kind);
-        const provider_text = "unsupported_value: high is not supported";
-        var provider_report: [protocol.max_report_bytes]u8 = undefined;
-        try std.testing.expectEqualStrings(provider_text, provider_failure.report.joined(&provider_report));
+        try std.testing.expectEqualStrings("unsupported_value", provider_failure.report.code.text.slice());
+        try std.testing.expectEqualStrings("high is not supported", provider_failure.report.message.text.slice());
         const failure: store.ModelFailure = .{ .correlated = .{ .code = "provider_http_400", .request_id = .{}, .report = provider_failure.report } };
         try setup.storage.settleModelAttemptFailure(second, failure, .effort_change_refused, .{});
         const revision = (try setup.storage.inspectSessionForTesting(session.slice())).revision;
@@ -4429,7 +4428,8 @@ test "a refused effort change retries without the update and later Operations ke
         for (page.items[0..page.count]) |item| if (item.value.session_changed.field == .reasoning_effort_refused) {
             refusals += 1;
             try std.testing.expectEqual(changed.accepted.revision, item.value.session_changed.revision);
-            try std.testing.expectEqualStrings(provider_text, item.value.session_changed.provider_text.?.slice());
+            try std.testing.expectEqualStrings("unsupported_value", item.value.session_changed.report.code.text.slice());
+            try std.testing.expectEqualStrings("high is not supported", item.value.session_changed.report.message.text.slice());
         };
         try std.testing.expectEqual(@as(usize, 1), refusals);
         if (after_refusal) {
@@ -4463,7 +4463,8 @@ test "a refused effort change retries without the update and later Operations ke
         var retained_refusals: usize = 0;
         for (after.items[0..after.count]) |item| if (item.value.session_changed.field == .reasoning_effort_refused) {
             retained_refusals += 1;
-            try std.testing.expectEqualStrings(provider_text, item.value.session_changed.provider_text.?.slice());
+            try std.testing.expectEqualStrings("unsupported_value", item.value.session_changed.report.code.text.slice());
+            try std.testing.expectEqualStrings("high is not supported", item.value.session_changed.report.message.text.slice());
         };
         try std.testing.expectEqual(@as(usize, 1), retained_refusals);
     };

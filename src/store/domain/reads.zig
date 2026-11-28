@@ -1263,9 +1263,9 @@ const approval_request = rsql.Read(.{
 });
 
 const session_change = rsql.Read(.{
-    .sql = "SELECT c.revision,c.field,c.changed_at,c.provider_text,CASE WHEN c.field='provider' THEN r.provider END AS provider FROM session_change c JOIN session_revision r ON r.session_ref=c.session_ref AND r.revision=c.revision WHERE c.session_ref=?1 AND c.position=?2 AND c.ordinal=?3",
+    .sql = "SELECT c.revision,c.field,c.changed_at,c.report_code,c.report_message,c.report_code_cut,c.report_message_cut,CASE WHEN c.field='provider' THEN r.provider END AS provider FROM session_change c JOIN session_revision r ON r.session_ref=c.session_ref AND r.revision=c.revision WHERE c.session_ref=?1 AND c.position=?2 AND c.ordinal=?3",
     .Args = struct { session: []const u8, position: u64, ordinal: u64 },
-    .Row = struct { revision: rsql.Positive, field: session_settings.SessionField, changed_at: rsql.Positive, provider_text: *?Bounded(outcome_code.max_report_bytes), provider: *?connection.Name },
+    .Row = struct { revision: rsql.Positive, field: session_settings.SessionField, changed_at: rsql.Positive, report_code: ?Bounded(failure_report.max_part_bytes), report_message: ?Bounded(failure_report.max_stored_bytes), report_code_cut: bool, report_message_cut: bool, provider: *?connection.Name },
     .cardinality = .optional,
 });
 
@@ -1599,7 +1599,6 @@ const ItemRead = struct {
             },
             13 => {
                 const change = &read.state.change;
-                change.row.provider_text = &item.value.session_changed.provider_text;
                 change.row.provider = &item.value.session_changed.provider;
                 a.readInto(session_change, .{ .session = session, .position = read.position, .ordinal = read.ordinal }, &change.row, &change.found);
             },
@@ -1729,6 +1728,13 @@ const ItemRead = struct {
                 const row = &change.row;
                 if (row.revision.get() != item.value.session_changed.revision) return error.CorruptStore;
                 item.value.session_changed.field = row.field;
+                item.value.session_changed.report = failure_report.Report.restore(
+                    if (row.report_code) |*part| part.slice() else null,
+                    row.report_code_cut,
+                    if (row.report_message) |*part| part.slice() else null,
+                    row.report_message_cut,
+                ) catch return error.CorruptStore;
+                if (row.field != .reasoning_effort_refused and !item.value.session_changed.report.isEmpty()) return error.CorruptStore;
                 item.at = row.changed_at.get();
             },
             14 => {

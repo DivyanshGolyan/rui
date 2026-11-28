@@ -150,7 +150,7 @@ pub const Item = struct {
         tool: ?activity_read.CallText.Tool = null,
         server: ?activity_read.CallText.Server = null,
     };
-    pub const SessionChanged = struct { revision: u64, field: session_settings.SessionField, provider_text: ?Bounded(outcome_code.max_report_bytes) = null, provider: ?connection.Name = null };
+    pub const SessionChanged = struct { revision: u64, field: session_settings.SessionField, report: failure_report.Report = .empty, provider: ?connection.Name = null };
     pub const Instruction = struct { turn: ?u64, revision: ?u64, content: content_value.Reference };
     pub const Skill = struct { admission: u64, turn: u64, ordinal: u64, name: Bounded(skill_reference.max_name_bytes), content: content_value.Reference };
     pub const Compacted = struct { operation: u64, dropped: u64 };

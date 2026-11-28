@@ -2827,12 +2827,10 @@
                           "app_tools"
                         ]
                       },
-                      "provider_text": {
+                      "report": {
                         "anyOf": [
                           {
-                            "type": "string",
-                            "maxLength": 520,
-                            "x-rui-max-bytes": 520
+                            "$ref": "#/components/schemas/FailureReport"
                           },
                           {
                             "type": "null"
@@ -2855,7 +2853,7 @@
                     "required": [
                       "revision",
                       "field",
-                      "provider_text",
+                      "report",
                       "provider"
                     ],
                     "additionalProperties": false

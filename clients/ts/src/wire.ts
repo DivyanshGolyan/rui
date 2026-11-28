@@ -793,7 +793,7 @@ export interface components {
                     revision: components["schemas"]["Decimal"];
                     /** @enum {string} */
                     field: "provider" | "model" | "instructions" | "tools" | "loaded_tools" | "permission_mode" | "output_schema" | "compaction_trigger" | "output_reservation" | "reasoning_effort" | "label" | "reasoning_effort_refused" | "app_tools";
-                    provider_text: string | null;
+                    report: components["schemas"]["FailureReport"] | null;
                     provider: string | null;
                 };
             };

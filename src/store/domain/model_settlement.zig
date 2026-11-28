@@ -4,7 +4,6 @@ const tool_proposal = @import("../../tool_proposal.zig");
 const FieldCertificate = @import("../../activity_read.zig").FieldCertificate;
 const content_string = @import("../../content_string.zig");
 const failure_report = @import("../../failure_report.zig");
-const outcome_code = @import("../../outcome_code.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const tool_defs = @import("../../call_classification.zig");
@@ -320,8 +319,9 @@ const refused_effort_source = rsql.Read(.{
 });
 
 const insert_effort_refusal = rsql.Write(.{
-    .sql = "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES(@session(?1),?2,0,?3,'reasoning_effort_refused',@now,?4,?5)",
-    .Args = struct { session: rsql.SessionHead, position: u64, revision: u64, provider_text: []const u8, operation: u64 },
+    .sql = "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,report_code,report_message,report_code_cut,report_message_cut,refused_operation_id) " ++
+        "VALUES(@session(?1),?2,0,?3,'reasoning_effort_refused',@now,?4,?5,?6,?7,?8)",
+    .Args = struct { session: rsql.SessionHead, position: u64, revision: u64, report_code: ?[]const u8, report_message: ?[]const u8, report_code_cut: bool, report_message_cut: bool, operation: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
@@ -331,9 +331,18 @@ const invalidate_effort_prefix = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.StaleAttemptBinding } },
 });
 
-fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, operation: u64, report: []const u8) !void {
+fn queueEffortRefusal(a: anytype, session: rsql.SessionHead, revision: u64, operation: u64, report: *const failure_report.Report) !void {
     const position = try (try a.positions(session)).take(1);
-    a.write(insert_effort_refusal, .{ .session = session, .position = position, .revision = revision, .provider_text = report, .operation = operation });
+    a.write(insert_effort_refusal, .{
+        .session = session,
+        .position = position,
+        .revision = revision,
+        .report_code = if (report.code.text.len == 0) null else report.code.text.slice(),
+        .report_message = if (report.message.text.len == 0) null else report.message.text.slice(),
+        .report_code_cut = report.code.cut,
+        .report_message_cut = report.message.cut,
+        .operation = operation,
+    });
     a.write(invalidate_effort_prefix, .{ .session = session });
 }
 
@@ -374,7 +383,6 @@ pub const SettleFailure = struct {
         binding: AttemptBinding,
         failure: *const ModelFailure,
         disposition: *const ModelFailureClass,
-        report_line: *[outcome_code.max_report_bytes]u8,
     };
     pub const Result = void;
     pub const Ordinary = store_core.Ordinary.attempt_binding || error{FloorPreparationRequired};
@@ -387,10 +395,6 @@ pub const SettleFailure = struct {
     facts: attempt_facts.Result = undefined,
     content: FailureContent = .{ .diagnostic = null },
     reads: union { source: refused_effort_source.Result, floor: *history_floor_domain.FloorSearch, context: context_changed.Result } = undefined,
-    fn reportBytes(t: *const SettleFailure) []const u8 {
-        return t.input.failure.report().joined(t.input.report_line);
-    }
-
     fn disposition(t: *const SettleFailure) ModelFailureClass {
         if (t.input.disposition.* != .effort_change_refused) return t.input.disposition.*;
         if (t.exhausted_refusal != null) return .{ .retryable = .{ .waits_ms = retry_policy.default_waits_ms } };
@@ -415,7 +419,7 @@ pub const SettleFailure = struct {
                     t.exhausted_refusal = revision;
                     return t.queueFacts(r);
                 }
-                try queueEffortRefusal(r, row.session, revision, binding.operation_id, t.reportBytes());
+                try queueEffortRefusal(r, row.session, revision, binding.operation_id, t.input.failure.report());
                 schedule_retry.queue(r, .{
                     .operation_id = binding.operation_id,
                     .due_at_ms = @intCast(@max(1, try store_core.readUnixMilliseconds(t.input.io))),
@@ -532,7 +536,7 @@ pub const SettleFailure = struct {
                 },
             },
         }
-        if (t.exhausted_refusal) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, t.reportBytes());
+        if (t.exhausted_refusal) |revision| try queueEffortRefusal(r, session, revision, binding.operation_id, t.input.failure.report());
         if (faults.before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
