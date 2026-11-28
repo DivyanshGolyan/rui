@@ -4190,7 +4190,7 @@ test "a hosted call's action names nothing under none and serves as many targets
     }
 }
 
-test "INS-21 a session_changed row decodes only with refusal text exactly for a refused later revision and a connection exactly for a provider change" {
+test "INS-21 a session_changed row decodes with a report only for a refused later revision and a connection exactly for a provider change" {
     for (std.enums.values(protocol.SessionField)) |field| {
         for ([_]u64{ 1, 2 }) |revision| {
             for ([_]bool{ false, true }) |has_text| {
@@ -4204,7 +4204,7 @@ test "INS-21 a session_changed row decodes only with refusal text exactly for a 
                     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
                     var writer = std.Io.Writer.fixed(&buffer);
                     try activity_reply.writePage(&writer, &facts);
-                    if (revision > 1 and (field == .reasoning_effort_refused) == has_text and (field == .provider) == has_provider) {
+                    if (revision > 1 and (field == .reasoning_effort_refused or !has_text) and (field == .provider) == has_provider) {
                         const page = try ActivityPage.parse(writer.buffered(), .{});
                         try std.testing.expectEqualDeep(facts.items[0].value.session_changed, page.facts.items[0].value.session_changed);
                     } else {
