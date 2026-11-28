@@ -160,8 +160,6 @@ pub const Query = struct {
 
 pub const max_limit_note = 2 * connection.max_name_bytes + 40;
 
-/// What a row says when the connection it lists for is at a usage limit: which one, and the first other
-/// connection that serves the model and is not limited, after a `·` (a `-` without Unicode). Null when `provider` is not limited.
 pub fn limitNote(buffer: *[max_limit_note]u8, serving: Providers, provider: connection.Name, limited: Providers, unicode: bool) ?[]const u8 {
     if (!limited.contains(provider)) return null;
     const other = for (serving.slice()) |name| {
@@ -173,14 +171,11 @@ pub fn limitNote(buffer: *[max_limit_note]u8, serving: Providers, provider: conn
     return out.buffered();
 }
 
-/// The name a built-in provider shares its sign-in with, if any.
 fn sameAccount(name: *const connection.Name) ?connection.Name {
     const provider = provider_route.builtInOf(name.*) orelse return null;
     return provider_route.nameOf(provider.sameAccount() orelse return null);
 }
 
-/// The words a person types to reach a name: its sign-in's first word, and its
-/// own name when it shares an account. A name that is not built in has only its own name.
 fn signInWords(name: *const connection.Name) [2][]const u8 {
     const provider = provider_route.builtInOf(name.*) orelse return .{ name.slice(), name.slice() };
     const label = provider.signIn();

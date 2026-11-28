@@ -1,5 +1,3 @@
-//! When the release watch reads, and which release a read leaves on offer.
-//! Values only: `ReleaseWatch` starts, joins and cancels the reads it decides.
 const std = @import("std");
 const upgrade_status = @import("upgrade_status.zig");
 const Version = upgrade_status.Version;
@@ -14,8 +12,6 @@ pub const Schedule = struct {
     settled: bool = false,
     offer: ?Version = null,
 
-    /// Whether a read starts now: the first poll, then once the gap has passed,
-    /// never while one runs or after settling.
     pub fn startsRead(self: Schedule, now_ms: u64) bool {
         if (self.reading or self.settled) return false;
         const due = self.due_ms orelse return true;
@@ -25,10 +21,7 @@ pub const Schedule = struct {
 
 pub const Event = union(enum) {
     started,
-    /// The read could not start; try again after the gap.
     start_failed: Moment,
-    /// A read ended: `found` is null when it failed, `running` when this
-    /// build's version does not parse (a source build is never offered anything).
     read: struct { moment: Moment, running: ?Version, found: ?Version },
     settled,
 };
@@ -43,7 +36,6 @@ pub fn next(schedule: Schedule, event: Event) Schedule {
         .read => |read| {
             result.reading = false;
             result.due_ms = read.moment.now_ms + read.moment.gap_ms;
-            // A failed read keeps the last offer: a network blip must not hide a known update.
             if (read.found) |found| result.offer = offerOf(read.running, found);
         },
         .settled => {
@@ -54,7 +46,6 @@ pub fn next(schedule: Schedule, event: Event) Schedule {
     return result;
 }
 
-/// The gap before the next read, drawn from 64 random bits.
 pub fn gap(random: u64) u64 {
     return shortest_gap_ms + random % (longest_gap_ms - shortest_gap_ms + 1);
 }
@@ -109,7 +100,6 @@ test "SH-150 only a release newer than this build is offered; equal, older or an
         .{ v(60, 1), v(59, 999), false },
         .{ null, v(60, 2), false },
     }) |case| {
-        // An earlier offer is replaced by what this read found, even when that is nothing.
         const before: Schedule = .{ .reading = true, .offer = v(99, 0) };
         const after = next(before, .{ .read = .{ .moment = moment, .running = case[0], .found = case[1] } });
         try std.testing.expectEqual(if (case[2]) @as(?Version, case[1]) else null, after.offer);

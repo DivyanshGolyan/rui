@@ -79,7 +79,6 @@ pub const Check = struct {
     running_executable: [:0]const u8,
     path: installation_path.Observation = .{ .state = .unavailable },
 
-    /// What this check observed, as `upgrade_run` reads it.
     pub fn facts(self: *const Check, mode: upgrade_run.Mode) upgrade_run.Facts {
         return .{
             .mode = mode,
@@ -109,9 +108,6 @@ pub const Result = struct {
         return self.hosts.selected(self.store);
     }
 
-    /// What the finished install of `checked` read, as `upgrade_run` reads it.
-    /// A batch that failed after publication is a failed restart batch,
-    /// whichever step failed.
     pub fn facts(self: *const Result, checked: *const Check) upgrade_run.Facts {
         var value = checked.facts(.install);
         value.resumed = true;
@@ -121,7 +117,6 @@ pub const Result = struct {
         return value;
     }
 
-    /// Add the receipt and restart batch to facts already held by the caller.
     pub fn addFacts(self: *const Result, value: *upgrade_run.Facts) void {
         value.published = .{ .ok = publishedOf(self.installation) };
         value.hosts = .{ .ok = self.hosts.summary(self.store) };
@@ -152,7 +147,6 @@ fn publishedOf(installation: Installation.InstallationOutcome) upgrade_run.Publi
     return .{ .changed = installation == .installed, .selected = versionOf(installation.receipt().selected_version.?) };
 }
 
-/// The class `upgrade_run` records for an effect's error.
 pub fn causeOf(err: anyerror) upgrade_run.Cause {
     if (err == error.Cancelled) return .cancelled;
     return causeOfCode(caller_error.of(err));
@@ -167,7 +161,6 @@ fn causeOfCode(code: caller_error.Code) upgrade_run.Cause {
     };
 }
 
-/// The release endpoint: the fixture's `/latest` when a test names one, else the published one.
 const Endpoint = struct {
     owned: ?[]u8 = null,
     url: []const u8,
@@ -190,7 +183,6 @@ fn fetchRelease(init: std.process.Init, allocator: std.mem.Allocator, cancellati
     return release.discover(allocator, init.io, endpoint.url, cancellation, diagnostic);
 }
 
-/// The newest stable release's version, read from the redirect chain alone.
 pub fn latestVersion(init: std.process.Init, allocator: std.mem.Allocator, cancellation: ?*client.Cancellation, diagnostic: *Download) !release.Version {
     try process.check(cancellation);
     const endpoint = try releaseEndpoint(init, allocator);
@@ -201,7 +193,6 @@ pub fn latestVersion(init: std.process.Init, allocator: std.mem.Allocator, cance
 pub fn check(init: std.process.Init, allocator: std.mem.Allocator, store: []const u8, cancellation: ?*client.Cancellation, diagnostic: *Download) !Check {
     try process.check(cancellation);
     const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
-    // The mode is read only once a caller continues past the check.
     var facts: upgrade_run.Facts = .{ .mode = .check };
     var selected: ?Installation.Selection = null;
     errdefer if (selected) |*value| value.deinit(allocator);
@@ -209,8 +200,6 @@ pub fn check(init: std.process.Init, allocator: std.mem.Allocator, store: []cons
     errdefer if (candidate) |*value| value.deinit(allocator);
     var hosts: ?host_restart_report.Batch = null;
     errdefer if (hosts) |*value| value.deinit(allocator);
-    // Each effect polls the cancellation token where it did before this loop;
-    // an error ends the check, so it is returned rather than recorded.
     while (true) switch (upgrade_run.next(facts)) {
         .inspect_selection => {
             selected = try Installation.inspectCancellable(allocator, init.io, home, cancellation);
@@ -268,7 +257,6 @@ pub fn install(init: std.process.Init, allocator: std.mem.Allocator, checked: *c
     const store = try allocator.dupe(u8, checked.store);
     errdefer allocator.free(store);
     var prepared: ?Installation.PreparedBuild = null;
-    // A run that ends before publishing still disposes what it prepared.
     defer if (prepared) |*build| build.disposeWithReporter(allocator, init.io, cleanup.reporter(.disposal)) catch {};
     var installation: ?Installation.InstallationOutcome = null;
     errdefer if (installation) |*value| value.deinit(allocator);
@@ -276,8 +264,6 @@ pub fn install(init: std.process.Init, allocator: std.mem.Allocator, checked: *c
     defer if (target) |value| value.deinit(allocator);
     var activation_progress: ActivationProgress = .{ .progress = progress };
     var hosts: host_restart_report.Batch = .{};
-    // Errors before publication end the run and are returned; errors after
-    // it are recorded beside the kept receipt as a failed restart batch.
     while (true) switch (upgrade_run.next(facts)) {
         .prepare => {
             Progress.send(progress, .preparing);
@@ -332,8 +318,6 @@ pub fn install(init: std.process.Init, allocator: std.mem.Allocator, checked: *c
     return .{ .installation = installation.?, .hosts = hosts, .store = store };
 }
 
-/// The published build, re-read once the after-publication test gate opens,
-/// must have the receipt's version.
 fn pinTarget(init: std.process.Init, allocator: std.mem.Allocator, home: []const u8, receipt: Installation.Receipt, cancellation: ?*client.Cancellation, target: *?restart_all.Target) !void {
     try waitAfterPublication(init, cancellation);
     const pinned = try restart_all.Target.init(init, allocator, home, receipt.selected_after, cancellation);
@@ -381,8 +365,6 @@ pub fn hasGuidance(result: *const Result) bool {
     return result.hosts.hasGuidance();
 }
 
-/// The line between the check report and the result, so a download never
-/// leaves the check's closing notes standing as the run's answer (#1854).
 pub fn writeInstalling(writer: *std.Io.Writer, checked: *const Check) !void {
     var facts = checked.facts(.install);
     facts.resumed = true;
@@ -393,7 +375,6 @@ pub fn writeInstalling(writer: *std.Io.Writer, checked: *const Check) !void {
     try writer.print("Installing Rui 0.{d}.{d}...\n", .{ checked.candidate.version.schema, checked.candidate.version.patch });
 }
 
-/// The first line is the verdict: upgraded or unchanged, before any Host detail.
 pub fn writeResult(writer: *std.Io.Writer, result: *const Result) !void {
     const receipt = result.installation.receipt();
     try writer.writeAll(switch (result.installation) {
@@ -447,8 +428,6 @@ test "upgrade owns cleanup facts by phase after native borrowed paths are reclai
     }
 }
 
-// SH-69 owns which outcomes guide and which keep the client safe; this checks only
-// that the upgrade report routes the selected Store's outcome and renders the Host lines.
 test "upgrade result report embeds the Host lines and its rollback note follows guidance" {
     const receipt: Installation.Receipt = .{ .operation_build = "/prepared", .selected_after = "/selected" };
     const info = @typeInfo(HostLifecycle.ActivationOutcome).@"union";
@@ -516,8 +495,6 @@ test "upgrade selected activation routes by Host directory not SQLite data or My
 }
 
 test "SH-76 Upgrade fact conversions preserve every classified error and receipt" {
-    // Every error classified as an Upgrade download, release, or preparation
-    // failure by caller_error, plus cancellation and the catch-all class.
     const cases = [_]struct { anyerror, upgrade_run.Cause }{
         .{ error.Cancelled, .cancelled },
         .{ error.ReleaseDownloadFailed, .download },
@@ -541,8 +518,6 @@ test "SH-76 Upgrade fact conversions preserve every classified error and receipt
         .{ error.UnclassifiedUpgradeTestFailure, .other },
     };
     for (cases) |row| try std.testing.expectEqual(row[1], causeOf(row[0]));
-    // `anyerror` is open-ended; after cancellation every possible classifier
-    // result belongs to this finite domain, including all non-Upgrade codes.
     for (std.enums.values(caller_error.Code)) |code| {
         const expected: upgrade_run.Cause = switch (code) {
             .upgrade_download_failed => .download,

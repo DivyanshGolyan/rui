@@ -31,7 +31,6 @@ pub const Current = struct {
     revision: u64,
     tools: []const []const u8,
     loaded_tools: []const []const u8,
-    /// The app tool names the Session's lane root declares; empty when none.
     app_tools: []const []const u8 = &.{},
     permission_mode: cli_value.PermissionMode,
     instructions: Content,
@@ -118,8 +117,6 @@ pub const FullList = enum {
 
 pub const Text = struct { id: u64, length: u64, digest: [32]u8 };
 
-/// A stored Message or Action value in the Full report: text is inlined, and a parts
-/// value names the owner that addresses its parts.
 pub const Stored = union(enum) { text: Text, parts: @import("content_value.zig").Value.Parts };
 
 pub const RevisionField = enum { instructions, output_schema };
@@ -155,7 +152,6 @@ pub const Revision = struct {
     label: ?[]const u8,
     tools: []const []const u8,
     loaded_tools: []const []const u8,
-    /// The app tool names this revision's configure declared; empty when none.
     app_tools: []const []const u8 = &.{},
     permission_mode: cli_value.PermissionMode,
 };

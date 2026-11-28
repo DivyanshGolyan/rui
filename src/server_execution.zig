@@ -149,7 +149,6 @@ const BashWork = union {
     prepared_cleanup: bash.PreparedCleanup,
 };
 
-/// The execution thread's own state: rows of the thread's table, guarded by the thread alone.
 const Run = struct {
     shared: Shared,
     settings: Settings,
@@ -163,12 +162,10 @@ const Run = struct {
     slot_changes: u64 = 0,
 };
 
-/// The tool-result owner every execution path creates results through.
 fn toolResults(run: *const Run) tool_result.Results {
     return .{ .allocator = run.shared.allocator, .io = run.shared.io, .retention = run.shared.retention };
 }
 
-/// The pointers and handles the execution thread shares with the rest of the Host process.
 pub const Shared = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -181,11 +178,9 @@ pub const Shared = struct {
     usage: *ConnectionUsage,
     environments: ?*SessionEnvironments,
     allowance_diagnostic: *server_host.AllowanceDiagnostic,
-    /// The Host process environment that `watch_github_pr` takes its `gh` profile from.
     github_environment: ?*const std.process.Environ.Map = null,
 };
 
-/// Settings the execution thread reads for its whole life, passed in by the thread's spawn.
 pub const Settings = struct {
     bash_path: []const u8 = server_host.default_bash_path,
     bash_timeout_ms: u64 = server_host.default_bash_timeout_ms,
@@ -231,8 +226,6 @@ const ProviderSlot = struct {
     transfer: provider.Transfer = undefined,
 };
 
-/// The failure code a transfer settles with: a rejected credential names the key when the credential's rejection
-/// says so; any other failure keeps its own code.
 fn transferFailureCode(rejection: providers.Credential.Rejection, failure: execution.TransferFailure, buffer: *[96]u8) []const u8 {
     if (execution.rejectsCredential(failure)) switch (rejection) {
         .key_rejected => return failure_class.api_key_rejected,
@@ -423,9 +416,6 @@ fn isActionSlot(slot: *const ExecutionSlot) bool {
     };
 }
 
-/// Moves a slot between arms. Action custody is not moved here: an action
-/// slot's Attempt closes it and its Closing finishes it, so moves into or out
-/// of an action arm change only the slot.
 fn moveSlot(
     run: *Run,
     slot: *ExecutionSlot,
@@ -456,7 +446,6 @@ fn moveSlot(
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 
-/// Test-only derivations of the thread's inputs from a test Host, so every test Run is built the same way.
 const testing_parts = if (@import("builtin").is_test) struct {
     fn sharedOf(host: *Fixture) Shared {
         return .{
@@ -485,7 +474,6 @@ const testing_parts = if (@import("builtin").is_test) struct {
     }
 } else struct {};
 
-/// Test-only Attempt over a custody record the test attaches itself.
 fn testAttempt(shared: Shared, custody: *execution.CustodyPool, token: execution.CustodyToken, binding: store_module.ActionAttemptBinding) action_attempt.Attempt {
     return .{
         .parts = .{ .store = shared.store, .lifecycle = shared.lifecycle, .probes = shared.probes, .custody = custody },
@@ -615,8 +603,6 @@ const Workspace = struct {
     turn_state: execution_turn.State,
 };
 
-// Shape of the removed in-workspace Bash outcome, used only to preserve and
-// check the original workspace allocation ceiling.
 const OriginalBashOutcome = struct {
     code: store_module.ActionResolutionCode,
     content: [bash.excerpt_bytes + 4096]u8,
@@ -637,8 +623,6 @@ const WorkspaceBeforeBashResult = blk: {
     break :blk @Struct(.auto, null, &names, &types, &@splat(.{}));
 };
 
-// Keep admission and dispatch state within the original mapped workspace pages.
-// Exclude every added owner so its state cannot silently raise the baseline.
 const WorkspaceBeforeAdmissionAndDispatch = blk: {
     const fields = std.meta.fieldNames(Workspace);
     var names: [fields.len - 2][:0]const u8 = undefined;
@@ -652,9 +636,6 @@ const WorkspaceBeforeAdmissionAndDispatch = blk: {
         types[next] = @FieldType(Workspace, name);
         next += 1;
     }
-    // The original baseline included Bash's in-workspace outcome. Its
-    // replacement is heap-owned; keep the original page ceiling while the
-    // actual workspace becomes smaller.
     names[next] = "original_bash_outcome";
     types[next] = OriginalBashOutcome;
     break :blk @Struct(.auto, null, &names, &types, &@splat(.{}));
@@ -758,7 +739,6 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     const catalog_url = run.settings.catalog_url orelse "https://models.dev/api.json";
     listing_urls.set(.catalog, catalog_url);
     for (listing_urls.values, &workspace.listings.values) |url, *work| work.url = url;
-    // The transport reactor is too large for this frame; it has its own mapping, as the workspace does.
     const reactor_mapping = pages.Mapped(provider.Reactor).map() catch |err| {
         run.shared.lifecycle.fenceDispatch("transport reactor allocation", err);
         return;
@@ -801,12 +781,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     };
     run.shared.lifecycle.connectDispatchWake(reactor, run.shared.store);
     defer run.shared.store.commitWake().store(null, .release);
-    // The loop's own commits stay unsynced until something could observe
-    // them; Store.settle syncs once for all of them.
     run.shared.store.queue().deferring.store(std.Thread.getCurrentId(), .monotonic);
     defer run.shared.store.queue().deferring.store(0, .monotonic);
-    // One process-wide SIGCHLD owner: with two Hosts in one process the later
-    // attach wins and the other falls back to its Bash wait timeout.
     const child_wake: child_exit_wake.Wake = run.shared.lifecycle.childExitWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
@@ -886,8 +862,6 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     run.shared.probes.traceLifecycleService(measurement.maximum_gap_ns);
 }
 
-/// Judges a draining pause after each pass. Returns how long the loop may
-/// wait before deciding again, or null once the drain has ended the Host.
 fn watchDrain(run: *Run, drain: *?host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
     const until = run.shared.lifecycle.drainUntil() orelse return std.math.maxInt(u64);
     if (drain.* == null) drain.* = .{ .until_ns = until };
@@ -896,7 +870,6 @@ fn watchDrain(run: *Run, drain: *?host_drain.Watch, workspace: *Workspace, nativ
         .now_ns = server_host.nowNs(run.shared.io),
         .idle = outcome == .wait and !native.workInFlight(),
         .running = run.custody.running(),
-        // A fenced Host admits no retry, so a retry row cannot hold the drain.
         .retry = if (native.dispatchFenced()) .none else workspace.turn_state.retryOutlook(native.unixMilliseconds()),
     });
     switch (decision) {
@@ -908,9 +881,6 @@ fn watchDrain(run: *Run, drain: *?host_drain.Watch, workspace: *Workspace, nativ
     }
 }
 
-// executionMain runs every NativeTurn step through execution_turn.run. Steps
-// that never lead to a completion stay out of line, so their locals do not
-// widen the frame under serviceOneCompletion, the engine's deepest chain.
 const NativeTurn = struct {
     run: *Run,
     reactor: ?*provider.Reactor,
@@ -1060,8 +1030,6 @@ const NativeTurn = struct {
         return true;
     }
 
-    /// A model call, Bash command, MCP call, image read or pull request watch holds execution.
-    /// Pooled provider connections and catalog listings are not Turn work.
     pub fn workInFlight(self: *const NativeTurn) bool {
         if (hasOwnedSlots(self.slots) or self.mcp.any()) return true;
         if (self.watches) |watches| if (watches.any()) return true;
@@ -1434,8 +1402,6 @@ test "heap release is due once per return to all slots free" {
     try std.testing.expect(!release.due(&slots, false));
 }
 
-/// How long the loop may wait for a re-list: 25 ms while one is listing, else until the
-/// earliest backoff retry or pending ask. Unbounded when no re-list is due.
 fn serviceRelist(run: *Run) bool {
     const owner = run.execution.relist orelse return false;
     var failure: ?anyerror = null;
@@ -1807,7 +1773,6 @@ noinline fn runFindTools(run: *Run, input: *const store_module.CoreActionInput) 
         },
     };
     if (call.reloads()) {
-        // The report writer fails only when the arena is out of memory, the same retry as the search's.
         call.words.report = findToolsReload(run, arena.allocator()) catch return .retry_later;
     }
     find_tools.settle(run.shared.store, input, &call, arena.allocator(), run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
@@ -1821,8 +1786,6 @@ noinline fn runFindTools(run: *Run, input: *const store_module.CoreActionInput) 
     return .admitted;
 }
 
-/// A `find_tools` reload asks every configured server through the re-list owner, the same ask `tools_reload` makes,
-/// and settles in this pass: the lists land on the execution loop later, so nothing here waits.
 fn findToolsReload(run: *Run, arena: std.mem.Allocator) ![]const u8 {
     var asked: [@import("host_settings.zig").max_mcp_servers]server_mcp_relist.Relist.Asked = undefined;
     const count = run.execution.askMcpLists(null, &asked);
@@ -1952,7 +1915,6 @@ fn admitBashAttempt(
     std.debug.assert(slot.* == .free);
     moveSlot(run, slot, .bash_preparing, .{ .attempt = attempt });
     const action_binding = attempt.binding;
-    // This blocking pause holds the shared execution loop until release.
     if (comptime test_pause.enabled) reachAction(run, .action_attempt_committed, action_binding);
     const input = &workspace.bash_input;
     run.shared.store.readActionExecutionInput(.bash, action_binding, input) catch |err| {
@@ -2048,7 +2010,6 @@ fn discardBashResources(
 fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared) void {
     const token = slot.bash_preparing.attempt.token;
     const action_binding = slot.bash_preparing.attempt.binding;
-    // This blocking pause holds the shared execution loop until release.
     if (comptime test_pause.enabled) reachAction(run, .action_before_handoff, action_binding);
     run.shared.probes.holdAt(.{ .action_launch = action_binding });
     if (!run.shared.lifecycle.launchAllowed()) {
@@ -2165,11 +2126,9 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const code = materialized.code;
     const value = materialized.value;
     run.shared.probes.holdAt(.{ .action_result = binding });
-    // This blocking pause holds the shared execution loop until release.
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
     const delivered = active.attempt.settle(.{ .result = .{ .code = code, .value = value, .retained = result } });
     switch (delivered) {
-        // This blocking pause holds the shared execution loop until release.
         .delivered, .session_stop => if (comptime test_pause.enabled) reachAction(run, .action_result_committed, binding),
         .lost, .fenced => {},
     }
@@ -2181,7 +2140,6 @@ const MaterializedBashResult = struct {
     value: @import("tool_result.zig").Value,
 };
 
-/// Keeps output materialization's frame off the stack while the result settles.
 noinline fn materializeBashResult(run: *Run, slot: *ExecutionSlot, result: *@import("tool_result.zig").Result) ?MaterializedBashResult {
     const code = slot.bash.execution.writeResult(bashScratch(run), run.shared.retention, result) catch |err| {
         _ = failBash(run, slot, "Bash outcome materialization", err);
@@ -2256,7 +2214,6 @@ noinline fn settleArgumentsTooLarge(slot: *ExecutionSlot, sizes: bash.ArgumentSi
     settleActionFailure(slot, .spawn_failed, bash.argumentsTooLargeMessage(&message, sizes));
 }
 
-/// Settles the preparing slot's Attempt with a fixed result.
 fn settleActionFailure(
     slot: *ExecutionSlot,
     code: store_module.ActionResolutionCode,
@@ -2391,7 +2348,6 @@ fn advanceModelPreparation(
         .read => unreachable,
         .pending => {
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
-            // This blocking pause holds the shared execution loop until release.
             if (comptime test_pause.enabled) reachModel(run, .model_preparation_advanced, owner.binding);
         },
         .failed => |err| {
@@ -2621,7 +2577,6 @@ fn launchPreparedRequest(
         return;
     };
     run.shared.probes.noteTransferStarted();
-    // This blocking pause holds the shared execution loop until release.
     if (comptime test_pause.enabled) reachModel(run, .model_before_handoff, binding);
     run.shared.probes.holdAt(.{ .model_launch = binding });
     run.custody.consumeLaunchAuthority(token, .{ .model = binding }, std.Io.Clock.Timestamp.now(run.shared.io, .awake)) catch |err| {
@@ -2800,8 +2755,6 @@ const SuccessfulCompletion = union(enum) {
     named_scratch: named_scratch.Owner,
 };
 
-// Keep failure settlement outside the parser's metadata and diagnostic frame.
-// The returned capture and request ID preserve ownership after transport ends.
 noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, rejected: *RejectedCompletion, http_status: u16) void {
     const owner = slot.provider.owner;
     const answered: AnsweredAttempt = .{ .run = run, .owner = owner, .request_id = rejected.request_id };
@@ -2934,9 +2887,6 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     return .cleanup;
 }
 
-// Diagnostic buffers and the failure's Store settlement live in these frames,
-// not in completeSuccessfulTransfer's, which already holds the response
-// decode state on the engine's deepest stack chain.
 noinline fn rejectOutputSchema(
     run: *Run,
     rejected: failed_responses.Source,
@@ -3139,9 +3089,6 @@ fn saveImmediateFailure(run: *Run, binding: store_module.AttemptBinding, failure
         if (err != error.SupersededByControl) run.shared.lifecycle.fenceDispatch("model failure save", err);
         return;
     };
-    // Compaction overflow is staged by beginOverflowFailure while its response
-    // still owns the pre-reserved continuation storage. No service caller may
-    // fall back to a synchronous history scan.
     if (!settled) run.shared.lifecycle.fenceDispatch("model failure preparation", error.MissingOverflowPreparation);
 }
 
@@ -3159,8 +3106,6 @@ fn beginOverflowFailure(
         return false;
     };
     if (settled) return false;
-    // This storage was reserved and mapped before the provider was launched.
-    // Retaining an overflow therefore needs neither spare scratch nor a handle.
     response.state(PendingFailure).init(owner.binding.operation_id, failure);
     return true;
 }
@@ -4019,7 +3964,6 @@ test "cleanup publication follows complete execution retirement" {
 }
 
 test "Bash releases both spills after lost custody or fenced settlement" {
-    // EXR-54
     const Completion = struct {
         state: *Run,
         slot: *ExecutionSlot,
@@ -4429,8 +4373,6 @@ test "compound admission preflight releases transient custody and cancels its re
         try std.testing.expectEqual(execution_turn.Admission.no_work, native.admitRetry());
         try std.testing.expectEqual(execution_turn.Admission.no_work, native.admitToolContinuation());
 
-        // Fill ordinary custody independently: preflight must still advance,
-        // and no model Attempt or request may exist until its final commit.
         const held = execution_state.custody.reserve().?;
         var held_owned = true;
         defer if (held_owned) execution_state.custody.releaseUnused(held) catch unreachable;
@@ -5126,7 +5068,6 @@ test "an encode failure settles unanswered and releases request scratch" {
                 .on_request = struct {
                     fn received(peer: *h2.testing.Peer, stream: *h2.testing.Peer.Stream) void {
                         const counter: *Counter = @ptrCast(@alignCast(peer.options.context.?));
-                        // Retain the observation before replying to either control.
                         counter.requests += 1;
                         peer.respond(stream, 200, "ok");
                     }
@@ -5246,8 +5187,6 @@ test "an encode failure settles unanswered and releases request scratch" {
         if (ordered_limit) {
             const Capture = @import("InputCapture.zig");
             const image = @embedFile("testing/fixtures/input-baseline.jpg");
-            // Each Message fits the canonical part bound; their selected history
-            // exceeds the request-wide image limit by exactly one.
             for ([_]usize{ 1500, 1 }, 0..) |image_count, ordinal| {
                 const files = files: {
                     const spool = try tmp.dir.createFile(std.testing.io, "limit-spool", .{ .read = true });
@@ -5330,8 +5269,6 @@ test "an encode failure settles unanswered and releases request scratch" {
         );
         defer if (preparation.state.active) preparation.cancel();
         var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
-        // The ordered-input case has a working counted loopback transport.
-        // The Text codec-decline control retains its original null reactor.
         defer if (slots[0] == .provider) {
             slots[0].provider.transfer.deinit();
             finishCustodyNow(&run, &slots[0]);
@@ -5353,13 +5290,10 @@ test "an encode failure settles unanswered and releases request scratch" {
         if (ordered_limit) {
             try counted.pump();
             try std.testing.expectEqual(@as(usize, 1), counted.requests);
-            // A second real request drains the same connection after failure.
-            // Only these two controls may reach the peer, including headers.
             try counted.positiveControl(&tmp);
             try std.testing.expectEqual(@as(usize, 2), counted.requests);
             try std.testing.expectEqual(@as(usize, 2), counted.peer.streams.items.len);
             try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
-            // The command observation preserves its compound input identity.
             try storage.observeCommand("encode-failure-key", null, &observed);
             try std.testing.expectEqual(@as(u64, 1), try store_module.testing.queryU64(
                 &storage,
@@ -5728,7 +5662,6 @@ test "a skill tool reload under heap exhaustion runs again later without fencing
     try std.testing.expect((try storage.readSkills(memory.allocator(), session.slice())).catalog.entries.len != entries.len);
 }
 
-/// A reload's test fixture: one configured docs server whose startup list is `startup`, then `later` in order.
 const ReloadScript = struct {
     const Script = @import("mcp/test_server.zig");
     script: Script,
@@ -5767,8 +5700,6 @@ fn reloadText(storage: *store_module.Store, session: @FieldType(@import("action_
     return out[0..text.len];
 }
 
-/// Configures a Session that offers only `find_tools` and submits one Message, so its next model Operation can settle
-/// calls. Returns the Session.
 fn reloadSession(storage: *store_module.Store, tmp: *std.testing.TmpDir, io: std.Io, comptime name: []const u8) !@FieldType(@import("action_read.zig").Request, "session") {
     const testing = store_module.testing;
     var cwd: [protocol.max_workspace_bytes]u8 = undefined;
@@ -5814,7 +5745,6 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
 
-    // One pass settles the reload: the server is asked again, its generation advanced, and nothing waits.
     try std.testing.expectEqual(@as(u64, 1), owner.asks[0].load(.acquire));
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
     try std.testing.expectEqual(@as(u64, 2), owner.asks[0].load(.acquire));
@@ -5822,13 +5752,11 @@ test "a model reload settles in the pass that asks, and a find_tools search find
     try std.testing.expectEqualStrings(reload_asked_one, try reloadText(&storage, session, input.binding.action_id, &text));
     try std.testing.expect(!storage.isFenced());
 
-    // The list lands in the owner, and a later find_tools search over the offered tools finds the new one.
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     try std.testing.expect(storage.hostTools().host_tool_set.find("beta") != null);
     try std.testing.expect(storage.hostTools().host_tool_set.find("gamma") == null);
     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try testing.settleItemsForTesting(&storage, &tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
-    // The search Session allows beta but has not loaded it, so a words search over its candidates finds beta.
     var search_cwd: [protocol.max_workspace_bytes]u8 = undefined;
     var search_configure = try testing.completeConfiguration("reload-search-config", "", try testing.canonicalCwd(io, &search_cwd), "model-a");
     search_configure.configuration.tools = try .of(&.{ "beta", "find_tools" });
@@ -5885,7 +5813,6 @@ test "a reload while a list is in flight folds into the next list, one extra lis
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
 
-    // A list is already in flight when the reload asks; the reload's generation waits for the list after it.
     _ = owner.ask(0);
     var failure: ?anyerror = null;
     _ = owner.service(&storage, 0, &failure);
@@ -5894,7 +5821,6 @@ test "a reload while a list is in flight folds into the next list, one extra lis
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings(reload_asked_one, try reloadText(&storage, session, input.binding.action_id, &text));
 
-    // The two asks made before the first list landed fold into one further list: three lists in all.
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     try std.testing.expectEqual(@as(usize, 3), fixture.script.requests.load(.acquire));
     try std.testing.expectEqual(@as(?anyerror, null), failure);
@@ -5916,7 +5842,6 @@ test "a reload does not hold back a later core Action in another Session" {
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
 
-    // The reload Action is the lowest-id core Action; a search from another Session comes after it.
     _ = try reloadSession(&storage, &tmp, io, "hold-reload-config");
     const reload_model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store_module.settleCallsForTesting(&storage, &tmp, reload_model, "hold-reload-calls", &.{.{
@@ -5946,7 +5871,6 @@ test "a reload does not hold back a later core Action in another Session" {
     var run: Run = .{ .shared = testing_parts.sharedOf(&host), .settings = testing_parts.settingsOf(&host), .execution = &execution_state, .custody = &execution_state.custody };
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &reload));
 
-    // Once the reload settles, the next core Action is the other Session's search, not the reload again.
     const next = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     try std.testing.expect(next.binding.action_id != reload.binding.action_id);
     try std.testing.expect(next.tool == .find_tools);
@@ -6003,7 +5927,6 @@ test "a find_tools reload with words reports the asks, then the loaded tools, an
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
 
-    // The Session offers alpha, which the startup list saved, but has not loaded it, so the search can load it.
     var cwd: [protocol.max_workspace_bytes]u8 = undefined;
     var configure = try testing.completeConfiguration("reload-words-config", "", try testing.canonicalCwd(io, &cwd), "model-a");
     configure.configuration.tools = try .of(&.{ "alpha", "find_tools" });
@@ -6074,7 +5997,6 @@ test "a find_tools reload with invalid words is refused and asks no server" {
     try std.testing.expectEqual(execution_turn.Admission.admitted, runFindTools(&run, &input));
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings("Rui could not find tools: words must be a string. Nothing was loaded.", try reloadText(&storage, session, input.binding.action_id, &text));
-    // The refused call asked no server: the owner's generation is still the one the startup list left.
     try std.testing.expectEqual(@as(u64, 1), owner.asks[0].load(.acquire));
     try std.testing.expect(!storage.isFenced());
 }
@@ -6126,7 +6048,6 @@ test "a find_tools reload under heap exhaustion retries later without fencing, a
         }
         try std.testing.expectEqual(execution_turn.Admission.retry_later, admission);
     }
-    // Attempts that failed after asking leave their asks in place; the owner's one list covers all of them.
     try std.testing.expect(owner.asks[0].load(.acquire) >= 3);
     var text: [256]u8 = undefined;
     try std.testing.expectEqualStrings(reload_asked_one, try reloadText(&storage, session, input.binding.action_id, &text));
@@ -6176,8 +6097,6 @@ test "aggregate custody reconciles MCP and slots and rejects tokens shared acros
     try checkSlotCustodyAgreement(&.{}, &custody, &mcp);
 }
 
-// These fixtures enter the real failure owner after transport completion. They
-// intentionally create no network request; transfer scheduling has its own tests.
 const PendingOverflowFixture = struct {
     tmp: std.testing.TmpDir,
     storage: store_module.Store,
@@ -6223,7 +6142,6 @@ const PendingOverflowFixture = struct {
     }
 
     fn deinit(self: *PendingOverflowFixture) void {
-        // model_preparing here is an admitted fixture with no request cursor.
         for (&self.slots) |*slot| if (slot.* == .model_preparing) finishCustodyNow(&self.run, slot);
         shutdownExecution(&self.run, &self.slots, self.work.value);
         self.work.unmap();
@@ -6299,8 +6217,6 @@ test "pending compound overflow advances round robin while another completion se
     try std.testing.expect(advancePendingFailure(&fixture.run, &fixture.slots, work));
     try std.testing.expectEqual(@as(usize, 2), work.failure_after);
     try std.testing.expect(fixture.slots[1].model_failure_preparing.response.state(PendingFailure).floor.stage == .walk);
-    // A normal completed provider response is decoded and committed while both
-    // independent compound floor walks still retain their response owners.
     const normal = try fixture.admit(2, "pending-normal", false);
     var reactor: provider.Reactor = undefined;
     try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 1, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
@@ -6356,8 +6272,6 @@ test "pending compound overflow cancellation fence and shutdown release partial 
             .stop_cursor, .stop_ready => {
                 var stop: protocol.SessionStopCommand = .{};
                 try stop.key.set("pending-stop");
-                // The admitted Operation determines the Session; no fixture SQL
-                // changes the stop or the retained failure's disposition.
                 try stop.session.set(fixture.sessions[0].slice());
                 try std.testing.expect(fixture.storage.stopSession(&stop, .{}) == .accepted);
                 cancelSupersededTransfers(&fixture.run, &fixture.slots, fixture.work.value);
@@ -6410,8 +6324,6 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
             .observation = .{},
         });
         defer reactor.deinit();
-        // Cleanup must precede the reactor even when an assertion leaves a
-        // prepared transfer in its slot. No reactor launch is needed.
         defer shutdownExecution(&fixture.run, &fixture.slots, fixture.work.value);
         const body: []const u8 = if (transport == .http)
             "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"original HTTP report\"}}"
@@ -6461,8 +6373,6 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
             try diagnostic.set(fixture.work.value.interpretation.rejected.format(&expected_buffer));
         }
         try std.testing.expectEqualStrings(diagnostic.slice(), pending.diagnostic.slice());
-        // Only the response workspace backing the bounded floor walk remains
-        // charged, including after the HTTP capture's local owner returns.
         try std.testing.expectEqual(@as(u64, @sizeOf(PendingFailure)), fixture.host.scratch_used.load(.acquire));
         try std.testing.expectEqual(@as(usize, 1), fixture.execution.custody.occupied());
         fixture.work.value.provider_failure.clear();
@@ -6501,8 +6411,6 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // The server answers 503 while the Host starts, then lists `beta` on the stream's acknowledgment, then pushes a
-    // change that adds `gamma`.
     var listening: Script.Listening = .{};
     var script: Script = .{ .reply = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n", .more = &.{
         listOf(&.{ "alpha", "beta" }),
@@ -6545,12 +6453,10 @@ test "EXR-92 a Host started before its MCP server serves holds the server's new 
             return false;
         }
     };
-    // Startup's list failed and the stream's acknowledgment asks one more list, which lists `beta`.
     var first: Drive = .{ .run = &run, .storage = &storage, .script = &script, .listening = &listening, .target = "beta" };
     try poll.waitUntil(io, poll.after(io, .fromSeconds(30)), &first, Drive.reached);
     try std.testing.expectEqual(@as(usize, 2), script.requests.load(.acquire));
 
-    // The server changes its list and pushes the notice; the next Operation's projected set holds `gamma`.
     listening.push("data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n");
     var second: Drive = .{ .run = &run, .storage = &storage, .script = &script, .listening = &listening, .target = "gamma" };
     try poll.waitUntil(io, poll.after(io, .fromSeconds(30)), &second, Drive.reached);

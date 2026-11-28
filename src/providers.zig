@@ -22,10 +22,6 @@ pub const managed_endpoint = @import("provider_name.zig").managed_endpoint;
 
 pub const api_endpoint = @import("provider_name.zig").api_endpoint;
 
-/// The key connections a Host serves, each with its key and URL as this run
-/// loaded them. host_start fills it (its one loader reads the key sources); the
-/// settings value never holds these bytes. Providers borrow from it, so it must
-/// outlive the Providers built from it and must not move while they are in use.
 pub const Connected = struct {
     pub const max_url_bytes = 2048;
 
@@ -42,7 +38,6 @@ pub const Connected = struct {
         url: [max_url_bytes]u8 = undefined,
         url_len: usize = 0,
         key: secret_value.Key = .{},
-        /// Set for a sign-in connection: it reads its credential record from `record_path`, not a key.
         sign_in: ?SignInKind = null,
         record_path: [max_record_path_bytes]u8 = undefined,
         record_len: usize = 0,
@@ -56,7 +51,6 @@ pub const Connected = struct {
         label: []const u8,
         codec: provider_name.Codec,
         web_search: bool,
-        /// The connection declares that its key's model list is what the key may use.
         live_list: bool = false,
     };
 
@@ -75,7 +69,6 @@ pub const Connected = struct {
         return entry;
     }
 
-    /// Adds a sign-in connection: its credential record lives in its own file at `record_path`.
     pub fn addSignIn(self: *Connected, name: connection.Name, presentation: Presentation, url: []const u8, kind: SignInKind, record_path: []const u8, fixture: bool) error{ ServedFull, InvalidCredentialPath }!void {
         if (record_path.len > max_record_path_bytes) return error.InvalidCredentialPath;
         const entry = try self.add(name, presentation, url, "", fixture);
@@ -90,13 +83,11 @@ pub const Connected = struct {
     }
 };
 
-/// Whether a connected entry serves this built-in provider's name.
 fn connectedFind(connected: *const Connected, provider: Provider) bool {
     for (connected.entries[0..connected.len]) |*entry| if (entry.name.eql(provider_route.nameOf(provider))) return true;
     return false;
 }
 
-/// No key connections, for tests of the built-in providers alone.
 const no_connected: Connected = .{};
 
 pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, connected: *const Connected) Providers {
@@ -115,7 +106,6 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
         }) catch unreachable;
     }
     inline for (std.enums.values(Provider)) |named| {
-        // A connection served under a built-in name replaces that built-in entry.
         if (connectedFind(connected, named)) {} else if (@field(settings.providers.entries, @tagName(named))) |*entry| {
             const target = if (entry.endpoint) |*url| url.slice() else endpoint(named);
             const fixture = @import("host_settings.zig").fixtureEndpoint(settings, target);
@@ -168,8 +158,6 @@ pub fn leaseFailureCode(err: anyerror) []const u8 {
     return codex_auth.failureCode(err);
 }
 
-/// Whether a Session served over `route` may ask for structured output:
-/// the ChatGPT backend refuses it.
 pub fn acceptsOutputSchema(route: protocol.Route) bool {
     return route != .chatgpt_device;
 }
@@ -247,10 +235,6 @@ pub const Credential = union(enum) {
         };
     }
 
-    /// How this route's model list (`GET BASE/models` beside its Responses
-    /// endpoint) reads, or null when it has none: an API key reads OpenAI's
-    /// list shape, a ChatGPT plan its own. The device sign-in's backend
-    /// publishes none, and a development endpoint takes no credential.
     pub fn listing(self: Credential) ?Listing {
         return switch (self) {
             .none, .chatgpt_device => null,
@@ -328,10 +312,6 @@ pub const Headers = struct {
         }
     }
 
-    /// A ChatGPT plan sign-in's fields: its access token as a bearer, and
-    /// user-agent. OpenAI's API names the account from the token, so no
-    /// account or FedRAMP field is sent. A fixture accepts only a record
-    /// issued to the fixture client, so a real sign-in never reaches it.
     fn initPlan(self: *Headers, target: []const u8, ca_file: ?[]const u8, sign_in: SignIn, credential: *const Lease, shared_credentials: *provider_transport.Credentials) !void {
         const access = credential.record.access_token.slice();
         if (sign_in.refresh != .issuer) {
@@ -383,12 +363,9 @@ pub const Headers = struct {
 pub const Served = struct {
     endpoint: []const u8,
     credential: Credential,
-    /// The entry's presentation: a connection's own, or a built-in provider's facts.
     label: []const u8 = "",
     codec: provider_name.Codec = .@"openai-responses/2",
     web_search: bool = false,
-    /// The connection's own model list is fetched and shown as what its key may use. A built-in
-    /// provider declares it in its facts, a key connection in its settings (`models.list`).
     live_list: bool = false,
 };
 
@@ -422,7 +399,6 @@ pub const Providers = struct {
         return false;
     }
 
-    /// The Host's served set: one entry per provider the settings serve.
     pub fn served(self: *const Providers) protocol.Served {
         var out: protocol.Served = .{};
         for (self.table.names[0..self.table.len], self.table.values[0..self.table.len]) |name, value| {
@@ -439,14 +415,11 @@ pub const Providers = struct {
 
     pub const Listed = struct { name: connection.Name, served: *const Served };
 
-    /// Where the served connection `name` fetches its model list: the one owner of the slot a name maps to.
     pub fn listingSlot(self: *const Providers, name: connection.Name) ?ListingSlot {
         for (self.table.names[0..self.table.len], 0..) |one, index| if (one.eql(name)) return .ofConnection(index);
         return null;
     }
 
-    /// The connection a listing slot fetches the models of: the one owner of slot -> connection. Null for the
-    /// catalog, an empty slot, or a connection that does not list its own models.
     pub fn listed(self: *const Providers, slot: ListingSlot) ?Listed {
         const index = slot.connectionIndex() orelse return null;
         if (index >= self.table.len) return null;
@@ -753,7 +726,6 @@ test "each route says how its model list reads, and a provider's list is live on
     try std.testing.expect(providers.liveList(provider_route.nameOf(.openai)) == null and providers.liveList(provider_route.nameOf(.chatgpt)) == null);
     try std.testing.expectEqual(@as(usize, 0), providers.liveLists());
 
-    // A key connection lists its models when its settings declare it, whatever its name; the slot follows its table position.
     const alpha = connection.Name.parse("alpha").?;
     const beta = connection.Name.parse("beta").?;
     providers.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = keyed, .live_list = true }) catch unreachable;

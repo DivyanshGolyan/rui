@@ -1,7 +1,3 @@
-//! What a reply says and how its bytes leave the socket. `Answer` is the value a
-//! request's answer is shaped into; `Reply` sends one Answer over one connection, and
-//! `ControlTiming` traces a control reply's Store timing once it is fully sent.
-
 const std = @import("std");
 const os = @import("os");
 const socket_os = os.socket;
@@ -17,7 +13,6 @@ const Probes = server_host.Probes;
 const nowNs = server_host.nowNs;
 
 pub const Answer = union(enum) {
-    /// Nothing is sent: a deliberate drop, or a reply whose allocation failed.
     none,
     rendered: struct { status: u16, bytes: []u8 },
     report: struct { status: u16, content_type: []const u8, value: store_module.SessionReport },
@@ -25,11 +20,7 @@ pub const Answer = union(enum) {
 
     pub const Sizing = enum { reserved, growing };
 
-    /// Renders one JSON body. `reserved` sizes the body up front and answers `.none` when that
-    /// allocation fails; `growing` lets the body grow, so its allocation failures propagate.
     pub fn json(allocator: std.mem.Allocator, status: u16, max_bytes: usize, sizing: Sizing, comptime render: anytype, args: anytype) !Answer {
-        // A writer reports its allocation failure only as a failed write, so the probe records it and keeps
-        // it apart from a body that is too large.
         var probe: AllocationProbe = .{ .child = allocator };
         var body: std.Io.Writer.Allocating = switch (sizing) {
             .reserved => std.Io.Writer.Allocating.initCapacity(probe.allocator(), max_bytes) catch return .none,
@@ -62,21 +53,15 @@ pub const Answer = union(enum) {
     };
 };
 
-/// Hooks a started reply carries: a test gate that holds delivery, and the control timing to trace on completion.
 pub const After = struct {
     hold: ?Hooks.Hold = null,
     timing: ?ControlTiming = null,
 };
 
-/// What the exchange does with its reply next, judged at one instant.
 pub const Next = union(enum) {
-    /// Nothing to send, or the deadline has passed.
     retire,
-    /// A content window must be read from the Store first.
     fill,
-    /// Write now; the reply expires at this deadline.
     write: i128,
-    /// Look again no later than this instant.
     wait: i128,
 };
 
@@ -103,12 +88,10 @@ pub const Reply = struct {
     gate: ?std.posix.fd_t = null,
     not_before_ns: i128 = 0,
 
-    /// Fills `self` in place: a Reply carries a 4 KiB window, so it is never returned by value.
     pub fn init(self: *Reply, io: std.Io, allocator: std.mem.Allocator, absolute_deadline: ?i128) void {
         self.* = .{ .io = io, .allocator = allocator, .absolute_deadline = absolute_deadline };
     }
 
-    /// Installs `answer` and its hooks. Returns whether a delivery gate holds the reply.
     pub fn start(self: *Reply, answer: Answer, after: After) !bool {
         try self.install(answer);
         if (after.timing) |timing| self.timing = timing;
@@ -116,7 +99,6 @@ pub const Reply = struct {
         return false;
     }
 
-    /// What the exchange does with this reply at `now`.
     pub fn next(self: *Reply, now: i128) Next {
         if (self.body == .none or now >= self.deadline()) return .retire;
         if (!(self.deliveryReady() catch false)) {
@@ -126,7 +108,6 @@ pub const Reply = struct {
         return .{ .write = self.deadline() };
     }
 
-    /// Sends what the socket accepts now. Returns true once the whole reply is sent, which traces control timing.
     pub fn advance(self: *Reply, fd: std.posix.fd_t) !bool {
         const complete = try self.sendAvailable(fd);
         if (complete) {
@@ -135,7 +116,6 @@ pub const Reply = struct {
         return complete;
     }
 
-    /// Reads the next content window from the Store.
     pub fn fill(self: *Reply) !void {
         const wanted: usize = @intCast(@min(self.end - self.offset, self.window.len));
         const count = switch (self.body) {
@@ -152,7 +132,6 @@ pub const Reply = struct {
         self.renew();
     }
 
-    /// Whether the body is read from the Store, so its owner must release it on the Intake thread.
     pub fn holdsStoreRead(self: *const Reply) bool {
         return switch (self.body) {
             .none, .json => false,
@@ -256,7 +235,6 @@ pub const Reply = struct {
     }
 
     fn sendAvailable(self: *Reply, fd: std.posix.fd_t) !bool {
-        // A reply with no installed body has nothing to send, so it has no peer wait to time out.
         if (self.body == .none) return true;
         if (std.Io.Clock.Timestamp.now(self.io, .awake).raw.nanoseconds >= self.deadline())
             return if (self.absolute_deadline != null) error.ExchangeDeadlineExceeded else error.TransferInactive;
@@ -292,7 +270,6 @@ pub const Reply = struct {
         return @intCast(count);
     }
 
-    /// Test client: sends `bytes` as the whole body, with no header.
     fn deliverBytes(self: *Reply, fd: std.posix.fd_t, bytes: []const u8) !void {
         self.body = .{ .json = try self.allocator.dupe(u8, bytes) };
         self.end = bytes.len;
@@ -312,12 +289,10 @@ pub const Reply = struct {
     }
 };
 
-/// The allocator a reply's answer bodies are rendered with.
 pub fn allocatorOf(reply: *const Reply) std.mem.Allocator {
     return reply.allocator;
 }
 
-/// Test client: sends one reply on the socket, waiting within the reply's own budget.
 pub fn sendReply(io: std.Io, fd: std.posix.fd_t, reply: *Reply) !void {
     try makeNonblocking(fd);
     while (true) {
@@ -326,7 +301,6 @@ pub fn sendReply(io: std.Io, fd: std.posix.fd_t, reply: *Reply) !void {
     }
 }
 
-/// Test client: sends raw bytes on the socket, waiting at most a minute for each window.
 pub fn sendBytes(io: std.Io, fd: std.posix.fd_t, bytes: []const u8) !void {
     try makeNonblocking(fd);
     var sent: usize = 0;
@@ -342,7 +316,6 @@ pub fn sendBytes(io: std.Io, fd: std.posix.fd_t, bytes: []const u8) !void {
     }
 }
 
-/// Test client: sends the reply and returns every byte it wrote, headers included. The caller frees it.
 pub fn sentWire(io: std.Io, allocator: std.mem.Allocator, reply: *Reply) ![]u8 {
     var sockets: [2]c_int = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets) != 0) return error.SocketPairFailed;
@@ -362,7 +335,6 @@ pub fn sentWire(io: std.Io, allocator: std.mem.Allocator, reply: *Reply) ![]u8 {
     return received.toOwnedSlice(allocator);
 }
 
-/// The body that follows the headers of wire bytes from `sentWire`.
 pub fn bodyOf(wire: []const u8) []const u8 {
     const headers_end = std.mem.indexOf(u8, wire, "\r\n\r\n") orelse return wire[wire.len..];
     return wire[headers_end + 4 ..];
@@ -374,7 +346,6 @@ fn makeNonblocking(fd: std.posix.fd_t) !void {
     if (flags < 0 or std.c.fcntl(fd, std.c.F.SETFL, flags | nonblocking) < 0) return error.WriteFailed;
 }
 
-/// Answers a refusal with its static JSON body. A reply whose allocation fails sends nothing.
 pub fn refuse(reply: *Reply, status: u16, kind: protocol.ErrorType, code: []const u8) void {
     const answer = Answer.json(reply.allocator, status, protocol.max_control_error_response_bytes, .reserved, host_reply.renderStatic, .{ kind, code }) catch return;
     _ = reply.start(answer, .{}) catch {};
@@ -483,7 +454,6 @@ fn httpReason(status: u16) []const u8 {
     };
 }
 
-/// Test client: sends `bytes` as a reply would, within the reply's inactivity budget.
 fn writeHttpUntil(io: std.Io, fd: std.posix.fd_t, status: u16, body: []const u8, deadline: ?i128) !void {
     var reply: Reply = undefined;
     reply.init(io, std.testing.allocator, deadline);
@@ -773,7 +743,6 @@ test "SH-122 answer shaping sends nothing when reserved bytes cannot be allocate
         try std.testing.expect(std.mem.indexOf(u8, wire, try std.fmt.bufPrint(&code_field, "\"code\":\"{s}\"", .{row.code})) != null);
     }
 
-    // A reserved answer whose bytes cannot be allocated sends nothing: the peer reads zero bytes.
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var silent: Reply = undefined;
     silent.init(std.testing.io, failing.allocator(), null);
@@ -783,7 +752,6 @@ test "SH-122 answer shaping sends nothing when reserved bytes cannot be allocate
     defer std.testing.allocator.free(silent_wire);
     try std.testing.expectEqual(@as(usize, 0), silent_wire.len);
 
-    // A growing answer has no reserved size to fail on, so its allocation failure is reported to the caller.
     var growing_failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, Answer.json(growing_failing.allocator(), 500, 4096, .growing, host_reply.renderStatic, .{ .observation_error, "OutOfMemory" }));
 }

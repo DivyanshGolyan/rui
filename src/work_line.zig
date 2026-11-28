@@ -33,7 +33,6 @@ pub const Clock = union(enum) {
     retry: struct { attempt: u64, seconds: u64 },
 };
 
-/// `marked` is false for the one line that draws no glyph; otherwise the mark is the work kind's sign.
 const Look = struct { marked: bool = true, tone: Tone = .normal, words: []const u8, clock: std.meta.Tag(Clock) };
 
 const looks = std.enums.EnumArray(session_work.Kind, ?Look).init(.{

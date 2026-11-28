@@ -50,8 +50,6 @@ pub fn plain(comptime limit: usize, bytes: []const u8) Bounded(limit) {
     return value;
 }
 
-/// A chat's context reading: the tokens its next request will carry against the point where it compacts.
-/// A chat has one only when both numbers are known and the trigger is not zero.
 pub const Context = struct {
     estimate: u64,
     trigger: u64,
@@ -65,20 +63,17 @@ pub const Context = struct {
         return .{ .estimate = tokens, .trigger = limit };
     }
 
-    /// Whole percent of the trigger still free; zero exactly when the estimate reaches the trigger.
     pub fn left(self: Context) u8 {
         const remaining: u128 = self.trigger - @min(self.estimate, self.trigger);
         return @intCast((remaining * 100 + self.trigger - 1) / self.trigger);
     }
 
-    /// "N% context left", once half of the room is used (exactly half included); null before that.
     pub fn footerWords(self: Context, buffer: *[footer_bytes]u8) ?[]const u8 {
         const percent = self.left();
         if (percent > 50) return null;
         return std.fmt.bufPrint(buffer, "{d}% context left", .{percent}) catch unreachable;
     }
 
-    /// A reading with exactly `percent` left, for tests that care about the words and not the tokens.
     pub fn atLeft(percent: u8) Context {
         comptime std.debug.assert(@import("builtin").is_test);
         std.debug.assert(percent <= 100);
@@ -86,8 +81,6 @@ pub const Context = struct {
     }
 };
 
-/// What the chat footer says about a chat. The name is not among them: the Session list and the
-/// terminal title carry it.
 pub const Facts = struct {
     model: []const u8,
     folder: ?[]const u8 = null,

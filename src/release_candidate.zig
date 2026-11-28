@@ -93,7 +93,6 @@ const max_release_hops = 5;
 
 const Origins = struct { origin: []const u8, tag_origin: []const u8 };
 
-/// The origin that serves archives, and the origin the tag URL must sit on.
 fn origins(endpoint: []const u8) !Origins {
     if (std.mem.eql(u8, endpoint, default_endpoint)) return .{ .origin = download_origin, .tag_origin = tag_origin };
     const fixture = try fixtureOrigin(endpoint);
@@ -113,8 +112,6 @@ pub fn discover(allocator: std.mem.Allocator, io: std.Io, endpoint: []const u8, 
     return result;
 }
 
-/// The latest stable release's version, read from the redirect chain alone.
-/// It does not need a platform the release can be installed on.
 pub fn latestVersion(allocator: std.mem.Allocator, io: std.Io, endpoint: []const u8, cancellation: ?*const client.Cancellation, diagnostic: ?*process.Download) !Version {
     return latestVersionWith(allocator, io, "curl", endpoint, cancellation, diagnostic);
 }
@@ -126,8 +123,6 @@ fn latestVersionWith(allocator: std.mem.Allocator, io: std.Io, executable: []con
     return (try parseTag(tag_url, found.tag_origin)).version;
 }
 
-/// Follows redirects one hop at a time and returns the first Location on the
-/// final origin's tag path, so the tag page itself is never downloaded.
 fn tagUrl(allocator: std.mem.Allocator, io: std.Io, endpoint: []const u8, final_origin: []const u8, executable: []const u8, cancellation: ?*const client.Cancellation, diagnostic: ?*process.Download) ![]u8 {
     const fixture = std.mem.startsWith(u8, endpoint, "http://");
     const fixture_origin = if (fixture) try fixtureOrigin(endpoint) else "";
@@ -244,8 +239,6 @@ test "release effective URL pins a canonical tag and derived assets" {
 
 const Hop = struct { from: []const u8, to: []const u8 };
 
-/// A fake curl that answers each URL from `hops` with its Location, and logs
-/// every URL it is asked for beside itself.
 fn writeRedirectCurl(allocator: std.mem.Allocator, io: std.Io, directory: std.Io.Dir, hops: []const Hop) ![:0]u8 {
     var script: std.Io.Writer.Allocating = .init(allocator);
     defer script.deinit();
@@ -301,7 +294,6 @@ test "SH-148 the release lookup follows redirects one hop at a time and never re
         defer temporary.cleanup();
         const executable = try writeRedirectCurl(allocator, io, temporary.dir, case.hops);
         defer allocator.free(executable);
-        // latestVersion needs no installable platform, so this holds on every host.
         const actual = latestVersionWith(allocator, io, executable, latest, null, null);
         if (case.expected) |expected| {
             try std.testing.expectEqual(expected, try actual);

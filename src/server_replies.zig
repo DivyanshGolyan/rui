@@ -1,7 +1,3 @@
-//! The answers a Host gives its requests. Intake admits a request and hands it to `Replies.prepare`, which
-//! reads the Store and writes one Answer into the request's Reply. A report captured into report scratch
-//! is sealed whole or discarded whole.
-
 const std = @import("std");
 const os = @import("os");
 const socket_os = os.socket;
@@ -44,14 +40,10 @@ const refuse = server_reply.refuse;
 const createUnfilled = heap_unfilled.createUnfilled;
 const nowNs = server_host.nowNs;
 
-/// Where a request is answered: the Store identity and Host instance it must match, the admission drop
-/// the test hooks ask for, and the request itself with the environment and input its Intake has read.
 pub const Prepared = struct {
     socket: std.posix.fd_t,
     drop: DropMode,
-    /// The Host instance the request named, when it named one.
     instance: ?protocol.InstanceId,
-    /// Whether the request's route is host_stop, which must name its Host instance.
     needs_instance: bool,
     number: u64,
     accepted_at_ns: u64,
@@ -62,8 +54,6 @@ pub const Prepared = struct {
 
 pub const DropMode = enum { none, before_admission, during_admission, after_commit };
 
-/// The pointers Replies shares with the rest of the process: the Store, Lifecycle and Probes, the retention queue and
-/// scratch budget, and the model lists and environments the Host owns.
 pub const Shared = struct {
     io: std.Io,
     allocator: std.mem.Allocator,
@@ -78,7 +68,6 @@ pub const Shared = struct {
     environments: ?*SessionEnvironments,
 };
 
-/// The values fixed when the Host starts, which the replies show.
 pub const Facts = struct {
     instance: protocol.InstanceId,
     intake_capacity: usize,
@@ -90,10 +79,6 @@ pub const Facts = struct {
     bash_home: ?[]const u8,
 };
 
-/// The Host's answers. `init` copies the shared pointers and the start-time facts once. `execution` answers the
-/// Execution facts of a report, the capacity of Host info and the MCP lists a request asks for; `lists` holds the
-/// model lists the execution thread publishes.
-/// The latest reading of each served connection, in served order; a connection nothing was read from has none.
 fn readingsOf(usage: *ConnectionUsage, entries: []const provider_route.Entry, out: *[connection.max_served]?protocol.UsageReading) []const ?protocol.UsageReading {
     for (entries, 0..) |entry, index| out[index] = usage.get(entry.name);
     return out[0..entries.len];
@@ -121,7 +106,6 @@ pub const Replies = struct {
     environments: ?*SessionEnvironments,
     bash_home: ?[]const u8,
 
-    /// A send that failed while the Store is fenced fences the Host dispatch on the phase that failed.
     fn fenceIfStoreFailed(self: *Replies, phase: []const u8, err: anyerror) void {
         if (self.store.isFenced()) self.lifecycle.fenceDispatch(phase, err);
     }
@@ -151,8 +135,6 @@ pub const Replies = struct {
         };
     }
 
-    /// Answers one admitted request into `reply`. The Store identity, the Host instance and the admission drops
-    /// are judged here; each request kind is then answered by its own reader.
     pub fn prepare(self: *Replies, reply: *Reply, prepared: Prepared) !void {
         const request = prepared.request;
         if (!matchesStore(std.meta.activeTag(request.*), request.store(), self.lease.paths.store_identity.slice())) {
@@ -317,9 +299,6 @@ pub const Replies = struct {
         };
     }
 
-    // Returns false only for the deliberate post-commit drop, so controls keep the
-    // original timing lifetime even when reply allocation itself cannot succeed.
-    /// The answer to a mutation's result, or null for the deliberate post-commit drop.
     fn mutationAnswer(self: *Replies, allocator: std.mem.Allocator, drop: DropMode, comptime kind: command_spec.CommandKind, subject: host_reply.MutationSubject(kind), result: host_reply.MutationResult(kind)) !?Answer {
         if (result == .infrastructure_failure) self.lifecycle.fenceDispatch(command_spec.spec(kind).fence_message, error.CanonicalStoreFailure);
         if (drop == .after_commit and result != .infrastructure_failure) return null;
@@ -334,16 +313,12 @@ pub const Replies = struct {
 
     fn answerControl(self: *Replies, fd: *Reply, drop: DropMode, comptime kind: command_spec.CommandKind, subject: host_reply.MutationSubject(kind), result: host_reply.MutationResult(kind), timing: ControlTiming, key: []const u8) !void {
         comptime std.debug.assert(command_spec.spec(kind).is_control);
-        // Acceptance and infrastructure failure are disjoint. The hint precedes
-        // every reply effect, including the deliberate post-commit drop.
         if (result == .accepted) Replies.publishControlHint(self, key);
         const answer = (try Replies.mutationAnswer(self, server_reply.allocatorOf(fd), drop, kind, subject, result)) orelse return;
         _ = try fd.start(answer, .{ .timing = timing });
     }
 
     noinline fn prepareConfigure(self: *Replies, fd: *Reply, drop: DropMode, command: *const wire_request.ConfigureCommand) !void {
-        // One bounded receipt per active creating exchange; ordinary exchanges
-        // are limited by Host intake capacity. It lives only through encoding.
         const receipt = if (command.session.len == 0) try createUnfilled(self.allocator, @import("creation_receipt.zig").Configuration) else null;
         defer if (receipt) |value| self.allocator.destroy(value);
         _ = try Replies.answerMutation(self, fd, drop, .configure, command.session.slice(), try Replies.submitConfigure(self, command, receipt));
@@ -373,7 +348,6 @@ pub const Replies = struct {
     noinline fn replyHostPause(self: *Replies, fd: *Reply, pause: @FieldType(wire_request.Request, "host_pause")) !void {
         if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
         self.lifecycle.setTurnsPaused(pause.paused);
-        // A drain's hold outlasts an operator's release; reply the hold in force.
         try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.host_pause_reply), host_reply.renderHostPause, .{self.lifecycle.turnsHeld()});
     }
 
@@ -476,8 +450,6 @@ pub const Replies = struct {
         if (gated) self.probes.traceSubject("test_gate_waiting", "path", self.probes.hooks.inspection_reply.gate_path.?);
     }
 
-    /// Answers a failed-response export. The binding is read before any scratch exists, and the capture stays on this
-    /// frame (noinline) so that session inspections do not carry its 4 KiB buffer.
     noinline fn replyFailedResponse(self: *Replies, fd: *Reply, request: *const protocol.InspectSession, request_number: u64) !void {
         const selection = request.failed_response.?;
         const binding = self.store.failedResponseBinding(request.session.slice(), selection.operation, selection.attempt) catch |err| return Replies.failedResponseRefused(self, fd, err);
@@ -595,8 +567,6 @@ pub const Replies = struct {
         };
     }
 
-    /// Asks the execution owner to list one server, or every configured server. Asking only records a
-    /// request, so the reply needs no wait: the caller polls tools_status for each asked generation.
     noinline fn replyToolsReload(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "tools_reload")) !void {
         if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
         var asked_by_owner: [host_settings.max_mcp_servers]server_mcp_relist.Relist.Asked = undefined;
@@ -607,7 +577,6 @@ pub const Replies = struct {
         try replyJson(fd, 200, protocol.tools_reload_reply.maxBytes(host_settings.max_mcp_servers), host_reply.renderToolsReload, .{ self.instance, asked[0..count] });
     }
 
-    /// Reads every configured server's published list status. Lock-free: it never waits for the owner.
     noinline fn replyToolsStatus(self: *Replies, fd: *Reply) !void {
         var rows: [host_settings.max_mcp_servers]host_reply.ToolServerStatus = undefined;
         const count = self.execution.mcpStatuses(&rows);
@@ -636,8 +605,6 @@ pub const Replies = struct {
         _ = fd.start(.{ .content = .{ .location = location, .start = 0, .stream = true, .public = false } }, .{}) catch {};
     }
 
-    /// The Store owns which read failures are fatal: it fences itself for those and returns the
-    /// rest as ordinary refusals. Dispatch fences only after it.
     fn refuseRead(self: *Replies, reply: *Reply, phase: []const u8, err: anyerror) void {
         if (self.store.isFenced()) {
             self.lifecycle.fenceDispatch(phase, err);
@@ -647,9 +614,6 @@ pub const Replies = struct {
     }
 };
 
-/// The one owner of report scratch. A capture takes its budget from the live retention queue, creates its file
-/// under the lease's scratch path, and is sealed whole or discarded whole. The caller supplies the storage, so each
-/// reply keeps its own allocation points: heap where the reply already holds state, stack otherwise.
 const ReportScratch = struct {
     replies: *Replies,
 
@@ -661,15 +625,12 @@ const ReportScratch = struct {
         return storage.seal();
     }
 
-    /// The one answer for a report whose scratch could not be cleaned up: dispatch fences on the read's phase and
-    /// the read answers 500.
     fn cleanupFailed(replies: *Replies, reply: *Reply, phase: []const u8, err: anyerror) void {
         replies.lifecycle.fenceDispatch(phase, err);
         refuse(reply, 500, .observation_error, "report_scratch_cleanup_failed");
     }
 };
 
-/// Failed-response export of one record; its binding was read before any scratch existed.
 const FailedResponseExport = struct {
     replies: *Replies,
     binding: store_module.AttemptBinding,
@@ -680,7 +641,6 @@ const FailedResponseExport = struct {
     }
 };
 
-/// Heap state of one session report: the Store fills `reply` while the capture holds the bytes.
 const SessionReportState = struct {
     capture: store_module.SessionReportCapture,
     reply: session_report_reply.Reply(store_module.SessionReportCapture),
@@ -712,8 +672,6 @@ const SessionListExport = struct {
     }
 };
 
-/// Certifies the owner's parts once, then writes the whole list into the capture. A fault mid-walk discards the
-/// capture, so no partial list is ever delivered.
 const PublicPartsExport = struct {
     replies: *Replies,
     command: *const protocol.PublicParts,
@@ -779,7 +737,6 @@ test "preset overlay retains or replaces the whole preferences object" {
     try std.testing.expectEqual(protocol.FieldState.omitted, base.preferences.?.reasoning_effort.state);
 }
 
-/// Test-only derivations of Replies' inputs from a test Host, so every test builds them the same way.
 pub const testing_parts = if (builtin.is_test) struct {
     pub fn sharedOf(host: *Fixture) Shared {
         return .{
@@ -845,12 +802,10 @@ fn renderActionValueReceipt(out: protocol.JsonOut, receipt: anytype) !void {
     try out.appendShape(protocol.action_publish_reply, .{ receipt.action_id, receipt.ordinal, receipt.admission_id, receipt.replayed });
 }
 
-/// Answers a JSON body rendered by `render`, sized up front. A reply whose allocation fails sends nothing.
 fn replyJson(fd: *Reply, status: u16, max_bytes: usize, comptime render: anytype, args: anytype) !void {
     _ = try fd.start(try Answer.json(server_reply.allocatorOf(fd), status, max_bytes, .reserved, render, args), .{});
 }
 
-/// Answers a JSON body rendered by `render`, grown as it is written.
 fn replyJsonGrowing(fd: *Reply, status: u16, max_bytes: usize, comptime render: anytype, args: anytype) !void {
     _ = try fd.start(try Answer.json(server_reply.allocatorOf(fd), status, max_bytes, .growing, render, args), .{});
 }
@@ -1126,7 +1081,6 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
     var execution_state: execution_owner.Execution = undefined;
     execution_state.init(&.{}, &owner, &host_parts.lifecycle, &host.scratch_used, null);
 
-    // An unknown server is refused, and no list is asked.
     var request: @FieldType(wire_request.Request, "tools_reload") = .{};
     request.server = .{};
     try request.server.?.set("missing");
@@ -1144,7 +1098,6 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
     try std.testing.expectEqual(@as(u64, 0), owner.asks[0].load(.acquire) + owner.asks[1].load(.acquire));
     try std.testing.expect(!host.lifecycle.dispatchWakeIsSet());
 
-    // A fenced Host refuses the ask before recording it.
     _ = host.lifecycle.advance(.stopping);
     {
         var reply: Reply = undefined;
@@ -1161,7 +1114,6 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
     try std.testing.expectEqual(@as(u64, 0), owner.asks[0].load(.acquire) + owner.asks[1].load(.acquire));
     host_parts.attach(&host, undefined);
 
-    // A named server asks only its own list, and the reply carries the Host instance.
     request.server = .{};
     try request.server.?.set("notes");
     {
@@ -1179,7 +1131,6 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
     try std.testing.expectEqual(@as(u64, 1), owner.asks[1].load(.acquire));
     try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
 
-    // Without a server name every configured server is asked, in configured order.
     host.lifecycle.resetDispatchWake();
     request.server = null;
     {
@@ -1194,7 +1145,6 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
     }
     try std.testing.expect(host.lifecycle.dispatchWakeIsSet());
 
-    // The status reply lists every configured server, lock-free, with the same instance.
     {
         var reply: Reply = undefined;
         reply.init(io, std.testing.allocator, null);
@@ -1206,7 +1156,6 @@ test "MCP list routes ask one named server or every server, refuse unknown or fe
         try std.testing.expectEqualStrings("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"tools_status\",\"instance\":\"" ++ instance_hex ++ "\",\"servers\":[{\"server\":\"docs\",\"state\":\"idle\",\"last\":\"never\",\"finished\":\"0\",\"tools\":\"0\",\"left_out\":\"0\",\"listen\":\"off\"},{\"server\":\"notes\",\"state\":\"idle\",\"last\":\"never\",\"finished\":\"0\",\"tools\":\"0\",\"left_out\":\"0\",\"listen\":\"off\"}]}", server_reply.bodyOf(wire));
     }
 
-    // A Host with no MCP servers answers empty lists, and an unnamed ask asks nothing.
     var bare = Fixture{ .io = io, .allocator = std.testing.allocator, .lease = undefined, .store = undefined, .instance = @splat(0x7e) };
     var bare_parts: TestParts = undefined;
     bare_parts.attach(&bare, undefined);
@@ -1463,9 +1412,6 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     try std.testing.expectEqualDeep(content, observed.full.observation.kind.message.?.content);
 }
 
-// Captured against 5472ccf5 before the decoder refactor. This oracle checks
-// exact producer bytes and complete typed outcomes for matching/mismatched
-// bindings. ReplyDomainWitness independently freezes individual field edits.
 pub const MutationWitness = struct {
     pub const reply = @import("protocol_reply.zig");
     pub const session = "k7m2qx";
@@ -1523,8 +1469,6 @@ pub const MutationWitness = struct {
         }
     }
 
-    // The frozen producer-byte oracle was captured at the released wire version. Verify the
-    // actual version first, then retain those captured bytes in the digest.
     pub fn hashResponse(hash: *Hash, body: []const u8) !void {
         const current = "{\"version\":\"" ++ protocol.wire_version ++ "\",";
         try std.testing.expect(std.mem.startsWith(u8, body, current));
@@ -1539,9 +1483,6 @@ pub const MutationWitness = struct {
             hash.update(&.{@intFromBool(answer.replayed)});
             switch (answer.result) {
                 .accepted => |value| {
-                    // Preserve the frozen pre-receipt projection for existing
-                    // replies. Hash receipt slices explicitly: Bounded backing
-                    // arrays contain unused bytes and are not stable witnesses.
                     const OldConfigure = union(enum) { configure: struct { revision: u64, created: bool, skills: ?@import("mutation_answer.zig").SkillsReloadStatus } };
                     const OldMessage = union(enum) { message: struct { admission: u64 } };
                     const bytes = switch (value) {
@@ -1581,7 +1522,6 @@ pub const MutationWitness = struct {
                 .rejected => |code| hash.update(code.slice()),
                 .conflict => {},
             }
-            // The frozen witness hashes the original text receipt fields.
             const receipt: ?@import("mutation_answer.zig").ContentReference = if (answer.input) |value| switch (value) {
                 .accepted => |accepted_input| blk: {
                     try std.testing.expect(accepted_input == .text);
@@ -1672,10 +1612,8 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
     const Row = struct {
         budget: u64,
         armed_unlink: bool = false,
-        /// The Replies heap fails its first allocation.
         heap_fails: bool = false,
         status: u16,
-        /// Text the sealed report carries, when one is delivered.
         carries: ?[]const u8 = null,
         fenced: bool = false,
     };
@@ -1700,7 +1638,6 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
             defer reply.deinit();
             if (row.armed_unlink) host.probes.arm(.report_unlink);
             try replies.prepare(&reply, .{ .socket = -1, .drop = .none, .instance = null, .needs_instance = false, .number = 1, .accepted_at_ns = 0, .request = &request, .environment = null, .parts = null });
-            // A sealed report holds its whole scratch until the reply releases it.
             try std.testing.expectEqual(row.carries != null, host.scratch_used.load(.acquire) != 0);
             const wire = try server_reply.sentWire(host.io, std.testing.allocator, &reply);
             defer std.testing.allocator.free(wire);

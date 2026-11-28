@@ -1,6 +1,3 @@
-//! The saved call label: the text a tool call is saved under, and the one line it is shown as. Saving repairs and
-//! bounds the text, so every stored label is valid UTF-8 within max_bytes; reading turns it into one tidy line.
-//! Both steps walk the bytes through the same Walker, so the saved text and the shown line agree on what a byte means.
 const std = @import("std");
 const Bounded = @import("bounded.zig").Bounded;
 
@@ -14,15 +11,11 @@ const replacement_scalar: u21 = 0xfffd;
 pub const SavedLabel = struct {
     text: Bounded(max_bytes) = .{},
 
-    /// The label saved for `bytes`: repaired, then cut to at most max_bytes at a scalar boundary.
-    /// Null when the text has no words at all (empty or only separators), so the caller can use its tool's fixed words
-    /// instead; judged before the cut, so a long run of spaces ahead of a word does not make the label blank.
     pub fn of(bytes: []const u8) ?SavedLabel {
         if (readWords(max_bytes, bytes) == null) return null;
         return fromColumn(bytes);
     }
 
-    /// The label held by a column. Total: any bytes read back, repaired and cut the same way as `of`.
     pub fn fromColumn(column: []const u8) SavedLabel {
         var label: SavedLabel = .{};
         var walker: Walker = .{ .bytes = column };
@@ -37,27 +30,21 @@ pub const SavedLabel = struct {
         return self.text.slice();
     }
 
-    /// The one line this label is shown as, at most `max` bytes, or null when no words are left.
     pub fn words(self: *const SavedLabel, comptime max: usize) ?Bounded(max) {
         return readWords(max, self.raw());
     }
 };
 
-/// A saved call label read as one tidy line of words, or fallback_words when it has none. Total.
-/// Every reader of the saved column goes through this, so a stored label reads the same on every surface.
 pub fn callWords(saved: []const u8) Bounded(max_bytes) {
     return readWords(max_bytes, saved) orelse Bounded(max_bytes).from(fallback_words) catch unreachable;
 }
 
-/// `bytes` as one tidy line of at most `max` bytes: repaired, line separators and space runs collapsed to one
-/// space, leading and trailing spaces trimmed, and cut at a scalar boundary. Null when no words are left.
 pub fn readWords(comptime max: usize, bytes: []const u8) ?Bounded(max) {
     var line: Bounded(max) = .{};
     var pending_space = false;
     var walker: Walker = .{ .bytes = bytes };
     while (walker.next()) |piece| {
         if (isSpace(piece.scalar)) {
-            // A space is written only before the next word, so a space left at the end is never written.
             pending_space = line.len != 0;
             continue;
         }
@@ -70,14 +57,11 @@ pub fn readWords(comptime max: usize, bytes: []const u8) ?Bounded(max) {
     return if (line.len == 0) null else line;
 }
 
-/// One repaired scalar of the input: the bytes written for it, its code point, and how far it advances.
 const Piece = struct {
     text: []const u8,
     scalar: u21,
 };
 
-/// Walks the input one repaired scalar at a time. Each byte that is not part of a valid scalar, and NUL, becomes
-/// U+FFFD and advances the walk by exactly one byte.
 const Walker = struct {
     bytes: []const u8,
     at: usize = 0,
@@ -104,7 +88,6 @@ fn append(bounded: anytype, text: []const u8) void {
     bounded.len += text.len;
 }
 
-/// Line separators and the space characters that a line's words are separated by.
 fn isSpace(scalar: u21) bool {
     return switch (scalar) {
         '\n', '\r', '\t', 0x0b, 0x0c, ' ', 0x85, 0xa0, 0x1680, 0x2000...0x200a, 0x2028, 0x2029, 0x202f, 0x205f, 0x3000 => true,
@@ -209,8 +192,6 @@ test "TPR-3 every short byte string saves valid, stable and reads as one tidy id
     }
 }
 
-/// A stored Session Label as every reader shows it: its words as one tidy line of at most `max_label_bytes`, or null when it has none.
-/// Total; the door (`tool_presentation.validLabel`) is where a bad Label is refused, so every read of the stored column goes through here.
 pub fn labelWords(stored: ?Bounded(max_label_bytes)) ?Bounded(max_label_bytes) {
     const label = stored orelse return null;
     return readWords(max_label_bytes, label.slice());

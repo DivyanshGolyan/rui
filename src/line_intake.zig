@@ -1,18 +1,9 @@
-//! The shell of the line pool: sockets, the commit waker and the walk of the change
-//! ring into each line. The frame grammar and the nudge rules are in `line.zig`.
-//!
-//! Owner: the intake thread. Only `Waker.notify` runs elsewhere: the committing thread
-//! calls it through the Store's commit subscriber, and touches nothing but its atomics
-//! and one byte written to the intake wake pipe.
-
 const std = @import("std");
 const line = @import("line.zig");
 const change_ring = @import("change_ring.zig");
 const store = @import("store.zig");
 const socket_flags = @import("os").socket.send_flags;
 
-/// Writes one byte to the intake wake pipe, at most once until intake re-arms it,
-/// and only while a line is open.
 pub const Waker = struct {
     pipe: std.posix.fd_t = -1,
     armed: std.atomic.Value(bool) = .init(false),
@@ -39,26 +30,18 @@ pub const Pool = struct {
     waker: Waker = .{},
     subscriber: store.CommitSubscriber = undefined,
     allocator: ?std.mem.Allocator = null,
-    /// Walks of the ring taken so far. Intake takes one only on a pass that drained a wake byte.
     captures: usize = 0,
-    /// The ring's walk fields, copied by `capture` under the ring's lock. About 56 KiB,
-    /// so it is allocated with the first line and freed by `deinit`, not on a stack.
     view: ?*change_ring.Ring.View = null,
 
-    /// Wires the waker to the commit subscriber. Call once, at the pool's final address.
     pub fn attach(self: *Pool, pipe: std.posix.fd_t) void {
         self.waker.pipe = pipe;
         self.subscriber = .{ .context = &self.waker, .notify = Waker.notifyContext };
     }
 
-    /// Intake calls this after draining the wake pipe, before it walks the ring.
     pub fn rearm(self: *Pool) void {
         self.waker.armed.store(false, .seq_cst);
     }
 
-    /// Upgrades `fd`: answers 101 and `hello`, and takes `leftover` (app bytes read
-    /// after the request). Allocates and fills the line without the ring's lock; the
-    /// caller then `admit`s the returned slot under it. On failure the caller keeps `fd`.
     pub fn open(
         self: *Pool,
         allocator: std.mem.Allocator,
@@ -88,23 +71,16 @@ pub const Pool = struct {
         return index;
     }
 
-    /// The caller holds the ring's lock and passes the ring's newest generation. The line
-    /// starts from it, and the commit waker is opened, so every later commit reaches it.
     pub fn admit(self: *Pool, index: usize, newest: u64) void {
         self.slots[index].?.line.seen = newest;
         self.syncOpen();
     }
 
-    /// The caller holds the ring's lock. Copies what the line walk reads, so the walk
-    /// (`onWake`) runs after the lock is released.
     pub fn capture(self: *Pool, ring: *const change_ring.Ring) void {
         self.captures += 1;
         self.view.?.capture(ring);
     }
 
-    /// Each line walks the entries newer than its own generation in the captured view
-    /// and notes the watched Sessions; a view that no longer covers a line's generation
-    /// owes it a resync. Runs on intake, without the ring's lock.
     pub fn onWake(self: *Pool) void {
         const view = self.view orelse return;
         for (self.slots) |maybe| {
@@ -119,8 +95,6 @@ pub const Pool = struct {
         }
     }
 
-    /// Stops every line with `why`. Each then closes once its `failed` frame has drained,
-    /// or when its grace period ends.
     pub fn failAll(self: *Pool, why: line.Failure, now_ms: u64) void {
         for (self.slots) |maybe| {
             const slot = maybe orelse continue;
@@ -128,8 +102,6 @@ pub const Pool = struct {
         }
     }
 
-    /// Queues what each line owes and fills `polls` with one entry per open line, in
-    /// slot order. `service` takes the revents for exactly these entries.
     pub fn appendPolls(self: *Pool, allocator: std.mem.Allocator, polls: *std.ArrayList(std.c.pollfd), now_ms: u64) !void {
         for (self.slots) |maybe| {
             const slot = maybe orelse continue;
@@ -141,8 +113,6 @@ pub const Pool = struct {
         }
     }
 
-    /// Acts on the revents of the entries `appendPolls` made, then closes lines that are
-    /// finished, failed, or expired.
     pub fn service(self: *Pool, polls: []const std.c.pollfd, now_ms: u64) void {
         var index: usize = 0;
         for (&self.slots) |*maybe| {
@@ -159,8 +129,6 @@ pub const Pool = struct {
                     continue;
                 }
             }
-            // Pump and write in the same pass as the input that caused the owed frames, so
-            // intake does not sleep on them. A socket that is full just writes nothing.
             slot.line.pump(now_ms);
             if (!writePending(slot)) {
                 self.close(maybe);
@@ -170,7 +138,6 @@ pub const Pool = struct {
         }
     }
 
-    /// Closes lines whose grace period has ended, without waiting for poll.
     pub fn reap(self: *Pool, now_ms: u64) void {
         for (&self.slots) |*maybe| {
             const slot = maybe.* orelse continue;
@@ -178,7 +145,6 @@ pub const Pool = struct {
         }
     }
 
-    /// The earliest time a line needs intake to wake, or null when only the socket can.
     pub fn deadline(self: *const Pool) ?u64 {
         var earliest: ?u64 = null;
         for (self.slots) |maybe| {
@@ -195,7 +161,6 @@ pub const Pool = struct {
         }
     }
 
-    /// Closes every line and frees the walk view.
     pub fn deinit(self: *Pool) void {
         self.closeAll();
         if (self.view) |view| self.allocator.?.destroy(view);
@@ -216,7 +181,6 @@ pub const Pool = struct {
     }
 };
 
-/// Reads app bytes into the line. False when the line must close.
 fn readApp(slot: Pool.Slot) bool {
     const room = slot.line.inputRoom();
     if (room.len == 0) return false;
@@ -230,7 +194,6 @@ fn readApp(slot: Pool.Slot) bool {
     return true;
 }
 
-/// Writes what the line has pending. False when the socket failed.
 fn writePending(slot: Pool.Slot) bool {
     const pending = slot.line.pending();
     if (pending.len == 0) return true;
@@ -243,8 +206,6 @@ fn writePending(slot: Pool.Slot) bool {
     return true;
 }
 
-// Socket tests. The frame grammar, coalescing and the ping and resync rules are owned by line.zig.
-
 fn socketPair() ![2]std.posix.fd_t {
     var fds: [2]std.posix.fd_t = undefined;
     if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds) != 0) return error.SocketPairFailed;
@@ -256,8 +217,6 @@ fn socketPair() ![2]std.posix.fd_t {
     return fds;
 }
 
-/// One intake pass at a given time: queue, poll with zero timeout, service, reap.
-/// Socket writes on a local pair are synchronous, so the peer sees bytes at once.
 fn step(pool: *Pool, polls: *std.ArrayList(std.c.pollfd), now_ms: u64) !void {
     polls.clearRetainingCapacity();
     try pool.appendPolls(std.testing.allocator, polls, now_ms);
@@ -267,7 +226,6 @@ fn step(pool: *Pool, polls: *std.ArrayList(std.c.pollfd), now_ms: u64) !void {
     pool.reap(now_ms);
 }
 
-/// Reads whatever the peer has queued. Zero means nothing, or end of stream.
 fn readAvailable(fd: std.posix.fd_t, out: []u8) usize {
     var used: usize = 0;
     while (used < out.len) {
@@ -297,20 +255,17 @@ fn expectOneFrame(fd: std.posix.fd_t, payload: []const u8) !void {
     try std.testing.expectEqualStrings(payload, bytes[4..count]);
 }
 
-/// Opens a line and admits it at the ring's newest generation, as intake does under the lock.
 fn openLine(pool: *Pool, ring: *const change_ring.Ring, fd: std.posix.fd_t, leftover: []const u8, now_ms: u64) !void {
     const index = try pool.open(std.testing.allocator, @splat(0xab), fd, leftover, now_ms);
     pool.admit(index, ring.newest);
 }
 
-/// Records a commit in the ring. The waker's nudge is the Host and Store tests' concern.
 fn record(ring: *change_ring.Ring, generation: u64, session: []const u8) void {
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = session[0..6].*, .workspace = 1 });
     ring.record(generation, &touched);
 }
 
-/// What intake does after a wake: copy the ring under its lock, then walk the copy.
 fn wakeIntake(pool: *Pool, ring: *const change_ring.Ring) void {
     pool.rearm();
     pool.capture(ring);
@@ -338,24 +293,20 @@ test "an upgrade answers 101 and hello, and a watched change nudges only that li
     const reply_length = readAvailable(pair[1], &reply);
     try std.testing.expect(std.mem.startsWith(u8, reply[0..reply_length], "HTTP/1.1 101 Switching Protocols"));
 
-    // The waker writes one byte per arming, and only until intake re-arms it.
     pool.waker.notify();
     pool.waker.notify();
     try std.testing.expectEqual(@as(usize, 1), wakeBytes(wake[0]));
     pool.rearm();
 
-    // The watch catch-up nudges the watched Session once, before any commit.
     try sendFrame(pair[1], "{\"type\":\"watch\",\"sessions\":[\"k7m2qx\"]}");
     try step(&pool, &polls, 0);
     try expectOneFrame(pair[1], "{\"type\":\"changed\",\"session\":\"k7m2qx\"}");
 
-    // An unwatched commit nudges nothing.
     record(&ring, 1, "a00000");
     wakeIntake(&pool, &ring);
     try step(&pool, &polls, 0);
     try std.testing.expectEqual(@as(usize, 0), readAvailable(pair[1], &reply));
 
-    // Two watched commits coalesce into one changed frame.
     record(&ring, 2, "k7m2qx");
     record(&ring, 3, "k7m2qx");
     wakeIntake(&pool, &ring);

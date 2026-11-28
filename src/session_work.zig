@@ -22,7 +22,6 @@ pub const Kind = enum {
     failed,
     stopped,
 
-    /// The status mark a work state shows in the overview and the work line.
     pub fn sign(self: Kind) marks.Mark {
         return switch (self) {
             .idle => .waiting,
@@ -35,7 +34,6 @@ pub const Kind = enum {
         };
     }
 
-    /// Whether a work state counts as answered: the agent has handed back a result the user can read.
     pub fn answered(self: Kind) bool {
         return switch (self) {
             .idle, .pending, .working, .retrying, .stopping, .failed, .stopped => false,
@@ -171,10 +169,8 @@ pub const Attention = struct {
     step: u64,
 };
 
-/// Matches the client classification at base 3e389620a3a6b83e314e02657c9e6a95e67488e8.
 pub fn attention(work: Work) ?Attention {
     const turn = work.turn orelse 0;
-    // A state that asks for a decision is exactly the needs-you standing; `standing` is its one spelling.
     if (standing(work.state, work.actions.decide != null) == .needs_you) return .{ .kind = .approval, .turn = turn, .step = work.first_action orelse 0 };
     return switch (work.state) {
         .failed => .{ .kind = .failed, .turn = turn, .step = std.math.maxInt(u64) },
@@ -183,16 +179,11 @@ pub fn attention(work: Work) ?Attention {
     };
 }
 
-/// What a Session's work asks of the person; a failed Turn is its own standing, not a kind of done.
 pub const Standing = enum {
-    /// A decision awaits the person: an approval, a Bash proposal with approvals pending, or any state with a decision served.
     needs_you,
-    /// Thinking, retrying, stopping, or running a command that waits on nobody.
     working,
-    /// Waiting for a model slot, or a retry that has fallen due.
     queued,
     failed,
-    /// Idle, finished or stopped: nothing is running and nothing is asked.
     done,
 
     pub fn needsPerson(self: Standing) bool {
@@ -200,8 +191,6 @@ pub const Standing = enum {
     }
 };
 
-/// What a Session's work asks of the person: its state, and whether a decision is waiting on it (`decidable`, the served
-/// `actions.decide`). A waiting decision always asks, whatever the state: a promoted background Action can outlive its Turn.
 pub fn standing(state: WorkState, decidable: bool) Standing {
     if (decidable) return .needs_you;
     return switch (state) {
@@ -671,8 +660,6 @@ test "Session approval target belongs to Session inputs through continuation ter
 }
 
 test "SUI-182 attention and standing follow the work state and its served decision across every state kind and optional ID" {
-    // Expectations transcribed from attention.Attention.of and overview_view.orderClass
-    // at 3e389620a3a6b83e314e02657c9e6a95e67488e8, with no viewer open stop.
     const Case = struct { state: WorkState, attention_kind: ?@FieldType(Attention, "kind"), standing: Standing };
     const cases = [_]Case{
         .{ .state = .{ .idle = .{ .since = 1 } }, .attention_kind = null, .standing = .done },
@@ -696,7 +683,6 @@ test "SUI-182 attention and standing follow the work state and its served decisi
             .first_action = if (mask & 4 != 0) 41 else null,
             .actions = .{ .decide = if (decidable) 41 else null },
         };
-        // A waiting decision asks the person in every state; otherwise the state decides.
         try std.testing.expectEqual(if (decidable) Standing.needs_you else case.standing, standing(work.state, decidable));
         const got = attention(work);
         const kind_wanted: ?@FieldType(Attention, "kind") = if (decidable) .approval else case.attention_kind;
@@ -742,7 +728,6 @@ test "actions derive from work inputs" {
                 if (mask & 16 != 0) t.interruptible = false;
                 t.stop_remaining = mask & 32 != 0;
             }
-            // first_action requires a latest Turn, even when it refers to an older Action.
             if (turn == null and decision != null) continue;
             const work = try derive(.{ .now_ms = 0, .created_at = 1, .latest = turn, .oldest_pending = queued, .owed_since = owed, .first_action = decision });
             try std.testing.expectEqual((index >= 1 and index <= 3 and mask & 8 == 0) or queued != null or owed != null or (turn != null and mask & 32 != 0), work.actions.stop);

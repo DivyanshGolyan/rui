@@ -84,7 +84,6 @@ pub fn percentDecode(text: []const u8, out: []u8, plus: Plus) ?[]u8 {
         var byte = text[index];
         if (byte == '%') {
             if (index + 3 > text.len) return null;
-            // Digit by digit: a number parser would also take a sign.
             const high = std.fmt.charToDigit(text[index + 1], 16) catch return null;
             const low = std.fmt.charToDigit(text[index + 2], 16) catch return null;
             byte = high * 16 + low;

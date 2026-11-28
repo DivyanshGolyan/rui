@@ -13,9 +13,6 @@ pub fn valid(value: []const u8) bool {
     return true;
 }
 
-/// Returns the Session ID of a canonical `rui-session:` destination. This checks
-/// form only; whether that Session exists in the current Store is decided when
-/// the link is followed.
 pub fn fromLink(uri: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, uri, link_prefix)) return null;
     const id = uri[link_prefix.len..];

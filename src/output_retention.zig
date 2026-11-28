@@ -191,9 +191,6 @@ pub const Queue = struct {
     }
 };
 
-/// Optional full output. The caller opens this only once output must be retained.
-/// Until publication the reserved entry cannot be evicted, and this object owns
-/// the live charge. The caller must serialize operations on each Spill.
 pub const Spill = struct {
     queue: *Queue,
     token: Token,
@@ -205,9 +202,6 @@ pub const Spill = struct {
     const Phase = enum { writing, closed, yielded, published };
     const Transition = enum { close, keep, yield };
 
-    /// The one decision table for a spill's state. A pair not listed stays put:
-    /// a closed spill does not close again, and a yielded or published spill
-    /// takes no further transition.
     fn next(state: Phase, transition: Transition) Phase {
         return switch (state) {
             .writing => switch (transition) {
@@ -224,7 +218,6 @@ pub const Spill = struct {
         };
     }
 
-    /// Store the next state, running the effect that state needs first.
     fn advance(self: *Spill, transition: Transition) void {
         const next_state = next(self.state, transition);
         if (next_state == self.state) return;
@@ -250,8 +243,6 @@ pub const Spill = struct {
         return .{ .queue = queue, .token = token, .file = file };
     }
 
-    /// Adopt a closed capture file and its existing scratch charge. On failure,
-    /// the caller retains ownership of both; no descriptor is transferred.
     pub fn adopt(queue: *Queue, output_name: []const u8, charged: u64) ?Spill {
         const tokens = (queue.reserveEntries(1, .{output_name}, .{0}) catch return null) orelse return null;
         return .{ .queue = queue, .token = tokens[0], .file = null, .charged = charged, .state = .closed };
@@ -272,8 +263,6 @@ pub const Spill = struct {
             _ = self.yield();
             return;
         }
-        // A failed write may have persisted an unknown portion of its input.
-        // Keep the entire submitted charge until removal is confirmed.
         self.charged += amount;
         var offset: usize = 0;
         while (offset < bytes.len) {
@@ -289,8 +278,6 @@ pub const Spill = struct {
         }
     }
 
-    /// Remove optional output to give required capture first claim on its budget.
-    /// Failed removals transfer the charge to a retryable queue entry.
     pub fn yield(self: *Spill) u64 {
         if (next(self.state, .yield) == self.state) return 0;
         if (self.file) |file| file.close(self.queue.io);
@@ -341,14 +328,11 @@ pub const Spill = struct {
         return self.state != .yielded;
     }
 
-    /// Valid while the spill is alive and has not been published or released.
     pub fn name(self: *const Spill) []const u8 {
         std.debug.assert(self.state == .writing or self.state == .closed);
         return self.queue.entries[self.token.index].name.slice();
     }
 
-    /// Hand the live charge to the reserved queue entry; the spill's state is
-    /// set by `advance` once this returns.
     fn publishEntry(self: *Spill) void {
         const queue = self.queue;
         queue.mutex.lockUncancelable(queue.io);
@@ -366,7 +350,6 @@ fn adoptForTest(queue: *Queue, name: []const u8, charged: u64) !void {
     spill.keep();
 }
 
-/// Drive a fresh spill into `from` through the public API only.
 fn spillInPhase(queue: *Queue, from: Spill.Phase) !Spill {
     var spill = Spill.open(queue, "spill") orelse return error.TestUnexpectedResult;
     spill.write("ab");
@@ -382,10 +365,6 @@ fn spillInPhase(queue: *Queue, from: Spill.Phase) !Spill {
     return spill;
 }
 
-/// Apply one transition through the public API, then check the phase it left
-/// by what the API shows: liveness, whether writes land, the queue's occupancy,
-/// and whether a new spill can take the single entry (a reserved entry refuses
-/// it, a retained entry is evicted for it, a free entry gives it up directly).
 fn expectSpillTransition(from: Spill.Phase, transition: Spill.Transition, want: Spill.Phase) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -431,7 +410,6 @@ fn expectSpillTransition(from: Spill.Phase, transition: Spill.Transition, want: 
     try expectHere(@src(), queue.occupied() == 0);
 }
 
-/// Names the source line of a failed check; the test runner reports only the test name.
 fn expectHere(source: std.builtin.SourceLocation, condition: bool) !void {
     if (!condition) {
         std.debug.print("EXR-107 assertion at {s}:{d}\n", .{ source.file, source.line });

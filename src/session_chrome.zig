@@ -15,9 +15,6 @@ pub const FooterInput = @import("app_input.zig").FooterInput;
 pub const FooterDecision = @import("app_input.zig").FooterDecision;
 pub const footerInput = @import("app_input.zig").footerInput;
 
-/// Only the not-yet-applied open effect belongs to the chat's core.
-/// Focus belongs to app_input.State; only a visible choice
-/// is modal. Read completion itself never goes through this transition.
 pub const Footer = struct {
     pending: ?FooterField = null,
 
@@ -131,9 +128,8 @@ pub fn Notice(comptime capacity: usize) type {
     };
 }
 
-/// What the footer draws for `say`: its sign for attention, then its words flattened to one line and escaped.
 pub fn noticeLine(arena: std.mem.Allocator, say: Say) std.mem.Allocator.Error![]const u8 {
-    std.debug.assert(!std.mem.startsWith(u8, say.words, "!")); // the sign is written here, from the tone
+    std.debug.assert(!std.mem.startsWith(u8, say.words, "!"));
     const sign = say.sign();
     const capacity = std.math.add(usize, sign.len, std.math.mul(usize, say.words.len, TerminalText.max_bytes_per_byte) catch return error.OutOfMemory) catch return error.OutOfMemory;
     var out: std.Io.Writer = .fixed(try arena.alloc(u8, capacity));
@@ -190,8 +186,6 @@ test "SUI-174 the facts row's room holds the widest row with the longest archive
     }
 }
 
-/// The footer's facts row: model, effort and context or folder, then the archive `badge`. The chat's name
-/// is never part of it; the Session list and the terminal title carry the name.
 pub fn factsRow(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?[]const u8, width: usize, method: Method) []const u8 {
     return factsSpans(buffer, facts, badge, width, method).text;
 }
@@ -299,7 +293,6 @@ pub const Tone = enum { quiet, attention };
 
 pub const Bar = struct {
     notice: ?Say = null,
-    /// What the status row says; its sign, if any, is drawn with its words.
     left: Say = .quiet(""),
     tone: Tone = .quiet,
     stop: bool = false,

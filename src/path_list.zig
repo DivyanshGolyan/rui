@@ -18,10 +18,6 @@ fn contains(list: []const u8, segment: []const u8) bool {
     return false;
 }
 
-/// path_helper's order for the files in `/etc/paths.d`: two names that both
-/// start with a number (as C's strtol reads one) sort by that number, then
-/// by the rest; any other pair sorts bytewise, as strcoll does in the C
-/// locale path_helper runs in.
 pub fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
     if (numberPrefix(a)) |left| if (numberPrefix(b)) |right| {
         if (left.value != right.value) return left.value < right.value;
@@ -32,8 +28,6 @@ pub fn nameLessThan(_: void, a: []const u8, b: []const u8) bool {
 
 const Prefix = struct { value: i64, rest: []const u8 };
 
-/// strtol(name, &end, 10): leading C whitespace, an optional sign, then
-/// decimal digits, saturating at the i64 bounds. Null without a digit.
 fn numberPrefix(name: []const u8) ?Prefix {
     var index: usize = 0;
     while (index < name.len and std.mem.indexOfScalar(u8, " \t\n\x0b\x0c\r", name[index]) != null) index += 1;
@@ -75,6 +69,6 @@ test "names sort by numeric prefix when both have one, else bytewise" {
     std.mem.sort([]const u8, &names, {}, nameLessThan);
     const expected = [_][]const u8{ "-1x", "2-a", "2-early", "10-late", "99999999999999999999", "Zed", "homebrew", "x10" };
     for (expected, names) |want, got| try std.testing.expectEqualStrings(want, got);
-    try std.testing.expect(nameLessThan({}, " 3y", "10")); // strtol skips leading spaces.
+    try std.testing.expect(nameLessThan({}, " 3y", "10"));
     try std.testing.expect(!nameLessThan({}, "10", "9"));
 }

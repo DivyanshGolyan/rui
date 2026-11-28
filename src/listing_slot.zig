@@ -1,9 +1,6 @@
 const std = @import("std");
 const connection = @import("connection.zig");
 
-/// One independent model-listing fetch. Slot 0 is the models.dev catalog; every other slot belongs to the
-/// connection at that position of the Host's served table (`slot = 1 + index`), so a listing is keyed by
-/// the connection it lists and never by a provider kind.
 pub const ListingSlot = enum(u8) {
     catalog = 0,
     _,
@@ -20,13 +17,11 @@ pub const ListingSlot = enum(u8) {
         return @fromBackingInt(@intCast(1 + index));
     }
 
-    /// The served-table position this slot lists, null for the catalog.
     pub fn connectionIndex(self: ListingSlot) ?usize {
         return if (self == .catalog) null else @backingInt(self) - 1;
     }
 };
 
-/// A value per listing slot.
 pub fn ListingArray(comptime T: type) type {
     return struct {
         values: [ListingSlot.count]T,

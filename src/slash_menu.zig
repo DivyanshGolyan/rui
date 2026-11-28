@@ -16,8 +16,6 @@ pub const Source = union(enum) {
 };
 pub const How = union(enum) { enter, pick: Pick };
 
-/// A synchronous acceptance decision. Consume it with the same Source before
-/// changing that source. It carries no text borrowed from preview scratch.
 pub const Accepted = struct { pick: Pick };
 
 pub const Menu = struct {
@@ -42,8 +40,6 @@ pub const Menu = struct {
         self.drawn_pick = if (shown.seen == .drawn) pick else null;
     }
 
-    /// Enter and navigation follow the current draft, retaining the previous
-    /// frame's visibility. A source change hides new rows until they are drawn.
     pub fn current(self: *Menu, source: Source) ?*commands.Shown {
         const next = build(&self.rows, self.shown, source) orelse return null;
         self.shown = next;
@@ -71,8 +67,6 @@ pub const Menu = struct {
         }
     }
 
-    /// Preview without changing the shown list, its strings, or drawn authority.
-    /// Skill row text is temporary here, so only the selected identity escapes.
     pub fn accepting(self: *const Menu, source: Source, how: How) ?Accepted {
         var rows: skills.Rows = .{};
         const next = build(&rows, self.shown, source) orelse return null;
@@ -88,8 +82,6 @@ pub const Menu = struct {
         return .{ .pick = pick };
     }
 
-    /// Materialize the accepted list in the owner's stable row storage, before
-    /// the shell applies editor/command effects that can invalidate the Source.
     pub fn accept(self: *Menu, source: Source, taken: Accepted) *commands.Shown {
         self.shown = build(&self.rows, self.shown, source).?;
         const shown = &self.shown.?;
@@ -115,9 +107,6 @@ fn build(rows: *skills.Rows, previous: ?commands.Shown, source: Source) ?command
     };
 }
 
-// Expectations below come from the base Shown/skill_completion lifecycle
-// tests and SessionFrontend acceptance tests. The runtime sequence table also
-// uses the independent base-5039d9d5 HeldFrontend capture documented below.
 const MenuTest = struct {
     const Start = enum { none, hidden, drawn, closed };
     const entries = [_]@import("skill_suggestions.zig").Entry{
@@ -132,7 +121,6 @@ const MenuTest = struct {
 
     fn init(self: *MenuTest, start: Start) void {
         self.* = .{};
-        // Define even unused text so the purity check can compare the whole bank.
         @memset(std.mem.asBytes(&self.menu.rows), 0);
         self.load(&entries);
         self.source = self.draft("use /re and /re", "use /re".len, 7);
@@ -196,8 +184,6 @@ test "slash_menu sequence domain crosses every starting visibility with menu eve
         reset,
     };
     const Case = struct { event: Event, accepted: [4]?usize };
-    // Columns are none, hidden, drawn, closed. Edits inherit drawn eligibility
-    // only from a drawn list; replacing its source never does.
     const cases = [_]Case{
         .{ .event = .frame_fits, .accepted = .{ 0, 0, 0, null } },
         .{ .event = .frame_hidden, .accepted = .{ null, null, null, null } },
@@ -275,7 +261,6 @@ test "slash_menu Enter follows edits and pending arrows while Tab keeps the last
         var held: MenuTest = undefined;
         held.init(.drawn);
         const drawn = held.menu.drawn_pick.?;
-        // Palette wheel and keyboard navigation have the same selection effect.
         if (wheel) held.menu.shown.?.move(true) else held.menu.current(held.source).?.move(true);
         const enter = held.menu.accepting(held.source, .enter).?;
         const tab = held.menu.accepting(held.source, .{ .pick = drawn }).?;
@@ -284,8 +269,6 @@ test "slash_menu Enter follows edits and pending arrows while Tab keeps the last
         try std.testing.expectEqual(drawn, held.menu.drawn_pick.?);
         const selected = held.menu.accept(held.source, enter);
         try std.testing.expectEqualStrings("/review", selected.list.entries[selected.highlight].shown);
-        // An edit before repaint resets Enter to the new list's first row and
-        // invalidates the previous drawing's revision for Tab and clicks.
         held.source = held.draft("use /rev and /re", "use /rev".len, 8);
         try std.testing.expect(held.menu.accepting(held.source, .{ .pick = drawn }) == null);
         const edited = held.menu.accepting(held.source, .enter).?;
@@ -324,8 +307,6 @@ test "slash_menu acceptance is pure and materializes an edited winner absent fro
         try std.testing.expectEqualStrings(before.list.typed, after.list.typed);
         for (before.list.shown(), after.list.shown()) |old, current| try std.testing.expectEqualDeep(old, current);
     }
-    // Only a scalar token escaped accepting's temporary stack; accept builds
-    // /review, which did not have a row in the previous drawing, in Menu.rows.
     const accepted = held.menu.accept(held.source, decision.?);
     const entry = accepted.list.entries[accepted.highlight];
     try std.testing.expectEqualStrings("/review", entry.shown);
@@ -572,8 +553,6 @@ test "slash_menu exact first ranking and name and description match spans surviv
 }
 
 test "slash_menu every caret and skill preview preserves rows whenever drawn authority survives" {
-    // Migrates the base skill_completion all-caret lifecycle property through
-    // Menu: equal drawn authority must describe the same rows and replacement.
     const Preview = enum { absent, pending, failed, held };
     const drafts = [_][]const u8{
         "/setup --permission-mode b", "/setup ",         "/copy c", "/effort hi", "/re",
@@ -604,8 +583,6 @@ test "slash_menu every caret and skill preview preserves rows whenever drawn aut
                     errdefer std.debug.print("slash_menu caret preview={s} draft={s} from={d} to={d}\n", .{ @tagName(preview), draft, from, to });
                     held.source.draft.caret = to;
                     const token = held.menu.accepting(held.source, .enter) orelse continue;
-                    // Build the other view in separate stable storage: the
-                    // original row strings remain intact for the comparison.
                     var other: Menu = .{};
                     const after = other.frame(held.source).?;
                     after.highlight = token.pick.index;
@@ -648,10 +625,6 @@ test "slash_menu current no match retains lifecycle until frame replaces or clea
 }
 
 test "slash_menu runtime baseline sequences preserve exact first rows and drawn versus current picks" {
-    // Captured by the independent HeldFrontend fixture on base 5039d9d5:
-    // /tmp/slash-baseline.log, ORACLE {none,hidden,drawn,closed}/{event}.
-    // The menu's null decision corresponds to the fixture's ordinary Enter
-    // submission or Tab footer navigation; those effects stay integration tests.
     const Event = enum {
         enter,
         tab,

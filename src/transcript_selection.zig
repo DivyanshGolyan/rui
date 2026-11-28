@@ -29,7 +29,6 @@ pub const Range = struct {
 
 pub const Row = RowFor(Document);
 
-// Selection composes with an existing reverse-video band in either theme.
 pub fn highlight(cells: []vaxis.Cell, columns: []const bool) void {
     std.debug.assert(cells.len == columns.len);
     for (cells, columns) |*cell, selected| if (selected) {
@@ -173,8 +172,6 @@ pub const PeerHover = struct {
     }
 
     fn hit(document: anytype, cell: vaxis.Cell) ?[*]const u8 {
-        // Word wrapping paints spaces without a source offset. They are part of
-        // the underline, while the pointer and click still use source-backed cells.
         const occurrence = cellOccurrence(cell) orelse return null;
         return if (document.cellOffset(cell) != null) occurrence else null;
     }

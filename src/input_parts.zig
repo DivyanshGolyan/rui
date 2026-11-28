@@ -2,8 +2,6 @@ const std = @import("std");
 const Bounded = @import("bounded.zig").Bounded;
 const media = @import("input_media.zig");
 
-/// The stored representation of a Content value. The domain is part of the
-/// identity, so a manifest cannot be read as ordinary content bytes.
 pub const Form = enum(u8) {
     bytes = 0,
     parts = 1,
@@ -86,8 +84,6 @@ pub const Manifest = struct {
     pub const max_entry_bytes = 1 + 8 + 32 + 1 + 8 + 8 + 1 + 8 + max_name_bytes;
     pub const trailer_bytes = 8;
 
-    /// Incrementally decodes entries, keeping only a split entry in memory.
-    /// The caller supplies the final eight-byte count separately to finish.
     pub const Decoder = struct {
         remaining: u64,
         count: u32 = 0,
@@ -182,8 +178,6 @@ pub const Manifest = struct {
     };
 };
 
-/// The entry is the single byte representation used for both stored manifests
-/// and ordered-input digests. The caller owns the bounded output buffer.
 fn encodeEntry(part: *const Identity, out: *[Manifest.max_entry_bytes]u8) []const u8 {
     var pos: usize = 0;
     out[pos] = switch (part.kind) {

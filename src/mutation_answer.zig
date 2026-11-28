@@ -151,7 +151,6 @@ pub const Answer = struct {
         conflict,
     },
     replayed: bool,
-    /// The settings a `missing_settings` rejection named.
     missing: ?@import("required_settings.zig").Missing = null,
 
     pub const Input = union(enum) {
@@ -172,8 +171,6 @@ pub fn decode(comptime protocol: type, comptime command_reply: type, allocator: 
     @setEvalBranchQuota(200_000);
     const universe = comptime command_spec.mutationDecoderShapes(protocol).values;
     {
-        // Invocation diagnostics carry no command authority. Keep their existing
-        // permissive diagnostic vocabulary; the validator owns HTTP certainty.
         const e = protocol.error_reply;
         const shape = .{ e[0], protocol.Hole{ .string = 32 }, e[2], e[3], e[4] };
         if (command_reply.Decoder(shape, universe).parse(allocator, body)) |wire| {
@@ -209,8 +206,6 @@ pub fn decode(comptime protocol: type, comptime command_reply: type, allocator: 
                         const wants_creation = if (comptime kind == .configure) session.len == 0 else target.message.creates_session;
                         if (@hasField(@TypeOf(partial.value.answer), "configuration") != wants_creation) break :candidate;
                     }
-                    // A shape for another outcome must not claim the request
-                    // binding; only its own status can authorize that check.
                     if (partial.has(".answer.status") and !partial.value.answer.status.eql(if (accepted) "accepted" else if (conflict) "conflict" else "rejected")) break :candidate;
                     try bind(kind, accepted, partial, session, target, resolved_session);
                     if (partial.deferred_error) |err| {
@@ -225,8 +220,6 @@ pub fn decode(comptime protocol: type, comptime command_reply: type, allocator: 
     return error.InvalidResponse;
 }
 
-// These compatibility rules retain the base reader's semantic boundaries:
-// refusal prose is diagnostic, and Message execution may carry a reason.
 fn DecodePolicy(comptime kind: CommandKind) type {
     return struct {
         pub fn ignored(comptime path: []const u8) bool {
@@ -795,7 +788,6 @@ test "ADM-23 Message mutation replies bind capture identity and accepted parts o
     }
 }
 
-// Design finding F2: ADM-19 now names this existing decoder owner.
 test "ADM-19 a reply confirms only the captured command" {
     const current = @import("protocol.zig").wire_version;
     const protocol = @import("protocol.zig");
@@ -818,8 +810,6 @@ test "ADM-19 a reply confirms only the captured command" {
         const answer = try decodeForTest(protocol, reply, 200, body, "k7m2qx", case.target).answer;
         try std.testing.expectEqualStrings(@tagName(case.target), @tagName(answer.result.accepted));
         try std.testing.expectError(error.RequestBindingMismatch, decodeForTest(protocol, reply, 200, body, "rhvzwc", case.target).answer);
-        // The direct mutation reply has no key field; ADM-24 through ADM-26
-        // own capture and replay identity for both explicit and generated keys.
         for (cases) |other| {
             if (std.meta.activeTag(other.target) == std.meta.activeTag(case.target)) continue;
             if (decodeForTest(protocol, reply, 200, body, "k7m2qx", other.target).answer) |_| {
