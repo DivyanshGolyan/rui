@@ -222,7 +222,7 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
 
 
 def settings_dialog_open(frame):
-    return any(re.search(r"Settings +esc\b", row) for row in frame.split("\n"))
+    return any(dialog_content(row).split() == ["Settings", "esc"] for row in frame.split("\n"))
 
 
 def overview_title(frame):
@@ -310,7 +310,7 @@ def chat_info_frame(master, timeout=15):
 
 def app_settings_open(master):
     overview_frame(master, lambda screen: "Settings" in screen, b"\x1b[F")
-    return panel_frame(master, lambda screen: any(dialog_content(row).split() == ["Settings", "esc"] for row in screen.split("\n")), b"\r")
+    return panel_frame(master, settings_dialog_open, b"\r")
 
 
 

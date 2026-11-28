@@ -259,6 +259,9 @@ class TerminalProcessTest(unittest.TestCase):
                           + "\n" + " " * 20 + "┆  Settings" + gap + "esc ┆"
                           + "\n     Settings            26 MB")
                 self.assertFalse(overview_title(dialog))
+        for text in ("   Settings esc regression", " Settings esc extra", " Model esc"):
+            with self.subTest(chat=text):
+                self.assertTrue(overview_title(closed + "\n" + text))
 
     def test_app_settings_open_recognizes_only_the_settings_pane_footer(self):
         from human_cli_fixture import app_settings_open
