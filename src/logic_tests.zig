@@ -527,7 +527,7 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
             merge_allocations = @max(merge_allocations, counting.count);
             try std.testing.expectEqual(@as(usize, total), state.rows.items.len);
 
-            _ = try overview_view.step(&state, .{ .resized = .{ .width = 200, .height = 60 } });
+            _ = try overview_view.step(&state, .{ .layout = .{ .size = .{ .width = 200, .height = 60 } } });
             counting.count = 0;
             const render_start = nanosecondsNow();
             var frame: std.heap.ArenaAllocator = .init(counting.allocator());

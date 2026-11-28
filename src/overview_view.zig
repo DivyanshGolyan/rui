@@ -399,7 +399,7 @@ pub const Event = union(enum) {
     pointer: Pointer,
     viewport: Viewport,
 
-    resized: Size,
+    layout: Laid,
     launch_start: LaunchIntent,
     launch_size: struct { size: Size, wide: bool },
     launch_poll,
@@ -431,6 +431,7 @@ pub const Event = union(enum) {
     models: ModelsRead,
 
     defaults_saved: ?Default,
+    signed_in: SignedIn,
 
     start_upgrade,
 
@@ -588,6 +589,35 @@ pub fn unknownConfigureKeys(state: *const State, reference: Reference, out_keys:
         count += 1;
     }
     return count;
+}
+
+/// The newest request of `kind` made for `reference`, or null when none was.
+pub fn requestStatus(state: *const State, kind: RequestKind, reference: Reference) ?RequestStatus {
+    var at = state.request_count;
+    while (at > 0) {
+        at -= 1;
+        const request = &state.requests[at];
+        if (request.kind != kind) continue;
+        if (request.session) |made_for| if (std.mem.eql(u8, &made_for, &reference)) return request.status;
+    }
+    return null;
+}
+
+pub const ModelsView = struct {
+    menu: ?*const model_picker.Menu,
+    revision: u64,
+    ready: bool,
+    limited: connection_names.NameSet,
+};
+
+/// What the model picker may show: the menu once it was read or holds entries, whether it is ready, and the Host's limited providers.
+pub fn models(state: *const State) ModelsView {
+    return .{
+        .menu = if (state.menu_read == .read or state.menu.entries.len > 0) &state.menu else null,
+        .revision = state.menu_revision,
+        .ready = state.modelsReady(),
+        .limited = if (state.host) |host| host.limited else .{},
+    };
 }
 
 pub fn latestUnknownConfigure(state: *const State, reference: Reference) ?@import("configure_outcome.zig").Original {
@@ -750,6 +780,10 @@ pub const Binding = struct {
 
 pub const Size = struct { width: u16 = 0, height: u16 = 0 };
 
+pub const Laid = struct { size: Size, sidebar_rule: ?u16 = null, host_line: bool = false };
+
+pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
+
 pub const IntentAdmission = enum { admitted, refused };
 
 pub const Effects = struct {
@@ -791,11 +825,14 @@ const StopBaseline = struct {
     work: session_work.Work,
 };
 
+pub const RequestKind = enum { create, stop, archive, unarchive, pin, unpin, send, configure };
+pub const RequestStatus = enum { pending, done, failed, unknown };
+
 pub const Request = struct {
-    kind: enum { create, stop, archive, unarchive, pin, unpin, send, configure },
+    kind: RequestKind,
 
     session: ?Reference = null,
-    status: enum { pending, done, failed, unknown } = .pending,
+    status: RequestStatus = .pending,
     stop_baseline: ?StopBaseline = null,
     stop_overlay: bool = true,
 
@@ -1581,7 +1618,7 @@ pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
 
 fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
     switch (event) {
-        .tick, .list, .host, .memory, .observed, .first_line, .resized, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_presence => {},
+        .tick, .list, .host, .memory, .observed, .first_line, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_presence => {},
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
@@ -1807,7 +1844,11 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.left = true;
             state.releaseModels();
         },
-        .resized => |size| state.size = size,
+        .layout => |frame| {
+            state.size = frame.size;
+            state.sidebar_rule = frame.sidebar_rule;
+            state.host_line = frame.host_line;
+        },
         .presentation_start => |now_ms| state.presentation = .{ .holding = now_ms +| 150 },
         .presentation_presented => if (state.presentation == .released) {
             state.presentation = .done;
@@ -1894,6 +1935,12 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .models => |read| readModels(state, read),
         .defaults_saved => |saved| {
             if (saved) |binding| state.default = binding;
+        },
+        .signed_in => |signed| {
+            if (signed.binding) |binding| state.default = binding;
+            state.login_at = signed.at_s;
+            state.next_list_ms = 0;
+            if (signed.default_failed) state.say(.failure, "Sign-in saved; couldn't save default", .{});
         },
         .available_upgrade => |available| state.upgrade.available = available,
         .start_upgrade => startUpgrade(state),
@@ -4213,7 +4260,7 @@ const Frame = struct {
     list: []const []const Segment,
     caps: Caps,
     fn of(state: *State, width: u16, height: u16, caps: Caps, frame: u64) !Frame {
-        try expectEffects(&.{}, try step(state, .{ .resized = .{ .width = width, .height = height } }));
+        try expectEffects(&.{}, try step(state, .{ .layout = .{ .size = .{ .width = width, .height = height } } }));
         var self: Frame = .{ .arena = .init(std.testing.allocator), .lines = &.{}, .list = &.{}, .caps = caps };
         errdefer self.arena.deinit();
         const gpa = self.arena.allocator();
@@ -8285,7 +8332,7 @@ test "archive admission reports only a new ledger request across every surface c
             } else if (full) {
                 try say_text.expect("! Busy; try again shortly.", state.notice.?.said());
             }
-            try std.testing.expectEqual(IntentAdmission.refused, (try step(&state, .{ .resized = .{ .width = 46, .height = 18 } })).intent_admission);
+            try std.testing.expectEqual(IntentAdmission.refused, (try step(&state, .{ .layout = .{ .size = .{ .width = 46, .height = 18 } } })).intent_admission);
         }
     };
     var empty = try opened(&.{});
@@ -8758,7 +8805,7 @@ test "Overview list activation resumes same or opens other chat at wide and narr
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |same| for ([_]Input{ .enter, .{ .action = .open_session } }) |key| {
         var state = try opened(&mixed);
         defer state.deinit();
-        _ = try step(&state, .{ .resized = .{ .width = width, .height = 30 } });
+        _ = try step(&state, .{ .layout = .{ .size = .{ .width = width, .height = 30 } } });
         _ = try step(&state, .{ .conversation = "b2c3d4".* });
         state.selected = .{ .session = if (same) "b2c3d4".* else "g7h8j9".* };
         const effects = try step(&state, .{ .input = .{ .key = key } });
@@ -9026,7 +9073,7 @@ test "Option session navigation opens adjacent projected chats anchored to conve
     for ([_]u16{ 46, 140 }) |width| for ([_]Action{ .previous_session, .next_session }) |action| {
         var state = try opened(&mixed);
         defer state.deinit();
-        _ = try step(&state, .{ .resized = .{ .width = width, .height = 30 } });
+        _ = try step(&state, .{ .layout = .{ .size = .{ .width = width, .height = 30 } } });
         for (0..state.order.items.len) |at| {
             const open = state.rows.items[state.order.items[at]].reference;
             _ = try step(&state, .{ .conversation = open });
@@ -9080,7 +9127,7 @@ test "Option session navigation skips paired New Session Archived and Settings c
     for ([_]u16{ 46, 140 }) |width| for ([_]Action{ .previous_session, .next_session }) |action| for ([_]Selection{ .new_session, .sessions, .archived, .settings }) |control| for ([_]bool{ false, true }) |chat_open| {
         var state = try opened(&mixed);
         defer state.deinit();
-        _ = try step(&state, .{ .resized = .{ .width = width, .height = 30 } });
+        _ = try step(&state, .{ .layout = .{ .size = .{ .width = width, .height = 30 } } });
         const anchor: usize = state.order.items.len / 2;
         if (chat_open) _ = try step(&state, .{ .conversation = state.rows.items[state.order.items[anchor]].reference });
         state.selected = control;
@@ -10698,4 +10745,123 @@ test "SUI-5 stop_intent" {
     try stopCase3();
     try stopCase4();
     try stopCase1();
+}
+
+test "a layout event decides the reserved rows and a later one replaces them whole" {
+    const default_rule = @import("draft_layout.zig").fixedBottom(30, 0, .overview).rule orelse 30;
+    const Case = struct { width: u16, rule: ?u16, host: bool };
+    var state = try opened(&.{});
+    defer state.deinit();
+    const revision = state.presentation_revision;
+    for ([_]Case{
+        .{ .width = 0, .rule = null, .host = false },
+        .{ .width = 80, .rule = null, .host = false },
+        .{ .width = 80, .rule = null, .host = true },
+        .{ .width = 80, .rule = 22, .host = false },
+        .{ .width = 80, .rule = 26, .host = true },
+        .{ .width = 80, .rule = null, .host = false },
+    }) |case| {
+        try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = .{ .width = case.width, .height = 30 }, .sidebar_rule = case.rule, .host_line = case.host } }));
+        const rows = layout(&state);
+        if (case.width == 0) {
+            try std.testing.expectEqual(Layout{}, rows);
+            continue;
+        }
+        try std.testing.expectEqual(case.rule orelse default_rule, rows.settings.start);
+        try std.testing.expectEqual(@as(u16, 30), rows.settings.end);
+        try std.testing.expectEqual(@intFromBool(case.host), rows.host.len());
+    }
+    try std.testing.expectEqual(revision, state.presentation_revision);
+}
+
+test "signing in records the login, schedules a walk and says only a failed default save" {
+    const Case = struct { binding: ?Default, failed: bool, said: ?[]const u8 };
+    const saved = Default.of("codex", "m");
+    for ([_]Case{
+        .{ .binding = saved, .failed = false, .said = null },
+        .{ .binding = saved, .failed = true, .said = "Sign-in saved; couldn't save default" },
+        .{ .binding = null, .failed = false, .said = null },
+        .{ .binding = null, .failed = true, .said = "Sign-in saved; couldn't save default" },
+    }) |case| for ([_]bool{ false, true }) |had_notice| {
+        var state = try opened(&.{});
+        defer state.deinit();
+        try expectEffects(&.{}, try step(&state, .{ .tick = test_now_s * 1000 }));
+        if (had_notice) state.say(.normal, "Copied 3 lines", .{});
+        const before = state.default;
+        const revision = state.presentation_revision;
+        _ = try step(&state, .{ .signed_in = .{ .at_s = test_now_s + 5, .binding = case.binding, .default_failed = case.failed } });
+        try std.testing.expect(state.presentation_revision != revision);
+        try std.testing.expectEqual(@as(?u64, test_now_s + 5), state.login_at);
+        try std.testing.expect(std.meta.eql(if (case.binding) |binding| binding else before, state.default));
+        const expected: ?[]const u8 = case.said orelse if (had_notice) "Copied 3 lines" else null;
+        try say_text.expectOptional(expected, footerNotice(&state));
+        if (case.said != null) try std.testing.expectEqual(Colour.failure, state.notice.?.colour);
+        try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .tick = test_now_s * 1000 }));
+    };
+}
+
+test "an unscheduled walk waits until a sign-in makes it due" {
+    var state = try opened(&.{});
+    defer state.deinit();
+    try expectEffects(&.{}, try step(&state, .{ .tick = test_now_s * 1000 + 1 }));
+    _ = try step(&state, .{ .signed_in = .{ .at_s = test_now_s, .binding = null, .default_failed = false } });
+    try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .tick = test_now_s * 1000 + 1 }));
+}
+
+test "the model query shows the menu once read, and is ready only when nothing is asked or loading" {
+    const Reading = enum { unread, asking, invalid, unanswered, loading, complete, left };
+    const codex = provider_route.nameOf(.codex);
+    for (std.enums.values(Reading)) |read| for ([_]bool{ false, true }) |limited| {
+        var state = try opened(&.{});
+        defer state.deinit();
+        if (limited) {
+            var host: Host = .{ .instance = testToken(0).instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 };
+            try host.limited.insert(codex);
+            _ = try step(&state, .{ .host = host });
+        }
+        switch (read) {
+            .unread => {},
+            .asking => _ = try step(&state, .{ .clicked = .{ .target = .settings } }),
+            .invalid => _ = try step(&state, .{ .models = .invalid }),
+            .unanswered => _ = try step(&state, .{ .models = .unanswered }),
+            .loading => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .pending }}) } }),
+            .complete, .left => {
+                _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } });
+                if (read == .left) _ = try step(&state, .leave);
+            },
+        }
+        const shown = models(&state);
+        try std.testing.expectEqual(read == .loading or read == .complete, shown.menu != null);
+        try std.testing.expectEqual(read == .invalid or read == .unanswered or read == .complete, shown.ready);
+        try std.testing.expectEqual(limited, shown.limited.contains(codex));
+        try std.testing.expectEqual(@as(u64, switch (read) {
+            .unread, .asking, .invalid, .unanswered => 0,
+            .loading, .complete => 1,
+            .left => 2,
+        }), shown.revision);
+    };
+}
+
+test "request status is the newest request of the kind made for the Session" {
+    const kinds = [_]RequestKind{ .archive, .stop, .unarchive };
+    const mine: Reference = "k7m2qx".*;
+    const other: Reference = "b4n8wd".*;
+    const Held = struct { kind: RequestKind, session: ?Reference, status: RequestStatus };
+    for ([_]struct { held: []const Held, expected: [kinds.len]?RequestStatus }{
+        .{ .held = &.{}, .expected = .{ null, null, null } },
+        .{ .held = &.{.{ .kind = .archive, .session = other, .status = .pending }}, .expected = .{ null, null, null } },
+        .{ .held = &.{.{ .kind = .archive, .session = null, .status = .pending }}, .expected = .{ null, null, null } },
+        .{ .held = &.{.{ .kind = .stop, .session = mine, .status = .unknown }}, .expected = .{ null, .unknown, null } },
+        .{ .held = &.{ .{ .kind = .archive, .session = mine, .status = .done }, .{ .kind = .archive, .session = other, .status = .pending } }, .expected = .{ .done, null, null } },
+        .{ .held = &.{ .{ .kind = .archive, .session = mine, .status = .done }, .{ .kind = .archive, .session = mine, .status = .failed } }, .expected = .{ .failed, null, null } },
+        .{ .held = &.{ .{ .kind = .archive, .session = mine, .status = .unknown }, .{ .kind = .unarchive, .session = mine, .status = .pending }, .{ .kind = .stop, .session = mine, .status = .done } }, .expected = .{ .unknown, .done, .pending } },
+    }) |case| {
+        var state = try opened(&.{});
+        defer state.deinit();
+        for (case.held) |held| {
+            try std.testing.expect(state.request(held.kind, held.session));
+            state.requests[state.request_count - 1].status = held.status;
+        }
+        for (kinds, case.expected) |kind, expected| try std.testing.expectEqual(expected, requestStatus(&state, kind, mine));
+    }
 }
