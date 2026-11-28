@@ -1146,10 +1146,12 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         @memset(ground.buffer, .{ .style = normal });
         return ground;
     }
-    self.state.sidebar_rule = if (part == .list) self.root.bottom.rule else null;
     const host = if (part == .list) null else hostNotice(self);
-    self.state.host_line = host != null;
-    _ = try view.step(&self.state, .{ .resized = .{ .width = size.width, .height = size.height } });
+    _ = try view.step(&self.state, .{ .layout = .{
+        .size = .{ .width = size.width, .height = size.height },
+        .sidebar_rule = if (part == .list) self.root.bottom.rule else null,
+        .host_line = host != null,
+    } });
     const awake_ms = self.animationMs();
     const frame = awake_ms / view.spin_interval_ms;
     const rows = try ctx.arena.create(SessionRows);
@@ -1290,17 +1292,11 @@ fn signedIn(raw: *anyopaque, ctx: *vxfw.EventContext, activation: SignIn.Activat
         self.signed_in_store = activation.store;
         self.options.store = self.signed_in_store.slice();
     }
-    const saved = view.Default.of(activation.binding.provider.slice(), activation.binding.model.slice());
-    try self.appNext(ctx, try self.event(.{ .defaults_saved = saved }));
-    self.state.login_at = self.realMs() / 1000;
-    self.state.next_list_ms = 0;
-    if (activation.default_failed) {
-        var notice: view.Notice = .{ .colour = .failure };
-        var writer = std.Io.Writer.fixed(&notice.bytes);
-        try writer.writeAll("Sign-in saved; couldn't save default");
-        notice.len = writer.buffered().len;
-        self.state.notice = notice;
-    }
+    try self.appNext(ctx, try self.event(.{ .signed_in = .{
+        .at_s = self.realMs() / 1000,
+        .binding = view.Default.of(activation.binding.provider.slice(), activation.binding.model.slice()),
+        .default_failed = activation.default_failed,
+    } }));
     try self.root.signedIn(ctx);
     if (first_run) _ = try self.event(.{ .presentation_start = self.animationMs() });
     if (self.root.session == null) try ctx.requestFocus(self.widget());
@@ -1754,8 +1750,8 @@ fn memoryValue(raw: *anyopaque) ?view.Memory {
 
 fn modelsSnapshot(raw: *anyopaque) @import("model_choice.zig").Snapshot {
     const self: *Self = @ptrCast(@alignCast(raw));
-    const state = &self.state;
-    return .{ .menu = if (state.menu_read == .read or state.menu.entries.len > 0) &state.menu else null, .revision = state.menu_revision, .ready = state.modelsReady(), .limited = if (state.host) |host| host.limited else .{} };
+    const shown = view.models(&self.state);
+    return .{ .menu = shown.menu, .revision = shown.revision, .ready = shown.ready, .limited = shown.limited };
 }
 
 fn configureKeys(raw: *anyopaque, out_keys: *[view.max_requests]@import("configure_outcome.zig").Original) usize {
@@ -1770,18 +1766,11 @@ fn configureLatest(raw: *anyopaque) ?@import("configure_outcome.zig").Original {
 
 fn archiveState(raw: *anyopaque) @import("chat_info.zig").SaveState {
     const self: *Self = @ptrCast(@alignCast(raw));
-    var at = self.state.request_count;
-    while (at > 0) {
-        at -= 1;
-        const request = self.state.requests[at];
-        if (request.kind != .archive or request.session == null or !std.mem.eql(u8, &request.session.?, &self.opened)) continue;
-        return switch (request.status) {
-            .pending => .pending,
-            .done => .saved,
-            .failed, .unknown => .failed,
-        };
-    }
-    return .idle;
+    return switch (view.requestStatus(&self.state, .archive, self.opened) orelse return .idle) {
+        .pending => .pending,
+        .done => .saved,
+        .failed, .unknown => .failed,
+    };
 }
 
 fn upgradeValue(raw: *anyopaque) session_upgrade.Upgrade {
@@ -2368,7 +2357,7 @@ const Rig = struct {
         rig.attention = .{ .vx = &rig.screen.vx, .out = &rig.out.writer };
         rig.overview.attention = &rig.attention;
         rig.overview.state.read_instance = @splat(1);
-        _ = try view.step(&rig.overview.state, .{ .resized = .{ .width = 80, .height = 24 } });
+        _ = try view.step(&rig.overview.state, .{ .layout = .{ .size = .{ .width = 80, .height = 24 } } });
         return rig;
     }
 
@@ -4459,14 +4448,22 @@ fn openListed() !*Rig {
     Seen.now.listed = listed_references.len;
     try std.testing.expect(try rig.overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try rig.settle() == null);
-    try std.testing.expectEqual(listed_references.len, rig.overview.state.order.items.len);
-    rig.overview.state.selected = .{ .session = shownRow(rig, 2) };
+    try std.testing.expectEqual(listed_references.len, view.Lines.count(&rig.overview.state));
+    try std.testing.expect(try rig.press("\x1b[H\x1b[B\x1b[B\x1b[B\x1b[B") == null);
+    try std.testing.expectEqual(shownRow(rig, 2), rig.overview.state.selected.session);
     return rig;
 }
 
 fn shownRow(rig: *const Rig, at: usize) view.Reference {
-    const state = &rig.overview.state;
-    return state.rows.items[state.order.items[at]].reference;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var rows: usize = 0;
+    for (0..view.Lines.count(&rig.overview.state)) |line| {
+        const target = (view.Lines.at(arena.allocator(), &rig.overview.state, line, 40, rig.overview.caps, 0) catch unreachable).?.target orelse continue;
+        if (rows == at) return target.open;
+        rows += 1;
+    }
+    unreachable;
 }
 
 test "Shift-Up and Shift-Down select the row above and below after ignored input" {

@@ -142,17 +142,6 @@ field-leak mysql_url.mysql_url.database
 field-leak output_format.OutputMetadataReader.length
 field-leak output_format.OutputMetadataReader.offset
 field-leak output_format.OutputMetadataWriter.fail_writes
-field-leak overview_view.Request.session
-field-leak overview_view.State.host_line
-field-leak overview_view.State.login_at
-field-leak overview_view.State.menu
-field-leak overview_view.State.next_list_ms
-field-leak overview_view.State.notice
-field-leak overview_view.State.order
-field-leak overview_view.State.requests
-field-leak overview_view.State.rows
-field-leak overview_view.State.sidebar_rule
-field-leak overview_view.Vec.items
 field-leak protocol_reply.SessionListPage.rows
 field-leak provider.Reactor.credentials
 field-leak provider.Reactor.wake
