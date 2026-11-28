@@ -123,7 +123,7 @@ function contentOf(payload: Record<string, unknown>): ContentValue | undefined {
 function entryOf(row: Row): { entry: FeedEntry; reference: Schemas["ContentValue"] | undefined } {
 	const [kind, payload] = Object.entries(row.value)[0] as [FeedKind, Record<string, unknown>];
 	const reference = contentOf(payload);
-	const wanted = kind !== "turn_ended" || ENDING_SIGN[payload.ending as WireEnding] === "failed";
+	const wanted = kind !== "turn_ended";
 	const entry = {
 		kind,
 		cursor: encodeCursor(row.position, row.ordinal),

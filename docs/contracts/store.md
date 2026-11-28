@@ -63,6 +63,7 @@ Migration choices a reader of the step text cannot recover:
 - Step 95 backfills outcome lines of succeeded `message_agent` and `start_agent` calls so Sessions that already sent keep their link. Its Session is not a foreign key: a send to an unknown Session never resolves with an outcome line.
 - Step 96 does not carry a hosted web search's saved sentence; old items read "Search the web".
 - Step 97 removes the sender-side record of a peer send, which the call's tool row replaces; a saved refusal's command row is unchanged, so replays answer as before.
+- Step 99 moves a saved failure line into `outcome_report_message` with no code, strips a trailing cut mark into the cut flag, and clears `outcome_content_id` on every Turn that did not complete, because a saved line cannot be split back into its parts (Divyansh, 2026-11-28).
 - [Session provenance](sessions.md#session-provenance) owns the creator rules of steps 80 and 88.
 
 A column's own value rules (an integer range, an octet length, a closed tag set, a charset or an initial) are values of its `schema.Column`, which owns each rule once: the same value renders the CHECK and is evaluated by `column_rules.accepts` through `engine.admit` before any statement is sent, so no round trip is added.

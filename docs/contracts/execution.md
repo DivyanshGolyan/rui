@@ -271,6 +271,7 @@ A Turn saved before refusal and sign-in codes became neutral keeps its old code,
 
 A terminal model failure, an overflow compaction cannot help and retry exhaustion also keep the settling Attempt's **report**, the provider's own `code: message`.
 The report is bounded display text, shown beside a reason and next step from `failure_class`; classification, retries and continuation never read it.
+It is the failed Turn's own columns, a code and a message each cut at 256 bytes on a scalar with its own cut flag and no cut mark saved; a Turn's content is only a completed Turn's answer.
 
 Temporary failures retry within the frozen-request allowance; permanent errors, unfixable authentication (including a model 401 after the Operation's one forced refresh), canonical storage and deterministic continuation failures never blind-retry.
 Overflow never compacts repeatedly when that cannot fit the input.
