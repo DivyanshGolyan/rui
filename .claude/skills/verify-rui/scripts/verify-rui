@@ -82,19 +82,15 @@ def atomic_write(path, text):
 
 
 def process_start(pid):
-    """Process start time and command line, used to prove a PID is still ours."""
     result = subprocess.run(["ps", "-o", "stat=,lstart=,command=", "-p", str(pid)], capture_output=True, text=True)
     line = result.stdout.strip()
     if result.returncode != 0 or not line:
         return None
     state, _, line = line.partition(" ")
     if state.startswith("Z"):
-        return None  # Exited owned children may await the container's reaper.
+        return None
     line = line.lstrip()
     return line[:24].strip(), line[24:].strip()
-
-
-# ---------------------------------------------------------------- run state
 
 
 class Run:
@@ -113,7 +109,6 @@ class Run:
         self.sock = self.scratch / "tmux.sock"
 
     def env(self, **extra):
-        # A minimal, explicit environment: no inherited credentials or Store.
         env = {
             "HOME": str(self.home),
             "PYTHONUSERBASE": site.getuserbase(),
@@ -131,14 +126,10 @@ class Run:
         return env
 
     def sid(self, name):
-        """The ID `session start` gave a seeded Session, or NAME itself."""
         return self.meta.get("sessions", {}).get(name, name)
 
     def rui_cmd(self, *args, timeout=30, log=True, input=None):
-        """One-shot Rui CLI call with explicit --store; logged with its result."""
         args = [str(a) for a in args]
-        # `request list` is the only command without --store: it lists captures
-        # under this run's synthetic HOME, never the user's.
         if "--store" not in args and args[:2] != ["request", "list"]:
             die(f"refusing Rui call without --store: {args}")
         started = now_ns()
@@ -171,9 +162,6 @@ class Run:
 
 def store_arg(run):
     return ["--store", str(run.store)]
-
-
-# ---------------------------------------------------------------- build
 
 
 def cmd_build(args):
@@ -287,7 +275,6 @@ def cmd_build(args):
             print(json.dumps(record, indent=1))
             return
     build.mkdir(parents=True, exist_ok=True)
-    # A failed rebuild must not leave a manifest pointing at overwritten artifacts.
     manifest.unlink(missing_ok=True)
     env = dict(os.environ)
     if args.pkg_dir:
@@ -298,7 +285,6 @@ def cmd_build(args):
         result = subprocess.run(["zig", "build", "-Doptimize=ReleaseSafe", f"-j{jobs}", "--summary", "all"], cwd=source,
                                 env=env, stdout=handle, stderr=subprocess.STDOUT)
         if result.returncode == 0 and not args.no_screen:
-            # The committed-screen observer's terminal emulator, for the tap.
             result = subprocess.run(["zig", "build", "screen-emulator", f"-j{jobs}", "--prefix", str(build / "screen"), "--summary", "all"],
                                     cwd=source, env=env, stdout=handle, stderr=subprocess.STDOUT)
     if result.returncode != 0:
@@ -346,7 +332,6 @@ def load_build(sha, cache=None):
 
 
 def fixture_answer(text, n, answers="echo"):
-    """One answer policy, shared by the echo and realistic fixture modes."""
     text = text or ""
     if "chat info specimen" in text:
         return """- Deadline checked before backoff.
@@ -415,7 +400,6 @@ See the [retry policy notes](https://example.com/docs/retry-policy) for the reas
     return "The deadline check now runs before the backoff sleep, and the test suite passes (214 tests). I did not touch `fetch.zig`."
 
 def fixture_bash_stdout(result):
-    """Read current or historical saved Bash envelopes without changing them."""
     output = result.get("output", "")
     sections = [output.find(label) + len(label) for label in ("\nstdout:\n", "\nstdout tail:\n")
                 if label in output]
@@ -437,34 +421,7 @@ def require_screen(build):
         die("this build has no screen library")
 
 
-# ---------------------------------------------------------------- fixture provider
-
-
 def fixture_main(args):
-    """Deterministic Responses endpoint. Every request and reply is logged.
-
-    Policy (by the latest user text, or by a pending tool result):
-      * after a function_call_output: echo tool summary, or believable prose in realistic mode
-      * text containing "tool demonstration": three Bash calls (ls, exit 127, stderr+exit 1)
-      * text containing "image consent check": one read_image call for design/checkout.png (needs approval in ask mode)
-      * text containing "consent check": one 32-line Bash command (needs approval in ask mode)
-      * text containing "long tool output": one Bash call that prints 32 numbered lines
-      * text containing "long bash": one Bash command that sleeps 8 s
-      * text containing "show environment": one Bash call that prints CLIENT_MARK, HOST_SECRET, `command -v brew` and PATH
-      * text containing "start a child": one Bash call that starts Session "child" with "show environment"
-      * text containing "relay to ID": one message_agent call that sends the text after the first ": " to Session ID as a peer,
-        or "show environment" when there is none ("show environment" in the text itself wins first)
-      * text containing "hold answer": no reply until the fixture closes at run cleanup, so the Turn stays working
-      * text containing "parallel bash": two Bash commands that sleep 12 s and 20 s, issued together
-      * text containing "slow": the echo answer streamed slowly (~10 s in flight)
-      * text containing "invalid output": a stream that is not JSON, so the Turn fails
-      * text containing "rate limit": HTTP 429 with Retry-After 8 the first time, then the echo answer
-      * text containing "rich answer": markdown with a heading, list, code, table and link
-      * text containing "local link answer": Markdown links to local files with a line suffix
-      * text containing "long answer": a fourteen-step answer
-      * otherwise: "Fixture answer N: received <json of the exact text>" (echo), or realistic prose
-    Unbounded: it never exhausts, so extra submissions stay visible instead of failing.
-    """
     run = Run(args.run)
     sys.argv = [sys.argv[0], str(run.rui)]
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
@@ -529,13 +486,10 @@ def fixture_main(args):
                 kind = "tool-summary"
                 summary = fixture_summary(user_text, n, len(tool_results), run.meta.get("answers", "echo"))
                 if user_text and ("show environment" in user_text or "start a child" in user_text):
-                    # Say what Bash printed, so the conversation shows it.
                     printed = [fixture_bash_stdout(r) for r in tool_results]
                     summary += "\n\nBash printed:\n" + "\n".join(printed)
                 payload = fixture.sse_answer(f"r{n}", f"rs{n}", f"rm{n}", summary)[0]
             elif user_text and user_text.startswith("verify-rui creator birth "):
-                # The payload is generated by the cast owner, not by a model.
-                # StartAgent is the production creator provenance path.
                 birth = json.loads(user_text.removeprefix("verify-rui creator birth "))
                 kind = "creator-birth"
                 payload = fixture.sse_tool_calls(f"r{n}", [("start_agent", f"c{n}", json.dumps(birth))])
@@ -568,15 +522,12 @@ def fixture_main(args):
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}",
                     "printf 'show environment' | rui session start --label child --permission-mode bypass", "Start a child Session")])
             elif user_text and "hold answer" in user_text:
-                # The fixture process owns this held reply until run cleanup;
-                # no elapsed-time race can turn a working specimen into done.
                 fixture.hold(self.server, threading.Event(), "held frame answer")
                 return
             elif user_text and "long bash" in user_text:
                 kind = "long-bash"
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", "sleep 8; echo slept", "Sleep eight seconds")])
             elif user_text and "invalid output" in user_text:
-                # A stream the provider adapter cannot read: the Turn fails.
                 kind = "invalid-output"
                 payload = b"data: {not json\n\n"
             elif user_text and "image consent check" in user_text:
@@ -592,7 +543,6 @@ def fixture_main(args):
                 payload = fixture.sse_answer(f"r{n}", f"rs{n}", f"rm{n}",
                     fixture_answer(user_text, n, run.meta.get("answers", "echo")))[0]
                 if user_text and "slow" in user_text:
-                    # About 10 s in flight, whatever the answer's length.
                     kind, chunk_delay = "echo-slow", 10.0 / -(-len(payload) // 64)
             (bodies / f"request-{n:04d}.json").write_bytes(body)
             append_jsonl(log, {"t_ns": received, "n": n, "path": self.path, "kind": kind,
@@ -621,7 +571,6 @@ def fixture_main(args):
         def log_message(self, *_):
             pass
 
-    # Rui's client speaks HTTP/2; the integration fixture's server answers both.
     from host_process import TestHTTPServer
     class Endpoint(fixture.HeldReplies, TestHTTPServer):
         pass
@@ -631,11 +580,7 @@ def fixture_main(args):
     server.serve_forever()
 
 
-# ---------------------------------------------------------------- tap: the PTY proxy around Rui
-
-
 def stty_masked(saved):
-    """stty -g fields with kernel-owned lflag bits (PENDIN, FLUSHO) cleared."""
     import termios
     if saved is None:
         return None
@@ -649,13 +594,6 @@ def stty_masked(saved):
 
 
 def tap_main(args):
-    """Run argv in an inner PTY; log every received input byte and output byte.
-
-    mode=terminal: input is this process's stdin (a tmux pane or a real terminal).
-    mode=fifo: input is TERMDIR/in.fifo (headless PTY driven by `verify-rui send`).
-    Committed frames (synchronized-update boundaries) are decoded with the
-    repository's ScreenCapture and written to frames.jsonl / committed.txt.
-    """
     import fcntl
     import struct
     import termios
@@ -670,7 +608,7 @@ def tap_main(args):
     try:
         os.environ["RUI_TEST_GHOSTTY_VT"] = build["screen_library"]
         from terminal_screen import ScreenCapture
-    except Exception as error:  # no observer library: still record bytes
+    except Exception as error:
         ScreenCapture = None
         append_jsonl(term / "tap-events.jsonl", {"t_ns": now_ns(), "event": "screen-capture-unavailable", "error": repr(error)})
     terminal = args.mode == "terminal"
@@ -711,8 +649,6 @@ def tap_main(args):
             "argv": args.argv, "mode": args.mode, "columns": columns, "rows": rows,
             "child_lstart": (process_start(pid) or [None])[0], "attrs_before": repr(attrs_before)}
     atomic_write(term / "meta.json", json.dumps(meta, indent=1))
-    # Headless, the observer is the terminal and answers queries; inside a
-    # terminal, that terminal answers them.
     reply = None if terminal else functools.partial(os.write, master)
     capture = ScreenCapture(columns, rows, reply=reply) if ScreenCapture else None
     frames = open(term / "frames.jsonl", "a")
@@ -852,16 +788,12 @@ def tap_main(args):
     sys.exit(0)
 
 
-# ---------------------------------------------------------------- new run
-
-
 DEFAULT_SERVE = ("codex",)
 SERVABLE_PROVIDERS = ("codex", "openai", "chatgpt")
 LAUNCH_ATTEMPTS = 5
 
 
 def host_status(run):
-    """`rui host status` for this run's Store: (command result, ready, parsed status or None)."""
     result = run.rui_cmd("host", "status", "--store", run.store, log=False)
     ready = result.returncode == 0 and "unavailable" not in result.stdout + result.stderr
     try:
@@ -872,18 +804,14 @@ def host_status(run):
 
 
 def served_providers(body):
-    """The connections a ready Host serves, by name."""
     return {entry["name"] for entry in (body or {}).get("capabilities", {}).get("connections", [])}
 
 
 class HostProcesses:
-    """Process and clock probes for Host launches; tests pass a fake with the same four methods."""
-
     def spawn(self, argv, **kwargs):
         return subprocess.Popen(argv, **kwargs)
 
     def holds_store(self, run, pid):
-        """Whether process `pid` has this run's Store open."""
         held = subprocess.run(["lsof", "-a", "-p", str(pid), "-Fn"], capture_output=True, text=True).stdout
         return any(line[1:].startswith(str(run.store)) for line in held.splitlines())
 
@@ -898,11 +826,6 @@ PROCESSES = HostProcesses()
 
 
 def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_SERVE, processes=PROCESSES):
-    """Start this run's Host serving exactly `serve`; return its ready status.
-
-    Success needs this child alive, holding the Store, and serving exactly the requested providers.
-    A child that loses the Store to another Host (for example one the TUI starts after a pause) is
-    stopped; whatever serves the Store is paused and the launch is retried, up to LAUNCH_ATTEMPTS."""
     options = run.meta["host_options"]
     expected = set(serve)
     provider_sets = []
@@ -958,7 +881,6 @@ def launch_host(run, *, restartable=False, without_preload=False, serve=DEFAULT_
 
 
 def stop_host(run, processes=PROCESSES):
-    """Pause whatever Host serves this run's Store and confirm none is ready; return the owned records stopped."""
     stopped = [r for r in run.owned() if r["kind"] == "host" and process_start(r["pid"])
                and process_start(r["pid"])[0] == r["lstart"]]
     for _ in range(LAUNCH_ATTEMPTS):
@@ -977,7 +899,6 @@ def stop_host(run, processes=PROCESSES):
 
 
 def cmd_restart_host(args):
-    """Stop the run's Host and start a fresh one on the same Store, fixture and options."""
     run = Run(args.run)
     old = stop_host(run)
     status = launch_host(run)
@@ -1034,8 +955,6 @@ def cmd_new(args):
     status = launch_host(run)
     meta["host_instance"] = json.loads(status.stdout).get("instance")
     (root / "run.json").write_text(json.dumps(meta, indent=1) + "\n")
-    # Sessions have Host-allocated IDs: start each one labelled with its name
-    # and keep the ID for --session NAME.
     meta["sessions"] = {}
     for session, mode in () if args.no_sessions else (("demo", "bypass"), ("approve", "ask")):
         result = run.rui_cmd("session", "start", "--store", run.store, "--workspace", run.project,
@@ -1060,7 +979,6 @@ def cmd_new(args):
 
 
 def macos_version():
-    """The macOS release, or "" on another system."""
     if shutil.which("sw_vers") is None:
         return ""
     return subprocess.run(["sw_vers", "-productVersion"], capture_output=True, text=True).stdout.strip()
@@ -1074,9 +992,6 @@ def wait_request(run, handle, timeout=30):
             return json.loads(result.stdout)
         time.sleep(0.2)
     die(f"request {handle} did not complete")
-
-
-# ---------------------------------------------------------------- doctor
 
 
 def cmd_doctor(args):
@@ -1170,12 +1085,8 @@ def accessibility():
         return {"error": repr(error)}
 
 
-# ---------------------------------------------------------------- terminals
-
-
 def session_argv(run, session):
     if session == "overview":
-        # Bare `rui`, with this run's Store: the overview of every Session.
         return [str(run.rui), "--store", str(run.store)]
     return [str(run.rui), "session", "resume", "--store", str(run.store), run.sid(session)]
 
@@ -1249,7 +1160,6 @@ def wait_meta(term, timeout=10):
 
 
 def attach_client(run, name, size):
-    """An owned tmux client attached through its own recorded PTY (tap in fifo mode)."""
     client = f"{name}.client"
     term = run.term_dir(client)
     term.mkdir(parents=True)
@@ -1284,13 +1194,10 @@ EXIT_KEY = "C-c"
 KEYS = {"M-?": b"\x1b?", "M-Left": b"\x1b[1;3D", "M-Right": b"\x1b[1;3C", "M-i": b"\x1bi", "M-d": b"\x1bd", "Enter": b"\r", "Esc": b"\x1b", "C-c": b"\x03", "C-g": b"\x07", "C-o": b"\x0f", "C-r": b"\x12", "C-x": b"\x18", "BSpace": b"\x7f",
         "PgUp": b"\x1b[5~", "PgDn": b"\x1b[6~", "Up": b"\x1b[A", "Down": b"\x1b[B", "Right": b"\x1b[C", "Left": b"\x1b[D", "End": b"\x1b[F", "Home": b"\x1b[H",
         "Tab": b"\t", "S-Up": b"\x1b[1;2A", "S-Down": b"\x1b[1;2B", "S-PgUp": b"\x1b[5;2~",
-        # Exact SGR wheel reports for L2 injection; terminal tracking determines
-        # how a physical wheel reaches Rui.
         "SGRWheelUp": b"\x1b[<64;10;10M", "SGRWheelDown": b"\x1b[<65;10;10M"}
 
 
 def cmd_send(args):
-    """Inject input and log exactly what was injected, by which mechanism, when."""
     run = Run(args.run)
     record = term_record(run, args.name)
     if args.text is not None:
@@ -1358,12 +1265,10 @@ def composer_ready(screen, cursor):
     if "Opening…" in screen or y >= len(lines):
         return False
     line = lines[y]
-    # The overview's composer is indented one cell, and is ASCII under LANG=C.
     return x >= 2 and (line in ("›", " ›", " >") or line.startswith(("› ", " › ", " > ")))
 
 
 def cmd_wait(args):
-    """Wait for a committed frame (after --after GEN) that contains MARKER."""
     run = Run(args.run)
     require_screen(load_build(run.meta["sha"]))
     deadline = time.monotonic() + args.timeout
@@ -1389,7 +1294,6 @@ def cmd_wait(args):
 
 
 def cmd_screen(args):
-    """Print and save the current committed frame (and tmux's view for tmux panes)."""
     run = Run(args.run)
     term = run.term_dir(args.name)
     label = args.label or f"t{now_ns()}"
@@ -1415,7 +1319,6 @@ def cmd_screen(args):
 
 
 def cmd_rui(args):
-    """Any one-shot Rui command, with this run's HOME and an enforced --store."""
     run = Run(args.run)
     argv = list(args.argv)
     if argv and argv[0] == "--":
@@ -1428,11 +1331,7 @@ def cmd_rui(args):
     sys.exit(result.returncode)
 
 
-# ---------------------------------------------------------------- evidence and correlation
-
-
 def cmd_evidence(args):
-    """Export Store/capture facts and correlate injections, input bytes, captures and provider requests."""
     run = Run(args.run)
     out = run.evidence / "export"
     out.mkdir(exist_ok=True)
@@ -1487,12 +1386,7 @@ def cmd_evidence(args):
     print(f"timeline: {run.evidence / 'timeline.txt'}")
 
 
-# ---------------------------------------------------------------- journey: the end-to-end compose/submit proof
-
-
 def cmd_journey(args):
-    """compose-submit: open demo, type a draft, verify draft cells, submit once,
-    verify the answer, one provider request with the exact text, one new capture, then Ctrl-C restores."""
     run = Run(args.run)
     name = args.name
     text = args.text
@@ -1547,8 +1441,6 @@ def cmd_journey(args):
             observed = json.loads(inspected.stdout).get("observation", {}) if inspected.returncode == 0 else None
         capture_path = run.home / ".config/rui/requests" / f"{new_keys[0]}.json" if len(new_keys) == 1 else None
         captured = json.loads(capture_path.read_text()) if capture_path and capture_path.exists() else {}
-        # input.sha256 is Rui's domain-separated content digest, so compare the
-        # saved capture text and the inspected byte count instead.
         step("exactly one new capture key; its saved text is the exact draft and its request completed",
              observed is not None and captured.get("text", {}).get("value") == text and captured.get("session") == "demo"
              and observed.get("input", {}).get("bytes") == str(len(text.encode()))
@@ -1577,11 +1469,6 @@ def cmd_journey(args):
 
 
 def cmd_replay(args):
-    """Re-feed a recorded terminal's received input bytes, with original gaps, into a new PTY terminal.
-
-    Source may be another run (--from-run). The new terminal opens --session and waits for its
-    composer first; chunks are replayed relative to the source's first received chunk.
-    """
     run = Run(args.run)
     source_run = Run(args.from_run) if args.from_run else run
     chunks = read_jsonl(source_run.term_dir(args.source) / "input.jsonl")
@@ -1607,15 +1494,7 @@ def cmd_replay(args):
     print(json.dumps({"replayed_chunks": len(chunks), "term": args.name}))
 
 
-# ---------------------------------------------------------------- physical terminal handoff
-
-
 def cmd_gui(args):
-    """Open a real Terminal.app window attached to this run's tmux window, for a human's physical keys/wheel.
-
-    Writes a .command file and opens it; the window's input reaches Rui through tmux and the tap,
-    so input.jsonl records exactly what the physical terminal sent. Nothing is synthesized.
-    """
     run = Run(args.run)
     record = term_record(run, args.name)
     if not record.get("tmux_target"):
@@ -1635,10 +1514,7 @@ def cmd_gui(args):
         print(f"  - {item}")
 
 
-# ---------------------------------------------------------------- physical session (L4) with automatic grading
-
 PHYSICAL_STEPS = [
-    # id, instruction shown to the human, grader name, timeout seconds
     ("type", "Click once inside the Rui window, then TYPE exactly:  hello physical\n(do not press Enter yet)", "type", 60),
     ("enter", "Press  Enter  once.", "submit", 40),
     ("pgup", "Press  Page Up  twice  (laptop: fn + Up arrow).", "pgup", 40),
@@ -1664,8 +1540,6 @@ DOWN = (b"\x1b[B", b"\x1bOB")
 
 
 class Grader:
-    """Reads only this run's evidence: bytes Rui received, committed frames, provider, captures, files."""
-
     def __init__(self, run, term):
         self.run, self.term = run, term
         self.mark()
@@ -1688,7 +1562,6 @@ class Grader:
         return [r for r in read_jsonl(self.run.evidence / "provider.jsonl") if "kind" in r][self.provider_at:]
 
     def latest(self):
-        """What is shown now: an unchanged screen commits no new frame."""
         return (frames(self.run, self.term) or [None])[-1]
 
     def live(self, frame):
@@ -1706,7 +1579,6 @@ class Grader:
             out.append({"key": key, "capture": json.loads(path.read_text()) if path.exists() else None})
         return out
 
-    # Each grader returns (done, facts). done=True means the expected physical effect was observed.
     def type(self):
         chunks, data = self.received()
         typed = [c for c in chunks if not c["text"].startswith("\x1b")]
@@ -1825,7 +1697,6 @@ def coach_write(run, lines):
 
 
 def cmd_coach_view(args):
-    """Runs inside the coach window: shows coach.txt; no input is read or recorded."""
     path = pathlib.Path(args.run) / "evidence" / "physical" / "coach.txt"
     (path.parent / "coach-view.pid").write_text(str(os.getpid()))
     shown = None
@@ -1851,7 +1722,6 @@ REHEARSAL_INPUT = {
 
 
 def rehearse_inject(run, term, step, via):
-    """Synthetic stand-in for the human. Typing goes one byte per write, like key presses."""
     for payload in REHEARSAL_INPUT[step]:
         if payload.startswith(b"WAIT:"):
             marker = payload[5:].decode()
@@ -1867,7 +1737,6 @@ def rehearse_inject(run, term, step, via):
 
 
 def cmd_physical(args):
-    """Guided ~5-minute physical-input session, graded automatically from owned evidence."""
     created = subprocess.run([sys.executable, str(HERE), "new", args.sha, "--seed", "4",
                               "--label", "physical-rehearsal" if args.rehearse else "physical"], capture_output=True, text=True)
     if created.returncode != 0:
@@ -1921,7 +1790,7 @@ def cmd_physical(args):
                     break
                 time.sleep(0.25)
             if done and grade in ("submit", "tmux_submit", "allow", "deny"):
-                time.sleep(1.0)  # catch a late duplicate before grading final
+                time.sleep(1.0)
                 done, facts = getattr(grader, grade)()
             chunks, _ = grader.received()
             record = {"step": step_id, "term": term, "instruction": instruction, "result": "PASS" if done else "MISSING",
@@ -1959,7 +1828,6 @@ def cmd_physical(args):
         subprocess.run([sys.executable, str(HERE), "wait", str(run.root), "phys", "--marker", "›", "--composer", "--timeout", "30"],
                        check=True, capture_output=True)
         if args.smoke:
-            # Launch check only: the owned GUI window reached Rui's composer; end it by SIGTERM.
             subprocess.run([sys.executable, str(HERE), "screen", str(run.root), "phys", "--label", "smoke-composer"], capture_output=True)
             subprocess.run([sys.executable, str(HERE), "signal", str(run.root), "phys", "TERM"], check=True, capture_output=True)
             deadline = time.monotonic() + 10
@@ -2002,11 +1870,7 @@ def cmd_physical(args):
     sys.exit(0 if results["verdict"].endswith("PASS") else 1)
 
 
-# ---------------------------------------------------------------- cleanup
-
-
 def cmd_cleanup(args):
-    """Stop exactly what this run started; preserve evidence (and a Store archive)."""
     run = Run(args.run)
     report = {"t_ns": now_ns(), "wall": wall(), "actions": []}
 
@@ -2072,18 +1936,13 @@ def cmd_list(_args):
         print(f"{root}  sha={meta['sha'][:12]} label={meta.get('label')} {'cleaned' if cleaned else 'LIVE'}")
 
 
-# ---------------------------------------------------------------- named frames (plain PTY and libghostty-vt)
-
-
 THEMES = {"night": ("#121933", "#d4cebf"), "day": ("#f3eee2", "#2f2b25"), "mist": ("#e6e9ef", "#2f2b25")}
 
 
 def cells_render(frame):
-    """All three representations come from one immutable committed frame."""
     ansi_rows, html_rows = [], []
     for row in frame.cells:
         ansi, spans = [], []
-        # Group identical adjacent styles, retaining blank-cell backgrounds.
         for cell, group in itertools.groupby(row, key=lambda c: c._replace(data="")):
             group = tuple(group)
             text = "".join(c.data for c in group)
@@ -2121,7 +1980,6 @@ def cells_render(frame):
                 css.append("text-decoration-line:" + " ".join(decorations))
             if cell.invisible:
                 css.append("color:transparent;text-decoration-color:transparent")
-            # Raster captures use the visible blink phase; ANSI retains its flag.
             ansi.append("\x1b[" + ";".join(sgr) + "m" + text)
             glyphs = []
             for index, glyph in enumerate(group):
@@ -2163,7 +2021,6 @@ def screen_options(theme):
 
 
 def timed_output(raw, events, data):
-    """The term tap and frame capture share one timed byte-log shape."""
     offset = raw.tell()
     raw.write(data)
     raw.flush()
@@ -2172,7 +2029,6 @@ def timed_output(raw, events, data):
 
 
 def replay(log_dir, size, theme):
-    """Rebuild committed frames without sending terminal replies; first size only."""
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
     from terminal_screen import ScreenCapture
     capture = ScreenCapture(*size, **screen_options(theme))
@@ -2194,14 +2050,13 @@ def replay(log_dir, size, theme):
                     for frame in capture.feed_frames(chunk):
                         yield t_ns, frame
         if t_ns is not None and not capture.synchronized:
-            capture.commit()  # Same quiescent main-screen commit as live collection.
+            capture.commit()
             yield t_ns, capture.frame
     finally:
         capture.free()
 
 
 def playback(timed):
-    """Deduplicate cells and retain the latest frame in each 80 ms bucket."""
     def coalesced():
         pending = previous = None
         bucket_start = None
@@ -2234,7 +2089,6 @@ def render_job(jobs, html_path, *, movie=False):
 
 
 def recording_jobs(log_dir, size, theme, directory, jobs):
-    """Materialize one playback frame at a time, plus the encoder's concat input."""
     directory.mkdir(parents=True, exist_ok=True)
     concat = directory / "frames.concat"
     with open(concat, "w") as listing:
@@ -2244,12 +2098,11 @@ def recording_jobs(log_dir, size, theme, directory, jobs):
             png = render_job(jobs, page, movie=True)
             entry = "file '" + str(png).replace("'", "'\\''") + "'\n"
             listing.write(entry + f"duration {delay:.3f}\n")
-        listing.write(entry)  # concat needs a final file to apply its duration.
+        listing.write(entry)
     return concat
 
 
 def encode_recording(concat, gif):
-    """The global palette is a separate disk pass, never a buffered split graph."""
     palette = concat.with_name("palette.png")
     base = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-threads", "1", "-filter_complex_threads", "1",
             "-filter_threads", "1", "-f", "concat", "-safe", "0", "-i", str(concat)]
@@ -2268,7 +2121,6 @@ def encode_recording(concat, gif):
 
 
 def parse_sizes(value):
-    """Normalize scenario or CLI sizes to (columns, rows), before execution."""
     values = value.split(",") if isinstance(value, str) else value
     if not isinstance(values, list) or not values:
         raise ValueError("sizes must be a nonempty list or comma-separated WxH values")
@@ -2289,7 +2141,6 @@ def size_name(size):
 
 
 def frame_expectations(state):
-    """One expectation policy for validation and the capture owner."""
     if "expect" in state:
         value = state["expect"]
     else:
@@ -2335,7 +2186,6 @@ def cast_entries(entries):
 
 
 def validate_scenario(data, sizes=None):
-    """Validate before allocating a run or sending any side effects."""
     def require(ok, message):
         if not ok:
             raise ValueError(message)
@@ -2554,7 +2404,6 @@ def load_scenario(path, sizes=None):
 
 
 def scenario_snapshot(scenario):
-    """Keep the evidence copy reusable as a scenario input, not internal tuples."""
     return {**scenario, "sizes": [size_name(size) for size in scenario["sizes"]],
             "states": [{**state, "sizes": [size_name(size) for size in state["sizes"]]} for state in scenario["states"]]}
 
@@ -2586,7 +2435,6 @@ def frame_request(run, result, settle="answered", sid=None):
     while time.monotonic() < deadline:
         if settle == "stop":
             inspection = run.rui_cmd("session", "inspect", "--store", run.store, "--session", sid, log=False)
-            # Public Session inspection exposes the live Bash call.
             if inspection.returncode == 0 and frame_bash_running(json.loads(inspection.stdout)):
                 frame_command(run.rui_cmd("session", "stop", "--store", run.store, "--session", sid), "stop Session")
                 settle = "answered"
@@ -2603,7 +2451,6 @@ def frame_request(run, result, settle="answered", sid=None):
 
 
 def creator_birth(run, entry):
-    """Create one real StartAgent child and prove its public creator and parent."""
     from host_process import wait_for
     from product_defaults import compaction_trigger, start_effort
     parent = run.sid(entry["creator"])
@@ -2650,8 +2497,6 @@ def creator_birth(run, entry):
 
 
 def seed_cast(run, entries, *, ordered=False):
-    # Shots assign distinct seconds to cast settlements. Ordinary frames keep
-    # their real clock; both continue to use Host-allocated Session IDs.
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
     for entry in cast_entries(entries):
         if ordered and getattr(run, "_shot_clock", None) is not None:
@@ -2701,7 +2546,6 @@ def seed_cast(run, entries, *, ordered=False):
                 relay = run.rui_cmd("session", "send", "--store", run.store, "--session", run.sid(entry["sender"]),
                                     input=f"relay to {sid}: {text}")
                 frame_request(run, relay, "answered", run.sid(entry["sender"]))
-                # Read canonical Session work, not the sender's completed relay.
                 sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
                 from host_process import wait_for
                 def settled():
@@ -2718,10 +2562,7 @@ def seed_cast(run, entries, *, ordered=False):
 
 
 class FrameTerminal:
-    """Cell adapter and timed output log over the owned PTY and collector."""
     def __init__(self, run, state, size):
-        # Use the working skill's observer and the shared PTY lifecycle owner,
-        # not the pinned product's older helpers.
         sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
         from terminal_process import terminal_process
         from terminal_screen import ScreenCapture
@@ -2742,16 +2583,12 @@ class FrameTerminal:
             env = run.env(**{"COLORTERM": "truecolor", **state.get("env", {})})
             argv = list(map(str, session_argv(run, state["open"])))
             if state.get("first_run"):
-                # A separate HOME/Store keeps the seeded run and every
-                # sibling state intact; this app has no credentials/Host.
                 home = run.scratch / "first-run" / state["name"]
                 home.mkdir(parents=True, mode=0o700, exist_ok=True)
                 env["HOME"] = str(home)
                 for key in ("RUI_CODEX_CREDENTIAL_FILE", "RUI_OPENAI_KEY_FILE"):
                     env.pop(key, None)
                 argv = [str(run.rui), "--store", str(home / "store")]
-            # The collector may start before __enter__ returns. Keep its
-            # callbacks behind this lock until their borrowed handles exist.
             with self.condition:
                 self.process, self.master = setup.enter_context(terminal_process(
                     argv, env=env, cwd=run.project, columns=cols, rows=rows,
@@ -2766,8 +2603,6 @@ class FrameTerminal:
     @property
     def status(self):
         self.process.output.check()
-        # Child exit alone is not completed capture: let the owner deliver
-        # its retained terminal tail before exposing an exited surface.
         return self.process.returncode if self.collected else None
 
     def _committed(self, _text, _x, _y):
@@ -2788,8 +2623,6 @@ class FrameTerminal:
         if error is not None:
             raise error
         with self.condition:
-            # The shared owner has reaped Rui and drained its retained
-            # terminal. Commit failures propagate back to that same owner.
             if not self.capture.synchronized:
                 self.capture.commit()
 
@@ -2828,7 +2661,6 @@ class FrameTerminal:
                 self.condition.wait(remaining)
 
     def settle_shot(self, *, allow_exit=False):
-        """Wait for 300 ms without a committed frame, for at most five seconds."""
         with self.condition:
             started = now_ns()
             deadline = started + 5_000_000_000
@@ -2858,7 +2690,6 @@ class FrameTerminal:
             self.output_events.flush()
             self.capture.resize(cols, rows)
             if self.collected:
-                # An exited terminal cannot repaint; reflow its final screen.
                 self.capture.commit()
         self.wait(lambda c: c.generation > generation and (self.collected or c.frame_reset_generation > reset_generation),
                   "committed resize repaint", allow_exit=True)
@@ -2907,8 +2738,6 @@ class FrameTerminal:
                       f"mouse {step['do']} at {step['at']} did not repaint")
 
     def close(self):
-        # Shared disposal stops/reaps the foreground job, joins its collector,
-        # and only then releases the master and retained slave.
         self.scope.close()
         self.process.output.check()
 
@@ -3028,7 +2857,6 @@ def frame_host_suspension(run, suspend, *, settle_message=False):
 
 
 def frame_resume_settled_shot(run):
-    """Finish the captured original while the resumed Host has a unique fixture second."""
     held = getattr(run, "frame_suspended_host", None)
     shot = getattr(run, "_shot_suspended", None)
     if held is None or shot is None:
@@ -3092,8 +2920,6 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
                 exiting = exiting or key == EXIT_KEY
                 terminal.write(KEYS[key])
                 if key == "Esc":
-                    # Rui itself waits for lone Esc to expire, otherwise the
-                    # following bytes become Alt-key input (independent of tmux).
                     time.sleep(.35)
         elif "mouse" in step:
             terminal.mouse(step["mouse"], repaint=step.get("repaint", True))
@@ -3111,7 +2937,6 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
                 raise FrameFailure(f"Rui exit status {terminal.status}, expected {step['exited']}")
             exiting = True
         elif "sleep" in step:
-            # An explicit scenario hold also keeps draining/recording output.
             time.sleep(step["sleep"])
             if getattr(run, "_shot_clock", None) is not None and "shot_clock_advance" in step:
                 run._shot_clock.advance(step["shot_clock_advance"])
@@ -3145,7 +2970,6 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
         elif step["host"] == "pause":
             frame_command(run.rui_cmd("host", "pause", "--store", run.store), "pause Host")
         elif step["host"] == "serves":
-            # Read-only proof that the Host serving this Store now serves exactly the named providers.
             _, ready, body = host_status(run)
             served = served_providers(body)
             if not ready or served != set(step["serve"]):
@@ -3163,15 +2987,12 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
 
 
 def frame_restart_host(run, serve, processes=PROCESSES):
-    """Restart the run's Host serving exactly `serve`."""
-    # Set before stopping: a failed restart still gets restored by frame_restore_served.
     run.frame_served = tuple(serve)
     stop_host(run, processes=processes)
     launch_host(run, serve=tuple(serve), processes=processes)
 
 
 def frame_restore_served(run, processes=PROCESSES):
-    """Stop a Host that a state restarted with another provider set and start the default set."""
     if getattr(run, "frame_served", None) is None:
         return
     run.frame_served = None
@@ -3182,7 +3003,6 @@ def frame_restore_served(run, processes=PROCESSES):
 def frame_initial_ready(terminal, first_wait=None, allow_exit=False):
     def ready(capture):
         text = capture.completed
-        # The dialog may sit on a card whose stitched sides frame each row.
         side, end = r"^ *(?:[┆|] +)?", r" *(?:[┆|] *)?$"
         guided = (any(re.search(side + re.escape(title) + end, text, re.M)
                       for title in frame_wording("Welcome to Rui"))
@@ -3245,7 +3065,6 @@ def frame_row_failure(state, plain):
 
 
 def frame_marker_cells(frame, text, compatible=False):
-    """Return the committed cells spanning text's first occurrence, or None."""
     for row in frame.cells:
         plain = "".join(cell.data for cell in row)
         markers = (text, *sorted(frame_wording(text) - {text})) if compatible else (text,)
@@ -3264,7 +3083,6 @@ def frame_marker_cells(frame, text, compatible=False):
 
 
 def frame_dim_failure(state, frame):
-    """Assert actual committed cell attributes, independent of theme colours."""
     for rule in state.get("expect_dim", []):
         if frame.columns < rule.get("min_columns", 1):
             continue
@@ -3278,8 +3096,6 @@ def frame_dim_failure(state, frame):
 
 
 def frame_style_failure(state, frame):
-    """Assert bold and foreground on `text` where it sits in the first row
-    holding `within` (default `text`), independent of the rest of that row."""
     for rule in state.get("expect_style", []):
         text, within = rule["text"], rule.get("within", rule["text"])
         cells = frame_marker_cells(frame, within)
@@ -3300,7 +3116,6 @@ def frame_style_failure(state, frame):
 
 
 def frame_background_failure(state, frame):
-    """Assert committed cell backgrounds under each marker, not output bytes."""
     for text, color in state.get("expect_background", {}).items():
         cells = frame_marker_cells(frame, text, compatible=True)
         if cells is None:
@@ -3323,8 +3138,6 @@ def is_full_overview(frame):
     text = frame.text
     if "+ New chat" not in text or "Settings" not in text or "Type a task" in text:
         return False
-    # Wide split layout draws its pane separator at column 40, row zero.
-    # A full overview has no separator at that cell.
     return frame.columns < 100 or frame.cells[0][40].data not in ("│", "|")
 
 
@@ -3337,8 +3150,6 @@ def frame_ready(terminal, state, allow_exit=False, sessions=None):
     if state.get("expect_viewport"):
         frame = terminal.frame
         state = frame_viewport_state(state, frame.columns, frame.lines)
-    # Transitions are asserted at the frame their last wait observed, not
-    # polled until a later frame happens to satisfy the regression oracle.
     if state.get("first_frame", False):
         return
     expected, absent = frame_expectations(state), frame_absences(state, sessions)
@@ -3396,7 +3207,6 @@ def frames_index(out, frames, png):
 
 
 def frame_capture_selected(state, selected):
-    """Only selected states produce and compare saved captures."""
     return state["name"] in selected
 
 
@@ -3478,8 +3288,6 @@ def frame_upgrade_run(run, state, build):
             (selected / "THIRD_PARTY_NOTICES.md").write_text("Synthetic selected release\n")
         frame_command(subprocess.run([str(actor), "--publish-install", str(isolated.home), str(selected), "released-install"],
                                      env=isolated.env(), capture_output=True, text=True, timeout=25), "select managed release")
-        # Persist deterministic cast timestamps first; upgrade ownership rejects
-        # loader overrides, so retire that Host before starting the real upgrade Host.
         staged_clock = getattr(isolated, "_shot_clock", None)
         if staged_clock is not None and state.get("cast"):
             launch_host(isolated, restartable=True)
@@ -3687,7 +3495,6 @@ def require_upgrade_fixture_user():
 
 
 class ShotsClock:
-    """A common stopped wall clock, with deterministic cast settlement seconds."""
     base = datetime.datetime(2026, 1, 1, 12, 0, 0)
     def __init__(self, path, cast_count):
         if cast_count > 300:
@@ -3718,7 +3525,6 @@ class ShotsClock:
 
 
 def shots_fixture_env(clock_path):
-    """Share a stopped, externally controlled wall clock across shot processes."""
     override = os.environ.get("VERIFY_RUI_FAKETIME_LIB")
     if override:
         candidates = [pathlib.Path(override).expanduser()]
@@ -3778,7 +3584,6 @@ def run_frames(args):
         if clock_dir is not None:
             shutil.rmtree(clock_dir)
         die(str(error))
-    # Keep the existing new command as the one run/fixture owner.
     output = io.StringIO()
     try:
         with contextlib.redirect_stdout(output):
@@ -3786,7 +3591,6 @@ def run_frames(args):
                                        active_capacity=scenario.get("active_capacity", 2), host_setenv=[],
                                        frame_env=fixture_env))
     except BaseException:
-        # Even a partially initialized run must be torn down; cmd_new writes run.json first.
         candidates = sorted((CACHE / "runs").glob(f"*-{build_run_tag(args.sha)}-{os.getpid()}"))
         if candidates and not args.keep:
             with contextlib.redirect_stdout(sys.stderr):
@@ -3799,7 +3603,6 @@ def run_frames(args):
         raise
     run = Run(output.getvalue().strip())
     run._shot_clock = shot_clock
-    # Match the review's home-relative working directory even in the empty overview.
     run.project = run.home / "code/rui"
     run.project.mkdir(parents=True, exist_ok=True)
     (run.project / "README.md").write_text("verify-rui project\n")
@@ -3811,13 +3614,9 @@ def run_frames(args):
     failed = False
 
     def capture_failure(target, state, size, reason):
-        # Freeze the last committed frame before rendering it. A resize can fail
-        # before or after the requested viewport has committed.
         try:
             frame = target.frame
         except (Exception, SystemExit):
-            # A collector error may make the normal accessor refuse reads;
-            # retain the last frame the collector had already committed.
             with target.condition:
                 frame = target.capture.frame
         if frame is None:
@@ -3879,16 +3678,12 @@ def run_frames(args):
                     launch_size = (140, launch_size[1])
                 target = FrameTerminal(run, state, launch_size)
                 opened = True
-                # Initial readiness is a committed Rui frame, not elapsed wall
-                # time or a terminal query. State-specific waits own later readiness.
                 stopped_marker = next((step["wait"] for step in state["steps"]
                                        if "The Host stopped." in step.get("wait", "")), None)
                 first_wait = steps[0].get("wait") if steps else None
                 frame_initial_ready(target, None if state.get("full_overview") else first_wait,
                                     allow_exit=bool(stopped_marker))
                 if state.get("full_overview"):
-                    # Escape returns from a wide launch chat and is harmless on
-                    # the narrow overview. The shared key owner handles lone Esc.
                     frame_steps(run, target, [{"keys": ["Esc"]}])
                     target.wait(lambda c: is_full_overview(c.frame), "committed full overview")
                 if getattr(args, "shots_fixture", False):
@@ -3912,7 +3707,7 @@ def run_frames(args):
                     try:
                         failure_capture = capture_failure(target, state, state_sizes[0], reason)
                     except (Exception, SystemExit):
-                        pass  # The capture error below retains the primary state failure.
+                        pass
             try:
                 if is_selected:
                     for index, size in enumerate(state_sizes):
@@ -3927,12 +3722,8 @@ def run_frames(args):
                                 target.resize(size)
                                 frame_upgrade_viewport(run, target, state)
                                 frame_ready(target, state, allow_exit=exiting, sessions=run.meta.get("sessions", {}))
-                            # Ordinary frames preserve the first committed transition.
-                            # Shots settle each viewport after its last step or resize.
                             capture_target = target
                             if getattr(args, "shots_fixture", False):
-                                # Freeze the settled frame under the collector lock;
-                                # later commits must not replace it before rendering.
                                 capture_target = argparse.Namespace(frame=target.settle_shot(allow_exit=exiting))
                             record = frame_capture(run, capture_target, out, state, size, reason)
                         except (Exception, SystemExit) as error:
@@ -3982,8 +3773,6 @@ def run_frames(args):
                             except (Exception, SystemExit) as error:
                                 if is_selected:
                                     failed = True
-                                    # Disposal can discover an error after the last
-                                    # capture. Keep its files, but never publish ok.
                                     for record in records[first_record:]:
                                         record.update(ok=False, status="failed", reason=record["reason"] or str(error))
                                     print(f"verify-rui: {state['name']}: disposal failed: {error}", file=sys.stderr)
@@ -4065,7 +3854,6 @@ def run_frames(args):
 
 
 def paired_frames(out, head, base, new_states=()):
-    """Join the existing captures by state and viewport, comparing committed cells."""
     sides = {}
     for side in ("before", "after"):
         records = json.loads((out / side / "frames.json").read_text())
@@ -4090,7 +3878,6 @@ def paired_frames(out, head, base, new_states=()):
 
 
 def render_paired_frames(out, pairs):
-    """Render paired captures for both frame comparisons and shots diffs."""
     sections = []
     for pair in pairs:
         caption = html.escape(f"{pair['name']} · {pair['size']}")
@@ -4117,7 +3904,6 @@ def render_paired_frames(out, pairs):
 
 
 def revision_scenario(sha, sizes):
-    """Read one pinned revision's default recipe, independent of the working tree."""
     raw = subprocess.check_output(["git", "-C", str(HERE.parents[4]), "show",
                                    f"{sha}:.claude/skills/verify-rui/scripts/frames.json"], text=True)
     return validate_scenario(json.loads(raw), sizes)
@@ -4126,14 +3912,11 @@ def revision_scenario(sha, sizes):
 def cmd_frames(args):
     if not getattr(args, "before", None):
         return run_frames(args)
-    # Check both builds before allocating either run; permit git's pinned ref spellings.
     def pinned(ref):
         return subprocess.check_output(["git", "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], text=True).strip()
     head, base = pinned(args.sha), pinned(args.before)
     for sha in (head, base):
         require_screen(load_build(sha))
-    # Each comparison side uses its own pinned recipe. Explicit --scenario intentionally
-    # supplies one recipe for both builds. Both still share the same runner.
     with tempfile.TemporaryDirectory(prefix="verify-rui-before-") as temporary:
         try:
             head_scenario = (load_scenario(args.scenario, args.sizes) if getattr(args, "scenario", None)
@@ -4149,7 +3932,6 @@ def cmd_frames(args):
                 before_scenario = revision_scenario(base, args.sizes)
             before_names = {state["name"] for state in before_scenario["states"]}
             new_states = selected - before_names
-            # Keep BASE's steps and assertions; drive the same requested viewports.
             for state in before_scenario["states"]:
                 if state["name"] in selected:
                     state["sizes"] = states[state["name"]]["sizes"]
@@ -4385,7 +4167,6 @@ def cmd_shots_merge(args):
 
 
 def publication_frames(out, states=None, include_same=False):
-    """Select media from the capture manifests, never from unrelated directory files."""
     if (out / "pairs.json").exists():
         data = json.loads((out / "pairs.json").read_text())
         rows, head, base = data["pairs"], data["head"], data["base"]
@@ -4468,7 +4249,6 @@ def screens_markdown(head, base, rows):
 
 
 def screens_parts(body):
-    """Locate the top-level Screens section without treating fenced examples as headings."""
     offset, start, fence = 0, None, None
     for line in body.splitlines(keepends=True):
         text = line.rstrip("\r\n")
@@ -4511,7 +4291,6 @@ def cmd_publish(args):
 
         gen = str(time.time_ns())
 
-        # The comment workflow consumes the same manifest shape as shots-merge.
         diff = {"changed": [], "new": [], "removed": [], "same_count": 0, "same": [], "failed": []}
         def published_record(record):
             if record is None:
@@ -4574,9 +4353,6 @@ def cmd_publish(args):
         print(f"https://github.com/{repository}/actions/workflows/screens-comment.yml")
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         die(f"publish failed: {error}")
-
-
-# ---------------------------------------------------------------- CLI
 
 
 def main():

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""CM-40: native Message images retain their bytes through provider delivery."""
 import base64
 import json
 import shutil
@@ -31,7 +30,6 @@ def wait_message(store, key):
 
 
 def cli_observation(store, receipt, observation, expected_parts):
-    # CLI-19: inspect and wait retain the admitted multipart identity and its readable owner.
     admitted_input = receipt["input"]
     admission = receipt["answer"]["admission"]
     session = receipt["context"]["session"]
@@ -59,7 +57,6 @@ def cli_observation(store, receipt, observation, expected_parts):
 
 
 def rejected_image(store, record, part_args, accepted):
-    # CLI-19: a rejected multipart receipt identifies the request, but has no admitted owner.
     target = "zzzzzz" if accepted["context"]["session"] != "zzzzzz" else "zzzzzy"
     key = "rejected-image"
     result = fixture.command("session", "send", "--store", store, "--session", target,
@@ -165,7 +162,6 @@ def run_case(root, provider, operation):
 
 
 def cli_rules(root):
-    # CLI-21: syntax and stdin selection are local and preserve scalar text bytes.
     state = root / "cli-rules"
     state.mkdir(mode=0o700)
     endpoint = fixture.SuccessEndpoint([
@@ -232,7 +228,6 @@ def cli_rules(root):
 
 
 def unsupported_model(root):
-    # CM-41: the existing model policy refuses before provider I/O.
     state = root / "unsupported"
     state.mkdir(mode=0o700)
     image = state / "image.png"

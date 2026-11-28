@@ -1,4 +1,3 @@
-"""CI-86: Invariant identifiers uniquely name their rows across catalogs."""
 import hashlib
 import json
 import re
@@ -17,7 +16,6 @@ TEST = re.compile(r'^\s*test\s*[\( ]\s*"([^"\n]+)"', re.MULTILINE)
 
 
 def catalogs():
-    """Every invariant catalog document; the README indexes them and holds no rows."""
     return sorted(path for path in CATALOGS.rglob('*.md') if path.name != 'README.md')
 
 
@@ -48,7 +46,6 @@ class InvariantCatalogTest(unittest.TestCase):
         self.assertEqual(duplicates, [], f'duplicate invariant IDs: {", ".join(duplicates)}')
 
     def test_catalog_rows_stay_inside_their_table(self):
-        """A blank line ends a Markdown table, so a row after one renders as loose text."""
         def detached(text):
             lines = text.splitlines()
             return [number for number, line in enumerate(lines, 1)
@@ -86,10 +83,7 @@ class InvariantCatalogTest(unittest.TestCase):
                 verify_vaxis_test_owners.verify(loaded, root)
 
     def test_named_migrated_owners_exist_once(self):
-        """CI-87: Migrated owner names identify one source test."""
         self.assert_external_owners_require_the_pin_and_exact_source()
-        # Unmigrated catalog rows name future owners without an ID prefix.
-        # Enforce the ID-prefixed owners that the migration has landed.
         tests = defaultdict(list)
         for root, suffix in ((ROOT / 'src', '*.zig'), (ROOT / 'build', '*.zig'), (ROOT / 'clients/ts/test', '*.ts')):
             for path in root.rglob(suffix):

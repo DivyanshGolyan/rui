@@ -61,9 +61,7 @@ interface Host {
 	instance: string;
 	info: HostInfo;
 	exited: Promise<Exit>;
-	/** Settles once the child's stdout has closed, so every line it wrote has been read. */
 	output: Promise<void>;
-	/** Settles with the `store_fenced` refusal the child writes on stdout before it exits. */
 	fenced: Promise<RuiStartError>;
 }
 
@@ -104,7 +102,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	#closing: Promise<void> | undefined;
 	#dead: Error | undefined;
 	#storeFailed: RuiStoreFailedError | undefined;
-	/** The one line this client holds for every watcher, and the registry of the Sessions they follow. */
 	readonly follows: Follows = new Follows((session, request) => readPage(this, session, request), { watch: (sessions) => this.#watchLine(sessions) });
 	#line: Line | undefined;
 	#lineSessions: readonly string[] = [];
@@ -225,13 +222,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		}
 	}
 
-	/**
-	 * The one classification of a failed attempt against `host`, shared by `call` and the line. A canonical Store failure
-	 * latches. A dispatch_fenced reply is classified only once the Host has exited, since stop and cleanup phases also send it.
-	 * A lost connection or a host_stopping reply settles the Host, then allows one retry; only the line (GET /v1/line) receives a
-	 * host_stopping reply. Returns when the attempt may be
-	 * retried; otherwise throws the error the caller reports.
-	 */
 	async #retryAfter(host: Host, error: unknown, retried: boolean): Promise<void> {
 		if (this.#storeFailed) throw this.#storeFailed;
 		if (error instanceof RuiRequestError && isCanonicalFailure(error)) throw this.#latchStoreFailed(error);
@@ -284,10 +274,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		});
 	}
 
-	/**
-	 * The one owner of the Store-failed latch. Every fence signal reaches it: a canonical 500 reply (`isCanonicalFailure`), and the
-	 * `store_fenced` line. The first latch wins, rejects the pending calls with the same error and stops restarts.
-	 */
 	#latchStoreFailed(cause: unknown): RuiStoreFailedError {
 		if (this.#storeFailed) return this.#storeFailed;
 		this.#storeFailed = new RuiStoreFailedError({ cause });
@@ -301,7 +287,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 		for (const waiter of this.#waiters.splice(0)) waiter.reject(error);
 	}
 
-	/** The line's watched set. Empty closes the line; otherwise an open line is sent the set, and a closed one reopens. */
 	#watchLine(sessions: readonly string[]): void {
 		this.#lineSessions = sessions;
 		if (sessions.length === 0) {
@@ -321,16 +306,10 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 			.catch((error: unknown) => this.follows.fail(error instanceof Error ? error : new RuiUnavailableError(String(error))))
 			.finally(() => {
 				this.#opening = false;
-				// A watch that arrived while this attempt was ending saw it as running, so it is opened here.
 				if (this.#lineSessions.length > 0 && !this.#line && !this.#closing && !this.#storeFailed) this.#openLine();
 			});
 	}
 
-	/**
-	 * Opens the line on the current Host and sends it the watched set; the Host nudges each listed Session, so every watcher
-	 * re-reads from its cursor. A refused or lost attempt follows the restart path, as `call` does: wait for the child to exit,
-	 * then reconnect to the Host that replaces it, once.
-	 */
 	async #connectLine(): Promise<void> {
 		for (let attempt = 1; ; attempt++) {
 			const host = await this.#ready();
@@ -352,7 +331,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	}
 
 	#lineFrame(frame: LineFrame): void {
-		// Only an answer to a watch set resets the count of closes: `hello` and `ping` arrive whether or not the Host read it.
 		if (frame.type === "changed" || frame.type === "resync" || frame.type === "failed") this.#silentCloses = 0;
 		switch (frame.type) {
 			case "changed":
@@ -362,7 +340,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 				this.follows.nudgeAll();
 				return;
 			case "failed":
-				// `host_stopping` needs no action: the Host closes the line, and the close reconnects once the child restarts.
 				if (frame.code === "store_failed") this.#latchStoreFailed(new RuiUnavailableError("the Rui Host's line reported store_failed"));
 				return;
 			default:
@@ -378,8 +355,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 			this.follows.fail(new RuiUnavailableError("the Rui Host sent a malformed line frame", { cause: error }));
 			return;
 		}
-		// A Host restart closes a line once and then answers its successor. A line that closes twice without answering a watch
-		// set is not a restart: the Host refuses that set, so reconnecting would repeat it.
 		if (++this.#silentCloses > 1) {
 			this.follows.fail(new RuiUnavailableError("the Rui Host closed its line twice without a frame"));
 			return;
@@ -426,11 +401,6 @@ export class Rui extends EventEmitter<{ exit: [ExitEvent] }> {
 	}
 }
 
-/**
- * The application's environment a child Host inherits: process basics, and the proxy and trust variables its transport
- * reads, so a Host behind a proxy or a private CA reaches its provider and models.dev. Secrets reach it only through
- * `{ env }` sources in the settings.
- */
 export const INHERITED_ENVIRONMENT = ["PATH", "HOME", "TMPDIR", ...TRANSPORT_ENVIRONMENT] as const;
 
 export function launchFor(settings: HostSettings, runtimeDir: string, options: ClientOptions = {}): Launch {
@@ -554,17 +524,14 @@ async function start(launch: Launch, spawned: (child: ChildProcess) => void): Pr
 	}
 }
 
-/** The Host's 500 reply for a fenced Store, the stable signal the Store fence latches on. */
 function isCanonicalFailure(error: RuiRequestError): boolean {
 	return error.type === "invocation_error" && error.code === "canonical_store_failure";
 }
 
-/** The Host's 503 reply while it is not in its open phase: a stop, a cleanup fence or a Store fence. Not a signal alone. */
 function isDispatchFenced(error: RuiRequestError): boolean {
 	return error.type === "host_unavailable" && error.code === "dispatch_fenced";
 }
 
-/** Resolves with `done`, or with `fallback` once `ms` passes. The timer is cleared as soon as the wait settles. */
 async function bounded<T>(done: Promise<T>, ms: number, fallback: T): Promise<T> {
 	const cancel = new AbortController();
 	try {
@@ -576,17 +543,12 @@ async function bounded<T>(done: Promise<T>, ms: number, fallback: T): Promise<T>
 	}
 }
 
-/**
- * Waits for a lost or fenced child to exit, bounded by the shutdown grace (D129), then for its stdout to drain so a final
- * `store_fenced` line has been read. Resolves whether the child exited in time.
- */
 async function settle(host: Host): Promise<boolean> {
 	const gone = await bounded(host.exited.then(() => true), CLOSE_GRACE_MS, false);
 	if (gone) await drained(host);
 	return gone;
 }
 
-/** Lets a stopped child's stdout deliver its final lines, bounded so a grandchild holding the pipe cannot stall us. */
 async function drained(host: Host): Promise<void> {
 	await bounded(host.output, OUTPUT_GRACE_MS, undefined);
 }

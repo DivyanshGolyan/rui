@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Linux allocator diagnostic using the unchanged larger-event H2 oracle."""
 import argparse
 import hashlib
 import json

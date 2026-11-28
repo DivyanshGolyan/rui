@@ -46,8 +46,6 @@ DOMAIN_REACH = {
 FORMAT_SOURCES = "src"
 FORMAT_SUFFIXES = (".zig", ".sql")
 FORMAT_OWNERS = {"src/store/history.zig", "src/store/schema.zig"}
-# A generated lookup of statements the owners and tests already build (tests/ci/rsql_table.py); its text is counted where
-# it is written, so the table itself is not a writer.
 FORMAT_GENERATED = {"src/store/rsql_table.zig"}
 FORMAT_WRITE = {
     "user_version": re.compile(r"PRAGMA\s+user_version\s*="),
@@ -57,8 +55,6 @@ FORMAT_WRITE = {
 }
 FORMAT_RULE = ("only src/store/history.zig and src/store/schema.zig write the Store format; build an old format with "
                "history.openAt or history.build (src/store/history.zig)")
-# Shrink-only ratchet: each existing test-code writer of the format, by file and kind. A new writer, or a count that
-# grows, fails; a count that drops must be lowered here. Each entry is a format built by hand that history.zig should own.
 FORMAT_WRITERS = {
     ("src/store/mysql_dialect_check.zig", "format insert"): 12,
     ("src/store/mysql_testing.zig", "format update"): 6,
@@ -81,8 +77,6 @@ FORMAT_WRITERS = {
 }
 
 
-# The format lint's own tokeniser. Unlike caller_errors.lex it keeps Zig multiline-string lines (`\\`), whose SQL is
-# written there, and drops only `//` comments. SQL files have no comment form the lint needs, except `--`.
 FORMAT_TOKEN = re.compile(
     r'//[^\n]*|\\\\[^\n]*|@"(?:\\.|[^"\\])*"|"(?:\\.|[^"\\])*"|'
     r"'(?:\\.|[^'\\])*'|@?[A-Za-z_][A-Za-z_0-9]*|=>|[^\s]"
@@ -120,10 +114,6 @@ def format_violations(root=ROOT, writers=None):
     return messages
 
 
-# Shrink-only ratchet for the fixtures a hand-built old-format Store is assembled from. Test code outside the
-# fixture owners (history.zig builds old formats forward; testing.zig defines the fixtures) names them to build a
-# format by hand. Counted per file as code tokens, so a struct field such as `.baseline_rows = true` is not a
-# reference. A new hand-built old-format Store fails here and must go through history.build.
 BASELINE_NAMES = {"baseline_sqlite_ddl", "baseline_mysql_ddl", "baseline_mysql_rows", "baseline_rows"}
 BASELINE_OWNERS = {"src/store/history.zig", "src/store/testing.zig"}
 BASELINE_REFERENCES = {

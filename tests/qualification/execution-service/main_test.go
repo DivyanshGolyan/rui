@@ -15,7 +15,6 @@ import (
 )
 
 func TestCI79ExecutionServiceRequestOracle(t *testing.T) {
-	// CI-79
 	body := wireRequest("/workspace", "k7m2qx", [][]byte{userItem("capacity-1-0")})
 	if bytes.Equal(body, wireRequest("/workspace", "k7m2qy", [][]byte{userItem("capacity-1-0")})) {
 		t.Fatal("request oracle ignored the configuration's allocated identity")

@@ -29,11 +29,9 @@ interface Fixture {
 	session: Awaited<ReturnType<Rui["sessions"]["create"]>>;
 	requests: string[];
 	paths: string[];
-	/** Stops the client and the provider, and removes the fixture's directory. */
 	close(): Promise<void>;
 }
 
-/** A local Host over a scripted provider, with one Session that answers each Message with `answer N`. */
 async function openFixture(root: string): Promise<Fixture> {
 	const cert = join(root, "cert.pem");
 	const key = join(root, "key.pem");
@@ -121,7 +119,6 @@ test("follow wakes for two local sends and makes no requests between them while 
 				}
 				if (entry.kind === "turn_ended") {
 					assert.equal(entry.ending, "done", `unexpected turn ending: ${JSON.stringify(entry)}`);
-					// The rows of a commit are their own read; the Session is idle once its turn's last row is delivered.
 					events.emit("idle");
 				}
 			}
@@ -130,7 +127,6 @@ test("follow wakes for two local sends and makes no requests between them while 
 			if (!controller.signal.aborted) throw new Error("following feed ended before cancellation");
 		});
 		await Promise.race([firstIdle, unexpectedEnd]);
-		// The Host nudges once per commit around creation, and each nudge is read. Those reads settle before the idle window.
 		await sleep(600);
 		const initialPages = pages;
 		await sleep(600);
@@ -188,7 +184,6 @@ test("a followed feed re-watches its Session after the Host is killed and restar
 		const [exit] = await exited;
 		assert.equal(exit?.restarting, true, "the Host is restarted, not latched");
 
-		// The new Host's line opens with the watched set, so its nudge reads the Session from the cursor and delivers the answer.
 		turn = turns();
 		await rui.getSession(session.id).send("message 2", { idempotencyKey: "restart:2" });
 		await turn;

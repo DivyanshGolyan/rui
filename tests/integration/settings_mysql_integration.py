@@ -192,8 +192,6 @@ def main():
         private(host)
         close(host)
         released()
-        # A saved Host directory is sufficient for the starter and every
-        # client. Neither the CLI environment nor argv contains the URL.
         for explicit_interface in (False, True):
             directory = root / ("saved-explicit" if explicit_interface else "saved-default")
             client_home = root / ("client-explicit" if explicit_interface else "client-default")
@@ -247,8 +245,6 @@ def main():
                           scalar=lambda statement: int(sql(f"USE {database};" + statement)))
         released()
 
-        # Post-login access checks cover both ownership writes: SELECT-only
-        # cannot INSERT, and SELECT+INSERT still cannot advance the epoch.
         for user, privileges in limited_logins:
             limited_password = secrets.token_hex(24)
             sql(f"CREATE USER '{user}'@'localhost' IDENTIFIED BY '{limited_password}';"

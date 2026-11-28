@@ -86,7 +86,6 @@ print(time.monotonic_ns())
 PY
     ) || started=unavailable
     status=0
-    # A hung case fails on its own deadline, naming itself, before the CI step limit.
     python3 "$directory/../ci/case_deadline.py" "${RUI_CASE_TIMEOUT_SECONDS:-900}" "$@" || status=$?
     verdict=passed
     if [ "$status" -ne 0 ]; then verdict=failed; fi
@@ -144,7 +143,6 @@ if [ "$part" = parallel ] || [ "$part" = callers ]; then
     if [ "$part" = parallel ]; then
         unit_mode=aggregate
         if [ -n "$store_binary" ]; then unit_mode=native; fi
-        # Give Store's exclusive prelude the first chance at the server lease.
         if [ -n "$store_binary" ]; then
             run_case execution store python3 "$directory/host_process.py" exec env RUI_TEST_EXACT_INACTIVITY=0 python3 "$directory/../ci/store_shards.py" run "$store_binary" --timeout 1200
         fi

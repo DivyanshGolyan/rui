@@ -228,7 +228,6 @@ class OpenPrTest(unittest.TestCase):
         self.assertIsNone(open_pr.body_refusal(pr, "example/rui", changes=lambda base: (["docs/a.md"], [])))
 
     def test_a_ui_pr_opens_or_turns_ready_only_with_its_screens_on_hand(self):
-        # #2277, #2297, #2299, #2305 and #2306 changed UI with no screens; only admission, last, said so.
         body = "No issue: fix main's red tests after the watch tool arrived\n\n## Summary\n\n```\nx\n```\n"
         ui, no_ui = (lambda paths, base=None: True), (lambda paths, base=None: False)
         comment, no_comment = (lambda repo, number: True), (lambda repo, number: False)

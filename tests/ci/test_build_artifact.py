@@ -432,8 +432,6 @@ else:
                             code = failure.code
                     self.assertEqual(code, int(exit))
                     self.assertFalse((self.root / 'gates').exists())
-                    # restore refetches over a rejected handoff; compile keeps setup's sources
-                    # so their restored, restat-repaired manifests still hit.
                     packages = 'fetched\n' if operation == 'restore' else 'restored by setup\n'
                     self.assertEqual((self.root / 'compiled-packages').read_text(), packages)
                     self.assertEqual((self.root / 'zig-pkg/pinned-source').read_text(), packages)

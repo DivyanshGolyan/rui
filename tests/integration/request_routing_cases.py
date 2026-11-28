@@ -1,4 +1,3 @@
-"""Fresh-process consumers of a client's immutable capture and routing pair."""
 import json
 import pathlib
 import subprocess
@@ -49,8 +48,6 @@ def capture_routing(binary, directory, root, env, *, message=None):
         assert result.returncode == 0 and result.stdout == "capture route answer", result
         assert waiting["observation"]["state"] == "completed", waiting
     else:
-        # Configure is not a Message. This must be the Host's typed answer,
-        # not a failure to discover the captured endpoint.
         assert result.returncode != 0 and any(
             line.startswith("{") and json.loads(line).get("error", {}).get("code") == "result_not_found"
             for line in result.stderr.splitlines()), result

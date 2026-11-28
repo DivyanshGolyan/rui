@@ -1,30 +1,20 @@
-//! Import paths and the literal @import walk (deep-modules U3). `targets` lists
-//! the files one parsed file imports outside its test declarations, as
-//! tests/ci/import_architecture.py `scoped_imports` does, with named modules.
-//! `Memory` is the in-memory Reader that the tests use.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 
-/// Reads one repo-relative file. Tests pass a `Memory`.
 pub const Reader = struct {
     context: ?*const anyopaque,
     read: *const fn (context: ?*const anyopaque, arena: Allocator, path: []const u8) anyerror![]const u8,
 };
 
-/// Set when a load fails: the file at fault and the reason.
 pub const Failure = struct { path: []const u8 = "", reason: []const u8 = "" };
 
-/// `name` is what `@import(name)` says; `path` is the repo-relative file it names.
 pub const NamedModule = struct { name: []const u8, path: []const u8 };
 
 pub const Error = Allocator.Error || error{NonLiteralImport};
 
-/// One literal `@import` that names a repo-relative file: `literal` is the text between the quotes.
 pub const Import = struct { literal: []const u8, path: []const u8 };
 
-/// The file name without directories or `.zig`.
 pub fn stem(path: []const u8) []const u8 {
     return withoutZig(baseName(path));
 }
@@ -41,7 +31,6 @@ pub fn dirName(path: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, path, '/')) |i| path[0..i] else "";
 }
 
-/// `path` without the root directory and its slash, when it is inside it.
 pub fn relative(root_dir: []const u8, path: []const u8) []const u8 {
     if (root_dir.len == 0) return path;
     if (path.len > root_dir.len and std.mem.startsWith(u8, path, root_dir) and path[root_dir.len] == '/') {
@@ -50,7 +39,6 @@ pub fn relative(root_dir: []const u8, path: []const u8) []const u8 {
     return path;
 }
 
-/// Joins `rel` onto the directory `dir`, resolving `.` and `..`.
 pub fn joinPath(arena: Allocator, dir: []const u8, rel: []const u8) Allocator.Error![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     for ([_][]const u8{ dir, rel }) |chunk| {
@@ -68,7 +56,6 @@ pub fn joinPath(arena: Allocator, dir: []const u8, rel: []const u8) Allocator.Er
     return std.mem.join(arena, "/", parts.items);
 }
 
-/// The repo-relative file a literal import names, or null for an external one.
 pub fn resolve(arena: Allocator, from: []const u8, imported: []const u8, root: []const u8, modules: []const NamedModule) Allocator.Error!?[]const u8 {
     if (std.mem.eql(u8, imported, "root")) return root;
     if (std.mem.endsWith(u8, imported, ".zig")) return try joinPath(arena, dirName(from), imported);
@@ -80,7 +67,6 @@ pub fn resolve(arena: Allocator, from: []const u8, imported: []const u8, root: [
 
 const TokenSpan = struct { first: Ast.TokenIndex, last: Ast.TokenIndex };
 
-/// The literal imports of `ast` that name a file, outside its test declarations.
 pub fn targets(arena: Allocator, ast: *const Ast, path: []const u8, root: []const u8, modules: []const NamedModule, failure: *Failure) Error![]const Import {
     var tests: std.ArrayList(TokenSpan) = .empty;
     for (0..ast.nodes.len) |i| {
@@ -121,7 +107,6 @@ fn inTest(spans: []const TokenSpan, token: Ast.TokenIndex) bool {
     return false;
 }
 
-/// Fixture files for tests: paths and their text, read from memory.
 pub const Memory = struct {
     entries: []const Entry,
 

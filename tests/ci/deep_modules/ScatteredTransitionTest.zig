@@ -1,5 +1,3 @@
-//! Tests for `scattered-transition`, the owner of catalog invariant CI-104: one fixture per case, expected values written by hand.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Diagnostic = @import("Diagnostic.zig");
@@ -24,8 +22,6 @@ fn checked(arena: Allocator, entries: []const Sources.Memory.Entry) ![]const Dia
     return Setters.check(arena, &loaded.sources, &loaded.items, refs, null, .state);
 }
 
-/// `q.zig` with `Q` (`members` inside its braces), and `user.zig` with `in_user` functions that run `stmt` on a `Q`, then `extra`.
-/// Each function ends in a second statement, so that none is itself a one-line setter.
 fn fixture(arena: Allocator, members: []const u8, stmt: []const u8, in_user: usize, extra: []const u8) ![]const Sources.Memory.Entry {
     var user: std.ArrayList(u8) = .empty;
     try user.appendSlice(arena, "const std = @import(\"std\");\nconst q = @import(\"q.zig\");\n");

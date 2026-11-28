@@ -29,7 +29,6 @@ test("TS-13 a Store fence latches RuiStoreFailedError over every signal, and not
 			const exited = once(rui, "exit");
 			const first = failureOf(info(rui));
 			await exited;
-			// The exit handler schedules the restart before emitting; this call waits in the restart's waiters.
 			const queued = failureOf(info(rui));
 			const [a, b] = await Promise.all([first, queued]);
 			assert.ok(a instanceof RuiStoreFailedError);
@@ -46,7 +45,6 @@ test("TS-13 a Store fence latches RuiStoreFailedError over every signal, and not
 			{ kind: "hold", status: 500, body: unrelatedInvocation },
 		]);
 		try {
-			// The first request is the canonical reply; the second is held until the latch has been observed.
 			const latched = failureOf(info(rui));
 			const inFlight = failureOf(info(rui));
 			const first = await latched;

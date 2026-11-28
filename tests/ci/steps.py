@@ -20,22 +20,17 @@ import sys
 
 
 def record_path():
-    """The job's failure record, or None outside GitHub Actions."""
     temp = os.environ.get("RUNNER_TEMP")
     return Path(temp) / "rui-failed-steps.jsonl" if temp else None
 
 
-# The last lines of a failed step's output that the record keeps for promotion's suspects report.
 EXCERPT_LINES = 30
 EXCERPT_WIDTH = 300
-# A failing test or command names itself early and the build summary fills the tail (run 77 named its failed
-# Store tests 200 lines above the end), so the excerpt leads with the first lines shaped like a failure.
 FAILURE_MARK = re.compile(r"^(?:error: |FAIL\b|Traceback \(|thread \d+ panic|[\w.]*(?:Error|Exception): |.*\bfailed: exit=)")
 FAILURE_MARKS = 10
 
 
 def excerpt_of(output):
-    """The step's first distinct failure-shaped lines above its tail, then its last EXCERPT_LINES lines."""
     lines = output.splitlines()
     tail = lines[-EXCERPT_LINES:]
     marks = list(dict.fromkeys(line for line in lines[:len(lines) - len(tail)] if FAILURE_MARK.match(line)))
@@ -44,7 +39,6 @@ def excerpt_of(output):
 
 
 def record_failure(name, argv, output=""):
-    """Append a failed step: what promotion.py replays and ranks suspects for, with its failure lines and tail."""
     if path := record_path():
         entry = dict(name=name, argv=argv)
         if excerpt := excerpt_of(output):
@@ -54,7 +48,6 @@ def record_failure(name, argv, output=""):
 
 
 def failures(path):
-    """Recorded failed steps in run order; none when nothing was recorded."""
     if not path.exists():
         return []
     return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
@@ -83,7 +76,6 @@ def main():
         if args.output_root:
             env["STEP_OUTPUT"] = str(args.output_root / name)
         print(f"::group::{name}: {command}", flush=True)
-        # The output streams to the log as it runs; its last lines go in the record for promotion's suspects report.
         tail = deque(maxlen=EXCERPT_LINES)
         process = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                    errors="replace")

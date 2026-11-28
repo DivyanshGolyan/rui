@@ -52,9 +52,6 @@ class TerminalTimesTest(unittest.TestCase):
 class ExclusiveOwnerTest(unittest.TestCase):
     def test_every_server_global_mutator_is_in_the_exclusive_owner(self):
         import flake_sources
-        # Both files hold MySQL tests that reach SET GLOBAL. The contract suite
-        # reaches the helpers in mysql_testing.zig through its `mt.` alias, so
-        # the callee closure runs across both files.
         sources = {
             "store.mysql_testing.test.": (ROOT / "src/store/mysql_testing.zig").read_text(),
             "store.engine_contract.test.": (ROOT / "src/store/engine_contract.zig").read_text(),
@@ -122,8 +119,6 @@ class LauncherTest(unittest.TestCase):
             "i,k = map(int, os.environ['RUI_UNIT_SHARD'].split('/'))\n"
             f"directory = Path({str(self.directory)!r})\n"
             "(directory / ('ready-' + str(i))).touch()\n"
-            # FIFO is the actual gate; every child must start before parent can
-            # release them. A serialized launcher would reach its deadline.
             "with open(directory / ('gate-' + str(i))) as gate: gate.read()\n"
             f"with open({str(events)!r}, 'a') as event: event.write(str(i) + ':' + os.environ['RUI_UNIT_MYSQL_NAMESPACE'] + '\\n')\n"
             "Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=1 migrations=' + str(int(i == 0)) + ' conformance=1\\n')\n"
@@ -208,12 +203,9 @@ class LauncherTest(unittest.TestCase):
 
     @contextmanager
     def process_deadline_after_marker(self, timeout):
-        # Keep the process clock still until the parser has identified the
-        # active test, then advance it beyond the original process deadline.
         clock = SimpleNamespace(now=0)
         started = time.monotonic()
         def monotonic():
-            # Bound a broken fixture that never emits its marker.
             return timeout + 1 if time.monotonic() - started >= 60 else clock.now
         original = shards.TerminalTimes.feed
         def feed(parser, data, now):
@@ -308,7 +300,6 @@ class LauncherTest(unittest.TestCase):
         native = shards.Result("native", 1, 0, [], "native diagnostic", ["/tmp/unit-native-tests"],
                                [("codex_auth.test.refresh", "failed (TestUnexpectedResult)")])
         output += self.failure_log(native)
-        # A legacy server runner outside the launcher must retain its own cause.
         output += "error: 'h2.test.settings ack' failed\nfailed command: /tmp/test-h2 --listen=-\n"
         causes = report_issue.failure_causes(output, report_issue.fixtures())
         self.assertEqual([(cause.zig_test, cause.zig_binary) for cause in causes],
@@ -321,8 +312,6 @@ class LauncherTest(unittest.TestCase):
         import report_issue
         import threading
         stop = threading.Event()
-        # The start marker is a deterministic gate: cancellation follows parsing
-        # it, without depending on which thread the scheduler runs first.
         original = shards.TerminalTimes.feed
         def feed(parser, data, now):
             original(parser, data, now)
@@ -549,8 +538,6 @@ class LauncherTest(unittest.TestCase):
                      "set RUI_TEST_ZIG_METADATA_PROBE=1 for compiled assignment domain and mutation")
 class CompilerShardTest(unittest.TestCase):
     def test_complete_recorded_inventory_with_additions_removals_and_drop_mutation(self):
-        # One committed table holds both roots. Each root's recorded names are an
-        # independent full-root inventory; check each against a no-op root.
         recorded = json.loads((ROOT / "tests/ci/unit_test_times.json").read_text())
         self.assertGreater(len([name for name in recorded if name.startswith("store.")]), 100)
         for index, prefix in ((1, "store.test."), (0, "native.test.")):
@@ -593,8 +580,6 @@ class CompilerShardTest(unittest.TestCase):
                     with patch.dict(os.environ, RUI_UNIT_SHARD=f"{index}/{count}"):
                         selected.extend(inventories.query(binary))
                 inventories.compare(complete, selected)
-            # Mutate the real generated selection seam: the chosen test is
-            # omitted from every shard while the unsharded oracle is unchanged.
             target = complete[0]
             runner.write_text(generated.replace("if (owner != shard.index) continue;",
                 "if (owner != shard.index or std.mem.eql(u8, test_fn.name, " + json.dumps(target) + ")) continue;"))

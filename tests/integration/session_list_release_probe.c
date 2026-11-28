@@ -11,8 +11,6 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Opt-in Linux proof only. Intercept the actual Store report descriptor;
- * existing stdin/stderr provide control, with no added Host descriptor. */
 static int (*real_close)(int);
 static atomic_uint hits;
 static _Thread_local int probing;
@@ -81,7 +79,5 @@ int close(int fd) {
     }
     probing = 0;
     errno = original_errno;
-    /* In leak mode, deliberately relinquish ownership without closing the
-     * same real report fd. Charge/counter release and the milestone proceed. */
     return held ? real_close(fd) : 0;
 }

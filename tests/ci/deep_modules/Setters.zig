@@ -1,12 +1,3 @@
-//! `hand-set-flag` and `scattered-transition`: a field that two or more production functions
-//! assign a value that ignores what it held. A flag is set to a fixed value (`x.f = true`,
-//! `x.f |= bits`); a state is an enum or tagged union literal (`x.f = .closed`) in a field that
-//! the type's own file branches on (`switch`, `==`, `!=`). Each of those functions decides by hand
-//! when it happens, so the rule is copied into all of them, and one that forgets is a stale screen,
-//! a missed wake or a transition the others never check. A function whose whole body is such an
-//! assignment (`fn markDirty(self) void { self.dirty = true; }`) is no writer itself: its callers
-//! are. A structural property, not a count: one writer is a decision, two copies are a braid.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Circle = @import("Circle.zig");
@@ -18,7 +9,6 @@ const Types = @import("Types.zig");
 const ItemId = Items.ItemId;
 const NodeId = Sources.NodeId;
 
-/// The reference that sets a field, by index into the references, for each function that does.
 const Setters = std.AutoArrayHashMapUnmanaged(ItemId, u32);
 
 pub const Kind = enum {
@@ -54,7 +44,6 @@ pub const Kind = enum {
     }
 };
 
-/// The fields that the code of their own file branches on.
 fn branchedOn(arena: Allocator, items: *const Items.Items, refs: []const References.Reference) Allocator.Error!std.AutoHashMapUnmanaged(ItemId, void) {
     var out: std.AutoHashMapUnmanaged(ItemId, void) = .empty;
     for (refs) |reference| {
@@ -63,10 +52,8 @@ fn branchedOn(arena: Allocator, items: *const Items.Items, refs: []const Referen
     return out;
 }
 
-/// The diagnostics of `kind` in `refs`, limited to `scope` when it is set.
 pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, scope: ?NodeId, kind: Kind) Allocator.Error![]const Diagnostic.Diagnostic {
     const branched = if (kind == .state) try branchedOn(arena, items, refs) else std.AutoHashMapUnmanaged(ItemId, void).empty;
-    // A function whose whole body sets one field is a setter of it, not a writer.
     var setter_of: std.AutoHashMapUnmanaged(ItemId, ItemId) = .empty;
     for (refs) |reference| {
         if (reference.sets != kind.sets() or !isTarget(sources, items, branched, kind, reference.item)) continue;
@@ -99,20 +86,15 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
     return found.items;
 }
 
-/// Whether the name of `reference` is called: followed by an opening parenthesis, as in `x.mark()` and `Q.mark(x)`, and not passed or returned as a value.
 fn isCall(sources: *const Sources, reference: References.Reference) bool {
     const tree = &sources.files[@backingInt(reference.file)].ast;
     return reference.token + 1 < tree.tokens.len and tree.tokenTag(reference.token + 1) == .l_paren;
 }
 
-/// Whether `field` is a flag or state of `kind`: a flag is any field that holds something, a
-/// state one that its own file branches on.
 fn isTarget(sources: *const Sources, items: *const Items.Items, branched: std.AutoHashMapUnmanaged(ItemId, void), kind: Kind, field: ItemId) bool {
     return isFlag(items, field) and (kind == .flag or (branched.contains(field) and isStateType(sources, items, field)));
 }
 
-/// Whether the declared type of `field` is an enum or a union, or an optional of one: an
-/// initializer such as `.{ .a = 1 }` also builds a plain struct, so the type decides.
 fn isStateType(sources: *const Sources, items: *const Items.Items, field: ItemId) bool {
     const item = items.get(field);
     const ast = &sources.files[@backingInt(item.file)].ast;
@@ -141,7 +123,6 @@ fn isEnumOrUnion(ast: *const std.zig.Ast, node: std.zig.Ast.Node.Index) bool {
     };
 }
 
-/// Whether `field` is a field of a type that holds something.
 fn isFlag(items: *const Items.Items, field: ItemId) bool {
     const item = items.get(field);
     if (item.kind != .field or item.holds_nothing) return false;
@@ -149,7 +130,6 @@ fn isFlag(items: *const Items.Items, field: ItemId) bool {
     return items.get(parent).kind == .type;
 }
 
-/// Whether the body of `function` is exactly one assignment.
 fn wholeBody(sources: *const Sources, items: *const Items.Items, function: ItemId) bool {
     const item = items.get(function);
     if (item.kind != .function) return false;
@@ -255,7 +235,6 @@ fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Ite
     };
 }
 
-/// The modules with their functions, most first, the rest of them counted as one.
 fn modulesShown(arena: Allocator, tallies: []const Diagnostic.Tally) Allocator.Error![]const Diagnostic.Tally {
     if (tallies.len <= Diagnostic.held_in_mind) return tallies;
     const shown = try arena.alloc(Diagnostic.Tally, Diagnostic.held_in_mind + 1);

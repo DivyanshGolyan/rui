@@ -54,7 +54,6 @@ from report_issue import LABEL as CI_RED_LABEL
 REPO = "DivyanshGolyan/rui"
 CODEX = "chatgpt-codex-connector[bot]"
 RED_MAIN_KNOWN_FROM = "2026-11-18T14:53:24Z"
-# Scheduled Promote's per-cause issues (promote.yml, qualification-tier.yml).
 RED_MAIN_LABEL = "main-red"
 STAGES = ("opened", "codex_requested", "codex_reviewed", "codex_clean", "ready",
           "admission_green", "merged", "released")

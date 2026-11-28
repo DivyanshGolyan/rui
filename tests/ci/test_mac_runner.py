@@ -1,5 +1,3 @@
-"""Runner policy domain, mutation controls and workflow/hook handoffs."""
-
 import copy
 import itertools
 import json
@@ -29,7 +27,6 @@ def runner(status="online", busy=False, label="rui-mac"):
 
 
 def cases():
-    # This oracle states the accepted contract independently of decide's branches.
     events = ["pull_request", "workflow_dispatch", "workflow_call", "push", "pull_request_target", "schedule", ""]
     states = [None, [], [runner("offline")], [runner(busy=True)], [runner()],
               [runner(label="other")], [runner("offline"), runner()],
@@ -70,7 +67,6 @@ class DecisionTest(unittest.TestCase):
         self.assertEqual(count, 112)
 
     def test_each_policy_condition_has_a_negative_control(self):
-        # Each removed guard must produce a different result for a domain witness.
         source = Path(mac_runner.__file__).read_text()
         mutations = [
             ('switch == "off"', 'False'),
@@ -158,7 +154,6 @@ class DecisionTest(unittest.TestCase):
 SHORTER = {"mac_queued": 0, "hosted_queued": 1, "hosted_running": 0}
 LONGER = {"mac_queued": 2, "hosted_queued": 1, "hosted_running": 0}
 OFFLINE_SENTENCE = "Hosted macOS is selected because the rui-mac runner is offline."
-# (name, option overrides, runners, queue, route, offline flag); every admitted row is a trusted dispatch.
 OFFLINE_CASES = [
     ("switch off", {"switch": "off"}, [runner("offline")], None, HOSTED, False),
     ("not admitted", {"event_name": "push"}, [runner("offline")], None, HOSTED, False),
@@ -183,7 +178,6 @@ class OfflineWarningTest(unittest.TestCase):
         return options
 
     def run_main(self, options, runners, queue):
-        # Drives the CLI as CI does: its env contract, its GITHUB_OUTPUT route and its stdout annotations.
         with tempfile.TemporaryDirectory() as directory:
             temp = Path(directory)
             (temp / "event").write_text("{}")
@@ -310,9 +304,6 @@ class AdapterTest(unittest.TestCase):
         tier = (ROOT / ".github/workflows/qualification-tier.yml").read_text()
         self.assertRegex(tier.split("\npermissions:", 1)[0], r"(?m)^      MAC_RUNNER_STATUS_TOKEN:\n        required: false$")
         token = ["MAC_RUNNER_STATUS_TOKEN: ${{ secrets.MAC_RUNNER_STATUS_TOKEN }}"]
-        # Runner routing is the one input the tier's callers may pass: Promote passes the token so a dispatched
-        # promotion's macOS jobs may route to rui-mac, and the tier's own check passes it on. A scheduled
-        # event is not admitted to rui-mac, so its jobs stay hosted whatever the token holds.
         for path, job, uses, expected in ((".github/workflows/qualification-tier.yml", "selected", "check.yml", token),
                                           (".github/workflows/promote.yml", "qualify", "qualification-tier.yml", token)):
             with self.subTest(caller=path):
@@ -353,8 +344,6 @@ class AdapterTest(unittest.TestCase):
 class HookTest(unittest.TestCase):
     @staticmethod
     def supervise(hook, env, cwd=None):
-        # The hook's parent must be disposable: refusal kills the job worker.
-        # This supervisor deliberately continues after a failed child, as always() does.
         script = ("import subprocess, sys; subprocess.run(['bash', sys.argv[1]]); "
                   "print('ALWAYS_STEP_RAN', flush=True)")
         return subprocess.run([sys.executable, "-c", script, str(hook)], env=env,
@@ -446,7 +435,6 @@ class HookTest(unittest.TestCase):
                     writable = temp / "writable-bytecode"
                     writable.mkdir()
                     (policy / "__pycache__").symlink_to(writable, target_is_directory=True)
-                    # Forge a timestamp/size-valid cache using the hook's interpreter.
                     forge = ("import importlib.util,marshal,pathlib,py_compile,sys; "
                              "p=pathlib.Path(sys.argv[1]); c=pathlib.Path(importlib.util.cache_from_source(str(p))); "
                              "py_compile.compile(str(p),cfile=str(c),doraise=True); "
@@ -463,7 +451,6 @@ class HookTest(unittest.TestCase):
                 result = self.supervise(hook, env)
                 self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
                 self.assertIn("allowlisted", result.stderr)
-                # Restoring ordinary import proves that each collision can admit it.
                 hook.write_text(source.replace(loader, unsafe))
                 result = self.supervise(hook, env)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -480,7 +467,6 @@ class HookTest(unittest.TestCase):
                 result = self.supervise(hook, dict(os.environ, GITHUB_REPOSITORY="wrong/repo"))
                 self.assertEqual(result.returncode, -signal.SIGKILL, result.stderr)
                 self.assertNotIn("ALWAYS_STEP_RAN", result.stdout)
-            # Removing hard refusal recreates the upstream exit-only bypass.
             self.assertIn('kill -KILL "$PPID"', source)
             hook.write_text(source.replace('kill -KILL "$PPID"', ':'))
             result = self.supervise(hook, dict(os.environ, GITHUB_REPOSITORY="wrong/repo"))
@@ -524,8 +510,6 @@ class HookTest(unittest.TestCase):
             event.write_text(json.dumps({"repository": {"full_name": REPO}, "sender": {"login": TRUSTED}}))
             env = {"GITHUB_REPOSITORY": REPO, "GITHUB_EVENT_NAME": "workflow_dispatch", "GITHUB_ACTOR": TRUSTED,
                    "GITHUB_TRIGGERING_ACTOR": TRUSTED, "GITHUB_EVENT_PATH": str(event)}
-            # launchd 1 -> service 10 -> listener 20 -> worker 30 -> hook bash 40 -> hook python 50;
-            # 60 is a leftover Host, 70 its child, 80 a leftover started by launchd.
             table = "1 0\n10 1\n20 10\n30 20\n40 30\n60 1\n70 60\n80 1\n"
 
             def ps_or_du(argv, **_kwargs):
@@ -579,7 +563,6 @@ class RegistrationTest(unittest.TestCase):
         for registered_id, state, local_index, credentials in itertools.product([None, 7], range(6), range(6), [False, True]):
             record = mac_runner.registration_record("old-host-rui", registered_id)
             local = locals_[local_index]
-            # Independent expected table; no current hostname participates in identity.
             local_valid = local_index in (0, 1) or (registered_id is None and local_index == 2)
             if (not local_valid or state == 5 or (state == 2 and (registered_id == 7 or local_index == 1))
                     or (registered_id is None and state == 4 and local_index == 2)
@@ -627,7 +610,6 @@ class RegistrationTest(unittest.TestCase):
             runners.write_text(json.dumps([{"id": 7, "name": "old-host-rui"}]))
             self.assertEqual(step("prepare").stdout.strip(), "old-host-rui")
             self.assertEqual(json.loads(record.read_text())["id"], 7)
-            # Refuse both remote rename and replacement before clearing the prior ID.
             original = record.read_bytes()
             for remote in ([{"id": 7, "name": "remote-rename"}], [{"id": 8, "name": "old-host-rui"}]):
                 runners.write_text(json.dumps(remote))
@@ -667,7 +649,6 @@ class RegistrationTest(unittest.TestCase):
                 return result.stdout.strip()
             local.write_text(json.dumps(matching))
             self.assertEqual(step("true"), "deregister")
-            # Changes during bootout must prevent the SDK's silent local-only removal.
             for changed, credentials in [(None, "true"), (matching, "false"), (dict(matching, agentId=8), "true")]:
                 if changed is None:
                     local.unlink(missing_ok=True)
@@ -691,7 +672,6 @@ class RegistrationTest(unittest.TestCase):
         old = mac_runner.registration_record("old-host-rui", 7)
         self.assertEqual(mac_runner.removal_action(old, [{"id": 7, "name": "old-host-rui"}], None, False)[0], "repair")
         self.assertEqual(mac_runner.removal_action(old, [], None, False)[0], "cleanup")
-        # A new registration replaces the old identity; a stale receipt cannot authorize cleanup.
         intent = mac_runner.registration_record("old-host-rui")
         fresh = mac_runner.registration_record("old-host-rui", 9)
         self.assertEqual(mac_runner.removal_action(intent, [{"id": 9, "name": "old-host-rui"}], None, False)[0], "repair")

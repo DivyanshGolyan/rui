@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Ratchet the deep-modules allow file so it may not grow past trusted main.
-
-`zig build deep-modules` judges only new findings and stale entries, by exact key. A pure
-rename of an allowed finding therefore reads as one new finding plus one stale entry until
-the allow file is regenerated, and this check does not see renames as growth. Growth is
-judged here, by size, against the merge base with origin/main:
-
-- per lint, the number of entries may not exceed the trusted file's count;
-- for the circle lints (module-cycle, tangle), the total member count may not exceed the
-  trusted file's total.
-
-A lint whose name is absent from the merge base's `Diagnostic.zig` is new: its first entries
-are a baseline, not growth, and from the next merge base on it is held to its count like any
-other. When the allow file is absent at the merge base, this is the bootstrap run and there is
-nothing to compare against.
-"""
 import re
 import subprocess
 import sys
@@ -29,7 +13,6 @@ CIRCLES = ("tangle", "module-cycle")
 
 
 def entries(text):
-    """The distinct (lint, key) pairs of an allow file. Blank lines and `#` comments are skipped."""
     found = set()
     for number, raw in enumerate(text.splitlines(), 1):
         line = raw.strip()
@@ -44,7 +27,6 @@ def entries(text):
 
 
 def sizes(text):
-    """Per lint: (entry count, member count). Circle lints are judged by members only, so splitting a circle passes."""
     totals = {}
     for lint, key in entries(text):
         count, members = totals.get(lint, (0, 0))
@@ -55,7 +37,6 @@ def sizes(text):
 
 
 def lint_names(source):
-    """The names of the lints in a `Diagnostic.zig`: the members of its `Lint` enum, or None when it has none."""
     match = re.search(r"pub const Lint = enum \{(.*?)\n\s*(?:///|pub fn|\};)", source, re.S)
     if match is None:
         return None
@@ -63,10 +44,6 @@ def lint_names(source):
 
 
 def growth(trusted, current, known=None):
-    """Messages for each lint that grew past the trusted allow file; none when there is no trusted file.
-
-    A lint outside `known` (the lints of the merge base) is new, and its entries are a baseline.
-    """
     if trusted is None:
         return []
     before, after = sizes(trusted), sizes(current)
@@ -88,21 +65,18 @@ def growth(trusted, current, known=None):
 
 
 def trusted_text(root, base):
-    """The allow file at the merge base, or None when it is absent there."""
     if not git(root, "ls-tree", "--name-only", base, "--", ALLOWANCE):
         return None
     return git(root, "show", f"{base}:{ALLOWANCE}")
 
 
 def known_lints(root, base):
-    """The lints the merge base has, or None when its `Diagnostic.zig` is absent or names none."""
     if not git(root, "ls-tree", "--name-only", base, "--", DIAGNOSTIC):
         return None
     return lint_names(git(root, "show", f"{base}:{DIAGNOSTIC}"))
 
 
 def check(root=ROOT, base=None):
-    """The merge base compared with, the trusted allow file there (None when absent), and the growth messages."""
     if base is None:
         base = git(root, "merge-base", "HEAD", "origin/main")
     trusted = trusted_text(root, base)

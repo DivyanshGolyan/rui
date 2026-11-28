@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Real editor handoff, queued input and independently failed cleanup effects."""
 import host_process
 import sys
 from terminal_restoration_cases import main

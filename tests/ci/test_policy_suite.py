@@ -42,7 +42,6 @@ class PolicySuiteTest(unittest.TestCase):
         self.assertNotIn("tests/ci (CI policy suite)", names)
 
     def test_parallel_results_and_fixture_lifetimes(self):
-        # CI-83: each table case must have the same outcome and test IDs at every worker count.
         cases = {
             "pass": ("def test_one(self): pass\n", 0, ["test_one"]),
             "failure": ("def test_one(self): self.fail('failure marker')\n", 1, ["test_one"]),

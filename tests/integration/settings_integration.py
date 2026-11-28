@@ -73,12 +73,10 @@ def sdk_tool_set(root, good, network, ci):
             for name in ("echo", "fail", "slow", "progress"):
                 collision = mcp_server([name])
                 try:
-                    # The clashing name is offered under its server prefix, so the Host starts and stops cleanly.
                     host = launch(frame(dict(base, tools={"mcp": dict([entry, mcp_entry("collision", collision)])})))
                     wait_for_host(runtime / "rui.sock", base["store"]["sqlite"]["dir"], host)
                     host_process.close_stdin(host)
                     assert host.wait(timeout=30) == 0, (name, output(host))
-                    # Read once the Host has exited: a running Host holds the Store's lock.
                     names = offered_tool_names(base["store"]["sqlite"]["dir"])
                     assert f"collision__{name}" in names and name not in names, (name, sorted(names))
                 finally:
@@ -238,9 +236,6 @@ def missing_key_refusal(result, *, leaf, door, store, receipts, key_file):
         expected_err = f"rui: these settings would not start a Host: {message} [settings_invalid]\n" if door == "check" else invalid
         assert (result.returncode, result.stdout, result.stderr) == (2 if door == "check" else 1, expected_out, expected_err), result
     else:
-        # Caller prose is owned by caller_error, not restated in this fixture.
-        # Compare its entire executed receipt across matrix cells after removing
-        # only the per-cell Store name, and anchor the typed failure codes.
         assert result.returncode == (6 if door == "check" else 1) and not result.stdout, result
         assert NO_KEY in result.stderr and "[sign_in_required]\n" in result.stderr, result
         if door == "start":
@@ -252,8 +247,6 @@ def missing_key_refusal(result, *, leaf, door, store, receipts, key_file):
 
 
 def credential_location_matrix():
-    # Sign-in admission records the path but deliberately reads it at dispatch,
-    # whereas OpenAI reads its key during admission. Status is client-only.
     with tempfile.TemporaryDirectory(prefix="cl-") as temporary:
         root = pathlib.Path(temporary).resolve()
         receipts = {}
@@ -318,7 +311,6 @@ def credential_location_matrix():
 
 
 def signin_dispatch_matrix():
-    """Admission seals a path; actual file access happens at model dispatch."""
     class Capture(model.SuccessHandler):
         def do_POST(self):
             self.server.auth.append(self.headers.get("Authorization"))
@@ -341,8 +333,6 @@ def signin_dispatch_matrix():
                 config.mkdir(mode=0o700, parents=True)
                 default, named, explicit = config / "codex.json", case / "named", case / "explicit"
                 chosen = explicit if leaf else named if variable else default
-                # A wrong location either cannot authenticate (chosen present)
-                # or can authenticate (chosen absent), making fallback observable.
                 for other in {default, named, explicit} - {chosen}:
                     codex_fixture.credentials(other, state="refresh_pending" if present else "ready")
                 if present:
@@ -382,7 +372,6 @@ def signin_dispatch_matrix():
 
 
 def token_endpoint_refusals(root):
-    """All Host admission doors name a forbidden token target before serving."""
     for door in ("serve", "start", "check"):
         directory = root / ("bad-token-" + door)
         command = [RUI, "host", "settings", "--check"] if door == "check" else [RUI, "host", door]
@@ -530,12 +519,10 @@ def main(network, ci):
     wait_for_host(mcp_root / "rui.sock", base["store"]["sqlite"]["dir"], host)
     host_process.close_stdin(host)
     assert host.wait(timeout=30) == 0, output(host)
-    # `bash` from clash clashes with the built-in: it is offered as clash__bash, so the Host starts.
     colliding = launch(frame(dict(base, tools={"mcp": dict([mcp_entry("docs", docs), mcp_entry("clash", clash)])})))
     wait_for_host(mcp_root / "rui.sock", base["store"]["sqlite"]["dir"], colliding)
     host_process.close_stdin(colliding)
     assert colliding.wait(timeout=30) == 0, output(colliding)
-    # Read once the Host has exited: a running Host holds the Store's lock.
     names = offered_tool_names(base["store"]["sqlite"]["dir"])
     assert {"bash", "clash__bash", "search"} <= names, sorted(names)
     docs.shutdown()

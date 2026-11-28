@@ -393,7 +393,6 @@ func overlap(binary, root string, fixture *endpoint) (map[string]any, error) {
 	return result, errors.Join(workError, host.Stop(measurement.TeardownAllowance))
 }
 
-// h2Pin reads a library pin from the checked-out source, which owns it.
 func h2Pin(repo, name string) (string, error) {
 	source, err := os.ReadFile(filepath.Join(repo, "src", "h2", "h2.zig"))
 	if err != nil {
