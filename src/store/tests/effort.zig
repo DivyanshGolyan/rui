@@ -584,13 +584,12 @@ fn savedRefusal99() history.Start {
     @setEvalBranchQuota(100_000);
     return .{ .format = 99, .sql = history.FormatSql.neutral(
         "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) SELECT 'refusal-config',1,'d8mv7p',input_digest,1,'',2,0,100 FROM core_command WHERE command_key='fixture-answer-config';" ++
-            "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,label) " ++
-            "SELECT session_ref,2,'refusal-config',workspace,provider,model,instructions_content_id,0,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,'high',label FROM session_revision WHERE session_ref='d8mv7p' AND revision=1;" ++
+            "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,codec_options,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,label) " ++
+            "SELECT session_ref,2,'refusal-config',workspace,provider,codec,codec_options,model,instructions_content_id,0,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,'high',label FROM session_revision WHERE session_ref='d8mv7p' AND revision=1;" ++
             "UPDATE session SET revision=2,reasoning_effort='high',next_position=101 WHERE session_ref='d8mv7p';" ++
-            "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose,output_reservation,reasoning_effort,output_item_count,attempt_ordinal,resolution_code,resolved_at,tool_set_id,effort_source_revision) " ++
-            "VALUES(99,1,'d8mv7p',2,1,7,0,0,'high',0,1,'answer',1793781800,4,2);" ++
+            "UPDATE model_operation SET settings_revision=2,effort_source_revision=2 WHERE operation_id=1;" ++
             "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) " ++
-            "VALUES('d8mv7p',100,0,2,'reasoning_effort_refused',1793781801,'unsupported_value: high is not supported\xe2\x80\xa6',99)",
+            "VALUES('d8mv7p',100,0,2,'reasoning_effort_refused',1793781801,'unsupported_value: high is not supported\xe2\x80\xa6',1)",
     ) };
 }
 
