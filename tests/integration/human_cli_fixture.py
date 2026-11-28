@@ -221,8 +221,13 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
     return found[0]
 
 
+def settings_dialog_open(frame):
+    return any(re.search(r"Settings +esc\b", row) for row in frame.split("\n"))
+
+
 def overview_title(frame):
-    return "   + New chat" in frame and "     Settings" in frame and "What shall we work on?" not in frame
+    return ("   + New chat" in frame and "     Settings" in frame and "What shall we work on?" not in frame
+            and not settings_dialog_open(frame))
 
 
 def overview_frame(master, accept, keys=b"", timeout=15, *, ready=True):
