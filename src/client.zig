@@ -3095,7 +3095,7 @@ const Capture = struct {
         } else first.len;
         if (first.len != 0) @memcpy(buffer[0..first.len], first);
         if (omit_empty and count == 0) return;
-        try snapshot.beginUnknownText();
+        try snapshot.beginUnknown(.text);
         while (count != 0) {
             var allowance = count;
             _ = try snapshot.append(buffer[0..count], &allowance, false);

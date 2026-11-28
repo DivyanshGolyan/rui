@@ -42,21 +42,29 @@ pub fn route(self: *Self, key: RowKey) Route {
     return step.route;
 }
 
-pub fn adopt(self: *Self, action: u64) void {
-    if (self.request == action) return;
-    self.request = action;
+pub const Event = union(enum) { adopt: u64, withdraw };
+
+/// The one decision table for the request: a new request or a withdrawal clears the card's draw, highlight, press and row together.
+pub fn apply(self: *Self, event: Event) void {
+    switch (event) {
+        .adopt => |action| {
+            if (self.request == action) return;
+            self.request = action;
+        },
+        .withdraw => self.request = null,
+    }
     self.drawn = null;
     self.highlight = .allow_once;
     self.pressed = null;
     self.row = .selector;
 }
 
+pub fn adopt(self: *Self, action: u64) void {
+    self.apply(.{ .adopt = action });
+}
+
 pub fn withdraw(self: *Self) void {
-    self.request = null;
-    self.drawn = null;
-    self.highlight = .allow_once;
-    self.pressed = null;
-    self.row = .selector;
+    self.apply(.withdraw);
 }
 
 pub fn draw(self: *Self) bool {
@@ -170,5 +178,53 @@ test "Action consent row policy covers every key and kept draft state" {
             consent.adopt(29);
             try std.testing.expectEqual(policy.Row.selector, consent.row);
         };
+    }
+}
+
+test "ActionConsent adopt and withdraw reset the card through one table" {
+    const Start = enum { plain, pressed, moved_right, draft };
+    const Step = enum { adopt_new, adopt_same, withdraw };
+    for ([_]Start{ .plain, .pressed, .moved_right, .draft }) |start| {
+        for ([_]Step{ .adopt_new, .adopt_same, .withdraw }) |step| {
+            errdefer std.debug.print("start={s}, step={s}\n", .{ @tagName(start), @tagName(step) });
+            var consent: Self = .{};
+            consent.adopt(17);
+            _ = consent.draw();
+            switch (start) {
+                .plain => {},
+                .pressed => _ = consent.handle(.{ .press = .deny }, false),
+                .moved_right => _ = consent.handle(.right, false),
+                .draft => _ = consent.route(.printable),
+            }
+            switch (step) {
+                .adopt_new => consent.adopt(29),
+                .adopt_same => consent.adopt(17),
+                .withdraw => consent.withdraw(),
+            }
+            if (step == .adopt_same) {
+                // Same request: nothing resets, so the start state holds.
+                try std.testing.expectEqual(@as(?u64, 17), consent.request);
+                try std.testing.expectEqual(@as(?u64, 17), consent.drawn);
+                try std.testing.expectEqual(if (start == .moved_right) policy.Choice.deny else policy.Choice.allow_once, consent.highlight);
+                try std.testing.expectEqual(start == .pressed, consent.pressed != null);
+                try std.testing.expectEqual(if (start == .draft) policy.Row.draft else policy.Row.selector, consent.row);
+                continue;
+            }
+            // A new request or a withdrawal clears the draw, highlight, press and row.
+            try std.testing.expectEqual(if (step == .adopt_new) @as(?u64, 29) else null, consent.request);
+            try std.testing.expectEqual(@as(?u64, null), consent.drawn);
+            try std.testing.expectEqual(policy.Choice.allow_once, consent.highlight);
+            try std.testing.expectEqual(@as(?policy.Decision, null), consent.pressed);
+            try std.testing.expectEqual(policy.Row.selector, consent.row);
+            if (step == .adopt_new) {
+                // The reset card decides only the new request, from its default choice.
+                try std.testing.expect(consent.draw());
+                try std.testing.expectEqual(null, consent.handle(.{ .release = .deny }, false));
+                try std.testing.expectEqual(policy.Decision{ .action = 29, .choice = .allow_once }, consent.handle(.enter, false).?);
+            } else {
+                try std.testing.expect(!consent.draw());
+                try std.testing.expectEqual(null, consent.handle(.enter, false));
+            }
+        }
     }
 }

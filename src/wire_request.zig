@@ -196,7 +196,7 @@ pub const Ingress = struct {
             self.parts_capture.?.init(self.options.io, spool, index, budget);
         }
         const capture = &self.parts_capture.?;
-        if (self.part_image) try capture.beginUnknownImage() else try capture.beginUnknownText();
+        if (self.part_image) try capture.beginUnknown(.{ .image = .{} }) else try capture.beginUnknown(.text);
         self.part_sink = .{ .capture = capture, .image = self.part_image };
     }
 
@@ -1297,7 +1297,7 @@ test "SH-63 wire image decoding streams standard base64 into capture" {
         var capture: Capture = undefined;
         capture.init(std.testing.io, spool, index, .{ .used = &used, .limit = 100000 });
         defer capture.close();
-        try capture.beginUnknownImage();
+        try capture.beginUnknown(.{ .image = .{} });
         var sink: PartSink = .{ .capture = &capture, .image = true };
         var decoder: protocol.StringDecoder = .{};
         switch (scenario) {
