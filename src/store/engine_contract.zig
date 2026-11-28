@@ -1,6 +1,6 @@
 //! The engine contract: what every engine must honour for the Store's rule suites to run on one engine
-//! (docs/contracts/store.md "Store tests per engine"). Each test owns one catalog row (docs/invariants/store-host.md);
-//! rows that name a MySQL-only witness run it on the plain MySQL leg only, and the rule suites use SQLite alone.
+//! (docs/contracts/store.md "Store tests per engine"). Each test owns one promise;
+//! promises that name a MySQL-only witness run it on the plain MySQL leg only, and the rule suites use SQLite alone.
 
 const action_domain = @import("domain/action.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
