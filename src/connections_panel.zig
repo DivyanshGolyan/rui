@@ -3,6 +3,8 @@
 //! A usage window is named by its length in minutes, never by its slot, because which slot carries which window is the provider's choice.
 //! Every row is its own short fact so the longest one still fits the narrowest dialog (40 columns).
 const std = @import("std");
+const vaxis = @import("vaxis");
+const vxfw = vaxis.vxfw;
 const connection = @import("connection.zig");
 const protocol = @import("protocol.zig");
 const provider_route = @import("provider_route.zig");
@@ -249,6 +251,49 @@ test "SUI-183 every Connections row fits the narrowest dialog for the longest na
         for (rows.build(&facts, now, unicode)) |field| {
             if (!unicode) for (field.value) |byte| try std.testing.expect(byte < 0x80);
             try std.testing.expect(rowCells(field) <= width);
+        }
+    }
+}
+
+test "SUI-209 a Connections name is drawn whole and its sign-in label fits what the name leaves, for every name and label length at the narrowest and a wide dialog" {
+    const now: u64 = 1_800_000_000;
+    for ([_]u16{ 40, 100 }) |width| {
+        for (1..connection.max_name_bytes + 1) |name_len| {
+            for (1..connection.max_label_bytes + 1) |label_len| {
+                var name_bytes: [connection.max_name_bytes]u8 = undefined;
+                var label_bytes: [connection.max_label_bytes]u8 = undefined;
+                for (name_bytes[0..name_len], 0..) |*byte, index| byte.* = 'a' + @as(u8, @intCast(index % 26));
+                for (label_bytes[0..label_len], 0..) |*byte, index| byte.* = 'A' + @as(u8, @intCast(index % 26));
+                const name = name_bytes[0..name_len];
+                const label = label_bytes[0..label_len];
+                const facts = [_]protocol.ConnectionFact{served(name, label, .chatgpt_device, null)};
+                var rows: Rows = .{};
+                const fields = rows.build(&facts, now, true);
+                var list: Panel.KeyList = .{ .fields = fields, .blocks = rows.blocks() };
+
+                var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+                defer arena.deinit();
+                const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 2 }, .cell_size = .{} };
+                const surface = try list.widget().draw(ctx);
+
+                // The name row is the block's first row: the name starts after the one-cell margin and keeps every byte.
+                for (name, 0..) |byte, index| {
+                    const cell = surface.readCell(@intCast(1 + index), 0);
+                    try std.testing.expectEqualStrings(&.{byte}, cell.char.grapheme);
+                }
+                // The label ends at the right edge when it fits after the name and two cells; otherwise it starts two cells after
+                // the name and is cut at the edge, so its visible cells are a prefix of the label.
+                const name_end = 1 + name_len;
+                const fits = name_end + 2 + label_len <= width;
+                const right_start: usize = if (fits) width - label_len else name_end + 2;
+                if (fits) try std.testing.expect(right_start >= name_end + 2);
+                var visible: usize = 0;
+                while (visible < label_len and right_start + visible < width) : (visible += 1) {
+                    const cell = surface.readCell(@intCast(right_start + visible), 0);
+                    try std.testing.expectEqualStrings(&.{label[visible]}, cell.char.grapheme);
+                }
+                try std.testing.expectEqual(@min(label_len, width - right_start), visible);
+            }
         }
     }
 }

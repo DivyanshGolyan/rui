@@ -1024,18 +1024,20 @@ pub const KeyList = struct {
             const column = index % columns;
             const start = if (column == 0) 0 else left_width + column_gap;
             const column_width = if (column == 0) left_width else right_width;
-            var limit: u16 = if (columns == 1) size.width else @intCast(start + column_width);
-            if (field.right) |right| {
-                const right_start = size.width -| @as(u16, @intCast(ctx.stringWidth(right)));
-                _ = paintTo(ctx, surface, right, right_start, row, tinted(self.style.quiet, tint), size.width);
-                limit = @min(limit, right_start -| 2);
-            }
+            const limit: u16 = if (columns == 1) size.width else @intCast(start + column_width);
             const label: u16 = @intCast(@min(start + margin, limit));
+            // The name keeps its whole width; the quiet right label takes what the name leaves, two cells after it.
+            const name_end = paintTo(ctx, surface, field.label, label, row, tinted(self.strong, tint), limit);
+            var value_limit = limit;
+            if (field.right) |right| {
+                const right_start = @max(size.width -| @as(u16, @intCast(ctx.stringWidth(right))), name_end +| 2);
+                _ = paintTo(ctx, surface, right, right_start, row, tinted(self.style.quiet, tint), size.width);
+                value_limit = @min(limit, right_start -| 2);
+            }
             const own_key = if (self.single_column) ctx.stringWidth(field.label) else key_widths[column];
             const gap: usize = if (self.single_column and field.label.len == 0) 0 else key_gap;
-            const value: u16 = @intCast(@min(start + margin + own_key + gap, limit));
-            _ = paintTo(ctx, surface, field.label, label, row, tinted(self.strong, tint), limit);
-            _ = paintTo(ctx, surface, field.value, value, row, tinted(self.style.ground, tint), limit);
+            const value: u16 = @intCast(@min(start + margin + own_key + gap, value_limit));
+            _ = paintTo(ctx, surface, field.value, value, row, tinted(self.style.ground, tint), value_limit);
         }
         return surface;
     }
