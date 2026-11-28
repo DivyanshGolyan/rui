@@ -45,7 +45,7 @@ This admission digest is computed, not stored, so tightening its comparison chan
 
 `rui store schema --engine mysql` prints the canonical DDL for the DB team to apply to an empty database.
 The schema renders in two forms from one value: `strict` (every CHECK and FOREIGN KEY, what a new Store is created with) and `plain` (same tables, keys and indexes, no CHECK or FOREIGN KEY), which the v1 rebaseline will store, with the Host and `rui store check` holding the rules.
-Format 99 migrates a Store to the plain form on both engines, and open admits a SQLite Store of either form.
+Format 100 migrates a SQLite Store to the plain form, and open admits a SQLite Store of either form; a MySQL Store stays strict until its own step.
 `rui store check` runs one read-only count per rule or reference; with `--engine mysql` it only prints the statements, and the Host never connects to a MySQL Store for the check.
 `rui store schema --from N` prints the composed forward MySQL migrations from N (D223); the command never applies SQL.
 
