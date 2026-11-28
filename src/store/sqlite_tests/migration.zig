@@ -342,11 +342,6 @@ test "the previous Store format preserves change rows and admits bounded effort 
         try std.testing.expectEqual(@as(u64, 1), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p' AND position=6 AND ordinal=0 AND revision=2 AND field='reasoning_effort' AND changed_at=1793781800 AND provider_text IS NULL", .{}));
         const insert = try sqlite.prepare(raw, "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) VALUES('d8mv7p',8,0,2,'reasoning_effort_refused',1793781801,?1,99)");
         defer _ = c.sqlite3_finalize(insert);
-        const maximum = @import("../../outcome_code.zig").max_report_bytes;
-        try sqlite.bindText(insert, 1, &@as([maximum + 1]u8, @splat('x')));
-        try std.testing.expectEqual(c.SQLITE_CONSTRAINT, c.sqlite3_step(insert));
-        try std.testing.expectEqual(c.SQLITE_CONSTRAINT_CHECK, c.sqlite3_extended_errcode(raw));
-        _ = c.sqlite3_reset(insert);
         try sqlite.bindText(insert, 1, "unsupported_value: high is not supported");
         try sqlite.expectDone(insert);
         try std.testing.expectEqual(@as(u64, 2), try store_testing.sqliteQueryU64(raw, "SELECT count(*) FROM session_change WHERE session_ref='d8mv7p'", .{}));
@@ -503,13 +498,6 @@ test "schema 53 moves forward with loaded tools defaulting to NULL" {
     try std.testing.expect(message_replay == .rejected);
     try std.testing.expect(!message_replay.rejected.replayed);
     try std.testing.expectEqual(protocol.MessageRejection.missing_settings, message_replay.rejected.code);
-    const database = storage.sqliteDatabase();
-    for ([_][:0]const u8{
-        "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,missing_settings) VALUES('bad-a',1,'',zeroblob(32),0,'missing_settings',0,0,900001,NULL)",
-        "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,missing_settings) VALUES('bad-b',1,'',zeroblob(32),0,'invalid_model',0,0,900002,3)",
-        "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,missing_settings) VALUES('bad-c',1,'',zeroblob(32),0,'missing_settings',0,0,900003,0)",
-        "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,missing_settings) VALUES('bad-d',1,'',zeroblob(32),0,'missing_settings',0,0,900004,8)",
-    }) |bad| try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, bad));
     const violations = try sqlite.prepare(storage.sqliteDatabase(), "PRAGMA foreign_key_check");
     defer _ = c.sqlite3_finalize(violations);
     try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(violations));

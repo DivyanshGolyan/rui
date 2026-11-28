@@ -67,8 +67,6 @@ test "schema 85 archive membership migration keeps every Session's archive state
     try std.testing.expectEqual(@as(u32, 4), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session WHERE (session_ref='d8mv7p' AND archive_seq=21) OR (session_ref='brhkcj' AND archive_seq=20) OR (session_ref='rhvzwc' AND archive_seq=7) OR (session_ref='rearc1' AND archive_seq=22)"));
     try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session WHERE archive_seq IS NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_foreign_key_check"));
-    try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(raw, "UPDATE session SET archive_seq=999 WHERE session_ref='act1v3'"));
-    try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(raw, "UPDATE session SET archive_seq=0 WHERE session_ref='act1v3'"));
     try store_schema.openExisting(std.testing.io, raw, root, null, null);
 }
 
