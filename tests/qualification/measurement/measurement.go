@@ -93,6 +93,7 @@ type FactLog struct {
 }
 
 func JoinCleanup(result *error, cleanup func() error) {
+	*result = errors.Join(*result, cleanup())
 }
 
 func NewFactLog(path string) (*FactLog, error) {
