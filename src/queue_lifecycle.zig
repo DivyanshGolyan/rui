@@ -70,7 +70,6 @@ pub fn step(previous: State, event: Event) Transition {
 pub const Durable = union(enum) { none, line, summary: u64 };
 pub const Presentation = struct { durable: Durable, local: bool, held: bool };
 
-/// Queue facts are the current caller-owned snapshot; this value retains no Host roster.
 pub fn view(state: State, queue: ?Queue, has_ticket: bool, at_latest: bool) Presentation {
     const message = state.message;
     const held = has_ticket and message != null and message.?.phase == .local;
@@ -79,7 +78,6 @@ pub fn view(state: State, queue: ?Queue, has_ticket: bool, at_latest: bool) Pres
     if (current.count == 0) return result;
     if (!current.line_matches) return result;
     if (message) |local| if (local.phase == .terminal and isIdentical(local, current)) {
-        // The local message's own row is already in the transcript, so it no longer waits and its queue line would repeat that text.
         result.durable = if (current.count > 1) .{ .summary = current.count - 1 } else .none;
         return result;
     };
@@ -99,7 +97,6 @@ pub fn view(state: State, queue: ?Queue, has_ticket: bool, at_latest: bool) Pres
     return result;
 }
 
-/// The queue's newest line is this local message's own queued entry.
 fn isIdentical(local: Message, current: Queue) bool {
     return (local.admission != null and local.admission.? == current.newest) or
         (local.position != null and local.position.? == current.position);

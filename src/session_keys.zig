@@ -42,8 +42,6 @@ pub const keys: keymap.Keymap(Action) = .init(.{
     .down = .next,
     .left = null,
     .right = null,
-    // Focus order's keys: `app_input.keys` takes them first, and an open
-    // panel moves its own rows with them.
     .tab = null,
     .shift_tab = null,
     .shift_up = .scroll_up,
@@ -147,7 +145,6 @@ test "the conversation binds Ctrl-X to stop, Alt-A to archive and Esc and Ctrl-G
 pub const Key = union(enum) {
     named: keymap.Key,
     enter,
-    /// `r`, which starts a stopped Host from an empty draft; else text.
     host_start,
     info,
     details,
@@ -188,7 +185,6 @@ pub const Facts = struct {
     details: bool = false,
     draft_empty: bool = true,
     host_startable: bool = false,
-    /// Whether slash_menu.Menu accepted this key's Enter or drawn-pick intent.
     shown_row: bool = false,
     send: Send = .{},
 
@@ -199,22 +195,15 @@ pub const Facts = struct {
     };
 
     pub const Send = struct {
-        /// A typed command is queued or running.
         command_active: bool = false,
-        /// An Upgrade holds this Session.
         upgrade: bool = false,
-        /// A chat info edit is being saved.
         saving: bool = false,
-        /// The held original was rejected and waits for /discard or an edit.
         rejected: bool = false,
         host_held: bool = false,
         opening: bool = false,
         preparing: bool = false,
         submitting: bool = false,
 
-        /// Why Enter sends nothing, most pressing first. The key step and the
-        /// refusal notice both read this one value, so every refused send
-        /// names its own reason.
         pub const Refusal = enum { command, upgrade, saving, rejected, host, opening, preparing, submitting };
 
         pub fn refusal(send: Send) ?Refusal {
@@ -235,8 +224,6 @@ pub const Facts = struct {
     };
 };
 
-/// The state `step` routes: app-owned focus and the Action's choice,
-/// present only while an Action waits for a decision.
 pub const State = struct {
     footer: *session_chrome.Footer,
     focus: *@import("app_input.zig").State,
@@ -274,8 +261,6 @@ pub fn step(state: State, facts: Facts, input: Input) Take {
         return .panel;
     }
     if (input.key == .named and input.key.named == .tab and !input.pasted and facts.shown_row and !facts.draft_empty and state.focus.field == .input and state.consent == null) return .take_row;
-    // Root normally takes traversal. With no drawn target, use that same
-    // order owner over the footer fields rather than a second cycle policy.
     if (!input.pasted and input.key == .named) {
         const focus = @import("app_input.zig");
         if (focus.keys.get(input.key.named)) |move| {
@@ -337,8 +322,6 @@ pub const FooterFacts = struct {
     opens: bool,
 };
 
-/// Steps footer focus, for a key or a click: a choice it opens while none
-/// may opens nothing.
 pub fn footer(focus: *session_chrome.Footer, owner: *@import("app_input.zig").State, facts: FooterFacts, input: session_chrome.FooterInput) FooterTake {
     const decision = focus.step(owner, facts.has_effort, input);
     if (decision.open_choice != null) {
@@ -396,13 +379,11 @@ test "every key Root hands the Session means one thing in each Session state" {
         .{ .setups = &.{ .host_held, .opening, .preparing, .command_active }, .keys = &.{.details}, .take = hold },
         .{ .setups = &main, .keys = &.{.info}, .take = .open_info },
 
-        // Footer focus takes Tab outside the drawn list, and always Shift-Tab.
         .{ .setups = &.{ .plain, .choice_pending, .host_held, .opening, .preparing, .command_active, .submitting, .selector, .draft_row }, .keys = &.{.tab}, .take = .taken, .focus = .model },
         .{ .setups = &(main ++ [_]Setup{ .selector, .draft_row }), .keys = &.{.shift_tab}, .take = .taken, .focus = .effort },
 
         .{ .setups = &.{.footer_focused}, .keys = &.{.tab}, .take = .taken, .focus = .effort },
         .{ .setups = &.{.footer_focused}, .keys = &.{.shift_tab}, .take = .taken, .focus = .input },
-        // Focus on the footer's model.
         .{ .setups = &.{.footer_focused}, .keys = &.{ .printable, .host_start, .paste_start }, .take = send, .focus = .input },
         .{ .setups = &.{.footer_focused}, .keys = &.{ .pasted_printable, .pasted_enter, .ctrl_c, .ctrl_d, .left, .right, .details, .paste_end }, .take = send },
         .{ .setups = &.{.footer_focused}, .keys = &.{.enter}, .take = .open_choice, .focus = .input },

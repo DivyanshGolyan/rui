@@ -207,9 +207,6 @@ pub const RawCursor = struct {
     }
 };
 
-/// RFC 4648 standard alphabet and padding, pinned for raw image pieces.
-/// Source reads and emitted bytes each consume the preparation allowance.
-/// The fixed windows and two-byte carry belong to one request, not each image.
 pub const Base64Cursor = struct {
     offset: u64,
     carry_length: u2,

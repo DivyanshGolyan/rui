@@ -14,15 +14,9 @@ comptime {
     std.debug.assert(hs.max_mcp_servers <= tools.HostToolSet.max_servers);
 }
 
-/// The one owner of MCP tool lists. Startup and the execution loop both ask it;
-/// nothing else lists a server. Each server has at most one list in flight, and a
-/// complete list is published in one Store step. A list is never refused over its
-/// tools' names or count: tools the merge cannot offer are left out and logged.
 pub const Relist = struct {
-    /// `status` packed into one atomic word: state (2 bits), last (2 bits), listen (2 bits), tools (26 bits).
     const Packed = packed struct(u64) { state: u2, last: u2, listen: u2, tools: u26, left_out: u32 };
 
-    /// What `publishView` writes for one server. Intake threads read it lock-free.
     const View = struct {
         finished: std.atomic.Value(u64) = .init(0),
         status: std.atomic.Value(u64) = .init(0),
@@ -30,39 +24,25 @@ pub const Relist = struct {
 
     allocator: std.mem.Allocator,
     servers: []const server_mcp_settings.Server,
-    /// Mixed into each list's jitter seed, so Hosts do not time their re-lists in step.
     seed: u64,
     slots: [hs.max_mcp_servers]relist.Slot = @splat(.{}),
     asks: [hs.max_mcp_servers]std.atomic.Value(u64) = @splat(std.atomic.Value(u64).init(0)),
     pending: [hs.max_mcp_servers]?*offered.Pending = @splat(null),
     views: [hs.max_mcp_servers]View = @splat(.{}),
-    /// Tool records per server in the set last published. Only the execution thread writes it.
     tools: [hs.max_mcp_servers]u28 = @splat(0),
-    /// Tools left out of the set last published, per server. Only the execution thread writes it.
     left_out: [hs.max_mcp_servers]u32 = @splat(0),
-    /// While startup runs, landed lists wait here so all first attempts publish in one merge.
     held: ?*[hs.max_mcp_servers]bool = null,
-    /// Configured server names with the settings' lifetime; every published set's
-    /// `configured_servers` is this slice, so a missing-tool refusal can outlive the set.
     names: [hs.max_mcp_servers][]const u8 = undefined,
-    /// The arena holding the tool set this owner published. Null while the current set is startup's.
     current: ?std.heap.ArenaAllocator = null,
-    /// Each server's last complete list, which every publish merges, so a server's offered names follow the
-    /// lists now in force rather than the set saved before. Only the execution thread touches it.
     kept: [hs.max_mcp_servers]Kept = @splat(.{}),
-    /// Each server's `asks` generation the stream owner last saw, so a client ask reprobes a refusing stream once.
-    /// Only the execution thread touches it.
     reprobed: [hs.max_mcp_servers]u64 = @splat(0),
-    /// Each server's `subscriptions/listen` stream. Only the execution thread touches it.
     listen: Listen,
 
-    /// One server's kept list: its entries and listing-level left-out count, copied into `arena`.
     const Kept = struct {
         arena: ?std.heap.ArenaAllocator = null,
         entries: []const Listing.Entry = &.{},
         left_out: u32 = 0,
 
-        /// Copies a listed server's entries, which the listing frees when it finishes.
         fn copy(allocator: std.mem.Allocator, listed: []const Listing.Entry, left_out: u32) !Kept {
             var arena = std.heap.ArenaAllocator.init(allocator);
             errdefer arena.deinit();
@@ -82,7 +62,6 @@ pub const Relist = struct {
         }
     };
 
-    /// `servers` must outlive the owner.
     pub fn init(allocator: std.mem.Allocator, servers: []const server_mcp_settings.Server, seed: u64) Relist {
         return .{ .allocator = allocator, .servers = servers, .seed = seed, .listen = Listen.init(allocator, servers, seed) };
     }
@@ -98,16 +77,12 @@ pub const Relist = struct {
         self.current = null;
     }
 
-    /// Records a request to list `index`; any thread may call it. Returns the ask's generation.
     pub fn ask(self: *Relist, index: usize) u64 {
         return self.asks[index].fetchAdd(1, .acq_rel) + 1;
     }
 
-    /// One server's ask: its name and the generation it was given.
     pub const Asked = struct { server: []const u8, generation: u64 };
 
-    /// Asks every configured server, or only the one named `only`, to list again. Writes each ask to `out` in
-    /// configured order and returns how many were asked. Any thread may call it.
     pub fn askAll(self: *Relist, only: ?[]const u8, out: *[hs.max_mcp_servers]Asked) usize {
         var count: usize = 0;
         for (self.servers, 0..) |*server, index| {
@@ -118,8 +93,6 @@ pub const Relist = struct {
         return count;
     }
 
-    /// Reads server `index`'s published status from any thread. `finished` is loaded first, so a
-    /// reader that sees generation g also sees a status at least as new as the list that finished g.
     pub fn status(self: *const Relist, index: usize) relist.Status {
         const view = &self.views[index];
         const finished = view.finished.load(.acquire);
@@ -127,14 +100,11 @@ pub const Relist = struct {
         return .{ .state = @fromBackingInt(@intCast(packed_status.state)), .last = @fromBackingInt(@intCast(packed_status.last)), .finished = finished, .tools = packed_status.tools, .left_out = packed_status.left_out };
     }
 
-    /// Reads server `index`'s `subscriptions/listen` state from any thread, from the same word as `status`.
     pub fn streamState(self: *const Relist, index: usize) listen_core.State {
         const packed_status: Packed = @bitCast(self.views[index].status.load(.acquire));
         return @fromBackingInt(@intCast(packed_status.listen));
     }
 
-    /// Publishes server `index`'s slot and tool count for intake reads. The execution thread calls it
-    /// after every change to that slot. The status is stored before `finished`, which `status` relies on.
     fn publishView(self: *Relist, index: usize) void {
         const slot = &self.slots[index];
         const view = &self.views[index];
@@ -143,13 +113,11 @@ pub const Relist = struct {
         view.finished.store(slot.finished, .release);
     }
 
-    /// True while any server has a list in flight.
     pub fn listing(self: *const Relist) bool {
         for (self.pending) |pending| if (pending != null) return true;
         return false;
     }
 
-    /// The earliest awake-clock millisecond the owner needs service again, or null: a slot's, or a stream's reopen.
     pub fn wakeAt(self: *const Relist) ?u64 {
         var earliest: ?u64 = self.listen.wakeAt();
         for (&self.slots) |*slot| {
@@ -159,12 +127,6 @@ pub const Relist = struct {
         return earliest;
     }
 
-    /// Startup: asks every server and drives the same `service` step until every first
-    /// attempt has ended, holding the lists that land, then publishes them with the saved
-    /// tools of every other configured server in one merge (dropping servers no longer
-    /// configured). A server that did not list keeps its saved tools and is retried by
-    /// backoff once the Host serves. Startup never refuses over tools: the merge leaves out what
-    /// it cannot offer and logs it.
     pub fn startup(self: *Relist, io: std.Io, store: *store_module.Store, saved: ?*const tools.HostToolSet, stop: ?std.posix.fd_t) !void {
         var held: [hs.max_mcp_servers]bool = @splat(false);
         self.held = &held;
@@ -196,8 +158,6 @@ pub const Relist = struct {
         return true;
     }
 
-    /// Test driver: services at a fixed `now_ms` until no list is in flight and every
-    /// due list has run. Returns the first publish failure.
     pub fn settleForTesting(self: *Relist, io: std.Io, store: *store_module.Store, now_ms: u64) !?anyerror {
         if (!@import("builtin").is_test) @compileError("test-only driver");
         const poll = @import("test_poll");
@@ -211,7 +171,6 @@ pub const Relist = struct {
                 if (drive.failure != null) return true;
                 if (drive.owner.listing()) return false;
                 for (drive.owner.slots[0..drive.owner.servers.len]) |*slot| if (slot.due(drive.now_ms)) return false;
-                // A stream still opening has not yet been acknowledged or refused: settle once it has.
                 for (drive.owner.listen.lines[0..drive.owner.servers.len]) |line| if (line.state == .opening) return false;
                 return true;
             }
@@ -221,11 +180,8 @@ pub const Relist = struct {
         return drive.failure;
     }
 
-    /// Drives every server's list once against `store` at `now_ms`. Returns true when
-    /// anything progressed. A failed publish is written to `failure` and stops the pass.
     pub fn service(self: *Relist, store: *store_module.Store, now_ms: u64, failure: *?anyerror) bool {
         var progress = false;
-        // A client ask reprobes a stream that refused the subscription.
         for (0..self.servers.len) |index| {
             const want = self.asks[index].load(.acquire);
             if (want != self.reprobed[index]) {
@@ -233,8 +189,6 @@ pub const Relist = struct {
                 self.listen.reprobe(index);
             }
         }
-        // Streams wait for startup's first attempts; then each acknowledgment and list change asks one re-list
-        // through `ask`, the same generation counter a client ask uses.
         if (self.held == null) {
             var asked = self.listen.service(now_ms);
             while (asked.findFirstSet()) |index| {
@@ -243,7 +197,6 @@ pub const Relist = struct {
             }
             for (0..self.servers.len) |index| self.publishView(index);
         }
-        // The only caller of `Slot.want`: every ask, client or stream, reaches its slot here.
         for (0..self.servers.len) |index| {
             const want = self.asks[index].load(.acquire);
             while (self.slots[index].asked < want) {
@@ -296,10 +249,7 @@ pub const Relist = struct {
         return progress;
     }
 
-    /// Settles a list that landed at `now_ms`: its ttl and this list's jitter seed set when it goes stale. Reads the
-    /// ttl before `settle` frees the pending list.
     fn settleListed(self: *Relist, index: usize, now_ms: u64) void {
-        // A server that refused its list may have recovered: its stream is probed again.
         if (self.slots[index].last == .failed) self.listen.reprobe(index);
         const pending = self.pending[index].?;
         const outcome: relist.Outcome = .{ .listed = .{
@@ -316,7 +266,6 @@ pub const Relist = struct {
         self.publishView(index);
     }
 
-    /// Counts the MCP records in `set` that server `name` owns.
     fn countOwned(set: *const tools.HostToolSet, name: []const u8) u28 {
         var count: usize = 0;
         for (set.records) |record| {
@@ -329,11 +278,6 @@ pub const Relist = struct {
         stderr.diagnostic("rui: MCP server {s} did not list its tools; keeping its saved tools\n", .{self.servers[index].name.slice()});
     }
 
-    /// Merges the kept lists into a new set and swaps it into the Store. `landed` marks the servers whose
-    /// pending list has just completed: each takes a copy of it as its kept list once the Store has the set.
-    /// A server with no kept list keeps its tools from `base`. Every server's tool count and left-out count
-    /// are recomputed from this merge, and each tool the merge leaves out is logged. The previous set's arena
-    /// is freed only after the Store has taken the new one.
     fn publish(self: *Relist, store: *store_module.Store, base: ?*const tools.HostToolSet, landed: []const bool) !void {
         var next: [hs.max_mcp_servers]Kept = @splat(.{});
         errdefer for (&next) |*each| each.deinit();
@@ -377,7 +321,6 @@ pub const Relist = struct {
     }
 };
 
-/// A listing reply for `names`, each with the object schema the merge needs.
 fn listReply(comptime names: []const []const u8) []const u8 {
     const Script = @import("mcp/test_server.zig");
     const body = comptime blk: {
@@ -426,13 +369,11 @@ test "a re-list of one server decides every server's names from the lists now in
     try store_module_testing.testingStoreToolSet(&storage, &tmp, io, null);
     defer storage.close() catch unreachable;
 
-    // Startup: both lists land, so docs offers `search` plainly.
     _ = owner.ask(0);
     _ = owner.ask(1);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     try std.testing.expectEqualStrings("docs", storage.hostTools().host_tool_set.records[storage.hostTools().host_tool_set.find("search").?].server);
 
-    // Notes lists `search` too: both are prefixed, and docs's status counts its offered tool.
     _ = owner.ask(1);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     var set = storage.hostTools().host_tool_set;
@@ -442,7 +383,6 @@ test "a re-list of one server decides every server's names from the lists now in
     try std.testing.expectEqual(1, owner.status(0).tools);
     try std.testing.expectEqual(0, owner.status(0).left_out);
 
-    // Notes lists `docs__search` plainly as well: docs's `search` now clashes and is left out, which docs's status shows.
     _ = owner.ask(1);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     set = storage.hostTools().host_tool_set;
@@ -450,7 +390,6 @@ test "a re-list of one server decides every server's names from the lists now in
     try std.testing.expectEqual(1, owner.status(0).left_out);
     try std.testing.expectEqualStrings("notes", set.records[set.find("docs__search").?].server);
 
-    // Notes stops listing `search`: docs's `search` comes back without docs listing again.
     _ = owner.ask(1);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     set = storage.hostTools().host_tool_set;
@@ -484,7 +423,6 @@ test "re-list folds asks made during a list into one more list" {
     try store_module_testing.testingStoreToolSet(&storage, &tmp, std.testing.io, null);
     defer storage.close() catch unreachable;
 
-    // Two asks before the first list begins, then one more while it is in flight.
     _ = owner.ask(0);
     _ = owner.ask(0);
     var failure: ?anyerror = null;
@@ -535,21 +473,18 @@ test "a list in flight keeps its generation: an ask made mid-list waits for the 
         }
     };
 
-    // Generation 1 begins its list; generation 2 is asked while that list is in flight.
     try std.testing.expectEqual(@as(u64, 1), owner.ask(0));
     var begin_failure: ?anyerror = null;
     _ = owner.service(&storage, 0, &begin_failure);
     try std.testing.expect(owner.listing());
     try std.testing.expectEqual(@as(u64, 2), owner.ask(0));
 
-    // The list in flight lands generation 1 alone. The next list begins at once for generation 2.
     var landing: Reach = .{ .owner = &owner, .storage = &storage, .target = 1 };
     try poll.waitUntil(io, poll.after(io, .fromSeconds(30)), &landing, Reach.reached);
     try std.testing.expectEqual(@as(?anyerror, null), landing.failure);
     try std.testing.expectEqual(@as(u64, 1), owner.status(0).finished);
     try std.testing.expect(owner.listing());
 
-    // The next service lists again and reaches generation 2.
     var reaching: Reach = .{ .owner = &owner, .storage = &storage, .target = 2 };
     try poll.waitUntil(io, poll.after(io, .fromSeconds(30)), &reaching, Reach.reached);
     try std.testing.expectEqual(@as(?anyerror, null), reaching.failure);
@@ -584,24 +519,20 @@ test "published status follows each list and keeps its tool count through a fail
 
     try std.testing.expectEqual(relist.Status{ .state = .idle, .last = .never, .finished = 0, .tools = 0, .left_out = 0 }, owner.status(0));
 
-    // A list that lands: one tool, generation 1 finished, last listed.
     const first = owner.ask(0);
     try serviceUntilFinished(&owner, &storage, first);
     try std.testing.expectEqual(relist.Status{ .state = .idle, .last = .listed, .finished = 1, .tools = 1, .left_out = 0 }, owner.status(0));
 
-    // A list that fails keeps the tool count it had and waits out its backoff.
     const second = owner.ask(0);
     try serviceUntilFinishedQuietly(&owner, &storage, second);
     try std.testing.expectEqual(relist.Status{ .state = .waiting, .last = .failed, .finished = 2, .tools = 1, .left_out = 0 }, owner.status(0));
 
-    // The next list that lands sets the count to what it listed.
     const third = owner.ask(0);
     try serviceUntilFinished(&owner, &storage, third);
     try std.testing.expectEqual(relist.Status{ .state = .idle, .last = .listed, .finished = 3, .tools = 2, .left_out = 0 }, owner.status(0));
     try std.testing.expect(storage.hostTools().host_tool_set.find("beta") != null);
 }
 
-/// Drives a list that fails. Its diagnostic goes to a pipe, not the test output, and the test checks it was written.
 fn serviceUntilFinishedQuietly(owner: *Relist, storage: *store_module.Store, generation: u64) !void {
     var pipe: [2]c_int = undefined;
     if (std.c.pipe(&pipe) != 0) return error.SystemResources;
@@ -664,7 +595,6 @@ test "EXR-70 a list with a ttlMs re-lists once the clock passes its deadline, no
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     try std.testing.expectEqual(@as(usize, 1), script.requests.load(.acquire));
 
-    // The list is kept until its ttl plus at most a tenth of it (and at most 30 s) has passed.
     const deadline = owner.wakeAt().?;
     try std.testing.expect(deadline >= 120_000 and deadline <= 132_000);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, deadline - 1));
@@ -739,7 +669,6 @@ test "EXR-70 each ttl cycle of one list draws its own jitter" {
     try store_module_testing.testingStoreToolSet(&storage, &tmp, io, null);
     defer storage.close() catch unreachable;
 
-    // No ask folds into the re-lists, so every cycle shares one generation; only the landing time differs.
     _ = owner.ask(0);
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     const first_deadline = owner.wakeAt().?;
@@ -771,7 +700,6 @@ test "EXR-70 a publish that fails leaves the retry to backoff" {
     try std.testing.expectEqual(@as(?anyerror, null), try owner.settleForTesting(io, &storage, 0));
     try std.testing.expect(owner.slots[0].stale_at_ms != null);
 
-    // The deadline's re-list begins with the real allocator; the publish that follows its landing is made to fail.
     const deadline = owner.wakeAt().?;
     var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = 0 });
     var failure: ?anyerror = null;
@@ -790,13 +718,11 @@ test "EXR-70 a publish that fails leaves the retry to backoff" {
     owner.allocator = std.testing.allocator;
     try std.testing.expectEqual(@as(?anyerror, error.OutOfMemory), failure);
 
-    // The failed publish clears the deadline; backoff owns the retry.
     try std.testing.expectEqual(@as(?u64, null), owner.slots[0].stale_at_ms);
     try std.testing.expectEqual(relist.State.waiting, owner.slots[0].state);
     try std.testing.expectEqual(owner.slots[0].retry_at_ms, owner.wakeAt().?);
 }
 
-/// What a listen test waits for: the server's requests answered, its stream's openings and state, and a tool it offers.
 const ListenWant = struct {
     requests: usize,
     opens: ?u64 = null,
@@ -804,7 +730,6 @@ const ListenWant = struct {
     tool: ?[]const u8 = null,
 };
 
-/// Drives `owner` at `now_ms` until the server's list and stream reach `want` and no list is in flight or due.
 fn listenUntil(owner: *Relist, storage: *store_module.Store, now_ms: u64, script: *const @import("mcp/test_server.zig"), listening: *const @import("mcp/test_server.zig").Listening, want: ListenWant) !void {
     const poll = @import("test_poll");
     const Drive = struct {
@@ -839,8 +764,8 @@ test "EXR-88 a pushed list_changed leads to exactly one re-list that lands" {
     var script: Script = .{
         .reply = listReply(&.{"alpha"}),
         .more = &.{
-            listReply(&.{"alpha"}), // the first acknowledgment asks one re-list
-            listReply(&.{ "alpha", "beta" }), // the pushed notice
+            listReply(&.{"alpha"}),
+            listReply(&.{ "alpha", "beta" }),
         },
         .listening = &listening,
     };
@@ -882,7 +807,6 @@ test "EXR-89 a dropped listen stream reopens after its backoff, and its new ackn
 
     _ = owner.ask(0);
     try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 2, .opens = 1, .state = .open });
-    // A stream that is open holds no wake time of its own: the list has no ttl.
     try std.testing.expectEqual(@as(?u64, null), owner.wakeAt());
 
     listening.drop();
@@ -890,7 +814,6 @@ test "EXR-89 a dropped listen stream reopens after its backoff, and its new ackn
     const reopen = owner.wakeAt().?;
     try std.testing.expect(reopen >= 1_000);
 
-    // No reopen before the backoff runs out, and the owner waits until then.
     var early_failure: ?anyerror = null;
     _ = owner.service(&storage, reopen - 1, &early_failure);
     try std.testing.expectEqual(@as(u64, 1), listening.opens.load(.acquire));
@@ -925,7 +848,6 @@ test "EXR-90 a refusing listen stream is not reopened by time, and a client relo
         _ = owner.service(&storage, std.math.maxInt(u64), &failure);
         try std.testing.expectEqual(@as(u64, 1), owner.listen.lines[0].opens);
 
-        // A client's reload asks the server again: its stream is probed once more, and refused again.
         _ = owner.ask(0);
         try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 2, .state = .unsupported });
         try std.testing.expectEqual(@as(u64, 2), owner.listen.lines[0].opens);
@@ -974,11 +896,9 @@ test "EXR-94 a client ask after a stream-driven re-list lists the server again, 
     try store_module_testing.testingStoreToolSet(&storage, &tmp, std.testing.io, null);
     defer storage.close() catch unreachable;
 
-    // The acknowledgment asks one re-list, which lands and leaves the server's list unchanged.
     _ = owner.ask(0);
     try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 2, .opens = 1, .state = .open });
 
-    // The server's list now has `beta`. A client asks for a list, and that list lands with the new tool.
     const generation = owner.ask(0);
     try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 3, .tool = "beta" });
     try std.testing.expectEqual(generation, owner.status(0).finished);
@@ -990,7 +910,6 @@ test "EXR-90 a list that recovers probes a refusing stream again, once" {
     const store_module_testing = @import("store.zig").testing;
     var listening: Script.Listening = .{ .opening = .{ .status = 405 } };
     const failing = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    // The spare reply keeps the server accepting the subscribe that follows the recovered list.
     var script: Script = .{ .reply = failing, .more = &.{ listReply(&.{"alpha"}), listReply(&.{"alpha"}) }, .listening = &listening };
     try script.start();
     defer script.stop();
@@ -1003,14 +922,12 @@ test "EXR-90 a list that recovers probes a refusing stream again, once" {
     try store_module_testing.testingStoreToolSet(&storage, &tmp, std.testing.io, null);
     defer storage.close() catch unreachable;
 
-    // The first list fails and the stream is refused: the server is unsupported and its list is backing off.
     _ = owner.ask(0);
     try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 1, .state = .unsupported });
     try std.testing.expect(owner.status(0).last == .failed);
     const opens_before = owner.listen.lines[0].opens;
     const retry_at = owner.slots[0].retry_at_ms;
 
-    // The retry lands. Its landing probes the refusing stream once: one new subscribe, refused again.
     try listenUntil(&owner, &storage, retry_at, &script, &listening, .{ .requests = 2, .tool = "alpha", .state = .unsupported });
     try std.testing.expectEqual(opens_before + 1, owner.listen.lines[0].opens);
     try std.testing.expectEqual(@as(u64, 0), listening.opens.load(.acquire));
@@ -1023,9 +940,9 @@ test "EXR-88 two notices that arrive while a list is in flight fold into one mor
     var script: Script = .{
         .reply = listReply(&.{"alpha"}),
         .more = &.{
-            listReply(&.{"alpha"}), // the first acknowledgment asks one re-list
-            listReply(&.{"alpha"}), // the client ask's list, held until the test releases it
-            listReply(&.{ "alpha", "beta", "gamma" }), // one list for the two notices
+            listReply(&.{"alpha"}),
+            listReply(&.{"alpha"}),
+            listReply(&.{ "alpha", "beta", "gamma" }),
         },
         .listening = &listening,
         .gate_request = 3,
@@ -1044,7 +961,6 @@ test "EXR-88 two notices that arrive while a list is in flight fold into one mor
     _ = owner.ask(0);
     try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 2, .opens = 1, .state = .open });
 
-    // A client ask starts a list that the server holds. Wait until the server has it in hand.
     const generation = owner.ask(0);
     const Wait = struct {
         owner: *Relist,
@@ -1064,8 +980,6 @@ test "EXR-88 two notices that arrive while a list is in flight fold into one mor
     try poll.waitUntil(std.testing.io, poll.after(std.testing.io, .fromSeconds(30)), &held, Wait.reached);
     try std.testing.expectEqual(@as(?anyerror, null), held.failure);
 
-    // Two notices arrive while that list is in flight. Each one asks, one at a time so that each ask is seen;
-    // neither starts a second list.
     const notice = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n";
     for (1..3) |count| {
         listening.push(notice);
@@ -1075,7 +989,6 @@ test "EXR-88 two notices that arrive while a list is in flight fold into one mor
     }
     try std.testing.expect(owner.listing());
 
-    // Releasing the held list lands it, and the two notices fold into exactly one more list.
     try std.testing.expect(script.releaseGated(listReply(&.{"alpha"})));
     try listenUntil(&owner, &storage, 0, &script, &listening, .{ .requests = 4, .tool = "gamma" });
     try std.testing.expectEqual(owner.asks[0].load(.acquire), owner.status(0).finished);

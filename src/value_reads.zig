@@ -1,36 +1,25 @@
-//! The client path from a stored content value to the bytes a screen draws. A text
-//! value is read through the route that showed it; a parts value through its owner's
-//! certified list, laid out by `part_text`, with each Text part checked against the
-//! length and digest the list certified.
 const std = @import("std");
 const client = @import("client.zig");
 const content_value = @import("content_value.zig");
 const part_text = @import("part_text.zig");
 const protocol_reply = @import("protocol_reply.zig");
 
-/// Where a text value was shown: the read that delivers its bytes.
 pub const At = struct { position: u64, ordinal: u64 };
 
 pub const Display = struct {
-    /// Exact length of the display bytes `stream` delivers.
     length: u64,
     reads: client.SessionReads,
     body: union(enum) {
         text: struct { at: At, reference: content_value.Reference },
-        /// Borrows the scratch file `open` read the list into.
         parts: protocol_reply.PartList,
     },
 
     pub const Opened = union(enum) { display: Display, failure: protocol_reply.ReadFailure };
 
-    /// A text value costs no request. A parts value reads its owner's certified list once
-    /// into `scratch`, which every later `stream` re-reads, so it outlives the Display.
-    /// `store` and `session` are borrowed for the Display's life.
     pub fn open(requests: client.Requests, store: []const u8, session: []const u8, at: At, value: content_value.Value, scratch: std.Io.File) !Opened {
         return openUsing(client.SessionReads.selected(requests, store, session), at, value, scratch);
     }
 
-    /// A scan can open only an Activity value through its bound route.
     pub fn openActivity(reads: client.SessionReads, position: u64, ordinal: u64, value: content_value.Value, scratch: std.Io.File) !Opened {
         return openUsing(reads, .{ .position = position, .ordinal = ordinal }, value, scratch);
     }
@@ -49,16 +38,10 @@ pub const Display = struct {
         return .{ .display = .{ .length = try part_text.displayLength(&iterator, labels(parts.owner)), .reads = reads, .body = .{ .parts = list } } };
     }
 
-    /// Feeds exactly `length` display bytes into `sink`. Every Text part is read whole and
-    /// must match its certified identity, or the read fails with `ContentBindingMismatch`.
-    /// A sink with an `image(part)` method receives images instead of their placeholders.
     pub fn stream(self: *const Display, requests: client.Requests, sink: anytype) !?protocol_reply.ReadFailure {
         return self.streamUsing(self.reads.withStandaloneRequests(requests), sink);
     }
 
-    /// Streams a Display returned by openActivity with its original read context.
-    /// A bound route is borrowed only until the originating worker completes;
-    /// Displays returned by open use stream with the caller's read context.
     pub fn streamBound(self: *const Display, sink: anytype) !?protocol_reply.ReadFailure {
         return self.streamUsing(self.reads, sink);
     }
@@ -78,8 +61,6 @@ pub const Display = struct {
     }
 };
 
-/// The display's first line, for the activity entry at `position`. Parts join with "\n",
-/// so the line lies wholly in part 0: that Text part's first line, or the first placeholder.
 pub fn firstLine(requests: client.Requests, store: []const u8, session: []const u8, position: u64, value: content_value.Value, scratch: std.Io.File, buffer: []u8) !protocol_reply.ActivityPrefixReply {
     return firstLineWith(client.SessionReads.selected(requests, store, session), position, value, scratch, buffer);
 }
@@ -95,7 +76,6 @@ pub fn firstLineWith(reads: client.SessionReads, position: u64, value: content_v
     };
     var iterator: protocol_reply.PartIterator = undefined;
     try list.iterator(&iterator);
-    // The decoded list holds at least one part.
     const first = (try iterator.next()).?;
     switch (first.kind) {
         .text => return reads.readPublicPartPrefix(parts.owner, first, buffer),
@@ -113,7 +93,6 @@ fn labels(owner: content_value.Owner) part_text.Labels {
     return if (owner == .message) .compact else .detailed;
 }
 
-/// Reads the owner's list into `scratch` and accepts it only for this value's owner and manifest.
 fn readList(reads: client.SessionReads, parts: content_value.Value.Parts, scratch: std.Io.File) !protocol_reply.PublicPartsReply {
     var sink: ScratchSink = .{ .io = reads.io(), .file = scratch };
     var reply_buffer: client.ReplyBuffer = .{};
@@ -121,7 +100,6 @@ fn readList(reads: client.SessionReads, parts: content_value.Value.Parts, scratc
     return protocol_reply.PublicPartsReply.decode(reads.io(), scratch, reply, .{ .session = reads.sessionId(), .owner = parts.owner, .identity = parts.identity });
 }
 
-/// Writes the list from offset 0 whatever the file's cursor, so a reused scratch is overwritten.
 const ScratchSink = struct {
     io: std.Io,
     file: std.Io.File,
@@ -133,7 +111,6 @@ const ScratchSink = struct {
     }
 };
 
-/// The certified list as a `part_text` source; Text parts come from the parts route.
 const PartSource = struct {
     reads: client.SessionReads,
     list: *const protocol_reply.PartList,
@@ -155,7 +132,6 @@ const PartSource = struct {
     }
 
     pub fn text(self: *PartSource, part: content_value.Part, start: u64, count: u64, sink: anytype) !?protocol_reply.ReadFailure {
-        // A Display streams whole, so each Text part is asked for whole.
         std.debug.assert(start == 0 and count == part.reference.length);
         return self.reads.readPublicPartContent(self.list.value.owner, part, sink);
     }
@@ -164,15 +140,11 @@ const PartSource = struct {
 const fake_host = @import("testing/fake_host.zig");
 const protocol = @import("protocol.zig");
 
-/// Serves one parts value under one owner, and one text value at every activity and
-/// conversation coordinate, through the routes a Display reads.
 pub const PartsHost = struct {
     parts: []const content_value.Part,
     texts: []const []const u8,
-    /// Bytes served for a part instead of its certified ones.
     served: ?struct { ordinal: u32, bytes: []const u8 } = null,
     refuse_list: bool = false,
-    /// The manifest identity the served list names.
     identity: content_value.Reference = manifest,
     served_owner: content_value.Owner = owner,
     lists: usize = 0,
@@ -216,7 +188,6 @@ pub const PartsHost = struct {
         try self.serve(fd, try fake_host.readRequest(fd, &buffer) orelse return);
     }
 
-    /// Answers one request already read.
     pub fn serve(self: *PartsHost, fd: std.posix.fd_t, request: fake_host.Request) !void {
         if (request.is("/v1/public-parts")) {
             self.lists += 1;
@@ -264,11 +235,9 @@ test "SUI-60 parts values draw as text and image placeholders" {
             const requests: client.Requests = .{ .io = io };
             const scratch = try dir.createFile(io, "list", .{ .read = true });
             defer scratch.close(io);
-            // A stale, longer list in the scratch never reaches a later read.
             try scratch.writePositionalAll(io, &@as([5000]u8, @splat('x')), 0);
             const at: At = .{ .position = 4, .ordinal = 0 };
 
-            // A text value is read from where it was shown, with no list request.
             {
                 const display = (try Display.open(requests, root, "k7m2qx", .{ .position = 4, .ordinal = 1 }, PartsHost.plainValue(), scratch)).display;
                 var out: Collect = .{};
@@ -278,7 +247,6 @@ test "SUI-60 parts values draw as text and image placeholders" {
             }
             try std.testing.expectEqual(@as(usize, 0), host.lists);
 
-            // Text, Image, Text: one list read, then each Text part once; the length is known before.
             const display = (try Display.open(requests, root, "k7m2qx", at, PartsHost.value, scratch)).display;
             const expected = "Describe this screenshot.\n[image 1: PNG 1024x768, 245 KB]\nline one\nline two";
             try std.testing.expectEqual(@as(u64, expected.len), display.length);
@@ -291,7 +259,6 @@ test "SUI-60 parts values draw as text and image placeholders" {
             try std.testing.expectEqual(@as(usize, 1), host.lists);
             try std.testing.expectEqual(@as(usize, 4), host.part_reads);
 
-            // A sink that takes images is handed the Image part instead of its placeholder.
             const Pixels = struct {
                 text: Collect = .{},
                 images: usize = 0,
@@ -308,8 +275,6 @@ test "SUI-60 parts values draw as text and image placeholders" {
             try std.testing.expectEqualStrings("Describe this screenshot.\n\nline one\nline two", pixels.text.slice());
             try std.testing.expectEqual(@as(usize, 1), pixels.images);
 
-            // First lines: a text value's own, a leading Text part's, a leading Image's placeholder.
-            // They read lists into their own scratch: `display` still borrows its list's file.
             const lines = try dir.createFile(io, "lines", .{ .read = true });
             defer lines.close(io);
             var line: [64]u8 = undefined;
@@ -323,7 +288,6 @@ test "SUI-60 parts values draw as text and image placeholders" {
             try std.testing.expectEqualStrings("[image 1", (try firstLine(requests, root, "k7m2qx", 4, PartsHost.value, lines, &short)).line);
             host.parts = original;
 
-            // Text part bytes that miss their certified digest or length fail the read.
             for ([_][]const u8{ "line one\nline twO", "line one\nline two!", "line one" }) |damaged| {
                 host.served = .{ .ordinal = 2, .bytes = damaged };
                 var out: Collect = .{};
@@ -338,7 +302,6 @@ test "SUI-60 parts values draw as text and image placeholders" {
             try std.testing.expectError(error.ContentBindingMismatch, firstLine(requests, root, "k7m2qx", 4, PartsHost.value, lines, &line));
             host.served = null;
 
-            // A list for another manifest is not this value's list; a refusal is a read failure.
             host.identity = .{ .length = 216, .digest = PartsHost.manifest.digest };
             try std.testing.expectError(error.InvalidPartList, Display.open(requests, root, "k7m2qx", at, PartsHost.value, scratch));
             host.identity = PartsHost.manifest;
@@ -348,8 +311,6 @@ test "SUI-60 parts values draw as text and image placeholders" {
             try std.testing.expectEqualStrings("ContentIsText", (try firstLine(requests, root, "k7m2qx", 4, PartsHost.value, lines, &line)).failure.diagnostic.code.slice());
             host.refuse_list = false;
 
-            // A bound Display keeps the route and cancellation context it opened with,
-            // even when another Store contains the same certified bytes and owner IDs.
             const Bound = struct {
                 paths: *const @import("platform.zig").Paths,
                 dir: std.Io.Dir,
@@ -378,7 +339,6 @@ test "SUI-60 parts values draw as text and image placeholders" {
                     try std.testing.expectEqualStrings("Describe this screenshot.\n[image 1: PNG 1024x768, 245 KB]\nline one\nline two", parts_out.slice());
                     try std.testing.expectEqual(client.FailureOrigin.local, other_origin);
                     try std.testing.expectEqual(@as(usize, 0), other.text_reads + other.lists + other.part_reads);
-                    // The legacy selected adapter still uses the supplied context.
                     const selected = (try Display.open(original_requests, self.alias, "k7m2qx", .{ .position = 4, .ordinal = 0 }, PartsHost.plainValue(), self.scratch)).display;
                     var stopped_out: Collect = .{};
                     try std.testing.expectError(error.Cancelled, selected.stream(replacement, &stopped_out));

@@ -1,9 +1,7 @@
 const std = @import("std");
 
-/// The largest SKILL.md the model is given.
 pub const max_skill_bytes = 1024 * 1024;
 
-/// The longest skill name; the Store column `message_skill.name` holds the same bound.
 pub const max_name_bytes = 64;
 
 pub fn validName(name: []const u8) bool {

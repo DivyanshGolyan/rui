@@ -9,22 +9,13 @@ const hiddenNumber = grammar.hiddenNumber;
 const hiddenFlag = grammar.hiddenFlag;
 pub const destination = &[_]Option{ value("store", "PATH"), grammar.hex("store-hex", "store", 492) };
 
-/// A running Host's source spellings. Values borrow argv or `arena`; the
-/// assignment slice belongs to `arena`. Callers must wipe that arena because
-/// assignments may name private sources or values.
-/// No document, path anchoring, provider policy or process authority lives here.
 pub const RunningSources = struct {
     dir: ?[]const u8,
     settings_file: ?[]const u8,
     assignments: []const []const u8,
-    /// Discovery still needs the directory of a Host whose serve-only flags
-    /// make it ineligible for restart. This is syntax eligibility, not start
-    /// admission: stdin/relative settings are decided by host_start.
     restartable: bool,
 };
 
-/// The single reader of supported releases' running `host serve` argv. Fresh
-/// typed argv is still parsed by its command definition, never translated.
 pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !RunningSources {
     if (argv.len < 3 or !std.mem.eql(u8, argv[1], "host") or !std.mem.eql(u8, argv[2], "serve")) return error.HostPeerNotServing;
     var problem: grammar.Refusal = undefined;
@@ -35,7 +26,7 @@ pub fn runningSources(arena: std.mem.Allocator, argv: []const []const u8) !Runni
     };
     for (definition.options) |option| {
         if (std.mem.eql(u8, option.hex_of orelse option.name, "store")) continue;
-        if (std.mem.eql(u8, option.name, settings_handoff.input_option)) continue; // consumed descriptor is provenance, never a replay input
+        if (std.mem.eql(u8, option.name, settings_handoff.input_option)) continue;
         if (option.hidden and parsed.hasNamed(option.name)) restartable = false;
     }
     return .{
@@ -63,13 +54,7 @@ const serve_test = &[_]Option{
     hiddenFlag("test-retention-removal-failure"),
     hiddenNumber("test-provider-inactivity-seconds", 1, std.math.maxInt(i64) / 1_000_000_000),
     hiddenValue("test-retry-waits-ms"),
-    // Integration fixtures order handoff through the model.before_handoff and
-    // action.before_handoff pause points; only the model-retry qualification
-    // runner, which measures the release product, still separates admission
-    // from launch with this delay.
     hiddenNumber("test-before-launch-delay-ms", 0, 10_000),
-    // Fixtures hold results at the model.result_ready and action.result_ready
-    // pause points; only the model-control qualification runner still uses it.
     hiddenNumber("test-before-result-delay-ms", 0, 10_000),
     hiddenValue("test-retry-recovery-gate-path"),
     hiddenValue("test-inspection-reply-gate-path"),
@@ -130,8 +115,6 @@ test "running Host sources have one syntax owner" {
         .{ .argv = &.{ "rui", "host", "serve", "--store-hex", "2f686f7374", "--settings", "/document-\xff" }, .dir = "/host", .settings = "/document-\xff" },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "/document", "--set", "providers={}", "--set", "execution.activeCapacity=3" }, .settings = "/document", .assignments = &.{ "providers={}", "execution.activeCapacity=3" } },
         .{ .argv = &.{ "rui", "host", "serve", "--store", "/host", "--settings", "/document-\xff", "--set", "execution=@/values-\xff", "--" ++ settings_handoff.input_option, "5" }, .dir = "/host", .settings = "/document-\xff", .assignments = &.{"execution=@/values-\xff"} },
-        // Syntax keeps source spellings; only admission can decide whether
-        // their effective settings reproduce in a detached replacement.
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "-" }, .settings = "-" },
         .{ .argv = &.{ "rui", "host", "serve", "--settings", "relative.json" }, .settings = "relative.json" },
         .{ .argv = &.{ "rui", "host", "serve", "--store", "/host", "--fault", "injected" }, .dir = "/host", .restartable = false },

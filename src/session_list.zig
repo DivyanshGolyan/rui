@@ -11,13 +11,7 @@ const session_work = @import("session_work.zig");
 const content_value = @import("content_value.zig");
 
 pub const session_list_page_size: usize = 8;
-/// The most Archived rows one window page serves: a reply cost bound, not a screen size. A slim row is
-/// at most `ArchivedRow.max_json_bytes`, so a full page is `max_window_rows * max_json_bytes` bytes
-/// (about 192 KiB), inside the list reply bound that a live page already allows (8 full rows at 36 KiB
-/// each, 288 KiB). A request asks for 1 to this many.
 pub const max_window_rows: usize = 40;
-/// The leading bytes of an inline Text first Message an Archived row carries, raw: the bytes the Store
-/// reads. What a screen makes of them (the first line, a cut) is the screen's.
 pub const max_first_prefix_bytes: usize = 512;
 pub const ListDelta = enum { not_modified, changed, full, window };
 
@@ -29,7 +23,6 @@ pub const ListSessions = struct {
     ceiling: u64 = 0,
     since: ?change_ring.Token = null,
     changed: ?ChangedCursor = null,
-    /// Archived display window. Valid only with archive=.archived, no workspace, no since and after=0.
     window: ?ArchivedWindow = null,
 
     pub const ChangedCursor = struct { through: u64, after_reference: change_ring.Id };
@@ -60,7 +53,6 @@ pub const Row = struct {
     archive_state: session_archive.State,
     pin_order: ?@import("session_pin.zig").PinOrder = null,
     reference: []const u8,
-    /// The Host key of an Archived Session (`session.archive_seq`); null while live.
     archive_seq: ?ArchiveSeq = null,
     parent: ?[]const u8,
     creator: ?[]const u8 = null,
@@ -97,26 +89,17 @@ pub const FirstMessage = struct {
 
 pub const Peers = struct { from_person_at: ?u64 };
 
-/// The Host key of an archive request: its `core_command.command_seq`. Unique, and monotonic in archive order.
 pub const ArchiveSeq = u64;
 
-/// Which Archived window page to read. `below(k)` and `above(k)` are exclusive keys. Pages are always
-/// returned newest first.
 pub const ArchivedCursor = union(enum) {
-    /// The newest Archived Sessions.
     head,
-    /// The oldest Archived Sessions.
     tail,
-    /// The Archived Sessions whose key is below `k`, the newest first.
     below: ArchiveSeq,
-    /// The Archived Sessions whose key is above `k`, the nearest to `k` first.
     above: ArchiveSeq,
 };
 
-/// One Archived window read: where to read from and how many rows (1 to `max_window_rows`) to return.
 pub const ArchivedWindow = struct { cursor: ArchivedCursor, rows: u8 };
 
-/// The request text of an ArchivedCursor: `head`, `tail`, `below:<key>` or `above:<key>`.
 pub const archived_cursor_text_bytes = "above:".len + std.fmt.count("{d}", .{std.math.maxInt(i64)});
 
 pub fn formatArchivedCursor(cursor: ArchivedCursor, buffer: *[archived_cursor_text_bytes]u8) []const u8 {
@@ -128,7 +111,6 @@ pub fn formatArchivedCursor(cursor: ArchivedCursor, buffer: *[archived_cursor_te
     };
 }
 
-/// Parses the request text of an ArchivedCursor. Keys are canonical decimals in 1..maxInt(i64).
 pub fn parseArchivedCursor(text: []const u8) error{InvalidCursor}!ArchivedCursor {
     if (std.mem.eql(u8, text, "head")) return .head;
     if (std.mem.eql(u8, text, "tail")) return .tail;
@@ -143,22 +125,14 @@ pub fn parseArchivedCursor(text: []const u8) error{InvalidCursor}!ArchivedCursor
     return error.InvalidCursor;
 }
 
-/// A slim Archived row: what the Archived tab reads, as facts. Its first Message is the live row's
-/// (`FirstMessage`), so the window and the list name it by one owner; the age is `stopped_at`.
 pub const ArchivedRow = struct {
     reference: []const u8,
     archive_seq: ArchiveSeq,
     stopped_at: u64,
     label: ?[]const u8,
-    /// Null when the Session has no first Message.
     first: ?FirstMessage,
-    /// The first `max_first_prefix_bytes` of an inline Text first Message, raw, whole UTF-8 scalars only. Null for
-    /// a parts-form or private first Message, or none. A prefix shorter than the Message's own length is a cut.
     first_prefix: ?[]const u8,
 
-    /// Bytes of JSON for one slim row at its worst case: the protocol shape computes it (reference, label,
-    /// the first Message with its sender and parts content reference, the prefix at `max_first_prefix_bytes`,
-    /// the fixed fields). protocol.zig asserts it.
     pub const max_json_bytes: usize = 4911;
 };
 
@@ -166,9 +140,5 @@ pub const Tail = union(enum) {
     full: struct { since: []const u8, after: u64, ceiling: u64 },
     changed: struct { since: []const u8, through: u64, after_reference: *const change_ring.Id },
     last: struct { delta: ListDelta, since: []const u8 },
-    /// `first` and `last` are the archive keys of the page's first (newest) and last (oldest) rows.
-    /// `more_below` is exact for `head` and `below`, `more_above` for `tail` and `above`. The other flag is a
-    /// hint: true when a page was there when the cursor was made. A page with no rows has null `first` and
-    /// `last`, and its client re-reads from `head`. docs/contracts/inspection.md states the contract.
     window: struct { since: []const u8, first: ?ArchiveSeq, last: ?ArchiveSeq, more_above: bool, more_below: bool },
 };

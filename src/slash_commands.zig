@@ -133,8 +133,6 @@ pub const unknown_bytes = "Unknown command ".len + max_unknown_name;
 pub const short_result_bytes = 256;
 pub const short_result_lines = 2;
 
-/// A command's output as a footer notice, or null when it takes a page: more than a line, or longer than a short result.
-/// Its words are copied into `buffer`, which the notice borrows.
 pub fn resultNotice(buffer: *[short_result_bytes]u8, output: []const u8) ?Say {
     if (output.len > short_result_bytes) return null;
     const text = std.mem.trimEnd(u8, output, "\n");
@@ -324,8 +322,6 @@ pub const Entry = struct {
     shown: []const u8,
     description: []const u8 = "",
     runs: bool = true,
-    /// The part of the row the typed word matched, which the list draws
-    /// bold; `skill_completion` sets it.
     matches: MatchSpans = .{},
 };
 
@@ -343,7 +339,6 @@ pub const List = struct {
 
     pub const capacity = conversation.listed_count + skill_suggestions.capacity;
 
-    /// A typed name is known only when this list contains its exact row.
     pub fn exactWord(self: *const List) ?Span {
         _ = self.exact orelse return null;
         return self.source_word;
@@ -624,8 +619,6 @@ test "a draft is a command line, one unfinished slash word, or a Message, by the
 }
 
 test "the grammar leaves a first word's rows to the caret's word" {
-    // `skill_completion` matches a first word against commands and skills
-    // alike; the grammar only says a list is for it.
     for ([_][]const u8{ "", "a", "re", "rel", "requests", "discard", "zz", "model" }) |typed| {
         var buffer: [80]u8 = undefined;
         const draft = try std.fmt.bufPrint(&buffer, "/{s}", .{typed});

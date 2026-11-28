@@ -40,16 +40,10 @@ pub fn skillWordAt(draft: []const u8, caret: usize) ?Word {
     return if (whole.slash == 0) whole else null;
 }
 
-/// How well a row matches the typed name, best first: its name is the
-/// name, starts with it, holds it, or only its description does.
 pub const Rank = enum { exact, prefix, inside, description };
 
-/// How a row matches the typed name, and the bytes the list bolds.
 pub const Match = struct { rank: Rank, spans: slash_commands.MatchSpans };
 
-/// The one filtering and ranking rule, shared by the Host's bounded skill
-/// preview and the composer's combined command/skill rows. Names and
-/// descriptions match ASCII case-insensitive substrings.
 pub fn match(typed: []const u8, name: []const u8, description: []const u8) ?Match {
     const name_at = std.ascii.findIgnoreCase(name, typed);
     const description_at = std.ascii.findIgnoreCase(description, typed);
@@ -62,8 +56,6 @@ pub fn match(typed: []const u8, name: []const u8, description: []const u8) ?Matc
     } };
 }
 
-/// The shared row order: rank first, then the catalog's byte-lexical name.
-/// Incoming preview order may belong to an earlier query and is no tie-breaker.
 pub fn order(left_rank: Rank, left_name: []const u8, right_rank: Rank, right_name: []const u8) std.math.Order {
     const ranked = std.math.order(@backingInt(left_rank), @backingInt(right_rank));
     return if (ranked == .eq) std.mem.order(u8, left_name, right_name) else ranked;
@@ -204,8 +196,6 @@ pub const Rows = struct {
                 selected[at] = .{ .entry = entry, .matched = matched };
                 count = next;
             }
-            // Format only after ordering. Moving candidates never moves or
-            // overwrites the row text that the completed list will borrow.
             for (selected[0..count]) |candidate| {
                 const entry = candidate.entry;
                 const text = &self.text[rows.count];
@@ -353,7 +343,6 @@ test "skill completion replaces the caret's name, spacing only at the draft's en
 }
 
 test "a /word's list ranks exact, prefix, inside and description matches, commands first in each, and bolds the match" {
-    // Expected rows are written out by hand from the rule each case names.
     const skills = [_]skill_suggestions.Entry{
         .{ .name = "triage", .description = "Ask for help sorting issues" },
         .{ .name = "review-help", .description = "Review a pull request" },
@@ -366,15 +355,12 @@ test "a /word's list ranks exact, prefix, inside and description matches, comman
     };
     const Row = struct { shown: []const u8, bold: []const u8, in_description: bool = false };
     const cases = [_]struct { draft: []const u8, rows: []const Row, known: ?[]const u8 = null }{
-        // Exact, then prefix, then inside the name, then only the description.
         .{ .draft = "/help", .known = "/help", .rows = &.{
             .{ .shown = "/help", .bold = "help" },
             .{ .shown = "/help-me", .bold = "help" },
             .{ .shown = "/review-help", .bold = "help" },
             .{ .shown = "/triage", .bold = "help", .in_description = true },
         } },
-        // A command and a skill of one rank keep commands first; a
-        // description-only command comes after a skill named inside.
         .{ .draft = "/new", .known = "/new", .rows = &.{
             .{ .shown = "/new", .bold = "new" },
             .{ .shown = "/news", .bold = "new" },
@@ -382,11 +368,8 @@ test "a /word's list ranks exact, prefix, inside and description matches, comman
             .{ .shown = "/clear", .bold = "new", .in_description = true },
             .{ .shown = "/setup", .bold = "new", .in_description = true },
         } },
-        // Case is ignored in a description.
         .{ .draft = "/ship", .rows = &.{.{ .shown = "/deploy", .bold = "Ship", .in_description = true }} },
-        // A command's name hides a same-named skill, which matched too.
         .{ .draft = "/model", .known = "/model", .rows = &.{.{ .shown = "/model", .bold = "model" }} },
-        // Later in a Message, the skill is the only owner of its name.
         .{ .draft = "use /model", .rows = &.{.{ .shown = "/model", .bold = "model" }} },
         .{ .draft = "use /hel", .rows = &.{
             .{ .shown = "/help", .bold = "hel" },
@@ -395,14 +378,12 @@ test "a /word's list ranks exact, prefix, inside and description matches, comman
             .{ .shown = "/model", .bold = "hel", .in_description = true },
             .{ .shown = "/triage", .bold = "hel", .in_description = true },
         } },
-        // Prefix-only matches are not exact known names.
         .{ .draft = "/hel", .rows = &.{
             .{ .shown = "/help", .bold = "hel" },
             .{ .shown = "/help-me", .bold = "hel" },
             .{ .shown = "/review-help", .bold = "hel" },
             .{ .shown = "/triage", .bold = "hel", .in_description = true },
         } },
-        // Nothing holds the name.
         .{ .draft = "/zzz", .rows = &.{} },
         .{ .draft = "use /zzz", .rows = &.{} },
     };
@@ -429,8 +410,6 @@ test "a /word's list ranks exact, prefix, inside and description matches, comman
             try std.testing.expectEqualStrings(expected.bold, text[bold.start..][0..bold.len]);
         }
     }
-    // Name knowledge does not change when arguments or caret movement make
-    // the popup show another word. Inline references are not the first name.
     const Colour = struct { draft: []const u8, known: ?[]const u8 = null };
     for ([_]Colour{
         .{ .draft = "/new notes", .known = "/new" },
@@ -469,7 +448,6 @@ test "leading skill collisions use the complete grammar including hidden command
             var buffer: [80]u8 = undefined;
             const draft = try std.fmt.bufPrint(&buffer, "/{s}", .{name[0..length]});
             const shown = reads.shown(&rows, draft, draft.len, 1, .{}, null);
-            // The listed commands whose name or description holds the name.
             var expected: usize = 0;
             for (slash_commands.conversation.listedFor(.{ .archive_state = null }).shown()) |command| {
                 if (std.mem.indexOf(u8, command.shown, name[0..length]) != null or std.mem.indexOf(u8, command.description, name[0..length]) != null) expected += 1;
@@ -721,7 +699,6 @@ fn testPage(entries: []const skill_suggestions.Entry) skill_suggestions.Page {
 
 test "skill ranking is identical for fresh and reused complete or truncated previews" {
     const Entry = skill_suggestions.Entry;
-    // A Host page for re: prefixes first, then name substrings, then descriptions.
     const prior = [_]Entry{
         .{ .name = "re-review", .description = "Prefix becomes a name substring" },
         .{ .name = "recap", .description = "Review captured notes" },
@@ -731,7 +708,6 @@ test "skill ranking is identical for fresh and reused complete or truncated prev
         .{ .name = "b-review", .description = "Second lexical substring" },
         .{ .name = "z-task", .description = "Review issues" },
     };
-    // Independently authored fresh Host order for rev, not sorted by the test.
     const narrowed = [_]Entry{ prior[2], prior[3], prior[4], prior[5], prior[0], prior[1], prior[6] };
     const old_names = [_][]const u8{ "re-review", "recap", "rev", "reverie", "a-review", "b-review", "z-task" };
     const new_names = [_][]const u8{ "rev", "reverie", "a-review", "b-review", "re-review", "recap", "z-task" };
@@ -757,20 +733,17 @@ test "skill ranking is identical for fresh and reused complete or truncated prev
                 var cached_pick = cached;
                 fresh_pick.highlight = index;
                 cached_pick.highlight = index;
-                // Tab, Enter and clicks use this owner: every same row makes
-                // the same replacement, regardless of which page arrived.
                 try expectReplacement(enter(draft, draft.len, &fresh_pick).edit, enter(draft, draft.len, &cached_pick).edit);
             }
         }
     };
     const Case = struct { from: []const u8, query: []const u8, page: []const Entry, names: []const []const u8 };
     const cases = [_]Case{
-        .{ .from = "re", .query = "re", .page = &prior, .names = &old_names }, // unchanged query
-        .{ .from = "r", .query = "re", .page = &prior, .names = &old_names }, // unchanged ranks
-        .{ .from = "re", .query = "rev", .page = &narrowed, .names = &new_names }, // changed and collapsed ranks
+        .{ .from = "re", .query = "re", .page = &prior, .names = &old_names },
+        .{ .from = "r", .query = "re", .page = &prior, .names = &old_names },
+        .{ .from = "re", .query = "rev", .page = &narrowed, .names = &new_names },
     };
     for (cases) |case| for ([_]bool{ true, false }) |complete_page| {
-        // Pure ranking ignores every incoming page rotation and reversal.
         for (0..prior.len) |rotation| for ([_]bool{ false, true }) |reverse| {
             errdefer std.debug.print("from={s} query={s} complete={} rotation={} reverse={}\n", .{ case.from, case.query, complete_page, rotation, reverse });
             var incoming: [prior.len]Entry = undefined;
@@ -791,8 +764,6 @@ test "skill ranking is identical for fresh and reused complete or truncated prev
             var text: [80]u8 = undefined;
             const draft = try std.fmt.bufPrint(&text, "use /{s}", .{case.query});
             const direct = fresh.shown(&fresh_rows, draft, draft.len, 1, .{}, null).?;
-            // For truncated previews this comparison is over the SAME available
-            // entries, not the full catalog that the outstanding read may add.
             const reused = cached.shown(&cached_rows, draft, draft.len, 1, .{}, null).?;
             try Check.lists(case.names, &prior, draft, direct, reused);
             if (next) |pending| {
@@ -803,8 +774,6 @@ test "skill ranking is identical for fresh and reused complete or truncated prev
             }
         };
     };
-    // A truncated old page can omit a better new match. Keep its available
-    // rows ordered while reading; once replaced, match the full fresh page.
     const short = [_]Entry{ prior[0], prior[4] };
     const full = [_]Entry{ prior[2], prior[4], prior[0] };
     var cached: Reads = .{};

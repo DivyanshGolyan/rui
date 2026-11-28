@@ -1,7 +1,3 @@
-//! The per-user runtime directory's name, `/tmp/rui-<uid>`. A leaf: it imports
-//! nothing but std, so `platform` (which asks `host_endpoint` about MySQL
-//! occupancy) and `host_endpoint` (which censuses the directory) both reach it
-//! without a cycle. Who lives inside it is `host_endpoint`'s to say.
 const std = @import("std");
 
 const runtime_prefix = "/tmp/rui-";

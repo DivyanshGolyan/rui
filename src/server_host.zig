@@ -58,7 +58,6 @@ pub const Hooks = struct {
     observe_allowance: bool = false,
     phase_trace: bool = false,
     pause_fd: if (test_pause.enabled) ?c_int else void = if (test_pause.enabled) null else {},
-    /// A numeric loopback origin that `watch_github_pr` uses in place of api.github.com.
     github_api_origin: if (test_pause.enabled) ?[]const u8 else void = if (test_pause.enabled) null else {},
     observation_fd: ?c_int = null,
     observation_state_fd: ?c_int = null,
@@ -148,12 +147,9 @@ pub const Hooks = struct {
 };
 
 pub const Tuning = struct {
-    /// A directory already admitted together with private frozen placement.
     admitted_directory: ?[]const u8 = null,
-    /// Digest of the admitted settings frame, with `admitted_directory`.
     settings_digest: ?settings_handoff.Digest = null,
     home: ?[]const u8 = null,
-    /// The Host process environment; `watch_github_pr` takes its `gh` profile from it and never reads a token variable.
     github_environment: ?*const std.process.Environ.Map = null,
     limits: Limits = .{},
     hooks: Hooks = .{},
@@ -266,20 +262,14 @@ pub const Phase = enum(u8) { open, fenced, ending, stopping };
 
 pub const Lifecycle = struct {
     io: std.Io,
-    /// Null only in tests that never stop the Host.
     lease: *platform.StoreLease,
     phase: std.atomic.Value(Phase) = .init(.open),
     controls_changed: std.atomic.Value(bool) = .init(false),
-    /// The operator's hold on new Turns (host-pause). Read the hold in force
-    /// through `turnsHeld`, never this flag alone.
     turns_paused: std.atomic.Value(bool) = .init(false),
-    /// A draining pause's deadline on the awake clock; 0 means none. Written
-    /// only by `askStop` under `launch_mutex`; it only ever moves earlier.
     drain_until_ns: std.atomic.Value(u64) = .init(0),
     dispatch_wake: std.Io.Event = .unset,
     intake_wake: ?std.posix.fd_t = null,
     launch_mutex: std.Io.Mutex = .init,
-    /// Attached after readiness, when the Host's stderr may be /dev/null; launch_mutex guards writes.
     diagnostics: ?*HostDiagnostics = null,
 
     pub fn init(io: std.Io, lease: *platform.StoreLease, paused: bool, intake_wake: ?std.posix.fd_t) Lifecycle {
@@ -306,7 +296,6 @@ pub const Lifecycle = struct {
         return previous;
     }
 
-    /// Advances like `advance`, and records the reason when this call made the transition.
     pub fn fence(self: *Lifecycle, target: Phase, phase: []const u8, err: anyerror) Phase {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);
@@ -323,7 +312,6 @@ pub const Lifecycle = struct {
         self.diagnostics = writer;
     }
 
-    /// The hold on new Turns in force: the operator's hold or a drain.
     pub fn turnsHeld(self: *const Lifecycle) bool {
         return self.turns_paused.load(.acquire) or self.drain_until_ns.load(.acquire) != 0;
     }
@@ -333,14 +321,10 @@ pub const Lifecycle = struct {
         return if (until == 0) null else until;
     }
 
-    /// A plain stop. True when this call moved the Host to stopping.
     pub fn stopAsked(self: *Lifecycle) bool {
         return self.askStop(.immediate) == .stop_now;
     }
 
-    /// The one door every stop enters: a plain stop, a signal, stdin closing
-    /// and a draining pause. The stop record is written inside the lock, so
-    /// its order matches the order of decisions.
     pub fn askStop(self: *Lifecycle, bound: host_drain.Bound) host_drain.Ask {
         const answer = blk: {
             self.launch_mutex.lockUncancelable(self.io);
@@ -370,8 +354,6 @@ pub const Lifecycle = struct {
         return answer;
     }
 
-    /// Ends a drain the execution owner judged over. False when a plain stop
-    /// already ended the Host.
     pub fn finishDrain(self: *Lifecycle, outcome: host_drain.Outcome) bool {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);
@@ -451,16 +433,12 @@ pub const Lifecycle = struct {
         store.commitWake().store(&self.dispatch_wake, .release);
     }
 
-    /// Runs `open`, which creates a descriptor that is not yet close-on-exec, with
-    /// effect launches held off, so no child launched meanwhile inherits it.
     pub fn openUninherited(self: *Lifecycle, context: anytype, comptime open: anytype) @TypeOf(open(context)) {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);
         return open(context);
     }
 
-    /// Runs `hand_off` with whether the Host is stopping, ordered against askStop:
-    /// a stop asked before the lock is seen, and one asked after waits for the hand-off.
     pub fn handOff(self: *Lifecycle, context: anytype, comptime hand_off: anytype) @TypeOf(hand_off(context, false)) {
         self.launch_mutex.lockUncancelable(self.io);
         defer self.launch_mutex.unlock(self.io);
@@ -468,10 +446,6 @@ pub const Lifecycle = struct {
     }
 };
 
-/// The test probes and phase tracing of a served Host: injected faults and holds, the pause owner, the trace
-/// sequence and the observation writer. Host reaches it through `probes`, which serveOpened (or TestParts.attach
-/// in tests) sets before any Host method that reads it runs. Code outside Probes reads its plain fields only;
-/// everything else goes through a method here.
 pub const Probes = struct {
     io: std.Io = undefined,
     hooks: Hooks = .{},
@@ -488,7 +462,6 @@ pub const Probes = struct {
         return .{ .io = io, .hooks = hooks, .trace_run_ns = nowNs(io) };
     }
 
-    /// The loopback origin a test Host sends `watch_github_pr` requests to, in a pause build started with one.
     pub fn githubFixtureOrigin(self: *const Probes) ?[]const u8 {
         if (comptime test_pause.enabled) return self.hooks.github_api_origin;
         return null;
@@ -498,14 +471,12 @@ pub const Probes = struct {
         if (comptime test_pause.enabled) self.pause_owner = owner;
     }
 
-    /// Reaches the armed test pause `point` with `context`; an unarmed point proceeds at once.
     pub fn reach(self: *Probes, point: test_pause.Point, context: test_pause.Context) void {
         if (comptime test_pause.enabled) if (self.pause_owner) |owner| {
             _ = owner.reach(point, context) catch {};
         };
     }
 
-    /// Opens the observation writer that the harness's fds name, if it names one.
     pub fn openObservation(self: *Probes) !void {
         const fd = self.hooks.observation_fd orelse return;
         self.observation = try TestObservation.init(
@@ -520,7 +491,6 @@ pub const Probes = struct {
         if (self.observation) |*writer| writer.close();
     }
 
-    /// Arms `failure` at run time, for a commit or write that has not been reached yet.
     pub fn arm(self: *Probes, failure: Hooks.Failure) void {
         self.hooks.failures.insert(failure);
     }
@@ -569,7 +539,6 @@ pub const Probes = struct {
         };
     }
 
-    /// The transfer faults for the next provider request: a response write-once fault applies until a transfer has started.
     pub fn transferFaults(self: *const Probes) provider.Faults {
         const write_once_spent = self.hook_progress.response_write_once_spent;
         return .{
@@ -596,18 +565,15 @@ pub const Probes = struct {
         };
     }
 
-    /// Records that the transfer whose faults were just read has started, which spends a response write-once fault.
     pub fn noteTransferStarted(self: *Probes) void {
         self.hook_progress.response_write_once_spent = self.fails(.response_write_once);
     }
 
-    /// Begins a test observation for `phase`, or returns null when none is attached.
     pub fn beginObservation(self: *Probes, phase: []const u8, subject: ?[]const u8) ?TestObservation.Publication {
         const writer = if (self.observation) |*value| value else return null;
         return writer.begin(phase, subject);
     }
 
-    /// Writes one completed trace line to stderr, with the run, the sequence and whether lines were lost.
     pub fn writeTrace(self: *Probes, trace: *protocol.DiagnosticBuffer, publication: *?TestObservation.Publication) void {
         if (!self.hooks.phase_trace) return;
         if (publication.*) |*value| value.record(trace.slice());
@@ -633,7 +599,6 @@ pub const Probes = struct {
         if (!stderr.writeHeld(trace.slice())) self.trace_lost.store(true, .release);
     }
 
-    /// Notes the completions still queued after a reactor pass; false when the count repeats the last pass.
     pub fn noteUnprocessedCompletions(self: *Probes, count: u64) bool {
         if (self.last_unprocessed_completions) |previous| {
             if (previous == count) return false;
@@ -642,12 +607,10 @@ pub const Probes = struct {
         return true;
     }
 
-    /// Whether this is the first control hint and the harness suppresses it; later hints are never suppressed.
     pub fn suppressFirstControlHint(self: *Probes) bool {
         return self.hooks.suppress_first_control_hint and !self.control_hint_suppressed.swap(true, .acq_rel);
     }
 
-    /// Holds retry recovery at its gate, returning the gate path when this call took the hold.
     fn holdRetryRecovery(self: *Probes) ?[]const u8 {
         if (self.hook_progress.retry_recovery != .initial) return null;
         const path = self.hooks.retry_recovery_gate_path orelse return null;
@@ -656,7 +619,6 @@ pub const Probes = struct {
         return path;
     }
 
-    /// Whether a held retry recovery still waits at its gate; once the gate is gone, the hold is released.
     pub fn releaseRetryRecovery(self: *Probes) bool {
         if (self.hook_progress.retry_recovery != .held) return false;
         if (testGateActive(self.hooks.retry_recovery_gate_path.?)) return true;
@@ -664,18 +626,15 @@ pub const Probes = struct {
         return false;
     }
 
-    /// Whether the bash cleanup gate is present; null when no cleanup gate is configured.
     fn bashReclaimGatePresent(self: *const Probes) ?bool {
         const path = self.hooks.bash_reclaim_gate_path orelse return null;
         return testGateActive(path);
     }
 
-    /// The delay a test hold adds at `point`, 0 when none is configured.
     fn pauseDelayMs(self: *const Probes, point: Hooks.Pause) i64 {
         return self.hooks.pauses.get(point).delay_ms;
     }
 
-    /// Holds `point` for its configured delay, tracing the point once before the wait; no delay returns at once.
     pub fn holdAt(self: *Probes, point: Hooks.Pause) void {
         const delay_ms = self.pauseDelayMs(point);
         if (delay_ms == 0) return;
@@ -688,13 +647,11 @@ pub const Probes = struct {
         self.io.sleep(.fromMilliseconds(delay_ms), .awake) catch {};
     }
 
-    /// Retry recovery that the test gate holds back: the recovery waits, traced once, while its gate is present.
     pub fn retryRecovered(self: *Probes) void {
         const path = self.holdRetryRecovery() orelse return;
         self.traceSubject("exhausted_retry_recovery_held", "path", path);
     }
 
-    /// Whether a Bash reclaim waits at its test gate; once the gate is gone, a reclaim nothing attempted traces its release.
     pub fn bashReclaimHeld(self: *Probes, binding: store_module.ActionAttemptBinding, attempted: bool) bool {
         const present = self.bashReclaimGatePresent() orelse return false;
         if (present) return true;
@@ -1069,8 +1026,6 @@ pub const Probes = struct {
         if (self.hooks.phase_trace and self.hooks.sqlite_diagnostics) self.writeSqliteDiagnosticTrace(store, subject);
     }
 
-    // Reads the Store before the trace buffer exists: the read can run queued Store
-    // writes on this thread, so the buffer must not share a frame with it.
     noinline fn writeSqliteDiagnosticTrace(self: *Probes, store: *store_module.Store, subject: []const u8) void {
         var publication = self.beginObservation("sqlite_diagnostic", subject);
         defer if (publication) |*value| value.finish();
@@ -1133,7 +1088,6 @@ pub fn writeAllowance(diagnostic: *AllowanceDiagnostic, observation: provider.Al
     diagnostic.write(observation, StderrSink{});
 }
 
-/// Owns loss across optional allowance diagnostic deliveries.
 pub const AllowanceDiagnostic = struct {
     lost: std.atomic.Value(bool) = .init(false),
 
@@ -1205,7 +1159,6 @@ test "CM-54 allowance diagnostic delivers bounded typed records and reports loss
     try std.testing.expect(count > 0);
     try std.testing.expectEqualStrings("rui: allowance source_account=unconfirmed provider=chatgpt turn=18446744073709551615 operation=18446744073709551615 attempt=18446744073709551615 status=599 observed_at=9223372036854775807 delivery=completion prior_loss=false primary_used=1.7976931348623157e308 primary_minutes=18446744073709551615 primary_reset_at=missing secondary_used=missing secondary_minutes=missing secondary_reset_at=missing\n", buffer[0..@intCast(count)]);
 
-    // A pipe's read end cannot be written: this is an actual failed write, with no output.
     diagnostic.write(sparse, Sink{ .fd = fds[0] });
     var pollfds = [_]std.posix.pollfd{.{ .fd = fds[0], .events = std.posix.POLL.IN, .revents = 0 }};
     try std.testing.expectEqual(@as(usize, 0), try std.posix.poll(&pollfds, 0));
@@ -1216,8 +1169,6 @@ test "CM-54 allowance diagnostic delivers bounded typed records and reports loss
 }
 
 pub fn testGateActive(path: []const u8) bool {
-    // Presence gates may be FIFOs; opening must not wait for a writer during
-    // the release/unlink race. No descriptor survives this synchronous probe.
     const fd = std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true, .CLOEXEC = true }, 0) catch return false;
     _ = std.c.close(fd);
     return true;
@@ -1354,7 +1305,6 @@ fn tempStorePath(tmp: *std.testing.TmpDir, out: []u8) ![]const u8 {
     return std.fmt.bufPrint(out, "{s}/store", .{root});
 }
 
-/// Runs `body` with Probes on `io` built from `hooks` and a test observation pipe for `plan`; `body` gets the pipe's read end.
 fn withTraceSink(io: std.Io, plan: TestObservation.Plan, hooks: Hooks, dir: std.Io.Dir, body: *const fn (*Probes, c_int, std.Io.Dir) anyerror!void) !void {
     const native = @import("posix");
     var descriptors: [2]c_int = undefined;
@@ -1368,7 +1318,6 @@ fn withTraceSink(io: std.Io, plan: TestObservation.Plan, hooks: Hooks, dir: std.
     try std.testing.expectEqual(@as(c_int, 0), native.ftruncate(native.fileno(backing), TestObservation.state_bytes));
     var observation = try TestObservation.init(descriptors[1], native.dup(native.fileno(backing)), plan, 37);
     defer observation.close();
-    // Holding the stderr lock keeps traces off stderr; the observation pipe still records each one.
     try std.testing.expect(stderr.tryAcquire());
     defer stderr.release();
     var traced = hooks;
@@ -1377,9 +1326,6 @@ fn withTraceSink(io: std.Io, plan: TestObservation.Plan, hooks: Hooks, dir: std.
     try body(&probes, descriptors[0], dir);
 }
 
-/// Counts the trace frames written since the last count, draining the pipe; every frame must name `phase`.
-/// Each frame carries its own length prefix, so frames that one read returns together are counted apart,
-/// and a frame naming any other phase fails the count instead of being drained unseen.
 fn countTraces(read_fd: c_int, phase: []const u8) error{TestUnexpectedResult}!usize {
     const native = @import("posix");
     var count: usize = 0;
@@ -1405,7 +1351,6 @@ fn countTraces(read_fd: c_int, phase: []const u8) error{TestUnexpectedResult}!us
     }
 }
 
-/// Controlled sleep for the hold rows: records the requested wait and the traces of the row's phase written before it, without waiting.
 const HoldSleep = struct {
     var read_fd: c_int = -1;
     var phase: []const u8 = "";
@@ -1429,10 +1374,8 @@ fn holdCase(probes: *Probes, read_fd: c_int, dir: std.Io.Dir) anyerror!void {
     HoldSleep.traced_before = 0;
     probes.holdAt(hold_row.point);
     if (hold_row.delay_ms == 0) {
-        // An unconfigured hold neither traces nor waits.
         try std.testing.expect(HoldSleep.requested == null);
     } else {
-        // A configured hold traces once, then asks for exactly its delay.
         try std.testing.expectEqual(@as(usize, 1), HoldSleep.traced_before);
         const requested = HoldSleep.requested orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(@as(i96, hold_row.delay_ms) * std.time.ns_per_ms, requested.duration.raw.nanoseconds);
@@ -1450,7 +1393,6 @@ fn retryCase(probes: *Probes, read_fd: c_int, dir: std.Io.Dir) anyerror!void {
     try std.testing.expect(probes.releaseRetryRecovery());
     try dir.deleteFile(std.testing.io, "retry-gate");
     try std.testing.expect(!probes.releaseRetryRecovery());
-    // A released recovery is not held again, even when the gate returns.
     try dir.writeFile(std.testing.io, .{ .sub_path = "retry-gate", .data = "" });
     probes.retryRecovered();
     try std.testing.expect(!probes.releaseRetryRecovery());
@@ -1528,8 +1470,6 @@ test "SH-124 Host phases only move forward and the phase readers follow them" {
             try std.testing.expectEqual(Phase.open, lifecycle.advance(start));
             try std.testing.expectEqual(start, lifecycle.advance(target));
             const later = if (@backingInt(target) > @backingInt(start)) target else start;
-            // Together the three readers name the phase: open alone launches, stopping alone stops,
-            // and ending or stopping ends execution.
             try std.testing.expectEqual(later == .open, lifecycle.launchAllowed());
             try std.testing.expectEqual(later == .stopping, lifecycle.stopping());
             try std.testing.expectEqual(later == .ending or later == .stopping, lifecycle.executionEnding());
@@ -1567,7 +1507,6 @@ test "SH-125 an effect launch runs only while open, is refused in every other ph
         }
         try std.testing.expectEqual(@as(usize, if (row.runs) 1 else 0), calls);
     }
-    // A launch that fails still releases the launch lock for the next one.
     var lifecycle = Lifecycle.init(std.testing.io, undefined, false, null);
     var calls: usize = 0;
     try std.testing.expectError(error.TestLaunchFailure, lifecycle.withEffectLaunch(&calls, Launch.fail));
@@ -1590,7 +1529,6 @@ test "SH-126 an asked stop leaves the stop record only when it is what stops the
         var lifecycle = Lifecycle.init(io, &lease, false, null);
         _ = lifecycle.advance(before);
         try std.testing.expectEqual(platform.StoreLease.LastStop.unasked, platform.StoreLease.lastStop(io, path));
-        // A stop asked while already stopping changes nothing.
         const stopped = before != .stopping;
         try std.testing.expectEqual(stopped, lifecycle.stopAsked());
         try std.testing.expect(lifecycle.stopping());
@@ -1604,7 +1542,6 @@ test "SH-126 an asked stop leaves the stop record only when it is what stops the
 
 test "SH-127 a draining stop holds new Turns, only tightens, outlives an operator release, and records how it ended" {
     const io = std.testing.io;
-    // The Lifecycle reads a fixed awake clock, so every deadline is exact.
     const Clock = struct {
         const at_ns: i96 = 5 * std.time.ns_per_s;
         fn now(userdata: ?*anyopaque, clock: std.Io.Clock) std.Io.Timestamp {
@@ -1620,7 +1557,6 @@ test "SH-127 a draining stop holds new Turns, only tightens, outlives an operato
     defer tmp.cleanup();
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = try tempStorePath(&tmp, &path_buffer);
-    // How the drain ends: the execution owner's judgement, or a plain stop first.
     for ([_]?host_drain.Outcome{ .finished, .deadline, null }) |ending| {
         errdefer std.debug.print("ending: {?t}\n", .{ending});
         var lease = try platform.StoreLease.acquire(io, path);
@@ -1632,13 +1568,11 @@ test "SH-127 a draining stop holds new Turns, only tightens, outlives an operato
         try std.testing.expectEqual(host_drain.Ask{ .drain = .{ .until_ns = Clock.at_ns + 60 * std.time.ns_per_s, .changed = true } }, first);
         try std.testing.expect(lifecycle.turnsHeld() and !lifecycle.stopping());
         try std.testing.expectEqual(host_drain.Record.draining, platform.StoreLease.stopRecord(io, path));
-        // A longer repeat leaves the deadline; a shorter one brings it in.
         const longer = lifecycle.askStop(try .seconds(600));
         try std.testing.expectEqual(host_drain.Ask{ .drain = .{ .until_ns = first.drain.until_ns, .changed = false } }, longer);
         const shorter = lifecycle.askStop(try .seconds(1));
         try std.testing.expectEqual(host_drain.Ask{ .drain = .{ .until_ns = Clock.at_ns + std.time.ns_per_s, .changed = true } }, shorter);
         try std.testing.expectEqual(shorter.drain.until_ns, lifecycle.drainUntil().?);
-        // The operator's release does not end a drain's hold.
         lifecycle.setTurnsPaused(false);
         try std.testing.expect(lifecycle.turnsHeld());
         if (ending) |outcome| {

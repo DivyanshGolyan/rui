@@ -7,7 +7,6 @@ const stitch = @import("widgets/Stitch.zig");
 
 pub const Line = stitch.Line;
 
-/// The one cell every rule and divider draws: a running stitch in the thread colour.
 pub fn line(caps: view.Caps, which: Line) vaxis.Cell {
     return stitch.cell(caps.unicode, which, of(caps, .{ .colour = .rule }));
 }
@@ -32,9 +31,6 @@ test "line stitches use thread in every capability" {
     }
 }
 
-/// How a screen covered by a dialog draws: every cell in the thread colour on the scrim, a
-/// ground darker than the cloth, so the raised card above it stands apart (a dimmed screen and
-/// a lifted surface, as dialogs separate in dark and light themes). Without colour it is faint.
 pub fn backdrop(caps: view.Caps) vaxis.Style {
     return if (caps.depth == .none) .{ .dim = true } else of(caps, .{ .colour = .rule, .background = .scrim });
 }
@@ -63,19 +59,14 @@ test "backdrop is the thread on a scrim darker than the ground and the raised ca
         const raised = lum(of(caps, .{ .background = .raised }).bg);
         try std.testing.expect(scrim < ground);
         try std.testing.expect(scrim < raised);
-        // Indexed day cloth gives the raised card the ground's entry rather than pure white.
         try std.testing.expect(if (depth == .direct) raised > ground else raised >= ground);
     };
 }
 
-/// The colour for the terminal's own background (OSC 11), which also fills the window padding and
-/// the leftover strips no cell covers: the RGB the ground cells show, at every colour depth, so the
-/// edges always match. Without colour the terminal keeps its own background.
 pub fn terminalGround(caps: view.Caps) ?view.Rgb {
     if (caps.depth == .none) return null;
     return switch (of(caps, .{}).bg) {
         .rgb => |value| value,
-        // Entries 16-255 are the xterm palette every 256-colour terminal shares.
         .index => |index| theme.xtermRgb(index),
         else => unreachable,
     };
@@ -102,7 +93,6 @@ const DimCache = struct {
     entries: [256]Entry = @splat(.{}),
 };
 
-/// Restyle the pane's frame-local buffers in place to preserve its live hit tree.
 pub fn dimSurface(surface: vaxis.vxfw.Surface, monochrome: bool) void {
     var result = surface;
     var cache: DimCache = .{};
@@ -241,7 +231,6 @@ test "SUI-4 inactive pane dimming preserves cell data, contrast floor, reverse a
     try std.testing.expect(!drawn.buffer[3].style.dim);
 }
 
-// The returned segments and their text borrow the frame arena and the input, respectively.
 pub fn segments(arena: std.mem.Allocator, caps: view.Caps, input: []const view.Segment, background: ?view.Background) std.mem.Allocator.Error![]vaxis.Segment {
     const result = try arena.alloc(vaxis.Segment, input.len);
     for (input, result) |segment, *dest| {
