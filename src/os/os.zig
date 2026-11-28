@@ -62,8 +62,6 @@ pub const glibc_malloc = current.glibc_possible and builtin.link_libc and builti
 /// Darwin has no /proc.
 pub const proc_memory = current.proc_memory;
 
-/// Linux's per-process memory totals (Rss, Pss, Private_Dirty, Anonymous),
-/// readable where `proc_memory` holds.
 pub const memory_rollup_path = "/proc/self/smaps_rollup";
 
 /// Linux queues a connect beyond a full listen backlog until it times out;
@@ -89,7 +87,6 @@ pub const LinkOpener = union(enum) {
 
     pub fn open(self: LinkOpener, io: std.Io, link: []const u8) !void {
         if (!supported) return error.Unsupported;
-        // Reserve the waiter before launching so failure cannot strand a child.
         const waiter = try Waiter.start();
         errdefer waiter.publish(null);
         const pid = switch (self) {
@@ -110,7 +107,6 @@ pub const LinkOpener = union(enum) {
     const Waiter = struct {
         ready: std.Io.Event = .unset,
         pid: ?std.posix.pid_t = null,
-        // The publisher retains its reference until the event wake returns.
         references: std.atomic.Value(u8) = .init(2),
 
         const allocator = std.heap.smp_allocator;
@@ -135,7 +131,6 @@ pub const LinkOpener = union(enum) {
             waiter.ready.waitUncancelable(std.Io.Threaded.global_single_threaded.io());
             const pid = waiter.pid;
             waiter.release();
-            // Only the PID outlives the launch call and its I/O context.
             if (pid) |child| {
                 var status: c_int = undefined;
                 while (true) switch (std.posix.errno(std.c.waitpid(child, &status, 0))) {

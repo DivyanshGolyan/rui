@@ -77,7 +77,6 @@ pub fn loadTrust(ctx: *c.SSL_CTX, trust: Trust) TrustError!void {
                 if (file) |path| if (c.SSL_CTX_load_verify_file(ctx, path) != 1) return error.InvalidSslCertFile;
                 if (dirs) |list| {
                     if (!allDirectories(std.mem.span(list))) return error.InvalidSslCertDir;
-                    // Looked up by subject hash at verification time.
                     if (c.SSL_CTX_load_verify_dir(ctx, list) != 1) return error.InvalidSslCertDir;
                 }
                 return;
@@ -131,7 +130,6 @@ noinline fn allDirectories(list: []const u8) bool {
     var count: usize = 0;
     while (paths.next()) |path| : (count += 1) {
         var path_z: [std.posix.PATH_MAX]u8 = undefined;
-        // "<path>/." resolves only for a directory, and X_OK is search.
         const dot = std.fmt.bufPrintSentinel(&path_z, "{s}/.", .{path}, 0) catch return false;
         if (std.c.access(dot, std.c.X_OK) != 0) return false;
     }

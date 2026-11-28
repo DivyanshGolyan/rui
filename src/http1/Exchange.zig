@@ -27,9 +27,6 @@ const State = enum {
 
     const Transition = enum { connected, finished };
 
-    /// The one decision table for `State`: a completed connect opens a
-    /// connecting exchange and changes nothing else; finishing, from any
-    /// state, makes it done.
     fn next(state: State, transition: Transition) State {
         return switch (transition) {
             .connected => switch (state) {
@@ -373,7 +370,6 @@ test "a malformed response is refused, not read as a body" {
     try std.testing.expectError(error.InvalidFraming, post(&server, "{}", &out));
 }
 
-/// Writes a POST for `body` to `target` into `buffer` and returns the bytes.
 fn postBytes(buffer: []u8, target: request.Target, body: []const u8) ![]const u8 {
     var writer: std.Io.Writer = .fixed(buffer);
     try request.writePost(&writer, target, &.{}, body.len);
@@ -381,7 +377,6 @@ fn postBytes(buffer: []u8, target: request.Target, body: []const u8) ![]const u8
     return writer.buffered();
 }
 
-/// Reports the call site of a failed check, so a red names its line.
 fn expectHere(source: std.builtin.SourceLocation, condition: bool) !void {
     if (!condition) {
         std.debug.print("EXR-105 assertion at {s}:{d}\n", .{ source.file, source.line });
@@ -390,9 +385,6 @@ fn expectHere(source: std.builtin.SourceLocation, condition: bool) !void {
 }
 
 test "EXR-105 an exchange moves through every state x transition as its rules say" {
-    // Driven to its end over loopback: nothing is sent before the first
-    // advance, it wants events until it ends, and once done it wants none and
-    // keeps answering end.
     var url_buffer: [64]u8 = undefined;
     var bytes: [512]u8 = undefined;
     var server: TestServer = .{ .listener = -1, .port = 0, .reply = &.{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"} };
@@ -412,15 +404,12 @@ test "EXR-105 an exchange moves through every state x transition as its rules sa
     try expectHere(@src(), exchange.events() == 0);
     try std.testing.expectEqual(Event.end, try exchange.advance());
 
-    // Deinit before the exchange finishes makes it done, whatever state it was in.
     var early: Exchange = undefined;
     try early.init(target, try postBytes(&bytes, target, "{}"));
     early.deinit();
     try expectHere(@src(), early.events() == 0);
     try std.testing.expectEqual(Event.end, try early.advance());
 
-    // A connect the kernel refuses ends the exchange, whether init reports it
-    // or the first advance does.
     var refused_url: [64]u8 = undefined;
     const refused_port = try @import("../socket_fixture.zig").refusedPort();
     const refused_target = try request.parseTarget(try std.fmt.bufPrint(&refused_url, "http://127.0.0.1:{d}/mcp", .{refused_port}));
@@ -436,12 +425,7 @@ test "EXR-105 an exchange moves through every state x transition as its rules sa
     try std.testing.expectEqual(Event.end, try refused.advance());
     try std.testing.expect(!refused_out.sent);
 
-    // Supporting table: the transitions named one by one. The `connecting`
-    // rows are not reachable through the API checks above, since whether
-    // `init` leaves the exchange connecting depends on the kernel.
     const Row = struct { from: State, transition: State.Transition, to: State };
-    // A completed connect opens only a connecting exchange; finishing makes
-    // any exchange done, and a done exchange stays done.
     const rows = [_]Row{
         .{ .from = .connecting, .transition = .connected, .to = .open },
         .{ .from = .connecting, .transition = .finished, .to = .done },

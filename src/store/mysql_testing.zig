@@ -55,8 +55,6 @@ fn drain(source: anytype, changes: ?*i64) !void {
     if (failed) return error.MysqlFixtureFailed;
 }
 
-/// Reads the rest of a result the caller gave up on, so the next caller starts on a ready connection. A connection that
-/// cannot be read to its end is lost, and the next call reports that.
 fn drainAfterFailure() void {
     while (!root.isReady()) _ = root.next() catch return;
 }
@@ -66,7 +64,6 @@ fn run(sql: []const u8) !void {
     try drain(&root, null);
 }
 
-/// Whether the server takes `sql`, without printing a refusal: a probe asks a question the answer to which may be no.
 pub fn takes(sql: []const u8) !bool {
     _ = try connection();
     mutex.lockUncancelable(std.testing.io);
@@ -147,8 +144,6 @@ pub fn open(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: test
     storage.engine.mysql.state.testing_database = name_buffer;
 }
 
-/// The oracle database, its touch triggers and the conformance account's grants for the Store database `name`.
-/// Caller holds the mutex.
 fn installFixture(name: []const u8) !void {
     var buffer: [512]u8 = undefined;
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{name}));
@@ -171,7 +166,6 @@ fn installFixture(name: []const u8) !void {
     try run(try std.fmt.bufPrint(&buffer, "GRANT SELECT,INSERT,UPDATE ON {s}.* TO '{s}'@'localhost'", .{ name, config.conformance_user }));
 }
 
-/// Installs the fixture for a Store database a test built itself (history.zig), which `open` never creates.
 pub fn installBuiltFixture(io: std.Io, name: []const u8) !void {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -179,7 +173,6 @@ pub fn installBuiltFixture(io: std.Io, name: []const u8) !void {
     try installFixture(name);
 }
 
-/// Opens the test Store on the database `name`, a database that already holds the schema and an installed fixture.
 pub fn openBuilt(storage: *Store, io: std.Io, name: []const u8, selector: []const u8, options: testing.TestingStoreOptions) !void {
     const config = (try dialect.rootConfig()).?;
     try storage.openTarget(io, .{ .mysql = .{ .address = .{ .unix_socket = config.socket }, .user = config.conformance_user, .password = "rui_conformance", .database = name } }, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set });
@@ -215,9 +208,6 @@ fn send(comptime sql: []const u8, fixture_args: anytype) !void {
     try sendAfter("", sql, fixture_args);
 }
 
-/// Sends `prefix` then `sql`'s MySQL template with each slot written by the Store's own literal writer: an argument
-/// repeated in the text binds the same value at each use, and the clock and served-provider slots bind as the Store
-/// binds them. The statement streams at its exact length.
 fn sendAfter(comptime prefix: []const u8, comptime sql: []const u8, fixture_args: anytype) !void {
     var args: FixtureArgs(@TypeOf(fixture_args)) = undefined;
     inline for (fixture_args, 0..) |value, index| {
@@ -301,8 +291,6 @@ pub fn untouchedForTesting(storage: *Store, touched: *const change_ring.Touched)
     return missing;
 }
 
-/// Runs SQL on the Store's own connection, so it sees the Store's transaction and savepoints. `rawExec` runs on the
-/// fixture's root connection, which is a different session.
 pub fn storeRawExec(storage: *Store, sql: []const u8) !void {
     const source = &storage.engine.mysql.state.connection;
     try source.query(sql);
@@ -319,9 +307,6 @@ pub fn rawExec(storage: *Store, sql: []const u8) !void {
     try run(sql);
 }
 
-/// Refreshes the optimizer statistics of every Store table, so a plan read next is costed on the rows the Store holds
-/// now rather than on the statistics of the empty tables the Store opened with. Statistics are not rows, so the database
-/// stays clean. Fails when the server reports an error for any table.
 pub fn analyzeTables(storage: *Store) !void {
     const statement = comptime blk: {
         var text: []const u8 = "ANALYZE TABLE ";
@@ -361,14 +346,12 @@ pub fn analyzeTables(storage: *Store) !void {
     if (failed or tables == 0) return error.AnalyzeFailed;
 }
 
-/// Test-only: every row of `table` as SELECT * returns it, field bytes (null for SQL NULL), in the server's order.
 pub fn tableRows(storage: *Store, arena: std.mem.Allocator, table: []const u8) !testing.TableRows {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
     try use(storage);
     const text = try std.fmt.allocPrint(arena, "SELECT * FROM `{s}`", .{table});
     try root.query(text);
-    // The connection is shared: a failed read leaves it mid-stream unless the rest of the result is read out here.
     errdefer drainAfterFailure();
     var names: std.ArrayList([]const u8) = .empty;
     var table_rows: std.ArrayList([]const ?[]const u8) = .empty;
@@ -420,8 +403,6 @@ pub fn rawQueryU64(storage: *Store, sql: []const u8) !u64 {
     return readU64(&root);
 }
 
-/// The MySQL plan of the Store statement `sql` bound to `args` (one value per `?N`, in order), as EXPLAIN FORMAT=TREE
-/// lines, each ended by a newline, written into `out`. The statement is bound as the Store sends it (`sendAfter`).
 pub fn plan(storage: *Store, comptime sql: []const u8, args: anytype, out: []u8) ![]const u8 {
     mutex.lockUncancelable(std.testing.io);
     defer mutex.unlock(std.testing.io);
@@ -458,7 +439,6 @@ fn readPlan(source: *wire.Connection, out: []u8) ![]const u8 {
         },
         .bytes => |bytes| length = appendPlan(out, length, bytes, &failure),
         .err => |err| {
-            // A refused plan names the server's own reason, so a failing plan test can be diagnosed from its output.
             std.debug.print("MySQL refused the plan: {d} {s}\n", .{ err.code, err.message });
             failure = failure orelse error.QueryFailed;
         },
@@ -639,7 +619,6 @@ fn admitMetadata(name: []const u8, selector: []const u8) !Mysql {
     }, selector, .{});
 }
 
-/// Expects nobody to hold the Store's lock. Callers hold `mutex`.
 fn expectLockFree(name: []const u8) !void {
     _ = try connection();
     var buffer: [128]u8 = undefined;

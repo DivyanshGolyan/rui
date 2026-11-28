@@ -18,7 +18,6 @@ const projected = rsql.Read(.{
         "ELSE intended.tool_record_id END " ++
         "JOIN content description ON description.content_id=tool.description_content_id JOIN content input_schema ON input_schema.content_id=tool.input_schema_content_id " ++
         "WHERE member.tool_set_id=?1 AND intended.owner<>'app' AND NOT " ++ tools.sql.retired("intended.owner", "intended.name") ++ " " ++
-        // The lane's app tools (?3, its app set; 0 when the lane declares none), narrowed by the Session's own app names (?1) when it names any.
         "UNION ALL SELECT tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms,description.digest AS description,input_schema.digest AS input_schema," ++
         "description.content_id,description.byte_length,member.tool_set_id AS source,1 AS loaded " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id " ++
@@ -44,7 +43,6 @@ const projected = rsql.Read(.{
 });
 pub const OfferedRecord = projected.Row;
 
-/// `app` is the lane root's app tool set, or 0 when the lane declares none (no set id is 0).
 pub fn project(a: anytype, allowed: u64, loaded: ?u64, app: u64, sink: anytype) void {
     a.readEach(projected, .{ .allowed = allowed, .loaded = loaded orelse allowed, .app = app }, tool_name.max_offered_tools + 1, sink);
 }
@@ -79,41 +77,32 @@ const Projection = struct {
     }
 };
 
-/// Test seam (Store.readToolDigestsForTesting): the offer's projection and the saved selection of set `set`
-/// in one read, with each digest computed by the same owners the Store's readers use. The set is its own lane:
-/// its app members are the lane's app tools.
 pub fn roundTripDigestsOf(a: anytype, set: u64, freeze: *Freeze, selection: *tool_set.SavedSelection) !void {
     freeze.project(a, set, set, set);
     selection.queue(a, set);
     try a.run();
 }
 
-/// The lane root's app set, read by a Session with alias `s`.
 pub fn laneAppSetSql(comptime session_alias: []const u8) []const u8 {
     return "(SELECT lane.app_tool_set_id FROM session lane WHERE lane.session_ref=" ++ session_alias ++ ".app_lane)";
 }
 
-/// The app names a set names: the narrowing a Session's own tools intent puts on the lane's app tools.
 fn appNamesSql(comptime set: []const u8) []const u8 {
     return "SELECT an_tool.name FROM tool_set_member an_member JOIN tool_record an_tool ON an_tool.tool_record_id=an_member.tool_record_id " ++
         "WHERE an_member.tool_set_id=" ++ set ++ " AND an_tool.owner='app'";
 }
 
-/// The app records a Session's frozen offer holds (its offered set), by record.
 fn offeredAppSql(comptime offered: []const u8) []const u8 {
     return "SELECT o_member.tool_record_id FROM tool_set_member o_member JOIN tool_record o_tool ON o_tool.tool_record_id=o_member.tool_record_id " ++
         "WHERE o_member.tool_set_id=" ++ offered ++ " AND o_tool.owner='app'";
 }
 
-/// The app records the projection offers now: the lane's app set, narrowed by the Session's intent (`s.tool_set_id`).
 fn expectedAppSql(comptime session_alias: []const u8) []const u8 {
     return "SELECT e_member.tool_record_id FROM tool_set_member e_member JOIN tool_record e_tool ON e_tool.tool_record_id=e_member.tool_record_id " ++
         "WHERE e_member.tool_set_id=" ++ laneAppSetSql(session_alias) ++ " AND e_tool.owner='app' AND (NOT EXISTS(" ++ appNamesSql(session_alias ++ ".tool_set_id") ++
         ") OR e_tool.name IN (" ++ appNamesSql(session_alias ++ ".tool_set_id") ++ ")) AND NOT " ++ tool_set.hostShadowsSql("e_tool");
 }
 
-/// Stale when the frozen offer holds a retired built-in, or its app records differ from the expected ones, in either direction. A lane with no
-/// app set expects none, and a frozen offer with none matches, so a Host with no app tools is never stale for this.
 pub const stale_sql = "EXISTS(SELECT 1 FROM tool_set_member rm JOIN tool_record rt ON rt.tool_record_id=rm.tool_record_id " ++
     "WHERE rm.tool_set_id=" ++ tool_set.offeredSetSql("s") ++ " AND " ++ tools.sql.retired("rt.owner", "rt.name") ++ ") OR " ++
     "EXISTS(SELECT 1 FROM tool_set_member tm JOIN tool_record tool ON tool.tool_record_id=tm.tool_record_id " ++

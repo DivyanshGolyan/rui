@@ -254,12 +254,8 @@ test "descendant changes invalidate ancestor tokens without invalidating standal
     }.run);
 }
 
-/// Ending kinds of the frontier test; their order is the bit order of obligationConfig.
 const ObligationEnding = enum { normal, quiet, stopped };
 
-/// One row of the frozen format-72 frontier state. `configs` has a bit per (ending, multi_hop) shape, bit
-/// obligationConfig(ending, multi_hop). `mysql` is the row's MySQL text when it differs from `sqlite`: format 72
-/// keeps a content's bytes in content_chunk on MySQL, not in content.payload. message_first changes no bit.
 const ObligationRow = struct { configs: u6, sqlite: [:0]const u8, mysql: ?[:0]const u8 = null };
 
 fn obligationConfig(comptime ending: ObligationEnding, comptime multi_hop: bool) u6 {
@@ -267,12 +263,9 @@ fn obligationConfig(comptime ending: ObligationEnding, comptime multi_hop: bool)
     return @as(u6, 1) << index;
 }
 
-/// The rows every shape shares, per engine: the built-in tool sets and their content.
 const obligation_shared_sqlite: [:0]const u8 = @embedFile("obligation_seed72.sqlite.sql");
 const obligation_shared_mysql: [:0]const u8 = @embedFile("obligation_seed72.mysql.sql");
 
-/// The rows of the frontier state at format 72, before the first Message is delivered, in an order that
-/// satisfies the foreign keys. The last rows set each Message's turn after its Turn exists.
 const obligation_rows = [_]ObligationRow{
     .{ .configs = 0b000001, .sqlite = "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq) VALUES('owed-root-answer-key',2,'rtfab1',X'f1c0b97d8be92abdd73b9fb460e552b268760bc17cb853c59a02dbea849c778d',20,NULL,1,'',0,0,2);" },
     .{ .configs = 0b111011, .sqlite = "INSERT INTO session(session_ref,workspace,provider,codec,codec_options,prefix_seal,model,instructions_content_id,tool_set_id,loaded_tool_set_id,permission_mode,output_schema_content_id,revision,compaction_trigger,output_reservation,reasoning_effort,label,created_at,next_position,created_seq,workspace_digest,workspace_key,parent_ref) VALUES('rtfab1','/home/user/rui-pr6d','codex','openai-responses/2',NULL,NULL,'model-a',19,2,NULL,1,NULL,1,115200,NULL,'low',NULL,1795456910,6,1,X'4f734373106b18b4300a06683393f27fe72fcb98f82b72cb0a3b98950e714433',1,NULL);" },
@@ -365,8 +358,6 @@ const obligation_rows = [_]ObligationRow{
     .{ .configs = 0b101010, .sqlite = "UPDATE message_admission SET turn_id=3 WHERE admission_id=3;" },
 };
 
-/// The updates of the state after the child's forward deliveries, which the second upgrade of a
-/// message_first == false variant starts from.
 const obligation_forwarded_rows = [_]ObligationRow{
     .{ .configs = 0b000001, .sqlite = "UPDATE session SET next_position=7 WHERE session_ref='rtfab1';" },
     .{ .configs = 0b000001, .sqlite = "UPDATE session_forward SET position=6,delivered_at=1795456910 WHERE forward_id=2;" },
@@ -399,7 +390,6 @@ fn obligationText(comptime rows: []const ObligationRow, comptime engine: store_t
     }
 }
 
-/// The format-72 Start of one frontier shape: the shared rows and the shape's rows, with no fixture rows.
 pub fn obligationStart72(comptime ending: ObligationEnding, comptime multi_hop: bool) history.Start {
     @setEvalBranchQuota(4_000_000);
     const bit = comptime obligationConfig(ending, multi_hop);
@@ -408,7 +398,6 @@ pub fn obligationStart72(comptime ending: ObligationEnding, comptime multi_hop: 
     return .{ .format = 72, .sql = .{ .per_engine = .{ .sqlite = sqlite, .mysql = mysql } }, .baseline_rows = false };
 }
 
-/// The Start after the child's forward deliveries, for the second upgrade of a message_first == false shape.
 pub fn obligationForwardedStart72(comptime ending: ObligationEnding, comptime multi_hop: bool) history.Start {
     @setEvalBranchQuota(4_000_000);
     const bit = comptime obligationConfig(ending, multi_hop);
@@ -434,7 +423,6 @@ test "obligation frontier spans ending feed and Message transfers in either orde
                         const middle = try protocol.Bounded(protocol.max_session_bytes).from("mdfab2");
                         const parent = if (multi_hop) middle else root;
                         const child = try protocol.Bounded(protocol.max_session_bytes).from("chfab3");
-                        // The frozen state's own Turn, the child's Turn that the Message admits, and the activity position.
                         const own_turn: u64 = 1;
                         const model_turn: u64 = if (multi_hop) 3 else 2;
                         const baseline_end: u64 = 5;
@@ -459,7 +447,6 @@ test "obligation frontier spans ending feed and Message transfers in either orde
                         try std.testing.expectEqualStrings(child.slice(), landed.items[0].value.turn_ended.session.slice());
                         if (!message_first) {
                             _ = try expectOneWork(&storage, &tmp, root.slice(), "working");
-                            // The second upgrade starts from the state after the forward deliveries, in its own directory.
                             try storage.close();
                             opened = false;
                             tmp.cleanup();

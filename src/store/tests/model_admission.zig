@@ -347,7 +347,6 @@ test "production turn preserves skipped continuation preference through actual S
                 pub fn turnsPaused(_: *@This()) bool {
                     return false;
                 }
-                // Store admissions finish synchronously in this context.
                 pub fn pendingModelAdmission(_: *const @This()) ?turn.PendingModelAdmission {
                     return null;
                 }
@@ -886,7 +885,6 @@ test "model admission skips Sessions of a provider the Host does not serve" {
             try message.key.set("unserved");
             message.text = try testingBytesContent(&tmp, "unserved-message", "wait for a Host that serves me");
             defer message.removeTemporaryContent(std.testing.io) catch unreachable;
-            // Created while codex is served: creation refuses an unserved name.
             {
                 var storage: Store = undefined;
                 try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = protocol.servedBuiltIns(.endpoint) });

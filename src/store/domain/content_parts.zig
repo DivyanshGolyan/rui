@@ -1,4 +1,3 @@
-//! Canonical compound Content values and their ordered byte parts.
 const std = @import("std");
 const parts = @import("../../input_parts.zig");
 const capture = @import("../../InputCapture.zig");
@@ -48,8 +47,6 @@ const insert_part = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// All parts rows and their foreign-key index are written through this owner.
-/// Its rounds run within the producer's transaction.
 pub const Saving = struct {
     source: Source,
     reference: parts.Reference,
@@ -75,8 +72,6 @@ pub const Saving = struct {
         } };
     }
 
-    /// A retried transaction starts with fresh lookup and cursor state; the
-    /// sealed source and its already computed identity remain the same.
     pub fn restart(self: *Saving) void {
         self.stage = .start;
         self.value.found = null;
@@ -89,8 +84,6 @@ pub const Saving = struct {
         self.ordinal = 0;
     }
 
-    /// Finish the existing lookup for a single borrowed Text without adding
-    /// a round to its producer's text path.
     pub fn saveBytes(a: anytype, value: *content.Import, bytes: []const u8, faults: core.Faults) !u64 {
         if (faults.content_import) return error.InjectedContentImportFailure;
         return content.importBytes(a, value, bytes);
@@ -101,7 +94,6 @@ pub const Saving = struct {
         return content.importSealed(a, io, field, value, faults);
     }
 
-    /// Reuse a previously stored single-text value after checking its identity.
     pub fn saveRetained(value: *const content.Import, content_id: u64, faults: core.Faults) !u64 {
         if (faults.content_import) return error.InjectedContentImportFailure;
         const found = value.found orelse return error.CorruptStore;
@@ -121,7 +113,6 @@ pub const Saving = struct {
         try self.writeManifestTo(sink);
     }
 
-    // Keep manifest encoding scratch out of the sink-opening call chain.
     noinline fn writeManifestTo(self: *Saving, sink: anytype) !void {
         const loan = self.source.captured;
         var cursor = loan.cursor();
@@ -226,8 +217,6 @@ pub const Part = struct {
     reference: content.ContentReference,
 };
 
-/// Certifies the entire manifest and index before yielding the first part.
-/// The second pass yields in order with fixed memory and checks again as read.
 pub const Cursor = struct {
     value: content.Value,
     decoder: parts.Manifest.Decoder,
@@ -272,8 +261,6 @@ pub const Cursor = struct {
         self.trailer_length = 0;
     }
 
-    /// `certified` marks the pass boundary: the whole manifest and index are
-    /// certified and the next step starts yielding parts. It is emitted once.
     pub const Step = union(enum) { raw, rows, certified, part: Part, done };
 
     pub const Weight = struct {
@@ -330,8 +317,6 @@ pub const Cursor = struct {
         return result;
     }
 
-    /// One bounded read at a time. A queued raw read and a queued index read
-    /// are distinct effects; callers resume only after the effect completes.
     pub fn step(self: *Cursor, a: anytype) anyerror!Cursor.Step {
         switch (self.pending) {
             .none => {},
@@ -397,7 +382,7 @@ pub const Cursor = struct {
 
     pub fn next(self: *Cursor, a: anytype) !?Part {
         while (true) switch (try self.step(a)) {
-            .raw, .certified => {}, // Access.readRaw already completed this effect.
+            .raw, .certified => {},
             .rows => try access.runAs(a, error.CorruptStore),
             .part => |part| return part,
             .done => return null,
@@ -405,10 +390,6 @@ pub const Cursor = struct {
     }
 };
 
-/// The single public projection of a stored value. Pure: no Store access.
-/// A parts value exists only under a Message or an Action Resolution, so a parts
-/// row with no owner is CorruptStore. Manifest certification belongs to the parts
-/// list read, as byte authentication belongs to the content read.
 pub fn publicValue(row: *const content.content_metadata.Row, owner: ?content_value.Owner) error{CorruptStore}!content_value.Value {
     if (row.private) return error.CorruptStore;
     const identity: content_value.Reference = .{ .length = row.byte_length, .digest = row.digest };

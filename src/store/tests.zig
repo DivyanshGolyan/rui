@@ -238,7 +238,6 @@ pub fn configureTestSessionWithMode(
     return reply.accepted.session;
 }
 
-/// A Session whose tools include `message_agent`, so its Turn can send a peer Message.
 pub fn configurePeerSender(
     storage: *Store,
     key: []const u8,
@@ -254,8 +253,6 @@ pub fn configurePeerSender(
     return reply.accepted.session;
 }
 
-/// Runs `sender`'s Turn up to one `message_agent` call per target and returns the first call's binding;
-/// the caller delivers it with `deliverAgentMessage`, as the Host does, and takes the next with `nextMessageAgent`.
 pub fn proposeMessageAgentCalls(
     storage: *Store,
     tmp: *std.testing.TmpDir,
@@ -1100,7 +1097,6 @@ pub const TestingWorkShape = enum {
                 return session;
             },
             .running => {
-                // An approval allowed once and admitted: the Action is running in a live Turn.
                 const session = try TestingWorkShape.awaiting.make(storage, tmp, name);
                 const first = try store_testing.queryU64(storage, "SELECT min(action_id) FROM action_operation", .{});
                 var allow: protocol.PermissionDecisionCommand = .{ .action_id = first, .decision = .allow_once };
@@ -1294,9 +1290,9 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .activityTool = 4,
     .failedResponseBinding = 1,
     .readSessionReport = 6,
-    .readSessionList = 2, // R1 membership; R2 settings, work, and the whole creator subtree with its descendants' work in one statement. Work and settings are one statement per page (pass_budgets).
-    .readArchivedWindow = 1, // One statement serves an Archived page, its rows decorated in the same round.
-    .readChangedSessionList = 2, // Ancestors, then the rows with their work and settings statements in one round (pass_budgets).
+    .readSessionList = 2,
+    .readArchivedWindow = 1,
+    .readChangedSessionList = 2,
     .publishRetryCrossings = 1,
     .actionContent = 2,
     .readAction = 1,
@@ -1362,19 +1358,12 @@ pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .readHostToolSetText = 0,
 });
 
-/// Access passes per entry point, where a point's passes are pinned beside its rounds, on every engine. A pass is one
-/// COM_QUERY on MySQL, which batches every statement of a round into one pass while it fits. On SQLite a statement
-/// repeated in one pass forces the next, so a statement queued once per row costs a pass per row: rounds alone do not
-/// bound that. Null leaves a point's passes unpinned.
 pub const pass_budgets: std.EnumArray(EntryPoint, ?u16) = .initDefault(@as(?u16, null), .{
-    .readSessionList = 2, // R1 the ceiling and page statements; R2 the creator subtree, work_rows and list_rows: all distinct, one pass each round.
-    .readArchivedWindow = 1, // One statement, one pass.
-    // R1 changed_ancestors; R2 as readSessionList. changed_ancestors is one statement per session_list_page_size seeds,
-    // so on SQLite C changed seeds take ceil(C/8) passes in R1: the budget is the C <= 8 case the engine contract drives.
+    .readSessionList = 2,
+    .readArchivedWindow = 1,
     .readChangedSessionList = 2,
 });
 
-/// Whether `shape` keeps `point`'s pass budget: exactly its budgeted passes, or any when `point` has none.
 pub fn keepsPassBudget(point: EntryPoint, shape: RoundMeter.QueryShape) bool {
     const budget = pass_budgets.get(point) orelse return true;
     return shape.access_passes == budget;
@@ -1382,9 +1371,6 @@ pub fn keepsPassBudget(point: EntryPoint, shape: RoundMeter.QueryShape) bool {
 
 pub const RoundMeter = struct {
     storage: *Store,
-    /// Checked by default: no counter may move back over a window, since nothing resets them on an unrepeated leg, so a
-    /// wrapped difference there would hide a count that was never taken. Only a run-again leg, which reconnects and
-    /// restarts the connection's query count, opts out (SH-110's rerun leg).
     checked: bool = true,
     rounds_before: u16 = 0,
     content_before: u16 = 0,
@@ -1402,7 +1388,6 @@ pub const RoundMeter = struct {
         prefix_only: u64 = 0,
 
         pub fn snapshot(storage: *Store) QueryShape {
-            // The Store counts its Access passes on every engine (Store.testingAccessPasses); SQLite sends no COM_QUERY.
             const access_passes = storage.testingAccessPasses().*;
             if (storage.engine == .sqlite) return .{ .access_passes = access_passes };
             const state = storage.engine.mysql.state;
@@ -1420,13 +1405,10 @@ pub const RoundMeter = struct {
         pub fn since(after: QueryShape, before: QueryShape) QueryShape {
             var delta: QueryShape = undefined;
             inline for (@typeInfo(QueryShape).@"struct".field_names) |name|
-                // A run-again leg reconnects, which restarts the connection's query count, so a window there can
-                // run backwards; the wrapped difference is only read on an unrepeated leg (RoundMeter.checked).
                 @field(delta, name) = @field(after, name) -% @field(before, name);
             return delta;
         }
 
-        /// Fails when a count went back over a window, so one test fails rather than the test binary.
         pub fn checkForward(after: QueryShape, before: QueryShape) error{CounterWentBack}!void {
             inline for (@typeInfo(QueryShape).@"struct".field_names) |name|
                 if (@field(after, name) < @field(before, name)) return error.CounterWentBack;
@@ -1580,15 +1562,12 @@ pub fn membershipToolSet(digests: *[membership_records.len][32]u8) tool_defs.Hos
     return .{ .records = &membership_records, .digests = digests };
 }
 
-/// The staged work read and the one-statement work read of one Session, over one snapshot. `status` is the staged
-/// read's outcome; the two reads are compared only when it is success, and the errors must be equal otherwise.
 pub const CompareWork = struct {
     staged: report_domain.WorkRead,
     one: report_domain.WorkRead,
     status: anyerror!void,
 };
 
-/// The one-statement work read of `out`'s Session: work_rows bound with its one ref, as the Session list binds a page.
 fn readOneWork(a: *reads_domain.ReadAccess, out: *report_domain.WorkRead) !void {
     var rows: report_domain.WorkRows = .{};
     try rows.queue(a, out[0..1]);

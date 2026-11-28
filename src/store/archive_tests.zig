@@ -520,7 +520,6 @@ fn configureInWorkspace(storage: *Store, key: []const u8, workspace: []const u8)
     return reply.accepted.session;
 }
 
-/// Walks one list request page by page, following the full tail cursor until it ends.
 const ListWalk = struct {
     refs: [256][6]u8 = undefined,
     count: usize = 0,
@@ -587,7 +586,6 @@ test "Session list membership and order equal the state reference for every filt
             const home = try testing.canonicalCwd(std.testing.io, &other_buffer);
             const other = std.fs.path.dirname(home) orelse home;
 
-            // created_seq order is the order of creation; `expected` records it with each Session's workspace.
             var created: [64]protocol.Bounded(protocol.max_session_bytes) = undefined;
             var in_other: [64]bool = undefined;
             var created_count: usize = 0;
@@ -598,7 +596,6 @@ test "Session list membership and order equal the state reference for every filt
                     n.* += 1;
                 }
             };
-            // Active Sessions in the canonical workspace and in the other workspace.
             for (0..10) |i| {
                 var key_buffer: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "walk-live-{d}", .{i});
@@ -611,7 +608,6 @@ test "Session list membership and order equal the state reference for every filt
                 const ref = try configureInWorkspace(&storage, key, other);
                 Add.session(&created, &in_other, &created_count, ref, true);
             }
-            // Archiving by an open turn: a Message is admitted to a model attempt that never settles.
             {
                 const ref = try testing.configureTestSession(&storage, "walk-turn-open");
                 var message_key_buffer: [protocol.max_key_bytes]u8 = undefined;
@@ -621,12 +617,9 @@ test "Session list membership and order equal the state reference for every filt
                 var archive = try archiveCommand("walk-turn-open-archive", ref.slice(), true);
                 const accepted = storage.archiveSession(&archive, .{});
                 try std.testing.expect(accepted == .accepted);
-                // The stop's interrupt settles the open turn in the same commit, so no fixture reaches a pending
-                // turn-only stop; this Session is archived. The pending turn-only state is not reproduced.
                 try expectState(&storage, ref.slice(), .archived);
                 Add.session(&created, &in_other, &created_count, ref, false);
             }
-            // Archiving by an unaccepted Action: a running Bash Action (its turn is open too).
             {
                 const bash = try runningBash(&storage, &tmp, "walk-action-open");
                 var archive = try archiveCommand("walk-action-open-archive", bash.session.slice(), true);
@@ -636,7 +629,6 @@ test "Session list membership and order equal the state reference for every filt
                 try expectState(&storage, bash.session.slice(), .archiving);
                 Add.session(&created, &in_other, &created_count, bash.session, false);
             }
-            // Archived and restored Sessions, twelve archived so the Archived filter spans pages.
             for (0..12) |i| {
                 var key_buffer: [32]u8 = undefined;
                 const key = try std.fmt.bufPrint(&key_buffer, "walk-archived-{d}", .{i});
@@ -663,7 +655,6 @@ test "Session list membership and order equal the state reference for every filt
             const filters = [_]session_archive.Filter{ .all, .active, .archived };
             const workspaces = [_]?[]const u8{ null, other };
             for (workspaces) |workspace| for (filters) |filter| {
-                // Reference: creation order, restricted to the workspace, then classified by the Session's own state.
                 var expected: [64][6]u8 = undefined;
                 var expected_count: usize = 0;
                 for (created[0..created_count], in_other[0..created_count]) |session, is_other| {
@@ -689,7 +680,6 @@ test "Session list membership and order equal the state reference for every filt
 
 const WindowRow = struct { reference: [6]u8, key: u64, first: ?WindowFirst = null };
 
-/// What the window carries of a row's first Message: the live row's facts, and the raw prefix when it is inline Text.
 const WindowFirst = struct {
     position: u64,
     admission: u64,
@@ -701,7 +691,6 @@ const WindowFirst = struct {
     prefix_len: ?usize = null,
 };
 
-/// Records one Archived window page: its rows (newest first), and the page's tail.
 const WindowVisitor = struct {
     rows: [session_list.max_window_rows]WindowRow = undefined,
     count: usize = 0,
@@ -768,10 +757,8 @@ test "Archived window carries the first Message's position, admission and conten
             var storage: Store = undefined;
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            // A parts-form first Message: its line needs a parts read, so the window carries no prefix.
             const parts = try testing.configureTestSession(&storage, "window-parts-first");
             try testing.submitTestMessageParts(&storage, &tmp, "window-parts-message", parts.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
-            // An inline-Text first Message: its raw prefix rides the window.
             const text = try testing.configureTestSession(&storage, "window-text-first");
             try testing.submitTestMessage(&storage, &tmp, "window-text-message", "window-text-message", text.slice(), "hello window");
             var parts_archive = try archiveCommand("window-parts-archive", parts.slice(), true);
@@ -821,11 +808,9 @@ test "Archived window pages walk every archived Session once, newest archive fir
                 try std.testing.expectEqual(@as(usize, 6), session.slice().len);
                 ref.* = session.slice()[0..6].*;
             }
-            // Session 45 is archiving: an unaccepted Action keeps its stop incomplete.
             const pending = try runningBash(&storage, &tmp, "window-pending");
             refs[archived_count + 2] = pending.session.slice()[0..6].*;
 
-            // Archive order, oldest first. Session 5 is restored and archived again, so it takes a newer key.
             var order: [archived_count][6]u8 = undefined;
             for (0..archived_count) |index| {
                 const key = try std.fmt.bufPrint(&key_buffer, "window-archive-{d}", .{index});
@@ -852,7 +837,6 @@ test "Archived window pages walk every archived Session once, newest archive fir
             var pending_archive = try archiveCommand("window-archive-pending", &refs[archived_count + 2], true);
             try std.testing.expectEqual(protocol.SessionStopCompletion.pending, storage.archiveSession(&pending_archive, .{}).accepted.completion);
 
-            // Newest first from the head, then down by the last key of each page.
             var seen: [archived_count]WindowRow = undefined;
             var seen_len: usize = 0;
             var page: WindowVisitor = .{};
@@ -873,8 +857,6 @@ test "Archived window pages walk every archived Session once, newest archive fir
             for (expected, seen[0..seen_len]) |want, got| try std.testing.expectEqualSlices(u8, &want, &got.reference);
             for (seen[1..seen_len], seen[0 .. seen_len - 1]) |after, before| try std.testing.expect(after.key < before.key);
 
-            // Oldest first from the tail, then upward by the newest key of each page. Blocks come out
-            // oldest first, so they are reversed for display.
             var blocks: [4][session_list.max_window_rows]WindowRow = undefined;
             var block_lengths: [4]usize = .{ 0, 0, 0, 0 };
             var blocks_len: usize = 0;
@@ -902,7 +884,6 @@ test "Archived window pages walk every archived Session once, newest archive fir
             try std.testing.expectEqual(archived_count, upward_len);
             for (expected, upward[0..upward_len]) |want, got| try std.testing.expectEqualSlices(u8, &want, &got.reference);
 
-            // Restored and archived again: one row, at its newer key, first in the window.
             var appearances: usize = 0;
             for (seen[0..seen_len]) |row| if (std.mem.eql(u8, &row.reference, &refs[5])) {
                 appearances += 1;
@@ -910,7 +891,6 @@ test "Archived window pages walk every archived Session once, newest archive fir
             try std.testing.expectEqual(@as(usize, 1), appearances);
             try std.testing.expectEqualSlices(u8, &refs[5], &seen[0].reference);
 
-            // Live and archiving Sessions are absent from every page.
             for (seen[0..seen_len]) |row| {
                 for (refs[archived_count..]) |ref| try std.testing.expect(!std.mem.eql(u8, &row.reference, &ref));
             }
@@ -918,7 +898,6 @@ test "Archived window pages walk every archived Session once, newest archive fir
     }.run);
 }
 
-/// Collects the references of every page of one direction: the head walk (`below`) or the tail walk (`above`).
 fn collectWindow(storage: *Store, from_head: bool, out: *[256][6]u8) !usize {
     var count: usize = 0;
     var page: WindowVisitor = .{};
@@ -939,8 +918,6 @@ fn collectWindow(storage: *Store, from_head: bool, out: *[256][6]u8) !usize {
     }
 }
 
-/// The Archived window's union, from the head and from the tail, is the Archived membership of walkAll: the same
-/// Sessions, each once.
 fn expectWindowMatchesWalk(storage: *Store) !void {
     var expected: [256][6]u8 = undefined;
     const expected_count = try walkAll(storage, .archived, null, &expected);
@@ -965,7 +942,6 @@ fn containsRef(refs: []const [6]u8, ref: [6]u8) bool {
     return false;
 }
 
-/// A fresh Session archived now, named by `key`. Its reference is returned.
 fn archiveFreshSession(storage: *Store, key: []const u8) ![6]u8 {
     var archive_key_buffer: [64]u8 = undefined;
     const session = try testing.configureTestSession(storage, key);
@@ -990,7 +966,6 @@ test "Archived window page size is the request's: every size tiles the same newe
                 expected[total - 1 - index] = try archiveFreshSession(&storage, try std.fmt.bufPrint(&key_buffer, "size-{d}", .{index}));
             }
 
-            // A page of `rows` from the head holds min(rows, total) and flags what lies below it.
             for ([_]u8{ 1, 4, 8, 9, 10, session_list.max_window_rows }) |rows| {
                 var page: WindowVisitor = .{};
                 try readWindowOf(&storage, .head, rows, &page);
@@ -1000,7 +975,6 @@ test "Archived window page size is the request's: every size tiles the same newe
                 for (page.rowsSlice(), 0..) |row, index| try std.testing.expectEqualSlices(u8, &expected[index], &row.reference);
             }
 
-            // Walking down in pages of `rows` visits every Session exactly once, in order.
             for ([_]u8{ 1, 2, 4, 9 }) |rows| {
                 var seen: usize = 0;
                 var cursor: session_list.ArchivedCursor = .head;
@@ -1020,7 +994,6 @@ test "Archived window page size is the request's: every size tiles the same newe
     }.run);
 }
 
-/// Records, for one live listing page of Archived Sessions, each row's reference and first Message.
 const FirstWalk = struct {
     refs: [16][6]u8 = undefined,
     firsts: [16]?session_list.FirstMessage = undefined,
@@ -1053,8 +1026,6 @@ test "SL-11: an Archived window row's first Message is its list row's first Mess
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
 
-            // `prefix` is the leading bytes the window must serve, written out by hand: the Message whole when it fits,
-            // else its first 512 bytes less a scalar the cut would split (the 2-byte scalar below starts at byte 511).
             const Shape = struct { name: []const u8, text: ?[]const u8, parts: bool, prefix: ?[]const u8, mark: enum { none, peer } = .none };
             const shapes = [_]Shape{
                 .{ .name = "sl11-parts", .text = null, .parts = true, .prefix = null },
@@ -1063,7 +1034,6 @@ test "SL-11: an Archived window row's first Message is its list row's first Mess
                 .{ .name = "sl11-exact", .text = repeat('b', 512), .parts = false, .prefix = repeat('b', 512) },
                 .{ .name = "sl11-split", .text = repeat('c', 511) ++ "é" ++ "tail", .parts = false, .prefix = repeat('c', 511) },
                 .{ .name = "sl11-whole", .text = repeat('d', 510) ++ "é" ++ "tail", .parts = false, .prefix = repeat('d', 510) ++ "é" },
-                // A Message from another Session carries its sender. (A private first Message is a corrupt Store, which the live row and the window both refuse.)
                 .{ .name = "sl11-peer", .text = "from a peer", .parts = false, .prefix = "from a peer", .mark = .peer },
             };
             var made: [shapes.len][6]u8 = undefined;
@@ -1110,7 +1080,6 @@ test "SL-11: an Archived window row's first Message is its list row's first Mess
                     try std.testing.expectEqualDeep(want.content, got.content);
                     try std.testing.expectEqualDeep(want.sender, got.sender);
                     if (shapes[shape_at].mark == .peer) try std.testing.expect(got.sender != null);
-                    // The prefix is the Message's own leading bytes, raw, for inline Text, and nothing for parts.
                     switch (got.content) {
                         .text => try std.testing.expect(got.has_prefix),
                         .parts => try std.testing.expect(!got.has_prefix),
@@ -1135,14 +1104,12 @@ test "Archived window equals the Archived membership over the archive's edge cas
             try testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
 
-            // An empty Store: no rows, no keys, no page beyond it.
             var empty: WindowVisitor = .{};
             try readWindow(&storage, .head, &empty);
             try std.testing.expectEqual(@as(usize, 0), empty.count);
             try std.testing.expect(empty.first == null and empty.last == null and !empty.more_above and !empty.more_below);
             try expectWindowMatchesWalk(&storage);
 
-            // Exactly one full page: 40 archived Sessions, no more below.
             var key_buffer: [48]u8 = undefined;
             for (0..session_list.max_window_rows) |index| {
                 _ = try archiveFreshSession(&storage, try std.fmt.bufPrint(&key_buffer, "edge-forty-{d}", .{index}));
@@ -1153,7 +1120,6 @@ test "Archived window equals the Archived membership over the archive's edge cas
             try std.testing.expect(!exact.more_above and !exact.more_below);
             try expectWindowMatchesWalk(&storage);
 
-            // One more: 41 archived Sessions, the head page is full and the 41st is one page below.
             _ = try archiveFreshSession(&storage, "edge-forty-one");
             var head: WindowVisitor = .{};
             try readWindow(&storage, .head, &head);
@@ -1161,7 +1127,6 @@ test "Archived window equals the Archived membership over the archive's edge cas
             try std.testing.expect(!head.more_above and head.more_below);
             try expectWindowMatchesWalk(&storage);
 
-            // A Session with no Message: its first is absent, and it is still listed.
             const bare = try archiveFreshSession(&storage, "edge-bare");
             var bare_page: WindowVisitor = .{};
             try readWindow(&storage, .head, &bare_page);
@@ -1169,7 +1134,6 @@ test "Archived window equals the Archived membership over the archive's edge cas
             try std.testing.expect(bare_page.rowsSlice()[0].first == null);
             try expectWindowMatchesWalk(&storage);
 
-            // A pending admission before the first turn: the first Message is that admission, with its prefix.
             const pending = try testing.configureTestSession(&storage, "edge-pending-first-session");
             try testing.submitTestMessage(&storage, &tmp, "edge-pending-file", "edge-pending-message", pending.slice(), "pending first line");
             var pending_archive = try archiveCommand("edge-pending-archive", pending.slice(), true);
@@ -1183,8 +1147,6 @@ test "Archived window equals the Archived membership over the archive's edge cas
             try std.testing.expectEqualStrings("pending first line", pending_first.prefix_buf[0..pending_first.prefix_len.?]);
             try expectWindowMatchesWalk(&storage);
 
-            // A leading blank line: the Host serves the raw bytes, blank line included; the client applies the line
-            // rule and names the Session by its reference.
             const blank = try testing.configureTestSession(&storage, "edge-blank-session");
             try testing.submitTestMessage(&storage, &tmp, "edge-blank-file", "edge-blank-message", blank.slice(), "\nFix CI");
             var blank_archive = try archiveCommand("edge-blank-archive", blank.slice(), true);
@@ -1197,9 +1159,6 @@ test "Archived window equals the Archived membership over the archive's edge cas
             try std.testing.expectEqualStrings("\nFix CI", blank_first.prefix_buf[0..blank_first.prefix_len.?]);
             try expectWindowMatchesWalk(&storage);
 
-            // A stale anchor: the newest Session is restored. Its key now names no Archived Session, so the page
-            // above it is empty, its first and last are null, and the flag on the side it moved away from says a
-            // page was there when the cursor was made. The client re-reads from head.
             var newest: WindowVisitor = .{};
             try readWindow(&storage, .head, &newest);
             const anchor = newest.rowsSlice()[0];
@@ -1209,14 +1168,10 @@ test "Archived window equals the Archived membership over the archive's edge cas
             try readWindow(&storage, .{ .above = anchor.key }, &stale);
             try std.testing.expectEqual(@as(usize, 0), stale.count);
             try std.testing.expect(stale.first == null and stale.last == null and stale.more_below);
-            // A Session restored and left live is in no window page.
             try expectWindowMatchesWalk(&storage);
             var after_restore: WindowVisitor = .{};
             try readWindow(&storage, .head, &after_restore);
             for (after_restore.rowsSlice()) |row| try std.testing.expect(!std.mem.eql(u8, &row.reference, &anchor.reference));
-            // A private first Message is exposed as corrupt, as the live list exposes it (content_parts.publicValue
-            // refuses private content, and inspection.md fences private exposed content): the page is refused, not
-            // read with a line-less row. Last, because every later page reads the same row.
             const private = try testing.configureTestSession(&storage, "edge-private-session");
             try testing.submitTestMessage(&storage, &tmp, "edge-private-file", "edge-private-message", private.slice(), "private first line");
             try testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT m.content_id FROM message_admission m WHERE m.session_ref=?1 AND m.turn_id IS NULL)", .{private.slice()});
@@ -1228,33 +1183,16 @@ test "Archived window equals the Archived membership over the archive's edge cas
     }.run);
 }
 
-// The MySQL plan tests read a statement's plan bound as the Store binds it (mysql_testing.plan) over a populated Store.
-// A key that names no row plans as a const-table miss, which shows no access path at all, so `plan` refuses it. On
-// tables of one or two rows MySQL's cost model prefers a scan or a hash join to any index, which says nothing about a
-// Store of real size, so a plan test that ranks access paths across joins reads the plan over `PlanStore`.
-
-/// A Store shaped like one at scale, where MySQL costs a keyed probe below a scan: a creator chain `chain_length`
-/// Sessions deep whose every link has answered Turns, so most Turns are finished and positioned, and was archived and
-/// restored, so every link has a Session stop, and running Bash Sessions: every eighth link starts one and archives
-/// it, and the last link starts `live`, which stays active. A page of eight refs must be a small share of the Store's
-/// Sessions, Turns and Actions, or MySQL rightly scans or hash-joins a table it would read most of. So `finished_bash`
-/// Sessions each run a Bash Action to success and answer after it, as most Sessions at scale have: their Actions are
-/// accepted and their Turns positioned, and the archiving candidates stay a small share too. `idle_sessions`
-/// configure-only Sessions add Session rows cheaply. Statistics are refreshed after the writes.
 const PlanStore = struct {
     const chain_length = 16;
     const answered_turns = 2;
     const finished_bash = 16;
     const idle_sessions = 96;
-    /// The first Session of the creator chain and the last one, which descends from it through every link.
     root: protocol.Bounded(protocol.max_session_bytes),
     leaf: protocol.Bounded(protocol.max_session_bytes),
-    /// The last running Bash Session, not archived: it has a Turn, an Operation and an Action in flight.
     live: protocol.Bounded(protocol.max_session_bytes),
-    /// Every link of the creator chain, in creation order.
     chain: [chain_length]protocol.Bounded(protocol.max_session_bytes) = undefined,
 
-    /// A full page of eight refs as the Store binds them: `live` and the last seven links of the creator chain.
     fn page(store: *const PlanStore) [8][]const u8 {
         var refs: [8][]const u8 = undefined;
         refs[0] = store.live.slice();
@@ -1280,7 +1218,6 @@ const PlanStore = struct {
                 const answer = std.fmt.comptimePrint("{s}-answer-{d}", .{ name, turn });
                 try testing.answerTestTurn(storage, tmp, result.leaf.slice(), answer, &.{.{ .encoded = "done", .decoded = "done" }});
             }
-            // Archiving and restoring leaves a stop behind, as Session stops accumulate at scale.
             var archived = try archiveCommand(name ++ "-archived", result.leaf.slice(), true);
             try std.testing.expect(storage.archiveSession(&archived, .{}) == .accepted);
             var restored = try archiveCommand(name ++ "-restored", result.leaf.slice(), false);
@@ -1308,11 +1245,6 @@ const PlanStore = struct {
     }
 };
 
-/// Fails unless the plan reads `name` (a table or alias, as MySQL names it) and every such read is keyed on `key`. The pending-Message probes
-/// name message_admission_session_pending, a partial index MySQL states through a `_lead` column that a `session_ref=`
-/// probe cannot seek, so rsql drops the `@index` hint on MySQL and the probe seeks the Session ref through another
-/// index, walking that Session's Message history (#1979). Until #1979 lands, the plan tests hold the probe to a
-/// Session-keyed seek rather than to the partial index.
 fn expectKeyedOn(plan: []const u8, comptime name: []const u8, comptime key: []const u8) !void {
     var lines = std.mem.splitScalar(u8, plan, '\n');
     var seen = false;
@@ -1327,7 +1259,6 @@ fn expectKeyedOn(plan: []const u8, comptime name: []const u8, comptime key: []co
     try std.testing.expect(seen);
 }
 
-/// Fails on any scan of a table or a whole index, except of the aliases in `allowed` (a materialized CTE result).
 fn expectNoScan(plan: []const u8, allowed: []const []const u8) !void {
     for ([_][]const u8{ "Table scan on ", "Index scan on ", "Covering index scan on " }) |scan| {
         var rest = plan;
@@ -1344,9 +1275,6 @@ fn expectNoScan(plan: []const u8, allowed: []const []const u8) !void {
     }
 }
 
-// The changed-page ancestor batch is one statement for up to eight seeds; unused seed slots are empty, as the Store
-// binds them. MySQL materializes the recursive CTE and scans that temporary result (`seen`, `tail`, `parent`,
-// `child`); every session row is a keyed probe, so no scan grows with the Store.
 test "MySQL plans the changed-page ancestor batch through the session key" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -1371,9 +1299,6 @@ test "MySQL plans the changed-page ancestor batch through the session key" {
     }.run);
 }
 
-// A page's settings rows and work rows are one statement each over eight Session refs, bound as the Store binds them.
-// The IN list holds only bound refs: an IN list holding a UNION made MySQL scan session (see livePageSql). Every
-// session row is read through its key, and every probe is keyed on a row's Session ref or its live Operation.
 test "MySQL plans a page's settings rows through the Session key, with no base-table scan" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -1422,9 +1347,6 @@ test "MySQL plans a page's work rows through the Session key and keyed probes" {
     }.run);
 }
 
-// The creator subtree with its descendants' work is one statement for up to eight roots; unused root slots are empty.
-// MySQL materializes the recursive CTE and scans that temporary result; every Session, Turn, Operation, Action and
-// Message is a keyed probe.
 test "MySQL plans the creator subtree's work through keyed probes" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -1451,9 +1373,6 @@ test "MySQL plans the creator subtree's work through keyed probes" {
     }.run);
 }
 
-// Each archiving candidate and each archiving page is planned on MySQL, the pages with literal bounds, so the plan is
-// the one the live list reads. A page must not scan session, and its candidate's index must be used. MySQL has no
-// partial index: the marker states the `_lead` column.
 test "MySQL plans each archiving candidate and page through its index" {
     try testing.forEachEngine(struct {
         fn run(case: *testing.Case) !void {
@@ -1483,11 +1402,6 @@ test "MySQL plans each archiving candidate and page through its index" {
                 var buffer: [16384]u8 = undefined;
                 const plan = try mysql_testing.plan(&storage, source, .{ @as(u64, 1000), @as(u64, session_list.max_window_rows + 1) }, &buffer);
                 errdefer std.debug.print("MySQL plan for window page {s}:\n{s}", .{ source, plan });
-                // No table is scanned: the page ranges over session_tab, and each row's first Message (report.zig's
-                // first_admission_join, which the first-candidate read shares) is read through keyed probes of that
-                // row's Session: its first Turn by turn_session_latest and its oldest pending Message (`u`) by the Session ref.
-                // A first-candidate read keyed on one Session is read whole while MySQL optimizes and shows no probe,
-                // so the page is where those probes are planned.
                 try expectNoScan(plan, &.{});
                 try std.testing.expect(std.mem.indexOf(u8, plan, "session_tab") != null);
                 try std.testing.expect(std.mem.indexOf(u8, plan, "turn_session_latest") != null);

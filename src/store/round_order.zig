@@ -6,22 +6,18 @@ pub const Next = enum { done, commit };
 pub const CommitError = enum { none, declined, other };
 pub const Ending = enum { answer, abandon_then_answer, commit, declined_abandon_then_answer, fail };
 
-// Indices refer to declared rounds; the caller supplies valid indices.
 pub fn follows(kinds: []const Kind, last: ?u8, next: u8) bool {
     const before = last orelse return true;
     if (next == before) return kinds[next] == .paged or kinds[next] == .raw;
     return next > before;
 }
 
-// runRound checks this independently of the selected access.
 pub inline fn opened(begin: ?u8, last: ?u8) bool {
     const first = begin orelse return false;
     const next: u8 = if (last) |previous| previous + 1 else 0;
     return next >= first;
 }
 
-// Access is chosen before the step names its next round. Preserve the early
-// return for begin=0, including when last+1 would overflow in opened().
 pub inline fn inside(commit: Commit, begin: ?u8, last: ?u8) bool {
     if (commit == .none) return false;
     if (begin != null and begin.? == 0) return true;
@@ -34,8 +30,6 @@ pub fn budget(kinds: []const Kind, commit: Commit) usize {
     return count;
 }
 
-// A commit for a read-only transition is uninhabited in transition.Next.
-// Commit errors do not exist when the step finishes with done.
 pub fn ending(commit: Commit, next: Next, commit_error: CommitError) Ending {
     if (next == .done) return if (commit == .none) .answer else .abandon_then_answer;
     std.debug.assert(commit != .none);
@@ -48,7 +42,6 @@ pub fn ending(commit: Commit, next: Next, commit_error: CommitError) Ending {
 
 test "SH-97 round ordering and budget over all declarations" {
     const kinds_by_digit = [_]Kind{ .always, .branch, .paged, .raw };
-    // Rows: no last, then last 0..3; columns: next 0..3.
     const later = [5][4]bool{
         .{ true, true, true, true },
         .{ false, true, true, true },
@@ -89,7 +82,6 @@ test "SH-97 round ordering and budget over all declarations" {
 }
 
 test "SH-97 transaction boundary and admitted states" {
-    // Rows begin: none, 0..3; columns last: none, 0..3.
     const expected = [5][5]bool{
         .{ false, false, false, false, false },
         .{ true, true, true, true, true },
@@ -116,9 +108,7 @@ test "SH-97 ending decisions for admitted combinations" {
     const errors = [_]CommitError{ .none, .declined, .other };
     const expected = [_]Ending{ .commit, .declined_abandon_then_answer, .fail };
     for (commits, done) |commit, result| {
-        // A done step does not attempt a commit, so no commit error exists.
         try std.testing.expectEqual(result, ending(commit, .done, .none));
-        // .none + .commit is uninhabited and deliberately not called.
         if (commit != .none) for (errors, expected) |err, want| {
             try std.testing.expectEqual(want, ending(commit, .commit, err));
         };
@@ -133,8 +123,6 @@ test "SH-97 admission and pre-effect assertion products" {
     const two_in = [4]bool{ false, false, true, true };
     const three_out = [4]bool{ true, true, true, false };
     const three_in = [4]bool{ false, false, false, true };
-    // begin rows none,0..3; last rows none,0..3; columns requested round 0..3.
-    // false means the original runRound assertion rejects that request.
     const assertion_holds = [5][5][4]bool{
         .{ all, all, all, all, all },
         .{ all, all, all, all, all },
@@ -142,8 +130,6 @@ test "SH-97 admission and pre-effect assertion products" {
         .{ two_out, two_out, two_in, two_in, two_in },
         .{ three_out, three_out, three_out, three_in, three_in },
     };
-    // Rows are begin none,0..3 and columns are the mask of .always rounds.
-    // These classify declarations rejected by check; they give no result for them.
     const admitted_prefix = [5][16]bool{
         .{ true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true },
         .{ true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true },
@@ -158,8 +144,6 @@ test "SH-97 admission and pre-effect assertion products" {
     };
     const commits = [_]Commit{ .none, .transaction, .single };
     const kinds_by_digit = [_]Kind{ .always, .branch, .paged, .raw };
-    // Evaluate only declarations admitted by check and pairs admitted by
-    // follows. These value checks do not observe the actual shell panic.
     for (1..5) |len| {
         var declarations: usize = 1;
         for (0..len) |_| declarations *= 4;

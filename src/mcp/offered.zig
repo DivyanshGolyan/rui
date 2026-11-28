@@ -21,9 +21,7 @@ pub const client: post.Client = .{ .name = "rui", .version = protocol.wire_versi
 
 pub const Source = struct {
     server: []const u8,
-    /// The server's complete new list, or null when the server did not list (its saved tools stay).
     listed: ?[]const Listing.Entry,
-    /// Tools Listing left out of `listed` for a bad definition or for capacity.
     listed_left_out: u32 = 0,
 };
 
@@ -31,7 +29,6 @@ pub const built_in_source = "Rui";
 
 pub const Error = error{OutOfMemory};
 
-/// One tool the merge left out. `source` indexes `sources`; `name` is the name the server listed.
 pub const Drop = struct {
     source: usize,
     name: []const u8,
@@ -54,11 +51,9 @@ pub const Drop = struct {
     };
 };
 
-/// What the merge left out, in arena memory. The Host logs each drop and counts it per server.
 pub const Report = struct {
     drops: []const Drop = &.{},
 
-    /// The tools of `source` that the merge left out.
     pub fn droppedFrom(self: *const Report, source: usize) u32 {
         var count: u32 = 0;
         for (self.drops) |drop| if (drop.source == source) {
@@ -69,12 +64,9 @@ pub const Report = struct {
 };
 
 const Item = struct {
-    /// Null for a built-in, which always keeps its name.
     source: ?usize,
     server: []const u8,
-    /// The name the server listed (a built-in's own name).
     remote: []const u8,
-    /// The offered name, set once the naming rule has run.
     name: []const u8 = "",
     reason: ?Drop.Reason = null,
     record: tools.Record,
@@ -88,15 +80,6 @@ fn byName(_: void, a: Item, b: Item) bool {
     return std.mem.order(u8, a.name, b.name) == .lt;
 }
 
-/// Builds a tool set whose bytes all live in `arena`: the result borrows nothing from
-/// `saved`, `sources` or the listed entries, so those may be freed as soon as this returns.
-///
-/// The offer is decided among the candidates only: built-ins, then each server's tools in `sources`
-/// order, each server's in listed-name order. A name a server lists twice leaves both entries out. Above
-/// the record limit the first candidates are kept and the rest are left out. Among the kept tools, a
-/// built-in keeps its name; a listed name offered more than once is offered as `<server>__<listed name>`;
-/// any other tool keeps its listed name. A prefixed name that is too long or still clashes leaves its tool
-/// out. Every tool left out is in `report`, with its reason.
 pub noinline fn merge(arena: std.mem.Allocator, saved: ?*const tools.HostToolSet, sources: []const Source, report: *Report) Error!tools.HostToolSet {
     var items: std.ArrayList(Item) = .empty;
     for (tools.built_in_tool_set.records) |record| try items.append(arena, .{ .source = null, .server = "", .remote = record.name, .name = record.name, .record = record });
@@ -168,7 +151,6 @@ pub noinline fn merge(arena: std.mem.Allocator, saved: ?*const tools.HostToolSet
     }
     report.* = .{ .drops = drops.items };
 
-    // In place: a block sort keeps a large buffer on the caller's stack, and names here are unique.
     std.mem.sortUnstable(Item, selected.items, {}, byName);
     const records = try arena.alloc(tools.Record, selected.items.len);
     const digests = try arena.alloc([32]u8, selected.items.len);
@@ -197,9 +179,6 @@ pub fn nowMs(io: std.Io) u64 {
     return @intCast(@divTrunc(nanoseconds, std.time.ns_per_ms));
 }
 
-/// One server's list in flight. It owns the room its Listing reads into and the
-/// entries it fills; `finish` frees them, so a listed server's entries are valid
-/// only until then. The cell is heap-allocated so the Listing's address is stable.
 pub const Pending = struct {
     scratch: std.mem.Allocator,
     entries: []Listing.Entry,
@@ -209,7 +188,6 @@ pub const Pending = struct {
 
     pub const Step = union(enum) { waiting, listed, failed };
 
-    /// Begins listing `server`. Null when the server cannot be listed at all (a bad URL or no room).
     pub fn start(scratch: std.mem.Allocator, server: *const Connection, now_ms: u64) ?*Pending {
         const target = http1.parseTarget(server.url.slice()) catch return null;
         const entries = scratch.alloc(Listing.Entry, entries_per_server) catch return null;
@@ -247,7 +225,6 @@ pub const Pending = struct {
         return self;
     }
 
-    /// Reads what the server has sent so far. Call again only after `.waiting`.
     pub fn advance(self: *Pending) Step {
         const outcome = self.listing.advance() catch return .failed;
         return switch (outcome) {
@@ -257,17 +234,14 @@ pub const Pending = struct {
         };
     }
 
-    /// Tools the list left out before the merge: bad definitions and tools past the listing's capacity.
     pub fn leftOut(self: *const Pending) u32 {
         return @intCast(self.listing.leftOut());
     }
 
-    /// The tools of a listed server. Valid after `.listed` until `finish`.
     pub fn listed(self: *const Pending) []const Listing.Entry {
         return self.listing.entries();
     }
 
-    /// How long the listed tools stay fresh (see `Listing.ttlMs`). Valid after `.listed` until `finish`.
     pub fn ttlMs(self: *const Pending) ?u64 {
         return self.listing.ttlMs();
     }
@@ -284,7 +258,6 @@ pub const Pending = struct {
         return now_ms >= self.deadline_ms;
     }
 
-    /// Frees the list and its entries. Merge the entries first.
     pub fn finish(self: *Pending) void {
         self.listing.deinit();
         pages.unmapZeroed(self.room);
@@ -523,7 +496,6 @@ test "a tool dropped for the record limit does not make its clashing peer take a
         one.* = listed(try std.fmt.allocPrint(memory.allocator(), "f{d:0>3}", .{index}));
         two.* = listed(try std.fmt.allocPrint(memory.allocator(), "s{d:0>3}", .{index}));
     }
-    // `zzz` sorts last in each server, so the limit drops the second server's copy and keeps the first's.
     first[per_server] = listed("zzz");
     second[per_server] = listed("zzz");
     var report: Report = .{};

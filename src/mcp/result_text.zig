@@ -36,8 +36,6 @@ fn answerCode(code: reply.Code) Code {
 
 pub const Ended = struct { server_name: []const u8, ended: Ending };
 
-/// Immediately after an image, only one empty text item can emit nothing.
-/// Any second item emits either a separator or content of its own.
 fn hasFollowingOutput(remaining: document.Items) bool {
     var rest = remaining;
     const next = rest.next() orelse return false;
@@ -128,7 +126,6 @@ pub fn render(sink: anytype, ended: Ended) !Code {
     }
 }
 
-// Historical excerpt behavior remains an independent oracle for these cases.
 fn legacyWrite(out: *std.Io.Writer, ended: Ended) !Code {
     const legacy = @import("result_text_legacy_test.zig");
     const ending: legacy.Ending = switch (ended.ended) {

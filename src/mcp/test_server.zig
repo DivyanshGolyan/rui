@@ -8,42 +8,28 @@ thread: ?std.Thread = null,
 reply: []const u8,
 more: []const []const u8 = &.{},
 hold_reply: bool = false,
-/// The 1-based ordinary request whose reply the test sends with `releaseGated`, or 0 for none.
 gate_request: usize = 0,
 gated_fd: std.atomic.Value(std.posix.fd_t) = .init(-1),
-/// Answers `subscriptions/listen` requests. Without it a subscribe is refused with 404 and takes no scripted reply.
 listening: ?*Listening = null,
 request_received: std.atomic.Value(bool) = .init(false),
-/// Requests answered so far, counted before the reply is sent.
 requests: std.atomic.Value(usize) = .init(0),
 connection_closed: std.atomic.Value(bool) = .init(false),
 stopping: std.atomic.Value(bool) = .init(false),
 seen: [4096]u8 = undefined,
 seen_len: usize = 0,
 
-/// A `subscriptions/listen` stream the test holds open. On accept the serve loop writes the opening
-/// (an acknowledgment, or an HTTP refusal) and keeps the socket; the test then pushes, finishes or
-/// drops the stream from its own thread while ordinary requests are still answered.
 pub const Listening = struct {
     pub const Opening = union(enum) {
-        /// Acknowledges the subscription, its filter keeping `toolsListChanged` when `tools` is set,
-        /// then holds the stream open.
         acknowledge: struct { tools: bool },
-        /// Answers the subscribe request with this HTTP status and no stream.
         status: u16,
     };
 
     opening: Opening = .{ .acknowledge = .{ .tools = true } },
-    /// Accepted subscribes so far: an acknowledged one counts, a refused one does not.
     opens: std.atomic.Value(u64) = .init(0),
-    /// The held subscription's id, which is its request's JSON-RPC id. Written before `fd` is published.
     id: u64 = 0,
-    /// The held socket, or -1. Published only after the opening was sent, so a refused opening owns no fd.
     fd: std.atomic.Value(std.posix.fd_t) = .init(-1),
-    /// False while the serve loop decides a subscribe; `held` waits for it, so a test never misses the stream.
     settled: std.atomic.Value(bool) = .init(true),
 
-    /// Called by the serve loop with the accepted socket. Returns true when the stream is held.
     fn open(self: *Listening, socket: std.posix.fd_t, id: u64) bool {
         self.settled.store(false, .release);
         defer self.settled.store(true, .release);
@@ -55,7 +41,6 @@ pub const Listening = struct {
                     "\"notifications\":{s}}}}}\n\n", .{ id, if (ack.tools) "{\"toolsListChanged\":true}" else "{}" }) catch unreachable;
                 if (!sendAll(socket, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")) return false;
                 if (!sendChunk(socket, text)) return false;
-                // Only an acknowledged subscribe holds the stream: publish it, and close the one it supersedes.
                 self.id = id;
                 const previous = self.fd.swap(socket, .acq_rel);
                 if (previous >= 0) _ = std.c.close(previous);
@@ -71,20 +56,17 @@ pub const Listening = struct {
         }
     }
 
-    /// The held socket once the serve loop has decided the latest subscribe; -1 when no stream is held.
     fn held(self: *Listening) std.posix.fd_t {
         while (!self.settled.load(.acquire)) std.atomic.spinLoopHint();
         return self.fd.load(.acquire);
     }
 
-    /// Pushes one SSE event (its text, `data: ...` and its blank line) on the held stream.
     pub fn push(self: *Listening, event: []const u8) void {
         const socket = self.held();
         if (socket < 0) return;
         _ = sendChunk(socket, event);
     }
 
-    /// Ends the stream the way a server does on purpose: the completion result, then the chunked end.
     pub fn finish(self: *Listening) void {
         const socket = self.held();
         if (socket < 0) return;
@@ -96,24 +78,20 @@ pub const Listening = struct {
         self.release(socket);
     }
 
-    /// Drops the connection with no result and no chunked end: an abrupt close.
     pub fn drop(self: *Listening) void {
         const socket = self.held();
         if (socket >= 0) self.release(socket);
     }
 
-    /// Accepted subscribes once the serve loop has decided the latest one.
     pub fn accepted(self: *Listening) u64 {
         _ = self.held();
         return self.opens.load(.acquire);
     }
 
-    /// Closes `socket` only while it is still the held one, so a stream that superseded it stays open.
     fn release(self: *Listening, socket: std.posix.fd_t) void {
         if (self.fd.cmpxchgStrong(socket, -1, .acq_rel, .acquire) == null) _ = std.c.close(socket);
     }
 
-    /// Closes whatever stream is held, when the server stops.
     fn close(self: *Listening) void {
         const socket = self.fd.swap(-1, .acq_rel);
         if (socket >= 0) _ = std.c.close(socket);
@@ -129,8 +107,6 @@ pub fn start(self: *Script) !void {
     self.thread = try std.Thread.spawn(.{}, serveAll, .{self});
 }
 
-/// Serves connections in order. Each ordinary request takes the next scripted reply; a held
-/// subscription takes none, so ordinary requests are still answered while it stays open.
 fn serveAll(self: *Script) void {
     var answered: usize = 0;
     while (answered <= self.more.len) {
@@ -140,7 +116,6 @@ fn serveAll(self: *Script) void {
     }
 }
 
-/// Serves one connection. Returns false when it was a subscription that the listening stream holds.
 fn serve(self: *Script, reply: []const u8) bool {
     const fd_ = std.c.accept(self.listener, null, null);
     if (fd_ < 0) return true;
@@ -154,7 +129,6 @@ fn serve(self: *Script, reply: []const u8) bool {
         if (read <= 0) return true;
         self.seen_len += @intCast(read);
     }
-    // A subscription is not an ordinary request: with no listening stream it is refused, and it takes no scripted reply.
     if (isSubscribe(self.seen[0..self.seen_len])) {
         if (self.listening) |listening| {
             held = listening.open(fd_, subscribeId(self.seen[0..self.seen_len]));
@@ -165,7 +139,6 @@ fn serve(self: *Script, reply: []const u8) bool {
     }
     self.request_received.store(true, .release);
     if (self.gate_request == self.requests.load(.acquire) + 1) {
-        // The descriptor is published before the request counts, so a test that sees the count can release it.
         self.gated_fd.store(fd_, .release);
         held = true;
         _ = self.requests.fetchAdd(1, .acq_rel);
@@ -186,7 +159,6 @@ fn isSubscribe(seen: []const u8) bool {
     return std.mem.indexOf(u8, seen, "\r\nMcp-Method: subscriptions/listen\r\n") != null;
 }
 
-/// The JSON-RPC id of the request in `seen`, which the subscription is named by.
 fn subscribeId(seen: []const u8) u64 {
     const key = "\"id\":";
     const at = (std.mem.indexOf(u8, seen, key) orelse return 0) + key.len;
@@ -205,8 +177,6 @@ fn sendAll(socket: std.posix.fd_t, bytes: []const u8) bool {
     return true;
 }
 
-/// Writes one whole chunk with a single send. The serve thread writes the acknowledgment while the test thread
-/// pushes, so a chunk written in pieces could have another chunk land between its data and its closing CRLF.
 fn sendChunk(socket: std.posix.fd_t, bytes: []const u8) bool {
     var chunk: [2048]u8 = undefined;
     const text = std.fmt.bufPrint(&chunk, "{x}\r\n{s}\r\n", .{ bytes.len, bytes }) catch unreachable;
@@ -222,7 +192,6 @@ fn requestIn(self: *const Script) bool {
     return seen.len >= head_end + (std.fmt.parseInt(usize, seen[at..line_end], 10) catch unreachable);
 }
 
-/// Sends `reply` on the gated request's connection and closes it. Returns false when no gated request is waiting.
 pub fn releaseGated(self: *Script, reply: []const u8) bool {
     const socket = self.gated_fd.swap(-1, .acq_rel);
     if (socket < 0) return false;
@@ -242,7 +211,6 @@ pub fn stop(self: *Script) void {
     address.setPort(self.port);
     if (address.connect(std.testing.io, .{ .mode = .stream })) |stream| stream.close(std.testing.io) else |_| {}
     if (self.thread) |thread| thread.join();
-    // The serve thread may have gated a request after the swap above; it has stopped now.
     const late = self.gated_fd.swap(-1, .acq_rel);
     if (late >= 0) _ = std.c.close(late);
     if (self.listening) |listening| listening.close();

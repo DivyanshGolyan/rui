@@ -65,7 +65,6 @@ pub const Session = struct {
         const ssl = c.SSL_new(context.ctx) orelse return error.OutOfMemory;
         errdefer c.SSL_free(ssl);
         const bio = c.BIO_new(context.bio_method) orelse return error.OutOfMemory;
-        // One BIO for both directions consumes one reference.
         c.SSL_set_bio(ssl, bio, bio);
         if (!shared.nameHost(ssl, host_z[0..host.len :0], kind, false)) return error.InvalidHost;
         c.SSL_set_connect_state(ssl);

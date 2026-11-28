@@ -1,7 +1,6 @@
 const std = @import("std");
 const cli_value = @import("../cli_value.zig");
 
-/// The code a command kind is saved under. A saved code outside this set is a corrupt Store.
 pub fn codeOf(kind: cli_value.CommandKind) u8 {
     return switch (kind) {
         .configure => 1,
@@ -32,9 +31,6 @@ pub const Saved = struct {
 pub fn Replay(comptime Rejection: type) type {
     return union(enum) { fresh, conflict, accepted, rejected: Rejection };
 }
-/// A null `saved` is a fresh key. A saved answer of another kind, target or digest conflicts; Configure and
-/// Message with an empty incoming target compare no target. An accepted answer replays; a rejected one replays
-/// its code, which must be a tag of `Rejection`.
 pub fn classify(
     comptime Rejection: type,
     saved: ?Saved,
@@ -49,9 +45,6 @@ pub fn classify(
     return .{ .rejected = rejectionOf(Rejection, existing.code) orelse return error.CorruptStore };
 }
 
-/// Saved refusal codes whose name a later version changed. A saved code is a durable identity, so the Store
-/// reads the old name as the new one instead of rewriting rows; a name leaves this table only with a data
-/// migration that rewrites `core_command.code`.
 const renamed_codes = [_]struct { saved: []const u8, current: []const u8 }{
     .{ .saved = "unsupported_provider", .current = "unknown_connection" },
     .{ .saved = "provider_is_immutable", .current = "connection_is_immutable" },
@@ -90,7 +83,6 @@ fn outcomeOf(result: error{CorruptStore}!Replay(TestRejection)) Outcome {
     };
 }
 
-// The rule as the row states it, typed from the base command.classify branches before the shell used this core.
 fn expectedOutcome(s: Saved, kind: cli_value.CommandKind, target: []const u8, digest: *const [32]u8) Outcome {
     if (s.kind != kind) return .conflict;
     const skips_target = (kind == .configure or kind == .message) and target.len == 0;
@@ -108,7 +100,6 @@ test "SH-98 one key answers once" {
     const codes = [_][]const u8{ "stale", "missing", "bogus" };
     const digests = [_][32]u8{ @splat(7), @splat(8) };
 
-    // Fresh: no saved row, whatever the incoming key is.
     var fresh: usize = 0;
     for (kinds) |kind| for (incoming_targets) |target| for (&digests) |*digest| {
         try std.testing.expectEqual(Outcome.fresh, outcomeOf(classify(TestRejection, null, kind, target, digest)));
@@ -116,7 +107,6 @@ test "SH-98 one key answers once" {
     };
     try std.testing.expectEqual(@as(usize, 54), fresh);
 
-    // Saved: every kind pair, saved and incoming target, digest, accepted and code.
     const Tag = std.meta.Tag(Outcome);
     var tally: [std.enums.values(Tag).len]usize = @splat(0);
     for (kinds) |saved_kind| for (saved_targets) |saved_target| for (&digests) |*saved_digest|
@@ -128,21 +118,18 @@ test "SH-98 one key answers once" {
                 tally[@backingInt(std.meta.activeTag(got))] += 1;
             };
         };
-    // Per kind pair: 2 saved targets, 3 incoming targets, 2 of 4 digest pairs equal, 2 accepted values, 3 codes.
     try std.testing.expectEqual(@as(usize, 11424), tally[@backingInt(Tag.conflict)]);
     try std.testing.expectEqual(@as(usize, 120), tally[@backingInt(Tag.accepted)]);
     try std.testing.expectEqual(@as(usize, 80), tally[@backingInt(Tag.rejected)]);
     try std.testing.expectEqual(@as(usize, 40), tally[@backingInt(Tag.corrupt)]);
     try std.testing.expectEqual(@as(usize, 0), tally[@backingInt(Tag.fresh)]);
 
-    // Configure and Message compare no target when the incoming target is empty; the other kinds compare it.
     const saved_configure: Saved = .{ .kind = .configure, .target = "session", .digest = digests[0], .accepted = true, .code = "" };
     try std.testing.expectEqual(Outcome.accepted, outcomeOf(classify(TestRejection, saved_configure, .configure, "", &digests[0])));
     try std.testing.expectEqual(Outcome.conflict, outcomeOf(classify(TestRejection, saved_configure, .configure, "other", &digests[0])));
     const saved_stop: Saved = .{ .kind = .session_stop, .target = "session", .digest = digests[0], .accepted = true, .code = "" };
     try std.testing.expectEqual(Outcome.conflict, outcomeOf(classify(TestRejection, saved_stop, .session_stop, "", &digests[0])));
 
-    // Kind codes are stored values: each kind has its own code, every other byte is no kind.
     var kind_count: usize = 0;
     for (0..256) |byte| {
         if (kindOf(@intCast(byte))) |kind| {

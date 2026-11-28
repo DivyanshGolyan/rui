@@ -160,7 +160,6 @@ fn exercise(case: *testing.Case, background: bool) !void {
                 const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try testing.settleItemsForTesting(&storage, &tmp, continuation, &.{"{\"type\":\"message\",\"id\":\"parts-answer\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"Done.\"}]}"}, "Done.");
             }
-            // The helper closes the capture before any persisted reads.
             try testing.settleTestActionParts(&storage, &tmp, binding, parts);
             const content = try testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{selected.action_id});
             const compound = parts.len != 1 or parts[0].kind != .text;
@@ -219,8 +218,6 @@ fn readBounded(storage: *core.Store, view: *historical.RequestPage, comptime ent
     const result = storage.readRequestPage(view);
     const taken = work.taken();
     if (entry) {
-        // The shared entry/group batch and source Resolution metadata each
-        // take one round. Manifest bytes belong to the resumable part cursor.
         try std.testing.expectEqual(@as(u16, 0), taken.content_rounds);
         try std.testing.expect(taken.rounds <= 2);
     } else try std.testing.expect(taken.rounds + taken.content_rounds <= 1);

@@ -8,8 +8,6 @@ const store_testing = @import("../testing.zig");
 const c = sqlite.c;
 const openRaw = shared_fixtures.openRaw;
 
-// Format 85 tool records that differ only in the read-only hint, plus a lone read-only record,
-// all members of one tool set. Format 86 keeps one record per remaining identity.
 pub const format_85_twins_sql =
     "INSERT INTO tool_record(tool_record_id,name,owner,server,read_only,description_content_id,input_schema_content_id) " ++
     "SELECT 900,'twin_tool','mcp','docs',0,description_content_id,input_schema_content_id FROM tool_record ORDER BY tool_record_id LIMIT 1;" ++

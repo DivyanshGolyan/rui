@@ -265,7 +265,6 @@ pub const CommandComplete = struct {
     pub fn rows(self: CommandComplete) ?u64 {
         const space = std.mem.lastIndexOfScalar(u8, self.tag, ' ') orelse return null;
         const digits = self.tag[space + 1 ..];
-        // parseUnsigned also takes underscores between digits.
         if (digits.len == 0 or std.mem.indexOfNone(u8, digits, "0123456789") != null) return null;
         return std.fmt.parseUnsigned(u64, digits, 10) catch null;
     }
@@ -732,8 +731,6 @@ pub const Startup = struct {
         if (self.phase == .ssl_requested) {
             if (input.len == 0) return .{ .consumed = 0, .next = .read };
             if (input[0] != 'S') return error.TlsRefused;
-            // Bytes behind the answer would be read as if TLS had
-            // protected them (CVE-2021-23222).
             if (input.len != 1) return error.ProtocolViolation;
             self.phase = .tls_handshake;
             return .{ .consumed = 1, .next = .start_tls };

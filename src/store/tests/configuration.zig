@@ -169,7 +169,6 @@ test "configuration pre-Workspace decisions allow model revisions" {
 test "configure refuses a tool name the tool set lacks and a provider tool its provider does not run" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            // The Host set holds every built-in (a Store refuses a set without them) and one provider tool.
             const records = comptime testingHostToolRecords(&.{.{ .name = "code_interpreter", .owner = .provider }});
             var digests: [records.len][32]u8 = undefined;
             for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
@@ -229,7 +228,6 @@ test "Store configuration requires Workspace and model and, on a Host serving se
                 if (mask == 7) {
                     try std.testing.expect(reply == .accepted);
                 } else {
-                    // Every missing setting is named at once: model 1, Workspace 2, provider 4.
                     const expected: u3 = @as(u3, if (mask & 4 == 0) 1 else 0) | @as(u3, if (mask & 1 == 0) 2 else 0) | @as(u3, if (mask & 2 == 0) 4 else 0);
                     try std.testing.expect(reply == .rejected);
                     try std.testing.expectEqual(protocol.ConfigurationRejection.missing_settings, reply.rejected.code);
@@ -292,12 +290,10 @@ test "a Session switches only to a served connection of its own wire format, ove
             .connection_unserved;
         try std.testing.expectEqual(expected, configuration_domain.switchRejection(&existing, connection.Name.parse(to).?, &served));
     };
-    // A Session whose connection is no longer served still switches, by the codec it saved.
     var gone: CurrentConfiguration = .{};
     gone.provider = connection.Name.parse("retired").?;
     gone.codec = .@"openai-responses/3";
     try std.testing.expectEqual(@as(?configuration_admission.Rejection, null), configuration_domain.switchRejection(&gone, connection.Name.parse("work").?, &served));
-    // The one pair the contract is about: two accounts of one wire format switch freely.
     var chat: CurrentConfiguration = .{};
     chat.provider = connection.Name.parse("chatgpt").?;
     chat.codec = .@"openai-responses/3";
@@ -325,8 +321,6 @@ test "a Session moves to another account of its wire format, records the change,
             const session = created.accepted.session;
             const before = try storage.inspectSessionForTesting(session.slice());
 
-            // The Session holds web_search, which a connection that does not run it cannot be offered: the
-            // switch is refused whole whether the saved tools are kept or named again, and accepted once they leave it.
             var plain: wire_request.ConfigureCommand = .{};
             try plain.key.set("switch-to-plain");
             try plain.session.set(session.slice());
@@ -392,7 +386,6 @@ test "INS-20 a Session's switch of connection is an Activity row naming the conn
             initial.configuration.provider.state = .value;
             try initial.configuration.provider.value.set("chatgpt");
             const session = (try storage.configure(&initial, .{})).accepted.session;
-            // One revision changes the connection and the label together: two rows, only the connection's names a connection.
             var move = try completeConfiguration("names-move", session.slice(), workspace, "model-a");
             move.configuration.provider.state = .value;
             try move.configuration.provider.value.set("work");
@@ -550,12 +543,10 @@ test "ADM-33 a creation takes a served connection, the default or its parent's, 
                 defer storage.close() catch unreachable;
                 var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
                 const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                // The parent names no connection, so it takes the default binding on either Host.
                 var parent_key_buffer: [48]u8 = undefined;
                 const parent_key = try std.fmt.bufPrint(&parent_key_buffer, "adm33-{s}-parent", .{@tagName(host)});
                 var parent = try completeConfiguration(parent_key, "", workspace, "model-a");
                 parent.configuration.provider.state = .omitted;
-                // A child that omits tools takes the defaults, which must lie within its parent's, so the parent offers them all.
                 parent.configuration.tools.state = .value;
                 parent.configuration.tools.count = 0;
                 parent.configuration.tools.names.len = 0;
@@ -564,7 +555,6 @@ test "ADM-33 a creation takes a served connection, the default or its parent's, 
                 try std.testing.expect(parent_reply == .accepted);
                 const parent_session = parent_reply.accepted.session;
                 for (std.enums.values(Binding)) |binding| for ([_]bool{ false, true }) |inherited| for (std.enums.values(Tools)) |tools| {
-                    // An inherited creation may not name a provider: a child's explicit provider is refused by ADM-6.
                     if (inherited and binding != .omitted) continue;
                     var key_buffer: [96]u8 = undefined;
                     const key = try std.fmt.bufPrint(&key_buffer, "adm33-{s}-{s}-{s}-{s}", .{ @tagName(host), @tagName(binding), @tagName(tools), if (inherited) "child" else "standalone" });
@@ -589,9 +579,6 @@ test "ADM-33 a creation takes a served connection, the default or its parent's, 
                         .web_search => command.configuration.tools = try .of(&.{"web_search"}),
                         .code_interpreter => command.configuration.tools = try .of(&.{"code_interpreter"}),
                     }
-                    // A built-in name is a binding whether or not this Host serves it, so offline creation keeps
-                    // working; an unserved name that is not built in has no codec and is refused whatever tools
-                    // it asks for. Tools are checked against the binding: the default and inherited one is codex.
                     const unknown = binding == .gateway;
                     const expected: ?protocol.ConfigurationRejection = if (!inherited and unknown)
                         .connection_unserved
