@@ -1403,9 +1403,9 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
             self.traversal = .init(request.since);
             self.traversal.archive = request.archive;
             self.walk_since = request.since != null;
-            if (self.state.listed_at_ms != null) self.queueHost();
+            if (self.state.listedOnce()) self.queueHost();
             self.queue(.list);
-            if (self.state.listed_at_ms == null) self.queueHost();
+            if (!self.state.listedOnce()) self.queueHost();
         },
         .read_first_lines => |reads| self.queue(.{ .lines = reads }),
         .read_archived => |read| self.queue(.{ .archived = read }),
@@ -2864,7 +2864,7 @@ test "idle overview polls real Host reads without requesting unchanged frames" {
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for (0..3) |_| {
-        overview.state.next_list_ms = overview.realMs();
+        overview.state.walk.next_ms = overview.realMs();
         while (true) {
             if (overview.worker.thread != null) try rig.answered();
             ctx.redraw = false;
@@ -2884,7 +2884,7 @@ test "idle overview polls real Host reads without requesting unchanged frames" {
     _ = try overview.event(.{ .memory = .{ .rui = 38 * view.mib, .tools = null } });
     try std.testing.expectEqual(memory_revision, overview.state.presentation_revision);
     Seen.now.working = 1;
-    overview.state.next_list_ms = overview.realMs();
+    overview.state.walk.next_ms = overview.realMs();
     var changed = false;
     while (true) {
         if (overview.worker.thread != null) try rig.answered();
@@ -3607,10 +3607,10 @@ test "Host line appears once in overview and chat at wide and narrow widths, nev
         if (open) try std.testing.expect(try rig.next(.{ .open = .{ .reference = "k7m2qx".* } }) == null);
         overview.ops.list = UnavailableList.read;
         HostRecovery.availability = availability;
-        overview.state.next_list_ms = 0;
+        overview.state.walk.next_ms = 0;
         try std.testing.expect(try overview.event(.{ .tick = (test_now_s + 1) * 1000 }) == null);
         try std.testing.expect(try rig.settle() == null);
-        try std.testing.expect(overview.state.list_stale);
+        try std.testing.expect(overview.state.walk.stale);
         try std.testing.expectEqual(@as(usize, 0), HostRecovery.starts);
         for ([_]u16{ 140, 46 }) |width| {
             var shown = try rig.shown(width, 30);
@@ -3987,8 +3987,7 @@ test "Host recovery waits across upgrade swap and reobservation before offering 
     overview.state.upgrade.after = .reobserving;
     try std.testing.expectEqual(HostState.stopped, overview.hostState());
     try std.testing.expect(!try requestHostStart(overview, &ctx));
-    overview.state.listing = true;
-    overview.state.listing_wanted = true;
+    _ = try view.step(&overview.state, .{ .tick = @max(overview.state.now_ms, overview.state.walk.next_ms) });
     try std.testing.expect(try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .full, .since = .{ .instance = @splat(1), .generation = 1 } } } } }) == null);
     try std.testing.expect(!overview.state.holdsHost());
     try std.testing.expectEqual(HostState.paused, overview.hostState());
@@ -5196,6 +5195,18 @@ test "a Session link that fails to open for another reason still ends the app, n
     overview.app_session = null;
 }
 
+/// Leaves the roster stale or trusted through a walk that fails or answers unchanged. A sign-in schedules the walk at once.
+fn walkStale(state: *view.State, stale: bool) !void {
+    if (state.walk.stale == stale) return;
+    _ = try view.step(state, .{ .signed_in = .{ .at_s = state.now_ms / 1000, .binding = null, .default_failed = false } });
+    _ = try view.step(state, .{ .tick = state.now_ms });
+    if (stale) {
+        _ = try view.step(state, .{ .list = .failed });
+    } else {
+        _ = try view.step(state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .not_modified, .since = state.walk.token.? } } } });
+    }
+}
+
 test "App overview schedules spinning rows only while Root shows the list" {
     const session: vxfw.Text = .{ .text = "Session" };
     for ([_]bool{ false, true }) |spinning| {
@@ -5207,7 +5218,7 @@ test "App overview schedules spinning rows only while Root shows the list" {
         Seen.now.working = @intFromBool(spinning);
         try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
         try std.testing.expect(try rig.settle() == null);
-        overview.state.next_list_ms = std.math.maxInt(u64);
+        overview.state.walk.next_ms = std.math.maxInt(u64);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -5237,10 +5248,12 @@ test "App overview schedules spinning rows only while Root shows the list" {
             const quiet = view.nextRedrawAt(&overview.state, drawn, overview.caps, awake_ms);
             try std.testing.expect(if (quiet) |at| at > awake_ms + view.spin_interval_ms else true);
             overview.caps = caps;
-            overview.state.list_stale = true;
+            try walkStale(&overview.state, true);
+            overview.state.walk.next_ms = std.math.maxInt(u64);
             const stale = view.nextRedrawAt(&overview.state, drawn, overview.caps, awake_ms);
             try std.testing.expect(if (stale) |at| at > awake_ms + view.spin_interval_ms else true);
-            overview.state.list_stale = false;
+            try walkStale(&overview.state, false);
+            overview.state.walk.next_ms = std.math.maxInt(u64);
             const row_state = overview.state.rows.items[0].state;
             overview.state.rows.items[0].state = .{ .idle = .{ .since = test_now_s } };
             const idle = view.nextRedrawAt(&overview.state, drawn, overview.caps, awake_ms);
@@ -5387,7 +5400,7 @@ test "SUI-41 sidebar stays live and wheels route to their pane" {
     try std.testing.expectEqualDeep(scrolled, overview.app_sessions.list.scroll);
     Seen.now.listed = 2;
     Seen.now.full_answers = true;
-    overview.state.next_list_ms = 0;
+    overview.state.walk.next_ms = 0;
     const revision = overview.state.presentation_revision;
     _ = try service(overview);
     try rig.answered();
@@ -5687,7 +5700,7 @@ test "App list clicks validate present and removed targets with open and closed 
             } else unreachable;
             if (!present) {
                 Seen.now.listed = 1;
-                overview.state.next_list_ms = 0;
+                overview.state.walk.next_ms = 0;
                 try std.testing.expect(try overview.event(.{ .tick = (test_now_s + 1) * 1000 }) == null);
                 try std.testing.expect(try rig.settle() == null);
                 try std.testing.expect(overview.state.find("b4n8wd".*) == null);
@@ -7674,7 +7687,7 @@ const EmptySessionOwner = struct {
 
     fn refresh(self: *EmptySessionOwner) !void {
         const state = &self.rig.overview.state;
-        _ = try self.rig.overview.event(.{ .tick = @max(state.now_ms + 1, state.next_list_ms) });
+        _ = try self.rig.overview.event(.{ .tick = @max(state.now_ms + 1, state.walk.next_ms) });
         try std.testing.expect(try self.rig.settle() == null);
     }
 
@@ -9340,7 +9353,7 @@ fn archivedLaterWindowCase() !void {
     Seen.now.working = 2;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try rig.settle() == null);
-    try std.testing.expectEqualDeep(Script.old, overview.state.token.?);
+    try std.testing.expectEqualDeep(Script.old, overview.state.walk.token.?);
     try std.testing.expectEqualDeep(Script.host, overview.state.read_instance.?);
     overview.ops.list = Script.list;
     overview.ops.window = Script.window;
@@ -9358,7 +9371,7 @@ fn archivedLaterWindowCase() !void {
     try std.testing.expectEqual(@as(usize, 1), overview.job_count);
     try std.testing.expect(overview.jobs[0] == .archived);
     try std.testing.expect(try overview.complete() == null);
-    try std.testing.expectEqual(@as(usize, 8), overview.state.pending.items.len);
+    try std.testing.expectEqual(@as(usize, 8), overview.state.walk.pending.items.len);
     try std.testing.expect(overview.jobs[0] == .archived);
     try std.testing.expect(overview.jobs[1] == .list);
 
@@ -9376,7 +9389,7 @@ fn archivedLaterWindowCase() !void {
     try rig.answered();
     try std.testing.expectEqualDeep(Script.archived, overview.answer.page.rows[0].read_version);
     try std.testing.expect(try overview.complete() == null);
-    try std.testing.expectEqualDeep(Script.through, overview.state.token.?);
+    try std.testing.expectEqualDeep(Script.through, overview.state.walk.token.?);
     try std.testing.expectEqual(view.ArchiveState.archived, overview.state.find(Script.target).?.archive_state);
     try std.testing.expectEqual(@as(?u64, 42), overview.state.find(Script.target).?.archive_seq);
     try std.testing.expectEqualDeep(Script.through, overview.state.find(Script.target).?.read_version.?);
@@ -9458,7 +9471,7 @@ fn archivedLaterRestoreCase() !void {
     Seen.now.listed = 0;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try rig.settle() == null);
-    try std.testing.expectEqualDeep(Script.old, overview.state.token.?);
+    try std.testing.expectEqualDeep(Script.old, overview.state.walk.token.?);
     try std.testing.expectEqualDeep(Script.host, overview.state.read_instance.?);
     overview.ops.list = Script.list;
     overview.ops.window = Script.window;
@@ -9475,7 +9488,7 @@ fn archivedLaterRestoreCase() !void {
     try std.testing.expectEqual(@as(usize, 1), overview.job_count);
     try std.testing.expect(overview.jobs[0] == .archived);
     try std.testing.expect(try overview.complete() == null);
-    try std.testing.expectEqual(@as(usize, 8), overview.state.pending.items.len);
+    try std.testing.expectEqual(@as(usize, 8), overview.state.walk.pending.items.len);
     try std.testing.expect(overview.jobs[0] == .archived);
     try std.testing.expect(overview.jobs[1] == .list);
 
@@ -9495,7 +9508,7 @@ fn archivedLaterRestoreCase() !void {
     try std.testing.expectEqualDeep(Script.newer, overview.answer.page.rows[0].read_version);
     try std.testing.expectEqualStrings(&Script.target, overview.answer.page.rows[0].reference.slice());
     try std.testing.expect(try overview.complete() == null);
-    try std.testing.expectEqualDeep(Script.through, overview.state.token.?);
+    try std.testing.expectEqualDeep(Script.through, overview.state.walk.token.?);
     try std.testing.expectEqual(view.ArchiveState.active, overview.state.find(Script.target).?.archive_state);
     try std.testing.expectEqual(@as(?u64, null), overview.state.find(Script.target).?.archive_seq);
     try std.testing.expectEqual(view.ArchiveState.archived, overview.state.find(Script.other).?.archive_state);
