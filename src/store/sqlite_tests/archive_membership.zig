@@ -59,7 +59,7 @@ test "schema 85 archive membership migration keeps every Session's archive state
     try sqlite.exec(raw, "CREATE TEMP TABLE before_states AS SELECT session_ref,(" ++ format_84_state_sql ++ ") AS archive_state FROM session");
     try std.testing.expectEqual(@as(u32, 6), try sqlite.pragmaInt(raw, "SELECT count(*) FROM before_states"));
     try std.testing.expectEqual(@as(u32, 6), try sqlite.pragmaInt(raw, "SELECT count(*) FROM before_states WHERE (session_ref='act1v3' AND archive_state='active') OR (session_ref='rest01' AND archive_state='active') OR (session_ref='brhkcj' AND archive_state='archiving') OR (session_ref='d8mv7p' AND archive_state='archiving') OR (session_ref='rhvzwc' AND archive_state='archived') OR (session_ref='rearc1' AND archive_state='archived')"));
-    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root);
+    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root, null);
     try std.testing.expectEqual(store_schema.schema_version, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM sqlite_schema WHERE name='session_archive'"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM sqlite_schema WHERE type='index' AND name='session_tab' AND tbl_name='session'"));
@@ -69,7 +69,7 @@ test "schema 85 archive membership migration keeps every Session's archive state
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_foreign_key_check"));
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(raw, "UPDATE session SET archive_seq=999 WHERE session_ref='act1v3'"));
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(raw, "UPDATE session SET archive_seq=0 WHERE session_ref='act1v3'"));
-    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root);
+    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root, null);
 }
 
 test "format 87 live Session page reads session_tab and the archiving probe reads the in-flight indexes" {

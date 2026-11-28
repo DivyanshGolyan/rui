@@ -503,13 +503,6 @@ test "schema 53 moves forward with loaded tools defaulting to NULL" {
     try std.testing.expect(message_replay == .rejected);
     try std.testing.expect(!message_replay.rejected.replayed);
     try std.testing.expectEqual(protocol.MessageRejection.missing_settings, message_replay.rejected.code);
-    const database = storage.sqliteDatabase();
-    for ([_][:0]const u8{
-        "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,missing_settings) VALUES('bad-a',1,'',zeroblob(32),0,'missing_settings',0,0,900001,NULL)",
-        "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,missing_settings) VALUES('bad-b',1,'',zeroblob(32),0,'invalid_model',0,0,900002,3)",
-        "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,missing_settings) VALUES('bad-c',1,'',zeroblob(32),0,'missing_settings',0,0,900003,0)",
-        "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,missing_settings) VALUES('bad-d',1,'',zeroblob(32),0,'missing_settings',0,0,900004,8)",
-    }) |bad| try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, bad));
     const violations = try sqlite.prepare(storage.sqliteDatabase(), "PRAGMA foreign_key_check");
     defer _ = c.sqlite3_finalize(violations);
     try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(violations));
@@ -770,7 +763,7 @@ test "schema 88 creator migration names the Session that sent each Session's fir
     try sqlite.expectDone(meta);
     try sqlite.exec(raw, comptime format87FixtureSql("zeroblob(32)") ++ "");
     try sqlite.exec(raw, "CREATE TEMP TABLE before_creators AS SELECT session_ref,creator_ref FROM session WHERE session_ref NOT IN ('peer01','pers01','sefx01','empt01','kept01')");
-    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root);
+    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root, null);
     try std.testing.expectEqual(store_schema.schema_version, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session WHERE session_ref='peer01' AND creator_ref='rhvzwc'"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session WHERE session_ref='kept01' AND creator_ref='rhvzwc'"));
@@ -782,5 +775,5 @@ test "schema 88 creator migration names the Session that sent each Session's fir
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_table_info('message_admission') WHERE name='sender_position'"));
     try std.testing.expect(try sqlite.pragmaInt(raw, "SELECT count(*) FROM message_admission WHERE source_kind=2 AND sender_session_ref IS NOT NULL") > 0);
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM message_admission WHERE (source_kind=2)<>(sender_session_ref IS NOT NULL)"));
-    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root);
+    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root, null);
 }

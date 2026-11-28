@@ -38,7 +38,7 @@ test "frozen context window schema 69 migration pins legacy policy and rolls bac
     try std.testing.expectEqual(@as(u32, 68), try sqlite.pragmaInt(raw, "PRAGMA user_version"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_table_info('model_operation') WHERE name='context_window'"));
     try std.testing.expectEqual(@as(u32, 4), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation"));
-    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root);
+    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root, null);
     try std.testing.expectEqual(store_schema.schema_version, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
     try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE operation_id IN (1,3) AND context_window=1050000"));
     try std.testing.expectEqual(@as(u32, 2), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE operation_id IN (2,4) AND context_window=128000"));
@@ -50,5 +50,5 @@ test "frozen context window schema 69 migration pins legacy policy and rolls bac
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_table_info('model_operation') WHERE name='context_window' AND \"notnull\"=1 AND dflt_value IS NULL"));
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(raw, "UPDATE model_operation SET context_window=4294967296 WHERE operation_id=1"));
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(raw, "UPDATE model_operation SET context_window=NULL WHERE operation_id=1"));
-    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root);
+    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root, null);
 }

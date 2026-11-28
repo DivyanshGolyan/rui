@@ -2527,12 +2527,14 @@ pub fn openExisting(io: std.Io, database: *c.sqlite3, selector: []const u8, iden
     if (notice) |told| told.notify(told.context, .end);
 }
 
-pub fn openExistingStrictForTesting(io: std.Io, database: *c.sqlite3, selector: []const u8) !void {
+pub fn openExistingStrictForTesting(io: std.Io, database: *c.sqlite3, selector: []const u8, notice: ?MigrationNotice) !void {
     comptime if (migrations[migrations.len - 1].from != 98) @compileError("the plain-form step is no longer last; update this helper");
     const found = try sqlite.pragmaInt(database, "PRAGMA user_version");
     if (found == schema_version) return validateCurrent(database, selector, null);
     if (found < migration_baseline or found > schema_version) return error.WrongStoreVersion;
+    if (notice) |told| told.notify(told.context, .{ .begin = found });
     try migrate(io, database, selector, found, migrations[found - migration_baseline .. migrations.len - 1], null);
+    if (notice) |told| told.notify(told.context, .end);
 }
 
 pub noinline fn migrate(io: std.Io, database: *c.sqlite3, selector: []const u8, from: u32, steps: []const Migration, identity_mismatch: ?*IdentityMismatch) !void {
@@ -3129,11 +3131,11 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try sqlite.exec(database, "CREATE TEMP TABLE original_endings AS SELECT * FROM session_ending_owed");
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE core_command SET kind=6 WHERE command_key='fixture-stop'"));
     var told: MigrationRecorder = .{};
-    try openExisting(std.testing.io, database, root, null, told.notice());
+    try openExistingStrictForTesting(std.testing.io, database, root, told.notice());
     try std.testing.expectEqual(@as(?u32, 56), told.begun);
     try std.testing.expect(told.ended);
     var reopened: MigrationRecorder = .{};
-    try openExisting(std.testing.io, database, root, null, reopened.notice());
+    try openExistingStrictForTesting(std.testing.io, database, root, reopened.notice());
     try std.testing.expectEqual(@as(?u32, null), reopened.begun);
     try std.testing.expect(!reopened.ended);
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
@@ -3188,7 +3190,7 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='rhvzwc' AND archive_seq IS NULL"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT archived FROM session_archive_command WHERE command_key='archive-request'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT archived FROM session_archive_command WHERE command_key='restore-request'"));
-    try openExistingStrictForTesting(std.testing.io, database, root);
+    try openExistingStrictForTesting(std.testing.io, database, root, null);
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT suppress_message FROM session_forward WHERE source_id=1"));
 }
 
@@ -3237,7 +3239,7 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
     inline for (.{ "model_output_item", "model_tool_call", "model_output_part", "action_operation", "conversation_entry" }) |name| {
         try sqlite.exec(database, "CREATE TEMP TABLE original_" ++ name ++ " AS SELECT * FROM " ++ name);
     }
-    try openExistingStrictForTesting(std.testing.io, database, root);
+    try openExistingStrictForTesting(std.testing.io, database, root, null);
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
     try std.testing.expect(try metaEquals(database, "format", format_text));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'"));
@@ -3289,7 +3291,7 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_item WHERE operation_id=2 AND item_ordinal=2 AND hosted_action=0 AND hosted_pattern_content_id IS NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM hosted_target"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
-    try openExistingStrictForTesting(std.testing.io, database, root);
+    try openExistingStrictForTesting(std.testing.io, database, root, null);
 }
 
 test "MySQL index hints require a named real-column index on that engine" {
@@ -3438,7 +3440,7 @@ test "schema 80 creator migration retains all prior session facts and backfills 
     try sqlite.bindText(meta, 1, root);
     try sqlite.expectDone(meta);
     for (0..2) |_| {
-        try openExistingStrictForTesting(std.testing.io, database, root);
+        try openExistingStrictForTesting(std.testing.io, database, root, null);
         try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
         try std.testing.expectEqual(@as(u32, 3), try sqlite.pragmaInt(database, "SELECT count(*) FROM session"));
         try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_sessions EXCEPT SELECT " ++ old_columns ++ " FROM session)"));
