@@ -1380,163 +1380,7 @@ pub const migrations = [_]Migration{
             "CREATE INDEX turn_outcome_unpositioned ON turn(session_ref) WHERE outcome_position IS NULL",
             "CREATE INDEX turn_outcome_position ON turn(session_ref,outcome_position)",
         },
-        .mysql = &.{
-            "SET SESSION group_concat_max_len=1000000",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE store_meta ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='store_meta' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE store_owner ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='store_owner' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE content ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='content' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE content_chunk ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='content_chunk' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE content_part ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='content_part' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE tool_record ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='tool_record' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE tool_set ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='tool_set' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE tool_set_member ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='tool_set_member' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE host_tool_set ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='host_tool_set' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE model_fact ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='model_fact' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE model_catalog_source ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='model_catalog_source' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE session ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE core_command ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='core_command' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE session_revision ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_revision' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE session_change ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_change' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE message_admission ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='message_admission' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE action_value ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='action_value' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE turn ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='turn' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE session_stop ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_stop' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE session_archive_command ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_archive_command' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE session_pin ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_pin' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE session_pin_command ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_pin_command' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE session_stop_owed ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_stop_owed' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE session_forward ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_forward' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE model_interruption_command ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='model_interruption_command' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE model_operation ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='model_operation' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE message_skill ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='message_skill' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE session_skill_catalog ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_skill_catalog' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE conversation_entry ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='conversation_entry' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE model_output_item ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='model_output_item' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE hosted_target ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='hosted_target' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE model_output_part ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='model_output_part' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE model_tool_call ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='model_tool_call' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE action_operation ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='action_operation' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE permission_decision_command ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='permission_decision_command' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE action_stop ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='action_stop' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE action_stop_command ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='action_stop_command' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "SET @rui_plain=(SELECT CONCAT('ALTER TABLE action_control_command ',GROUP_CONCAT(CONCAT(IF(tc.CONSTRAINT_TYPE='CHECK','DROP CHECK `','DROP FOREIGN KEY `'),REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`') SEPARATOR ', ')) FROM information_schema.TABLE_CONSTRAINTS tc WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='action_control_command' AND tc.CONSTRAINT_TYPE IN ('CHECK','FOREIGN KEY'))",
-            "SET @rui_plain=COALESCE(@rui_plain,'DO 0')",
-            "PREPARE rui_plain FROM @rui_plain",
-            "EXECUTE rui_plain",
-            "DEALLOCATE PREPARE rui_plain",
-            "SET @rui_plain=NULL",
-        },
+        .mysql = &.{},
     },
 };
 
@@ -2548,16 +2392,6 @@ pub fn openExisting(io: std.Io, database: *c.sqlite3, selector: []const u8, iden
     if (notice) |told| told.notify(told.context, .end);
 }
 
-pub fn openExistingStrictForTesting(io: std.Io, database: *c.sqlite3, selector: []const u8, notice: ?MigrationNotice) !void {
-    comptime if (migrations[migrations.len - 1].from != 99) @compileError("the plain-form step is no longer last; update this helper");
-    const found = try sqlite.pragmaInt(database, "PRAGMA user_version");
-    if (found == schema_version) return validateCurrent(database, selector, null);
-    if (found < migration_baseline or found > schema_version) return error.WrongStoreVersion;
-    if (notice) |told| told.notify(told.context, .{ .begin = found });
-    try migrate(io, database, selector, found, migrations[found - migration_baseline .. migrations.len - 1], null);
-    if (notice) |told| told.notify(told.context, .end);
-}
-
 pub noinline fn migrate(io: std.Io, database: *c.sqlite3, selector: []const u8, from: u32, steps: []const Migration, identity_mismatch: ?*IdentityMismatch) !void {
     try migrationBackup(io, database);
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
@@ -3152,11 +2986,11 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try sqlite.exec(database, "CREATE TEMP TABLE original_endings AS SELECT * FROM session_ending_owed");
     try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE core_command SET kind=6 WHERE command_key='fixture-stop'"));
     var told: MigrationRecorder = .{};
-    try openExistingStrictForTesting(std.testing.io, database, root, told.notice());
+    try openExisting(std.testing.io, database, root, null, told.notice());
     try std.testing.expectEqual(@as(?u32, 56), told.begun);
     try std.testing.expect(told.ended);
     var reopened: MigrationRecorder = .{};
-    try openExistingStrictForTesting(std.testing.io, database, root, reopened.notice());
+    try openExisting(std.testing.io, database, root, null, reopened.notice());
     try std.testing.expectEqual(@as(?u32, null), reopened.begun);
     try std.testing.expect(!reopened.ended);
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
@@ -3211,7 +3045,7 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='rhvzwc' AND archive_seq IS NULL"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT archived FROM session_archive_command WHERE command_key='archive-request'"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT archived FROM session_archive_command WHERE command_key='restore-request'"));
-    try openExistingStrictForTesting(std.testing.io, database, root, null);
+    try openExisting(std.testing.io, database, root, null, null);
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT suppress_message FROM session_forward WHERE source_id=1"));
 }
 
@@ -3260,7 +3094,7 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
     inline for (.{ "model_output_item", "model_tool_call", "model_output_part", "action_operation", "conversation_entry" }) |name| {
         try sqlite.exec(database, "CREATE TEMP TABLE original_" ++ name ++ " AS SELECT * FROM " ++ name);
     }
-    try openExistingStrictForTesting(std.testing.io, database, root, null);
+    try openExisting(std.testing.io, database, root, null, null);
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
     try std.testing.expect(try metaEquals(database, "format", format_text));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'"));
@@ -3312,7 +3146,7 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_output_item WHERE operation_id=2 AND item_ordinal=2 AND hosted_action=0 AND hosted_pattern_content_id IS NULL"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM hosted_target"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
-    try openExistingStrictForTesting(std.testing.io, database, root, null);
+    try openExisting(std.testing.io, database, root, null, null);
 }
 
 test "MySQL index hints require a named real-column index on that engine" {
@@ -3461,7 +3295,7 @@ test "schema 80 creator migration retains all prior session facts and backfills 
     try sqlite.bindText(meta, 1, root);
     try sqlite.expectDone(meta);
     for (0..2) |_| {
-        try openExistingStrictForTesting(std.testing.io, database, root, null);
+        try openExisting(std.testing.io, database, root, null, null);
         try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(database, "PRAGMA user_version"));
         try std.testing.expectEqual(@as(u32, 3), try sqlite.pragmaInt(database, "SELECT count(*) FROM session"));
         try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM (SELECT * FROM original_sessions EXCEPT SELECT " ++ old_columns ++ " FROM session)"));
