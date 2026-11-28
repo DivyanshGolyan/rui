@@ -10786,15 +10786,14 @@ test "signing in records the login, schedules a walk and says only a failed defa
         var state = try opened(&.{});
         defer state.deinit();
         try expectEffects(&.{}, try step(&state, .{ .tick = test_now_s * 1000 }));
-        if (had_notice) state.say(.normal, "Copied 3 lines", .{});
+        if (had_notice) _ = try step(&state, .{ .conversed = .{ .reference = "k7m2qx".*, .work = .finished, .input = .{ .stop = false } } });
         const before = state.default;
         const revision = state.presentation_revision;
         _ = try step(&state, .{ .signed_in = .{ .at_s = test_now_s + 5, .binding = case.binding, .default_failed = case.failed } });
         try std.testing.expect(state.presentation_revision != revision);
         try std.testing.expectEqual(@as(?u64, test_now_s + 5), state.login_at);
         try std.testing.expect(std.meta.eql(if (case.binding) |binding| binding else before, state.default));
-        const expected: ?[]const u8 = case.said orelse if (had_notice) "Copied 3 lines" else null;
-        try say_text.expectOptional(expected, footerNotice(&state));
+        try expectNotice(&state, case.said orelse if (had_notice) "k7m2qx is already finished." else null);
         if (case.said != null) try std.testing.expectEqual(Colour.failure, state.notice.?.colour);
         try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .tick = test_now_s * 1000 }));
     };
@@ -10843,25 +10842,62 @@ test "the model query shows the menu once read, and is ready only when nothing i
 }
 
 test "request status is the newest request of the kind made for the Session" {
-    const kinds = [_]RequestKind{ .archive, .stop, .unarchive };
+    const kinds = [_]enum { archive, stop, unarchive }{ .archive, .stop, .unarchive };
     const mine: Reference = "k7m2qx".*;
     const other: Reference = "b4n8wd".*;
-    const Held = struct { kind: RequestKind, session: ?Reference, status: RequestStatus };
-    for ([_]struct { held: []const Held, expected: [kinds.len]?RequestStatus }{
-        .{ .held = &.{}, .expected = .{ null, null, null } },
-        .{ .held = &.{.{ .kind = .archive, .session = other, .status = .pending }}, .expected = .{ null, null, null } },
-        .{ .held = &.{.{ .kind = .archive, .session = null, .status = .pending }}, .expected = .{ null, null, null } },
-        .{ .held = &.{.{ .kind = .stop, .session = mine, .status = .unknown }}, .expected = .{ null, .unknown, null } },
-        .{ .held = &.{ .{ .kind = .archive, .session = mine, .status = .done }, .{ .kind = .archive, .session = other, .status = .pending } }, .expected = .{ .done, null, null } },
-        .{ .held = &.{ .{ .kind = .archive, .session = mine, .status = .done }, .{ .kind = .archive, .session = mine, .status = .failed } }, .expected = .{ .failed, null, null } },
-        .{ .held = &.{ .{ .kind = .archive, .session = mine, .status = .unknown }, .{ .kind = .unarchive, .session = mine, .status = .pending }, .{ .kind = .stop, .session = mine, .status = .done } }, .expected = .{ .unknown, .done, .pending } },
+    const Outcome = enum { none, completed, failed, unconfirmed };
+    const Made = struct { kind: @TypeOf(kinds[0]), session: Reference, outcome: Outcome };
+    const Case = struct { made: []const Made, left: bool, expected: [kinds.len]?RequestStatus };
+    for ([_]Case{
+        .{ .made = &.{}, .left = false, .expected = .{ null, null, null } },
+        .{ .made = &.{.{ .kind = .archive, .session = other, .outcome = .none }}, .left = false, .expected = .{ null, null, null } },
+        .{ .made = &.{.{ .kind = .stop, .session = mine, .outcome = .none }}, .left = false, .expected = .{ null, .pending, null } },
+        .{ .made = &.{.{ .kind = .stop, .session = mine, .outcome = .unconfirmed }}, .left = false, .expected = .{ null, .unknown, null } },
+        .{ .made = &.{.{ .kind = .archive, .session = mine, .outcome = .completed }}, .left = false, .expected = .{ null, null, null } },
+        .{ .made = &.{.{ .kind = .archive, .session = mine, .outcome = .completed }}, .left = true, .expected = .{ .done, null, null } },
+        .{ .made = &.{.{ .kind = .archive, .session = mine, .outcome = .failed }}, .left = false, .expected = .{ null, null, null } },
+        .{ .made = &.{.{ .kind = .archive, .session = mine, .outcome = .failed }}, .left = true, .expected = .{ .failed, null, null } },
+        .{ .made = &.{ .{ .kind = .archive, .session = mine, .outcome = .unconfirmed }, .{ .kind = .archive, .session = other, .outcome = .none } }, .left = false, .expected = .{ .unknown, null, null } },
+        .{ .made = &.{ .{ .kind = .archive, .session = mine, .outcome = .unconfirmed }, .{ .kind = .unarchive, .session = other, .outcome = .none }, .{ .kind = .stop, .session = mine, .outcome = .completed } }, .left = true, .expected = .{ .unknown, .done, null } },
+        .{ .made = &.{ .{ .kind = .unarchive, .session = mine, .outcome = .unconfirmed }, .{ .kind = .stop, .session = mine, .outcome = .none } }, .left = false, .expected = .{ null, .pending, .unknown } },
+        .{ .made = &.{.{ .kind = .archive, .session = mine, .outcome = .none }}, .left = false, .expected = .{ .pending, null, null } },
     }) |case| {
-        var state = try opened(&.{});
+        var state = try testState();
         defer state.deinit();
-        for (case.held) |held| {
-            try std.testing.expect(state.request(held.kind, held.session));
-            state.requests[state.request_count - 1].status = held.status;
+        for (case.made) |made| {
+            const input: ConversationInput = switch (made.kind) {
+                .archive => .{ .archive = .active },
+                .stop => .{ .stop = true },
+                .unarchive => .unarchive,
+            };
+            const before = state.request_count;
+            _ = try step(&state, .{ .conversed = .{ .reference = made.session, .work = .working, .input = input } });
+            try std.testing.expectEqual(before + 1, state.request_count);
         }
-        for (kinds, case.expected) |kind, expected| try std.testing.expectEqual(expected, requestStatus(&state, kind, mine));
+        if (case.left) _ = try step(&state, .leave);
+        for (case.made) |made| {
+            const outcome: ?@FieldType(ArchiveResult, "outcome") = switch (made.outcome) {
+                .none => null,
+                .completed => .{ .requested = .completed },
+                .failed => .{ .failed = "archive_pending" },
+                .unconfirmed => .{ .unconfirmed = "saved-handle" },
+            };
+            const settled = outcome orelse continue;
+            _ = try step(&state, switch (made.kind) {
+                .stop => .{ .stop = .{ .reference = made.session, .outcome = switch (made.outcome) {
+                    .completed => .stopped,
+                    .failed => .{ .failed = "stop_failed" },
+                    else => .{ .unconfirmed = "saved-handle" },
+                } } },
+                else => .{ .archive = .{ .request = .{ .reference = made.session, .archived = made.kind == .archive }, .outcome = settled } },
+            });
+        }
+        for (kinds, case.expected) |kind, expected| {
+            try std.testing.expectEqual(expected, requestStatus(&state, switch (kind) {
+                .archive => .archive,
+                .stop => .stop,
+                .unarchive => .unarchive,
+            }, mine));
+        }
     }
 }
