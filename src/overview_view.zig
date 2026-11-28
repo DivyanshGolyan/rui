@@ -6099,40 +6099,6 @@ test "a later wait is a blocked record again, though no listing read the Session
     try expectRecords(&.{blocked}, sentRecords(&state, &records));
 }
 
-test "overview selection walks both ends and every row without folding" {
-    var state = try opened(&mixed);
-    defer state.deinit();
-    _ = try press(&state, .first);
-    try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
-    try std.testing.expectEqual(null, Lines.named(&state));
-    _ = try press(&state, .previous);
-    try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
-    _ = try press(&state, .next);
-    try std.testing.expectEqual(Selection.sessions, state.cursor.selected);
-    for (state.order.items, 0..) |index, at| {
-        _ = try press(&state, .next);
-        try expectSelected(&state, &state.rows.items[index].reference);
-        try std.testing.expectEqual(@as(?usize, at), Lines.named(&state));
-    }
-    _ = try press(&state, .next);
-    try std.testing.expectEqual(Selection.settings, state.cursor.selected);
-    try std.testing.expectEqual(null, Lines.named(&state));
-    _ = try press(&state, .next);
-    try std.testing.expectEqual(Selection.settings, state.cursor.selected);
-    var at = state.order.items.len;
-    while (at != 0) {
-        at -= 1;
-        _ = try press(&state, .previous);
-        try expectSelected(&state, &state.rows.items[state.order.items[at]].reference);
-    }
-    _ = try press(&state, .previous);
-    try std.testing.expectEqual(Selection.sessions, state.cursor.selected);
-    _ = try press(&state, .previous);
-    try std.testing.expectEqual(Selection.new_session, state.cursor.selected);
-    _ = try press(&state, .last);
-    try std.testing.expectEqual(Selection.settings, state.cursor.selected);
-}
-
 const CursorProbe = enum { first, last, next, previous, left, right, click_first_row, click_last_row, click_gone, click_new, click_sessions, click_archived, vanish, leave_conversation };
 
 fn cursorExpected(before: Selection, domain: []const Selection, tab: Selection, probe: CursorProbe, vanished: ?Reference) Selection {
@@ -6224,6 +6190,10 @@ test "Overview cursor decides every selection change and carries the browse targ
                 .leave_conversation => try step(&state, .{ .conversation = null }),
             };
             try std.testing.expectEqual(expected, state.cursor.selected);
+            const named_at: ?usize = if (expected == .session) for (domain[2 .. domain_len - 1], 0..) |entry, index| {
+                if (std.meta.eql(entry, expected)) break index;
+            } else null else null;
+            try std.testing.expectEqual(named_at, Lines.named(&state));
             const settled = try step(&state, .{ .list_settled = .{ .wide = true, .focused = true } });
             for (settled.slice()) |effect| if (effect == .open) {
                 try std.testing.expect(state.cursor.selected == .session);
@@ -6231,6 +6201,28 @@ test "Overview cursor decides every selection change and carries the browse targ
             };
         };
     };
+    // Leaving a conversation hides its empty row, so a selection on a row that goes moves to the neighbour that takes its place, else New.
+    const Leave = struct { rows: []const Listed, to: ?[6]u8, from: ?[6]u8, expect: Selection };
+    const empties = [_]Listed{
+        session("empty1", .{ .idle = ago(1) }, .{ .first = null, .label = "First empty" }),
+        session("empty2", .{ .idle = ago(2) }, .{ .first = null, .label = "Second empty" }),
+        session("filled", .{ .idle = ago(3) }, .{ .label = "Admitted" }),
+    };
+    for ([_]Leave{
+        .{ .rows = &empties, .to = null, .from = "empty1".*, .expect = .{ .session = "filled".* } },
+        .{ .rows = &empties, .to = "empty2".*, .from = "empty1".*, .expect = .{ .session = "empty2".* } },
+        .{ .rows = &empties, .to = null, .from = "filled".*, .expect = .{ .session = "filled".* } },
+        .{ .rows = empties[0..2], .to = null, .from = "empty1".*, .expect = .new_session },
+        .{ .rows = &empties, .to = null, .from = null, .expect = .settings },
+    }) |leave| {
+        var state = try opened(leave.rows);
+        defer state.deinit();
+        _ = try step(&state, .{ .conversation = "empty1".* });
+        // A key would hold the list's order still, so the row is chosen the way a resume chooses it.
+        if (leave.from) |reference| _ = try step(&state, .{ .open = reference }) else _ = try press(&state, .last);
+        _ = try step(&state, .{ .conversation = leave.to });
+        try std.testing.expectEqual(leave.expect, state.cursor.selected);
+    }
 }
 
 test "one click on a row opens it, under Enter's rules" {
@@ -9042,20 +9034,6 @@ test "empty Session projection shows only the current open empty and reconciles 
     state.cursor.selected = .{ .session = "empty1".* };
     try std.testing.expect(state.selectedRow() == null);
     try expectEffects(&.{}, try step(&state, .{ .input = .{ .key = .enter } }));
-}
-
-test "empty Session projection leaving the last visible empty selects New Session" {
-    var state = try opened(&.{
-        session("empty1", .{ .idle = ago(1) }, .{ .first = null }),
-        session("empty2", .{ .idle = ago(2) }, .{ .first = null }),
-    });
-    defer state.deinit();
-    _ = try step(&state, .{ .conversation = "empty1".* });
-    state.cursor.selected = .{ .session = "empty1".* };
-    _ = try step(&state, .{ .conversation = null });
-    try std.testing.expect(state.cursor.selected == .new_session);
-    try std.testing.expectEqual(@as(usize, 0), state.order.items.len);
-    try std.testing.expectEqual(@as(usize, 2), state.rows.items.len);
 }
 
 test "empty Session projection keeps archive membership independent of the open exception" {
