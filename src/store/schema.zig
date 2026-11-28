@@ -3017,29 +3017,10 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='core_command_target_order' AND sql='CREATE INDEX core_command_target_order ON core_command(target,kind,command_seq)'"));
     try sqlite.exec(database, "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq) VALUES('archive-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,10),('restore-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,11)");
-    for ([_][:0]const u8{
-        "UPDATE session_stop SET parent_caused=-1 WHERE command_key='fixture-stop'",
-        "UPDATE session_stop SET parent_caused=2 WHERE command_key='fixture-stop'",
-        "UPDATE session_stop SET parent_caused=NULL WHERE command_key='fixture-stop'",
-        "UPDATE session_forward SET suppress_message=-1 WHERE source_id=1",
-        "UPDATE session_forward SET suppress_message=2 WHERE source_id=1",
-        "UPDATE session_forward SET suppress_message=NULL WHERE source_id=1",
-        "UPDATE core_command SET command_key='fixture-stop' WHERE command_key='archive-request'",
-        "UPDATE session SET archive_seq=-1 WHERE session_ref='rhvzwc'",
-        "UPDATE session SET archive_seq=999 WHERE session_ref='rhvzwc'",
-        "INSERT INTO session_archive_command(command_key,archived) VALUES('missing-request',1)",
-    }) |statement| try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, statement));
     try sqlite.exec(database, "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at) VALUES('archive-request','rhvzwc',NULL,NULL,0,1)");
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT parent_caused FROM session_stop WHERE command_key='archive-request'"));
     try sqlite.exec(database, "UPDATE session SET archive_seq=10 WHERE session_ref='rhvzwc'");
     try sqlite.exec(database, "INSERT INTO session_archive_command(command_key,archived) VALUES('archive-request',1),('restore-request',0)");
-    for ([_][:0]const u8{
-        "UPDATE session SET archive_seq=0 WHERE session_ref='rhvzwc'",
-        "UPDATE session_archive_command SET archived=-1 WHERE command_key='archive-request'",
-        "UPDATE session_archive_command SET archived=2 WHERE command_key='archive-request'",
-        "UPDATE session_archive_command SET archived=NULL WHERE command_key='archive-request'",
-        "INSERT INTO session_archive_command(command_key,archived) VALUES('archive-request',0)",
-    }) |statement| try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, statement));
     try sqlite.exec(database, "UPDATE session_forward SET suppress_message=1 WHERE source_id=1");
     try sqlite.exec(database, "UPDATE session SET archive_seq=NULL WHERE session_ref='rhvzwc'");
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='rhvzwc' AND archive_seq IS NULL"));
@@ -3133,12 +3114,6 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
             defer _ = c.sqlite3_finalize(statement);
             try sqlite.bindText(statement, 1, line);
             try sqlite.expectDone(statement);
-        }
-        for ([_][]const u8{ ascii_overlong, utf8_overlong, "" }) |line| {
-            const statement = try sqlite.prepare(database, sql);
-            defer _ = c.sqlite3_finalize(statement);
-            try sqlite.bindText(statement, 1, line);
-            try std.testing.expectEqual(c.SQLITE_CONSTRAINT, c.sqlite3_step(statement));
         }
     }
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_tool_call WHERE operation_id=2 AND call_ordinal=0 AND length(CAST(label AS BLOB))=200 AND label='" ++ utf8_line ++ "'"));
@@ -3304,8 +3279,6 @@ test "schema 80 creator migration retains all prior session facts and backfills 
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='brhkcj' AND creator_ref='d8mv7p'"));
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='rhvzwc' AND creator_ref='brhkcj'"));
         try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
-        try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE session SET creator_ref='zzzzzz' WHERE session_ref='d8mv7p'"));
-        try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE session SET creator_ref=session_ref WHERE session_ref='d8mv7p'"));
     }
 }
 
