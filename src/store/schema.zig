@@ -1167,6 +1167,7 @@ pub const migrations = [_]Migration{
             "UPDATE turn SET outcome_content_id=NULL WHERE outcome_code<>'completed' AND outcome_content_id IS NOT NULL",
         },
     },
+    // MySQL keeps its strict form until its own step; `DO 0` because a step with no statement sends MySQL an empty query (error 1065).
     .{
         .from = 99,
         .sqlite = &.{
@@ -1380,7 +1381,7 @@ pub const migrations = [_]Migration{
             "CREATE INDEX turn_outcome_unpositioned ON turn(session_ref) WHERE outcome_position IS NULL",
             "CREATE INDEX turn_outcome_position ON turn(session_ref,outcome_position)",
         },
-        .mysql = &.{},
+        .mysql = &.{"DO 0"},
     },
 };
 
