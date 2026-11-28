@@ -3591,3 +3591,18 @@ test "SH-182 a plain SQLite Store takes the rows its strict form refuses, and th
         }
     }
 }
+
+test "DUMPSTEP" {
+    @setEvalBranchQuota(100_000_000);
+    const old_suffix = "_before_100";
+    inline for (comptime onEngine(&tables, .sqlite)) |table| {
+        comptime var names: []const u8 = "";
+        inline for (table.columns, 0..) |column, at| names = names ++ (if (at == 0) "" else ",") ++ column.name;
+        std.debug.print("SQ\x1f{s}\n", .{"ALTER TABLE " ++ table.name ++ " RENAME TO " ++ table.name ++ old_suffix});
+        std.debug.print("SQ\x1f{s}\n", .{comptime createTable(table, .plain)});
+        std.debug.print("SQ\x1f{s}\n", .{"INSERT INTO " ++ table.name ++ "(" ++ names ++ ") SELECT " ++ names ++ " FROM " ++ table.name ++ old_suffix});
+        std.debug.print("SQ\x1f{s}\n", .{"DROP TABLE " ++ table.name ++ old_suffix});
+    }
+    inline for (indexes) |index| std.debug.print("SQ\x1f{s}\n", .{comptime createIndex(index)});
+    inline for (comptime onEngine(&tables, .mysql)) |table| std.debug.print("MY\x1f{s}\n", .{table.name});
+}
