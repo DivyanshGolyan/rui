@@ -1088,7 +1088,7 @@ test "SUI-208 Up and Down move the selected block through zero, one, many and si
     }
 }
 
-test "SUI-201 a left press selects the block under the pointer through zero, one, many and sixteen blocks" {
+test "SUI-210 a left press selects the block under the pointer through zero, one, many and sixteen blocks" {
     for ([_]usize{ 0, 1, 3, 16 }) |count| {
         var fields: [48]Field = undefined;
         var blocks: [16]Block = undefined;
