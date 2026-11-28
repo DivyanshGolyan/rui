@@ -9,8 +9,6 @@ var effect_fd: c_int = -1;
 var release_fd: c_int = -1;
 extern "c" fn getsid(c_int) c_int;
 
-// The barrier stands where the Store's activation runs: it signals that the worker is
-// detached, waits for the test's go, then reports a ready Host.
 fn activate(init: std.process.Init, allocator: std.mem.Allocator, options: restart_all.Options) anyerror!report.Batch {
     _ = init;
     const directory = switch (options.scope) {
@@ -44,7 +42,6 @@ fn readByte(fd: c_int) !u8 {
     return byte[0];
 }
 
-// SH-141 uses real process groups and pipes; the injected activation stops at a controlled barrier.
 test "SH-141 detached start coordinator retains custody after caller departure" {
     const task = "{\"home\":\"/scratch\",\"scope\":{\"store\":\"/scratch/store\"},\"report\":\"events\"}";
     for ([_]enum { independent, host_owned, caller_departs, closed_reply, incomplete }{ .independent, .host_owned, .caller_departs, .closed_reply, .incomplete }) |scenario| {

@@ -17,7 +17,6 @@ pub const OptionalFile = struct {
     path: []const u8 = "",
 };
 
-/// Borrowed through capture; only CLI spelling interprets "none" as empty.
 pub const ToolInput = union(enum) {
     cli: []const u8,
     names: []const []const u8,
@@ -59,7 +58,6 @@ pub const ConfigureInput = struct {
         return .{ .binding = binding, .preferences = binding_preferences or saved_effort or !self.permission_mode.present, .saved_effort = saved_effort };
     }
 
-    /// Keep personal choices distinct from explicit settings for the Host.
     pub fn applySavedCreation(self: *ConfigureInput, saved_effort: ?ReasoningEffort, saved_permission: ?PermissionMode) void {
         self.preferences = .{ .reasoning_effort = saved_effort, .permission_mode = saved_permission };
     }
@@ -88,8 +86,6 @@ fn expectNames(expected: []const []const u8, actual: []const []const u8) !void {
 }
 
 fn checkCreationCombinations() !void {
-    // Independent oracle: an omitted member stays omitted, explicit empty tool
-    // lists stay empty, and null policy resets stay null. Only saved choices fill.
     for (0..16) |mask| {
         for (0..3) |effort_state| {
             for (0..3) |compact_state| {

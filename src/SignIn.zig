@@ -156,7 +156,6 @@ const Form = struct {
             .model => &self.model,
         };
     }
-    /// The first field a refused paste locked; Connect stays blocked until it is acknowledged.
     fn refusedField(self: *Form) ?core.Field {
         for (std.enums.values(core.Field)) |field| if (self.editor(field).rejected != null) return field;
         return null;
@@ -205,8 +204,6 @@ userdata: ?*anyopaque = null,
 on_done: ?*const fn (*anyopaque, *vxfw.EventContext, Activation) anyerror!void = null,
 on_close: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
 unicode: bool = true,
-/// The app's capabilities, read where they live so the card and the scrim Root draws beneath
-/// it always share one skin.
 caps: *const @import("overview_view.zig").Caps = &default_caps,
 form: ?pages.Mapped(Form) = null,
 issue: ?[]const u8 = null,
@@ -987,7 +984,6 @@ fn hostCommand(alloc: std.mem.Allocator, operation: []const u8, store: []const u
 fn appendWrapped(rows: *std.ArrayList(Row), ctx: vxfw.DrawContext, label: []const u8, text: []const u8, control: core.Control, action: core.Action, width: u16) !void {
     try appendLines(rows, ctx, label, text, control, action, width, .cells);
 }
-/// Prose (Status) breaks at spaces so a sentence never clips; links and commands fill each line.
 fn appendProse(rows: *std.ArrayList(Row), ctx: vxfw.DrawContext, label: []const u8, text: []const u8, width: u16) !void {
     try appendLines(rows, ctx, label, text, null, null, width, .words);
 }
@@ -1009,7 +1005,6 @@ fn appendLines(rows: *std.ArrayList(Row), ctx: vxfw.DrawContext, label: []const 
     }
 }
 
-/// Derived each draw from the editors' locks, so the message cannot outlive the lock.
 fn pasteStatus(self: *const Self, a: std.mem.Allocator) std.mem.Allocator.Error!?[]const u8 {
     if (self.state.page != .api) return null;
     const mapped = self.form orelse return null;
@@ -1021,7 +1016,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const size = ctx.max.size();
     self.drawn = .{ .attempt = self.state.attempt, .page = std.meta.activeTag(self.state.page) };
     if (size.width == 0 or size.height == 0) return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
-    // With room, the dialog is a card (Dialog owns its geometry and palette).
     const look = self.palette();
     const fit = Dialog.bound(size);
     const width = fit.width;
@@ -1652,7 +1646,6 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
     const Ack = enum { enter, letter, backspace_at_start, arrow };
     for (std.enums.values(core.Field)) |field| for (std.enums.values(Fault)) |fault| for (std.enums.values(Ack)) |ack| {
         const paste = fault == .paste_invalid or fault == .paste_overflow;
-        // A typed refusal never locks, so the acknowledgement keys only vary for pastes.
         if (!paste and ack != .enter) continue;
         errdefer std.debug.print("Sign-in refusal field={s} fault={s} ack={s}\n", .{ @tagName(field), @tagName(fault), @tagName(ack) });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -1679,10 +1672,8 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
         const overflow = try arena.allocator().alloc(u8, editor.area.buffer.len + 1);
         @memset(overflow, 'x');
         const valid = try arena.allocator().dupe(u8, editor.text());
-        // Sending a whole field's worth of bytes draws once per event, too slow for CI's per-test limit; start one byte short of full.
         if (fault == .typed_overflow or fault == .paste_overflow) try std.testing.expect(editor.set(overflow[0 .. overflow.len - 2], overflow.len - 2) == null);
         const before = try arena.allocator().dupe(u8, editor.text());
-        // Every fault reaches the field as the person's keys, through the drawn view.
         switch (fault) {
             .unbound => try testingSend(&page, &ctx, "\x1bx", 90, 28),
             .typed_overflow => try testingSend(&page, &ctx, "xx", 90, 28),
@@ -1692,14 +1683,11 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
             .paste_overflow => try testingSend(&page, &ctx, "\x1b[200~xx\x1b[201~", 90, 28),
         }
         const status = try testingStatusFor(&page, &ctx);
-        // A typed overflow keeps the bytes that fit before refusing, as the editor always has.
         if (fault != .typed_overflow) try std.testing.expectEqualStrings(before, editor.text());
         if (!paste) {
-            // A typed refusal is reported, locks nothing and does not block Connect.
             try std.testing.expectEqual(@as(?core.Field, null), form.refusedField());
             try std.testing.expect(std.mem.indexOf(u8, status, " · text couldn't be entered") != null);
             try std.testing.expect(std.mem.indexOf(u8, status, "Paste refused") == null);
-            // The person deletes what overflowed, so the field's own validation is not the thing under test.
             const extra = editor.text().len - before.len;
             const deletes = try arena.allocator().alloc(u8, extra);
             @memset(deletes, 0x7f);
@@ -1708,7 +1696,6 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
             if (fault == .typed_overflow) try std.testing.expect(editor.set(valid, valid.len) == null);
             try std.testing.expect(try page.freeze(.key, .connect));
         } else {
-            // The Status row wraps, so match the field-naming prefix; the full sentence is in pasteStatus.
             const message = try std.fmt.allocPrint(arena.allocator(), "Paste refused in {s}.", .{label});
             try std.testing.expect(std.mem.indexOf(u8, status, message) != null);
             try testingClickConnect(&page, &ctx);
@@ -1725,7 +1712,6 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
                     editor.setCursor(0);
                     try testingSend(&page, &ctx, "\x7f", 90, 28);
                 },
-                // A caret move is not an acknowledgement: the lock and its Status stay.
                 .arrow => try testingSend(&page, &ctx, "\x1b[D", 90, 28),
             }
             const after = try testingStatusFor(&page, &ctx);
@@ -1735,7 +1721,6 @@ test "SUI-63 Sign-in paste refusals block Connect until acknowledged in their fi
                 try testingClickConnect(&page, &ctx);
                 try std.testing.expect(page.task.thread == null and page.frozen == null);
             } else {
-                // The acknowledgement clears the lock and the stale transient, so Connect proceeds.
                 try std.testing.expect(editor.rejected == null);
                 try std.testing.expect(std.mem.indexOf(u8, after, "Paste refused") == null);
                 try std.testing.expect(std.mem.indexOf(u8, after, "couldn't be entered") == null);
@@ -1768,7 +1753,6 @@ test "SUI-63 Sign-in cross-field paste refusals name the locked field and only E
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
 
-    // Paste refused in Key, then Tab and type in Model: Status still names Key and Connect stays blocked.
     errdefer std.debug.print("cross-field block 1\n", .{});
     {
         var page: Self = .{ .state = .{ .page = .api, .focus = .key } };
@@ -1790,7 +1774,6 @@ test "SUI-63 Sign-in cross-field paste refusals name the locked field and only E
         try std.testing.expectEqual(core.Control.key, page.state.focus);
     }
 
-    // Paste refused in Key and in Model: acknowledging Key leaves Status naming Model.
     errdefer std.debug.print("cross-field block 2\n", .{});
     {
         var page: Self = .{ .state = .{ .page = .api, .focus = .key } };
@@ -1808,7 +1791,6 @@ test "SUI-63 Sign-in cross-field paste refusals name the locked field and only E
         try std.testing.expect(form.key.rejected == null and form.model.rejected != null);
         const status = try testingStatusFor(&page, &ctx);
         try std.testing.expect(std.mem.indexOf(u8, status, "Paste refused in Model ID.") != null);
-        // The blocked Connect moves focus to the refused Model field, so Enter there acknowledges it.
         try std.testing.expect(!try page.freeze(.key, .connect));
         try std.testing.expectEqual(core.Control.model, page.state.focus);
         try testingSend(&page, &ctx, "\r", 90, 28);
@@ -1817,7 +1799,6 @@ test "SUI-63 Sign-in cross-field paste refusals name the locked field and only E
         try std.testing.expect(try page.freeze(.key, .connect));
     }
 
-    // A second paste into an already locked field is ignored and keeps the lock.
     errdefer std.debug.print("cross-field block 3\n", .{});
     {
         var page: Self = .{ .state = .{ .page = .api, .focus = .key } };
@@ -2829,8 +2810,6 @@ test "Sign-in every guided page and focused control stays bounded and masked ove
 }
 
 test "Sign-in lays every cell of its dialog on its own ground on every page, focus and size" {
-    // The dialog is a raised surface above a dimmed screen; one cell left on the terminal's
-    // ground (a rule, a title, a hovered row, a stitch) would be a hole in the card.
     var page: Self = .{};
     defer page.closeForm();
     const form = try page.ensureForm();
@@ -2852,7 +2831,6 @@ test "Sign-in lays every cell of its dialog on its own ground on every page, foc
                 var screen = try vaxis.Screen.init(a, .{ .cols = size.width, .rows = size.height, .x_pixel = 0, .y_pixel = 0 });
                 const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = size.width, .height = size.height, .screen = &screen };
                 try drawn.render(window, page.widget());
-                // Framed, the dialog is the card's rectangle; unframed, it is the whole screen.
                 const framed = drawn.buffer.len == 0;
                 const laid = drawn.children[drawn.children.len - 1];
                 const left: usize = if (framed) @intCast(laid.origin.col) else 0;
@@ -2872,7 +2850,6 @@ test "Sign-in draws its card in the app's current skin and depth, as the scrim b
     var caps: @import("overview_view.zig").Caps = .{};
     var page: Self = .{ .caps = &caps };
     for ([_]?@import("overview_view.zig").Rgb{ null, .{ 0xf4, 0xef, 0xe2 } }) |background| for ([_]@import("overview_view.zig").Caps.Depth{ .direct, .indexed }) |depth| {
-        // The app learns its skin after Sign-in exists; the card follows without being told.
         caps.background = background;
         caps.depth = depth;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

@@ -148,8 +148,6 @@ pub fn latest(self: *Self) !void {
     } else self.view = .feed;
 }
 
-/// Shows the file's start until `document` is full, and says whether the whole file fits.
-/// The document, not the file's byte size, answers: control codes take bytes but no text, so a file over the capacity can still fit.
 fn load(self: *Self, document: *Document, io: std.Io, file: std.Io.File) !bool {
     const length = (try file.stat(io)).size;
     document.clear();

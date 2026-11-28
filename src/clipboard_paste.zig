@@ -36,7 +36,6 @@ pub const Request = struct {
     buffer: [288]u8 = undefined,
     len: usize = 0,
 
-    /// The complete OSC, borrowed from this value.
     pub fn bytes(self: *const Request) []const u8 {
         return self.buffer[0..self.len];
     }
@@ -46,7 +45,6 @@ pub const Failure = enum { invalid, unavailable, timed_out, text_too_long, image
 
 pub const Effect = union(enum) {
     read: Request,
-    /// The caller owns text and image bytes through the receive allocator.
     text: struct { epoch: u64, bytes: []u8 },
     image: struct { epoch: u64, bytes: []u8, mime: Mime },
     local_image: u64,
@@ -121,8 +119,6 @@ pub const Transaction = struct {
             return .{ .failure = .{ .epoch = self.epoch, .reason = reason } };
         }
 
-        /// A password on an untagged OK identifies another unsolicited offer.
-        /// Untagged traffic without a password has to pass the read's own checks.
         fn ignoreOffer(self: *Read, frame: Frame) bool {
             if (self.ignoring_offer) {
                 if (frame.status == .DONE) self.ignoring_offer = false;
@@ -154,12 +150,10 @@ pub const Transaction = struct {
         }
     };
 
-    /// True while awaiting another frame, including after abort.
     pub fn pending(self: *const Transaction) bool {
         return self.phase != .idle;
     }
 
-    /// Drop buffered content and consume the rest of the announced burst.
     pub fn abort(self: *Transaction, allocator: std.mem.Allocator) void {
         switch (self.phase) {
             .idle => {},
@@ -168,8 +162,6 @@ pub const Transaction = struct {
         }
     }
 
-    /// Release all storage when the terminal stream ends or times out.
-    /// Retain the request sequence so a late tagged reply stays stale.
     pub fn deinit(self: *Transaction, allocator: std.mem.Allocator) void {
         self.abort(allocator);
         self.phase = .idle;
@@ -199,8 +191,6 @@ pub const Transaction = struct {
         };
     }
 
-    /// Consume one OSC payload after `5522;`, with the terminator stripped.
-    /// The epoch belongs to the target at the offer's opening OK.
     pub fn receive(self: *Transaction, allocator: std.mem.Allocator, payload: []const u8, epoch: u64) ?Effect {
         const frame = Frame.parse(payload);
         if (!frame.is_read) return null;

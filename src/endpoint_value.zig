@@ -3,7 +3,6 @@ const url = @import("url");
 
 pub const max_endpoint_bytes = url.max_url_bytes;
 
-/// The ChatGPT sign-in issuer: the token URL of every sign-in this Host serves starts with it.
 pub const sign_in_issuer = "https://auth.openai.com";
 
 pub fn validateEndpoint(endpoint: []const u8) !void {
@@ -39,15 +38,11 @@ pub fn validateKeyEndpoint(target: []const u8, ca_file: ?[]const u8, fixture: bo
     } else if (!std.mem.startsWith(u8, target, "https://")) return error.InsecureKeyEndpoint;
 }
 
-/// The rule every URL a connection names meets (its base, its sign-in
-/// URLs): an https endpoint, or loopback HTTP for a fixture, never a key's
-/// plain HTTP. Callers add their own query and path rules.
 pub fn validateEndpointUrl(target: []const u8) !void {
     try validateEndpoint(target);
     try validateKeyEndpoint(target, null, false);
 }
 
-/// The endpoint at `path` under `base`, validated as a key endpoint.
 pub fn endpointUnder(allocator: std.mem.Allocator, base: []const u8, path: []const u8) ![]const u8 {
     const uri = std.Uri.parse(base) catch return error.InvalidBaseUrl;
     if (uri.host == null or uri.host.?.isEmpty() or uri.query != null) return error.InvalidBaseUrl;

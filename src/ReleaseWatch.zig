@@ -1,7 +1,3 @@
-//! The newest release this TUI knows of. It reads at its first poll and then
-//! again once a 50 to 70 minute gap has passed, and it feeds only the update
-//! offer. An Upgrade run never reads it: a run checks the release itself.
-//! `release_schedule` decides when to read and what to offer; this shell runs the reads.
 const std = @import("std");
 const upgrade = @import("upgrade.zig");
 const release = @import("release_candidate.zig");
@@ -18,13 +14,10 @@ download: upgrade.Download = .{},
 version: ?release.Version = null,
 schedule: release_schedule.Schedule = .{},
 
-/// Collects a finished read, then starts the next one when it is due. Returns
-/// the offer the caller should show.
 pub fn poll(self: *Self, init: std.process.Init, now_ms: u64) ?upgrade_status.Version {
     return self.pollWith(init, now_ms, work, gapMs);
 }
 
-/// Cancels and joins a read in flight; afterwards `poll` never starts another.
 pub fn settle(self: *Self) void {
     if (self.task.thread != null) {
         self.task.cancel();

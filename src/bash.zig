@@ -207,9 +207,6 @@ const OwnedFile = struct {
         self.file = null;
     }
 
-    /// A capture is sealed when the file holds every byte charged to it. Scratch
-    /// never outlives the Host, so sealing checks length and never syncs: a sync
-    /// adds no durability and stalls every agent on the execution loop.
     fn sealed(self: *const OwnedFile, io: std.Io) bool {
         const length = self.file.?.length(io) catch return false;
         return length == self.charged;
@@ -530,8 +527,6 @@ pub const Execution = struct {
         };
     }
 
-    /// Build the shared result from the two finished capture files. Adoption
-    /// transfers an already charged file only after its excerpt was cut.
     pub fn writeResult(self: *Execution, scratch: Scratch, queue: *output_retention.Queue, result: anytype) !store.ActionResolutionCode {
         const code = self.resultCode(scratch);
         var header_buffer: [4096]u8 = undefined;
@@ -700,8 +695,6 @@ pub const Execution = struct {
             },
         };
         self.sendSignal(self.lifecycle.observeLeader(term, now));
-        // Only a live observation has a real group behind it. A probe that
-        // cannot list the group keeps the grace.
         if (source == .live and self.lifecycle.awaitsGroup() and rui_bash_group_holds_only(self.pgid, self.leader.?) == 1) {
             self.sendSignal(self.lifecycle.groupHoldsOnlyLeader());
         }
@@ -784,8 +777,6 @@ const TestOutcome = struct {
 };
 
 fn testOutcome(execution: *Execution, scratch: Scratch, queue: *output_retention.Queue, out: *TestOutcome, comptime Results: type) !void {
-    // Exercise the unavailable-retention path without transferring either
-    // capture; Bash's real profile always offers retention.
     var no_entries: [0]output_retention.Entry = .{};
     var unavailable = output_retention.Queue.initialize(scratch.io, scratch.path, queue.budget, &no_entries);
     const results: Results = .{ .io = scratch.io, .allocator = std.testing.allocator, .retention = &unavailable };

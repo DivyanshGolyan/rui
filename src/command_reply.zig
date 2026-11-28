@@ -23,7 +23,6 @@ pub const AcceptedConfiguration = struct {
     replayed: bool,
     revision: u64 = 0,
     created: bool = false,
-    /// Borrowed from caller-supplied receipt storage; valid for its lifetime.
     configuration: ?*const CreationConfiguration = null,
     skills: ?mutation_answer.SkillsReloadStatus = null,
     session: Bounded(session_id.max_reference_bytes) = .{},
@@ -33,7 +32,6 @@ pub const RejectedConfiguration = struct {
     replayed: bool,
     code: configuration_admission.Rejection,
     message: ?@import("tool_record.zig").HostToolSet.MissingTool = null,
-    /// Set exactly when `code` is `missing_settings`.
     missing: ?@import("required_settings.zig").Missing = null,
 };
 
@@ -47,7 +45,6 @@ pub const ConfigureReply = union(enum) {
 pub const AcceptedMessage = struct {
     replayed: bool,
     admission_id: u64,
-    /// Borrowed from caller-supplied receipt storage; valid for its lifetime.
     configuration: ?*const CreationConfiguration = null,
     content: content_value.Value,
     session: Bounded(session_id.max_reference_bytes),
@@ -58,7 +55,6 @@ pub const RejectedMessage = struct {
     replayed: bool,
     code: message_admission.Rejection,
     message: ?@import("tool_record.zig").HostToolSet.MissingTool = null,
-    /// Set exactly when `code` is `missing_settings`.
     missing: ?@import("required_settings.zig").Missing = null,
     content: ContentReference,
 };
@@ -215,9 +211,6 @@ pub const Observed = union(enum) {
 
 const wire_field = @import("wire_field.zig");
 
-/// Decodes a protocol shape into closed structs whose strings own their bytes.
-/// The universe supplies field ownership at each object path; unrelated unknown
-/// fields retain the command reply readers' forward-compatible skip behavior.
 pub fn Decoder(comptime shape: anytype, comptime universe: anytype) type {
     return DecoderWithJson(shape, universe, struct {
         pub fn Type(comptime T: type) type {
@@ -226,15 +219,10 @@ pub fn Decoder(comptime shape: anytype, comptime universe: anytype) type {
     });
 }
 
-/// JsonTypes.Type(T) binds protocol writer-only JSON holes to existing readers.
-/// Decimal and hexadecimal fields retain wire text for consumer validation.
 pub fn DecoderWithJson(comptime shape: anytype, comptime universe: anytype, comptime JsonTypes: type) type {
     return DecoderWithPolicy(shape, universe, JsonTypes, struct {});
 }
 
-/// Policy preserves consumer-specific legacy behavior without duplicating shapes.
-/// Optional hooks: ignored(path), Override(path), deferMissing(path),
-/// foreign(path, name), and mergeDeferred(current, next).
 pub fn DecoderWithPolicy(comptime shape: anytype, comptime universe: anytype, comptime JsonTypes: type, comptime Policy: type) type {
     const tree = comptime shapeTree(shape);
     return struct {
@@ -246,7 +234,6 @@ pub fn DecoderWithPolicy(comptime shape: anytype, comptime universe: anytype, co
             deferred_error: ?anyerror,
             present: [tree.count]bool,
 
-            /// Missing fields remain undefined. Check a path before reading it.
             pub fn has(self: *const @This(), comptime path: []const u8) bool {
                 inline for (tree.nodes[0..tree.count], 0..) |node, index| {
                     if (comptime std.mem.eql(u8, node.path, path)) return self.present[index];
@@ -262,8 +249,6 @@ pub fn DecoderWithPolicy(comptime shape: anytype, comptime universe: anytype, co
             return parsed.value;
         }
 
-        /// Uses the same parser while leaving missing-member decisions to the
-        /// consumer, so binding diagnostics can precede missing payload facts.
         pub fn parsePartial(allocator: std.mem.Allocator, body: []const u8) !Partial {
             var result: Partial = undefined;
             result.present = @splat(false);
@@ -414,8 +399,6 @@ fn ShapeTree(comptime capacity: usize) type {
 
 fn shapeNodeCapacity(comptime text: []const u8) usize {
     @setEvalBranchQuota(100_000);
-    // There is one root, and each child consumes its own member colon.
-    // Colons inside strings can only increase this bound.
     return 1 + std.mem.countScalar(u8, text, ':');
 }
 
@@ -526,8 +509,6 @@ fn parseForeign(comptime universe: anytype, comptime path: []const u8, comptime 
         const tree = comptime shapeTree(shape);
         inline for (tree.nodes[0..tree.count], 0..) |node, index| {
             if (comptime std.mem.eql(u8, node.path, path)) {
-                // Foreign syntax follows the same missing-field policy, using
-                // its own tree without selected-shape presence indices.
                 var state: ParseState = .{ .allow_missing = true };
                 _ = try parseNode(tree, index, universe, JsonTypes, Policy, &state, allocator, source, options);
                 if (state.deferred_error) |err| return err;
@@ -601,9 +582,6 @@ fn parseNode(comptime tree: anytype, comptime index: usize, comptime universe: a
                         seen_foreign[i] = true;
                         if (comptime @hasDecl(Policy, "foreign")) {
                             Policy.foreign(node.path, name) catch |err| {
-                                // A consumer may distinguish a valid foreign binding
-                                // from invalid syntax. Its type still comes from the
-                                // universe, rather than a second binding declaration.
                                 if (err == error.UnknownField or err == error.InvalidResponse) return err;
                                 try parseForeign(universe, node.path ++ "." ++ field, JsonTypes, Policy, allocator, source, options);
                                 recordDeferred(Policy, state, err);

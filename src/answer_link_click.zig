@@ -1,7 +1,5 @@
 const std = @import("std");
 
-/// Recognizes one unmodified click on the same semantic target in the same view.
-/// The caller supplies freshness values that identify the drawn content and view.
 pub fn Click(comptime Target: type, comptime Cell: type, comptime Freshness: type) type {
     return struct {
         const Self = @This();
@@ -42,7 +40,6 @@ test "SUI-116 link click transitions require one plain fresh matching press and 
     const Core = Click(u8, u8, u8);
     const Hit = Core.Hit;
     const hits = [_]?Hit{ null, .{ .target = 0, .freshness = 0 }, .{ .target = 0, .freshness = 1 }, .{ .target = 1, .freshness = 0 }, .{ .target = 1, .freshness = 1 } };
-    // Cross all press and release values, including replacing an earlier press.
     for ([_]bool{ false, true }) |press_plain| for ([_]u8{ 0, 1 }) |press_cell| for (hits) |press_hit| {
         for ([_]bool{ false, true }) |release_plain| for ([_]u8{ 0, 1 }) |release_cell| for (hits) |release_hit| {
             var core: Core = .{};
@@ -55,7 +52,6 @@ test "SUI-116 link click transitions require one plain fresh matching press and 
         };
     };
 
-    // Every sequence of four events over the finite representative domain.
     const Event = enum { press_a, press_b, modified_press, empty_press, drag, cancel, release_a, release_b, modified_release, empty_release };
     const events = std.enums.values(Event);
     const count = events.len * events.len * events.len * events.len;

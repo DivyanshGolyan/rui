@@ -62,15 +62,11 @@ pub fn begin(self: *InputCapture, kind: Incoming, length: u64) !void {
     self.pending = .{ .offset = self.length, .length = length, .kind = validator };
 }
 
-/// Begin a streamed text part whose length is not known until EOF. It uses
-/// the same bounded spool and UTF-8 validation as a known-length part.
 pub fn beginUnknownText(self: *InputCapture) !void {
     try self.begin(.text, content_string.max_bytes);
     self.pending.?.unknown_length = true;
 }
 
-/// Begin an image whose decoded length is known only after the wire string.
-/// The caller must validate its declared format with endImage before sealing.
 pub fn beginUnknownImage(self: *InputCapture) !void {
     const available = self.limits.max_bytes -| self.raw_image_bytes;
     try self.begin(.{ .image = .{} }, @min(available, content_string.max_bytes));
@@ -113,7 +109,6 @@ pub fn end(self: *InputCapture) !void {
     return self.finishPart(null);
 }
 
-/// Validate a wire-declared MIME after the image data and metadata arrive.
 pub fn endImage(self: *InputCapture, assertion: media.Format) !void {
     errdefer self.state = .failed;
     const pending = self.pending orelse return error.NoInputPart;

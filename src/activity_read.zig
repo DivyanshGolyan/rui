@@ -9,9 +9,6 @@ pub const Kind = enum { admission, user, assistant, call, tool_result, hosted_ca
 
 pub const Role = enum { conversation, detail };
 
-/// Whether the conversation feed asks for a kind. `conversation` kinds are requested by a conversation reader
-/// (`admission` for queue state, some rows for peers or an Action, a finished Turn's ending, draw nothing: a
-/// surface decides what to draw); `detail` kinds are stored and served but only an `.all` read fetches them.
 pub fn roleOf(kind: Kind) Role {
     return switch (kind) {
         .admission, .user, .assistant, .tool_result, .hosted_call, .turn_ended, .stop, .received, .session_changed => .conversation,
@@ -19,7 +16,6 @@ pub fn roleOf(kind: Kind) Role {
     };
 }
 
-/// The kinds a conversation feed asks for; the single owner of that set.
 pub const conversation: ActivityPage.Kinds = blk: {
     var set = ActivityPage.Kinds.empty;
     for (std.enums.values(Kind)) |kind| {
@@ -29,7 +25,6 @@ pub const conversation: ActivityPage.Kinds = blk: {
 };
 
 test "SUI-180 a conversation asks the feed for exactly the kinds whose role is conversation" {
-    // The literal is a deliberate pin of what the conversation requested before the table existed: reclassifying a kind edits both.
     const listed = ActivityPage.Kinds.initMany(&.{ .admission, .received, .user, .assistant, .tool_result, .hosted_call, .turn_ended, .stop, .session_changed });
     try std.testing.expect(conversation.eql(listed));
     for (std.enums.values(Kind)) |kind| {
@@ -85,7 +80,6 @@ pub const ReadActivityContent = struct {
     session: Bounded(session_id.max_reference_bytes) = .{},
     position: u64 = 0,
     ordinal: u64 = 0,
-    /// Which exact text of the row to open. A hosted call holds several (its targets, then its pattern); every other row has one, field 0.
     field: u8 = 0,
 };
 
@@ -133,7 +127,7 @@ pub const ProposalMetadata = struct {
     call_ordinal: u64,
     action: ?u64,
     rejection: ?tool_proposal.Rejection,
-    fields: [3]ProposalFieldReference, // ProposalField order.
+    fields: [3]ProposalFieldReference,
     description: ?CallText.Description = null,
     tool: ?CallText.Tool = null,
     server: ?CallText.Server = null,

@@ -1,7 +1,3 @@
-//! Owns when a draining pause ends (`rui host pause --drain`): how a stop
-//! request combines with one already in force, when one execution pass counts
-//! as quiet, and how the outcome is spelled in the Host's stop record.
-//! Values in, decisions out: callers read the clock and act on the result.
 const std = @import("std");
 
 pub const default_seconds: u32 = 300;
@@ -9,17 +5,12 @@ pub const max_seconds: u32 = 86_400;
 
 const ns_per_s: u64 = 1_000_000_000;
 
-/// Quiet must hold this long before a drain counts as finished: one retry
-/// maintenance pass, so a decision committed between passes is admitted
-/// before the Host stops.
 pub const settle_ns: u64 = ns_per_s;
 
-/// How soon a stop request wants the Host to stop. Built only by `seconds`.
 pub const Bound = union(enum) {
     immediate,
     within_ns: u64,
 
-    /// null asks for a plain stop; 1..max_seconds asks for a drain.
     pub fn seconds(value: ?u32) error{InvalidDrainSeconds}!Bound {
         const given = value orelse return .immediate;
         if (given == 0 or given > max_seconds) return error.InvalidDrainSeconds;
@@ -27,26 +18,16 @@ pub const Bound = union(enum) {
     }
 };
 
-/// The Host's phase, as a stop request sees it. `ending` means execution is
-/// already ending; `stopping` means a stop was already asked.
 pub const PhaseView = enum { open, fenced, ending, stopping };
 
-/// What a stop request does, given the deadline already in force.
 pub const Ask = union(enum) {
-    /// Stop at once through the existing stopping path.
     stop_now,
-    /// Hold new Turns until `until_ns` (awake clock) at the latest.
-    /// `changed` is false when a repeat left the deadline as it was.
     drain: struct { until_ns: u64, changed: bool },
-    /// A stop was already asked; nothing to do.
     already_stopping,
 };
 
-/// Merge a stop request into the deadline in force. A repeat can only bring
-/// the stop earlier, so retrying a lost reply never postpones it.
 pub fn ask(phase: PhaseView, current_until_ns: ?u64, bound: Bound, now_ns: u64) Ask {
     if (phase == .stopping) return .already_stopping;
-    // Execution already ending has nothing left to drain.
     if (phase == .ending) return .stop_now;
     const within = switch (bound) {
         .immediate => return .stop_now,
@@ -57,44 +38,30 @@ pub fn ask(phase: PhaseView, current_until_ns: ?u64, bound: Bound, now_ns: u64) 
     return .{ .drain = .{ .until_ns = requested, .changed = true } };
 }
 
-/// When the next model retry of an open Turn falls due, as one pass knows it.
 pub const RetryOutlook = union(enum) {
     none,
-    /// Retries exist but this pass has not read when they fall due.
     unknown,
     in_ns: u64,
 };
 
-/// Facts from one completed execution pass.
 pub const Pass = struct {
     now_ns: u64,
-    /// Nothing progressed and no model call, Bash command, MCP call or image
-    /// read holds execution; an idle pooled connection does not count.
     idle: bool,
-    /// Effects in custody still running or about to launch, background
-    /// Actions included; retained cleanup is not counted.
     running: usize,
     retry: RetryOutlook,
 };
 
-/// How a drain ended. `superseded` means a plain stop came first.
 pub const Outcome = enum { finished, deadline, superseded };
 
 pub const Decision = union(enum) {
-    /// Keep serving; decide again within this many nanoseconds.
     wait_at_most_ns: u64,
     stop: Outcome,
 };
 
-/// The execution owner's view of one drain. It lives on that owner's stack.
 pub const Watch = struct {
     until_ns: u64,
     quiet_since_ns: ?u64 = null,
 
-    /// Running work is work the Host can advance by itself: a busy pass,
-    /// running custody, or a retry due before the deadline. Work waiting on a
-    /// person, on a held new Turn or on a clock past the deadline is parked,
-    /// so it never holds a drain open.
     pub fn observe(self: *Watch, pass: Pass) Decision {
         if (pass.now_ns >= self.until_ns) return .{ .stop = .deadline };
         const left = self.until_ns - pass.now_ns;
@@ -115,19 +82,14 @@ pub const Watch = struct {
     }
 };
 
-/// What the Host's stop record says. A plain stop writes an empty record, as
-/// every earlier Host did; a drain writes its state and then its outcome.
 pub const Record = enum {
     asked,
     draining,
     finished,
     deadline,
     superseded,
-    /// No record: the last Host stopped without being asked, or none ran.
     absent,
-    /// A record that could not be read, or is not a plain file.
     unreadable,
-    /// A record this version does not know, such as a newer Host's word.
     unknown,
 
     pub fn text(self: Record) []const u8 {
@@ -145,7 +107,6 @@ pub const Record = enum {
         };
     }
 
-    /// Reads a record file's content; null means no record file.
     pub fn parse(bytes: ?[]const u8) Record {
         const content = bytes orelse return .absent;
         if (content.len == 0) return .asked;
@@ -155,8 +116,6 @@ pub const Record = enum {
         return .unknown;
     }
 
-    /// Whether the last Host was asked to stop. Any record present counts as
-    /// asked, a drain still recorded as draining included: someone asked.
     pub fn wasAsked(self: Record) ?bool {
         return switch (self) {
             .absent => false,
@@ -165,8 +124,6 @@ pub const Record = enum {
         };
     }
 
-    /// The `drain` member a draining pause reports. A plain stop that came
-    /// first is `superseded`; a record still draining or gone is unconfirmed.
     pub fn reported(self: Record) []const u8 {
         return switch (self) {
             .finished, .deadline, .superseded => @tagName(self),
@@ -202,7 +159,6 @@ test "a stop request only ever brings the stop earlier, a stopping Host ignores 
         const wanted = at +| bound.within_ns;
         const until = if (current) |c| @min(c, wanted) else wanted;
         try std.testing.expectEqual(Ask{ .drain = .{ .until_ns = until, .changed = current == null or until != current.? } }, got);
-        // Asking again with what is now in force changes nothing.
         try std.testing.expectEqual(Ask{ .drain = .{ .until_ns = until, .changed = false } }, ask(phase, until, bound, at));
     };
 }
@@ -271,7 +227,6 @@ test "the stop record round-trips every outcome and reads older and unknown reco
         try std.testing.expectEqual(Record.unknown, Record.parse(bytes));
     }
     for ([_]Record{ .absent, .unreadable, .unknown }) |unconfirmed| try std.testing.expectEqualStrings("unconfirmed", unconfirmed.reported());
-    // Every record present reads as an asked stop; only no record is unasked.
     for (std.enums.values(Record)) |record| try std.testing.expectEqual(@as(?bool, switch (record) {
         .absent => false,
         .unreadable => null,

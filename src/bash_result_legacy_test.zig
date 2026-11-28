@@ -1,5 +1,3 @@
-// Test-only copy of the base Bash formatter's seekable excerpt implementation.
-// Kept independent of excerpt.zig to compare the complete composed result.
 const std = @import("std");
 
 const Utf8Unit = struct {
@@ -204,7 +202,6 @@ test "seekable cutter matches Bash formatResult stream pairs" {
                         2 => if (j % 7 == 0) 0xff else if (j % 101 == 0) '\n' else 'z',
                         else => ("é🙂\xff\nabc")[j % "é🙂\xff\nabc".len],
                     };
-                    // Different data per stream is already stored in the samples.
                     try file.writePositionalAll(std.testing.io, source[0..@intCast(length)], 0);
                     excerpts[i] = try readExcerpt(file, std.testing.io, length, takes[i], samples[offset..][0 .. takes[i] + 7]);
                     offset += takes[i] + 7;

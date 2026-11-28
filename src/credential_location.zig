@@ -28,27 +28,19 @@ pub fn default(environ: *const std.process.Environ.Map, comptime provider: Provi
     return std.fmt.bufPrint(buffer, "{s}/.config/rui/" ++ @tagName(provider) ++ extension, .{home}) catch error.InvalidCredentialPath;
 }
 
-/// The file a connection's saved key lives in: `RUI_<NAME>_KEY_FILE` when set and absolute,
-/// else `HOME/.config/rui/<name>.key`. The name is a connection name: lowercase letters,
-/// digits and '-', so its variable spells with '_' in place of '-'.
 pub fn connectionKeyFile(environ: *const std.process.Environ.Map, name: []const u8, buffer: []u8) Error![]const u8 {
     return connectionFile(environ, name, .key, buffer);
 }
 
-/// The file a sign-in connection's credential record lives in: `RUI_<NAME>_CREDENTIAL_FILE` when set and
-/// absolute, else `HOME/.config/rui/<name>.json`. One record per name, so signing out one connection
-/// never reaches another. The built-in sign-ins `codex` and `chatgpt` resolve to their own files through `default`.
 pub fn connectionCredentialFile(environ: *const std.process.Environ.Map, name: []const u8, buffer: []u8) Error![]const u8 {
     return connectionFile(environ, name, .sign_in, buffer);
 }
 
-/// A sign-in record's owner: a built-in provider, or a named connection that has its own file.
 pub const Record = union(enum) {
     provider: Provider,
     connection: []const u8,
 };
 
-/// Where a sign-in record is saved: a provider's default file, or a connection's own.
 pub fn recordFile(environ: *const std.process.Environ.Map, record: Record, buffer: []u8) Error![]const u8 {
     return switch (record) {
         .provider => |provider| switch (provider) {
@@ -58,7 +50,6 @@ pub fn recordFile(environ: *const std.process.Environ.Map, record: Record, buffe
     };
 }
 
-/// Whether the environment names the record's file, so the default directory under HOME is not its home.
 pub fn recordFileNamed(environ: *const std.process.Environ.Map, record: Record) bool {
     switch (record) {
         .provider => |provider| switch (provider) {

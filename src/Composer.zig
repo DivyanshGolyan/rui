@@ -14,7 +14,6 @@ style: vaxis.Style = .{},
 quiet: vaxis.Style = .{ .dim = true },
 caps: view.Caps = .{},
 command_style: vaxis.Style = .{},
-/// The exact-match row's source word, derived by the completion owner.
 known_word: ?commands.Span = null,
 placeholder: []const u8 = "",
 image_attached: bool = false,
@@ -61,8 +60,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const command = if (self.known_word) |span| self.editor.text()[span.start..][0..span.len] else null;
     for (0..text.size.height) |row| for (0..text.size.width) |col| {
         var cell = text.readCell(col, row);
-        // TextArea lends grapheme slices from the draft. Style those bytes,
-        // not coordinates: it alone owns wrapping, widths and the viewport.
         if (command) |word| {
             const glyph = cell.char.grapheme;
             const start = @intFromPtr(word.ptr);
@@ -326,8 +323,6 @@ test "Composer colours the list owner's exact word without taking TextArea's lay
                 defer arena.deinit();
                 const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 5 }, .cell_size = .{} };
                 const surface = try composer.widget().draw(ctx);
-                // TextArea's borrowed argument glyphs, tab stand-ins and blank
-                // cells stay plain; only the exact source word takes the ink.
                 for (1..surface.size.height - 1) |row| for (3..width) |col| {
                     const cell = surface.readCell(@intCast(col), @intCast(row));
                     const at = @intFromPtr(cell.char.grapheme.ptr);
