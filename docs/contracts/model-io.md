@@ -235,7 +235,7 @@ Each Attempt owns its stream, sealed request file and capture; a connection, TLS
   Writes are synchronous, so a stalled disk pauses every stream until it returns: the accepted trade for no writer thread and no queued capture bytes.
 - When a stream finishes the owner seals the capture in the same turn and settles from the sealed bytes; a control cancels it and releases custody in the same turn.
 
-The [adapter-view experiments](../../research/README.md#provider-wire-contract) support this shape, not production qualification.
+The [provider-wire probe](../../research/README.md#provider-wire-contract) supports this shape, not production qualification.
 
 ##### History memo
 
