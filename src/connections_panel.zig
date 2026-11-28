@@ -1,7 +1,6 @@
-//! The Connections reference in app settings: a block per served connection, its name with the sign-in it uses on the right, the age of
-//! the usage the Host last saw it report, and each window drawn as a bar. It is read-only text over host_info's facts, so nothing here reaches the Host.
-//! A usage window is named by its length in minutes, never by its slot, because which slot carries which window is the provider's choice.
-//! Every row is its own short fact so the longest one still fits the narrowest dialog (40 columns).
+//! Read-only Connections reference over host_info's facts; nothing here reaches the Host. A window is named by its length
+//! in minutes, never by its slot, because the provider chooses which slot carries which window. Each row is its own short
+//! fact, so the longest one still fits the narrowest dialog.
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -11,7 +10,6 @@ const provider_route = @import("provider_route.zig");
 const Panel = @import("widgets/Panel.zig");
 
 const max_line = 96;
-/// A name row, a status row, two windows of a bar and a reset row each, and a blank row between connections.
 const lines_per_connection = 7;
 const max_lines = connection.max_served * lines_per_connection;
 const bar_cells = 10;
@@ -34,8 +32,6 @@ pub const Rows = struct {
         self.len += 1;
     }
 
-    /// The rows to draw for `facts` at Unix second `now`, in served order, with a blank row between connections.
-    /// `blocks()` gives the rows each connection owns; the blank rows between them belong to none.
     pub fn build(rows: *Rows, facts: []const protocol.ConnectionFact, now: u64, unicode: bool) []const Panel.Field {
         rows.len = 0;
         rows.span_count = @min(facts.len, connection.max_served);
@@ -48,13 +44,12 @@ pub const Rows = struct {
         return rows.fields[0..rows.len];
     }
 
-    /// The rows each connection of the last `build` owns, one block per connection in served order.
     pub fn blocks(rows: *const Rows) []const Panel.Block {
         return rows.spans[0..rows.span_count];
     }
 
     fn addConnection(rows: *Rows, index: usize, fact: protocol.ConnectionFact, now: u64, unicode: bool) void {
-        // The name and the label are copied: `fact` is this call's own copy, and the fields outlive it.
+        // Copied, because the fields outlive this call's fact.
         const name = fact.name.slice();
         @memcpy(rows.names[index][0..name.len], name);
         rows.add(rows.names[index][0..name.len], "", .{});
@@ -96,7 +91,6 @@ fn nameWidth(minutes: u64) usize {
     return out.buffered().len;
 }
 
-/// `weekly  █████░░░░░  47%`: the window's name padded to `name_width`, a ten-cell bar and the percent used; a window at its limit reads `full`.
 fn writeBar(out: *std.Io.Writer, window: protocol.UsageWindow, name_width: usize, unicode: bool) std.Io.Writer.Error!void {
     const start = out.end;
     try writeName(out, window.minutes);
@@ -111,19 +105,17 @@ fn writeBar(out: *std.Io.Writer, window: protocol.UsageWindow, name_width: usize
     }
 }
 
-/// A window's name from its length: the two lengths people know by name, else the length itself.
 fn writeName(out: *std.Io.Writer, minutes: u64) std.Io.Writer.Error!void {
     if (minutes == 10080) return out.writeAll("weekly");
     if (minutes == 300) return out.writeAll("5-hour");
-    // The longest name a row has room for is `1438559-minute`; a longer window is named only by its order of magnitude.
+    // A row has room for names up to `1438559-minute`; a longer window is named only by its order of magnitude.
     if (minutes >= max_named_days * 1440) return out.writeAll("999+ day");
     if (minutes % 1440 == 0) return out.print("{d}-day", .{minutes / 1440});
     if (minutes % 60 == 0) return out.print("{d}-hour", .{minutes / 60});
     return out.print("{d}-minute", .{minutes});
 }
 
-/// The two largest whole units of a span: `3 d 4 h`, `2 h 5 m`, `7 m`; a span under a minute reads `< 1 m` and one of 1000 days or more `over 999 d`,
-/// so the longest span still fits the row of the longest window name in the narrowest dialog.
+/// The two largest whole units of a span: `3 d 4 h`, `2 h 5 m`, `7 m`. Sized so the longest span fits the longest window name's row.
 fn writeSpan(out: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
     const days = seconds / 86400;
     const hours = seconds % 86400 / 3600;
@@ -146,8 +138,6 @@ fn served(name: []const u8, label: []const u8, route: protocol.Route, usage: ?pr
     return .{ .name = connection.Name.parse(name).?, .label = provider_route.Label.parse(label).?, .route = route, .usage = usage };
 }
 
-/// The cells a row of `field` takes in a dialog: a margin, the label, the value after a gap of three when both are set, and the
-/// right slot after a gap of two.
 fn rowCells(field: Panel.Field) usize {
     var width: usize = 1 + cellCount(field.label);
     if (field.label.len > 0 and field.value.len > 0) width += 3;
@@ -211,14 +201,11 @@ test "SUI-183 the Connections blocks cover each connection's rows in served orde
     const served_name = [_][]const u8{ "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "a8", "a9", "b0", "b1", "b2", "b3", "b4", "b5" };
     var facts: [connection.max_served]protocol.ConnectionFact = undefined;
     var rows: Rows = .{};
-    // Zero connections: no rows and no blocks.
     try std.testing.expectEqual(@as(usize, 0), rows.build(facts[0..0], now, true).len);
     try std.testing.expectEqual(@as(usize, 0), rows.blocks().len);
-    // One connection: one block over its name row and status row.
     facts[0] = served("a0", "ChatGPT", .chatgpt_plan, null);
     _ = rows.build(facts[0..1], now, true);
     try std.testing.expectEqualSlices(Panel.Block, &.{.{ .first = 0, .end = 2 }}, rows.blocks());
-    // Many connections, then the full sixteen: each block is its connection's own rows, and the blank rows belong to none.
     for ([_]usize{ 3, connection.max_served }) |count| {
         for (served_name[0..count], 0..) |name, index| facts[index] = served(name, "ChatGPT", .chatgpt_plan, null);
         const shown = rows.build(facts[0..count], now, true);
@@ -235,10 +222,9 @@ test "SUI-183 the Connections blocks cover each connection's rows in served orde
 
 test "SUI-183 every Connections row fits the narrowest dialog for the longest name, label and window" {
     const now: u64 = 1_800_000_000;
-    // The narrowest settings dialog is 40 columns wide (a 46-column terminal); a row is its own text plus a one-column margin.
+    // 40 columns is the narrowest settings dialog (a 46-column terminal).
     const width = 40;
     const worst: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 14 * 1440 + 60, .reset_at = now + 99 * 86400 + 23 * 3600 };
-    // The longest names the minutes domain can produce: the widest named length, the first unnamed one and the largest value.
     const long_minutes: protocol.UsageWindow = .{ .used_percent = 100, .minutes = 999 * 1440 - 1, .reset_at = now + 99 * 86400 + 23 * 3600 };
     const unnamed: protocol.UsageWindow = .{ .used_percent = 0, .minutes = std.math.maxInt(u64), .reset_at = null };
     const facts = [_]protocol.ConnectionFact{
@@ -276,13 +262,10 @@ test "SUI-209 a Connections name is drawn whole and its sign-in label fits what 
                 const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 2 }, .cell_size = .{} };
                 const surface = try list.widget().draw(ctx);
 
-                // The name row is the block's first row: the name starts after the one-cell margin and keeps every byte.
                 for (name, 0..) |byte, index| {
                     const cell = surface.readCell(@intCast(1 + index), 0);
                     try std.testing.expectEqualStrings(&.{byte}, cell.char.grapheme);
                 }
-                // The label ends at the right edge when it fits after the name and two cells; otherwise it starts two cells after
-                // the name and is cut at the edge, so its visible cells are a prefix of the label.
                 const name_end = 1 + name_len;
                 const fits = name_end + 2 + label_len <= width;
                 const right_start: usize = if (fits) width - label_len else name_end + 2;

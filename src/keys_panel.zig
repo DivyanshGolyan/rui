@@ -12,7 +12,7 @@ const fields = blk: {
     break :blk rows;
 };
 
-/// The keys list in the dialog's full palette, so its selection, hover and quiet tints are the dialog's at every depth.
+/// The full dialog palette, so the keys list's selection, hover and quiet tints match the dialog's.
 pub fn panel(caps: view.Caps) Panel.KeyList {
     const look: Dialog.Look = .of(caps);
     return .{

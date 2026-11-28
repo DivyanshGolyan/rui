@@ -873,8 +873,7 @@ test "Panel natural custom choice measures once shrinks and keeps cursor and mou
     };
 }
 
-/// The target of `block` in the viewport from row `offset`: only its visible rows, and zero high when it is scrolled out of view,
-/// so a target's index is its block's index.
+/// Hover targets are indexed by block, so a block scrolled out of view keeps its slot with zero height.
 fn blockRect(block: Block, offset: usize, width: u16, height: usize) Hover.Rect {
     const top = @max(block.first, offset);
     const bottom = @min(block.end, offset + height);
@@ -882,8 +881,7 @@ fn blockRect(block: Block, offset: usize, width: u16, height: usize) Hover.Rect 
     return .{ .row = @intCast(top - offset), .width = width, .height = @intCast(bottom - top) };
 }
 
-/// `base` with the tint's background, and the tint's reverse and underline added to `base`'s: a highlight never removes an
-/// attribute the text already has.
+/// Keeps the text's own reverse and underline: a highlight adds to them and never removes them.
 fn tinted(base: vaxis.Style, tint: ?vaxis.Style) vaxis.Style {
     const colour = tint orelse return base;
     var out = base;
@@ -896,19 +894,15 @@ fn tinted(base: vaxis.Style, tint: ?vaxis.Style) vaxis.Style {
     return out;
 }
 
-/// Consecutive rows the user selects as one, such as a Connections block. Blocks index the fields of a single-column KeyList.
+/// A list with blocks always draws one column, so each block is a run of whole rows.
 pub const Block = key_list_step.Block;
 
 pub const KeyList = struct {
     fields: []const Field = &.{},
     style: Style = .{},
     strong: vaxis.Style = .{ .bold = true },
-    /// Draw one field per row, never in pairs, and start each value right after its own label (at the margin when it has none),
-    /// so a row costs only its own width: for a list whose rows read down the page (the Connections reference).
     single_column: bool = false,
-    /// Non-empty for a list of selectable blocks: Up and Down move the selection (scrolling within a block taller than the viewport
-    /// first), a left press selects the block under the pointer, and the selected block takes the selection tint (a pointed-at one the
-    /// hover tint). Empty for a plain list, which Up and Down scroll. The selection and scroll policy is `key_list_step`'s.
+    /// A block taller than the viewport scrolls within itself before the selection moves on. The policy is in key_list_step.zig.
     blocks: []const Block = &.{},
     selected: usize = 0,
     hover: Hover = .{},
@@ -920,8 +914,7 @@ pub const KeyList = struct {
         return .{ .userdata = self, .eventHandler = KeyList.event, .drawFn = drawReference };
     }
 
-    /// Stores the caller's content for the next draw. The position (scroll, selection) stays with the list, so the caller
-    /// never resets it by rebuilding its content.
+    /// The position (scroll, selection) stays here, so rebuilding the content never resets it.
     pub fn present(self: *KeyList, next: KeyList) void {
         self.fields = next.fields;
         self.style = next.style;
@@ -930,7 +923,6 @@ pub const KeyList = struct {
         self.blocks = next.blocks;
     }
 
-    /// Puts the position back at the top: the first row, and the first block when the list has blocks.
     pub fn rewind(self: *KeyList) void {
         self.row_offset = 0;
         self.selected = 0;
@@ -968,15 +960,13 @@ pub const KeyList = struct {
         return .{ .blocks = self.blocks, .total_rows = self.total_rows, .viewport_height = self.viewport_height };
     }
 
-    /// Stores the position `key_list_step` gives for `event` from the stored position.
     fn apply(self: *KeyList, step: key_list_step.Event) void {
         const at = key_list_step.next(self.shape(), .{ .selected = self.selected, .row_offset = self.row_offset }, step);
         self.selected = at.selected;
         self.row_offset = at.row_offset;
     }
 
-    /// The tint of the row holding field `index`: the selection for the selected block, the hover for a pointed-at one, else none.
-    /// Called after `drawReference` has settled `selected`.
+    /// Runs after `drawReference` has settled `selected`.
     fn tintAt(self: *const KeyList, index: usize, targets: []const Hover.Rect) ?vaxis.Style {
         for (self.blocks, 0..) |block, at| {
             if (index < block.first or index >= block.end) continue;
@@ -1026,7 +1016,7 @@ pub const KeyList = struct {
             const column_width = if (column == 0) left_width else right_width;
             const limit: u16 = if (columns == 1) size.width else @intCast(start + column_width);
             const label: u16 = @intCast(@min(start + margin, limit));
-            // The name keeps its whole width; the quiet right label takes what the name leaves, two cells after it.
+            // The name keeps its whole width; the quiet label takes what the name leaves and is cut at the edge.
             const name_end = paintTo(ctx, surface, field.label, label, row, tinted(self.strong, tint), limit);
             var value_limit = limit;
             if (field.right) |right| {
@@ -1043,7 +1033,6 @@ pub const KeyList = struct {
     }
 };
 
-/// Fields for `count` two-row blocks, each block followed by one blank row except the last; returns the field count.
 fn testBlockFields(fields: []Field, blocks: []Block, count: usize) usize {
     var rows: usize = 0;
     for (0..count) |index| {
