@@ -487,7 +487,7 @@ fn initScreen(self: *Self, screen: *SessionScreen) !void {
 
 fn holdInitialPresentation(raw: *anyopaque, width: u16) bool {
     const self: *Self = @ptrCast(@alignCast(raw));
-    return self.state.initialPresentation(width >= Root.split_at or self.root.session == null) == .holding;
+    return self.state.initialPresentation(width >= Root.split_at or self.root.session == null) == .held;
 }
 
 fn widget(self: *Self) vxfw.Widget {
@@ -3594,7 +3594,7 @@ test "Host line appears once in overview and chat at wide and narrow widths, nev
         var cancellation: client.Cancellation = .{};
         const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
-        rig.overview.state.launch = .done;
+        _ = try view.step(&rig.overview.state, .{ .launch_size = .{ .size = .{ .width = 46, .height = 30 }, .wide = false } });
         const overview = rig.overview;
         overview.hooks.scratch = HostRecovery.scratch;
         try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
@@ -5212,7 +5212,7 @@ test "App overview schedules spinning rows only while Root shows the list" {
     for ([_]bool{ false, true }) |spinning| {
         const rig = try openOverview();
         defer rig.close();
-        rig.overview.state.launch = .done;
+        _ = try view.step(&rig.overview.state, .{ .launch_size = .{ .size = .{ .width = 46, .height = 30 }, .wide = false } });
         const overview = rig.overview;
         overview.caps = .{};
         Seen.now.working = @intFromBool(spinning);
@@ -8278,7 +8278,7 @@ fn sui4Pointer() !void {
     for ([_]u16{ 46, 140 }) |width| {
         const rig = try openListed();
         defer rig.close();
-        rig.overview.state.launch = .done;
+        _ = try view.step(&rig.overview.state, .{ .launch_size = .{ .size = .{ .width = 46, .height = 30 }, .wide = false } });
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
         const row = view.layout(&rig.overview.state).settings.start + 1;
@@ -8299,7 +8299,7 @@ fn sui4Tab() !void {
     for ([_]u16{ 46, 140 }) |width| {
         const rig = try openListed();
         defer rig.close();
-        rig.overview.state.launch = .done;
+        _ = try view.step(&rig.overview.state, .{ .launch_size = .{ .size = .{ .width = 46, .height = 30 }, .wide = false } });
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
         try std.testing.expectEqualSlices(@import("app_input.zig").Target, &.{ .list, .settings_row }, rig.overview.root.focus_frame.slice());
@@ -8815,7 +8815,7 @@ test "wide launch draws late listing after presentation deadline without flashin
             try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") != null);
         }
         try std.testing.expect(try rig.next(try overview.event(.launch_poll)) == null);
-        try std.testing.expect(overview.state.launch == .creating);
+        try std.testing.expect(overview.state.launchPhase() == .creating);
         {
             var pending = try rig.shown(140, 40);
             defer pending.deinit();
@@ -8910,7 +8910,7 @@ test "named launch waits for sign-in before choosing its binding" {
     _ = try rig.settle();
     try rig.overview.appNext(&ctx, try rig.overview.event(.launch_poll));
     try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
-    try std.testing.expectEqual(.waiting, rig.overview.state.launch);
+    try std.testing.expectEqual(.waiting, rig.overview.state.launchPhase());
     try std.testing.expect(rig.overview.state.hidesOverview());
     try std.testing.expectEqual(@as(?view.Default, null), rig.overview.state.default);
     var activation: SignIn.Activation = .{ .binding = .{}, .store = .{} };
@@ -8990,7 +8990,7 @@ test "wide launch creates a focused empty chat and Escape returns to overview" {
         ctx.cmds.deinit(std.testing.allocator);
     }
     try appEvent(overview, &ctx, .tick);
-    try std.testing.expect(overview.state.launch == .creating);
+    try std.testing.expect(overview.state.launchPhase() == .creating);
     var pending = try rig.shown(140, 40);
     defer pending.deinit();
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try pending.text(), "+ New chat"));
@@ -9024,7 +9024,7 @@ test "launch threshold follows split width and explicit resume never starts a ne
         _ = try view.step(&rig.overview.state, .{ .launch_start = if (is_resume) .explicit_session else .defaults });
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        try std.testing.expectEqual(!is_resume and width >= Root.split_at, rig.overview.state.launch == .waiting);
+        try std.testing.expectEqual(!is_resume and width >= Root.split_at, rig.overview.state.launchPhase() == .waiting);
     };
 }
 
@@ -9052,7 +9052,7 @@ test "wide launch refused and unconfirmed creation restore the overview" {
         try rig.overview.appNext(&ctx, try rig.overview.event(.launch_poll));
         try std.testing.expect(rig.overview.state.creating());
         _ = try rig.settle();
-        try std.testing.expectEqual(.done, rig.overview.state.launch);
+        try std.testing.expectEqual(.done, rig.overview.state.launchPhase());
         var refused = try rig.shown(140, 40);
         defer refused.deinit();
         const text = try refused.text();
@@ -9087,7 +9087,7 @@ test "wide launch shows stopped Host recovery and failed listing" {
         try std.testing.expect(std.mem.indexOf(u8, text, "+ New chat") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, if (availability == .stopped) "Host stopped" else "Host unreachable") != null);
         if (availability == .stopped) try std.testing.expect(std.mem.indexOf(u8, text, "start") != null);
-        try std.testing.expectEqual(.done, rig.overview.state.launch);
+        try std.testing.expectEqual(.done, rig.overview.state.launchPhase());
     }
 }
 

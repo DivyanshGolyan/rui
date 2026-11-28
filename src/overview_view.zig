@@ -699,6 +699,113 @@ const Models = struct {
     }
 };
 
+const StartupEvent = union(enum) {
+    /// `free`: no conversation is open and the Overview has not been left, so a bare start may hold the screen back.
+    start: struct { intent: LaunchIntent, free: bool },
+    sized: struct { width: u16, wide: bool },
+    /// What `chooseLaunch` found once a trusted listing was read; `create` says whether the create request is now pending.
+    polled: union(enum) { wait, reopen, create: bool },
+    presentation_start: u64,
+    presentation_tick: struct { now_ms: u64, list_visible: ?bool, host_unavailable: bool },
+    presented,
+    host_lost,
+    /// A listing reply was handled; `listed` and `stale` are the roster walk's state after it.
+    listed: struct { listed: bool, stale: bool },
+    /// Any input, click, open or leave: a wait that fell back to the visible Overview ends.
+    attended,
+    /// A key or click: the launch has nothing left to decide.
+    engaged,
+    created,
+};
+
+/// Startup: the launch decision (size, listing, reopen or create) and the first-frame hold, and the one answer to whether the Overview is hidden.
+/// Every change goes through `apply`.
+const Startup = struct {
+    const Launch = enum { sizing, waiting, creating, done };
+
+    launch: Launch = .done,
+    intent: LaunchIntent = .defaults,
+    presentation: union(enum) { done, holding: u64, released } = .done,
+    /// The hold ended without a chosen launch, so the Overview is shown rather than hidden behind a wait.
+    fell_back: bool = false,
+
+    /// Returns whether the drawn frame must be rebuilt for a decision the generic per-event bump does not cover: a held first frame released, or the launch chose to reopen or create.
+    fn apply(self: *Startup, event: StartupEvent) bool {
+        var release = false;
+        switch (event) {
+            .start => |start| switch (start.intent) {
+                .defaults, .named => if (start.free) {
+                    self.launch = .sizing;
+                    self.intent = start.intent;
+                },
+                .explicit_session, .restoring => {},
+            },
+            .sized => |frame| if (self.launch == .sizing and frame.width != 0) {
+                self.launch = if (frame.wide) .waiting else .done;
+            },
+            .polled => |choice| if (self.launch == .waiting) switch (choice) {
+                .wait => {},
+                .reopen => {
+                    self.launch = .done;
+                    return true;
+                },
+                .create => |pending| {
+                    self.launch = if (pending) .creating else .done;
+                    return true;
+                },
+            },
+            .presentation_start => |now_ms| self.presentation = .{ .holding = now_ms +| 150 },
+            .presented => if (self.presentation == .released) {
+                self.presentation = .done;
+            },
+            .presentation_tick => |frame| if (self.presentation == .holding) {
+                if (frame.now_ms >= self.presentation.holding or frame.host_unavailable or frame.list_visible == false) {
+                    self.fell_back = true;
+                    release = true;
+                }
+            },
+            .host_lost => {
+                self.launch = .done;
+                release = true;
+            },
+            .listed => |walk| {
+                if (!walk.listed and walk.stale and (self.launch == .sizing or self.launch == .waiting)) self.launch = .done;
+                release = walk.listed or walk.stale;
+            },
+            .attended => if (self.fell_back and self.launch == .waiting) {
+                self.launch = .done;
+            },
+            .engaged => self.launch = .done,
+            .created => if (self.launch == .creating) {
+                self.launch = .done;
+            },
+        }
+        if (release and self.presentation == .holding) {
+            self.presentation = .released;
+            return true;
+        }
+        return false;
+    }
+
+    fn waiting(self: *const Startup) bool {
+        return self.launch == .waiting;
+    }
+
+    fn hides(self: *const Startup) bool {
+        return !self.fell_back and (self.launch == .waiting or self.launch == .creating);
+    }
+
+    const Initial = enum { held, released, done };
+
+    fn initial(self: *const Startup, list_visible: bool) Initial {
+        return switch (self.presentation) {
+            .done => .done,
+            .released => .released,
+            .holding => if (list_visible) .held else .done,
+        };
+    }
+};
+
 const WalkEvent = union(enum) {
     /// The clock reached this time.
     due: u64,
@@ -1161,10 +1268,7 @@ pub const State = struct {
 
     size: Size = .{},
     sidebar_rule: ?u16 = null,
-    launch: enum { sizing, waiting, creating, done } = .done,
-    launch_intent: LaunchIntent = .defaults,
-    presentation: union(enum) { done, holding: u64, released } = .done,
-    presentation_fell_back: bool = false,
+    startup: Startup = .{},
 
     host_line: bool = false,
 
@@ -1293,6 +1397,10 @@ pub const State = struct {
         return effect;
     }
 
+    fn started(self: *State, event: StartupEvent) void {
+        if (self.startup.apply(event)) self.presentation_revision +%= 1;
+    }
+
     fn listSoon(self: *State) void {
         _ = self.walked(.soon);
     }
@@ -1349,16 +1457,16 @@ pub const State = struct {
         return if (index < self.nodes.items.len and self.nodes.items[index].included) &self.rows.items[index] else null;
     }
 
-    pub fn initialPresentation(self: *const State, list_visible: bool) enum { holding, released, done } {
-        return switch (self.presentation) {
-            .done => .done,
-            .released => .released,
-            .holding => if (list_visible) .holding else .done,
-        };
+    pub fn initialPresentation(self: *const State, list_visible: bool) Startup.Initial {
+        return self.startup.initial(list_visible);
     }
 
     pub fn hidesOverview(self: *const State) bool {
-        return !self.presentation_fell_back and (self.launch == .waiting or self.launch == .creating);
+        return self.startup.hides();
+    }
+
+    pub fn launchPhase(self: *const State) Startup.Launch {
+        return self.startup.launch;
     }
 
     pub fn creating(self: *const State) bool {
@@ -1774,9 +1882,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
-        .input, .clicked, .open, .leave => if (state.presentation_fell_back and state.launch == .waiting) {
-            state.launch = .done;
-        },
+        .input, .clicked, .open, .leave => state.started(.attended),
         else => {},
     }
 
@@ -1790,7 +1896,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 if (was_held and !holding(state)) try releaseOrder(state);
                 state.key_until_ms = state.now_ms +| 3000;
             }
-            if (input.key != .ignored) state.launch = .done;
+            if (input.key != .ignored) state.started(.engaged);
             try listInput(state, input, &effects);
         },
         .viewport => |span| {
@@ -1820,15 +1926,14 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 .page => |page| try listPage(state, page, &effects),
                 .failed => _ = state.walked(.failed),
             }
-            if (!state.walk.listed and state.walk.stale and (state.launch == .sizing or state.launch == .waiting)) state.launch = .done;
-            if (state.walk.listed or state.walk.stale) releaseInitialPresentation(state);
+            state.started(.{ .listed = .{ .listed = state.walk.listed, .stale = state.walk.stale } });
         },
         .first_line => |result| try firstLine(state, result),
         .archived => |answer| try archivedAnswer(state, answer, &effects),
         .pointer => |pointer| try carryPointer(state, pointer, &effects),
         .clicked => |input| {
             state.cancelBrowseTarget();
-            state.launch = .done;
+            state.started(.engaged);
             endCarry(state);
             const candidate = if (!state.creating() and input.target == .open) input.target.open else null;
             const parent = if (candidate) |reference|
@@ -1957,7 +2062,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.listSoon();
         },
         .created => |result| {
-            if (state.launch == .creating) state.launch = .done;
+            state.started(.created);
             const at = state.pendingAt(.create, null).?;
             switch (result) {
                 .created => |created| {
@@ -1995,43 +2100,27 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.sidebar_rule = frame.sidebar_rule;
             state.host_line = frame.host_line;
         },
-        .presentation_start => |now_ms| state.presentation = .{ .holding = now_ms +| 150 },
-        .presentation_presented => if (state.presentation == .released) {
-            state.presentation = .done;
-        },
-        .presentation_tick => |frame| if (state.presentation == .holding) {
-            const deadline = state.presentation.holding;
-            if (frame.now_ms >= deadline or frame.host_unavailable or frame.list_visible == false) {
-                state.presentation_fell_back = true;
-                releaseInitialPresentation(state);
-            }
-        },
-        .launch_start => |intent| switch (intent) {
-            .defaults, .named => if (!state.left and state.conversing == null) {
-                state.launch = .sizing;
-                state.launch_intent = intent;
-            },
-            .explicit_session, .restoring => {},
-        },
+        .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
+        .presentation_presented => state.started(.presented),
+        .presentation_tick => |frame| state.started(.{ .presentation_tick = .{ .now_ms = frame.now_ms, .list_visible = frame.list_visible, .host_unavailable = frame.host_unavailable } }),
+        .launch_start => |intent| state.started(.{ .start = .{ .intent = intent, .free = !state.left and state.conversing == null } }),
         .launch_size => |frame| {
             state.size = frame.size;
-            if (state.launch == .sizing and frame.size.width != 0) state.launch = if (frame.wide) .waiting else .done;
+            state.started(.{ .sized = .{ .width = frame.size.width, .wide = frame.wide } });
         },
         .launch_poll => {
-            if (state.launch == .waiting and state.walk.listed and !state.walk.stale) {
-                switch (chooseLaunch(state.launch_intent, state.default, state.rows.items)) {
-                    .wait => {},
+            if (state.startup.waiting() and state.walk.listed and !state.walk.stale) {
+                switch (chooseLaunch(state.startup.intent, state.default, state.rows.items)) {
+                    .wait => state.started(.{ .polled = .wait }),
                     .reopen => |reference| {
-                        state.launch = .done;
                         state.selected = .{ .session = reference };
                         effects.add(.{ .open = reference });
-                        state.presentation_revision +%= 1;
+                        state.started(.{ .polled = .reopen });
                     },
                     .create => {
                         state.selected = .new_session;
                         try enterSelected(state, &effects);
-                        state.launch = if (state.pendingAt(.create, null) != null) .creating else .done;
-                        state.presentation_revision +%= 1;
+                        state.started(.{ .polled = .{ .create = state.pendingAt(.create, null) != null } });
                     },
                 }
             }
@@ -2054,10 +2143,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         },
         .host => |facts| {
             if (!std.meta.eql(state.host, facts)) state.presentation_revision +%= 1;
-            if (facts == null) {
-                state.launch = .done;
-                releaseInitialPresentation(state);
-            }
+            if (facts == null) state.started(.host_lost);
             state.host = facts;
             if (facts) |host| {
                 if (state.read_instance) |known| if (!std.mem.eql(u8, &known, &host.instance)) {
@@ -2097,12 +2183,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         else => {},
     };
     return effects;
-}
-
-fn releaseInitialPresentation(state: *State) void {
-    if (state.presentation != .holding) return;
-    state.presentation = .released;
-    state.presentation_revision +%= 1;
 }
 
 pub fn writeDeparture(state: *const State, _: ?ReasoningEffort, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -9835,7 +9915,7 @@ test "initial presentation core releases for live answer deadline failure and Ho
         defer state.deinit();
         _ = try step(&state, .{ .launch_start = .defaults });
         _ = try step(&state, .{ .presentation_start = 1000 });
-        try std.testing.expect(state.initialPresentation(true) == .holding);
+        try std.testing.expect(state.initialPresentation(true) == .held);
         _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = width, .height = 30 }, .wide = width >= 100 } });
         _ = try step(&state, .{ .tick = test_now_s * 1000 });
         const held_unknown = state.presentation_revision;
@@ -9844,14 +9924,14 @@ test "initial presentation core releases for live answer deadline failure and Ho
         const held_before = state.presentation_revision;
         _ = try step(&state, .{ .presentation_tick = .{ .now_ms = 1149, .list_visible = true, .host_unavailable = false } });
         try std.testing.expectEqual(held_before, state.presentation_revision);
-        try std.testing.expect(state.initialPresentation(true) == .holding);
+        try std.testing.expect(state.initialPresentation(true) == .held);
         const revision = state.presentation_revision;
         switch (outcome) {
             .early, .empty => {
                 const held_partial = state.presentation_revision;
                 _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = null } } });
                 try std.testing.expectEqual(held_partial, state.presentation_revision);
-                try std.testing.expect(state.initialPresentation(true) == .holding);
+                try std.testing.expect(state.initialPresentation(true) == .held);
                 const rows = [_]Listed{session("live01", .{ .idle = ago(1) }, .{ .label = "Live Session" })};
                 const held_answer = state.presentation_revision;
                 _ = try respond(&state, .full, testToken(1), if (outcome == .empty) &.{} else &rows);
@@ -9866,7 +9946,7 @@ test "initial presentation core releases for live answer deadline failure and Ho
                 const held_deadline = state.presentation_revision;
                 _ = try step(&state, .{ .presentation_tick = .{ .now_ms = 1150, .list_visible = true, .host_unavailable = false } });
                 try std.testing.expect(state.presentation_revision != held_deadline);
-                try std.testing.expect(if (width >= 100) state.launch == .waiting else state.launch == .done);
+                try std.testing.expect(if (width >= 100) state.launchPhase() == .waiting else state.launchPhase() == .done);
                 try std.testing.expect(!state.listedOnce());
                 const fallback = try screenText(&state, width, 30, .{});
                 defer std.testing.allocator.free(fallback);
@@ -9880,23 +9960,23 @@ test "initial presentation core releases for live answer deadline failure and Ho
                 _ = try step(&state, .{ .list = .failed });
                 try std.testing.expect(state.presentation_revision != held_failed);
                 try std.testing.expect(state.walk.stale);
-                try std.testing.expectEqual(.done, state.launch);
+                try std.testing.expectEqual(.done, state.launchPhase());
             },
             .host_lost => {
                 const held_lost = state.presentation_revision;
                 _ = try step(&state, .{ .host = null });
                 try std.testing.expect(state.presentation_revision != held_lost);
-                try std.testing.expectEqual(.done, state.launch);
+                try std.testing.expectEqual(.done, state.launchPhase());
             },
             .host_unavailable => {
                 const held_unavailable = state.presentation_revision;
                 _ = try step(&state, .{ .presentation_tick = .{ .now_ms = 1001, .list_visible = true, .host_unavailable = true } });
                 try std.testing.expect(state.presentation_revision != held_unavailable);
-                try std.testing.expect(if (width >= 100) state.launch == .waiting else state.launch == .done);
+                try std.testing.expect(if (width >= 100) state.launchPhase() == .waiting else state.launchPhase() == .done);
                 try std.testing.expect(!state.hidesOverview());
             },
         }
-        try std.testing.expect(state.initialPresentation(true) != .holding);
+        try std.testing.expect(state.initialPresentation(true) != .held);
         try std.testing.expect(state.presentation_revision > revision);
         try std.testing.expectEqual(.released, state.initialPresentation(true));
         _ = try step(&state, .presentation_presented);
@@ -9942,47 +10022,12 @@ test "launch core handles late list after presentation release" {
     };
 }
 
-test "launch core drops a late launch once the overview is used" {
-    for ([_]bool{ false, true }) |leave| {
-        var state = try testState();
-        defer state.deinit();
-        _ = try step(&state, .{ .launch_start = .defaults });
-        _ = try step(&state, .{ .presentation_start = 1000 });
-        _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 30 }, .wide = true } });
-        _ = try step(&state, .{ .tick = test_now_s * 1000 });
-        _ = try step(&state, .{ .presentation_tick = .{ .now_ms = 1150, .list_visible = true, .host_unavailable = false } });
-        try std.testing.expect(!state.hidesOverview());
-        if (leave) {
-            _ = try step(&state, .leave);
-        } else {
-            _ = try step(&state, .{ .open = "aaaaaa".* });
-        }
-        try std.testing.expectEqual(.done, state.launch);
-        _ = try respond(&state, .full, testToken(1), &.{});
-        try expectEffects(&.{}, try step(&state, .launch_poll));
-    }
-}
-
-test "initial presentation core does not hold a narrow resumed chat" {
-    var state = try testState();
-    defer state.deinit();
-    _ = try step(&state, .{ .launch_start = .explicit_session });
-    _ = try step(&state, .{ .presentation_start = 1000 });
-    try std.testing.expect(state.initialPresentation(false) != .holding);
-    try std.testing.expect(state.initialPresentation(true) == .holding);
-    const held_release = state.presentation_revision;
-    _ = try step(&state, .{ .presentation_tick = .{ .now_ms = 1001, .list_visible = false, .host_unavailable = false } });
-    try std.testing.expect(state.presentation_revision != held_release);
-    try std.testing.expect(state.initialPresentation(true) != .holding);
-    try std.testing.expectEqual(.done, state.launch);
-}
-
 test "launch core creation outcomes reveal or open exactly once" {
     const Outcome = enum { accepted, refused, unconfirmed };
     for (std.enums.values(Outcome)) |outcome| {
         var state = try opened(&.{});
         defer state.deinit();
-        state.launch = .sizing;
+        _ = try step(&state, .{ .launch_start = .defaults });
         try expectEffects(&.{}, try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } }));
         try std.testing.expect(state.hidesOverview());
         const held_admitted = state.presentation_revision;
@@ -9997,7 +10042,7 @@ test "launch core creation outcomes reveal or open exactly once" {
         } });
         try expectEffects(if (outcome == .accepted) &.{ .{ .open = "abcdef".* }, .list_models } else &.{}, answered);
         try std.testing.expect(!state.hidesOverview());
-        try std.testing.expectEqual(.done, state.launch);
+        try std.testing.expectEqual(.done, state.launchPhase());
         switch (outcome) {
             .accepted => try std.testing.expectEqual(@as(usize, 0), state.request_count),
             .refused => try std.testing.expect(std.mem.indexOf(u8, state.notice.?.text(), "Not created") != null),
@@ -10022,7 +10067,7 @@ test "launch core reopens newest active empty Session" {
     populated.created_at = 4;
     var state = try opened(&.{ older, newest, archived, populated });
     defer state.deinit();
-    state.launch = .sizing;
+    _ = try step(&state, .{ .launch_start = .defaults });
     _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
     const held_opened = state.presentation_revision;
     const opened_effect = try step(&state, .launch_poll);
@@ -10106,17 +10151,17 @@ test "launch core reopens the empty Session that the binding read at poll time r
         _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
         if (intent == .named and at_start == null) {
             try expectEffects(&.{}, try step(&state, .launch_poll));
-            try std.testing.expectEqual(.waiting, state.launch);
+            try std.testing.expectEqual(.waiting, state.launchPhase());
             try std.testing.expect(state.hidesOverview());
             _ = try step(&state, .{ .defaults_saved = null });
             try expectEffects(&.{}, try step(&state, .launch_poll));
-            try std.testing.expectEqual(.waiting, state.launch);
+            try std.testing.expectEqual(.waiting, state.launchPhase());
             try std.testing.expect(state.hidesOverview());
         }
         if (at_poll) |saved| _ = try step(&state, .{ .defaults_saved = saved });
         if (intent == .named and state.default == null) {
             try expectEffects(&.{}, try step(&state, .launch_poll));
-            try std.testing.expectEqual(.waiting, state.launch);
+            try std.testing.expectEqual(.waiting, state.launchPhase());
             try std.testing.expect(state.hidesOverview());
             continue;
         }
@@ -10133,89 +10178,282 @@ test "launch core reopens the empty Session that the binding read at poll time r
     };
 }
 
-test "launch core exposes overview after unsuccessful first listing" {
-    for ([_]bool{ false, true }) |first_frame| {
-        var state = try testState();
-        defer state.deinit();
-        state.launch = .sizing;
-        if (first_frame) _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
-        _ = try step(&state, .{ .tick = test_now_s * 1000 });
-        try expectEffects(&.{}, try step(&state, .{ .list = .failed }));
-        try std.testing.expectEqual(.done, state.launch);
-        try std.testing.expect(!state.hidesOverview());
-        _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
-        try expectEffects(&.{}, try step(&state, .launch_poll));
-    }
-}
+const StartupSpec = struct {
+    const Launch = enum { sizing, waiting, creating, done };
+    const Held = enum { done, held, released };
 
-test "launch core exposes overview after an invalid first listing" {
+    launch: Launch,
+    held: Held,
+    fell_back: bool,
+
+    const Fact = union(enum) {
+        start: struct { bare: bool, free: bool },
+        sized: struct { measured: bool, wide: bool },
+        polled: enum { reopen, create },
+        presentation_start,
+        tick: struct { now_ms: u64, list_visible: ?bool, host_unavailable: bool },
+        presented,
+        host_lost,
+        listed: struct { listed: bool, stale: bool },
+        attended,
+        engaged,
+        created,
+    };
+
+    /// The promise, written as a table over what a person can observe; returns whether the frame must be rebuilt beyond the per-event bump.
+    fn apply(self: *StartupSpec, event: Fact) bool {
+        var release = false;
+        var rebuilt = false;
+        switch (event) {
+            .start => |start| if (start.bare and start.free) {
+                self.launch = .sizing;
+            },
+            .sized => |frame| if (self.launch == .sizing and frame.measured) {
+                self.launch = if (frame.wide) .waiting else .done;
+            },
+            .polled => |choice| if (self.launch == .waiting) {
+                self.launch = switch (choice) {
+                    .reopen => .done,
+                    .create => .creating,
+                };
+                rebuilt = true;
+            },
+            .presentation_start => self.held = .held,
+            .presented => if (self.held == .released) {
+                self.held = .done;
+            },
+            .tick => |frame| if (self.held == .held and (frame.now_ms >= 1150 or frame.host_unavailable or frame.list_visible == false)) {
+                self.fell_back = true;
+                release = true;
+            },
+            .host_lost => {
+                self.launch = .done;
+                release = true;
+            },
+            .listed => |walk| {
+                if (!walk.listed and walk.stale and (self.launch == .sizing or self.launch == .waiting)) self.launch = .done;
+                release = walk.listed or walk.stale;
+            },
+            .attended => if (self.fell_back and self.launch == .waiting) {
+                self.launch = .done;
+            },
+            .engaged => self.launch = .done,
+            .created => if (self.launch == .creating) {
+                self.launch = .done;
+            },
+        }
+        if (release and self.held == .held) {
+            self.held = .released;
+            rebuilt = true;
+        }
+        return rebuilt;
+    }
+
+    fn hides(self: StartupSpec) bool {
+        return !self.fell_back and (self.launch == .waiting or self.launch == .creating);
+    }
+};
+
+const StartupStimulus = enum {
+    start_defaults,
+    start_named,
+    start_busy,
+    start_explicit,
+    start_restoring,
+    size_unmeasured_wide,
+    size_unmeasured_narrow,
+    size_narrow,
+    size_wide,
+    poll,
+    list_empty_then_poll,
+    list_session_then_poll,
+    presentation_start,
+    tick_early,
+    tick_deadline,
+    tick_list_hidden,
+    tick_host_unavailable,
+    tick_quiet,
+    presented,
+    host_lost,
+    list_failed,
+    list_partial,
+    list_wrong_instance,
+    list_answered,
+    input_ignored,
+    input_key,
+    open,
+    leave,
+    created,
+};
+
+const StartupStart = struct { launch: StartupSpec.Launch, named: bool, held: StartupSpec.Held, fell_back: bool };
+
+/// A state reached only by stepping events; null when no order of events produces it.
+fn startupReached(start: StartupStart) !?State {
+    if (start.fell_back and start.held == .held) return null;
+    if (start.launch == .creating and (start.held == .held or start.named)) return null;
     var state = try testState();
-    defer state.deinit();
-    state.launch = .sizing;
-    _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
+    errdefer state.deinit();
+    if (start.held != .done or start.fell_back) _ = try step(&state, .{ .presentation_start = 1000 });
+    if (start.launch != .done) _ = try step(&state, .{ .launch_start = if (start.named) .named else .defaults });
+    if (start.launch == .waiting or start.launch == .creating) _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
+    if (start.fell_back) _ = try step(&state, .{ .presentation_tick = .{ .now_ms = 1150, .list_visible = true, .host_unavailable = false } });
     _ = try step(&state, .{ .tick = test_now_s * 1000 });
-    const wrong: Token = .{ .instance = @splat(0xff), .generation = 1 };
-    _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .full, .since = wrong } } } });
-    try std.testing.expect(state.walk.stale);
-    try std.testing.expectEqual(.done, state.launch);
-    try std.testing.expect(!state.hidesOverview());
-}
-
-test "launch core exposes overview when Host becomes unavailable" {
-    for ([_]bool{ false, true }) |first_frame| {
-        var state = try testState();
-        defer state.deinit();
-        state.launch = .sizing;
-        if (first_frame) _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
-        try expectEffects(&.{}, try step(&state, .{ .host = null }));
-        try std.testing.expectEqual(.done, state.launch);
-        try std.testing.expect(!state.hidesOverview());
-        _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
-        try expectEffects(&.{}, try step(&state, .launch_poll));
+    if (start.launch == .creating) {
+        _ = try respond(&state, .full, testToken(1), &.{});
+        try expectEffects(&.{.{ .create = null }}, try step(&state, .launch_poll));
+    } else if (start.held == .released and !start.fell_back) {
+        _ = try respond(&state, .full, testToken(1), &.{});
     }
+    if (start.held == .done and start.fell_back) _ = try step(&state, .presentation_presented);
+    return state;
 }
 
-test "launch core exposes overview when Host is lost during creation" {
-    var state = try opened(&.{});
-    defer state.deinit();
-    state.launch = .sizing;
-    _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
-    _ = try step(&state, .launch_poll);
-    try std.testing.expect(state.hidesOverview());
-    _ = try step(&state, .{ .host = null });
-    try std.testing.expectEqual(.done, state.launch);
-    try std.testing.expect(!state.hidesOverview());
-    try std.testing.expect(state.creating());
-    _ = try step(&state, .{ .created = .{ .unconfirmed = "lost-create" } });
-    try say_text.expect("! Creation unsure; details on exit", state.notice.?.said());
+fn startupObserved(state: *const State, start: StartupStart) !void {
+    try std.testing.expectEqualStrings(@tagName(start.launch), @tagName(state.launchPhase()));
+    try std.testing.expectEqual(!start.fell_back and (start.launch == .waiting or start.launch == .creating), state.hidesOverview());
+    try std.testing.expectEqualStrings(@tagName(start.held), @tagName(state.initialPresentation(true)));
 }
 
-test "launch core leaves narrow overview alone after widening" {
-    var state = try opened(&.{});
-    defer state.deinit();
-    state.launch = .sizing;
-    _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 46, .height = 30 }, .wide = false } });
-    try std.testing.expectEqual(.done, state.launch);
-    try std.testing.expect(!state.hidesOverview());
-    _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 30 }, .wide = true } });
-    try expectEffects(&.{}, try step(&state, .launch_poll));
-    try std.testing.expectEqual(@as(usize, 0), state.request_count);
+/// Pages only arrive for a walk the Overview asked for, so a state whose walk was answered asks again first.
+fn startupAsksAgain(state: *State, start: StartupStart) !void {
+    if (start.launch != .creating and !(start.held == .released and !start.fell_back)) return;
+    const effects = try step(state, .{ .tick = test_now_s * 1000 + 3_600_000 });
+    try std.testing.expect(effects.len > 0 and effects.slice()[0] == .list);
 }
 
-test "launch admission belongs to bare app startup" {
-    var state = try testState();
-    defer state.deinit();
-    _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
-    try std.testing.expectEqual(.done, state.launch);
-    _ = try step(&state, .{ .launch_start = .explicit_session });
-    _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
-    try std.testing.expectEqual(.done, state.launch);
-    _ = try step(&state, .{ .launch_start = .restoring });
-    _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
-    try std.testing.expectEqual(.done, state.launch);
-    _ = try step(&state, .{ .launch_start = .defaults });
-    _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
-    try std.testing.expectEqual(.waiting, state.launch);
+fn startupDrive(state: *State, spec: *StartupSpec, start: StartupStart, stimulus: StartupStimulus) !void {
+    const before = state.presentation_revision;
+    var only: ?StartupSpec.Fact = null;
+    var several: [2]?StartupSpec.Fact = .{ null, null };
+    const wrong: Token = .{ .instance = @splat(0xff), .generation = 1 };
+    const empty_session = [_]Listed{session("aaaaaa", .{ .idle = ago(1) }, .{ .first = null })};
+    switch (stimulus) {
+        .start_defaults, .start_named, .start_busy, .start_explicit, .start_restoring => {
+            if (stimulus == .start_busy) _ = try step(state, .{ .conversation = "bbbbbb".* });
+            _ = try step(state, .{ .launch_start = switch (stimulus) {
+                .start_named => .named,
+                .start_explicit => .explicit_session,
+                .start_restoring => .restoring,
+                else => .defaults,
+            } });
+            _ = spec.apply(.{ .start = .{ .bare = stimulus == .start_defaults or stimulus == .start_named or stimulus == .start_busy, .free = stimulus != .start_busy } });
+            return startupSettled(state, spec.*);
+        },
+        .size_unmeasured_wide, .size_unmeasured_narrow, .size_narrow, .size_wide => {
+            const width: u16 = if (stimulus == .size_narrow) 46 else if (stimulus == .size_wide) 140 else 0;
+            const wide = stimulus == .size_wide or stimulus == .size_unmeasured_wide;
+            _ = try step(state, .{ .launch_size = .{ .size = .{ .width = width, .height = 40 }, .wide = wide } });
+            only = .{ .sized = .{ .measured = width != 0, .wide = wide } };
+        },
+        .poll, .list_empty_then_poll, .list_session_then_poll => {
+            if (stimulus != .poll) {
+                try startupAsksAgain(state, start);
+                _ = try step(state, .{ .list = .{ .page = .{ .rows = if (stimulus == .list_empty_then_poll) &.{} else &empty_session, .answer = .{ .delta = .full, .since = testToken(1) } } } });
+                several[0] = .{ .listed = .{ .listed = state.listedOnce(), .stale = state.walk.stale } };
+            }
+            const trusted = state.listedOnce() and !state.walk.stale;
+            if (several[0]) |event| _ = spec.apply(event);
+            const waiting = spec.launch == .waiting;
+            const mark = state.presentation_revision;
+            const effects = try step(state, .launch_poll);
+            var chose: ?@FieldType(StartupSpec.Fact, "polled") = null;
+            for (effects.slice()) |effect| switch (effect) {
+                .open => chose = .reopen,
+                .create => chose = .create,
+                else => {},
+            };
+            if (chose) |choice| {
+                try std.testing.expect(waiting and trusted);
+                try std.testing.expect(spec.apply(.{ .polled = choice }));
+                try std.testing.expect(state.presentation_revision != mark);
+            } else try std.testing.expectEqual(mark, state.presentation_revision);
+            return startupSettled(state, spec.*);
+        },
+        .presentation_start => {
+            _ = try step(state, .{ .presentation_start = 1000 });
+            only = .presentation_start;
+        },
+        .tick_early, .tick_deadline, .tick_list_hidden, .tick_host_unavailable, .tick_quiet => {
+            const frame: @FieldType(StartupSpec.Fact, "tick") = switch (stimulus) {
+                .tick_early => .{ .now_ms = 1149, .list_visible = null, .host_unavailable = false },
+                .tick_deadline => .{ .now_ms = 1150, .list_visible = null, .host_unavailable = false },
+                .tick_list_hidden => .{ .now_ms = 1000, .list_visible = false, .host_unavailable = false },
+                .tick_host_unavailable => .{ .now_ms = 1000, .list_visible = true, .host_unavailable = true },
+                else => .{ .now_ms = 1000, .list_visible = true, .host_unavailable = false },
+            };
+            _ = try step(state, .{ .presentation_tick = .{ .now_ms = frame.now_ms, .list_visible = frame.list_visible, .host_unavailable = frame.host_unavailable } });
+            only = .{ .tick = frame };
+        },
+        .presented => {
+            _ = try step(state, .presentation_presented);
+            only = .presented;
+        },
+        .host_lost => {
+            _ = try step(state, .{ .host = null });
+            several[0] = .host_lost;
+        },
+        .list_failed, .list_partial, .list_wrong_instance, .list_answered => {
+            try startupAsksAgain(state, start);
+            _ = try step(state, .{ .list = switch (stimulus) {
+                .list_failed => .failed,
+                .list_partial => .{ .page = .{ .rows = &.{}, .answer = null } },
+                .list_wrong_instance => .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .full, .since = wrong } } },
+                else => .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .full, .since = testToken(1) } } },
+            } });
+            several[0] = .{ .listed = .{ .listed = state.listedOnce(), .stale = state.walk.stale } };
+        },
+        .input_ignored, .open, .leave => {
+            _ = try step(state, switch (stimulus) {
+                .input_ignored => .{ .input = .{ .key = .ignored } },
+                .open => .{ .open = "aaaaaa".* },
+                else => .leave,
+            });
+            several[0] = .attended;
+        },
+        .input_key => {
+            _ = try press(state, .select_next);
+            several = .{ .attended, .engaged };
+        },
+        .created => {
+            if (!state.creating()) return;
+            _ = try step(state, .{ .created = .{ .unconfirmed = "unknown-create" } });
+            several[0] = .created;
+        },
+    }
+    if (only) |event| {
+        const rebuilt = spec.apply(event);
+        if (event != .host_lost) try std.testing.expectEqual(rebuilt, state.presentation_revision != before);
+    }
+    for (several) |maybe| if (maybe) |event| {
+        _ = spec.apply(event);
+    };
+    try startupSettled(state, spec.*);
+}
+
+fn startupSettled(state: *const State, spec: StartupSpec) !void {
+    try std.testing.expectEqualStrings(@tagName(spec.launch), @tagName(state.launchPhase()));
+    try std.testing.expectEqual(spec.hides(), state.hidesOverview());
+    try std.testing.expectEqualStrings(@tagName(spec.held), @tagName(state.initialPresentation(true)));
+    const narrow: StartupSpec.Held = if (spec.held == .held) .done else spec.held;
+    try std.testing.expectEqualStrings(@tagName(narrow), @tagName(state.initialPresentation(false)));
+}
+
+test "A launch hides the overview and a held first frame releases exactly as the startup rules promise" {
+    var reached: usize = 0;
+    for (std.enums.values(StartupSpec.Launch)) |launch| for ([_]bool{ false, true }) |named| for (std.enums.values(StartupSpec.Held)) |held| for ([_]bool{ false, true }) |fell_back| {
+        const start: StartupStart = .{ .launch = launch, .named = named, .held = held, .fell_back = fell_back };
+        for (std.enums.values(StartupStimulus)) |stimulus| {
+            var state = (try startupReached(start)) orelse break;
+            defer state.deinit();
+            var spec: StartupSpec = .{ .launch = launch, .held = held, .fell_back = fell_back };
+            errdefer std.debug.print("from {any} stimulus {s}\n", .{ start, @tagName(stimulus) });
+            try startupObserved(&state, start);
+            try startupDrive(&state, &spec, start, stimulus);
+            reached += 1;
+        }
+    };
+    try std.testing.expect(reached >= 12 * std.enums.values(StartupStimulus).len);
 }
 
 fn creatorWidthCase() !void {
