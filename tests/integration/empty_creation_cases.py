@@ -1,4 +1,3 @@
-"""Equivalent omitted creation settings through three real clients and either Store."""
 import json
 import os
 import pathlib
@@ -40,7 +39,6 @@ def empty_creation(binary, root, store_settings, env):
         assert {name: saved[name] for name in binding} == binding, saved
         assert {name: saved[name] for name in expected} == expected, saved
         assert report["first_message"] is None and report["pending_messages"] == "0", report
-        # Identity and creation time differ; every persisted setting must agree.
         return {name: value for name, value in saved.items() if name not in ("reference", "created_at")}
 
     with host_process.short_interface_directory() as runtime:

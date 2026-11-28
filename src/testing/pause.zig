@@ -27,7 +27,6 @@ pub const Point = enum {
     }
 };
 
-// IDs are copied values, not references into the work being observed.
 pub const Id = [32]u8;
 pub const Context = struct {
     session: ?Id = null,
@@ -40,7 +39,6 @@ pub const Arrival = struct { id: u64, point: Point, context: Context, occurrence
 pub const FaultCode = enum { unavailable, failed };
 pub const Fault = union(enum) { fail: FaultCode, short_write: usize, unknown_partial_write, disconnect, commit_outcome_unknown };
 pub const Decision = union(enum) { proceed, fault: Fault };
-// A selection declares its decision when armed, allowing validation before work starts.
 pub const Selection = struct { point: Point, context: Context = .{}, occurrence: ?u64 = null, decision: Decision = .proceed };
 pub const Poll = union(enum) { pending: Arrival, ready: Decision };
 pub const Wake = struct { context: *anyopaque, call: *const fn (*anyopaque, u64) void };
@@ -61,8 +59,6 @@ fn contextsOverlap(a: Context, b: Context) bool {
         (a.attempt == null or b.attempt == null or a.attempt == b.attempt);
 }
 
-// These first four points only describe observations. Effect-specific points must
-// define their fault mapping before they can accept a fault.
 fn validDecision(_: Point, decision: Decision) bool {
     return decision == .proceed;
 }
@@ -121,7 +117,6 @@ const EnabledController = struct {
     pub fn init(io: std.Io, allocator: std.mem.Allocator) EnabledController {
         return .{ .io = io, .allocator = allocator };
     }
-    // Caller closes and joins all users before deinitializing the owner.
     pub fn deinit(self: *EnabledController) void {
         self.selections.deinit(self.allocator);
         self.arrivals.deinit(self.allocator);
@@ -132,8 +127,6 @@ const EnabledController = struct {
         defer self.mutex.unlock(self.io);
         if (self.closed) return error.Closed;
         if (!validDecision(selection.point, selection.decision)) return error.InvalidFault;
-        // Overlapping filters are ambiguous unless they have identical contexts
-        // and explicitly select different occurrences of that context.
         for (self.selections.items) |armed| {
             const other = armed.selection;
             if (other.point != selection.point or !contextsOverlap(other.context, selection.context)) continue;
@@ -146,8 +139,6 @@ const EnabledController = struct {
         }
         try self.selections.append(self.allocator, .{ .selection = selection });
     }
-    // Store counts by actual context so a filter first armed later can count
-    // all prior matching arrivals, including those without any selection.
     fn count(self: *EnabledController, point: Point, filter: Context) !u64 {
         var total: u64 = 0;
         for (self.counts.items) |entry| {
@@ -245,8 +236,6 @@ const EnabledController = struct {
         }
         self.closed = true;
         self.changed.broadcast(self.io);
-        // Detach each callback under the lock, but call it unlocked so a
-        // scheduler can safely poll again from its wake function.
         var i: usize = 0;
         while (i < self.arrivals.items.len) : (i += 1) {
             const entry = &self.arrivals.items[i];
@@ -271,10 +260,6 @@ const EnabledController = struct {
         self.arrivals.items[i].consumed = true;
         return self.arrivals.items[i].decision.?;
     }
-    // Wake must schedule a level-triggered or latched continuation: release may
-    // call it before this poll returns. It must not discard an early wake.
-    // Each work ID is unique for the lifetime of this owner. A consumed ID is
-    // retained so a repeated poll cannot accidentally create a second arrival.
     pub fn poll(self: *EnabledController, work: u64, point: Point, context: Context, wake: Wake) !Poll {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -370,7 +355,6 @@ test "pause PAU-3 concurrent arrivals have distinct ids and release independentl
     joined_a = true;
     try std.testing.expectEqual(@as(?anyerror, null), a.result);
 
-    // Also observe that releasing one arrival leaves another pending.
     var wakes: usize = 0;
     const wake: Wake = .{ .context = &wakes, .call = struct {
         fn call(ctx: *anyopaque, _: u64) void {
@@ -441,8 +425,6 @@ test "pause PAU-7 selections count matching contexts independently" {
         }
         try std.testing.expectError(error.OccurrencePassed, owner.arm(.{ .point = point, .context = .{ .action = 3 }, .occurrence = 0 }));
     }
-    // A filter first armed after several different actual contexts counts all
-    // prior matches, including arrivals at a point with no armed selections.
     var owner = EnabledController.init(std.testing.io, std.testing.allocator);
     defer owner.deinit();
     defer owner.close();

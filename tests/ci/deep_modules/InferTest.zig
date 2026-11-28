@@ -1,8 +1,3 @@
-//! The table test for Infer.zig (deep-modules U7 and U8). Each row is a source
-//! file with exactly one `probe(expr)` call. The row's function is bound, and the
-//! expected type is that of `expr`. The expected values are written by hand from
-//! the Zig forms; no row is computed by the code under test.
-
 const std = @import("std");
 const Ast = std.zig.Ast;
 const Bodies = @import("Bodies.zig");
@@ -16,12 +11,9 @@ const Layer = Types.Layer;
 const testing = std.testing;
 
 const Row = struct {
-    /// The whole file; its one `probe(...)` call holds the expression under test.
     text: []const u8,
-    /// The container of the expected type, by its name at file level, or null when unknown.
     expect: ?[]const u8,
     layers: []const Layer = &.{},
-    /// The type the context expects at `probe`'s argument: a file-level container.
     result: ?[]const u8 = null,
 };
 
@@ -38,7 +30,6 @@ const base =
 ;
 
 const rows = [_]Row{
-    // Parameters, self, annotated locals, and literals.
     .{ .text = base ++ "pub fn g(a: *Foo) void { probe(a); }\n", .expect = "Foo", .layers = &.{.pointer} },
     .{ .text = base ++ "pub const Cell = struct { n: u8, pub fn read(self: *const Cell) void { probe(self); } };\n", .expect = "Cell", .layers = &.{.pointer} },
     .{ .text = base ++ "pub fn g(raw: *anyopaque) void { const self: *Foo = @ptrCast(raw); probe(self); }\n", .expect = "Foo", .layers = &.{.pointer} },
@@ -48,7 +39,6 @@ const rows = [_]Row{
     .{ .text = base ++ "pub fn g(raw: *anyopaque) void { const x = @ptrCast(raw); probe(x); }\n", .expect = null },
     .{ .text = base ++ "const k = Foo{ .x = 1 };\npub fn g() void { probe(k); }\n", .expect = "Foo" },
     .{ .text = base ++ "const K: *Foo = undefined;\npub fn g() void { probe(K); }\n", .expect = "Foo", .layers = &.{.pointer} },
-    // Calls, methods, Self, and the address-of and dereference forms.
     .{ .text = base ++ "pub fn g() void { probe(make()); }\n", .expect = "Foo" },
     .{ .text = base ++ "pub fn g(f: *Foo) void { probe(f.selfPtr()); }\n", .expect = "Foo", .layers = &.{.pointer} },
     .{ .text = base ++ "pub fn g() void { probe(Holder.make()); }\n", .expect = "Holder" },
@@ -62,19 +52,15 @@ const rows = [_]Row{
     .{ .text = base ++ "pub fn g(list: []Foo) void { probe(list[0]); }\n", .expect = "Foo" },
     .{ .text = base ++ "pub fn g(list: []Foo) void { probe(list[0..1]); }\n", .expect = "Foo", .layers = &.{.sequence} },
     .{ .text = base ++ "pub fn g(self: *Holder, i: usize) void { probe(&self.editors[i]); }\n", .expect = "Foo", .layers = &.{.pointer} },
-    // Field chains.
     .{ .text = base ++ "pub fn g(h: *Holder) void { probe(h.foo); }\n", .expect = "Foo" },
     .{ .text = base ++ "pub fn g(h: *Holder) void { probe(h.ptr); }\n", .expect = "Foo", .layers = &.{ .optional, .pointer } },
     .{ .text = base ++ "pub fn g(h: *Holder) void { probe(h.foo.x); }\n", .expect = null },
-    // Decl literals and struct literals take the result type.
     .{ .text = base ++ "pub fn g() void { probe(.initText(1)); }\n", .expect = "Foo", .result = "Foo" },
     .{ .text = base ++ "pub fn g() void { probe(.make()); }\n", .expect = "Holder", .result = "Holder" },
     .{ .text = base ++ "pub fn g() void { probe(.{ .x = 1 }); }\n", .expect = "Foo", .result = "Foo" },
     .{ .text = base ++ "pub fn g() void { probe(.initText(1)); }\n", .expect = null },
-    // Generic type-returning functions.
     .{ .text = base ++ "pub fn Ring(comptime T: type) type { return struct { item: T, len: usize }; }\npub const Cell = struct { ring: Ring(u8) };\npub fn g(c: *Cell) void { probe(c.ring); }\n", .expect = "Ring" },
     .{ .text = base ++ "pub fn Ring(comptime T: type) type { return struct { item: T, len: usize }; }\npub const Cell = struct { ring: Ring(u8) };\npub fn g(c: *Cell) void { probe(c.ring.len); }\n", .expect = null },
-    // Unknown never becomes a guess.
     .{ .text = base ++ "pub fn g(x: anytype) void { probe(x); }\n", .expect = null },
     .{ .text = base ++ "pub fn g(c: bool, a: Foo, b: Foo) void { probe(if (c) a else b); }\n", .expect = "Foo" },
     .{ .text = base ++ "pub fn g(c: bool, a: Foo, b: Bar) void { probe(if (c) a else b); }\n", .expect = null },
@@ -93,7 +79,6 @@ const rows = [_]Row{
     .{ .text = base ++ "pub fn g(c: u8, a: Foo) void { probe(switch (c) { 0 => a, else => make() }); }\n", .expect = "Foo" },
     .{ .text = base ++ "pub fn g(c: u8, a: Foo) void { probe(switch (c) { 0 => a, else => a.x }); }\n", .expect = null },
     .{ .text = base ++ "pub fn g(c: bool) void { if (c) { const x: *Foo = undefined; _ = x; } else { const x: Bar = undefined; probe(x); } }\n", .expect = null },
-    // Captures of if, while, for and switch.
     .{ .text = base ++ "pub fn g(opt: ?Foo) void { if (opt) |x| { probe(x); } }\n", .expect = "Foo" },
     .{ .text = base ++ "pub fn g(opt: ?*Foo) void { if (opt) |x| { probe(x); } }\n", .expect = "Foo", .layers = &.{.pointer} },
     .{ .text = base ++ "pub fn g(opt: ?Foo) void { if (opt) |*x| { probe(x); } }\n", .expect = "Foo", .layers = &.{.pointer} },
@@ -111,7 +96,6 @@ const rows = [_]Row{
 
 const Probe = struct { token: Ast.TokenIndex, arg: Ast.Node.Index };
 
-/// The first `probe(arg)` call in the file, with its first token and its argument.
 fn probeCall(tree: *const Ast) ?Probe {
     var buffer: [1]Ast.Node.Index = undefined;
     for (0..tree.nodes.len) |i| {
@@ -128,7 +112,6 @@ fn probeCall(tree: *const Ast) ?Probe {
     return null;
 }
 
-/// The function item whose declaration spans `token`.
 fn enclosingFunction(items: *const Items.Items, tree: *const Ast, file: FileId, token: Ast.TokenIndex) ?ItemId {
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
@@ -141,12 +124,10 @@ fn enclosingFunction(items: *const Items.Items, tree: *const Ast, file: FileId, 
     return null;
 }
 
-/// The file-level item named `name`.
 fn fileItem(items: *const Items.Items, file: FileId, name: []const u8) ItemId {
     return Items.lookup(items, items.files[@backingInt(file)], name).?;
 }
 
-/// The item's dotted path inside its file, for example `Holder.Inner`.
 fn pathOf(arena: std.mem.Allocator, items: *const Items.Items, id: ItemId) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var current: ?ItemId = id;

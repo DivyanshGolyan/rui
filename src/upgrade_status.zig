@@ -10,7 +10,6 @@ pub const Version = struct {
         try writer.print("0.{d}.{d}", .{ self.schema, self.patch });
     }
 
-    /// The one release ordering: schema first, then patch.
     pub fn order(a: Version, b: Version) std.math.Order {
         const schema = std.math.order(a.schema, b.schema);
         return if (schema == .eq) std.math.order(a.patch, b.patch) else schema;
@@ -270,8 +269,6 @@ test "ASCII spells the ellipsis and dot" {
     try std.testing.expectEqualStrings("Preparing Upgrade - restarts every eligible Host (2 found) - esc cancels", line(.{ .installing = .{ .found = .{ .host = .{ .running = 2 } } } }, &buffer, .ascii).text);
 }
 
-/// The Settings Version row's tail: a run's own words while one shows,
-/// otherwise the release the update offer names.
 pub fn versionTail(run: ?Run, available: ?Version, buffer: *[max_line_bytes]u8) ?[]const u8 {
     if (run) |shown| return fieldTail(shown, buffer);
     const version = available orelse return null;

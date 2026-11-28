@@ -17,8 +17,6 @@ const Event = union(enum) {
     progress: HostLifecycle.Stage,
     version: release.Version,
     entry: host_restart_report.Entry,
-    /// Only the live typed refusal line crosses the private pipe, never the
-    /// unused backing bytes of Failure.message.
     refused: struct {
         socket: ?[]const u8 = null,
         directory: ?[]const u8 = null,
@@ -27,15 +25,11 @@ const Event = union(enum) {
         stage: @FieldType(@FieldType(HostLifecycle.ActivationOutcome, "refused"), "stage"),
         failure_line: []const u8,
     },
-    // Error sets are not JSON-decodable. Preserve cancellation semantically;
-    // other global failures retain their original diagnostic in the worker.
     failure: enum { cancelled, unconfirmed },
     done,
 };
 
 fn submit(init: std.process.Init, task: Task, stdout: std.process.SpawnOptions.StdIo, stderr_policy: std.process.SpawnOptions.StdIo) !std.process.Child {
-    // The coordinator speaks this build's private pipe, so it must be this
-    // build even after the upgrade published another one (self_executable).
     const executable = try @import("self_executable.zig").path(init.io);
     var child = try std.process.spawn(init.io, .{
         .argv = &.{ executable, "--host-coordinator" },
@@ -84,7 +78,6 @@ fn lineResult(term: std.process.Child.Term) !void {
     }
 }
 
-/// `stderr` is the coordinator's stderr policy: `.ignore` where the caller owns the terminal.
 pub fn restart(init: std.process.Init, allocator: std.mem.Allocator, options: restart_all.Options, stderr_policy: std.process.SpawnOptions.StdIo) !host_restart_report.Batch {
     try @import("upgrade_process.zig").check(options.cancellation);
     var child = try submit(init, .{
@@ -201,8 +194,6 @@ pub fn run(init: std.process.Init, allocator: std.mem.Allocator) !void {
     return runWith(init, allocator, restart_all.restart);
 }
 
-/// The detached worker. `restart` is the Store or all-Host restart it runs; production passes
-/// `restart_all.restart`, and the custody test passes an injected barrier.
 pub fn runWith(init: std.process.Init, allocator: std.mem.Allocator, restart_step: *const fn (std.process.Init, std.mem.Allocator, restart_all.Options) anyerror!host_restart_report.Batch) !void {
     if (std.c.setsid() < 0) return error.HostRestartFailed;
     var buffer: [2048]u8 = undefined;

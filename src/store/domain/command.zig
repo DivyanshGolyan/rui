@@ -72,7 +72,6 @@ pub const StoredAnswer = struct {
     code: Bounded(outcome_code.max_bytes) = .{},
     revision: u64 = 0,
     created: bool = false,
-    /// Saved with, and only with, a `missing_settings` rejection.
     missing: ?required_settings.Missing = null,
 };
 
@@ -125,7 +124,6 @@ const message_replay = rsql.Read(.{
     .cardinality = .one,
 });
 
-// Bound both enumeration and corrupt-state checks by the member primary key.
 const receipt_max_members = std.fmt.comptimePrint("{d}", .{@import("../../tool_name.zig").max_tools});
 fn receiptNamesSql(comptime set: []const u8) []const u8 {
     return "(SELECT @list(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set ++ " AND member.ordinal>=0 AND member.ordinal<" ++ receipt_max_members ++ ")";
@@ -240,7 +238,6 @@ noinline fn receiptNames(names: *const Bounded(tool_set.max_names_bytes), count:
         while (each.next()) |name| sorted.insert(name) catch return error.CorruptStore;
     }
     if (sorted.count != count) return error.CorruptStore;
-    // Receipt lists use commas; the admission representation uses spaces.
     for (sorted.names.bytes[0..sorted.names.len]) |*byte| if (byte.* == ' ') {
         byte.* = ',';
     };
@@ -272,8 +269,6 @@ fn creationReceipt(row: *const creation_receipt_read.Row, out: *command_reply.Cr
     try receiptNames(row.tools, row.tools_count, &out.tools);
     try receiptNames(row.loaded_tools, row.loaded_count, &out.loaded_tools);
     out.permission_mode = try configuration_domain.permissionMode(row.permission_mode);
-    // Before creation defaults were frozen in revision 1, a NULL trigger used
-    // the historical 128000-token window at 90 percent.
     out.compaction_trigger = row.compaction_trigger orelse 115200;
 }
 
@@ -308,9 +303,6 @@ fn admitFromSession(
     answer: *const StoredAnswer,
 ) !u64 {
     try queueMessageCommand(a, target, key, content_id, digest, configured, answer);
-    // A Session without a creator whose first Message comes from another Session was started by it
-    // (Divyansh, 2026-11-20): the authenticated sender becomes its creator, with no lifecycle parent.
-    // The write runs before the admission is queued, so "first" sees only earlier admissions.
     if (!std.mem.eql(u8, &sender.ref, &target.ref)) a.write(name_first_sender_creator, .{ .target = target.*, .sender = &sender.ref });
     return sourced_input.queue(a, target, .{ .peer = .{ .key = key, .session = sender.* } }, content_id);
 }
@@ -856,7 +848,6 @@ pub const DeliverAgentMessage = struct {
         return .commit;
     }
 
-    /// The row names the Session it messaged whether or not the message arrived: a send that failed reads "Messaged X" with the failure mark.
     fn shown(t: *const DeliverAgentMessage) action_domain.Shown {
         const receiver = if (t.receiver) |*row| row else return .call_line;
         return .{ .outcome = .sent("Messaged ", &receiver.session.ref) };
@@ -1097,8 +1088,6 @@ pub const StartAgent = struct {
         return t.validate(r, null);
     }
 
-    /// The refusal a rejection code gives, named by the lane's tools when a tool is missing, else by the parent
-    /// or the missing spec. Both the early parent check and the lane round refuse through this one owner.
     fn refusalText(t: *StartAgent, code: anytype) ![]const u8 {
         const buffer = t.input.result_buffer;
         var writer = std.Io.Writer.fixed(buffer);
@@ -1195,7 +1184,6 @@ pub const StartAgent = struct {
         return .commit;
     }
 
-    /// A started Agent reads "Started X"; a start that did not happen keeps its call line.
     fn shown(t: *const StartAgent) action_domain.Shown {
         const applied = t.applied orelse return .call_line;
         return .{ .outcome = .sent("Started ", applied.session.slice()) };
@@ -1608,9 +1596,6 @@ const settle_owed_stop = rsql.Write(.{
 
 const cancel_chunk = 13;
 
-/// `cancel_actions[n - 1]` cancels the `n` Actions it names, keyed from
-/// Zig (an UPDATE that numbers its rows from the table it updates is not
-/// portable): the k-th id named takes position `first_position + k - 1`.
 const cancel_actions = blk: {
     var writes: [cancel_chunk]type = undefined;
     for (&writes, 1..) |*write, n| write.* = rsql.Write(.{
@@ -2461,7 +2446,6 @@ pub const saved_command = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// The settings a saved `missing_settings` rejection named; null for every other saved answer.
 fn savedMissing(saved: *const saved_command.Result) error{CorruptStore}!?required_settings.Missing {
     const row = if (saved.*) |*row| row else return error.CorruptStore;
     const named = std.mem.eql(u8, row.code.slice(), "missing_settings");
@@ -2558,8 +2542,6 @@ pub noinline fn queueCommand(
     _ = try queueCommandWithSeq(a, key, kind, target, digest, primary_content_id, secondary_content_id, answer);
 }
 
-/// Queues the Command row and returns its `command_seq`, the request's rank. The identity is taken
-/// in Zig, so the caller can write facts that name the request in the same round.
 pub noinline fn queueCommandWithSeq(
     a: anytype,
     key: []const u8,

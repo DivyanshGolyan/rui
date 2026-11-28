@@ -27,8 +27,6 @@ fn json(wiping: *secrets.WipingAllocator, response: anytype) !std.json.Parsed(st
     };
 }
 
-// Only numeric timing leaves the private HTTP response. Invalid
-// headers are ignored and the runner applies its ordinary backoff.
 fn responseStatus(response: anytype, now: i64, retry_at: *?i64) !void {
     const limited = response.status == 429 or (response.status == 403 and (response.retry_after != null or (if (response.rate_remaining) |remaining| std.mem.eql(u8, remaining, "0") else false)));
     if (limited) {
@@ -40,7 +38,6 @@ fn responseStatus(response: anytype, now: i64, retry_at: *?i64) !void {
                     .deadline_ms => |deadline_ms| @max(when, @divFloor(deadline_ms, 1000)),
                 };
             } else if (header.len > 0) {
-                // A number too large to represent holds the watch for the full cap.
                 var digits_only = true;
                 for (header) |c| if (!std.ascii.isDigit(c)) {
                     digits_only = false;
@@ -54,7 +51,6 @@ fn responseStatus(response: anytype, now: i64, retry_at: *?i64) !void {
                 when = @max(when, reset);
             } else |_| {}
         }
-        // A header never holds a watch for longer than the cap; the runner still ends it at its deadline.
         if (when > now) retry_at.* = @min(when, std.math.add(i64, now, watch.max_retry_seconds) catch std.math.maxInt(i64));
         return error.RateLimited;
     }
@@ -63,8 +59,6 @@ fn responseStatus(response: anytype, now: i64, retry_at: *?i64) !void {
     if (response.status != 200) return error.HttpFailure;
 }
 
-/// Returns only typed facts. All bodies and identity strings remain private.
-/// The caller owns Result and must deinit it with the supplied allocator.
 pub fn fetch(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, cache: *pressure.Cache, budget: *const Budget, retry_at: *?i64) !Result {
     retry_at.* = null;
     var backend: Backend = .{ .cache = cache, .budget = budget, .login = login };
@@ -171,7 +165,6 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
             .reviews => .{ .reviews = .{ .pr = pr, .page = page } },
         };
         var response = backend.get(test_mode, allocator, io, secret, endpoint, deadline, cancel, origin, head) catch |err| switch (err) {
-            // Only an HTTP-level answer can mean partial coverage; a transport failure is retried by the runner.
             else => return err,
         };
         defer response.deinit(allocator);
@@ -192,8 +185,6 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
             .statuses => parse.statuses(parsed.value, head, checks),
             .reviews => parse.reviews(parsed.value, head, reviews),
         } catch return false;
-        // Repeated IDs imply unstable or overlapping pages; they cannot prove
-        // that every item was observed even when the total count matches.
         switch (kind) {
             .runs, .statuses => for (checks.items[checks_before..checks.len], checks_before..) |item, i| {
                 for (checks.items[0..i]) |previous| {
@@ -220,8 +211,6 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
     return false;
 }
 
-// Links are never followed. Reject even an unused destination outside the
-// exact approved endpoint; the next page number is constructed locally.
 fn validLinks(link: ?[]const u8, pr: watch.PrKey, head: watch.Digest, kind: Kind) bool {
     const text = link orelse return true;
     var buffer: [512]u8 = undefined;
@@ -377,8 +366,6 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
         try full.appendSlice(allocator, "{\"state\":\"PENDING\"}");
     }
     try full.appendSlice(allocator, "]");
-    // Simulate the API reporting a full suite at its 1,000-run ceiling. Even
-    // when total_count agrees, the final full page cannot prove completeness.
     var check_pages: [10][]const u8 = undefined;
     var initialized: usize = 0;
     defer for (check_pages[0..initialized]) |body| allocator.free(body);

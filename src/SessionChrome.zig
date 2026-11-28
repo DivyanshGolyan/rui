@@ -134,7 +134,6 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     input.panel = view.overlay;
 }
 
-/// The status row's text as drawn: the sign for attention, then the words without the key that ends them.
 fn stateText(buffer: *[state_text_bytes]u8, said: chrome.Say, key: []const u8) []const u8 {
     var words = said.words;
     if (key.len != 0 and std.mem.endsWith(u8, words, key)) {

@@ -34,7 +34,6 @@ const testingSessionList = shared_fixtures.testingSessionList;
 const testingSessionListReport = shared_fixtures.testingSessionListReport;
 const testingSessionReport = shared_fixtures.testingSessionReport;
 
-/// Counts the commit notices a Store sends its commit subscriber.
 const CommitCounter = struct {
     count: usize = 0,
     fn notify(context: *anyopaque) void {
@@ -570,9 +569,6 @@ test "SL-5: a list row's first Message, first approval are the owners' values, f
             for (std.enums.values(Shape)) |shape| try check(case, shape);
         }
 
-        // The row must agree with the owners of each fact: readSessionReport for the first Message and the first
-        // approval, and the activity page for the first approval. `expect_*` pins that each shape
-        // reaches the fact it is named for, so a shape that reads nothing cannot pass by agreeing with nothing.
         fn check(case: *store_testing.Case, shape: Shape) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -608,8 +604,6 @@ test "SL-5: a list row's first Message, first approval are the owners' values, f
         fn setup(storage: *Store, tmp: *std.testing.TmpDir, shape: Shape) !protocol.Bounded(protocol.max_session_bytes) {
             switch (shape) {
                 .live_approval, .stopped_approval => {
-                    // An approval awaiting a decision in a live Turn. Admission takes the oldest pending Message of any
-                    // Session, so this shape's Message is the only one in its store.
                     const working = try configureTestSessionAsk(storage, "sl5-working");
                     try submitTestMessage(storage, tmp, "sl5-working-file", "sl5-working-message", working.slice(), "propose");
                     const proposing = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -718,14 +712,10 @@ fn listRoundsForTesting(case: *store_testing.Case, count: usize) !u32 {
     return readRoundsForTesting(&storage, &tmp, count);
 }
 
-/// The rounds one whole-list read takes over `storage`, which must hold `stopped` stopped Sessions for its row check.
 fn readRoundsForTesting(storage: *Store, tmp: *std.testing.TmpDir, stopped: usize) !u32 {
     return readListRoundsForTesting(storage, tmp, stopped, &.{}, &.{});
 }
 
-/// The rounds of one whole-list read of the first page over `storage`, which must hold `stopped` stopped
-/// Sessions for its row check. Each of `roots` must be on that page with `descendants` at its index as its
-/// descendant_count.
 fn readListRoundsForTesting(storage: *Store, tmp: *std.testing.TmpDir, stopped: usize, roots: []const []const u8, descendants: []const u64) !u32 {
     var root: [protocol.max_store_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(std.testing.io, &root);
@@ -764,10 +754,6 @@ fn readListRoundsForTesting(storage: *Store, tmp: *std.testing.TmpDir, stopped: 
     return rounds;
 }
 
-// Round budget over subtree size. A list page takes 2 rounds: membership, then the rows with their settings, their work
-// and the whole creator subtree with its descendants' work in one statement, whatever the subtree's size or depth. The
-// subtree's passes are SQLite's `a creator subtree adds no list read passes`. (Was 2 + about one round per 8-row subtree
-// page: 16 children took 4 or 5 rounds.)
 test "a list page takes two rounds however many descendants its roots have" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -785,7 +771,6 @@ test "a list page takes two rounds however many descendants its roots have" {
             if (linked) try store_testing.exec(storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ creator, child });
         }
 
-        /// One root with `count` children, the root first on the page.
         fn children(case: *store_testing.Case, count: usize, linked: bool) !u32 {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -801,7 +786,6 @@ test "a list page takes two rounds however many descendants its roots have" {
             return readListRoundsForTesting(&storage, &tmp, 0, &.{root.slice()}, &.{if (linked) count else 0});
         }
 
-        /// A chain of `depth` Sessions under one root, each created by the one before it.
         fn chain(case: *store_testing.Case, depth: usize, linked: bool) !u32 {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -819,7 +803,6 @@ test "a list page takes two rounds however many descendants its roots have" {
             return readListRoundsForTesting(&storage, &tmp, 0, &.{root.slice()}, &.{if (linked) depth else 0});
         }
 
-        /// Two roots on the page with `count` children each.
         fn twoRoots(case: *store_testing.Case, count: usize, linked: bool) !u32 {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -842,8 +825,6 @@ test "a list page takes two rounds however many descendants its roots have" {
 test "a list page's rows share their rounds, so eight rows take as many as one" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            // Work is one statement per Session, so a page of any size takes the membership round and the row round:
-            // two rounds, down from seven (was 7, one per staged work stage).
             try std.testing.expectEqual(@as(u32, 2), try listRoundsForTesting(case, 1));
             try std.testing.expectEqual(@as(u32, 2), try listRoundsForTesting(case, protocol.session_list_page_size));
         }
@@ -853,7 +834,6 @@ test "a list page's rows share their rounds, so eight rows take as many as one" 
 test "SL-9: a list page matches each row's work and settings to its own Session, for every page size and order" {
     try store_testing.forEachEngine(struct {
         const page = protocol.session_list_page_size;
-        // The work state each shape lists as, independent of the read under test.
         const kinds = [_][]const u8{ "idle", "finished", "stopped", "approval" };
 
         fn run(case: *store_testing.Case) !void {
@@ -862,8 +842,6 @@ test "SL-9: a list page matches each row's work and settings to its own Session,
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            // Each Session has its own label and one of four work shapes, so a row shaped from another Session's
-            // settings or work shows another label or state.
             var refs: [page]change_ring.Id = undefined;
             inline for (0..page) |index| {
                 const shape: shared_fixtures.TestingWorkShape = @fromBackingInt(@intCast(index % kinds.len));
@@ -871,8 +849,6 @@ test "SL-9: a list page matches each row's work and settings to its own Session,
                 refs[index] = session.slice()[0..change_ring.id_bytes].*;
                 try store_testing.exec(&storage, "UPDATE session SET label=?1 WHERE session_ref=?2", .{ @as([]const u8, std.fmt.comptimePrint("sl9-{d}", .{index})), session.slice() });
             }
-            // In ref order: both engines are expected to return an IN list's rows in key order [inferred], so a page in
-            // reversed or interleaved ref order is one that a match by position would get wrong.
             var by_ref: [page]usize = undefined;
             for (&by_ref, 0..) |*slot, index| slot.* = index;
             std.mem.sort(usize, &by_ref, @as(*const [page]change_ring.Id, &refs), struct {
@@ -891,10 +867,7 @@ test "SL-9: a list page matches each row's work and settings to its own Session,
             };
         }
 
-        /// Lists exactly the Sessions `shown`, in that order (it sets their creation order inside a cursor window), and
-        /// checks every row against its own Session.
         fn expectPage(storage: *Store, tmp: *std.testing.TmpDir, refs: *const [page]change_ring.Id, shown: []const usize) !void {
-            // Creation order is unique, so every Session moves clear of the values it takes next first.
             for (refs, 0..) |*ref, index| try store_testing.exec(storage, "UPDATE session SET created_seq=?1 WHERE session_ref=?2", .{ @as(u64, 3000 + index), ref });
             for (shown, 0..) |index, at| try store_testing.exec(storage, "UPDATE session SET created_seq=?1 WHERE session_ref=?2", .{ @as(u64, 2001 + at), &refs[index] });
             var used = std.atomic.Value(u64).init(0);
@@ -983,8 +956,6 @@ test "a Workspace's changed page reads only its own Sessions, however many other
     }.run);
 }
 
-// 65 and 130 changed Sessions need more than eight ancestor statements, so the read Access sends extra passes inside
-// the one round; the round count must not change.
 test "Session list changed page round budget is the same for 1, 9, 64, 65 and 130 changed Sessions" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1023,9 +994,6 @@ test "Session list changed page round budget is the same for 1, 9, 64, 65 and 13
     }.run);
 }
 
-// SH-110 drives one Session, where reading a page's work and settings per row or per page both take two passes. Eight
-// changed Sessions fill one page and one changed_ancestors batch, so per-row statements would cost SQLite a pass per
-// repeat: the page keeps its pass budget only when work_rows and list_rows are one statement each.
 test "SH-110 a changed page of eight changed Sessions takes its pass budget on every engine" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1058,8 +1026,6 @@ test "SH-110 a changed page of eight changed Sessions takes its pass budget on e
     }.run);
 }
 
-// The changed page reads its rows through the same row round as the full page, so a changed root's whole creator
-// subtree and its descendants' work cost no round beyond the budget.
 test "Session list changed page round budget holds for a changed root with sixteen descendants" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1104,8 +1070,6 @@ test "Session list changed page round budget holds for a changed root with sixte
     }.run);
 }
 
-// A creator cycle under a page root's subtree is refused on the full page too, not only on the changed page: the
-// subtree fold refuses a row whose chain shows the cycle.
 test "Session list refuses a creator cycle under a page root" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1148,8 +1112,6 @@ test "Session list changed page refuses a creator cycle among batched seeds besi
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &right, &left });
             try store_testing.exec(&storage, "UPDATE session SET creator_ref=?1 WHERE session_ref=?2", .{ &left, &right });
             var used = std.atomic.Value(u64).init(0);
-            // The healthy chain (child, root) and the cycle (left, right) share one batch of seeds. The root's chain
-            // ends, so one cycle test over every row would miss the cycle beside it.
             try std.testing.expectError(error.CorruptStore, testingSessionList(&storage, &tmp, .{ .since = since }, &used, 6));
         }
 
@@ -1598,7 +1560,6 @@ test "SL-1: Session list rolls up eligible descendants beyond the page" {
                 .mysql => "MySQL handler reads",
             } });
 
-            // A second, idle chain isolates archive eligibility from the active work above.
             const filter_root = try configureTestSession(&storage, "rollup-filter-root");
             const filter_child = try configureTestSession(&storage, "rollup-filter-child");
             const filter_leaf = try configureTestSession(&storage, "rollup-filter-leaf");
@@ -1671,8 +1632,6 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
             };
         }
 
-        // Each shape reaches the stage it is named for (`reached`), so a shape that reads nothing cannot pass by agreeing
-        // with nothing. The expected kind is the owner's, the staged machine's answer for the same fixture.
         fn check(case: *store_testing.Case, shape: Shape) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -1687,7 +1646,6 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
             const one = try compared.one.work(created_at, now_ms);
             try std.testing.expectEqualDeep(work, one);
             try std.testing.expectEqual(expectedKind(shape), std.meta.activeTag(work.state));
-            // The ended Turn's background Action still awaits its decision: the store holds it, and first_action names it.
             if (shape == .ended_with_approval) {
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE resolution_code IS NULL AND authorized=0 AND background_position IS NOT NULL", .{}));
                 try std.testing.expect(compared.staged.inputs.first_action != null);
@@ -1699,20 +1657,16 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
             return switch (shape) {
                 .idle => .idle,
                 .owed => .working,
-                // Every Action resolved: the continuation is due, so the Turn is pending.
                 .resolved_plain, .resolved_promoted_first, .resolved_promoted_second => .pending,
                 .queued, .finished_then_queued, .stopped_then_queued => .pending,
                 .live => .working,
                 .awaiting => .approval,
                 .running => .bash,
                 .live_stopping => .stopping,
-                // An owed attached child keeps the stopped Turn working, as the staged machine derives it.
                 .stopping_with_child => .working,
                 .finished => .finished,
                 .stopped => .stopped,
                 .stopped_then_admitted => .working,
-                // A background approval still awaiting its decision keeps the ended Turn's Session working. The Turn is
-                // ended, so the state is the derived working, not approval: the approval is read through first_action only.
                 .ended_with_approval => .working,
             };
         }
@@ -1731,7 +1685,6 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                 .finished_then_queued => staged.inputs.oldest_pending != null and turn != null,
                 .stopped => staged.inputs.excluded != null,
                 .stopped_then_queued => staged.inputs.oldest_pending != null,
-                // The new Turn admitted the Message behind the stop, so nothing is pending or excluded.
                 .stopped_then_admitted => turn != null and turn.?.terminal == null and staged.inputs.oldest_pending == null and staged.inputs.excluded == null,
                 .ended_with_approval => turn != null and turn.?.terminal != null and staged.inputs.first_action != null,
                 .owed => staged.inputs.owed_since != null,
@@ -1761,8 +1714,6 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                     return session;
                 },
                 .stopping_with_child => {
-                    // A stopped Turn whose attached child still owes work: the Turn's stop_remaining reads the child
-                    // through firstChildSql, which must name the outer Session, not a shadowing `session` table.
                     const parent = try configureTestSessionAsk(storage, "sl6-parent");
                     try submitTestMessage(storage, tmp, "sl6-parent-file", "sl6-parent-message", parent.slice(), "propose");
                     _ = (try storage.admitNextModelAttempt(.{})).?;
@@ -1786,9 +1737,6 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                     return session;
                 },
                 .resolved_plain, .resolved_promoted_first, .resolved_promoted_second => {
-                    // Two Actions denied in one live Turn, the first at a later resolution time than the second, so the
-                    // latest Resolution is by acceptance position, not by clock. A promoted Action's background result is
-                    // the other probe of the union; each promotion picks which Action it is.
                     const session = try configureTestSessionAsk(storage, "sl6-resolved");
                     try submitTestMessage(storage, tmp, "sl6-resolved-file", "sl6-resolved-message", session.slice(), "propose");
                     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -1820,8 +1768,6 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                     return session;
                 },
                 .ended_with_approval => {
-                    // Case 13: a bash Action awaits its decision, is promoted to background before the Turn ends, and the
-                    // Turn then ends. Its approval is still open on an ended Turn, so only the cutoff stage's approval reads it.
                     const session = try configureTestSessionAsk(storage, "sl6-ended-approval");
                     try submitTestMessage(storage, tmp, "sl6-ended-approval-file", "sl6-ended-approval-message", session.slice(), "propose");
                     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -1837,8 +1783,6 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
                     var promotion: @import("../../command_input.zig").ActionBackgroundCommand = .{ .session = session, .action_id = action_id };
                     try promotion.key.set("sl6-ended-approval-background");
                     try std.testing.expect(storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
-                    // Promotion answers the call, so the model runs again; that continuation ends the Turn with a final
-                    // answer. No Message is admitted, so nothing declines the approval and firstApprovalSql still names it.
                     const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     const answer = [_]TestingAnswerPart{.{ .encoded = "done", .decoded = "done" }};
                     try store_testing.settleAnswerTestTurn(storage, tmp, continuation, "sl6-ended-approval-answer", &answer);
@@ -1863,9 +1807,6 @@ test "SL-6: a Session's one-statement work is its staged work, for every stage o
     }.run);
 }
 
-// SL-8. The expected rollup is the fold of each descendant's own list row, the U3 path (work_row and WorkRead.decode,
-// tied to the staged machine by SL-6), never the subtree statement under test. The children span every work shape the
-// list derives, including the stopped parent whose stop_remaining reads its attached child.
 test "SL-8: a creator subtree's rollup is its descendants' own rows, for every work shape" {
     try store_testing.forEachEngine(struct {
         const Seen = struct { reference: change_ring.Id, state_change_at: u64, subtree_state_change_at: u64, descendants: u64, needs_you_descendants: u64, needs_you: bool };
@@ -1879,8 +1820,6 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
             const root = try configureTestSession(&storage, "sl8-root");
             var children: [12]protocol.Bounded(protocol.max_session_bytes) = undefined;
             var count: usize = 0;
-            // Admission takes the next runnable Session in the whole Store, so each fixture that admits runs while no
-            // other Session has runnable work, and the stopping Session with queued work comes last.
             children[count] = try running(&storage, &tmp, "sl8-running", false);
             count += 1;
             children[count] = try live(&storage, &tmp, "sl8-live");
@@ -1915,7 +1854,6 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
             descendants[count] = grandchild.slice();
             try expectRollup(rows, root.slice(), descendants[0 .. count + 1]);
             try expectRollup(rows, stopped.slice(), &.{grandchild.slice()});
-            // The fixtures reach the groups the rollup counts: some descendant needs you and some does not.
             const root_row = find(rows, root.slice()).?;
             try std.testing.expect(root_row.needs_you_descendants != 0 and root_row.needs_you_descendants < root_row.descendants);
         }
@@ -1939,7 +1877,6 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
             return null;
         }
 
-        /// Every list page's rows, walked by the page cursor.
         fn readAll(storage: *Store, tmp: *std.testing.TmpDir, seen: []Seen) !usize {
             var request: protocol.ListSessions = .{};
             var total: usize = 0;
@@ -1958,7 +1895,6 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
                         .subtree_state_change_at = try number(row, "subtree_state_change_at"),
                         .descendants = try number(row, "descendant_count"),
                         .needs_you_descendants = try number(row, "descendant_needs_you_count"),
-                        // The row's own work asks for a decision: an approval, a Bash proposal with approvals pending, or any state with a decision served.
                         .needs_you = asksForDecision(row.get("work").?.object),
                     };
                     total += 1;
@@ -1981,8 +1917,6 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
             return std.mem.eql(u8, kind, "bash") and !std.mem.eql(u8, state.get("approvals").?.string, "0");
         }
 
-        /// An approval allowed once and admitted, so its Action runs in a live Turn; with `stop_queued`, the Session
-        /// is then stopped and a Message queued behind the stop.
         fn running(storage: *Store, tmp: *std.testing.TmpDir, comptime name: []const u8, stop_queued: bool) !protocol.Bounded(protocol.max_session_bytes) {
             const session = try shared_fixtures.TestingWorkShape.awaiting.make(storage, tmp, name);
             const action = try store_testing.queryU64(storage, "SELECT min(action_id) FROM action_operation WHERE session_ref=?1", .{session.slice()});
@@ -2014,7 +1948,6 @@ test "SL-8: a creator subtree's rollup is its descendants' own rows, for every w
             return session;
         }
 
-        /// SL-6's stopping_with_child: a stopped Turn whose attached child still owes work.
         fn stoppingWithChild(storage: *Store, tmp: *std.testing.TmpDir) !protocol.Bounded(protocol.max_session_bytes) {
             const parent = try live(storage, tmp, "sl8-parent");
             const child = try configureTestSessionAsk(storage, "sl8-attached");

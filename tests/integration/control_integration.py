@@ -501,7 +501,6 @@ def stop_control_case(process, diagnostics, endpoint, thread, *releases, connect
 
 
 def prove_pre_handoff_stop(state):
-    # EXR-60
     store = state / "pre-handoff-store"
     store.mkdir(mode=0o700)
     endpoint, endpoint_thread = start_success_endpoint()
@@ -598,7 +597,6 @@ def prove_pre_handoff_stop(state):
 
 
 def prove_sealed_interruption_and_cleanup(state):
-    # PAU-15
     store = state / "sealed-store"
     store.mkdir(mode=0o700)
     endpoint, endpoint_thread = start_success_endpoint()
@@ -693,7 +691,6 @@ def prove_sealed_interruption_and_cleanup(state):
 
 
 def prove_delivery_and_settlement_contention(state, *, sample_host=None):
-    # PAU-16
     store = state / "contention-store"
     store.mkdir(mode=0o700)
     endpoint, endpoint_thread = start_success_endpoint()

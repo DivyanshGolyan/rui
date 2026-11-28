@@ -68,7 +68,6 @@ pointer_row: ?i16 = null,
 
 pub const Tail = struct { widget: vxfw.Widget, rows: u16 };
 
-/// Stores this frame's inputs; a selection past the last row becomes no selection.
 pub fn present(self: *Self, props: Props) void {
     self.props = props;
     if (self.props.selected) |index| {
@@ -76,14 +75,12 @@ pub fn present(self: *Self, props: Props) void {
     }
 }
 
-/// Forgets where the pointer and the scroll anchor were, for when the list's content is replaced.
 pub fn forgetPosition(self: *Self) void {
     self.anchor = null;
     self.anchor_after_scroll = null;
     self.pointer_row = null;
 }
 
-/// Drops the rows, edges and tail, which live in the frame's arena, so a later event cannot read them.
 pub fn endFrame(self: *Self) void {
     self.props.rows = .none;
     self.props.edges = null;
@@ -149,16 +146,12 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     try self.inner.widget().handleEvent(ctx, input);
 }
 
-/// The shown rows after a wheel scroll, once a draw has applied it (see List.scrollReport). The pointer's anchor
-/// moves with the scroll: the Session under the pointer, or the nearest one shown, so the next draw keeps it.
 pub fn scrollReport(self: *Self) ?List.Scroll {
     const report = self.inner.scrollReport() orelse return null;
     self.recaptureAt(report.pointer_row);
     return report;
 }
 
-/// Anchors the Session shown under `row`, or else the nearest shown Session with a target (headings and the pinned
-/// gap hold none). No shown Session leaves no anchor.
 fn recaptureAt(self: *Self, row: i32) void {
     self.anchor = null;
     var best: ?struct { offset: usize, distance: i32 } = null;
@@ -711,8 +704,6 @@ fn anchorRecaptureCase() !void {
     };
 }
 
-/// Delivers a wheel the way vxfw's App does: the hit test's deepest widget under the pointer first, then each
-/// ancestor until one consumes the event.
 fn deliverWheel(allocator: std.mem.Allocator, surface: vxfw.Surface, events: *vxfw.EventContext, row: u16, col: u16) !void {
     var hits: std.ArrayList(vxfw.HitResult) = .empty;
     defer hits.deinit(allocator);
@@ -748,13 +739,11 @@ fn anchorHeadingCase() !void {
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 20, .height = 3 }, .cell_size = .{} };
     const first = try list.widget().draw(ctx);
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    // The pointer is over the heading, which holds no Session: no anchor until a wheel scroll.
     try list.widget().handleEvent(&events, .{ .mouse = .{ .col = 1, .row = 0, .button = .none, .type = .motion, .mods = .{} } });
     try std.testing.expect(list.anchor == null);
     try deliverWheel(arena.allocator(), first, &events, 0, 1);
     _ = try list.widget().draw(ctx);
     _ = list.scrollReport() orelse return error.TestExpectedEqual;
-    // The anchor is the nearest shown Session, and the next draw keeps it on its row.
     const anchor = list.anchor orelse return error.TestExpectedEqual;
     _ = try list.widget().draw(ctx);
     const physical = for (list.shown_at) |span| {
@@ -801,18 +790,15 @@ test "SUI-194 a grouped list uses the inputs it was last given and drops a selec
     const bar_bg = widget_style.of(.{ .depth = .direct }, .{ .background = .bar }).bg;
     try std.testing.expect(!std.meta.eql(selected_bg, bar_bg));
 
-    // A selection past the last row draws no selected row.
     list.present(.{ .rows = .of(&rows), .selected = 2, .caps = .{ .depth = .direct } });
     const past = try list.widget().draw(ctx);
     for ([_]u16{ 0, 1 }) |row| try std.testing.expect(!std.meta.eql(selected_bg, past.children[row].surface.readCell(0, 0).style.bg));
 
-    // A valid selection is drawn selected.
     list.present(.{ .rows = .of(&rows), .selected = 1, .caps = .{ .depth = .direct } });
     const valid = try list.widget().draw(ctx);
     try std.testing.expectEqual(selected_bg, valid.children[1].surface.readCell(0, 0).style.bg);
     try std.testing.expect(!std.meta.eql(selected_bg, valid.children[0].surface.readCell(0, 0).style.bg));
 
-    // Presenting again with another background, then other caps, changes the next draw.
     list.present(.{ .rows = .of(&rows), .selected = 1, .selection_background = .bar, .caps = .{ .depth = .direct } });
     const barred = try list.widget().draw(ctx);
     try std.testing.expectEqual(bar_bg, barred.children[1].surface.readCell(0, 0).style.bg);
@@ -822,7 +808,6 @@ test "SUI-194 a grouped list uses the inputs it was last given and drops a selec
     try std.testing.expectEqual(vaxis.Color.default, cell.style.bg);
     try std.testing.expect(cell.style.reverse);
 
-    // Presenting another row source and other press recipients replaces them: the new rows are drawn and a press reaches the latest recipient only.
     const other_rows = [_]Row{
         .{ .segments = &.{.{ .text = "other", .style = .{} }}, .target = .{ .open = "e5f6a7".* } },
     };
@@ -852,14 +837,12 @@ test "SUI-194 a grouped list uses the inputs it was last given and drops a selec
     try std.testing.expectEqual(@as(usize, 1), first.count);
     try std.testing.expectEqual(@as(usize, 1), second.count);
     try std.testing.expectEqualDeep(other_rows[0].target.?, second.last.?);
-    // Presenting no callback removes it: a press reaches nobody.
     list.present(.{ .rows = .of(&other), .caps = .{ .depth = .direct } });
     _ = try list.widget().draw(ctx);
     try list.widget().handleEvent(&press_events, .{ .mouse = press_at_top });
     try std.testing.expectEqual(@as(usize, 1), first.count);
     try std.testing.expectEqual(@as(usize, 1), second.count);
 
-    // forgetPosition drops the pointer anchor: with it, a row stays under the pointer across a change; without it, the row moves.
     const hovered: Target = .{ .open = "a1b2c3".* };
     const before = [_]Row{
         .{ .segments = &.{.{ .text = "first", .style = .{} }}, .target = .{ .open = "b4n8wd".* } },

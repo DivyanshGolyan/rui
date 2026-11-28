@@ -5,9 +5,6 @@ import { join } from "node:path";
 import { Rui, RuiStoreFailedError, type HostSettings } from "../src/index.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 
-// A scripted Host. Each spawn is one attempt and takes the next plan, so a restart meets its own steps. A step answers
-// one non-readiness request: a reply, a reply that then ends the Host, a fence line (with or without a later reply), a
-// plain exit, a held request released by SIGUSR2, or a fence line written long after the connection drops.
 export type Step =
 	| { kind: "reply"; status: number; body: string }
 	| { kind: "reply_then_exit"; status: number; body: string }
@@ -21,7 +18,6 @@ export const INSTANCE = "f".repeat(32);
 export const STORE = "0123456789abcdef0123456789abcdef";
 export const canonical = JSON.stringify({ version: WIRE_VERSION, type: "invocation_error", code: "canonical_store_failure" });
 export const dispatched = JSON.stringify({ version: WIRE_VERSION, type: "host_unavailable", code: "dispatch_fenced" });
-// A feed page with no rows: a watch reads it, then waits for a nudge. `work` is what the page reader requires.
 export const emptyPage = JSON.stringify({ version: WIRE_VERSION, type: "activity_page", delta: "full", since: "t0", items: [], more: false, end: "0", aggregates: { as_of: "0", call_activity: { total: "0", entries: [] }, queued: { count: "0" } }, work: { actions: { stop: false, interrupt: null, decide: null }, state: { kind: "idle", since: "1" } } });
 export const unrelatedInvocation = JSON.stringify({ version: WIRE_VERSION, type: "invocation_error", code: "invalid_arguments" });
 export const unrelatedBusy = JSON.stringify({ version: WIRE_VERSION, type: "busy", code: "ordinary_capacity_exhausted" });
@@ -148,13 +144,11 @@ export async function openScripted(...plans: Step[][]): Promise<{ rui: Rui; clos
 	return openScriptedLine([], ...plans);
 }
 
-/** As `openScripted`, and each attempt's line sends its `lineFrames` entry after `hello`. */
 export async function openScriptedLine(lineFrames: object[][], ...plans: Step[][]): Promise<{ rui: Rui; close: () => Promise<void> }> {
 	const directory = realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-store-failed-")));
 	const executable = join(directory, "host.cjs");
 	writeFileSync(executable, hostScript(plans, join(directory, "attempts"), lineFrames), { mode: 0o700 });
 	const rui = await Rui.connect(settings(directory), { binary: executable });
-	// A client's child handles are unref'd, so a test awaiting an exit needs its own live handle, as host.test.ts does.
 	const alive = setInterval(() => {}, 100);
 	return {
 		rui,
@@ -166,10 +160,8 @@ export async function openScriptedLine(lineFrames: object[][], ...plans: Step[][
 	};
 }
 
-// Readiness probes `/v1/host-info`; the scripted Host answers every other path, so the calls here reach its steps.
 export const info = (rui: Rui) => rui.call("/v1/scripted", JSON.stringify({ version: WIRE_VERSION, kind: "scripted", store: rui.hostInfo?.store }));
 
-/** The error a call rejects with, or undefined when it resolves. */
 export async function failureOf(call: Promise<unknown>): Promise<unknown> {
 	try {
 		await call;

@@ -36,17 +36,13 @@ pub const Backend = struct {
     memory: ?*const fn (*anyopaque) ?view.Memory = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
     sign_in: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
-    /// The Host's served connections with the usage each last reported, and the Unix second they are read at, as the owner last read them (no I/O); null when the Host could not be read.
     connections: ?*const fn (*anyopaque) ?ConnectionsSnapshot = null,
-    /// Asks the owner to read the Host again off the event loop; the answer arrives through `connections`.
     ask_connections: ?*const fn (*anyopaque) void = null,
-    /// The Unix second now, on the clock `connections` reads its snapshot at; the open Connections reference re-reads when it has aged.
     seconds: ?*const fn (*anyopaque) u64 = null,
 };
 
 pub const ConnectionsSnapshot = struct { facts: protocol.Connections, now: u64 };
 
-/// The read-only reference a Settings row opens in place of the list: the shared key list over its own rows.
 const Reference = enum { keys, connections };
 
 pub const Row = enum { model, effort, permissions, notifications, sign_in, version, memory, keys, connections };
@@ -115,7 +111,6 @@ pub fn upgradeTakesEscape(self: *const Self) bool {
 }
 
 pub fn select(self: *Self, row: Row) void {
-    // Binding first gives the panel its fields, which selection reads.
     self.bind();
     self.panel.select(@backingInt(row));
 }
@@ -203,7 +198,6 @@ fn bind(self: *Self) void {
         .visible = row != .memory,
     };
     const caps = if (self.backend) |b| b.caps(b.context) else view.Caps{};
-    // Settings opens as a dialog, so it draws in the dialog's palette.
     const look: @import("Dialog.zig").Look = .of(caps);
     self.model_choice.present(.{
         .unicode = caps.unicode,
@@ -344,14 +338,12 @@ fn save(self: *Self, ctx: *vxfw.EventContext, row: Row, edit: preferences.Edit) 
     ctx.redraw = true;
 }
 
-/// Reads the Host's served connections and their latest usage, and notes when.
 fn readConnections(self: *Self) void {
     const backend = self.backend orelse return;
     const read = backend.connections orelse return;
     self.connection_facts = read(backend.context);
 }
 
-/// Applies one refresh event: the core says whether to ask the owner for a newer reading.
 fn refreshStep(self: *Self, step_event: connections_refresh.Event) void {
     const next = connections_refresh.step(self.refresh_state, step_event);
     self.refresh_state = next.state;
@@ -1272,7 +1264,6 @@ test "SUI-193 an open Connections reference asks its owner for a newer reading o
     var page: Self = .{ .backend = fixture.backend() };
     try page.refresh();
     page.bind();
-    // Keys and the settings list ask never.
     try page.widget().handleEvent(&ctx, .tick);
     page.select(.keys);
     try press(&page, &ctx, vaxis.Key.enter);
@@ -1283,13 +1274,11 @@ test "SUI-193 an open Connections reference asks its owner for a newer reading o
     page.select(.connections);
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(@as(usize, 1), fixture.connection_asks);
-    // Before five seconds a tick asks nothing; at five it asks once and starts the wait again. The owner answers off the loop, so a tick only reads what it holds.
     for ([_]struct { u64, usize }{ .{ 4, 1 }, .{ 1, 2 }, .{ 4, 2 }, .{ 1, 3 } }) |step| {
         fixture.clock += step[0];
         try page.widget().handleEvent(&ctx, .tick);
         try std.testing.expectEqual(step[1], fixture.connection_asks);
     }
-    // A newer reading from the owner replaces what is drawn and redraws, and a Host that could not be read shows its line.
     fixture.snapshot.?.facts.items[0].usage.?.primary.?.used_percent = 90;
     fixture.snapshot.?.now += 5;
     ctx.redraw = false;
@@ -1330,7 +1319,6 @@ test "SUI-183 App settings Connections opens a read-only reference of each serve
             try std.testing.expect(std.mem.indexOf(u8, text.written(), "resets in 1 d 0 h") != null);
             try std.testing.expect(std.mem.indexOf(u8, text.written(), "no usage for browser sign-ins") != null);
         } else try std.testing.expect(std.mem.indexOf(u8, text.written(), "the Host cannot be read") != null);
-        // The reference is read-only: Enter changes nothing and Escape-free input keeps it open.
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.reference_open);
         try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);

@@ -1,11 +1,3 @@
-//! Decl-level name resolution without values (deep-modules U5). `resolvePath`
-//! takes an identifier or a field-access chain to the item it names: an
-//! identifier is looked up outward through the container chain (Zig forbids
-//! shadowing, so the first hit wins), a `.name` step goes into the children of
-//! the item before it, and `@import` of a .zig file names that file's item.
-//! Aliases resolve to their targets within a hop budget, so a cycle is unknown.
-//! `@import` of a named module resolves through the import table Sources keeps per file.
-
 const std = @import("std");
 const Ast = std.zig.Ast;
 const Items = @import("Items.zig");
@@ -13,15 +5,12 @@ const Sources = @import("Sources.zig");
 const ItemId = Items.ItemId;
 const FileId = Sources.FileId;
 
-/// An alias may pass through this many other aliases before the answer is unknown.
 const max_hops = 16;
 
-/// The item that the expression `node` names, evaluated in container `scope` of `file`.
 pub fn resolvePath(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) ?ItemId {
     return resolveNode(items, sources, scope, file, node, 0);
 }
 
-/// `item` itself unless it is an alias; then the item the alias chain ends at, or null on a cycle.
 pub fn chaseAlias(items: *const Items.Items, sources: *const Sources, item: ItemId) ?ItemId {
     if (items.get(item).kind != .alias) return item;
     return resolveAlias(items, sources, item, 0);
@@ -63,8 +52,6 @@ fn resolveNode(items: *const Items.Items, sources: *const Sources, scope: ItemId
     }
 }
 
-/// The child of the innermost container that has `name`. Fields are skipped:
-/// Zig does not put a field in scope by its bare name.
 fn lookupName(items: *const Items.Items, scope: ItemId, name: []const u8) ?ItemId {
     var current: ?ItemId = scope;
     while (current) |container| : (current = items.get(container).parent) {
@@ -101,7 +88,6 @@ fn loadFixture(arena: Allocator, entries: []const Sources.Memory.Entry) !Loaded 
     return .{ .sources = sources, .items = items, .main = sources.findFile("src/main.zig").? };
 }
 
-/// The item at a dotted path from `file`'s item; the empty path is the file item.
 fn scopeAt(items: *const Items.Items, file: FileId, dotted: []const u8) ItemId {
     var current = items.files[@backingInt(file)];
     if (dotted.len == 0) return current;
@@ -110,7 +96,6 @@ fn scopeAt(items: *const Items.Items, file: FileId, dotted: []const u8) ItemId {
     return current;
 }
 
-/// The item's dotted path from its file's stem, for example `main.Outer.Holder`.
 fn pathOf(arena: Allocator, items: *const Items.Items, id: ItemId) ![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var current: ?ItemId = id;
@@ -119,7 +104,6 @@ fn pathOf(arena: Allocator, items: *const Items.Items, id: ItemId) ![]const u8 {
     return std.mem.join(arena, ".", parts.items);
 }
 
-/// The first node whose source text is `text`.
 fn nodeWithSource(ast: *const Ast, text: []const u8) ?Ast.Node.Index {
     for (0..ast.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));

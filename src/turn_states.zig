@@ -4,14 +4,10 @@ const connection_names = @import("connection_names.zig");
 const provider = @import("provider.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
 
-/// One TurnStates table per served connection name, keyed by name through the
-/// served set's table. Each name's table takes an equal share of the entries.
 pub const PerConnection = struct {
     tables: connection_names.NameArray(TurnStates) = .{},
-    /// Told each name's owner epoch as a request starts, so a usage reading follows the same owner change as the routing value.
     usage: ?*ConnectionUsage = null,
 
-    /// Initializes in place: the value is over 1 KiB and has one address on a Host thread.
     pub fn init(self: *PerConnection, names: []const connection.Name, entries: []TurnStates.Entry, usage: ?*ConnectionUsage) void {
         std.debug.assert(names.len <= connection.max_served);
         std.debug.assert(if (names.len == 0) entries.len == 0 else entries.len % names.len == 0);
@@ -23,7 +19,6 @@ pub const PerConnection = struct {
         }
     }
 
-    /// The table of a served name; a name the served set does not hold has none.
     pub fn get(self: *PerConnection, name: connection.Name) *TurnStates {
         return self.tables.findMut(name).?;
     }
@@ -219,7 +214,6 @@ test "EXR-103 two connections' Turns keep their values while their different own
     try std.testing.expectEqualStrings("sticky", states.get(codex).replay(1, chatgpt).value);
     try std.testing.expectEqualStrings("proxy-sticky", states.get(openai).replay(2, key).value);
     try std.testing.expectEqualStrings("", states.get(openai).replay(1, key).value);
-    // A custom name has its own table: the built-in codex Turn's value is not replayed to it.
     try std.testing.expectEqualStrings("", states.get(names[2]).replay(1, chatgpt).value);
 }
 
@@ -241,27 +235,22 @@ test "CM-74 the routing table's owner epochs drop and refuse a connection's usag
     }.of;
     const work = names[0];
     const home = names[1];
-    // Account A starts a request on each connection and both report.
     const work_a = sink.replay(sink.context, work, 1, a);
     const home_a = sink.replay(sink.context, home, 1, a);
     usage.record(reading(work, work_a.epoch, 10));
     usage.record(reading(home, home_a.epoch, 11));
-    // A second request of the same account keeps the reading.
     _ = sink.replay(sink.context, work, 2, a);
     try std.testing.expectEqual(@as(u64, 10), usage.get(work).?.observed_at);
-    // Account B starts on work: its reading is gone, and A's outstanding reply is refused.
     const work_b = sink.replay(sink.context, work, 3, b);
     try std.testing.expect(work_b.epoch != work_a.epoch);
     try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.get(work));
     usage.record(reading(work, work_a.epoch, 20));
     try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.get(work));
-    // A returns: the outstanding reply from before B is still refused, and a fresh one is kept.
     const work_back = sink.replay(sink.context, work, 4, a);
     try std.testing.expect(work_back.epoch != work_a.epoch and work_back.epoch != work_b.epoch);
     usage.record(reading(work, work_a.epoch, 30));
     try std.testing.expectEqual(@as(?ConnectionUsage.Reading, null), usage.get(work));
     usage.record(reading(work, work_back.epoch, 40));
     try std.testing.expectEqual(@as(u64, 40), usage.get(work).?.observed_at);
-    // Home never changed owner, so its reading was untouched throughout.
     try std.testing.expectEqual(@as(u64, 11), usage.get(home).?.observed_at);
 }

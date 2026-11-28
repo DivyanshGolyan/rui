@@ -145,7 +145,6 @@ test("TS-17 a failed Turn ending carries its report as the wire gave it and no o
 		assert.deepEqual(entry.report, failed ? report : null, ending);
 		assert.equal(entry.text, undefined, ending);
 	}
-	// The failed endings include the two the client once left without text.
 	assert.deepEqual(endings.filter((ending) => ENDING_SIGN[ending] === "failed"),
 		["context_full", "provider_refused", "out_of_quota", "provider_unavailable", "failed"]);
 });
@@ -190,7 +189,6 @@ for (const follow of [false, true]) {
 				aggregates: { as_of: first ? position : "9", call_activity: { total: "0", entries: [] }, queued: { count: "0" } }, work: { actions: { stop: false, interrupt: null, decide: null }, state: { kind: "working" } },
 			}));
 		};
-		// A following traversal needs a line; its second page is owed by the first page's `more`, not by a nudge.
 		const link: Link = follow ? scriptedLink(exchange).link : { exchange };
 		const feed = listActivity(link, "k7m2qx", { follow, signal: controller.signal });
 		try {
@@ -367,7 +365,6 @@ test("TS-7 feed parts entries", async () => {
 		assert.ok(entry && (entry.kind === "user" || entry.kind === "tool_result"));
 		assert.equal(entry.contentBytes, "99");
 		assert.equal("text" in entry, false);
-		// Inline text stops at 16 KiB for the entry: 2 + 16380 + 2 bytes fit, the last byte does not.
 		assert.deepEqual(entry.parts, [
 			{ ordinal: 0, type: "text", bytes: "2", sha256: "a", text: "hi" },
 			{ ordinal: 1, type: "text", bytes: "16385", sha256: "b", truncated: true },
@@ -382,16 +379,13 @@ test("TS-7 feed parts entries", async () => {
 		await assert.rejects(session.readPart(entry, -1), RangeError);
 		await assert.rejects(session.readContent(entry), { name: "ContentIsPartsError", message: /readPart/ });
 		await assert.rejects(session.readContentBytes(entry), { name: "ContentIsPartsError", message: /readPart/ });
-		// The Host decides, so an entry without its content value is refused the same way.
 		await assert.rejects(session.readContent({ position: entry.position, ordinal: entry.ordinal }), { name: "ContentIsPartsError" });
 		assert.ok(requests.some((request) => request.path === "/v1/public-parts" && JSON.stringify(request.body.owner) === JSON.stringify(owner)));
 	}
 	assert.equal(requests.filter((request) => request.path === "/v1/public-parts").length, 2);
-	// The feed reads no bytes of a truncated part: both reads of part 1 are readPart's.
 	assert.equal(requests.filter((request) => request.path === "/v1/public-part-content" && request.body.part === "1").length, 2);
 	assert.equal(requests.filter((request) => request.path === "/v1/public-part-content" && request.body.part === "5").length, 0);
 
-	// An abort during an entry's parts stops before the next part is read.
 	const abort = new AbortController();
 	const before = requests.length;
 	onPart = () => abort.abort();
@@ -401,7 +395,6 @@ test("TS-7 feed parts entries", async () => {
 	assert.equal(aborted.length, 1);
 	assert.deepEqual(requests.slice(before).filter((request) => request.path === "/v1/public-part-content").map((request) => request.body.part), ["0"]);
 
-	// A failing parts list rejects the feed at that entry, after the entries before it.
 	failParts = true;
 	const seen: FeedEntry[] = [];
 	await assert.rejects((async () => { for await (const entry of session.listActivity()) seen.push(entry); })(), { code: "ContentNotFound" });

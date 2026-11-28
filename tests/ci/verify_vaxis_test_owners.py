@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Verify the pinned Vaxis invariant owners against the dependency source."""
 import hashlib
 import json
 from pathlib import Path, PurePosixPath

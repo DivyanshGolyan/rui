@@ -1,8 +1,3 @@
-"""Real-Host `watch_github_pr` cases: a change wakes the model, Stop settles, a lost Host never replays.
-
-The Host runs in a pause build with `--test-github-api-origin`, so its requests reach a loopback GitHub stand-in
-instead of api.github.com; `gh` is a fake that logs every call and never prints a token the fixture did not mint.
-"""
 import http.server
 import ipaddress
 import json
@@ -30,7 +25,6 @@ def loopback_url(server, path=""):
 
 
 def install_gh(directory, accounts):
-    """A gh that answers `auth status` and `auth token`, logging each call with the ambient token names it saw."""
     directory.mkdir(mode=0o700)
     (directory / "accounts.json").write_text(json.dumps(accounts))
     script = directory / "gh"
@@ -59,8 +53,6 @@ def gh_calls(directory):
 
 
 class GitHub(TestHTTPServer):
-    """Serves one open pull request whose head the test moves."""
-
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
         self.head = FIRST_HEAD
@@ -123,7 +115,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def scrubbed_environment(home, gh_directory):
-    """The Host and its callers see a clean HOME, the fake gh first on PATH and ambient tokens that must be ignored."""
     saved = os.environ.copy()
     for name in list(os.environ):
         if name.startswith(("RUI_", "GH_", "GITHUB_")):
@@ -137,8 +128,6 @@ def scrubbed_environment(home, gh_directory):
 
 
 def prove_watch(state, mode):
-    """PRW-72: a model's watch call runs; a head change wakes the model with the snapshot inline; Stop settles
-    the watch without waking it; a Host that dies leaves it indeterminate and the watch is never replayed."""
     case = pathlib.Path(state) / f"watch-{mode}"
     case.mkdir(mode=0o700)
     workspace = case / "workspace"
@@ -152,7 +141,6 @@ def prove_watch(state, mode):
     provider = fixture.SuccessEndpoint([
         fixture.sse_tool_calls("watch-call", [("watch_github_pr", "watch", arguments)]),
         fixture.sse_answer("continued", "continued-r", "continued-m", "watch started")[0],
-        # Stop settles without waking the model, so only the other endings consume a wake answer.
         *([] if mode == "stop" else [fixture.sse_answer("woken", "woken-r", "woken-m", "watch result received")[0]]),
         fixture.sse_answer("barrier", "barrier-r", "barrier-m", "barrier complete")[0],
     ])
@@ -177,7 +165,6 @@ def prove_watch(state, mode):
         )["context"]["session"]
         fixture.message(case, store, "message", session, "Watch the pull request")
         action = wait(lambda: action_for(store, session), "watch awaiting approval")["action"]
-        # The exact arguments the model proposed are what the Host runs; there is no second binding step.
         assert fixture.read_action(store, session, action, "arguments") == arguments.encode()
         allow(case, store, "allow", session, action)
         wait(lambda: github.request_count() >= 6, "baseline observation")
@@ -187,7 +174,6 @@ def prove_watch(state, mode):
         assert len(provider.requests) == 2, provider.requests
         running = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
         assert running["state"] == "attempted" and running["final"] is None, running
-        # Only the named account's token was ever asked for, and the ambient token variables never reached gh.
         calls = gh_calls(gh)
         assert [call["argv"][-2] for call in calls] == ["alice"] and all(not call["ambient"] for call in calls), calls
         assert all(request["authorized"] for request in github.requests), github.requests
@@ -202,7 +188,6 @@ def prove_watch(state, mode):
             woken = json.loads(provider.requests[-1])
             message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
             assert message[0]["text"] == f"[Rui: background Action {action} reached its final Resolution. The result follows.]\n", message
-            # The Resolution arrives inline: the model never needs another round trip to read it.
             resolution = json.loads(message[1]["text"])
             assert resolution["outcome"] == "changed" and resolution["changed"] == ["head"], resolution
             assert resolution["snapshot"]["head_sha"] == SECOND_HEAD and resolution["snapshot"]["lifecycle"] == "open", resolution
@@ -233,7 +218,6 @@ def prove_watch(state, mode):
             assert github.request_count() == before, "a recovered Host replayed the watch"
             assert len(gh_calls(gh)) == 1, gh_calls(gh)
 
-        # A full Turn after settlement shows nothing was left behind to wake or restart.
         settled = github.request_count()
         calls_after = len(gh_calls(gh))
         fixture.message(case, store, "barrier", session, "Continue after the watch")

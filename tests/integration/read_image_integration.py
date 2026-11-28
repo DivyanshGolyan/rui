@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Real-Host image Action authorization, explicit failures and pending lifecycle."""
 import base64
 import http.server
 import json
@@ -47,7 +46,6 @@ def prove_case(root, name):
             "truncated-jpeg": b"\xff\xd8\xff\xe0\x00\x10JFIF\x00",
         }[name])
     elif name == "oversized":
-        # Sparse input keeps this failure independent of fixture memory usage.
         with source.open("wb") as output:
             output.write(PNG.read_bytes())
             limits = (fixture.ROOT / "src/input_media.zig").read_text()
@@ -124,8 +122,6 @@ def prove_case(root, name):
             assert_no_file_access()
             assert fixture.read_action(store, session, action, "arguments") == arguments.encode()
             if name == "ask-missing":
-                # A missing path must be admitted without stat/open. The snapshot
-                # must see bytes created only after the permission request exists.
                 assert not source.exists()
                 source.write_bytes(PNG.read_bytes())
                 allow(state, store, "allow", session, action)
@@ -199,7 +195,6 @@ def prove_case(root, name):
             lambda remaining: fixture.command("session", "inspect", "--store", store, "--session", session,
                                               timeout=remaining)["execution"], deadline)
         if name == "ask-missing":
-            # The Session holding an image Resolution opens in the TUI, which shows its placeholder.
             home = state / "home"
             home.mkdir()
             with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store), "--", session],
@@ -212,8 +207,6 @@ def prove_case(root, name):
                 assert entered.wait(timeout=5) == 0
             print("read_image ask-missing: Session resumed in the TUI with its image placeholder")
         if expected == "succeeded":
-            # The provider proves typed delivery; inspect the committed
-            # Resolution after releasing the Store lease.
             fixture.stop_host(processes.pop())
             saved = rows(store, "SELECT resolution_code,acceptance_position FROM action_operation WHERE session_ref=? AND action_id=?", (session, int(action)))
             assert len(saved) == 1 and saved[0][0] == expected and saved[0][1] > 0, saved

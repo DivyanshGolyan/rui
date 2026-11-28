@@ -576,7 +576,6 @@ pub const Held = struct {
     unchanged: ?[]const u8 = null,
     store: ?[]const u8 = null,
     not_sent: bool = true,
-    /// The settings a `missing_settings` rejection named; the line spells each one.
     missing: ?required_settings.Missing = null,
 };
 
@@ -616,7 +615,6 @@ pub fn writeSavedLine(out: *std.Io.Writer, code: Code, held: Held) error{WriteFa
     return renderLine(out, code, .{ .resource = held.resource, .operation = held.operation, .missing = held.missing }, true);
 }
 
-/// `--model, --workspace: A new Session is missing a model and a Workspace.`
 fn writeMissing(out: *std.Io.Writer, missing: required_settings.Missing) error{WriteFailed}!void {
     var flags = missing.iterator();
     var first = true;

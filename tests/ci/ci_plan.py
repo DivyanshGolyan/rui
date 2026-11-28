@@ -27,7 +27,6 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
                               'manual_checks')) or p.get('unit_compile_required', False):
         kind = ChangeKind.NORMAL
     if main_red and event_name == 'pull_request':
-        # While main is red a PR selects nothing; admission fails it without spending runner minutes.
         kind = ChangeKind.DOCUMENTATION
         for key in ('native_required', 'mac_required', 'upgrade_required', 'manual_checks', 'unit_compile_required'):
             if key in p:
@@ -35,7 +34,6 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
     p['change_kind'] = kind.value
     draft_run = event_name == 'pull_request' and draft
     p['draft_run'] = draft_run
-    # Only a pull request's changed paths may skip a policy self-check; main and Promote run them all.
     if event_name != 'pull_request' or promotion:
         p['policy_skips'] = []
     ready_pr = event_name == 'pull_request' and not draft_run
@@ -61,17 +59,11 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         quarantine = 'off'
     elif promotion:
         core = set(PROMOTION_CORE_TARGETS)
-        # Every check the PR tier skips runs here whatever the batch touched: the LLVM frame
-        # gate, the Store statement table comparison and the live MySQL wire client, as well
-        # as native macOS below.
         p['targets'] = sorted(normalize(set(p['targets']) | core) | PROMOTION_EXTRA_TARGETS)
         p['targets'] = sorted(set(p['targets']) | live_mysql_suites(p['targets'], p['mysql_suites']))
         p['native_targets'] = sorted(normalize(set(p['native_targets']) | core))
         p['retry'] = False
     elif ready_pr:
-        # The PR tier: select_tests.fast_tier's targets, the unit roots and own-file checks. Promotion
-        # owns every other fixture, whole-suite gates, live engines, macOS, the upgrade,
-        # cache-execution and Linux memory checks.
         p['targets'] = list(p['fast_targets'])
         p['native_targets'] = []
         p['cache_execution_checks'] = False
@@ -97,13 +89,10 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         if not {'test', 'check', 'check-full'} & set(compile_targets):
             compile_targets = sorted(set(compile_targets) | {'test'})
     p['linux_compile_targets'] = compile_targets
-    # A ready normal PR runs as one job: policy, one compile and its tier's targets on one runner.
     pr_job = ready_pr and kind == ChangeKind.NORMAL
     outputs = dict(
         pr_job=pr_job,
-        # The ready PR runs the live MySQL migration check on a MySQL 8.4 server it starts itself (check.yml pr_linux).
         pr_mysql_migration=pr_job and bool(p.get('mysql_migration', False)),
-        # The Store tests that run on MySQL in that check; the rest of test-store runs on SQLite (store_shards.py).
         pr_mysql_tests=' '.join(p.get('mysql_tests', [])) if pr_job and p.get('mysql_migration', False) else '',
         pr_setup_targets=sorted(set(p['targets']) | set(compile_targets)) if pr_job else [],
         change_kind=kind.value,

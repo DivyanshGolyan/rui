@@ -40,7 +40,6 @@ fn read(dir: std.Io.Dir) !Loaded {
     return .{ .values = try document.decode(migrated orelse bytes[0..count]), .migrated = migrated != null };
 }
 
-/// Reads the saved defaults; a file an earlier release wrote is saved once as the current document.
 pub fn load(home: []const u8) !Values {
     var path: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const directory = try directoryPath(home, &path);

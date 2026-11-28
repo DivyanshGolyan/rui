@@ -24,7 +24,6 @@ const Self = @This();
 const focus = @import("chat_info_focus.zig");
 const connection = @import("connection.zig");
 
-/// Row indices of the Chat panel: its fields, then its actions.
 const effort_row = @backingInt(focus.Focus.effort);
 const permissions_row = @backingInt(focus.Focus.permissions);
 const tools_row = @backingInt(focus.Focus.tools);
@@ -45,7 +44,6 @@ pub const Edit = union(enum) {
     connection: []const u8,
     label: []const u8,
 
-    /// The edit with its text copied into `buffer`, so it outlives the caller's bytes.
     pub fn copiedInto(self: Edit, buffer: []u8) error{ValueTooLong}!Edit {
         switch (self) {
             inline .label, .model, .connection => |text, tag| {
@@ -94,7 +92,6 @@ effort_count: usize = 0,
 tool_draft: ?tools.Selection = null,
 tool_labels: [std.enums.values(tools.BuiltInTool).len][]const u8 = undefined,
 model_choice: ModelChoice = .{},
-/// The connections of this Host's model menu other than the chat's own: where an Account choice may go.
 accounts: connection_names.NameSet = .{},
 account_choices: connection_names.NameSet = .{},
 account_labels: [connection.max_served][]const u8 = undefined,
@@ -261,7 +258,6 @@ fn bind(self: *Self) void {
         .hover_style = look.hover,
         .quiet = look.quiet,
     });
-    // Draw sets show_title, stacked_actions and action_gap; keep them, since event routing reads them between draws.
     var next = self.panel.props;
     next.title = self.title();
     next.userdata = self;
@@ -350,7 +346,6 @@ fn openAccounts(self: *Self) void {
     self.panel.openChoice(self.account_labels[0..self.account_choices.len], 0);
 }
 
-/// The model menu names every connection the Host serves; the chat's own is not a place to move to.
 fn collectAccounts(self: *Self) void {
     self.accounts = .{};
     if (!self.ready) return;
@@ -610,7 +605,6 @@ fn drawBodyContents(self: *Self, ctx: vxfw.DrawContext, show_title: bool) !vxfw.
     if (self.ready) {
         self.fields[3].value = try self.folderValue(ctx, Panel.valueWidth(size.width));
         self.fields[model_row].value = try safe(ctx.arena, self.session.model.slice());
-        // Without a trigger (a codec that does not compact) the context row is omitted.
         if (self.contextReading()) |reading| {
             var context: std.Io.Writer.Allocating = .init(ctx.arena);
             try status.writeGrouped(&context.writer, reading.estimate);
@@ -910,7 +904,7 @@ test "Chat info read-only rows are skipped by arrows and never activated" {
         try std.testing.expectEqual(@as(?Edit, null), fixture.edit);
     }
     try press(&page, &ctx, vaxis.Key.escape);
-    try std.testing.expect(!ctx.consume_event); // The owner may close this panel.
+    try std.testing.expect(!ctx.consume_event);
 }
 
 test "Chat info rename edits title saves label and Escape cancels only edit" {
@@ -2099,7 +2093,6 @@ test "Chat info routes horizontal and forward reverse Tab without opening choice
     try press(&page, &ctx, vaxis.Key.down);
     try press(&page, &ctx, vaxis.Key.right);
     try std.testing.expectEqual(@as(usize, 8), page.panel.selected);
-    // Tab is defined only over the controls actually drawn this frame.
     _ = try dumpWidget(page.bodyWidget(), arena.allocator(), 99, 20);
     try press(&page, &ctx, vaxis.Key.tab);
     try std.testing.expectEqual(@as(usize, 9), page.panel.selected);
@@ -2354,7 +2347,6 @@ test "SUI-181 Chat info shows the Account row only with a second account and swi
         const text = try dump(&page, arena.allocator(), 99, 20);
         try std.testing.expectEqual(case == 2, std.mem.indexOf(u8, text, "Account") != null);
         try std.testing.expectEqual(case == 2, page.fields[account_row].visible);
-        // A hidden row cannot be opened.
         page.panel.selected = account_row;
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqual(case == 2, page.hasChoice());
@@ -2363,7 +2355,6 @@ test "SUI-181 Chat info shows the Account row only with a second account and swi
         try std.testing.expectEqual(@as(usize, 2), page.panel.choice.?.labels.len);
         try std.testing.expectEqualStrings("codex", page.panel.choice.?.labels[0]);
         try std.testing.expectEqualStrings("work", page.panel.choice.?.labels[1]);
-        // Choosing the chat's own connection saves nothing.
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqual(@as(usize, 0), fixture.save_calls);
         try std.testing.expect(page.pending == null);
@@ -2373,11 +2364,9 @@ test "SUI-181 Chat info shows the Account row only with a second account and swi
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqualStrings("work", fixture.edit.?.connection);
         try std.testing.expectEqual(@as(?usize, account_row), page.pending);
-        // A refusal from the Host stays on the row.
         fixture.state_value = .failed;
         try page.widget().handleEvent(&ctx, .tick);
         try std.testing.expectEqualStrings(" · couldn't save", page.failures[account_row].?);
-        // Focus keys pass through the row between Model and the actions.
         page.panel.selected = model_row;
         try press(&page, &ctx, vaxis.Key.down);
         try std.testing.expectEqual(account_row, page.panel.selected);

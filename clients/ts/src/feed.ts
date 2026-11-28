@@ -123,7 +123,6 @@ function contentOf(payload: Record<string, unknown>): ContentValue | undefined {
 function entryOf(row: Row): { entry: FeedEntry; reference: Schemas["ContentValue"] | undefined } {
 	const [kind, payload] = Object.entries(row.value)[0] as [FeedKind, Record<string, unknown>];
 	const reference = contentOf(payload);
-	// A failed Turn's words are its `report`, carried by the row; a finished Turn's answer is its assistant entry and a stopped one has none.
 	const wanted = kind !== "turn_ended";
 	const entry = {
 		kind,
@@ -172,7 +171,6 @@ function contentBody(store: string, session: string, entry: { position: string; 
 
 const MAX_CONTENT_BYTES = 1024 * 1024 * 1024;
 
-/** The Host owns the rule: its text route refuses a parts value as `ContentIsParts`. */
 export async function readContentBytes(link: Link, session: string, entry: { position: string; ordinal: string }, options: ContentOptions = {}): Promise<Buffer> {
 	try {
 		return await link.exchange("/v1/activity-content", (store) => contentBody(store, session, entry, options), undefined, { max: MAX_CONTENT_BYTES });
@@ -186,7 +184,6 @@ export async function readContent(link: Link, session: string, entry: { position
 	return (await readContentBytes(link, session, entry, options)).toString("utf8");
 }
 
-/** A page request: the next row's cursor, the `since` token of the last full reply, and the kinds. `end` pins a bounded traversal. */
 export interface PageRequest {
 	end: string | null;
 	position: string;
@@ -208,7 +205,6 @@ function startOf(after: string | undefined): { position: string; ordinal: string
 	return after === undefined ? { position: "0", ordinal: null } : decodeCursor(after);
 }
 
-/** One page's rows as entries, with their inline content read in order. Stops at an abort. */
 async function* entriesOf(link: Link, session: string, items: readonly Row[], signal: AbortSignal | undefined): AsyncGenerator<FeedEntry, void, undefined> {
 	for (const row of items) {
 		if (signal?.aborted) return;
@@ -216,7 +212,6 @@ async function* entriesOf(link: Link, session: string, items: readonly Row[], si
 		if (reference && "content" in entry) {
 			if (reference.type === "parts") {
 				entry.parts = await listParts(link, session, reference.owner);
-				// One entry inlines at most INLINE_TEXT_BYTES across its Text parts, as a text entry does.
 				let inline = INLINE_TEXT_BYTES;
 				for (const part of entry.parts) {
 					if (part.type !== "text") continue;
@@ -241,10 +236,6 @@ async function* entriesOf(link: Link, session: string, items: readonly Row[], si
 	}
 }
 
-/**
- * Follows a Session's feed on the client's one line: yields each new row once, in order. Each nudge for the Session reads
- * from this iterator's cursor (`Follows`); an idle Session makes no reads until the Host nudges it.
- */
 export async function* watchActivity(link: Link, session: string, options: WatchOptions = {}, observe?: (target: InterruptTarget | null) => void): AsyncGenerator<FeedEntry, void, undefined> {
 	const follows = link.follows;
 	if (!follows) throw new RuiUnavailableError("this client has no line to follow a Session on");
@@ -261,7 +252,6 @@ export async function* watchActivity(link: Link, session: string, options: Watch
 	}
 }
 
-/** The Session's feed from `after` to its current end, or with `follow`, `watchActivity`. */
 export async function* listActivity(link: Link, session: string, options: ListActivityOptions = {}, observe?: (target: InterruptTarget | null) => void): AsyncGenerator<FeedEntry, void, undefined> {
 	if (options.follow) {
 		yield* watchActivity(link, session, options, observe);

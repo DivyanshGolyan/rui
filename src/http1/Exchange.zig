@@ -20,7 +20,23 @@ pub const Event = union(enum) {
     end,
 };
 
-const State = enum { connecting, open, done };
+const State = enum {
+    connecting,
+    open,
+    done,
+
+    const Transition = enum { connected, finished };
+
+    fn next(state: State, transition: Transition) State {
+        return switch (transition) {
+            .connected => switch (state) {
+                .connecting => .open,
+                .open, .done => state,
+            },
+            .finished => .done,
+        };
+    }
+};
 
 fd: std.posix.fd_t,
 state: State,
@@ -61,7 +77,7 @@ pub fn init(self: *Exchange, target: request.Target, bytes: []const u8) error{ L
     if (!socket_os.configure(fd, true)) return error.LocalFailure;
     while (true) switch (std.posix.errno(std.c.connect(fd, @ptrCast(&storage), length))) {
         .SUCCESS => {
-            self.state = .open;
+            self.state = self.state.next(.connected);
             return;
         },
         .INTR => continue,
@@ -74,7 +90,7 @@ pub fn init(self: *Exchange, target: request.Target, bytes: []const u8) error{ L
 pub fn deinit(self: *Exchange) void {
     if (self.fd >= 0) _ = std.c.close(self.fd);
     self.fd = -1;
-    self.state = .done;
+    self.state = self.state.next(.finished);
 }
 
 pub fn events(self: *const Exchange) i16 {
@@ -93,7 +109,7 @@ pub fn advance(self: *Exchange) Error!Event {
     while (true) switch (self.state) {
         .connecting => {
             switch (socket_os.connectStatus(self.fd)) {
-                .connected => self.state = .open,
+                .connected => self.state = self.state.next(.connected),
                 .pending => return .waiting,
                 .refused => return error.ConnectFailed,
                 .failed => return error.LocalFailure,
@@ -352,4 +368,74 @@ test "a malformed response is refused, not read as a body" {
     defer server.stop();
     var out: Outcome = .{};
     try std.testing.expectError(error.InvalidFraming, post(&server, "{}", &out));
+}
+
+fn postBytes(buffer: []u8, target: request.Target, body: []const u8) ![]const u8 {
+    var writer: std.Io.Writer = .fixed(buffer);
+    try request.writePost(&writer, target, &.{}, body.len);
+    try writer.writeAll(body);
+    return writer.buffered();
+}
+
+fn expectHere(source: std.builtin.SourceLocation, condition: bool) !void {
+    if (!condition) {
+        std.debug.print("EXR-105 assertion at {s}:{d}\n", .{ source.file, source.line });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "EXR-105 an exchange moves through every state x transition as its rules say" {
+    var url_buffer: [64]u8 = undefined;
+    var bytes: [512]u8 = undefined;
+    var server: TestServer = .{ .listener = -1, .port = 0, .reply = &.{"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"} };
+    try server.start();
+    defer server.stop();
+    const target = try request.parseTarget(try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{server.port}));
+    var exchange: Exchange = undefined;
+    try exchange.init(target, try postBytes(&bytes, target, "{}"));
+    defer exchange.deinit();
+    try std.testing.expect(!exchange.requestSent());
+    try std.testing.expect(exchange.events() != 0);
+    var out: Outcome = .{};
+    try drive(&exchange, &out);
+    try std.testing.expectEqual(@as(u16, 200), out.status);
+    try std.testing.expectEqualStrings("ok", out.body[0..out.body_len]);
+    try std.testing.expect(exchange.requestSent());
+    try expectHere(@src(), exchange.events() == 0);
+    try std.testing.expectEqual(Event.end, try exchange.advance());
+
+    var early: Exchange = undefined;
+    try early.init(target, try postBytes(&bytes, target, "{}"));
+    early.deinit();
+    try expectHere(@src(), early.events() == 0);
+    try std.testing.expectEqual(Event.end, try early.advance());
+
+    var refused_url: [64]u8 = undefined;
+    const refused_port = try @import("../socket_fixture.zig").refusedPort();
+    const refused_target = try request.parseTarget(try std.fmt.bufPrint(&refused_url, "http://127.0.0.1:{d}/mcp", .{refused_port}));
+    var refused: Exchange = undefined;
+    var refused_out: Outcome = .{};
+    if (refused.init(refused_target, try postBytes(&bytes, refused_target, "{}"))) |_| {
+        try std.testing.expectError(error.ConnectFailed, drive(&refused, &refused_out));
+    } else |err| {
+        try std.testing.expectEqual(error.ConnectFailed, err);
+    }
+    refused.deinit();
+    try expectHere(@src(), refused.events() == 0);
+    try std.testing.expectEqual(Event.end, try refused.advance());
+    try std.testing.expect(!refused_out.sent);
+
+    const Row = struct { from: State, transition: State.Transition, to: State };
+    const rows = [_]Row{
+        .{ .from = .connecting, .transition = .connected, .to = .open },
+        .{ .from = .connecting, .transition = .finished, .to = .done },
+        .{ .from = .open, .transition = .connected, .to = .open },
+        .{ .from = .open, .transition = .finished, .to = .done },
+        .{ .from = .done, .transition = .connected, .to = .done },
+        .{ .from = .done, .transition = .finished, .to = .done },
+    };
+    for (rows) |row| {
+        errdefer std.debug.print("from {s} transition {s}\n", .{ @tagName(row.from), @tagName(row.transition) });
+        try std.testing.expectEqual(row.to, row.from.next(row.transition));
+    }
 }

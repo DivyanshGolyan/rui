@@ -1,5 +1,4 @@
 #!/bin/bash
-# Run as the Mac's administrator, not with sudo. Only the local setup phase elevates.
 set -euo pipefail
 umask 077
 REPOSITORY=DivyanshGolyan/rui
@@ -127,10 +126,7 @@ root_install() {
     [[ $EUID == 0 && -d $stage ]] || fail 'Internal setup requires root and a staging directory.'
     runner_name=$(cat "$stage/runner-name")
     python_path=$(cat "$stage/python-path")
-    # Refuse symlinked policy parents: ownership of the leaf alone cannot protect a hook.
     [[ ! -L $RUNNER_HOME && ! -L $RUNNER_DIR ]] || fail 'Runner home or runner directory is a symlink.'
-    # Record ownership before creating the directory-service record. An interrupted
-    # creation can then be repaired without adopting an unrelated partial account.
     if /usr/bin/dscl . -read /Users/ruici >/dev/null 2>&1; then
         account_home=$(/usr/bin/dscl . -read /Users/ruici NFSHomeDirectory 2>/dev/null || true)
         if [[ $account_home != 'NFSHomeDirectory: /Users/ruici' ]]; then
@@ -145,7 +141,6 @@ root_install() {
         /usr/sbin/chown root:wheel "$RUNNER_HOME"
         /bin/chmod -N "$RUNNER_HOME"
         /bin/chmod 755 "$RUNNER_HOME"
-        # Persist new-install intent before creating even a partial account record.
         runner_name=$(registration_state "$stage" prepare "$new_install" "$runner_name")
         [[ ! -L $RUNNER_HOME/.rui-runner-account ]] || fail 'Account marker is a symlink.'
         uid=499
@@ -162,7 +157,6 @@ root_install() {
     /usr/sbin/chown root:wheel "$RUNNER_HOME"
     /bin/chmod -N "$RUNNER_HOME"
     /bin/chmod 755 "$RUNNER_HOME"
-    # Repairs preserve the installed name even after LocalHostName changes.
     runner_name=$(registration_state "$stage" prepare "$new_install" "$runner_name")
     # dscl exits 0 for a missing key ("No such key: UniqueID"), so check its output.
     if [[ $(/usr/bin/dscl . -read /Users/ruici UniqueID 2>/dev/null) != 'UniqueID: '* ]]; then
@@ -186,7 +180,6 @@ root_install() {
     /usr/sbin/chown root:wheel "$RUNNER_HOME"
     /bin/chmod -N "$RUNNER_HOME"
     /bin/chmod 755 "$RUNNER_HOME"
-    # Only these children are writable by jobs. The policy's parents stay root-owned.
     for directory in actions-runner .cache .config .local .npm .cargo .rustup Library tmp go tool-cache; do
         [[ ! -L $RUNNER_HOME/$directory ]] || fail "Runner directory is a symlink: $directory"
         /bin/mkdir -p "$RUNNER_HOME/$directory"
@@ -198,12 +191,9 @@ root_install() {
     /usr/sbin/chown root:wheel "$RUNNER_HOME/.rui-runner-hooks"
     /bin/chmod -N "$RUNNER_HOME/.rui-runner-hooks"
     /bin/chmod 755 "$RUNNER_HOME/.rui-runner-hooks"
-    # Validate service access before interrupting an existing runner.
     as_runner "$python_path" -I -S -c 'import sys; assert sys.version_info >= (3, 11)'
-    # The inner bash expands these variables after switching to ruici.
     # shellcheck disable=SC2016
     as_runner /bin/bash -c 'for tool in python3 git curl tmux go node npm screen openssl tar gzip unzip zip rsync zstd perl xz cc make; do command -v "$tool" >/dev/null || exit; done'
-    # A failed update leaves the old registration available for repair or uninstall.
     if /bin/launchctl print "system/$LABEL" >/dev/null 2>&1; then
         /bin/launchctl bootout "system/$LABEL"
     fi
@@ -221,21 +211,15 @@ root_install() {
     /bin/rm -f "$RUNNER_HOME/.rui-runner-deregistered"
     runner_name=$(registration_state "$stage" intent false "$runner_name")
     if [[ -e $RUNNER_DIR/.runner || -L $RUNNER_DIR/.runner ]]; then
-        # Runner-owned removal resets local credentials. --replace repairs the same
-        # remote name even when an old local registration was deleted on GitHub.
-        # The inner bash expands these variables after switching to ruici.
         # shellcheck disable=SC2016
         as_runner /bin/bash -c 'cd "$1"; exec ./config.sh remove --local' bash "$RUNNER_DIR"
     fi
-    # The token crosses sudo only as a private filename, never in privilege argv.
-    # The inner bash expands these variables after switching to ruici.
     # shellcheck disable=SC2016
     as_runner /bin/bash -c 'cd "$1"; token=$(cat "$2"); exec ./config.sh --unattended --url https://github.com/DivyanshGolyan/rui --token "$token" --name "$3" --labels rui-mac --work _work --replace' \
         bash "$RUNNER_DIR" "$RUNNER_HOME/.rui-runner-hooks/registration-token" "$runner_name"
     runner_name=$(registration_state "$stage" complete false "$runner_name")
     /bin/rm -f "$RUNNER_HOME/.rui-runner-hooks/registration-token"
     trap - EXIT
-    # Preserve runner-managed environment entries while repairing this one hook setting.
     as_runner "$python_path" -I -S - "$RUNNER_DIR/.env" "$RUNNER_HOME/.rui-runner-hooks/job-started.sh" <<'PY'
 from pathlib import Path
 import sys
@@ -341,7 +325,6 @@ if (( (8#$home_mode & 077) != 0 )); then
     printf '%s\n' "Warning: $HOME is accessible by group/other users. Re-run with --lock-home to chmod 700 it." >&2
 fi
 check_github
-# These settings and token requests intentionally run under the administrator's gh identity.
 gh api --method PUT "repos/$REPOSITORY/actions/permissions/fork-pr-contributor-approval" \
     -f approval_policy=all_external_contributors >/dev/null
 secrets=$(gh api "repos/$REPOSITORY/actions/secrets" --paginate --jq '.secrets[].name')
@@ -357,7 +340,6 @@ python3 "$SCRIPT_DIR/../mac_runner.py" allowlist > "$stage/allowlist"
 [[ -s $stage/allowlist ]] || fail 'The runner allowlist is empty.'
 printf '%s\n' "$runner_python" > "$stage/python-path"
 /usr/sbin/scutil --get LocalHostName | python3 -c 'import sys; name=sys.stdin.read().strip(); assert name and "\n" not in name; print(name + "-rui")' > "$stage/runner-name"
-# Public release metadata supplies both the exact asset URL and release-note checksum.
 curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
     https://api.github.com/repos/actions/runner/releases/latest -o "$stage/release.json"
 python3 - "$stage" <<'PY'
@@ -388,7 +370,6 @@ curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
     "$(cat "$stage/download-url")" -o "$stage/runner.tar.gz"
 actual=$(/usr/bin/shasum -a 256 "$stage/runner.tar.gz")
 [[ ${actual%% *} == "$(cat "$stage/expected-sha256")" ]] || fail 'Runner archive SHA256 mismatch.'
-# Preserve any prior ID whose remote name changed instead of replacing its evidence.
 gh api "repos/$REPOSITORY/actions/runners" --paginate --slurp > "$stage/runner-pages.json"
 python3 - "$stage" <<'PY'
 import json

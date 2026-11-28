@@ -25,8 +25,6 @@ import subprocess
 import sys
 from typing import NamedTuple
 
-# Socket sends, plain writes, thread wake-ups and reads: the handoffs where the
-# known races sat. Stalling exit as well as entry delays the thread after it wakes.
 SYSCALLS = ("sendmsg", "write", "futex", "read")
 WHERE = ("enter", "exit")
 # strace counts each thread's calls separately, so when=N stalls the Nth call of
@@ -49,7 +47,6 @@ class Stall(NamedTuple):
 
 
 def stalls(seed: int, runs: int) -> list[Stall]:
-    """The stall each run injects; one seed always names the same runs."""
     chooser = random.Random(seed)
     return [Stall(chooser.choice(SYSCALLS), chooser.choice(WHERE), chooser.randint(1, MAX_CALL))
             for _ in range(runs)]
@@ -106,7 +103,6 @@ def gh(*args: str) -> str:
 
 
 def file(run_url: str, sha: str, call=gh) -> str:
-    """Records a failed sweep on the one open race-sweep issue, opening it if none is open."""
     body = (f"Race sweep failed on `{sha}`: {run_url}\n\n"
             "The run's step summary gives each failure's reproduction command. "
             "See docs/verification/gates.md#race-sweep before calling one a race.")

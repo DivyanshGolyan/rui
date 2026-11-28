@@ -1245,7 +1245,6 @@ def read_image_cases(state, processes, endpoints):
             {"role": "user", "content": [{"type": "input_text", "text": "Read the image in this workspace"}]},
         ], continuation
 
-        # A later request must use the saved observation, even without its source file.
         image.unlink()
         crash_host(host, state, "image-" + label)
         processes.remove(host)
@@ -1797,7 +1796,6 @@ def main(mode="all", correlation_case="all"):
         assert continuation_before_admission_crash["returncode"] == -signal.SIGKILL
         with sqlite3.connect(continuation_store / "rui.sqlite3") as database:
             assert database.execute("SELECT count(*) FROM model_operation").fetchone() == (1,)
-        # EXR-58
         continuation_handoff = PauseGate("model.before_handoff")
         releases.append(continuation_handoff.close)
         continuation_host = start_host(
@@ -3804,7 +3802,6 @@ def main(mode="all", correlation_case="all"):
         endpoints[prelaunch_endpoint] = prelaunch_thread
         prelaunch_thread.start()
         prelaunch_store = state / "crash-prelaunch-store"
-        # EXR-57
         prelaunch_handoff = PauseGate("model.before_handoff")
         releases.append(prelaunch_handoff.close)
         prelaunch_host = start_host(
@@ -3950,7 +3947,6 @@ def main(mode="all", correlation_case="all"):
         endpoints[sealed_endpoint] = sealed_thread
         sealed_thread.start()
         sealed_store = state / "crash-sealed-store"
-        # EXR-62
         sealed_result = PauseGate("model.result_ready")
         releases.append(sealed_result.close)
         sealed_host = start_host(
@@ -4928,7 +4924,6 @@ def main(mode="all", correlation_case="all"):
         endpoints[preparation_stop_endpoint] = preparation_stop_thread
         preparation_stop_thread.start()
         preparation_stop_store = state / "preparation-stop-store"
-        # EXR-63
         preparation_stop_gate = PauseGate("model.preparation_advanced", occurrence=1)
         releases.append(preparation_stop_gate.close)
         preparation_stop_host = start_host(
@@ -5021,7 +5016,6 @@ def main(mode="all", correlation_case="all"):
         )
         stop_host(offline_shutdown_host)
         processes.remove(offline_shutdown_host)
-        # EXR-64
         preparation_shutdown_gate = PauseGate("model.preparation_advanced", occurrence=1)
         releases.append(preparation_shutdown_gate.close)
         preparation_shutdown_host = start_host(
@@ -5392,7 +5386,6 @@ def main(mode="all", correlation_case="all"):
         )
         database.commit()
         database.close()
-        # EXR-59
         race_handoff = PauseGate("model.before_handoff")
         releases.append(race_handoff.close)
         host = start_host(race_store, url, pause=race_handoff)

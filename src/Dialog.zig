@@ -1,21 +1,13 @@
-//! A dialog above the screen: content laid on the raised ground, centred, and with room a card
-//! whose stitched edge sits one cell inside a margin of that ground (DESIGN.md §8). Root fades
-//! the covered screen onto the darker scrim beneath it. Sign-in and Settings both open as one.
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 
-/// The widest a dialog's content grows.
 pub const max_width: u16 = 72;
-/// Narrower or shorter screens give the dialog every cell, so codes and links keep their width.
 pub const min_framed: vxfw.Size = .{ .width = 40, .height = 10 };
-/// From the card's outer edge to its content: one cell of margin, the stitch, then on the
-/// sides one column of ground.
 pub const inset: vxfw.Size = .{ .width = 3, .height = 2 };
 
-/// The dialog's palette: every cell of it (title, rule, stitch, text) carries the raised ground.
 pub const Look = struct {
     ground: vaxis.Style,
     quiet: vaxis.Style,
@@ -36,7 +28,6 @@ pub const Look = struct {
         };
     }
 
-    /// The running stitch in the thread colour, on the raised ground.
     pub fn stitch(self: Look, which: widget_style.Line) vaxis.Cell {
         return @import("widgets/Stitch.zig").cell(self.caps.unicode, which, widget_style.of(self.caps, .{ .colour = .rule, .background = .raised }));
     }
@@ -46,24 +37,18 @@ pub fn framed(size: vxfw.Size) bool {
     return size.width >= min_framed.width and size.height >= min_framed.height;
 }
 
-/// The bound a dialog's content may fill on a screen of `size`.
 pub fn bound(size: vxfw.Size) vxfw.Size {
     const frame: vxfw.Size = if (framed(size)) .{ .width = 2 * inset.width, .height = 2 * inset.height } else .{};
     return .{ .width = @min(size.width - frame.width, max_width), .height = size.height - frame.height };
 }
 
-/// Where content of `content` size sits, centred on a screen of `size`.
 pub fn origin(size: vxfw.Size, content: vxfw.Size) vxfw.RelativePoint {
     return .{ .row = @intCast((size.height - content.height) / 2), .col = @intCast((size.width - content.width) / 2) };
 }
 
-/// The screen-sized layer for drawn `content`: centred above the card when framed; otherwise
-/// on a cover of the raised ground, so no covered text sits beside the dialog's rows. `owner`
-/// owns the layer, so every click on the screen lands on the dialog.
 pub fn lay(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Surface, size: vxfw.Size) std.mem.Allocator.Error!vxfw.Surface {
     const at = origin(size, content.size);
     const children = try ctx.arena.alloc(vxfw.SubSurface, if (framed(size)) 2 else 1);
-    // The card lies beneath the content by z index (rendering sorts by it).
     children[0] = .{ .origin = at, .surface = content, .z_index = 1 };
     if (framed(size)) {
         children[1] = .{ .origin = .{ .row = at.row - inset.height, .col = at.col - inset.width }, .surface = try card(ctx, owner, look, content.size) };
@@ -75,8 +60,6 @@ pub fn lay(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.
     return cover;
 }
 
-/// The card under content of `content` size: a margin of ground, then the running stitch on
-/// top and bottom and its upright at the sides, then one column of ground before content.
 fn card(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Size) std.mem.Allocator.Error!vxfw.Surface {
     const size: vxfw.Size = .{ .width = content.width + 2 * inset.width, .height = content.height + 2 * inset.height };
     var surface = try vxfw.Surface.init(ctx.cell_arena, owner, size);

@@ -140,7 +140,6 @@ test "a saved MCP tool with no remote name keeps its digest and is found again, 
     const records = store_testing.hostToolRecordsWith(&.{.{ .name = "fetch_page", .owner = .mcp, .server = "docs", .description = "Fetch a page.", .input_schema = "{\"type\":\"object\"}" }});
     var digests: [records.len][32]u8 = undefined;
     for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
-    // An unprefixed MCP tool keeps the digest it had before remote names existed, so a set saved then is found now.
     const fetch_at = (tool_defs.HostToolSet{ .records = &records, .digests = &digests }).find("fetch_page").?;
     try std.testing.expectEqualStrings("d7da1c4de845e471addfa3cc2335b2c3204d24499001d6cdc5e7f94b6169d822", &std.fmt.bytesToHex(digests[fetch_at], .lower));
     const set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };

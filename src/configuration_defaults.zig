@@ -19,7 +19,6 @@ fn names(comptime text: []const u8) input.ToolsField {
     return out;
 }
 
-/// These lists borrow the request or immutable product defaults.
 fn creationProfile(model: []const u8, can_read_images: bool) *const input.ToolsField {
     return if (catalog.imageCapability(model) != .unsupported and can_read_images) &image_profile else &text_profile;
 }
@@ -80,8 +79,6 @@ pub const Resolved = struct {
     compaction_trigger: Tokens,
 };
 
-/// Admission resolves omissions only for creation, and explicit policy resets
-/// for both creation and updates. Explicit values retain their exact spelling.
 pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
     var out: Resolved = .{
         .parent_refusal = null,
@@ -92,7 +89,6 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
         .compaction_trigger = request.compaction_trigger.*,
     };
     if (request.creating) {
-        // An omitted loaded set stays omitted: it saves as equal to the tools, so all are loaded.
         out.tools = creationTools(request.tools, request.model, request.can_read_images);
         out.permission_mode = creationPermission(request.permission_mode).*;
         if (request.permission_mode.state == .omitted) if (request.preferences.permission_mode) |saved| {
@@ -128,7 +124,6 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
 
 pub const Parent = struct {
     tools: []const u8,
-    /// The app tool names the parent offers, comma-separated (the lane's app names it may use).
     apps: []const u8 = "",
     permission_mode: @import("cli_value.zig").PermissionMode,
 };
@@ -138,8 +133,6 @@ pub const ParentRefusal = union(enum) {
     permission_mode_wider_than_parent,
 };
 
-/// Parent authority is checked against the completed creation intent, including
-/// the early start_agent check, before its result can be cached.
 fn checkParent(parent: Parent, tools: *const input.ToolsField, permission: *const Choice) ?ParentRefusal {
     var requested = tools.iterator();
     while (requested.next()) |name| {
@@ -156,8 +149,6 @@ fn listsName(list: []const u8, name: []const u8) bool {
     return false;
 }
 
-// Golden values below come from 3ebdd8b's completeCreation/client_defaults,
-// rather than the resolver or product defaults being tested.
 const golden_tools = "bash find_tools message_agent read_transcript skill start_agent stop_action watch_github_pr web_search";
 
 fn choice(state: input.FieldState, text: []const u8) Choice {
@@ -252,7 +243,6 @@ fn creationFieldCases() !void {
                 const refusal = resolved.parent_refusal;
                 if (permission_state == .omitted) try std.testing.expect(refusal.? == .permission_mode_wider_than_parent) else try std.testing.expect(refusal == null);
             }
-            // The sparse input remains unchanged, including null/omitted intent.
             try std.testing.expectEqual(tools_state, tools.state);
             try std.testing.expectEqual(loaded_state, loaded.state);
             try std.testing.expectEqual(effort_state, effort.state);
@@ -363,7 +353,6 @@ test "ADM-29 configuration field wire grammar" {
             const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), json.buffered(), .{});
             var configuration: protocol.Requests(Custody).Configuration = .{ .workspace = .{ .value = .{ .len = 0 } } };
             const refusal = try protocol.parseAgentSpec(Custody, arena.allocator(), parsed.object, &configuration);
-            // Base wire grammar never admitted null tool lists or permission.
             const expected_field: ?[]const u8 = if (tools == .explicit_null) "spec.tools" else if (loaded == .explicit_null) "spec.loadedTools" else if (mode == .explicit_null) "spec.permissionMode" else null;
             if (expected_field) |field| {
                 try std.testing.expect(refusal != null);

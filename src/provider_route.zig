@@ -5,13 +5,11 @@ const Provider = provider_name.Provider;
 
 pub const Route = enum { unserved, endpoint, chatgpt_device, key_file, chatgpt_plan };
 
-/// The most connections one Host serves at once.
 pub const max_served = connection.max_served;
 comptime {
     if (built_in_names.len > connection.max_built_in) @compileError("connection.max_built_in is below the built-in provider count");
 }
 
-/// A served connection's label, as the Host shows it.
 pub const Label = struct {
     bytes: [connection.max_label_bytes]u8 = @splat(0),
     len: u8 = 0,
@@ -28,8 +26,6 @@ pub const Label = struct {
     }
 };
 
-/// One served connection: its name, label, how the Host reaches it, the wire
-/// codec its Sessions speak, and whether it runs web_search.
 pub const Entry = struct {
     name: connection.Name,
     label: Label,
@@ -38,9 +34,6 @@ pub const Entry = struct {
     web_search: bool,
 };
 
-/// The Host's served set, keyed by connection name. It lists only served
-/// names, so an absent name is unserved. `of` is the one lookup that answers
-/// "who serves this Session".
 pub const Served = struct {
     entries: [max_served]Entry = undefined,
     len: usize = 0,
@@ -64,22 +57,16 @@ pub const Served = struct {
         return self.len != 0;
     }
 
-    /// The route a name is served at, `unserved` when the name is absent.
     pub fn route(self: *const Served, name: []const u8) Route {
         return if (self.of(name)) |entry| entry.route else .unserved;
     }
 
-    /// The codec of the binding named `name`: a served name's entry, else an absent built-in name's own
-    /// codec, else none. The one owner of whether a name is a binding a Session may be created on.
     pub fn codecOf(self: *const Served, name: []const u8) ?provider_name.Codec {
         if (self.of(name)) |entry| return entry.codec;
         const built_in = builtInOf(connection.Name.parse(name) orelse return null) orelse return null;
         return built_in.codec();
     }
 
-    /// Whether the binding named `name` runs the tool. This is the one owner of tool capability: a served
-    /// name answers from its entry, an absent built-in name from the built-in provider's facts, and any
-    /// other absent name runs nothing. Serving decides reachability, not what the binding can run.
     pub fn runsTool(self: *const Served, name: []const u8, tool: []const u8) bool {
         if (self.of(name)) |entry| return entry.web_search and std.mem.eql(u8, tool, "web_search");
         const built_in = builtInOf(connection.Name.parse(name) orelse return false) orelse return false;
@@ -87,12 +74,10 @@ pub const Served = struct {
     }
 };
 
-/// The name a built-in provider is served under: its enum tag.
 pub fn nameOf(provider: Provider) connection.Name {
     return connection.Name.parse(@tagName(provider)).?;
 }
 
-/// A built-in provider as a served entry, named by its enum tag.
 pub fn builtIn(provider: Provider, route: Route) Entry {
     return .{
         .name = nameOf(provider),
@@ -103,43 +88,32 @@ pub fn builtIn(provider: Provider, route: Route) Entry {
     };
 }
 
-/// The built-in provider a name spells. Until the Host's provider enum gives
-/// way to connection names (commits 3-6), the boundary that hands a Session's
-/// provider to enum-typed code calls this; a name that is not built in has none.
 pub fn builtInOf(name: connection.Name) ?Provider {
     return std.meta.stringToEnum(Provider, name.slice());
 }
 
-/// Every built-in provider served at one route, for test fixtures.
 pub fn builtIns(route: Route) Served {
     var served: Served = .{};
     inline for (std.enums.values(Provider)) |provider| served.put(builtIn(provider, route)) catch unreachable;
     return served;
 }
 
-/// Every built-in provider's name, in enum order.
 pub const built_in_names = blk: {
     var names: [std.enums.values(Provider).len]connection.Name = undefined;
     for (std.enums.values(Provider), 0..) |provider, at| names[at] = nameOf(provider);
     break :blk names;
 };
 
-/// The label a name is shown under: the served entry's label, else the
-/// built-in provider's own, else the name itself. The result borrows from
-/// `served` or `name`, or points to a built-in label.
 pub fn shownOf(served: *const Served, name: *const connection.Name) []const u8 {
     if (served.of(name.slice())) |entry| return entry.label.slice();
     if (builtInOf(name.*)) |provider| return provider.shown();
     return name.slice();
 }
 
-/// The login command a name is pointed at, or null when it has none: only a
-/// built-in provider names one.
 pub fn loginOf(name: connection.Name) ?[]const u8 {
     return if (builtInOf(name)) |provider| provider.login() else null;
 }
 
-/// The sign-in a name is shown with: only a built-in provider has one.
 pub fn signInOf(name: connection.Name) ?[]const u8 {
     return if (builtInOf(name)) |provider| provider.signIn() else null;
 }
@@ -154,11 +128,9 @@ test "CM-49 served lookup finds exactly the listed names" {
     try std.testing.expect(served.servesModel());
     try std.testing.expectEqual(Route.endpoint, served.of("codex").?.route);
     try std.testing.expectEqual(Route.chatgpt_plan, served.of("chatgpt").?.route);
-    // Absent, prefix, and case-variant names never match a listed name.
     for ([_][]const u8{ "openai", "cod", "codexx", "Codex", "CHATGPT", "", "chatgpt-" }) |name| {
         try std.testing.expectEqual(@as(?*const Entry, null), served.of(name));
     }
-    // Exactly the listed names fill the set, and no more than max_served.
     var full: Served = .{};
     var buffer: [max_served + 1][8]u8 = undefined;
     for (0..max_served) |index| {

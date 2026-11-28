@@ -1,8 +1,3 @@
-//! Declarations of the reached files (deep-modules U4): types, namespaces,
-//! functions, constants, struct fields and aliases, with the facts a lint reads
-//! from the syntax alone: the receiver mode and field plainness. Test declarations
-//! are skipped.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -12,7 +7,6 @@ const FileId = Sources.FileId;
 const NodeId = Sources.NodeId;
 
 pub const ItemId = enum(u32) { _ };
-/// `type` has fields or variants; `namespace` has neither.
 pub const Kind = enum { type, namespace, function, constant, field, alias };
 pub const Plain = syntax.Plain;
 
@@ -20,26 +14,19 @@ pub const Item = struct {
     kind: Kind,
     name: []const u8,
     file: FileId,
-    /// The AST declaration (var, fn, container field, or the root of a file).
     decl: Ast.Node.Index,
-    /// The enclosing container item; null for a file's own item.
     parent: ?ItemId,
     home: NodeId,
-    /// A function whose first parameter names the enclosing type: how it takes it.
     receiver: Receiver,
-    /// A field of type void, u0 or an empty struct.
     holds_nothing: bool,
     plain: Plain,
-    /// Fields: the field type. Containers: the container. Functions: the return type.
     type_expr: ?Ast.Node.Index,
-    /// Aliases: the initializer.
     alias_of: ?Ast.Node.Index,
 
     pub fn takesSelf(self: Item) bool {
         return self.receiver != .none;
     }
 
-    /// Whether a call of this function cannot change what it is called on.
     pub fn readsReceiver(self: Item) bool {
         return self.receiver == .value or self.receiver == .const_pointer;
     }
@@ -47,9 +34,7 @@ pub const Item = struct {
 
 pub const Items = struct {
     list: []Item,
-    /// The file item of each file, by FileId.
     files: []const ItemId,
-    /// Children of each item, by ItemId.
     children: []const []ItemId,
 
     pub fn get(self: *const Items, id: ItemId) *const Item {
@@ -57,7 +42,6 @@ pub const Items = struct {
     }
 };
 
-/// The child of `container` with this name, or null.
 pub fn lookup(items: *const Items, container: ItemId, name: []const u8) ?ItemId {
     for (items.children[@backingInt(container)]) |child| {
         if (std.mem.eql(u8, items.list[@backingInt(child)].name, name)) return child;
@@ -65,7 +49,6 @@ pub fn lookup(items: *const Items, container: ItemId, name: []const u8) ?ItemId 
     return null;
 }
 
-/// Records the declarations of every file in `sources`.
 pub fn collect(arena: Allocator, sources: *const Sources) Allocator.Error!Items {
     var walker: Walker = .{ .arena = arena };
     const files = try arena.alloc(ItemId, sources.files.len);
@@ -116,7 +99,6 @@ const Walker = struct {
         return .{ .kind = kind, .name = name, .file = ctx.file, .decl = decl, .parent = parent, .home = ctx.home, .receiver = .none, .holds_nothing = false, .plain = .no, .type_expr = null, .alias_of = null };
     }
 
-    /// A container item, then its members. `decl` is the declaring node; `node` the container itself.
     fn container(self: *Walker, ctx: Ctx, name: []const u8, parent: ?ItemId, decl: Ast.Node.Index, node: Ast.Node.Index, body: []const Ast.Node.Index, is_struct: bool) Allocator.Error!ItemId {
         var item = base(ctx, if (syntax.hasFields(ctx.ast, body)) .type else .namespace, name, decl, parent);
         item.type_expr = node;
@@ -189,10 +171,8 @@ fn isSelfName(ast: *const Ast, node: Ast.Node.Index, name: []const u8) bool {
     return ast.nodeTag(node) == .identifier and std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(node)), name);
 }
 
-/// How a method takes its `self`. A `value` or `const_pointer` receiver cannot change what it is called on.
 pub const Receiver = enum { none, value, const_pointer, pointer };
 
-/// The first parameter's type, after one pointer, names the enclosing type `owner`.
 fn receiverOf(ast: *const Ast, items: *const Items, owner_id: ItemId, decl: Ast.Node.Index) Receiver {
     var buffer: [1]Ast.Node.Index = undefined;
     const proto = ast.fullFnProto(&buffer, syntax.protoNode(ast, decl)) orelse return .none;

@@ -3,7 +3,6 @@ import type { Socket } from "node:net";
 
 import { ConnectionError, refusal, WIRE_VERSION } from "./transport.ts";
 
-/** A frame the Host sends on the held line. A nudge names a Session and carries no saved fact. */
 export type LineFrame =
 	| { type: "hello"; line: number; instance: string }
 	| { type: "changed"; session: string }
@@ -13,21 +12,15 @@ export type LineFrame =
 
 const MAX_FRAME_BYTES = 16 * 1024;
 
-/** The Host sent a frame outside the line's grammar: a length of 0 or above 16 KiB, or a payload that is no known frame. */
 export class LineProtocolError extends Error {
 	override readonly name = "LineProtocolError";
 }
 
 export interface LineHandler {
 	frame(frame: LineFrame): void;
-	/** Called once per line. `error` is set when the line ended by a socket error or a malformed frame. */
 	closed(line: Line, error: Error | undefined): void;
 }
 
-/**
- * One held, notification-only connection to a Host (`GET /v1/line`, docs/contracts/inspection.md#live-line). The client
- * sends `watch` frames and reads nudges. It holds no Session state; `Follows` decides what a nudge means.
- */
 export class Line {
 	readonly #socket: Socket;
 	readonly #handler: LineHandler;
@@ -39,7 +32,6 @@ export class Line {
 		this.#handler = handler;
 	}
 
-	/** Upgrades to a line on the Host's socket. Resolves once the Host has switched protocols; a refusal rejects with its error. */
 	static open(options: { socketPath: string; instance: string; handler: LineHandler }): Promise<Line> {
 		return new Promise((resolve, reject) => {
 			const outgoing = request({
@@ -62,7 +54,6 @@ export class Line {
 				incoming.on("end", () => reject(refusal(incoming.statusCode, Buffer.concat(chunks))));
 			});
 			outgoing.on("upgrade", (_incoming, socket, head) => {
-				// Held while a watcher follows: a following script stays alive until its watch ends, and the line closes with the last one.
 				const line = new Line(socket, options.handler);
 				socket.on("data", (chunk: Buffer) => line.#receive(chunk));
 				socket.on("error", (error) => line.#finish(new ConnectionError(error.message, { cause: error })));
@@ -74,17 +65,14 @@ export class Line {
 		});
 	}
 
-	/** False once the line has ended, by either side. */
 	get isOpen(): boolean {
 		return !this.#ended;
 	}
 
-	/** Replaces the watched set with `sessions`. The Host nudges each listed Session once. */
 	watch(sessions: readonly string[]): void {
 		this.#send({ type: "watch", sessions: [...sessions] });
 	}
 
-	/** Closes the socket. The handler's `closed` runs once, with no error. */
 	close(): void {
 		this.#finish(undefined);
 	}

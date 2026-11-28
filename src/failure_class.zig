@@ -50,25 +50,21 @@ pub fn rateLimited(cause: []const u8) bool {
     return std.mem.eql(u8, cause, "provider_temporary_http_429");
 }
 
-/// What provider trouble asks of the person across Sessions: the one thing a screen names when a provider and model cannot be reached.
 pub const Trouble = enum {
     sign_in,
     api_key,
     quota,
     rate_limit,
 
-    /// Signing in again clears an older failure: the credential it named has been replaced.
     pub fn clearedBySignIn(self: Trouble) bool {
         return self == .sign_in or self == .api_key;
     }
 
-    /// The failure ends when the provider's saved reset time has passed.
     pub fn endsAtReset(self: Trouble) bool {
         return self == .quota;
     }
 };
 
-/// The trouble a failed Turn's saved code is, or null when it asks nothing beyond that Session.
 pub fn troubleOfFailure(code: []const u8) ?Trouble {
     return switch (of(code)) {
         .sign_in => .sign_in,
@@ -78,7 +74,6 @@ pub fn troubleOfFailure(code: []const u8) ?Trouble {
     };
 }
 
-/// The trouble a retrying Turn's cause is, or null for a transient error that needs nobody.
 pub fn troubleOfRetry(cause: []const u8) ?Trouble {
     return if (rateLimited(cause)) .rate_limit else null;
 }

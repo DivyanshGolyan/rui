@@ -56,14 +56,11 @@ const PermissionMode = @import("cli_value.zig").PermissionMode;
 
 const current_version = 4;
 
-/// Reads only the current document: version 4 with a `connection=` line.
 pub fn decode(bytes: []const u8) !Values {
     if (try version(bytes) != current_version) return error.UnsupportedPreferencesVersion;
     return decodeLayout(bytes, current_version, "connection=");
 }
 
-/// Rewrites a document an earlier release wrote or read as the current document of the same values, or returns null for any other document.
-/// Releases before 0.94 wrote versions 1 to 4 with a `provider=` line; 0.94.0 renamed it to `connection=` in place and also read versions 1 to 3 with that spelling.
 pub fn migrate(bytes: []const u8, buffer: *[max_file_bytes]u8) !?[]const u8 {
     const number = try version(bytes);
     const values = decodeLayout(bytes, number, "provider=") catch |err| renamed: {
@@ -152,7 +149,6 @@ pub fn validateEdit(edit: Edit) !void {
     }
 }
 
-/// Whether the Host serves this name: a built-in or a key connection in the readiness list.
 fn served(readiness: *const Readinesses, text: []const u8) bool {
     const name = connection.Name.parse(text) orelse return false;
     for (readiness.names()) |*one| if (one.eql(name)) return true;
@@ -302,7 +298,6 @@ test "CLI-23 an edit changes only what it names" {
         try std.testing.expectEqualStrings(case[2], actual.model.slice());
         try std.testing.expectEqual(case[3], actual.notifications);
     }
-    // Exercise every independent edit field across empty, full and retired saved defaults.
     const stores = [_]Change{ .keep, .{ .set = "/new" } };
     const providers = [_]Change{ .keep, .{ .set = "codex" }, .{ .set = "openai" }, .{ .set = "chatgpt" } };
     const models: [3]@FieldType(Edit, "model") = .{ .keep, .clear, .{ .set = "new-model" } };

@@ -193,7 +193,6 @@ class PlatformBoundaryTest(unittest.TestCase):
         self.assertEqual(shell_sites("python3 - <<'PY'\n# socket.socket(socket.AF_UNIX)\ns = 'socket.socket(socket.AF_UNIX)'\nPY\n"), 0)
 
     def test_unix_servers_and_asyncio_unix_calls_belong_to_the_checked_owner(self):
-        # Each row is one call outside os_semantics, so each counts as one site (#1948).
         for source in ('socketserver.UnixStreamServer(str(path), handler)\n',
                        'class Proxy(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):\n    pass\n'
                        'server = UnixStreamServer(path, handler)\n',

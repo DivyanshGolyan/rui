@@ -1,7 +1,5 @@
 const std = @import("std");
 
-/// `refreshing` and `refreshing_unconfirmed` await a Current read after a Configure that may have reached the Host.
-/// The second reports its unconfirmed receipt at once and keeps it once the read lands.
 pub const Effect = enum { idle, configure, refreshing, refreshing_unconfirmed, copy, archive, saved, failed, unconfirmed };
 pub const Kind = enum { edit, copy, archive };
 pub const EditResult = enum { saved, failed, unconfirmed };
@@ -60,17 +58,14 @@ pub fn saveState(effect: Effect) SaveState {
     };
 }
 
-/// A Configure completed that may have changed the Host, and no Current read taken after it has landed.
 pub fn awaitingCurrent(effect: Effect) bool {
     return effect == .refreshing or effect == .refreshing_unconfirmed;
 }
 
-/// The footer cannot name the model and effort while a Configure is in flight or its Current read is awaited.
 pub fn currentUnknown(effect: Effect) bool {
     return effect == .configure or awaitingCurrent(effect);
 }
 
-/// A save is in flight or its Current read is awaited; a new save would overwrite the effect that tracks it.
 pub fn saving(effect: Effect) bool {
     return awaitingCurrent(effect) or effect == .configure or effect == .copy or effect == .archive;
 }
@@ -80,7 +75,6 @@ pub fn maySave(hold: Hold) error{Busy}!void {
 }
 
 test "chat info save transition table covers every effect and event" {
-    // Columns follow Effect declaration order; rows encode the base frontend's decisions.
     const Row = struct { event: Event, expected: [9]Effect };
     const rows = [_]Row{
         .{ .event = .{ .started = .edit }, .expected = @splat(.configure) },

@@ -3,9 +3,6 @@ const TerminalText = @import("TerminalText.zig");
 
 pub const Family = enum { automatic, ipv4 };
 
-// Release generation reads these single-line literal declarations from the
-// pinned release source. The strict reader accepts positive second values up
-// to 86400 with connect <= download and distinct exit codes from 1 through 255.
 pub const connect_timeout_seconds: u32 = 10;
 pub const download_timeout_seconds: u32 = 300;
 pub const retry_exit_codes = [_]u8{ 6, 28 };
@@ -13,23 +10,16 @@ pub const retry_exit_codes = [_]u8{ 6, 28 };
 pub const connect_timeout_ns: i96 = @as(i96, connect_timeout_seconds) * 1_000_000_000;
 pub const download_timeout_ns: i96 = @as(i96, download_timeout_seconds) * 1_000_000_000;
 
-/// One release download: what curl fetches and where its bytes go.
-/// A loopback `http://` URL is the fixture origin; every other URL is HTTPS.
 pub const Request = struct {
     url: []const u8,
     output: union(enum) { body, redirect_url, archive: []const u8 } = .body,
 };
 
-/// Storage for one attempt's argument list. The returned slice borrows it.
 pub const Arguments = struct {
     list: [24][]const u8 = undefined,
     max_time: [32]u8 = undefined,
 };
 
-/// curl's confined argument list for one attempt: configuration file
-/// disabled, protocols and redirects bounded, and the time left on the one
-/// download deadline. A retry differs only by `--ipv4`, so an archive retry
-/// writes the same output path again from the start (no resume).
 pub fn arguments(storage: *Arguments, executable: []const u8, request: Request, family: Family, remaining_ms: u64) []const []const u8 {
     const max_time = std.fmt.bufPrint(&storage.max_time, "{d}.{d:0>3}", .{ remaining_ms / 1000, remaining_ms % 1000 }) catch unreachable;
     const connect_time = std.fmt.comptimePrint("{d}", .{@divExact(connect_timeout_ns, 1_000_000_000)});
@@ -70,16 +60,12 @@ pub fn arguments(storage: *Arguments, executable: []const u8, request: Request, 
     return argv[0..count];
 }
 
-/// What follows one finished attempt.
 pub const Next = union(enum) {
-    /// The download succeeded; later downloads of the same run use this family.
     done: Family,
     retry_ipv4,
     failed,
 };
 
-/// `exit` is curl's exit status, or null when a signal ended it.
-/// `remaining_ns` is what is left of the download deadline after the attempt.
 pub fn after(family: Family, exit: ?u8, remaining_ns: i96) Next {
     if (exit == 0) return .{ .done = family };
     return if (retry(family, exit, remaining_ns)) .retry_ipv4 else .failed;
@@ -96,8 +82,6 @@ fn retry(family: Family, exit_code: ?u8, remaining_ns: i96) bool {
         std.mem.indexOfScalar(u8, &retry_exit_codes, code) != null;
 }
 
-/// The last non-empty line of curl's stderr, made terminal-safe and ended
-/// with a newline; nothing when there is no such line.
 pub fn writeDiagnostic(writer: *std.Io.Writer, stderr: []const u8) !void {
     const trimmed = std.mem.trimEnd(u8, stderr, "\r\n");
     const start = if (std.mem.lastIndexOfScalar(u8, trimmed, '\n')) |at| at + 1 else 0;
@@ -108,9 +92,6 @@ pub fn writeDiagnostic(writer: *std.Io.Writer, stderr: []const u8) !void {
     try writer.writeAll("\n");
 }
 
-/// SH-70's expected lists, typed from the base commit's inline argument
-/// table in `upgrade_process.Download.outputUntil` (531600a53), not from
-/// `arguments`. The executable is `curl` and the time left is 299 999 ms.
 const sh61 = struct {
     const fixture_url = "http://127.0.0.1:8000/releases/latest";
     const release_url = "https://github.com/owner/rui/releases/latest";
@@ -165,8 +146,6 @@ test "SH-70 every download attempt confines curl" {
         try std.testing.expectEqual(case.expected.len, actual.len);
         for (case.expected, actual) |expected, argument| try std.testing.expectEqualStrings(expected, argument);
     }
-    // The two families of one request differ only by `--ipv4`, so a retry
-    // keeps the same output path and never resumes the failed attempt's bytes.
     for (0..sh61.cases.len / 2) |index| {
         var automatic_storage: Arguments = .{};
         var ipv4_storage: Arguments = .{};
@@ -182,7 +161,6 @@ test "SH-70 every download attempt confines curl" {
         for (ipv4) |argument| for ([_][]const u8{ "-C", "--continue-at", "--config", "-K" }) |forbidden|
             try std.testing.expect(!std.mem.eql(u8, argument, forbidden));
     }
-    // The time left is printed in seconds with milliseconds.
     for ([_]struct { u64, []const u8 }{ .{ 1, "0.001" }, .{ 10_000, "10.000" }, .{ 300_000, "300.000" }, .{ std.math.maxInt(u64), "18446744073709551.615" } }) |case| {
         var storage: Arguments = .{};
         const actual = arguments(&storage, "curl", .{ .url = sh61.release_url }, .automatic, case[0]);
@@ -211,11 +189,6 @@ test "SH-44 a download retries once over IPv4 only for an early resolution or co
         }
     }
 
-    // One run downloads latest, sums and archive in that order, as the shell
-    // loop does: each finished attempt asks `after`, and a run's family carries
-    // into its next download. Expected traces are the attempt lists the
-    // retired `upgrade_integration.py:download_cases` asserted (path, family,
-    // code); `x` is a signal. Every other single failure follows the rule below.
     const Script = struct { stage: u2, codes: []const ?u8, sticky_latest: bool = false, expected: []const u8 };
     const scripts = [_]Script{
         .{ .stage = 0, .codes = &.{6}, .expected = "0n6 0v0 1v0 2v0" },
@@ -247,7 +220,6 @@ test "SH-44 a download retries once over IPv4 only for an early resolution or co
         .{ .stage = 2, .codes = &.{null}, .expected = "0n0 1n0 2nx" },
         .{ .stage = 1, .codes = &.{6}, .sticky_latest = true, .expected = "0n6 0v0 1v6" },
         .{ .stage = 2, .codes = &.{6}, .sticky_latest = true, .expected = "0n6 0v0 1v0 2v6" },
-        // A later run starts with ordinary address selection.
         .{ .stage = 0, .codes = &.{}, .expected = "0n0 1n0 2n0" },
     };
     for (scripts) |script| {
@@ -270,9 +242,6 @@ test "SH-44 a download retries once over IPv4 only for an early resolution or co
     };
 }
 
-/// The shell's three downloads of one run, driven by `after` with a full
-/// budget: `codes` fail attempts of `stage` in order and `sticky_latest`
-/// also fails the first latest attempt with exit 6. Writes "stage family code".
 fn traceRun(buffer: []u8, stage: u2, codes: []const ?u8, sticky_latest: bool) ![]const u8 {
     var trace = std.Io.Writer.fixed(buffer);
     var family: Family = .automatic;

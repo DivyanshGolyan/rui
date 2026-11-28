@@ -134,8 +134,6 @@ fn findEntry(store: *storage.Store, page: *protocol.ActivityFacts, request: *pro
     }
 }
 
-/// An entry's value as its display text: a text value's own bytes, or a parts value's
-/// Text parts and image placeholders laid out by `part_text`.
 const Shown = union(enum) {
     text: storage.ContentLocation,
     parts: StoreParts,
@@ -157,7 +155,6 @@ const Shown = union(enum) {
         };
     }
 
-    /// At most `maximum` display bytes from `offset`.
     fn read(self: *Shown, arena: std.mem.Allocator, offset: u64, maximum: usize) ![]const u8 {
         switch (self.*) {
             .text => |location| return readLocation(arena, location, offset, maximum),
@@ -184,8 +181,6 @@ const Shown = union(enum) {
     };
 };
 
-/// The certified part list of a Session-scoped owner, read whole from the Store, as a
-/// `part_text` source; Text part slices are read through the indexed part route.
 const StoreParts = struct {
     store: *storage.Store,
     arena: std.mem.Allocator,
@@ -284,9 +279,6 @@ fn outline(store: *storage.Store, arena: std.mem.Allocator, session: []const u8,
     try out.writeByte('\n');
 }
 
-// Keep the tool presentation scratch off the content-reading stack chain.
-/// The address, the kind and the words a typed fact cannot give by itself (who a Message came from, the saved tool name, the call's line).
-/// Every typed fact of the row follows from `entry_text.writeFacts`.
 noinline fn outlineHeader(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, item: *const protocol.ActivityItem, out: *std.Io.Writer) !?[]const u8 {
     try out.print("{d}.{d} {s}", .{ item.position, item.ordinal, @tagName(item.value) });
     var note: ?[]const u8 = null;
@@ -350,7 +342,6 @@ fn full(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, it
             text = try shown.read(arena, offset, window_bytes);
         },
         .hosted => |hosted| {
-            // The targets and then the pattern, one per line.
             const refs = hosted.refs();
             total = 0;
             for (refs, 0..) |reference, index| total += reference.length + @intFromBool(index != 0);
@@ -469,7 +460,6 @@ test "read_transcript core runner reads other Session outlines before full windo
     try settleCallsForTesting(&database, &tmp, model, "transcript-metadata", &calls);
     try std.testing.expectEqual(@as(u64, args.len), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM action_operation WHERE authorized=1 AND approval_position IS NULL", .{}));
     try std.testing.expect(try database.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{}) == null);
-    // The call keeps the Session it named and no line: a call with no id names none, and reads as the Session's own transcript.
     try std.testing.expectEqual(@as(u64, 8), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM model_tool_call WHERE subject=?1 AND label IS NULL", .{other.slice()}));
     try std.testing.expectEqual(@as(u64, 2), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM model_tool_call WHERE subject IS NULL AND label IS NULL", .{}));
     try std.testing.expectEqual(@as(u64, 1), try storage.testing.sqlite_only.queryU64(&database, "SELECT count(*) FROM model_tool_call WHERE subject='zzzzzz'", .{}));
@@ -542,8 +532,6 @@ test "read_transcript core runner reads other Session outlines before full windo
 }
 
 test "EXR-66 read_transcript renders parts entries" {
-    // A parts entry reads as its Text parts and one placeholder per Image, joined by newlines,
-    // in the outline and in display-byte windows; a search hit names its part.
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var database: storage.Store = undefined;
@@ -564,7 +552,6 @@ test "EXR-66 read_transcript renders parts entries" {
     try storage.testing.submitTestMessageParts(&database, &tmp, "parts-message", other.slice(), &.{
         .{ .bytes = "before" }, .{ .bytes = png, .kind = .{ .image = .{} } }, .{ .bytes = "after text" },
     });
-    // Independent of part_text: the 70-byte PNG is 0.1 KB.
     const display = "before\n[image 1: PNG 1x1, 0.1 KB]\nafter text";
     const page = try arena.create(protocol.ActivityFacts);
     try database.activityPage(&.{ .session = other, .direction = .backward }, page);
@@ -582,7 +569,6 @@ test "EXR-66 read_transcript renders parts entries" {
         .{ .arguments = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"limit\":1,\"before\":\"{d}.0\"}}", .{ other.slice(), long_position }), .expected = " 3 parts, 1 images: \"before\"\n" },
         .{ .arguments = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"limit\":1,\"before\":\"{d}.0\"}}", .{ other.slice(), long_position }), .expected = try std.fmt.allocPrint(arena, "{d}.0 admission person at=", .{position}) },
         .{ .arguments = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"full\":\"{d}.0\"}}", .{ other.slice(), position }), .whole = true, .expected = try std.fmt.allocPrint(arena, "Entry {d}.0 admission, bytes 0 to {d} of {d}:\n{s}", .{ position, display.len, display.len, display }) },
-        // Starts inside the placeholder, then on the separator before it.
         .{ .arguments = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"full\":\"{d}.0\",\"offset\":10}}", .{ other.slice(), position }), .whole = true, .expected = try std.fmt.allocPrint(arena, "Entry {d}.0 admission, bytes 10 to {d} of {d}:\n{s}", .{ position, display.len, display.len, display[10..] }) },
         .{ .arguments = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"full\":\"{d}.0\",\"offset\":6}}", .{ other.slice(), position }), .whole = true, .expected = try std.fmt.allocPrint(arena, "Entry {d}.0 admission, bytes 6 to {d} of {d}:\n{s}", .{ position, display.len, display.len, display[6..] }) },
         .{ .arguments = try std.fmt.allocPrint(arena, "{{\"id\":\"{s}\",\"full\":\"{d}.0\"}}", .{ other.slice(), long_position }), .whole = true, .expected = try std.fmt.allocPrint(arena, "Entry {d}.0 admission, bytes 0 to {d} of {d}:\n{s}\nMore: call read_transcript with {{\"id\":\"{s}\",\"full\":\"{d}.0\",\"offset\":{d}}}.\n", .{ long_position, window_bytes, long_display.len, long_display[0..window_bytes], other.slice(), long_position, window_bytes }) },
@@ -731,7 +717,6 @@ test "read_transcript opens public calls and no-content rows and identifies nonz
     }
 }
 
-/// The outline line that starts with `prefix`, without its newline.
 fn outlineLine(arena: std.mem.Allocator, bytes: []const u8, prefix: []const u8) ![]const u8 {
     _ = arena;
     const start = std.mem.indexOf(u8, bytes, prefix) orelse {
@@ -836,7 +821,6 @@ test "read_transcript hosted call uses its recorded provider presentation" {
             try std.testing.expect(std.mem.indexOf(u8, output.written(), " code=succeeded ") != null);
             try std.testing.expect(std.mem.indexOf(u8, output.written(), " action.kind=search action.targets_total=2") != null);
             try std.testing.expect(std.mem.endsWith(u8, output.written(), ": Search “recorded provider query”\n"));
-            // Full text reads every target exactly, one per line, in windows that cut inside a target too.
             const joined = "recorded provider query\nsecond\nline";
             for ([_]u64{ 0, 9, 23, 24 }) |offset| {
                 var window: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -863,7 +847,6 @@ test "read_transcript reads a hosted call with nothing to open as its outline, n
             const session = try storage.testing.configureTestSession(&database, "hosted-bare-transcript");
             try storage.testingSubmitMessage(&database, &tmp, "hosted-bare-input", "hosted-bare-input", session.slice(), "search");
             const model = (try database.admitNextModelAttempt(.{})).?.permit.binding;
-            // A provider that says nothing of what the search did leaves an action of none: no target, no pattern.
             try storage.settleAnswerItemsForTesting(&database, &tmp, model, &.{
                 "{\"type\":\"web_search_call\",\"id\":\"bare\",\"status\":\"completed\"}",
                 "{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}]}",

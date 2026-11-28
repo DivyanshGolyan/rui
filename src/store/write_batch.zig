@@ -168,8 +168,6 @@ pub fn executeRollback(host: anytype, s: State, fault: bool) error{CanonicalRoll
 }
 pub fn executeFinish(host: anytype, plan: FinishPlan) bool {
     host.apply(plan.before);
-    // Announcements may update other state. The old deferred cleanup reset
-    // only the phase, so derive the whole final state at cleanup time.
     defer host.apply(finishReset(host.currentState()));
     switch (plan.result) {
         .nothing => {},
@@ -288,13 +286,6 @@ const TestHost = struct {
 };
 const applyState = apply;
 
-// These literal patterns transcribe the original Store shell at ebaf17d0d.
-// begin in phases none and ready also asserts that no identities are taken
-// and the identity second is zero. Those values are assumed here, since
-// identity state is not an input to this product. Failure points which the
-// operation never reaches have no effect.
-// Exclusion means an assertion or unreachable in that shell, not an inferred
-// constraint on combinations of phase, savepoint and transaction state.
 test "SH-93 a batch's writes share one transaction and a lost rollback loses the batch" {
     const Event = enum { start, begin, commit, rollback, finish };
     const Failure = TestFailure;
@@ -319,9 +310,6 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
         reload: bool = false,
         after: After = .same,
     };
-    // Failure masks: none=1, injected=2, control1=4, control2=8,
-    // postcheck=16, reload=32. Phase masks follow Phase declaration order.
-    // These rows transcribe the original shell; masks only expand wildcards.
     const admitted = [_]Pattern{
         .{ .phases = 1, .sp = false, .event = .start, .after = .ready_keep },
         .{ .phases = 1, .event = .begin, .failures = 59, .controls = .{ .begin, null } },
@@ -336,7 +324,6 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
         .{ .phases = 4, .tx = false, .event = .commit, .after = .saved_keep },
         .{ .phases = 8, .event = .commit, .failures = 59, .controls = .{ .release, null }, .after = .open_clear },
         .{ .phases = 8, .event = .commit, .failures = 4, .outcome = .failed, .controls = .{ .release, null } },
-        // none, ready and saved preserve state on every rollback outcome.
         .{ .phases = 19, .tx = false, .event = .rollback, .failures = 31, .reload = true },
         .{ .phases = 19, .tx = false, .event = .rollback, .failures = 32, .outcome = .failed, .reload = true },
         .{ .phases = 19, .tx = true, .event = .rollback, .failures = 9, .controls = .{ .rollback, null }, .reload = true },
@@ -484,8 +471,6 @@ test "SH-93 a batch's writes share one transaction and a lost rollback loses the
     };
 }
 
-// Whole-batch traces: each expected fragment below is a literal shell trace.
-// The catalog concatenates those fragments and compares the aggregate once.
 test "SH-93 multi-write control traces" {
     const Kind = enum { commit, rollback, fail_first, fail_second, fail_reload };
     const Fragment = struct { controls: []const Control, phase: Phase };
@@ -594,8 +579,6 @@ test "SH-93 multi-write control traces" {
     }
 }
 
-// Literal effect order from the pre-extraction Store shell. Apply records
-// include the executor's whole-state writes around the original effects.
 test "SH-93 executor effect order" {
     const Event = enum { begin, commit, rollback, finish };
     const Row = struct { event: Event, state: State, tx: bool = false, failure: TestFailure = .none, events: []const TestEvent };
@@ -629,7 +612,6 @@ test "SH-93 executor effect order" {
 }
 
 test "SH-93 executor probe reset and finish effects" {
-    // The original finish defer resets only the phase after callbacks/fencing.
     var callback_host: TestHost = .{ .state = .{ .phase = .open }, .announce_changes_to = .{ .phase = .first, .savepoint = true } };
     try std.testing.expect(executeFinish(&callback_host, finish(callback_host.state)));
     try std.testing.expectEqualDeep(State{ .savepoint = true }, callback_host.state);

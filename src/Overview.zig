@@ -73,7 +73,6 @@ pub const Relaunch = struct {
     handoff: []const u8,
     receipt: []const u8,
     open: ?view.Reference,
-    /// The departure already wrote the report and notices; the fallback must not repeat them.
     departed: bool = false,
 
     pub fn deinit(self: Relaunch, gpa: std.mem.Allocator) void {
@@ -95,7 +94,6 @@ pub const Hooks = struct {
     configure: ?session_reads.Configure = null,
     requests: SessionFrontend.Requests,
     status: SessionFrontend.Status,
-    /// Fails with `error.SessionNotConfigured` when the Session does not exist; the direct `rui session resume` check is the same function.
     confirm: *const fn (std.process.Init, client.ReadContext, []const u8, []const u8) anyerror!void,
     captured: *const fn (std.Io) anyerror!void,
     activate: ?SignIn.Activate = null,
@@ -132,7 +130,6 @@ const HostObservation = union(enum) {
 pub const HostRead = struct {
     observation: HostObservation = .unavailable,
     memory: ?view.Memory = null,
-    /// The served connections with their latest usage and the Unix second they were read at, when the Host answered.
     connections: ?AppSettings.ConnectionsSnapshot = null,
 };
 
@@ -360,7 +357,6 @@ ops: Operations,
 state: view.State,
 defaults_save: AppSettings.SaveState = .idle,
 caps: view.Caps,
-// Optional clock value for deterministic animation driving.
 animation_time_ms: ?*const u64 = null,
 app: ?*TerminalApp = null,
 attention: *TerminalApp.Attention = undefined,
@@ -385,7 +381,6 @@ release_watch: ReleaseWatch = .{},
 host_process: ?struct { started_at: u64, pid: i32 } = null,
 memory_override: ?view.Memory,
 host_observation: HostObservation = .unread,
-/// The connections the last Host read carried; Settings draws them and never reads the Host itself.
 connections_seen: ?AppSettings.ConnectionsSnapshot = null,
 host_launch: ?HostLaunch = null,
 restart_allowance: host_restart.Allowance = .unspent,
@@ -400,20 +395,16 @@ job_count: usize = 0,
 job: Job = .list,
 answer: Answer = .none,
 traversal: protocol_reply.SessionTraversal = .init(null),
-/// The walk in flight began with a since token: a full answer to it is re-walked by the core.
 walk_since: bool = false,
 scratch: ?std.Io.File = null,
 
 opened: view.Reference = undefined,
-/// The notice the next Session opens with; set only while a followed link returns to the Session it left.
 opening_notice: ?@import("marks.zig").Say = null,
 lent_failed: bool = false,
 started: ?view.Reference = null,
 screen_fresh: bool = true,
 screen_ready: bool = false,
 
-/// Maps the command line to the one launch choice. Named-ness comes only from
-/// the selectors, never from the binding, which is read at poll time.
 pub fn launchIntent(options: Options) view.LaunchIntent {
     if (options.open != null) return .explicit_session;
     if (options.restoration != null) return .restoring;
@@ -585,7 +576,6 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                     try self.dispatch(.all);
                 }
             }
-            // A wheel scroll reports the rows it shows once a draw has applied it.
             if (self.app_sessions.scrollReport()) |scroll| try appScrolled(self, ctx, scroll.top, scroll.height);
             const presentation = try self.eventResult(.{ .presentation_tick = .{
                 .now_ms = self.animationMs(),
@@ -629,7 +619,6 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
         .list_origin = delivery.list_origin,
         .at_ms = self.realMs(),
     } }));
-    // Any list key that moved the selection (arrows, Home/End, Alt-?, Alt-Up/Down) brings it into view.
     if (delivery.list_origin and !delivery.pasted and delivery.under == .main and !std.meta.eql(before, self.state.selected)) {
         self.app_sessions.followSelection();
     }
@@ -666,7 +655,6 @@ fn appPresence(raw: *anyopaque, ctx: *vxfw.EventContext, over: bool) anyerror!vo
     ctx.redraw = ctx.redraw or self.state.presentation_revision != revision;
 }
 
-/// A wheel scroll moved the list, as the draw after it shows. The shell reports the lines; the core maps them to rows.
 fn appScrolled(raw: *anyopaque, ctx: *vxfw.EventContext, top: u32, height: u32) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.state.archive != .archived) return;
@@ -681,7 +669,6 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, click: view.Click) anyerro
     ctx.redraw = true;
 }
 
-/// The pointer after a press, from whichever list it is over; only a press on a chat row makes it matter.
 fn appPointer(raw: *anyopaque, ctx: *vxfw.EventContext, held: GroupedList.Held) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     try self.carryPointer(ctx, .{ .over = held.over, .phase = switch (held.phase) {
@@ -690,7 +677,6 @@ fn appPointer(raw: *anyopaque, ctx: *vxfw.EventContext, held: GroupedList.Held) 
     } });
 }
 
-/// Root saw a press, a move with no button held, or a release no list took, anywhere on screen.
 fn appPointerFree(raw: *anyopaque, ctx: *vxfw.EventContext) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     try self.carryPointer(ctx, .{ .over = null, .phase = .free });
@@ -730,7 +716,6 @@ fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     }
 }
 
-/// Opens the Session the overview chose. A followed link to a Session that no longer exists returns to the Session it was followed from, with a notice; any other failed open ends the app.
 fn openOrReturn(self: *Self, ctx: *vxfw.EventContext, reference: view.Reference) !void {
     self.opened = reference;
     self.ops.open(self, ctx) catch |err| {
@@ -750,7 +735,6 @@ fn endFailedOpen(self: *Self, ctx: *vxfw.EventContext, reference: view.Reference
     ctx.quit = true;
 }
 
-/// Clears what a failed open left behind, so the Session it returns to opens as a normal open.
 fn dropFailedOpen(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.root.session != null) try self.root.closeSession(ctx);
     if (self.app_session) |left| {
@@ -759,7 +743,6 @@ fn dropFailedOpen(self: *Self, ctx: *vxfw.EventContext) !void {
     }
 }
 
-/// A Session that does not exist cannot be entered: its chat would never leave "Opening…".
 fn confirmSession(self: *Self) !void {
     var origin: client.FailureOrigin = .local;
     var failure: ?protocol_reply.ReadFailure = null;
@@ -965,10 +948,6 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     if (session_upgrade.relaunch(outcome, guidance) and self.relaunch_build != null) {
         if (self.makeRelaunch(left)) |made| {
             var request = made;
-            // A window that cannot continue relaunches even with guidance, so the guidance is
-            // written first and stays in the terminal's scrollback beneath the new screen.
-            // The one departure owner writes it; a failure there is reported, never a reason
-            // to stay, and the fallback must not write it again.
             if (guidance) {
                 self.departGuided(ended, answered, saved, kept, sign_in_ended, left, departure, text.buffered()) catch |err|
                     stderr.diagnostic("rui: leaving this window: {s}\n", .{@errorName(err)});
@@ -981,7 +960,6 @@ noinline fn finishDeparture(self: *Self, ended: anyerror!void, answered: anyerro
     return null;
 }
 
-/// The ordinary departure: the upgrade report, the departure text, then the first error.
 noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?Next, saved: anyerror!void, kept: anyerror!void, sign_in_ended: anyerror!void, left: ?Left, departure: ?SessionFrontend.Departure, text: []const u8) !void {
     if (self.upgrade_report) |*report| _ = stderr.writeReceipt(report.written());
     _ = stderr.write(text);
@@ -1296,8 +1274,6 @@ fn listVisible(raw: *anyopaque) bool {
     return self.root.listVisible();
 }
 
-/// The first-run screen is the only thing the app can do, so it stays until
-/// sign-in gives a default; a screen opened from Settings always returns there.
 fn signInIsFirstRun(self: *const Self) bool {
     return self.root.input.layer.signInOpen() and !self.root.input.layer.settingsOpen() and self.state.default == null;
 }
@@ -1409,7 +1385,6 @@ fn destroy(self: *Self) void {
 
 const Ending = union(enum) { overview, conversation: Left };
 
-/// What the core asks of the loop: to leave or present a pane under Root.
 const Next = union(enum) { leave, open: struct { reference: view.Reference, browse: bool = false }, open_settings, focus_chat, new_session };
 
 fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
@@ -1669,7 +1644,6 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
     return null;
 }
 
-/// The connection names a Host's capabilities serve, at the route they are served on.
 fn servedNames(connections: protocol.Connections) connection_names.NameSet {
     var served: connection_names.NameSet = .{};
     for (connections.slice()) |fact| {
@@ -1678,8 +1652,6 @@ fn servedNames(connections: protocol.Connections) connection_names.NameSet {
     return served;
 }
 
-/// The default from facts the view already holds: the names the Host serves once its facts arrive,
-/// and the built-in providers before then. It does no I/O.
 fn savedDefault(self: *const Self) ?view.Default {
     if (!self.options.selectors.needsPreferences() or self.options.home.len == 0) return null;
     const snapshot: new_session_selection.Snapshot = .{
@@ -1770,7 +1742,6 @@ fn quiesceUpgrade(self: *Self) !bool {
             if (try self.complete()) |next| switch (next) {
                 .leave => return error.InteractiveInterrupted,
                 .open => |opening| self.started = opening.reference,
-                // Only direct list input asks for settings, never a worker answer.
                 .open_settings, .focus_chat, .new_session => unreachable,
             };
         }
@@ -2075,8 +2046,6 @@ fn listPage(self: *Self, requests: client.Requests, cursor: protocol_reply.Sessi
     const file = self.scratch.?;
     var sink: Sink = .{ .io = self.init.io, .file = file };
     var buffer: client.ReplyBuffer = .{};
-    // The filter was chosen by the core once per walk: a delta also asks for the archived Sessions that
-    // changed, so the window can take them; they are routed, never held as roster rows.
     const reply = try requests.listSessionsFiltered(self.options.store, null, archive, cursor, &sink, &buffer);
     switch (try protocol_reply.SessionListReply.decode(self.init.io, file, null, cursor, reply)) {
         .page => |value| page.* = value,
@@ -2085,7 +2054,6 @@ fn listPage(self: *Self, requests: client.Requests, cursor: protocol_reply.Sessi
     return null;
 }
 
-/// One Archived window page: a single round trip, one job.
 fn windowPage(self: *Self, requests: client.Requests, window: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
     const Sink = struct {
         io: std.Io,
@@ -2108,7 +2076,6 @@ fn windowPage(self: *Self, requests: client.Requests, window: session_list.Archi
     return null;
 }
 
-/// A parts value reads its part list into the scratch, which no other job holds while this one runs.
 fn firstLine(self: *Self, requests: client.Requests, session: []const u8, position: u64, value: content_value.Value, buffer: []u8) !protocol_reply.ActivityPrefixReply {
     return value_reads.firstLine(requests, self.options.store, session, position, value, self.scratch.?, buffer);
 }
@@ -2166,7 +2133,6 @@ const test_now_s: u64 = 1_800_000_000;
 const Seen = struct {
     hosts: usize = 0,
     lists: usize = 0,
-    /// Answers every roster walk in full, so a removed Session leaves the roster (a changed answer never removes one).
     full_answers: bool = false,
     since: ?protocol.SinceToken = null,
     line: struct { session: view.Reference = @splat(0), position: u64 = 0 } = .{},
@@ -2247,7 +2213,6 @@ const fake_operations: Operations = .{
             Seen.now.lists += 1;
             Seen.now.archive_filter = archive;
             Seen.now.since = cursor.since;
-            // A walk with a since token is answered as a change, as the Host answers a token it still holds.
             const delta: protocol.ListDelta = if (cursor.since != null and !Seen.now.full_answers) .changed else .full;
             page.* = .{ .count = Seen.now.listed, .delta = delta, .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .next = null };
             for (page.rows[0..Seen.now.listed], listed_references[0..Seen.now.listed], 0..) |*row, reference, at| {
@@ -2653,7 +2618,6 @@ test "App cursor contrasts with the painted ground, and the terminal background 
             defer shown.deinit();
             const ground = Check.rgb(shown.screen.readCell(79, 10).?.style.bg);
             const background_prefix = "\x1b]11;rgb:";
-            // The terminal's own background, which fills the window padding, is the ground's RGB at both depths.
             const background_start = std.mem.indexOf(u8, emitted, background_prefix) orelse return error.TestUnexpectedResult;
             const background = emitted[background_start + background_prefix.len ..];
             try std.testing.expect(background.len >= 14);
@@ -2986,7 +2950,6 @@ test "SUI-110 quiet overview schedules tree hold release without a worker" {
     try std.testing.expect(overview.worker.thread == null);
     const revision = overview.state.presentation_revision;
     _ = try overview.event(.{ .tick = start + 3000 });
-    // The release ends the hold without a repaint: nothing on screen says the order was held.
     try std.testing.expectEqual(revision, overview.state.presentation_revision);
     try std.testing.expect((overview.state.wakeAt() orelse std.math.maxInt(u64)) > start + 3000);
 }
@@ -3655,8 +3618,6 @@ test "Host line appears once in overview and chat at wide and narrow widths, nev
             overview.app_session = null;
         };
         if (open) try std.testing.expect(try rig.next(.{ .open = .{ .reference = "k7m2qx".* } }) == null);
-        // A failed listing fades the held rows but says nothing about the
-        // Host. Discovery remains the shell Host line's sole observation.
         overview.ops.list = UnavailableList.read;
         HostRecovery.availability = availability;
         overview.state.next_list_ms = 0;
@@ -3798,8 +3759,6 @@ test "Settings composes the Overview list at most once with and without a retain
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const surface = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 30 }, .cell_size = .{} });
-            // Settings is a dialog over the faded main screen, one flat layer: no live list
-            // widget sits beneath the dialog, so none can take its input.
             try std.testing.expectEqual(@as(usize, 0), Count.widget(surface, overview.app_sessions.widget()));
             try std.testing.expectEqual(@as(usize, 0), Count.widget(surface, overview.app_new_session.widget()));
             try std.testing.expectEqual(@as(usize, 0), Count.widget(surface, overview.app_settings_line.widget()));
@@ -4408,8 +4367,6 @@ test "a listing failure under a conversation ends the overview once the terminal
     try overview.dispatch(.all);
     try std.testing.expectEqual(Job.list, std.meta.activeTag(overview.job));
     try rig.answered();
-    // The Session opens over the overview; the overview's next tick under
-    // it collects the failure, which ends App.
     try std.testing.expect(try rig.next(.{ .open = .{ .reference = "k7m2qx".* } }) == null);
     try std.testing.expect(overview.app_session.?.frontend != null);
     var ctx = rig.context();
@@ -4429,8 +4386,6 @@ test "App sets the terminal title once per change, with how many Sessions need t
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try appEvent(rig.overview, &ctx, .tick);
     try appEvent(rig.overview, &ctx, .tick);
-    // A listing still running lands on a later tick and recomputes the counts from its rows, so the fake count
-    // would be overwritten whenever the worker was slow; settle it first.
     _ = try rig.settle();
     rig.overview.state.summary.counts.needs_you = 2;
     try appEvent(rig.overview, &ctx, .tick);
@@ -4656,7 +4611,6 @@ fn sui4NestedKeys() !void {
 
 test "a wheel over the Archived list reports one viewport, after the draw that applies it" {
     const Window = struct {
-        // One archived row, so the Archived list has a row for the viewport to name.
         fn window(self: *Self, requests: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
             _ = self;
             _ = requests;
@@ -4690,12 +4644,10 @@ test "a wheel over the Archived list reports one viewport, after the draw that a
     const frame = try overview.root.widget().draw(draw);
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try app_events.mouse(&ctx, frame, .{ .col = 4, .row = 4, .button = .wheel_down, .type = .press, .mods = .{} });
-    // The wheel is not reported until a draw applies it.
     try std.testing.expect(overview.state.viewport == null);
     _ = try overview.root.widget().draw(draw);
     try overview.root.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(overview.state.viewport != null);
-    // The report is taken once per scroll: a later tick without a wheel reports nothing again.
     overview.state.viewport = null;
     try overview.root.widget().handleEvent(&ctx, .tick);
     try std.testing.expect(overview.state.viewport == null);
@@ -4706,8 +4658,6 @@ test "overview Archived window effect runs one job and its reply becomes the win
         var calls: usize = 0;
         var last: session_list.ArchivedCursor = .head;
 
-        // The slim row is written in the wire shape and decoded with the window reply's own row decoder: a
-        // parts-form first Message with no inline line, so the overview must read its line by position.
         fn window(self: *Self, requests: client.Requests, asked: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
             _ = self;
             _ = requests;
@@ -4741,7 +4691,6 @@ test "overview Archived window effect runs one job and its reply becomes the win
     try std.testing.expectEqual(@as(usize, 1), overview.state.order.items.len);
     try std.testing.expect(!overview.state.archived.inflight);
     try std.testing.expect(overview.state.archived.at_head);
-    // The parts-form row's line was read once, at the position the wire row carried (its admission differs from the live row's, so the line is read again).
     try std.testing.expectEqualSlices(u8, "k7m2qx", &Seen.now.line.session);
     try std.testing.expectEqual(@as(u64, 3), Seen.now.line.position);
 }
@@ -4763,7 +4712,6 @@ test "overview archive effects preserve server filter, pending visibility, and r
             return null;
         }
     };
-    // The Archived window answers the one archived Session the listing names, as the Host's window would.
     const Windowing = struct {
         fn window(_: *Self, _: client.Requests, _: session_list.ArchivedWindow, page: *protocol_reply.ArchivedWindowPage) !?protocol_reply.ReadFailure {
             page.* = .{ .since = .{ .instance = @splat(1), .generation = Seen.now.lists }, .count = 0 };
@@ -4803,7 +4751,6 @@ test "overview archive effects preserve server filter, pending visibility, and r
     try std.testing.expectEqual(@as(usize, 0), overview.state.rows.items.len);
     try std.testing.expect(try rig.press("\x1b[H\x1b[B\x1b[C\r") == null);
     try std.testing.expect(try rig.settle() == null);
-    // Active deltas carry archived changes; the separate window reads archived Sessions.
     try std.testing.expectEqual(protocol.SessionArchiveFilter.active, Seen.now.archive_filter);
     try std.testing.expectEqual(@as(usize, 1), overview.state.rows.items.len);
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .stopped, .input = .unarchive } });
@@ -4815,7 +4762,6 @@ test "overview archive effects preserve server filter, pending visibility, and r
     Listing.archive_state = .active;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + 3 * view.list_interval_ms }) == null);
     try std.testing.expect(try rig.settle() == null);
-    // The restored Session is a live roster row now: the roster keeps it while the window lets it go.
     try std.testing.expectEqual(@as(usize, 1), overview.state.rows.items.len);
     try std.testing.expect(try rig.press("\x1b") == null);
     try std.testing.expect(try rig.settle() == null);
@@ -4850,7 +4796,6 @@ test "a stop that ends with no answer reads as failed, whatever the job before i
         }
     }.stop;
     overview.state.notice = null;
-    // Home, then Down past the tabs, selects the first listed row.
     const first = shownRow(rig, 0);
     try std.testing.expect(try rig.press("\x1b[H\x1b[B\x1b[B\x18\x18") == null);
     try std.testing.expect(try rig.settle() == null);
@@ -5554,8 +5499,6 @@ test "a chat row pressed in the list and released on the Archived tab archives i
             }
             return null;
         }
-        /// The screen cell of a drawn row's label column, or of the Archived tab, in a fresh frame.
-        /// `rig.shown` draws into its own arena, so it runs before the frame the event uses, never after.
         fn cell(rig: *Rig, arena: std.mem.Allocator, width: u16, what: union(enum) { row: view.Reference, archived }) !struct { frame: vxfw.Surface, col: u16, row: u16 } {
             var tab: ?struct { col: u16, row: u16 } = null;
             if (what == .archived) {
@@ -5609,7 +5552,6 @@ test "a chat row pressed in the list and released on the Archived tab archives i
             .row => try Find.cell(rig, arena.allocator(), 140, .{ .row = other }),
             .outside => try Find.cell(rig, arena.allocator(), 140, .{ .row = other }),
         };
-        // Off every list (the Settings line takes only presses), so Root ends the carry.
         if (released == .outside) {
             var shown = try rig.shown(140, 30);
             defer shown.deinit();
@@ -5625,7 +5567,6 @@ test "a chat row pressed in the list and released on the Archived tab archives i
         try std.testing.expect(!rig.overview.state.carry.carrying);
         try std.testing.expect(rig.overview.state.carry.pressed == null);
         if (released == .outside) {
-            // A later drag that starts on a blank list row and ends on Archived carries nothing.
             const tab = try Find.cell(rig, arena.allocator(), 140, .archived);
             try app_events.mouse(&ctx, tab.frame, .{ .col = 100, .row = 20, .button = .left, .type = .press, .mods = .{} });
             try app_events.mouse(&ctx, tab.frame, .{ .col = @intCast(tab.col), .row = @intCast(tab.row), .button = .left, .type = .drag, .mods = .{} });
@@ -6024,7 +5965,6 @@ fn sui4SettingsEntry() !void {
                 try std.testing.expect(overview.root.session.?.eql(widget_));
                 try std.testing.expect(overview.app_session.?.frontend.? == frontend.?);
                 try std.testing.expectEqualStrings("retained draft", frontend.?.input.composition().bytes);
-                // The chat stays behind the Settings dialog, faded and taking no clicks.
                 try std.testing.expectEqual(@as(usize, 0), opened.children[0].surface.children.len);
             } else try std.testing.expect(overview.root.session == null);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
@@ -6432,7 +6372,6 @@ fn controlsAboveProvider() !void {
         row.state = .{ .failed = .{ .since = test_now_s, .code = .{}, .resets_at = null } };
         try row.state.failed.code.set("provider_http_401");
         try std.testing.expect(view.band(state) != null);
-        // Two footer rows leave the first two rows for the blank space and control.
         var shown = try rig.shown(width, 4);
         defer shown.deinit();
         try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(0), " "));
@@ -7830,8 +7769,6 @@ const EmptySessionOwner = struct {
     }
 
     fn leave(self: *EmptySessionOwner) !void {
-        // These canonical-row tests need actual retirement, not the wide
-        // Esc-to-sidebar navigation tested by the input owner matrix.
         var narrow = try self.rig.shown(46, 24);
         defer narrow.deinit();
         try std.testing.expect(try self.rig.press("\x1b") == null);
@@ -8207,7 +8144,6 @@ test "App list selection consumes the core projection through arrivals covered S
     try fixture.readCurrent();
     try Check.draw(rig);
 
-    // A followed peer returns once to its origin, then to the overview.
     var narrow = try rig.shown(46, 24);
     defer narrow.deinit();
     try std.testing.expect(try rig.press("\x1b") == null);
@@ -8368,8 +8304,6 @@ fn sui4Tab() !void {
         _ = try rig.overview.root.widget().draw(.{ .arena = shown.arena.allocator(), .cell_arena = shown.arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 30 }, .cell_size = .{} });
         const selected = rig.overview.root.settings_page.panel.selected;
         try std.testing.expect(try rig.press("\t") == null);
-        // This harness's focused widget is the overview; Root passing panel keys
-        // is separately connected through the page's native handler below.
         var events = rig.context();
         defer events.cmds.deinit(std.testing.allocator);
         try rig.overview.root.settings_page.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.tab } });
@@ -8381,8 +8315,6 @@ test "App overview browse coalesces a rapid batch to one feed-open boundary and 
     const Read = struct {
         const chat: vxfw.Text = .{ .text = "Selected chat feed" };
         fn open(overview: *Self, ctx: *vxfw.EventContext) !void {
-            // This is the existing production open/feed-read boundary. No
-            // skipped selection may reach it; no per-selection feeds are cached.
             Seen.now.conversations += 1;
             Seen.now.conversed = overview.opened;
             try overview.root.openSession(ctx, chat.widget(), null);
@@ -8408,7 +8340,6 @@ test "App overview browse coalesces a rapid batch to one feed-open boundary and 
             try std.testing.expect(overview.root.input.listFocused());
             try std.testing.expect(overview.root.session.?.eql(Read.chat.widget()));
         } else try std.testing.expect(overview.root.session == null);
-        // A repeated tick with no new move never reopens/re-reads.
         try overview.root.widget().handleEvent(&events, .tick);
         try std.testing.expectEqual(@as(usize, @intFromBool(width == 140)), Seen.now.conversations);
     }
@@ -8449,7 +8380,6 @@ test "App overview list activation resumes the open chat without closing its pre
             closes += 1;
         }
     };
-    // Right folds the creator tree, so only Enter activates a row.
     for ([_][]const u8{"\r"}) |key| {
         const rig = try openListed();
         defer rig.close();
@@ -8955,8 +8885,6 @@ test "named launch waits for sign-in before choosing its binding" {
     var ops = fake_operations;
     ops.list = Listing.list;
     var cancellation: client.Cancellation = .{};
-    // `rui --provider openai` names a binding with no model. cli.zig drops that binding, so the
-    // launch has no default and sign-in is open; sign-in then saves the binding the launch chooses.
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .selectors = .{ .provider = "openai" }, .sign_in = true }, ops, &cancellation);
     defer rig.close();
     try std.testing.expectEqual(view.LaunchIntent.named, launchIntent(rig.overview.options));
@@ -9413,7 +9341,6 @@ fn archivedLaterWindowCase() !void {
     defer rig.close();
     const overview = rig.overview;
 
-    // Bootstrap with a real listed working status at token 1.
     Seen.now.listed = 2;
     Seen.now.working = 2;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
@@ -9423,15 +9350,12 @@ fn archivedLaterWindowCase() !void {
     overview.ops.list = Script.list;
     overview.ops.window = Script.window;
 
-    // The periodic walk queues Host then list. Finish the Host observation.
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + view.list_interval_ms }) == null);
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .host);
     try rig.answered();
     try std.testing.expect(try overview.complete() == null);
 
-    // Finish page 1's worker but hold delivery; the Archived tab input queues
-    // the head window while the one worker is still owned by page 1.
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .list);
     try rig.answered();
@@ -9443,8 +9367,6 @@ fn archivedLaterWindowCase() !void {
     try std.testing.expect(overview.jobs[0] == .archived);
     try std.testing.expect(overview.jobs[1] == .list);
 
-    // Scripted Host revision 11 reflects A's archive after the old page-1
-    // revision 10. Observe the production window converter and placement.
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .archived);
     try rig.answered();
@@ -9454,8 +9376,6 @@ fn archivedLaterWindowCase() !void {
     try std.testing.expectEqual(@as(?u64, 42), overview.state.find(Script.target).?.archive_seq);
     try std.testing.expectEqual(@as(usize, 1), overview.state.order.items.len);
 
-    // The older continuation must not replace generation-11 membership.
-    // Other jobs, e.g. first-line reads, may be queued *after* this continuation.
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .list);
     try rig.answered();
@@ -9514,9 +9434,6 @@ fn archivedLaterRestoreCase() !void {
             } else {
                 try std.testing.expectEqual(@as(u64, 10), cursor.changed.?.through);
                 try std.testing.expectEqualStrings("h00000", &cursor.changed.?.after_reference);
-                // z was already a changed seed at through 10, but was restored
-                // after the window read. Rows use actual read version 11;
-                // the walk's resume boundary remains through 10.
                 page.* = .{ .count = 1, .delta = .changed, .since = through, .next = null };
                 try row(page, 0, &target, newer);
             }
@@ -9551,8 +9468,6 @@ fn archivedLaterRestoreCase() !void {
     overview.ops.list = Script.list;
     overview.ops.window = Script.window;
 
-    // Periodic refresh queues Host then list. Leave page 1 completed but not
-    // delivered while tab input queues the Archived read ahead of continuation.
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + view.list_interval_ms }) == null);
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .host);
@@ -9569,7 +9484,6 @@ fn archivedLaterRestoreCase() !void {
     try std.testing.expect(overview.jobs[0] == .archived);
     try std.testing.expect(overview.jobs[1] == .list);
 
-    // Both exact references are visibly archived at generation 10.
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .archived);
     try rig.answered();
@@ -9579,8 +9493,6 @@ fn archivedLaterRestoreCase() !void {
     try std.testing.expectEqual(view.ArchiveState.archived, overview.state.find(Script.other).?.archive_state);
     try std.testing.expectEqual(@as(usize, 2), overview.state.order.items.len);
 
-    // Continuation has an actual newer read for z only. Its changed-walk
-    // cursor still commits through 10; x must retain its archived membership.
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .list);
     try rig.answered();

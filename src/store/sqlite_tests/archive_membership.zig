@@ -12,15 +12,11 @@ const c = sqlite.c;
 const membership_state = archive_membership.stateSql("s");
 const openRaw = shared_fixtures.openRaw;
 
-// The format 84 archive state, read through session_archive. The migration must reproduce it exactly.
 const format_84_state_sql = "CASE WHEN EXISTS(SELECT 1 FROM session_archive ar JOIN session_stop astop ON astop.command_key=ar.command_key " ++
     "LEFT JOIN turn aturn ON aturn.turn_id=astop.selected_turn_id WHERE ar.session_ref=session.session_ref AND NOT (" ++
     action_domain.stopCompletedSql("astop", "aturn", "NULL") ++ ")) THEN 'archiving' " ++
     "WHEN EXISTS(SELECT 1 FROM session_archive ar WHERE ar.session_ref=session.session_ref AND ar.command_key IS NOT NULL) THEN 'archived' ELSE 'active' END";
 
-// Format 84 Sessions covering every archive state: active (never archived), restored (key NULL),
-// archiving by an open turn, archiving by an unaccepted action, archived, and restored then re-archived.
-// Copies of rhvzwc (which has no turns or actions) carry the first, second and last states.
 const format_84_fixture_sql =
     "INSERT INTO session(session_ref,workspace,provider,codec,model,instructions_content_id,tool_set_id,permission_mode,revision,created_at,next_position,created_seq,workspace_digest,workspace_key) " ++
     "SELECT 'act1v3',workspace,provider,codec,model,instructions_content_id,tool_set_id,permission_mode,revision,created_at,next_position,10,workspace_digest,workspace_key FROM session WHERE session_ref='rhvzwc';" ++
@@ -100,7 +96,6 @@ test "format 87 live Session page reads session_tab and the archiving probe read
         if (std.mem.indexOf(u8, detail, "session_tab") != null) uses_tab = true;
     }
     try std.testing.expect(uses_tab);
-    // Each archiving page probes its own candidate index and never scans session.
     inline for (.{
         .{ session_list_read.live_turn_page.sql, "turn_outcome_unpositioned" },
         .{ session_list_read.live_action_page.sql, "action_operation_unaccepted" },
@@ -119,9 +114,6 @@ test "format 87 live Session page reads session_tab and the archiving probe read
     }
 }
 
-// The archiving probe must find a Session whose archive is pending on an open turn alone, and one whose
-// turn is settled in code but unpositioned, when no Action is unaccepted. Both raw rows are built here:
-// the stop's interrupt would otherwise settle the turn in the same commit.
 test "format 87 archiving probe finds an open turn and an unpositioned turn with no unaccepted Action" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -138,8 +130,6 @@ test "format 87 archiving probe finds an open turn and an unpositioned turn with
         for (step.sqlite) |statement| try sqlite.exec(raw, statement);
     }
     try sqlite.exec(raw, "PRAGMA foreign_keys=ON;PRAGMA legacy_alter_table=OFF");
-    // Turns 1 (d8mv7p) and 2 (brhkcj) come from the baseline. rhvzwc gets a copy of turn 1 left open as turn 3;
-    // d8mv7p keeps turn 1 with a code but no position.
     try sqlite.exec(raw, "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at,continuation_operation_id) " ++
         "SELECT 3,'rhvzwc',first_admission_id,input_cutoff,operation_id,NULL,NULL,NULL,NULL,NULL FROM turn WHERE turn_id=1");
     try sqlite.exec(raw, "UPDATE turn SET outcome_position=NULL WHERE turn_id=1 AND outcome_code IS NOT NULL");
@@ -148,7 +138,6 @@ test "format 87 archiving probe finds an open turn and an unpositioned turn with
         "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at,parent_caused,action_cutoff) VALUES" ++
         "('open-turn-arch','rhvzwc',3,NULL,0,1793781800,0,0),('pos-turn-arch','d8mv7p',1,NULL,0,1793781800,0,0);" ++
         "UPDATE session SET archive_seq=40 WHERE session_ref='rhvzwc';UPDATE session SET archive_seq=41 WHERE session_ref='d8mv7p';");
-    // The turn page finds both: the open turn and the code-set unpositioned turn. The action page finds neither.
     const turn_page = try sqlite.prepare(raw, session_list_read.live_turn_page.sql);
     defer _ = c.sqlite3_finalize(turn_page);
     try sqlite.bindI64(turn_page, 1, 0);
@@ -197,7 +186,6 @@ test "the Archived window pages read session_tab in key order with no sort and n
         while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
             const detail = std.mem.span(c.sqlite3_column_text(statement, 3));
             try std.testing.expect(std.mem.indexOf(u8, detail, "TEMP B-TREE") == null);
-            // Every step is a search: the page, and each first-Message lookup, reaches its table by index.
             try std.testing.expect(std.mem.indexOf(u8, detail, "SCAN") == null);
             if (std.mem.indexOf(u8, detail, "session_tab") != null) uses_tab = true;
             if (std.mem.indexOf(u8, detail, "message_admission_session_pending") != null) uses_pending = true;

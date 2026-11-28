@@ -275,7 +275,6 @@ def assert_configure_defaults(root, store, env):
     assert settings(addressed) == ("gpt-6-sol", [], "ask")
 
 
-# Open lines: src/line.zig capacity, outside intake's exchange population.
 LINE_DESCRIPTORS = 16
 
 
@@ -739,7 +738,6 @@ def new_host_provider_policy(root, env):
 
 
 def detached_settings_checks(root, env):
-    """--check uses detached admission, resolves/seals, and never starts/stops a Host."""
     directory = root / "detached-checks"
     host_ok(env, "set", "--store", directory, "providers", "{}")
     sources = directory / "document.json"
@@ -783,7 +781,6 @@ def detached_settings_checks(root, env):
         failure = json.loads(checked.stdout)["rui_start_error"]
         assert failure["code"] == "settings_invalid" and reason in failure["message"], checked
         assert "[settings_invalid]" in checked.stderr and reason in checked.stderr, checked
-    # No database, diagnostics or lease was created by a check.
     assert {path.name for path in directory.iterdir()} == original_files
     assert json.loads((directory / "host.json").read_text()) == {"providers": {}}
     absent = root / "check-does-not-create"
@@ -804,7 +801,6 @@ def detached_settings_checks(root, env):
 
 
 def frozen_settings_launches(root, env):
-    """Admitted A survives deterministic public-source mutation before launch."""
     private = root / "frozen-settings"
     private.mkdir(mode=0o700)
     missing = private / "absent-credential"
@@ -860,9 +856,6 @@ def frozen_settings_launches(root, env):
             dispose_all(lambda: gate.unlink(missing_ok=True),
                         lambda: stop_process(child) if child is not None else None)
 
-    # A frozen source reference is not a frozen credential value. A child-only
-    # resolution failure still crosses both startup channels as the ORIGINAL
-    # typed refusal, rather than a generic child-closed outcome.
     failure_root = private / "referenced-file-refusal"
     failure_root.mkdir(mode=0o700)
     key = failure_root / "private-key"
@@ -884,8 +877,6 @@ def frozen_settings_launches(root, env):
         assert not directory.exists() and not matching_processes(directory), "private refusal fell back to public sources"
 
     checked = 0
-    # Every source door sees a valid changed B, malformed B, and removed B.
-    # Rotate provider intent through omission, explicit none, and exact one.
     for door_index, door in enumerate(("saved", "file", "assignment-file")):
         for mutation_index, mutation in enumerate(("changed", "malformed", "removed")):
             case_root = private / f"{door}-{mutation}"
@@ -932,9 +923,6 @@ def frozen_settings_launches(root, env):
             try:
                 ready = held_start(directory, arguments, mutate)
                 assert host_process.capability_routes(ready["capabilities"]) == expected, (door, mutation, policy, ready)
-                # Saved document bytes also locate a later DIR client. Restore
-                # them only AFTER launch returned positive A readiness with B
-                # still installed; explicit and assignment sources stay B.
                 if door == "saved":
                     source.write_bytes(admitted)
                 observed = status(directory, selected_env)
@@ -945,8 +933,6 @@ def frozen_settings_launches(root, env):
             finally:
                 forced_crash_cleanup(directory)
 
-    # A private interface independent of long CI TMPDIR proves both the parent
-    # route and child Store came from A, not just that some child was launched.
     with host_process.short_interface_directory() as interface:
         directory = private / "saved-placement"
         directory.mkdir(mode=0o700)
@@ -977,9 +963,6 @@ def frozen_settings_launches(root, env):
         finally:
             forced_crash_cleanup(directory)
 
-    # Each complete preset is a valid independent public input below 1 MiB.
-    # Their composed frame exceeds 1 MiB, not merely a usual 64 KiB pipe, and
-    # deleting both inputs proves the child did not reopen assignment files.
     directory = private / "large-frame-host"
     preset = {"model": "gpt-6-sol", "effort": "low", "compactAt": 100000,
               "tools": [], "permissionMode": "ask", "label": "Frozen preset",
@@ -1007,8 +990,6 @@ def frozen_settings_launches(root, env):
     finally:
         forced_crash_cleanup(directory)
 
-    # Literal credentials in a file are rejected before snapshot creation,
-    # gate acknowledgement, directory creation, diagnostics, or a Host child.
     directory = private / "literal-refused-host"
     source = private / "literal-settings.json"
     secret = "native-freeze-never-print-this"
@@ -1098,8 +1079,6 @@ def saved_settings(root, env):
     piped = run_start(root / "saved-pipe", env, "--settings", "-")
     assert piped.returncode != 0 and "rui host serve --settings -" in piped.stderr, piped
 
-    # Saved placement is shared by foreground intake, the starter and clients.
-    # A short interface remains necessary even under CI's long TMPDIR.
     for relocate_store, explicit in ((data, interface) for data in (False, True) for interface in (False, True)):
         with ExitStack() as interfaces:
             name = f"saved-placement-{int(relocate_store)}-{int(explicit)}"
@@ -1164,7 +1143,6 @@ def saved_settings(root, env):
             finally:
                 forced_crash_cleanup(moved)
 
-    # Placement overrides cannot leave later directory clients guessing.
     with host_process.short_interface_directory() as unsaved_interface:
         unsaved = run_start(root / "unsaved-placement", env, "--set", f"interface.dir={unsaved_interface}")
         assert unsaved.returncode != 0 and "rui host set" in unsaved.stderr, unsaved
@@ -1194,7 +1172,6 @@ def saved_settings(root, env):
                               ("interface.lifetime", "stdin", "interface.lifetime: a Host started by bare rui")):
         unrooted = root / f"saved-unrooted-{path}"
         if path == "tools.bash.path":
-            # Existing files from before detached-safe edits must still refuse at start.
             unrooted.mkdir(mode=0o700)
             saved = unrooted / "host.json"
             saved.write_text(json.dumps({"tools": {"bash": {"path": value}}}))
@@ -1247,11 +1224,9 @@ def saved_settings_served(root, env):
         for name, server in (("docs", docs), ("clash", clash)):
             save(mcp_store, f"tools.mcp.{name}.url", f"http://127.0.0.1:{server.server_port}/mcp")
             save(mcp_store, f"tools.mcp.{name}.bearerToken", "env:RUI_TEST_MCP_TOKEN")
-        # `bash` from clash clashes with the built-in: it is offered as clash__bash, and the built-in keeps `bash`.
         started = run_start(mcp_store, token_env)
         assert started.returncode == 0, started.stderr
         assert "tool_name_collision" not in started.stderr, started.stderr
-        # A running Host holds the Store's lock, so its saved tool set is read once it has paused.
         host_ok(env, "pause", "--store", mcp_store)
         wait_for_processes(mcp_store, 0)
         names = offered_tool_names(mcp_store)
@@ -1400,9 +1375,6 @@ def launch_fixture_root():
 
 
 def contended_starters(root, env):
-    # A fixture-held real lease makes the child lose without any scheduler race.
-    # The existing acknowledged gate pins its parent's first unavailable probe
-    # AFTER that child's store_locked report and startup EOF.
     for outcome in ("ready", "absent", "dies"):
         store = root / f"contended-{outcome}"
         store.mkdir(mode=0o700)
@@ -1455,7 +1427,6 @@ def contended_starters(root, env):
 
 
 def host_refusal_receipts(root, env):
-    # CLI-18
     directory = root / "saved-path-refusal"
     directory.mkdir(mode=0o700)
     saved = directory / "host.json"
@@ -1579,7 +1550,6 @@ def main():
             saved = subprocess.run([RUI, "host", "set", "--store", str(held_store), "execution.activeCapacity", "7"],
                 env=env, capture_output=True, text=True, timeout=30)
             assert saved.returncode == 0 and saved.stdout == "", saved
-            # Restart keeps a Host's capacity, so a saved capacity still needs pause then start.
             assert saved.stderr == ("\nrui: saved; the running Host keeps its old settings until a new Host starts, "
                                     "and rui host restart keeps them too. " + remedy), saved.stderr
             unset = subprocess.run([RUI, "host", "unset", "--store", str(held_store), "execution.activeCapacity"],
@@ -1588,7 +1558,6 @@ def main():
             other = subprocess.run([RUI, "host", "set", "--store", str(held_store), "execution.backgroundAfterMs", "45000"],
                 env=env, capture_output=True, text=True, timeout=30)
             assert other.returncode == 0 and other.stdout == "", other
-            # A foreground Host reports no settings digest, so restart would leave it as it is.
             assert other.stderr == saved.stderr, other.stderr
             assert instance(status(held_store, env), 3) == before
             assert wait_for_processes(held_store, 1) == [held.pid]

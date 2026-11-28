@@ -4,7 +4,6 @@ pub const Memory = struct { rui: u64, tools: ?u64 };
 
 pub const max_tools = 256;
 
-// A deterministic displayed total for screen tests; invalid input leaves sampling live.
 pub fn testOverride(value: ?[]const u8) ?Memory {
     const text = value orelse return null;
     if (text.len == 0) return null;

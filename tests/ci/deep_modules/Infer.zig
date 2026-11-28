@@ -1,9 +1,3 @@
-//! Value types inside a function body (deep-modules U7 and U8). `bind` gives each
-//! name a function declares its TypeRef: parameters, locals and captures. `typeOf`
-//! gives an expression the type that the syntax and the declarations show. Any
-//! other expression, including `if` and `switch` expressions, `anytype`, `@field`
-//! and std types, is `Types.unknown`, so a lint never acts on a guess.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -18,13 +12,9 @@ const ItemId = Items.ItemId;
 const FileId = Sources.FileId;
 const TypeRef = Types.TypeRef;
 
-/// The names a function body declares, with their types. Zig forbids shadowing, so
-/// one map per function is enough. Sibling blocks may reuse a name, so a name bound
-/// twice keeps its type only when both bindings agree; otherwise it is unknown.
 pub const Locals = struct {
     names: std.StringHashMapUnmanaged(TypeRef) = .empty,
 
-    /// The type of `name` in this function, or null when the name is not a local.
     pub fn get(self: *const Locals, name: []const u8) ?TypeRef {
         return self.names.get(name);
     }
@@ -35,15 +25,10 @@ pub const Locals = struct {
     }
 };
 
-/// Gives each name that `function` declares a type: its parameters, then its
-/// declarations and captures in source order. `nodes` are the function's own nodes
-/// (Bodies.nodes). `locals` must start empty.
 pub fn bind(arena: Allocator, locals: *Locals, items: *const Items.Items, sources: *const Sources, function: ItemId, nodes: []const Ast.Node.Index) Allocator.Error!void {
     return bindWithParams(arena, locals, items, sources, function, nodes, &.{});
 }
 
-/// `bind`, with the types of the anytype parameters given by `param_types`, by parameter index.
-/// A null entry, or an index past the end, leaves that parameter unknown.
 pub fn bindWithParams(arena: Allocator, locals: *Locals, items: *const Items.Items, sources: *const Sources, function: ItemId, nodes: []const Ast.Node.Index, param_types: []const ?TypeRef) Allocator.Error!void {
     const item = items.get(function);
     if (item.kind != .function) return;
@@ -63,11 +48,6 @@ pub fn bindWithParams(arena: Allocator, locals: *Locals, items: *const Items.Ite
     for (try Captures.collect(arena, tree, nodes)) |site| try env.bindSite(arena, locals, site);
 }
 
-/// Binds the parameters and declarations of a function nested in `holder`'s body (a
-/// function inside a function, or inside an anonymous struct of one). Bodies gives its code
-/// to `holder`, so its names share `holder`'s map: Zig forbids shadowing, and a name bound
-/// twice keeps its type only when both bindings agree. `decl` is the nested fn_decl and
-/// `nodes` the nodes of its declaration.
 pub fn bindNested(arena: Allocator, locals: *Locals, items: *const Items.Items, sources: *const Sources, holder: ItemId, decl: Ast.Node.Index, nodes: []const Ast.Node.Index) Allocator.Error!void {
     const item = items.get(holder);
     const env: Env = .{ .locals = locals, .items = items, .sources = sources, .scope = item.parent orelse return, .file = item.file };
@@ -84,7 +64,6 @@ pub fn bindNested(arena: Allocator, locals: *Locals, items: *const Items.Items, 
     for (try Captures.collect(arena, tree, nodes)) |site| try env.bindSite(arena, locals, site);
 }
 
-/// Adds one branch's type to the type that the branches agree on; false when it is unknown or differs.
 fn joinBranch(out: *?TypeRef, t: TypeRef) bool {
     if (t.container == null) return false;
     if (out.*) |prev| return Values.sameType(prev, t);
@@ -92,23 +71,16 @@ fn joinBranch(out: *?TypeRef, t: TypeRef) bool {
     return true;
 }
 
-/// The type of the expression `node` in `file`, inside container `scope`, with the
-/// locals of its function. `result` is the type the context expects, which types
-/// `.{...}`, `.decl(...)` and `@ptrCast`; pass `Types.unknown` when there is none.
 pub fn typeOf(locals: *const Locals, items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index, result: TypeRef) TypeRef {
     const env: Env = .{ .locals = locals, .items = items, .sources = sources, .scope = scope, .file = file };
     return env.value(node, result);
 }
 
-/// The function item that `node` names as a callee, in `scope` of `file`, with the locals
-/// of its function. `result` is the type the call's value is expected to have (see typeOf).
 pub fn calleeOf(locals: *const Locals, items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index, result: TypeRef) ?ItemId {
     const env: Env = .{ .locals = locals, .items = items, .sources = sources, .scope = scope, .file = file };
     return env.callee(node, result);
 }
 
-/// What an expression is typed in: its function's locals, and the container and file
-/// whose names it refers to.
 const Env = struct {
     locals: *const Locals,
     items: *const Items.Items,
@@ -149,7 +121,6 @@ const Env = struct {
         };
     }
 
-    /// A local, else the declaration the name refers to.
     fn identifier(env: Env, node: Ast.Node.Index) TypeRef {
         const tree = env.ast();
         if (env.locals.get(tree.tokenSlice(tree.nodeMainToken(node)))) |t| return t;
@@ -157,7 +128,6 @@ const Env = struct {
         return Values.declType(env.items, env.sources, item);
     }
 
-    /// A field of a value, or a declaration reached through names when the head is not a local.
     fn fieldAccess(env: Env, node: Ast.Node.Index) TypeRef {
         const tree = env.ast();
         const base, const name_token = tree.nodeData(node).node_and_token;
@@ -185,7 +155,6 @@ const Env = struct {
         return seq;
     }
 
-    /// `T{...}` is T; `.{...}` takes the type the context expects.
     fn literal(env: Env, node: Ast.Node.Index, result: TypeRef) TypeRef {
         const tree = env.ast();
         var struct_buffer: [2]Ast.Node.Index = undefined;
@@ -200,7 +169,6 @@ const Env = struct {
         return Values.stripWrappers(result);
     }
 
-    /// `f(...)`, `T.f(...)`, `value.m(...)` and `.m(...)`: the callee's declared return type.
     fn call(env: Env, node: Ast.Node.Index, result: TypeRef) TypeRef {
         var buffer: [1]Ast.Node.Index = undefined;
         const call_node = env.ast().fullCall(&buffer, node) orelse return Types.unknown;
@@ -208,7 +176,6 @@ const Env = struct {
         return Types.returnType(env.items, env.sources, function);
     }
 
-    /// The function item that a callee names.
     fn callee(env: Env, node: Ast.Node.Index, result: TypeRef) ?ItemId {
         const tree = env.ast();
         switch (tree.nodeTag(node)) {
@@ -233,7 +200,6 @@ const Env = struct {
         }
     }
 
-    /// `.name` with a known result type: the declaration `name` of that type.
     fn declLiteral(env: Env, node: Ast.Node.Index, result: TypeRef) TypeRef {
         const tree = env.ast();
         const owner = Values.literalOwner(result) orelse return Types.unknown;
@@ -241,8 +207,6 @@ const Env = struct {
         return Values.declType(env.items, env.sources, found);
     }
 
-    /// `if (c) a else b` is the type that both branches have. A branch that does not
-    /// return a value (`unreachable`, `return`, `break`, `continue`, `@panic`) is left out.
     fn ifExpr(env: Env, node: Ast.Node.Index, result: TypeRef) TypeRef {
         const info = env.ast().fullIf(node) orelse return Types.unknown;
         const else_node = info.ast.else_expr.unwrap() orelse return Types.unknown;
@@ -254,7 +218,6 @@ const Env = struct {
         return out orelse Types.unknown;
     }
 
-    /// A `switch` is the type that every prong with a value has, as `ifExpr` gives it.
     fn switchExpr(env: Env, node: Ast.Node.Index, result: TypeRef) TypeRef {
         const tree = env.ast();
         const info = tree.fullSwitch(node) orelse return Types.unknown;
@@ -276,7 +239,6 @@ const Env = struct {
         };
     }
 
-    /// `@as(T, e)` is T; `@ptrCast` and `@alignCast` take the type the context expects.
     fn builtin(env: Env, node: Ast.Node.Index, result: TypeRef) TypeRef {
         const tree = env.ast();
         var buffer: [2]Ast.Node.Index = undefined;
@@ -287,7 +249,6 @@ const Env = struct {
         return Types.unknown;
     }
 
-    /// The captures of one site, typed from its subject.
     fn bindSite(env: Env, arena: Allocator, locals: *Locals, site: Captures.Site) Allocator.Error!void {
         const tree = env.ast();
         switch (site.role) {
@@ -309,7 +270,6 @@ const Env = struct {
         }
     }
 
-    /// `for (a, b) |x, y|`: each capture is the element of its input; an index capture is unknown.
     fn bindFor(env: Env, arena: Allocator, locals: *Locals, site: Captures.Site) Allocator.Error!void {
         const tree = env.ast();
         const inputs = tree.fullFor(site.node).?.ast.inputs;
@@ -331,7 +291,6 @@ const Env = struct {
         }
     }
 
-    /// `switch (u) { .tag => |p| }`: the payload of the variant when `u` is a known union.
     fn bindSwitch(env: Env, arena: Allocator, locals: *Locals, site: Captures.Site) Allocator.Error!void {
         const tree = env.ast();
         const values = tree.fullSwitchCase(site.node).?.ast.values;
@@ -345,7 +304,6 @@ const Env = struct {
     }
 };
 
-/// The capture at `token` (`x` or `*x`) takes `t`; `*x` takes a pointer to it.
 fn bindCapture(arena: Allocator, locals: *Locals, tree: *const Ast, token: Ast.TokenIndex, t: TypeRef) Allocator.Error!void {
     if (tree.tokenTag(token) == .asterisk) {
         return locals.put(arena, tree.tokenSlice(token + 1), Values.known(Types.wrap(.pointer, t)));

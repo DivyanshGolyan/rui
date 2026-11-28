@@ -1,16 +1,13 @@
 const std = @import("std");
 
-/// Copy selection lifecycle only. Coordinates, selection ranges, links and UI effects
-/// remain owned by their adapters.
 pub const Phase = enum { idle, pressed, dragging, cancelled };
 
-/// Facts the transcript adapter derives before asking for the next transition.
 pub const Input = union(enum) {
     press,
-    drag: bool, // true only when this event moved away from the press cell
+    drag: bool,
     cancel,
     motion,
-    release: bool, // true when the raw release remains on the press cell
+    release: bool,
 };
 
 pub const Effect = enum {
@@ -29,7 +26,6 @@ pub const Effect = enum {
 
 pub const Step = struct { phase: Phase, effect: Effect };
 
-/// Pure value transition. The caller stores only the returned phase and applies its effect.
 pub fn step(phase: Phase, input: Input) Step {
     return switch (phase) {
         .idle => switch (input) {

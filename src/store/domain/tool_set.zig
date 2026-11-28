@@ -45,15 +45,11 @@ pub fn namesSql(comptime set_column: []const u8) []const u8 {
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ " AND NOT " ++ tool_record.sql.retired("tool.owner", "tool.name") ++ ")";
 }
 
-/// The names of the app-owned members of a set: the subset of `namesSql` that `Offered.apps` reads.
 pub fn appNamesSql(comptime set_column: []const u8) []const u8 {
     return "(SELECT @list(tool.name) FROM tool_set_member member " ++
         "JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set_column ++ " AND tool.owner='app')";
 }
 
-/// True when the Host set (its records, MCP ones included) has the name of the app record `alias`. The Host record
-/// is the one a name resolves to (`HostToolSet.resolve` checks the Host first), so such an app record is never offered:
-/// the offer and its stale check read this one rule; settlement reads the frozen offer's owners, never this rule.
 pub fn hostShadowsSql(comptime alias: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM host_tool_set host_s JOIN tool_set_member host_m ON host_m.tool_set_id=host_s.tool_set_id " ++
         "JOIN tool_record host_t ON host_t.tool_record_id=host_m.tool_record_id WHERE host_s.slot=1 AND host_t.name=" ++ alias ++ ".name)";
@@ -61,11 +57,8 @@ pub fn hostShadowsSql(comptime alias: []const u8) []const u8 {
 
 pub const max_names_bytes = tool_name.max_names_bytes;
 pub const max_offered_names_bytes = tool_name.max_offered_names_bytes;
-/// An app set's names, joined by commas: at most `app_tools.max_records` names of `tool_name.max_bytes` each.
 pub const max_app_names_bytes = tool_name.max_app_names_bytes;
 
-/// A selected name comes from the source set (?3), or from the lane's app set (?5) when the source does not name it as a
-/// Host tool: a host record wins over an app record of the same name.
 const insert_selected_member = rsql.Write(.{
     .sql = "INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) SELECT ?1,?2,member.tool_record_id " ++
         "FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id IN (?3,?5) AND tool.name=?4 " ++
@@ -107,8 +100,6 @@ pub fn toolSetDigest(tool_set: *const tool_record.HostToolSet) [32]u8 {
 
 pub const records_per_transaction = 2;
 
-/// The texts and records rounds both tool-set owners run: a host set saves them two records a transaction,
-/// an app set saves its whole declaration inside one configure transaction.
 pub fn SavingRecordsOf(comptime capacity: usize) type {
     return struct {
         const Self = @This();
@@ -333,7 +324,6 @@ pub fn insertHostToolSet(a: anytype, tool_set: *const tool_record.HostToolSet, d
     }
 }
 
-/// A configure's app declaration: the validated records, and the app tool set they intern as.
 pub const AppSet = struct {
     declaration: ?app_tools.Declaration = null,
     phase: enum { idle, looking, saving, done } = .idle,
@@ -343,8 +333,6 @@ pub const AppSet = struct {
     set_id: ?u64 = null,
 };
 
-/// The app tool set a configure saves: its records, then its set row, interned by digest. No Host points at
-/// it; the Session's app_tool_set_id does. Returns the set's id.
 pub fn insertAppToolSet(a: anytype, saving: *AppSaving, declaration: *const app_tools.Declaration, digest: *const [32]u8) !u64 {
     try saving.insert(a);
     const set_id = try a.identity(.tool_set_id);
@@ -352,8 +340,6 @@ pub fn insertAppToolSet(a: anytype, saving: *AppSaving, declaration: *const app_
     return set_id;
 }
 
-/// The Store's form of a record's app policy: `replay` is '' for every non-app record, and an unsafe
-/// policy keeps restart_limit 0 (`AppPolicy.canonical`), the form the Store's CHECKs accept.
 pub const StoredPolicy = struct { replay: []const u8, restart_limit: u64, wait_ms: u64 };
 
 pub fn storedPolicy(record: *const tool_record.Record) StoredPolicy {
@@ -362,8 +348,6 @@ pub fn storedPolicy(record: *const tool_record.Record) StoredPolicy {
     return .{ .replay = @tagName(policy.replay), .restart_limit = policy.restart_limit, .wait_ms = policy.wait_ms };
 }
 
-/// The one reader of a stored app policy, the inverse of `storedPolicy`: null for the zero policy every
-/// non-app owner keeps, and `CorruptStore` for a tag or number outside the Store's CHECKs.
 pub fn storedAppPolicy(owner: tool_record.Owner, replay: []const u8, restart_limit: u64, wait_ms: u64) error{CorruptStore}!?tool_record.AppPolicy {
     if (owner != .app) return null;
     const policy: tool_record.AppPolicy = .{
@@ -379,10 +363,8 @@ pub const Selection = struct {
     names: *const command_input.ToolsField,
     digest: [32]u8,
     set: lookup_set.Result = null,
-    /// The lane's app set the names of `owner = app` come from; 0 when none does.
     app_set: u64 = 0,
 
-    /// Names resolve in one resolver: the Host set first, then the lane's app records (`app_set` is the lane's set).
     pub fn of(tool_set: *const tool_record.HostToolSet, names: *const command_input.ToolsField, app_set: u64) ?Selection {
         var digest: tool_record.SetDigest = .init();
         var each = names.iterator();
@@ -468,7 +450,6 @@ pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64)
     return set_id;
 }
 
-/// The lane root's declared app records, by name, read through the lane Session (`session.app_lane`'s row).
 const lane_app_members = rsql.Read(.{
     .sql = "SELECT lane.app_tool_set_id AS set_id,tool.name,tool.remote_name,tool.owner,tool.server,tool.replay,tool.restart_limit,tool.wait_ms," ++
         "description.digest AS description,input_schema.digest AS input_schema " ++
@@ -491,11 +472,6 @@ const lane_app_members = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// A lane's app records as a Host-shaped view: each record's digest is the one the offer and a saved selection rebuild.
-/// The app names a child's parent offers, into `out`, read from the lane's resolved view. Only app records the Host does
-/// not shadow are offered (Host precedence, as `HostToolSet.resolve` decides), and a parent narrows to them only by
-/// naming one of those app records: a parent name the Host resolves is not an app narrowing. The parent offers every
-/// offered app name when it names none of them.
 pub fn offeredAppNamesTo(view: *const tool_record.HostToolSet, parent_names: []const u8, out: *Bounded(max_app_names_bytes)) void {
     var narrowed = false;
     for (view.apps) |*app| {
@@ -524,7 +500,6 @@ pub const LaneApps = struct {
     names: [app_tools.max_records]Bounded(tool_record.max_name_bytes) = undefined,
     policies: [app_tools.max_records]tool_record.AppPolicy = undefined,
     digests: [app_tools.max_records][32]u8 = undefined,
-    /// The records `view` hands out; their names point into `names`, so a view lives as long as this value.
     records: [app_tools.max_records]tool_record.Record = undefined,
 
     pub fn queue(self: *LaneApps, a: anytype, lane: []const u8) void {
@@ -564,7 +539,6 @@ pub const LaneApps = struct {
         if (self.invalid) return error.CorruptStore;
     }
 
-    /// The Host set plus the lane's app records, sorted by name as the Host's own records are.
     pub fn view(self: *LaneApps, host: *const tool_record.HostToolSet) tool_record.HostToolSet {
         for (self.records[0..self.count], self.names[0..self.count], self.policies[0..self.count]) |*record, *name, policy| {
             record.* = .{ .name = name.slice(), .owner = .app, .app = policy };

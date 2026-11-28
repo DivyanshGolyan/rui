@@ -48,7 +48,6 @@ cursor_bytes: [256]u8,
 count: usize,
 arena_used: usize,
 left_out: usize,
-/// The smallest positive `ttlMs` over the pages read so far; null while no page carried one.
 ttl_ms: ?u64,
 
 pub fn init(self: *Listing, server: post.Server, client: post.Client, storage: Storage) Error!void {
@@ -90,7 +89,6 @@ pub fn leftOut(self: *const Listing) usize {
     return self.left_out;
 }
 
-/// How long the listed tools stay fresh: the smallest positive page ttl, or null when no page gave one.
 pub fn ttlMs(self: *const Listing) ?u64 {
     return self.ttl_ms;
 }
@@ -144,14 +142,11 @@ fn take(self: *Listing, result: []const u8) Error!bool {
     return true;
 }
 
-/// Counts a tool the listing leaves out and logs it with its reason.
 fn leave(self: *Listing, name: ?[]const u8, reason: []const u8) void {
     self.left_out += 1;
     stderr.diagnostic("rui: MCP server {s}: tool {s} left out: {s}\n", .{ self.server.label, name orelse "(unnamed)", reason });
 }
 
-/// Keeps a listed tool whose definition is usable. A name two tools share is kept on both sides: the
-/// merge offers neither under a clashing name. A tool past the entry capacity or with a bad definition is left out.
 fn add(self: *Listing, tool: reply.Tool) Error!void {
     if (self.count == self.storage.entries.len) {
         var reason: [64]u8 = undefined;
@@ -325,7 +320,6 @@ test "EXR-70 a listing keeps the smallest positive ttlMs over its pages" {
     try std.testing.expectEqual(Outcome.listed, try run(&script, room.storage(), &listing));
     try std.testing.expectEqual(@as(?u64, 120_000), listing.ttlMs());
 
-    // A zero or absent ttl on a later page does not cancel an earlier positive one.
     const zero = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ttlMs\":0,\"nextCursor\":\"p2\",\"tools\":[" ++ search ++ "]}}");
     const absent = Script.jsonReply("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[" ++ write ++ "]}}");
     var none: Script = .{ .reply = zero, .more = &.{absent} };

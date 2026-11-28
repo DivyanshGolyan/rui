@@ -1,6 +1,5 @@
 const std = @import("std");
 
-/// What a Turn's ending means to a person.
 pub const Sign = enum { finished, stopped, failed };
 
 pub const TurnEnding = enum {
@@ -13,7 +12,6 @@ pub const TurnEnding = enum {
     interrupted,
     failed,
 
-    /// A finished Turn, one a person stopped or that was interrupted, or any failure.
     pub fn sign(self: TurnEnding) Sign {
         return switch (self) {
             .done => .finished,
@@ -22,7 +20,6 @@ pub const TurnEnding = enum {
         };
     }
 
-    /// The words of an ending that needs no failure code: "Finished" and "Stopped". Null for a failure, whose words come from its saved code (marks.cause).
     pub fn words(self: TurnEnding) ?[]const u8 {
         return switch (self.sign()) {
             .finished => "Finished",

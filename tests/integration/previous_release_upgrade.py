@@ -91,8 +91,6 @@ def install_candidate_release(candidate, publisher, root, *, restart=True):
         (candidate / "release/publish.sh").read_text(),
         release.download_policy((candidate / "src/download_policy.zig").read_text()))
     if not restart:
-        # The installer's only restart is its final `host restart --all`; drop that block so the
-        # candidate is laid out exactly as the installer lays it out, with no Host restarted.
         assert rendered.count(RESTART_ALL_BLOCK) == 1, "installer restart block changed"
         rendered = rendered.replace(RESTART_ALL_BLOCK, "")
     script.write_text(rendered)
@@ -124,11 +122,6 @@ os.execv(os.environ["RUI_UPGRADE_REAL_CURL"], ["curl", *args])
 
 
 def plain_start(binary, store, seed, root):
-    """Start the candidate as a user does, in a process group the old Host kills when it stops.
-
-    The old Host kills its Bash tool groups when it stops, which takes this `rui` with them. The
-    coordinator must keep running in its own session, so the Store still gets a ready Host.
-    """
     log = root / "plain-start.log"
     with log.open("w") as output:
         candidate = subprocess.Popen([binary, "host", "start", "--store", str(store)],
@@ -155,7 +148,6 @@ def assert_running_upgrade(dialect, binary, store, seed, ready, previous, versio
     assert current["active_capacity"] == previous["active_capacity"], (previous, current)
     assert current["paused"] == previous["paused"], (previous, current)
     assert current["capabilities"]["bash"] == previous["capabilities"]["bash"], (previous, current)
-    # The previous release reports {name: route}; this candidate lists served connections with their route.
     served = {entry["name"]: entry["route"] for entry in current["capabilities"]["connections"]}
     before = previous["capabilities"]["providers"]
     for name in set(before) | set(served):
@@ -190,12 +182,6 @@ def supported_range(checkout):
 
 
 class Dialect(HostServeDialect):
-    """The CLI spelling of one Rui build, read from its help text so one check can drive the pinned
-    release and the candidate. Each attribute is a spelling some release used; NEWEST is what this
-    checkout's build must read as. A CLI rename that changes help text this class reads makes the
-    candidate look like an older release and the check then fails far from the cause (#2022 -> #2107),
-    so main asserts the candidate reads as NEWEST before it drives anything."""
-
     NEWEST = {"resource_first": True, "host_settings": True, "address_send": False, "send_flag": "--session",
               "short_ids": True, "stdin_message": True, "pause": ("host", "pause"), "binding_name": "connection"}
 
@@ -205,17 +191,14 @@ class Dialect(HostServeDialect):
                      else help_text(binary))
         assert send_help, f"No command help from {binary}"
         self.address_send = "--to ADDRESS" in send_help
-        # Short Session IDs arrived with send's --to ID; #2022 renamed that flag to --session ID.
         self.send_flag = "--to" if "--to ID" in send_help else "--session"
         self.short_ids = "--to ID" in send_help or "Requires: --session ID" in send_help
         self.stdin_message = bool(help_text(binary, "session", "start"))
         self.pause = ("host", "pause") if help_text(binary, "host", "pause") else ("host", "stop")
-        # #1862 renamed the binding from provider to connection on the CLI and the wire.
         configure_help = help_text(binary, "session", "configure") if self.resource_first else send_help
         self.binding_name = "connection" if "--connection NAME" in (configure_help or "") else "provider"
 
     def stale_spellings(self):
-        """Each spelling this build reads as that differs from NEWEST; empty for this checkout's build."""
         return {name: getattr(self, name) for name, newest in self.NEWEST.items() if getattr(self, name) != newest}
 
     def assert_newest(self):
@@ -426,7 +409,6 @@ def main():
             dialect = candidate_cli = Dialect(binary)
             if args.running_host and args.plain_start:
                 plain_start(binary, store, seed, root)
-                # The candidate's Host appears only after the coordinator's restart, so bound the wait.
                 def candidate_ready():
                     try:
                         return dialect.host_status(binary, store, 5)[0] == "ready"
@@ -497,8 +479,6 @@ def main():
                 assert after[dialect.binding_name if field == "binding" else field] == value, (field, value, after)
             assert len(endpoint.requests) == 1, "upgrade replayed completed work"
             if args.running_host:
-                # A ready socket alone cannot show the endpoint/network source
-                # survived. New work must reach the same actual provider peer.
                 dialect.message(root, store, "fresh-upgrade-message", session, "Check the retained endpoint.")
                 observed, answer, _ = dialect.wait_for_result_release(
                     store, "fresh-upgrade-message", session, time.monotonic() + 15)

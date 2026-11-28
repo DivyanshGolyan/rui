@@ -77,7 +77,6 @@ pub const Rule = struct {
 
     spins: bool = false,
 
-    /// The word an active row shows in its age column when it holds still.
     held: ?[]const u8 = null,
 
     cause: bool = false,
@@ -144,7 +143,6 @@ pub const keys: keymap.Keymap(Action) = .init(.{
     .down = .next,
     .left = null,
     .right = .open_session,
-    // Focus order's keys, which `app_input.keys` takes first.
     .tab = null,
     .shift_tab = null,
     .shift_up = .select_previous,
@@ -183,7 +181,6 @@ pub const Delta = enum {
             .not_modified => .not_modified,
             .changed => .changed,
             .full => .full,
-            // The roster never requests a window, and protocol_reply refuses a window reply before it gets here.
             .window => unreachable,
         };
     }
@@ -194,10 +191,7 @@ pub const First = struct {
     admission: u64,
 
     sender: ?Reference,
-    /// The Message's value, whose first display line names an unlabelled Session. An Archived window row
-    /// carries it too: a parts-form row with no inline line reads its line through this value.
     content: ?content_value.Value,
-    /// The raw leading bytes of an Archived window row's inline Text first Message; null otherwise.
     line: ?[]const u8 = null,
 };
 
@@ -207,7 +201,6 @@ pub const Listed = struct {
     read_version: Token = .{ .instance = @splat(0), .generation = 0 },
     operation: ?u64 = null,
     archive_state: ArchiveState = .active,
-    /// The Host's Archived key; null while active.
     archive_seq: ?u64 = null,
     pin_order: ?@import("session_pin.zig").PinOrder = null,
     created_at: u64 = 0,
@@ -266,7 +259,6 @@ pub const Listed = struct {
         return bytes[0..change_ring.id_bytes].*;
     }
 
-    /// An Archived window row, as the slim wire row gives it.
     pub fn archived(row: anytype) Listed {
         return .{
             .reference = referenceOf(row.reference.slice()),
@@ -291,7 +283,6 @@ pub const Listed = struct {
     }
 };
 
-/// One Archived window page as the overview reads it: rows newest archive first, and the page's edge keys.
 pub const ArchivedPage = struct {
     since: Token,
     rows: []const Listed,
@@ -315,8 +306,6 @@ pub const Page = struct {
 
     answer: ?Answer,
 
-    /// `since_walk` is true when the walk began with a since token. Such a walk that the Host answers in full ends
-    /// on that page: its archived pages are never read, and the overview walks the live roster afresh.
     pub fn of(traversal: anytype, page: anytype, buffer: *[max_page_rows]Listed, since_walk: bool) Page {
         for (page.rows[0..page.count], buffer[0..page.count]) |*row, *listed| listed.* = .of(row);
         const restarts = traversal.restarts(page);
@@ -349,9 +338,7 @@ pub const Host = struct {
     started_at: u64,
     slots: u64,
     slots_in_use: u64,
-    /// The connection names the Host serves, from its reported capabilities.
     served: connection_names.NameSet = .{},
-    /// The served names at a usage limit when the Host was read (`connection_limits.zig`).
     limited: connection_names.NameSet = .{},
 };
 
@@ -393,11 +380,8 @@ pub const CreateResult = union(enum) {
     unconfirmed: []const u8,
 };
 
-/// The span of list lines the shell is showing, first through end (exclusive), as the list drew them.
 pub const Viewport = struct { first: usize, end: usize };
-/// The same span by the references of its first and last Session rows.
 const ViewRows = struct { first: Reference, last: Reference };
-/// The order indices a window must keep, first through end (exclusive).
 const Focus = struct { first: usize, end: usize };
 
 const ParentClick = struct {
@@ -412,10 +396,7 @@ pub const Event = union(enum) {
     input: InputDelivery,
     list_settled: struct { wide: bool, focused: bool, click_clock_ms: ?u64 = null },
     list_presence: struct { at_ms: u64, pointer_over: bool },
-    /// The pointer after a press, over the drawn target under it: a left drag, its release, or a move with no
-    /// button held. Lists report it wherever the press landed (see `Carry`).
     pointer: Pointer,
-    /// The lines the list shows after a wheel scroll, reported after the draw that applies it.
     viewport: Viewport,
 
     resized: Size,
@@ -475,20 +456,11 @@ pub const Unconfirmed = struct { reference: Reference, recovery: submission.Reco
 
 pub const Pointer = struct { over: ?Click, phase: enum { held, released, free } };
 
-/// A chat row pressed and dragged onto a tab: a live chat dropped on Archived is archived, an archived one dropped
-/// on Chats is restored, through the same requests as Alt-A and restore. The press itself opens the row as a click
-/// does; the drag starts once a held pointer leaves that row. Any other release, any press or move with no button
-/// held anywhere on screen (Root reports those as `free`), a key or another click ends it.
 pub const Carry = struct {
-    /// The row receiving the primary press, until that press ends.
     pressed: ?Reference = null,
-    /// The pressed row's drag has left it.
     carrying: bool = false,
-    /// The drawn target under the held pointer.
     over: ?Click = null,
 
-    /// The tab that takes the carried row, if any: Archived for a live chat, Chats for an archived one, none for
-    /// one already being archived (Alt-A refuses it too).
     pub fn dropTarget(self: Carry, state: *const State) ?Click {
         if (!self.carrying) return null;
         const row = state.find(self.pressed.?) orelse return null;
@@ -507,7 +479,6 @@ pub const Carry = struct {
 
 pub const max_unconfirmed_line_bytes = 80;
 
-/// The newest send whose outcome is unknown, as the words that name its recovery; the sign is written where it is drawn.
 pub fn unconfirmedLine(state: *const State, buffer: *[max_unconfirmed_line_bytes]u8) ?state_marks.Say {
     var configure = false;
     var at = state.request_count;
@@ -522,19 +493,15 @@ pub fn unconfirmedLine(state: *const State, buffer: *[max_unconfirmed_line_bytes
             else => std.fmt.bufPrint(buffer, "{s}: send not confirmed; details on exit", .{&request.session.?}),
         } catch unreachable);
     }
-    // A Send's recovery key is the actionable line; a Configure's Store and intent are printed on departure.
     return if (configure) .attention("Config unconfirmed · exit for Store and intent") else null;
 }
 
 pub const StatusBuffer = [@max(upgrade_status.max_line_bytes, max_unconfirmed_line_bytes)]u8;
 
-/// What the status rows above the footer say: the words and tone (the sign is written where drawn), and the colour they take.
-/// The Upgrade that holds draws in the attention colour without a sign, so colour and sign are separate facts.
 pub const StatusLine = struct {
     say: state_marks.Say,
     colour: Colour,
 
-    /// The line as drawn: the sign for attention, then the words.
     fn drawn(self: StatusLine, buffer: *[max_status_bytes]u8) []const u8 {
         return std.fmt.bufPrint(buffer, "{s}{s}", .{ self.say.sign(), self.say.words }) catch unreachable;
     }
@@ -623,7 +590,6 @@ pub fn unknownConfigureKeys(state: *const State, reference: Reference, out_keys:
     return count;
 }
 
-/// The newest unconfirmed Configure of this Session: the one a just-settled attempt appended.
 pub fn latestUnknownConfigure(state: *const State, reference: Reference) ?@import("configure_outcome.zig").Original {
     var at = state.request_count;
     while (at > 0) {
@@ -685,10 +651,8 @@ pub const Reads = struct {
     }
 };
 
-/// The Archived window read: rows `from` a cursor, answered only in the `epoch` it was issued in.
 pub const ArchivedRead = struct { from: session_list.ArchivedCursor, rows: u8, epoch: u32 };
 
-/// The page the Overview asks the Host for: a reader's choice, bounded by what one reply may cost (`session_list.max_window_rows`).
 pub const archived_page_rows: u8 = 40;
 comptime {
     std.debug.assert(archived_page_rows >= 1 and archived_page_rows <= session_list.max_window_rows);
@@ -696,29 +660,17 @@ comptime {
 
 pub const ArchivedAnswer = struct {
     read: ArchivedRead,
-    /// Null when the read failed.
     page: ?ArchivedPage,
 };
 
-/// The Archived window. The held archived rows are the window (`listed`, `archive_state` archived), so
-/// its first and last keys are read from them, never kept beside them. Only the facts that cannot be
-/// read from the rows live here.
 pub const ArchivedWindow = struct {
-    /// Bumped when the Archived tab is left and when the window re-anchors. Answers from older epochs are dropped.
     epoch: u32 = 0,
-    /// Nothing newer than the window's first row is missing: the window starts at the head.
     at_head: bool = false,
-    /// The Host holds Archived Sessions older than the window's last row.
     more_below: bool = false,
-    /// One read is in flight. It is never cleared by leaving the tab: its answer clears it when it lands.
     inflight: bool = false,
-    /// The window must be re-read from the head before it is trusted (a full roster walk or an empty page).
     reanchor: bool = false,
-    /// The last read failed. The window keeps the rows it holds, and the list interval retries from `retry_ms`.
     failed: bool = false,
     retry_ms: u64 = 0,
-    /// A window re-read a routed archive owes the Host. At most one is issued at a time; a second routed archive
-    /// while one is owed coalesces into a head re-read.
     refresh: ?session_list.ArchivedCursor = null,
 
     fn leave(self: *ArchivedWindow) void {
@@ -727,8 +679,6 @@ pub const ArchivedWindow = struct {
     }
 };
 
-/// One roster walk's request. The core picks the archive filter once per walk: a walk with a since token
-/// also asks for the archived Sessions that changed, so the Archived window can take them.
 pub const ListRequest = struct { since: ?Token, archive: ArchiveFilter };
 
 pub const Effect = union(enum) {
@@ -753,8 +703,6 @@ pub const Effect = union(enum) {
     exit,
 };
 
-/// A Session's connection, by name. Labels, sign-in commands and usage pages
-/// come from the built-in facts its name spells; any other name shows as itself.
 pub const Provider = connection.Name;
 
 pub fn pn(provider: provider_name.Provider) Provider {
@@ -788,10 +736,6 @@ pub const Default = struct {
     }
 };
 
-/// What the command line asks the wide launch to open. Only `defaults` and
-/// `named` wait for the listing to choose between reopening and creating.
-/// The binding is never carried here: `chooseLaunch` reads `State.default`
-/// at poll time, the same value creation uses.
 pub const LaunchIntent = enum {
     defaults,
     named,
@@ -868,7 +812,6 @@ pub const Notice = struct {
     len: usize = 0,
     colour: Colour,
 
-    /// The words alone; `said` is what the footer draws.
     pub fn text(self: *const Notice) []const u8 {
         return self.bytes[0..self.len];
     }
@@ -880,7 +823,6 @@ pub const Notice = struct {
 
 const FirstLineRead = union(enum) { unread, requested, unavailable, read: u32 };
 
-/// Archived rows sort after every live row, in the Host's order: their sort key sets this bit.
 const archived_sort_bit: u128 = 1 << 127;
 
 pub const Row = struct {
@@ -899,7 +841,6 @@ pub const Row = struct {
     subtree_state_change_at: u64 = 0,
     descendant_count: u64 = 0,
     descendant_needs_you_count: u64 = 0,
-    /// Whether the list answer that carried `descendant_needs_you_count` found this Session needing a decision; the count and this fact share one snapshot.
     list_needs_you: bool = false,
     clock_version: ?Token = null,
     sibling_rank: u64 = std.math.maxInt(u64),
@@ -979,12 +920,9 @@ pub const State = struct {
 
     archive: ArchiveFilter = .active,
 
-    /// Set while a roster walk is wanted; cleared when a host failure or a rejected page discards it.
     listing_wanted: bool = false,
     rows: Vec(Row) = .{},
     archived: ArchivedWindow = .{},
-    /// The first and last Session rows the list showed at its last wheel scroll, by reference. A selection move
-    /// clears it (step), so it holds the most recent input only: the wheel while it is set, else the selection.
     viewport: ?ViewRows = null,
 
     by_reference: Vec(Keyed) = .{},
@@ -999,7 +937,6 @@ pub const State = struct {
     lines: Vec(Bounded(max_line_bytes)) = .{},
 
     selected: Selection = .new_session,
-    /// The exact Session queued for wide browse; null means no pending preview.
     browse_target: ?Reference = null,
 
     conversing: ?Reference = null,
@@ -1037,9 +974,7 @@ pub const State = struct {
     asking_models: bool = false,
 
     token: ?Token = null,
-    /// The walk in flight began with a since token. Set when the walk starts, so a restart can start a full one.
     walk_since: bool = false,
-    /// How many since walks the Host answered in full and the core restarted from no token.
     full_restarts: u32 = 0,
 
     seen: Vec(Seen) = .{},
@@ -1640,7 +1575,6 @@ const RowPresentation = struct {
 pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
     const selected_before = state.selected;
     const effects = try stepEvent(state, event);
-    // A selection move or click is the most recent input: it releases the rows a wheel scroll held (archivedFocus).
     const moved = !std.meta.eql(selected_before, state.selected);
     if (event == .clicked or (event != .viewport and moved)) state.viewport = null;
     return effects;
@@ -1661,7 +1595,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
     var effects: Effects = .{};
     switch (event) {
         .input => |input| {
-            // Ignored keys must not discard the held parent press before its matching release arrives.
             if (!state.parentPressHeld() or (!input.pasted and input.key != .ignored)) endCarry(state);
             if (input.list_origin and !input.pasted and !input.under and input.key != .ignored) {
                 const was_held = holding(state);
@@ -1723,7 +1656,6 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             const gesture = state.parentPress(parent, input.at_ms);
             if (!state.creating()) switch (input.target) {
                 .open => |reference| {
-                    // Only an admitted press can carry its row: while a chat is being created, clicks are refused.
                     state.carry.pressed = reference;
                     switch (gesture) {
                         .open => try clickOpen(state, reference, &effects),
@@ -2072,14 +2004,12 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
     }
     if (changed and !released) try arrange(state);
     if (redraw or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
-    // A failed Archived window read retries on the list interval, whatever the roster walk is doing.
     if (state.archived.failed and now_ms >= state.archived.retry_ms) state.archived.failed = false;
     if (!state.listing and now_ms >= state.next_list_ms) {
         state.listing = true;
         state.listing_wanted = true;
         state.next_list_ms = now_ms + list_interval_ms;
         state.walk_since = state.token != null;
-        // Active deltas still carry archived change seeds, while their creator rollups follow active membership.
         effects.add(.{ .list = .{ .since = state.token, .archive = .active } });
         if (state.menu.loading()) askModels(state, effects);
     }
@@ -2120,8 +2050,6 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
         state.pending.appendAssumeCapacity(try pendingRow(state, listed));
     }
     const answer = page.answer orelse return;
-    // A since walk the Host answers in full is not a delta. Its pages are dropped unrouted, and the roster walks
-    // afresh from no token. The Archived window re-anchors, as any full walk does.
     if (answer.delta == .full and state.walk_since) {
         state.pending.items.len = 0;
         state.walk_since = false;
@@ -2140,7 +2068,6 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
     if (answer.delta == .full) restartArchivedAtHead(state);
 }
 
-/// The Row a listed Session becomes while its page is pending (or, for an Archived window row, placed).
 fn rejectPage(state: *State, page: Page) void {
     state.pending.items.len = 0;
     if (!state.list_stale) state.presentation_revision +%= 1;
@@ -2186,7 +2113,6 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         };
         if (before != state.rows.items.len) try reindex(state);
     }
-    // Archived Sessions never enter the roster. A changed one leaves it, and the window re-reads its archive from the Host.
     if (answer.delta != .not_modified) for (state.pending.items) |*incoming| {
         if (incoming.hasMembership() and incoming.archive_state == .archived) try routeArchived(state, incoming);
     };
@@ -2206,7 +2132,6 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         const row = &state.rows.items[at];
         const was = row.*;
         const before = RowPresentation.of(state, row);
-        // The last arrange gave every drawn row a line; rows added by this commit have no node yet.
         const was_visible = at < state.nodes.items.len and state.nodes.items[at].line != null;
         const same = if (incoming.first) |first| if (row.first) |known| first.admission == known.admission else false else false;
         row.creator = incoming.creator;
@@ -2259,8 +2184,6 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
     if (stale or count != state.order.items.len or !std.meta.eql(selected, state.selected) or !std.meta.eql(summary, state.summary) or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
 }
 
-/// The first line a row reads. Inline text is held now (the raw prefix of a window row, or the live row's text), and
-/// the line rule and cut are applied here; a parts Message reads through the first-line job when it has content.
 fn readableLine(state: *State, first: ?First) error{OutOfMemory}!FirstLineRead {
     const message = first orelse return .unread;
     if (message.line) |text| {
@@ -2282,8 +2205,6 @@ fn archivedBounds(state: *const State) struct { first: ?u64, last: ?u64 } {
     return .{ .first = first, .last = last };
 }
 
-/// Whether an archived Session with this key belongs in the window: at or above its first row only while
-/// the window is at the head, inside [last, first], and below its last row only when the tail is held.
 fn coversArchived(state: *const State, key: u64) bool {
     const bounds = archivedBounds(state);
     const first = bounds.first orelse return state.archived.at_head;
@@ -2299,7 +2220,6 @@ fn selectedAt(state: *const State) usize {
     };
 }
 
-/// Replaces an archived row with the incoming one. A row whose first Message is unchanged keeps its line.
 fn applyArchived(state: *State, row: *Row, incoming: *const Row) error{OutOfMemory}!void {
     const before = RowPresentation.of(state, row);
     const same = if (incoming.first) |first| if (row.first) |known| first.admission == known.admission else false else false;
@@ -2312,16 +2232,12 @@ fn applyArchived(state: *State, row: *Row, incoming: *const Row) error{OutOfMemo
     if (classOf(state, row).visible and !before.eql(&after)) state.presentation_revision +%= 1;
 }
 
-/// A changed Session that is archived leaves the roster. Its archive is not synthesized into the window: when its
-/// key falls where the window reads, the window re-reads from the Host.
 fn routeArchived(state: *State, incoming: *const Row) error{OutOfMemory}!void {
     if (lookup(state.by_reference.items, incoming.reference)) |index| state.rows.items[index].listed = false;
     const key = incoming.archive_seq orelse return;
     if (coversArchived(state, key)) scheduleRefresh(state, key);
 }
 
-/// Owes the window one re-read for an archive at `key`: the range below the new row when it sits inside the
-/// window, or the head when it is newer than the window or another re-read is already owed.
 fn scheduleRefresh(state: *State, key: u64) void {
     const bounds = archivedBounds(state);
     const from: session_list.ArchivedCursor = if (state.archived.refresh != null or bounds.first == null or key > bounds.first.?) .head else .{ .below = key +| 1 };
@@ -2333,8 +2249,6 @@ fn namesArchived(rows: []const Listed, reference: Reference) bool {
     return false;
 }
 
-/// Places one Archived window answer. Archived rows in the answer's key range that it does not name were
-/// restored or moved since the read, so they leave the window; the named rows are upserted.
 fn placeArchived(state: *State, read: ArchivedRead, page: ArchivedPage) error{OutOfMemory}!void {
     const selected_ref = if (state.selected == .session) state.selected.session else null;
     const selected_key = if (selected_ref) |reference| if (state.find(reference)) |row| row.archive_seq else null else null;
@@ -2393,41 +2307,30 @@ fn placeArchived(state: *State, read: ArchivedRead, page: ArchivedPage) error{Ou
 }
 
 fn archivedAnswer(state: *State, answer: ArchivedAnswer, effects: *Effects) error{OutOfMemory}!void {
-    // Any answer clears the one read in flight. A stale-epoch answer is dropped, and archivedReads decides again.
     state.archived.inflight = false;
     if (answer.read.epoch != state.archived.epoch) return;
     if (answer.page == null or !state.accepts(answer.page.?.since)) {
         state.archived.failed = true;
         state.archived.retry_ms = state.now_ms + list_interval_ms;
-        // A failed refresh is owed again. A failed re-anchor stays owed: `reanchor` clears only when a head is placed.
         if (!state.archived.reanchor and state.archived.refresh == null) state.archived.refresh = answer.read.from;
         return;
     }
     const page = answer.page.?;
-    // A page with no rows (no first or last key) off the head is a restored or stale anchor: re-read the
-    // head in a new epoch rather than trust the flags beside it (inspection.md, Archived window).
     if (page.rows.len == 0 and answer.read.from != .head) {
         restartArchivedAtHead(state);
         return;
     }
     try placeArchived(state, answer.read, page);
-    // Only rows the window now holds are visible in the Archived view, so only they read a line.
     try readFirstLines(state, effects);
 }
 
-/// Asks for the Archived window page the screen needs next, one at a time: the head when the window is
-/// empty or re-anchored, the next older page when the selection nears the bottom, the newer page when a
-/// trimmed window's top comes into reach. Rows far from the selection are trimmed on both sides first, so
-/// the window holds the shown rows and about two screens of margin each way.
 fn archivedReads(state: *State, effects: *Effects) error{OutOfMemory}!void {
     if (state.archive != .archived or state.archived.inflight or state.archived.failed) return;
-    // A re-anchor is owed until a head answer is placed. A refresh is owed for a routed archive.
     if (state.archived.reanchor) return readArchived(state, effects, .head);
     if (state.archived.refresh) |from| {
         state.archived.refresh = null;
         return readArchived(state, effects, from);
     }
-    // The margin is at least one page, so a trim never drops rows the next page just brought in.
     const screen = @max(@as(usize, state.size.height), 1);
     const margin = @max(screen, archived_page_rows);
     var focus = archivedFocus(state);
@@ -2443,7 +2346,6 @@ fn archivedReads(state: *State, effects: *Effects) error{OutOfMemory}!void {
         focus = archivedFocus(state);
     }
     if (state.order.items.len -| focus.end > 3 * margin) {
-        // Rows older than the one two margins below the shown rows are dropped; the Host still holds them.
         const cutoff = state.rows.items[state.order.items[focus.end + 2 * margin]].archive_seq orelse return;
         for (state.rows.items) |*row| {
             if (!row.listed or row.archive_state != .archived) continue;
@@ -2460,15 +2362,10 @@ fn archivedReads(state: *State, effects: *Effects) error{OutOfMemory}!void {
         if (state.archived.at_head) return;
         return readArchived(state, effects, .head);
     }
-    // Reads are asked for within one screen of an edge; the margin only decides what is trimmed.
-    // The last shown row is focus.end - 1: a read is asked once it is within one screen of the held end.
     if (state.archived.more_below and shown -| (focus.end -| 1) <= screen) return readArchived(state, effects, .{ .below = bounds.last.? });
     if (!state.archived.at_head and focus.first < screen) return readArchived(state, effects, .{ .above = bounds.first.? });
 }
 
-/// The order indices the Archived window must keep: the rows the list shows after its last wheel scroll, or else
-/// the selected Session. Only the most recent input holds rows, so a long wheel scroll holds the shown span
-/// alone and a selection move releases the wheel's span. Trimming and reads take their edges from here.
 fn archivedFocus(state: *const State) Focus {
     if (state.viewport) |span| if (position(state, span.first)) |top| if (position(state, span.last)) |bottom| {
         return .{ .first = @min(top, bottom), .end = @max(top, bottom) + 1 };
@@ -2482,9 +2379,6 @@ fn readArchived(state: *State, effects: *Effects, from: session_list.ArchivedCur
     effects.add(.{ .read_archived = .{ .from = from, .rows = archived_page_rows, .epoch = state.archived.epoch } });
 }
 
-/// The Session rows at the first and last Session lines of a reported span, by reference, so a later trim cannot
-/// move them out from under the list. Headings and the pinned gap hold no row and are skipped. Only the Archived
-/// list reports a viewport, and its rows are the Host's order.
 fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
     if (state.archive != .archived) return null;
     var first: ?usize = null;
@@ -2500,10 +2394,6 @@ fn viewportRows(state: *const State, span: Viewport) ?ViewRows {
     return .{ .first = state.rows.items[state.order.items[top]].reference, .last = state.rows.items[state.order.items[last]].reference };
 }
 
-/// Re-anchors the Archived window at the head in a new epoch. A full roster walk and an empty page off the
-/// head both come here, and so does tab re-entry through archivedReads. The head answer replaces every
-/// held archived row the Host does not name, so a stale window cannot survive a re-anchor. A read in
-/// flight is not replaced: its answer is stale now, and archivedReads reads the head once it lands.
 fn restartArchivedAtHead(state: *State) void {
     state.archived.epoch +%= 1;
     state.archived.failed = false;
@@ -2583,7 +2473,6 @@ fn retainRows(state: *State) error{OutOfMemory}!void {
     }
 }
 
-/// Keeps only the first-line text a surviving row reads, so dropped rows free their lines.
 fn compactLines(state: *State) error{OutOfMemory}!void {
     var fresh: Vec(Bounded(max_line_bytes)) = .{};
     errdefer fresh.deinit(state.gpa);
@@ -2641,7 +2530,6 @@ fn reindex(state: *State) error{OutOfMemory}!void {
     state.by_reference.items.len = kept;
 }
 
-/// The Row a listed Session becomes while its page is pending, or placed as an Archived window row.
 fn pendingRow(state: *State, input: Listed) error{OutOfMemory}!Row {
     const listed = input;
     const shown = listed.state.asOf(state.now_ms);
@@ -2715,18 +2603,14 @@ fn arrange(state: *State) error{OutOfMemory}!void {
             .descendants = if (row.archive_state == .archived) 0 else row.descendant_count,
             .attention = if (row.archive_state == .archived) 0 else row.descendant_needs_you_count,
         };
-        // Archived rows are never nested: they come from the window in the Host's order.
         if (!row.listed or row.archive_state == .archived) continue;
         if (row.creator) |creator| if (lookup(state.by_reference.items, creator)) |parent| {
-            // An available creator is a live row, or an archived one when the filter shows it; an archived
-            // creator is never pulled in, so a live Session never enters the Archived view through it.
             if (parent != i and rows[parent].listed and rows[parent].archive_state != .archived and state.archive.includes(rows[parent].archive_state)) nodes[i].logical_parent = parent;
         };
     }
     for (state.ordered_refs.items, 0..) |reference, old_position| {
         if (lookup(state.by_reference.items, reference)) |index| nodes[index].old_position = old_position;
     }
-    // An available creator of a visible agent must itself be visible.
     for (nodes, 0..) |*node, i| if (node.included) {
         var parent = nodes[i].logical_parent;
         while (parent) |index| {
@@ -2748,7 +2632,6 @@ fn arrange(state: *State) error{OutOfMemory}!void {
             if (nodes[parent].remaining == 0) state.scratch.appendAssumeCapacity(parent);
         };
     }
-    // A malformed cycle has no creator root. Promote its members to roots.
     for (nodes) |*node| if (node.remaining != 0) {
         node.logical_parent = null;
         node.remaining = 0;
@@ -2763,7 +2646,6 @@ fn arrange(state: *State) error{OutOfMemory}!void {
             state.next_rank += 1;
         }
         if (row.archive_state == .archived) {
-            // Archived rows keep the Host's order: newest archive first, after the live rows.
             state.sort_keys.appendAssumeCapacity(.{ .pin_order = row.pin_order, .key = archived_sort_bit | (std.math.maxInt(i64) -| (row.archive_seq orelse 0)), .index = @intCast(i) });
             continue;
         }
@@ -2815,8 +2697,6 @@ fn arrange(state: *State) error{OutOfMemory}!void {
     }
     state.full_order.items.len = state.order.items.len;
     @memcpy(state.full_order.items, state.order.items);
-    // A pinned subtree is displayed once. Subtract each nearest pinned frontier
-    // from its logical ancestors using only facts from the same LIST snapshot.
     for (state.sort_keys.items) |key| {
         const index = key.index;
         if (rows[index].pin_order == null) continue;
@@ -2918,9 +2798,6 @@ fn counts(state: *const State) Counts {
     return result;
 }
 
-/// A Session's place in the drawn order. A Session hidden in a collapsed
-/// branch takes its collapsed ancestor's place, so selection, highlight,
-/// list moves and Alt-Up/Down work from a hidden open chat without unfolding.
 fn position(state: *const State, ref: Reference) ?usize {
     for (state.order.items, 0..) |row, at| if (std.mem.eql(u8, &state.rows.items[row].reference, &ref)) return at;
     const index = lookup(state.by_reference.items, ref) orelse return null;
@@ -3124,8 +3001,6 @@ fn enterSelected(state: *State, effects: *Effects) error{OutOfMemory}!void {
     try activateList(state, .enter, effects);
 }
 
-/// Enter activates any row; Right (`open_session`) and a settled browse
-/// act only on a Session row.
 const ListIntent = enum { enter, open_session, browse };
 fn activateList(state: *State, intent: ListIntent, effects: *Effects) error{OutOfMemory}!void {
     if (state.creating() or state.selected == .none) return;
@@ -3199,7 +3074,6 @@ fn carryPointer(state: *State, pointer: Pointer, effects: *Effects) error{OutOfM
     if (pointer.phase == .held) {
         const before = state.carry;
         if (!state.carry.carrying) {
-            // A drag still inside the pressed row is a click that wobbled.
             if (pointer.over != null and pointer.over.? == .open and std.mem.eql(u8, &pointer.over.?.open, &pressed)) return;
             state.cancelParentClick();
             state.carry.carrying = true;
@@ -3299,8 +3173,6 @@ fn move(state: *State, action: Action) void {
         .none => 1,
         .new_session => 0,
         .sessions, .archived => 1,
-        // A selection a trim dropped from the held rows sits just above the top shown Session, so the next move
-        // starts from the rows on screen.
         .session => |ref| if (position(state, ref)) |at| at + 2 else if (state.viewport) |span| (if (position(state, span.first)) |top| top + 1 else 0) else 0,
         .settings => order.len + 2,
     };
@@ -3318,7 +3190,6 @@ fn move(state: *State, action: Action) void {
 
 pub const Band = session_class.Band;
 
-/// The provider trouble the visible Sessions share, if any; `session_class.trouble` decides it.
 pub fn band(state: *const State) ?Band {
     const Reader = struct {
         fn at(context: *const anyopaque, index: usize) session_class.Facts {
@@ -3518,19 +3389,13 @@ pub fn fitted(arena: Allocator, caps: Caps, bytes: []const u8, room: usize, keep
     return (try fittedMarked(arena, caps, bytes, room, keep, null)).piece;
 }
 
-/// A half-open byte interval in source text or its fitted display text.
 pub const ByteSpan = struct { start: usize, len: usize };
 
 pub const MarkedPiece = struct {
     piece: Piece,
-    /// Only retained display bytes whose source intersects the requested
-    /// span, expanded to complete display pieces; never the ellipsis.
     span: ?ByteSpan = null,
 };
 
-/// Fit through the same terminal-safe pieces as `fitted`, translating one
-/// source span as those pieces are retained. Normalization can change byte
-/// lengths before or within a match, so output equality is not provenance.
 pub fn fittedMarked(arena: Allocator, caps: Caps, bytes: []const u8, room: usize, keep: Keep, source_span: ?ByteSpan) error{OutOfMemory}!MarkedPiece {
     if (room == 0) return .{ .piece = .{ .bytes = "", .cells = 0 } };
     const glyphs = if (caps.unicode) unicode_glyphs else ascii_glyphs;
@@ -3729,7 +3594,6 @@ pub fn nextRedrawAt(state: *const State, drawn: Drawn, caps: Caps, awake_ms: u64
                 const deadline = awake_ms +| (spin_interval_ms - awake_ms % spin_interval_ms);
                 next = @min(next orelse deadline, deadline);
             },
-            // A held word never changes on its own.
             .held => {},
             .none => {
                 if ((Age{ .elapsed = shownSince(state, row) }).nextAt(state.now_ms)) |epoch_ms| {
@@ -3752,7 +3616,6 @@ const new_session_name = "New chat";
 
 pub const Target = Click;
 
-/// An on-demand list line. Segments and regions live in the supplied arena.
 pub const Line = struct {
     segments: []const Segment,
     heading: bool = false,
@@ -3764,7 +3627,6 @@ pub const Line = struct {
 
 pub const Region = struct { start: u16, end: u16, target: Target, selected: bool = false };
 
-/// Indexed projection of the committed visible order; never materializes the list.
 pub const Lines = struct {
     const Entry = union(enum) { gap, row: usize, empty };
 
@@ -3785,13 +3647,11 @@ pub const Lines = struct {
         return state.order.items.len -| before;
     }
 
-    /// The conversation-first row whose name is bold, also highlighted off-list.
     pub fn named(state: *const State) ?usize {
         const ref = namedSession(state) orelse return null;
         return if (position(state, ref)) |row| lineOf(state, row) else null;
     }
 
-    /// Keyboard selection while focused; the open conversation otherwise.
     pub fn highlighted(state: *const State, focused: bool) ?usize {
         if (!focused) return named(state);
         return switch (state.selected) {
@@ -3817,7 +3677,6 @@ pub const Lines = struct {
         return .{ .row = row };
     }
 
-    /// The same animation decision used by rendering and redraw scheduling.
     pub fn spins(state: *const State, line: usize, caps: Caps) bool {
         const entry = kind(state, line) orelse return false;
         return entry == .row and rowActivity(state, entry.row, caps) == .spin;
@@ -3874,14 +3733,10 @@ fn rowSelected(state: *const State, row: *const Row) bool {
     return std.mem.eql(u8, &ref, &row.reference);
 }
 
-/// How a listed row shows that it is active. Every reader (glyph, colour, age
-/// column and redraw deadlines) asks this one owner.
 pub const Activity = union(enum) { none, spin, held: []const u8 };
 
-/// The rule that draws a row's mark. An Archived window row has no work state, so it has no mark.
 const no_work_rule: Rule = .{ .colour = .normal };
 
-/// The mark a row wears: its shown work kind's sign; an Archived window row has no work state, so no mark.
 fn rowMark(state: *const State, row: *const Row) Mark {
     if (row.archive_state == .archived) return .none;
     return classOf(state, row).kind.sign();
@@ -3918,7 +3773,6 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
         .held => |word| word,
     };
     const title_floor: usize = 24;
-    // Leave room for a two-cell title grapheme and an ellipsis.
     const useful_title_cells: usize = 3;
     const mark_and_gap: usize = 2;
     const inset: usize = 1;
@@ -3933,12 +3787,9 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const normal_badge_cells = built.measure(normal_hidden) + built.measure(normal_attention);
     const archived_cells = built.measure(archived);
     const normal_suffix_cells = normal_badge_cells + archived_cells;
-    // Budget guides against the spaced badges, so gaining room can never cost a guide.
     const depth_budget = (row_width -| (2 * inset + mark_and_gap + title_floor + normal_suffix_cells)) / 2;
     const depth: usize = @min(node.depth, depth_budget);
 
-    // Folded rows keep room for an ordinary age where possible. The fixed budgets
-    // retain spaced badges at 40 cells and allow compact badges and 999d at 36.
     const compact = folded and row_width < mark_and_gap + title_floor + normal_badge_cells + 4;
     const hidden = if (compact) try std.fmt.allocPrint(arena, "{s}{d}", .{ if (caps.unicode) "▸" else ">", node.descendants }) else normal_hidden;
     const attention_badge = if (compact and node.attention != 0) try std.fmt.allocPrint(arena, "{s}{d}?", .{ if (caps.unicode) "·" else ".", node.attention }) else normal_attention;
@@ -3992,7 +3843,6 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
         .{ .text = hidden, .cells = hidden_cells },
         .{ .text = attention_badge, .cells = attention_cells, .colour = .attention },
     };
-    // On very narrow rows leave space for the title and omit badges whole.
     var suffix_cells: usize = 0;
     for (&suffixes) |*suffix| {
         if (suffix.cells > room -| useful_title_cells -| suffix_cells) suffix.cells = 0;
@@ -4020,7 +3870,6 @@ pub fn headerSegments(arena: Allocator, state: *const State, width: u16, caps: C
     return segmentsOf(arena, try providerBand(&built, trouble, state.now_ms), width, .{});
 }
 
-/// The fixed New Session and archive-filter controls, with captured tab regions.
 pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}![2]Line {
     var built: Spans = .of(arena, caps, width);
     built.begin();
@@ -4036,7 +3885,6 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
         const start = text_column + index * ("Chats".len + 2);
         const active = state.archive == tab[2];
         const focused = state.selected == tab[1];
-        // A carried row's tab takes the hover shade, and the selection shade while the pointer holds it there.
         const target = drop != null and std.meta.eql(drop.?, tab[3]);
         try built.pad(start, .{});
         const cells = try built.put(start, tab[0], width -| 1 -| start, .{
@@ -4050,7 +3898,6 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
         }
     }
     const hint_at = text_column + "Chats".len + 2 + "Archived".len + 2;
-    // The shaded tab names what the drop does; the words only say that it takes one, and fit a sidebar.
     if (drop != null) {
         _ = try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
@@ -4060,17 +3907,8 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
     };
 }
 
-/// What a waiting launch does at poll time. `wait` keeps the launch open until
-/// sign-in saves a default, so a named launch never creates under another binding.
 pub const LaunchChoice = union(enum) { reopen: Reference, create, wait };
 
-/// The one launch choice, read at poll time from `default`, the binding that
-/// creation uses. `defaults` reopens the newest empty Session of any binding,
-/// or creates when none exists, including with no `default` yet.
-/// `named` with a `default` reopens only an empty Session with that provider
-/// and model, otherwise creates; with no `default` yet it waits for sign-in.
-/// Only `defaults` and `named` reach this choice: `launch_poll` runs only while
-/// `launch_start` has set one of them.
 pub fn chooseLaunch(intent: LaunchIntent, default: ?Default, rows: []const Row) LaunchChoice {
     const reference = switch (intent) {
         .defaults => newestEmpty(rows, null),
@@ -4080,8 +3918,6 @@ pub fn chooseLaunch(intent: LaunchIntent, default: ?Default, rows: []const Row) 
     return if (reference) |found| .{ .reopen = found } else .create;
 }
 
-/// The newest unarchived Session with no first Message, restricted to
-/// `binding`'s provider and model when one is given.
 pub fn newestEmpty(rows: []const Row, binding: ?Default) ?Reference {
     var newest: ?*const Row = null;
     for (rows) |*row| {
@@ -4267,9 +4103,6 @@ fn opened(rows: []const Listed) !State {
     return state;
 }
 
-/// Delivers one roster walk's pages and answer, returning the effects of its last page.
-/// Delivers one roster walk's rows and answer. A since walk the Host answers in full is walked again from no
-/// token: the core restarts it, and that second walk is the answer the caller sees.
 fn respond(state: *State, delta: Delta, since: Token, rows: []const Listed) !Effects {
     const restarts = state.full_restarts;
     const effects = try answerWalk(state, delta, since, rows);
@@ -4580,12 +4413,10 @@ test "SUI-21 opening a Session records its outcome as seen from the work state a
     var state = try opened(&.{session("b4n8wd", .{ .idle = ago(20) }, .{ .label = "Pinned" })});
     defer state.deinit();
     _ = try step(&state, .{ .conversation = "b4n8wd".* });
-    // The finished state is what the person opened and saw.
     const work: session_work.Work = .{ .state = .{ .finished = ago(1) }, .turn = 2 };
     _ = try step(&state, .{ .observed = .{ .reference = "b4n8wd".*, .read_version = testToken(3), .work = work, .opening = true } });
     const seen = (try state.record("b4n8wd".*)).acknowledged.?;
     try std.testing.expectEqual(session_work.attention(work).?, seen);
-    // A state that asks nothing records nothing, as before.
     var quiet = try opened(&.{session("c5d9xe", .{ .idle = ago(20) }, .{ .label = "Quiet" })});
     defer quiet.deinit();
     _ = try step(&quiet, .{ .conversation = "c5d9xe".* });
@@ -4676,7 +4507,6 @@ fn creatorFilteredCase() !void {
     try std.testing.expect(std.mem.indexOf(u8, text, "Leaf").? < std.mem.indexOf(u8, text, "Root").?);
     try std.testing.expect(std.mem.indexOf(u8, text, "Archived middle") == null);
     std.testing.allocator.free(text);
-    // The Archived view reads its rows from the window; the roster (root, leaf) is never listed for it.
     const switched = try step(&state, .{ .clicked = .{ .target = .archived } });
     try serveWindow(&state, &.{middle}, switched);
     text = try screenText(&state, 140, 24, .{});
@@ -4802,7 +4632,6 @@ fn creatorClickCase() !void {
 }
 
 fn creatorHiddenOpenCase() !void {
-    // An open or selected Session folded away takes its collapsed ancestor's place.
     var state = try opened(&.{
         session("a1b2c3", .{ .working = ago(10) }, .{ .label = "A", .subtree_state_change_at = test_now_s - 1, .descendant_count = 1 }),
         session("b4n8wd", .{ .finished = ago(1) }, .{ .label = "Child", .creator = "a1b2c3".* }),
@@ -4866,7 +4695,6 @@ fn creatorKeyHoldCase() !void {
     const held = state.presentation_revision;
     _ = try step(&state, .{ .tick = start + 3000 });
     try expectOrder(&state, &.{ "B", "A" });
-    // A release that moves rows repaints; one that moves nothing does not (creatorPresentationCase).
     try std.testing.expect(state.presentation_revision != held);
 }
 
@@ -4898,7 +4726,6 @@ test "SUI-169 a decision waiting on a Session that is not in an approval state c
     var state = try opened(&.{ waiting, quiet });
     defer state.deinit();
     const row = state.find("a1b2c3".*).?;
-    // The folded-parent count reads the same rule as the Store's roll-up, at list time.
     try std.testing.expect(row.list_needs_you);
     try std.testing.expect(!state.find("b4n8wd".*).?.list_needs_you);
     try std.testing.expectEqual(session_work.Standing.needs_you, classOf(&state, row).standing);
@@ -6222,11 +6049,9 @@ fn projectionCase3() !void {
         _ = try step(&state, .{ .conversation = ref });
         _ = try step(&state, .{ .tick = (test_now_s + 5) * 1000 });
         try std.testing.expectEqual(Kind.pending, classOf(&state, state.find(ref).?).kind);
-        // An equal revision cannot replace the old snapshot before the Host publishes the crossing.
         const due = retry.state.asOf(state.now_ms);
         _ = try step(&state, .{ .observed = .{ .read_version = testToken(1), .reference = ref, .work = fixtureWork(.{ .state = due }), .opening = false } });
         _ = try respond(&state, .changed, testToken(1), &.{retry});
-        // The row's work is the one observed fact: it reads pending in its mark, its count and its order alike.
         try std.testing.expectEqual(@as(u32, 1), state.summary.counts.queued);
         try std.testing.expectEqual(@as(u32, 0), state.summary.counts.working);
         const served: WorkState = if (started) .{ .working = .{ .since = test_now_s + 5 } } else due;
@@ -6554,7 +6379,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
         }
     };
 
-    // Further authoritative removals cannot make Down target a stale Session.
     var removals = try opened(&rows);
     defer removals.deinit();
     removals.selected = .{ .session = rows[1].reference };
@@ -6570,7 +6394,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     _ = try press(&removals, .next);
     try expectSelected(&removals, &rows[0].reference);
 
-    // With no conversation open, Enter on the cleared selection cannot create a New Chat.
     var only = try opened(rows[0..1]);
     defer only.deinit();
     only.selected = .{ .session = rows[0].reference };
@@ -6581,7 +6404,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     _ = try press(&only, .next);
     try std.testing.expect(only.selected == .settings);
 
-    // A queued wide preview for the removed exact target cannot activate the fallback row.
     var preview = try opened(&rows);
     defer preview.deinit();
     _ = try step(&preview, .{ .conversation = "aaaaaa".* });
@@ -6595,7 +6417,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try expectEffects(&.{}, try step(&preview, .{ .list_settled = .{ .wide = true, .focused = true } }));
     try std.testing.expectEqualStrings("aaaaaa", &preview.conversing.?);
 
-    // Re-entry into the Archived view still retains and renders the changed Session.
     var views = try opened(&rows);
     defer views.deinit();
     archived = rows[1];
@@ -6609,7 +6430,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try std.testing.expect(views.find(archived.reference) != null);
     try std.testing.expect(views.selected == .new_session);
 
-    // Window trim retains the selected record's archive sequence. A capped head is not evidence about older rows.
     _ = try step(&views, .{ .conversation = rows[0].reference });
     views.selected = .{ .session = archived.reference };
     try std.testing.expect(views.find(archived.reference).?.listed);
@@ -6624,7 +6444,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try std.testing.expectEqualStrings(&archived.reference, &views.selected.session);
     try std.testing.expect(views.find(archived.reference) != null);
 
-    // The next page starts from the replacement head boundary and its covered range resolves the trimmed ref.
     try std.testing.expectEqual(@as(?u64, 20), archivedBounds(&views).last);
     var middle = session("dddddd", .{ .finished = ago(4) }, .{ .label = "middle archived" });
     middle.archive_state = .archived;
@@ -6649,7 +6468,6 @@ test "SUI-132 overview removal clears activation and arrows re-enter current row
     try expectEffects(&.{}, try press(&views, .archive));
     try expectNotice(&views, state_marks.attention_sign ++ no_selection);
 
-    // A completed newer-page answer also proves omissions above its newest returned key.
     var above = try opened(&.{});
     defer above.deinit();
     var above_effects: Effects = .{};
@@ -6686,12 +6504,10 @@ test "a pressed chat dropped on the other tab archives or restores it, and no ot
         defer state.deinit();
         if (archived_row) state.rows.items[0].archive_state = .archived;
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
-        // A held pointer that has not left the pressed row is still a click.
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .held } }));
         try std.testing.expect(!state.carry.carrying);
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = b.reference }, .phase = .held } }));
         try std.testing.expect(state.carry.carrying);
-        // Coming back over the pressed row keeps carrying it.
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .{ .open = a.reference }, .phase = .held } }));
         try std.testing.expect(state.carry.carrying);
         const target: Click = if (archived_row) .sessions else .archived;
@@ -6757,7 +6573,6 @@ test "a carry ends without a request on a free move, a key, another click or a r
         }
         try std.testing.expect(!state.carry.carrying);
         try std.testing.expect(state.carry.pressed == null);
-        // Nothing carried, so a release over Archived asks for nothing.
         try expectEffects(&.{}, try step(&state, .{ .pointer = .{ .over = .archived, .phase = .released } }));
         try std.testing.expect(state.find(a.reference).?.archive_state == .active);
     }
@@ -6783,7 +6598,6 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         try std.testing.expectEqual(Colour.strong, shaded.colour);
         const other = try styleOf(tabs, if (archived_row) "Archived" else "Chats");
         try std.testing.expectEqual(Background.ground, other.background);
-        // Only the tab's own word is shaded, never the gap before it.
         for (tabs) |segment| if (segment.style.background != .ground) try std.testing.expectEqualStrings(if (archived_row) "Chats" else "Archived", segment.text);
         _ = try step(&state, .{ .pointer = .{ .over = null, .phase = .free } });
         const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, 38, caps))[1].segments);
@@ -6829,8 +6643,6 @@ test "archive row marker survives a clipped name without overlapping the age" {
 
 const window_test_page = 5;
 
-/// The Host for the window tests: `host` holds archived Sessions newest first, and an Archived read answers
-/// up to `rows.len` rows the way the Host does: from the head, strictly below a key, or the nearest rows above one.
 fn hostPage(host: []const Listed, cursor: session_list.ArchivedCursor, rows: []Listed) ArchivedPage {
     var from: usize = 0;
     var to: usize = 0;
@@ -6858,7 +6670,6 @@ fn hostPage(host: []const Listed, cursor: session_list.ArchivedCursor, rows: []L
     };
 }
 
-/// Serves every Archived read the effects ask for, from `host`, a page of `size` rows, until none is left.
 fn serveWindowWith(comptime size: usize, state: *State, host: []const Listed, first: Effects) !void {
     var effects = first;
     for (0..8) |_| {
@@ -6882,8 +6693,6 @@ fn serveWindow(state: *State, host: []const Listed, first: Effects) !void {
     return serveWindowWith(window_test_page, state, host, first);
 }
 
-/// The held Archived window equals the Host's rows over the window's key range (all of the Host's rows
-/// from the head), and says whether the Host holds anything older.
 fn expectWindowMatchesHost(state: *const State, host: []const Listed) !void {
     const Held = struct { reference: Reference, seq: u64 };
     const bounds = archivedBounds(state);
@@ -6895,7 +6704,6 @@ fn expectWindowMatchesHost(state: *const State, host: []const Listed) !void {
         held[held_count] = .{ .reference = row.reference, .seq = row.archive_seq.? };
         held_count += 1;
     }
-    // The window's keys: from its last row up to its first, or to the Host's newest while it is at the head.
     const low = bounds.last orelse 0;
     const high = if (state.archived.at_head) std.math.maxInt(u64) else bounds.first orelse 0;
     var expected_count: usize = 0;
@@ -6925,7 +6733,6 @@ fn expectWindowMatchesHost(state: *const State, host: []const Listed) !void {
 test "archived window matches a fresh read over the whole domain" {
     var refs: [40][6]u8 = undefined;
     for (&refs, 0..) |*ref, at| _ = std.fmt.bufPrint(ref, "w{d:0>5}", .{at}) catch unreachable;
-    // Host rows newest first: archive keys 20 down to 1 under w00001..w00020.
     var host_buffer: [40]Listed = undefined;
     for (0..20) |index| {
         const key: u64 = 20 - index;
@@ -6948,13 +6755,10 @@ test "archived window matches a fresh read over the whole domain" {
             try serveWindow(&state, host[0..count], ticked);
             try expectWindowMatchesHost(&state, host[0..count]);
         };
-        // The change: each scenario touches the window in its own way and answers one roster delta. `inside` is
-        // a row the window holds in both modes.
         const inside: usize = if (scrolled) 8 else 2;
         var delta_buffer: [1]Listed = undefined;
         switch (scenario) {
             0 => {
-                // newly archived, above the window's first row
                 const top = session(&refs[21], .{ .stopped = .{ .since = test_now_s + 1, .cause = .stop } }, .{ .label = "new", .archive_state = .archived, .archive_seq = 21 });
                 std.mem.copyBackwards(Listed, host[1 .. count + 1], host[0..count]);
                 host[0] = top;
@@ -6962,7 +6766,6 @@ test "archived window matches a fresh read over the whole domain" {
                 delta_buffer[0] = top;
             },
             1 => {
-                // unarchived: a held row goes live
                 var live = host[inside];
                 live.archive_state = .active;
                 live.archive_seq = null;
@@ -6971,21 +6774,18 @@ test "archived window matches a fresh read over the whole domain" {
                 delta_buffer[0] = live;
             },
             2 => {
-                // changed in place: a held row gets a new label
                 var changed = host[inside];
                 changed.label = "renamed";
                 host[inside] = changed;
                 delta_buffer[0] = changed;
             },
             3 => {
-                // below the window: the oldest Host row changes, and the window does not hold it
                 var older = host[count - 1];
                 older.label = "older";
                 host[count - 1] = older;
                 delta_buffer[0] = older;
             },
             4 => {
-                // archiving: a live Session with a pending archive is roster, not window
                 delta_buffer[0] = session(&refs[30], .{ .stopping = .{ .since = test_now_s } }, .{ .label = "archiving", .archive_state = .archiving, .archive_seq = 30 });
             },
             else => unreachable,
@@ -7006,7 +6806,6 @@ fn lineRead(line: FirstLineRead) bool {
     };
 }
 
-/// Expects one `read_first_lines` read per `expected` reference, in order, and no other reads.
 fn expectLineReads(effects: Effects, expected: []const Reference) !void {
     var seen: usize = 0;
     for (effects.slice()) |effect| switch (effect) {
@@ -7032,14 +6831,12 @@ test "archived window reads the line of a window row that has none, once, and dr
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
     const answered = try step(&state, .{ .archived = .{ .read = effects.slice()[0].read_archived, .page = hostPage(&host, .head, &buffer) } });
-    // Only the window row with content and no inline line reads; the inline row has its line already.
     try expectLineReads(answered, &.{"w00009".*});
     try std.testing.expect(lineRead(state.find("w00010".*).?.line));
     try std.testing.expectEqual(FirstLineRead.requested, state.find("w00009".*).?.line);
     try expectEffects(&.{}, try step(&state, .{ .first_line = .{ .reference = "w00009".*, .admission = 9, .line = "parts line" } }));
     try std.testing.expect(lineRead(state.find("w00009".*).?.line));
 
-    // A row that leaves the window while its read is pending drops the read: its late answer is not kept.
     var moved = try opened(&.{});
     defer moved.deinit();
     moved.size = .{ .width = 80, .height = 2 };
@@ -7061,7 +6858,6 @@ test "archived window reads the line of a window row that has none, once, and dr
 test "archived window names a row by the same line the first-line read gives: control bytes and long lines" {
     const long: [300]u8 = @splat('a');
     for ([_][]const u8{ "x\x1b[31my", &long }) |raw| {
-        // The Host sends the raw prefix; the window path applies the line rule and cut itself.
         const sent = raw[0..@min(raw.len, session_list.max_first_prefix_bytes)];
 
         var window = try opened(&.{});
@@ -7072,7 +6868,6 @@ test "archived window names a row by the same line the first-line read gives: co
         var window_row = [_]Listed{session("w00009", .{ .stopped = .{ .since = test_now_s - 9, .cause = .stop } }, .{ .archive_state = .archived, .archive_seq = 9, .first = .{ .position = 0, .admission = 9, .sender = null, .content = null, .line = sent } })};
         _ = try step(&window, .{ .archived = .{ .read = window_effects.slice()[0].read_archived, .page = .{ .since = testToken(0), .rows = &window_row, .first = 9, .last = 9, .more_above = false, .more_below = false } } });
 
-        // The first-line read of the same Message: the worker's raw line, then the overview's own rule.
         var read = try opened(&.{});
         defer read.deinit();
         read.size = .{ .width = 80, .height = 2 };
@@ -7106,7 +6901,6 @@ test "an empty Archived page off the head re-reads the head in a new epoch" {
     _ = try step(&state, .{ .archived = .{ .read = effects.slice()[0].read_archived, .page = hostPage(&host, .head, &buffer) } });
     const epoch = state.archived.epoch;
 
-    // A stale anchor below the window answers with no rows: the Host has nothing for it.
     const stale = try step(&state, .{ .archived = .{ .read = .{ .from = .{ .below = 28 }, .rows = archived_page_rows, .epoch = epoch }, .page = .{ .since = testToken(0), .rows = &.{}, .first = null, .last = null, .more_above = true, .more_below = false } } });
     try std.testing.expectEqual(@as(usize, 1), stale.slice().len);
     const restart = stale.slice()[0].read_archived;
@@ -7114,7 +6908,6 @@ test "an empty Archived page off the head re-reads the head in a new epoch" {
     try std.testing.expectEqual(epoch +% 1, restart.epoch);
     try std.testing.expect(state.archived.inflight);
 
-    // An empty head answer is taken as the Archived list being empty: no further read.
     const empty_head = try step(&state, .{ .archived = .{ .read = restart, .page = .{ .since = testToken(0), .rows = &.{}, .first = null, .last = null, .more_above = false, .more_below = false } } });
     try std.testing.expectEqual(@as(usize, 0), empty_head.slice().len);
     try std.testing.expect(!state.archived.inflight);
@@ -7134,17 +6927,14 @@ test "an Archived window row has no mark: its name and age show, and no count re
     try serveWindow(&state, &host, effects);
     const text = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(text);
-    // No row draws a work mark: neither the stopped mark nor the failed one.
     try std.testing.expect(std.mem.indexOf(u8, text, marks.get(.stopped).unicode) == null);
     try std.testing.expect(std.mem.indexOf(u8, text, marks.get(.failed).unicode) == null);
-    // Each name stays at the text column (3) and the mark cell (1) is blank.
     for ([_][]const u8{ "inline line", "failed line" }) |name| {
         const at = std.mem.indexOf(u8, text, name).?;
         const begin = if (std.mem.lastIndexOfScalar(u8, text[0..at], '\n')) |newline| newline + 1 else 0;
         try std.testing.expectEqual(@as(usize, text_column), at - begin);
         try std.testing.expectEqualStrings("  ", text[begin .. begin + mark_column + 1]);
     }
-    // The age is the stop time, and the failed row is not counted: Archived rows are never counted.
     try std.testing.expectEqual(Counts{}, state.summary.counts);
     try std.testing.expectEqual(WorkState.stopped, std.meta.activeTag(state.find("w00010".*).?.state));
     try std.testing.expect(session_work.standing(state.find("w00009".*).?.state, false) == .failed);
@@ -7164,11 +6954,9 @@ test "archived window scrolls back up after trimming and reads the rows above wi
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
     try serveWindow(&state, host[0..], effects);
-    // Scrolling down one row at a time trims the window's top once the selection is three margins deep.
     for (0..150) |_| try serveWindow(&state, host[0..], try selectRowBelow(&state, 1));
     try std.testing.expect(!state.archived.at_head);
     const top = archivedBounds(&state).first.?;
-    // Scrolling back up reads the rows above the window, with an above cursor.
     var above: usize = 0;
     for (0..200) |_| {
         if (selectedAt(&state) == 0) break;
@@ -7187,7 +6975,6 @@ test "archived window scrolls back up after trimming and reads the rows above wi
     try expectWindowMatchesHost(&state, host[0..]);
 }
 
-/// Moves the selection `step_rows` rows down the Archived view (up when negative) and ticks the view.
 fn selectRowBelow(state: *State, step_rows: i64) !Effects {
     const at = selectedAt(state);
     const count: i64 = @intCast(state.order.items.len);
@@ -7251,7 +7038,6 @@ test "archived window stays bounded when scrolled far down and back up" {
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
     try serveWindow(&state, &host, effects);
-    // The held rows never exceed this bound, however far the selection travels in either direction.
     const bound = 6 * margin + 2 * window_test_page;
     var most: usize = 0;
     for (0..host.len + 8) |_| {
@@ -7273,7 +7059,6 @@ test "archived window stays bounded when scrolled far down and back up" {
     try expectWindowMatchesHost(&state, &host);
 }
 
-/// The archive key of a row, by reference or by line: stable across the trims that shift indices.
 fn archiveSeqOf(state: *const State, ref: Reference) u64 {
     return archiveSeqAt(state, position(state, ref) orelse return 0);
 }
@@ -7307,13 +7092,11 @@ test "a full roster walk re-anchors the Archived window at the head and shows a 
     try std.testing.expect(state.archived.at_head);
     const epoch = state.archived.epoch;
 
-    // While the Host was away, Session X was archived above the window and the roster walk lost its deltas.
     const newer = session("xxxxxx", .{ .stopped = .{ .since = test_now_s - 50, .cause = .stop } }, .{ .label = "newer", .archive_state = .archived, .archive_seq = 50 });
     var host: [5]Listed = undefined;
     host[0] = newer;
     @memcpy(host[1..], &old);
     _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
-    // The first pass of the since walk restarts the window; the head read it issues is the one checked here.
     const walked = try answerWalk(&state, .full, testToken(2), &.{});
     var reads: usize = 0;
     for (walked.slice()) |effect| switch (effect) {
@@ -7346,7 +7129,6 @@ test "archive tab flips keep one Archived read in flight and drop its stale answ
     try std.testing.expectEqual(@as(usize, 1), effects.len);
     const read = effects.slice()[0].read_archived;
 
-    // Flipping tabs while the head read is in flight queues no further read: the one read is still outstanding.
     var flipped: usize = 0;
     for (0..6) |_| {
         var flip: Effects = .{};
@@ -7360,8 +7142,6 @@ test "archive tab flips keep one Archived read in flight and drop its stale answ
     try std.testing.expectEqual(@as(usize, 0), flipped);
     try std.testing.expect(state.archived.inflight);
 
-    // The answer lands in the epoch it was asked in, but the tab was left since: it is dropped, and the
-    // one read that follows is the only one outstanding.
     var buffer: [window_test_page]Listed = undefined;
     const landed = try step(&state, .{ .archived = .{ .read = read, .page = hostPage(&host, .head, &buffer) } });
     var outstanding: usize = 0;
@@ -7396,7 +7176,6 @@ test "a failed Archived read keeps its rows and the list interval retries it" {
     const held = heldArchived(&state);
     try std.testing.expectEqual(window_test_page, held);
 
-    // Selecting the last shown row asks for the next older page; the Host fails to answer it.
     state.selected = .{ .session = state.rows.items[state.order.items[state.order.items.len - 1]].reference };
     const asked = try step(&state, .{ .tick = state.now_ms });
     var read: ?ArchivedRead = null;
@@ -7409,7 +7188,6 @@ test "a failed Archived read keeps its rows and the list interval retries it" {
     try std.testing.expect(state.archived.failed);
     try std.testing.expectEqual(held, heldArchived(&state));
 
-    // Nothing is re-read until the list interval comes round; then the read is asked again and succeeds.
     const quiet = try step(&state, .{ .tick = state.now_ms });
     for (quiet.slice()) |effect| try std.testing.expect(effect != .read_archived);
     const retried = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
@@ -7438,7 +7216,6 @@ test "a restored Archived row draws its live mark again" {
     try serveWindow(&state, &.{archived}, effects);
     try std.testing.expectEqual(ArchiveState.archived, state.find(archived.reference).?.archive_state);
 
-    // The Session is restored: the roster walk reports it live, failed, and the window row becomes a roster row.
     const live = session("rrrrrr", .{ .failed = .{ .since = test_now_s - 3, .code = bounded(session_work.max_code_bytes, "provider_http_500"), .resets_at = null } }, .{ .label = "restored", .first = .{ .position = 0, .admission = 5, .sender = null, .content = null, .line = "restored line" } });
     _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     _ = try respond(&state, .changed, testToken(2), &.{live});
@@ -7463,11 +7240,9 @@ test "an archived delta refreshes the window from the Host and is never synthesi
     try changeArchiveView(&state, .archived, &effects);
     try serveWindow(&state, &host, effects);
 
-    // Session X is archived between two held rows, and a changed roster walk reports it.
     const archived = session("xxxxxx", .{ .stopped = .{ .since = test_now_s - 25, .cause = .stop } }, .{ .label = "newly archived", .archive_state = .archived, .archive_seq = 25 });
     _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     const walked = try respond(&state, .changed, testToken(2), &.{archived});
-    // The delta does not put X into the window: it owes the window one re-read from the Host, below X.
     try std.testing.expect(state.find(archived.reference) == null);
     var reads: usize = 0;
     for (walked.slice()) |effect| switch (effect) {
@@ -7498,7 +7273,6 @@ fn activeRosterFullFallback() !void {
     const asked = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, asked);
 
-    // The Host answers the since walk in full, with an archived row in its page. The walk is dropped unrouted.
     const walked = try answerWalk(&state, .full, testToken(2), &.{archived});
     try expectEffects(&.{.{ .list = .{ .since = null, .archive = .active } }}, walked);
     try std.testing.expect(state.find(archived.reference) == null);
@@ -7522,7 +7296,6 @@ test "a failed re-anchor stays owed until a head answer lands" {
     try changeArchiveView(&state, .archived, &effects);
     try serveWindow(&state, &host, effects);
 
-    // A newer archive appears, and a full walk re-anchors the window: the head read fails.
     const newer = session("nnnnnn", .{ .stopped = .{ .since = test_now_s - 30, .cause = .stop } }, .{ .label = "newest", .archive_state = .archived, .archive_seq = 30 });
     var grown: [21]Listed = undefined;
     grown[0] = newer;
@@ -7539,7 +7312,6 @@ test "a failed re-anchor stays owed until a head answer lands" {
     try std.testing.expect(state.archived.failed);
     try std.testing.expect(state.archived.reanchor);
 
-    // Nothing is read until the list interval comes round; the retry is the head read, and its answer is placed.
     const quiet = try step(&state, .{ .tick = state.now_ms });
     try std.testing.expectEqual(@as(usize, 0), countReads(quiet));
     const retried = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
@@ -7566,20 +7338,14 @@ test "at a short height a page of margin keeps a scroll of one margin from readi
     try serveWindowWith(archived_page_rows, &state, &host, effects);
     try std.testing.expectEqual(@as(usize, archived_page_rows), heldArchived(&state));
 
-    // Down to one screen short of the page's last row: no read.
     for (0..archived_page_rows - 11) |_| try std.testing.expectEqual(@as(usize, 0), countReads(try selectRowBelow(&state, 1)));
-    // One row further asks for the next page, and that page lands.
     const asked = try selectRowBelow(&state, 1);
     try std.testing.expectEqual(@as(usize, 1), countReads(asked));
     try serveWindowWith(archived_page_rows, &state, &host, asked);
-    // A whole margin of scrolling from there reads nothing: the held page is not refetched.
     for (0..10) |_| try std.testing.expectEqual(@as(usize, 0), countReads(try selectRowBelow(&state, 1)));
 }
 
 test "wheel scrolling through the Archived window reads each page edge, stays bounded and matches the Host" {
-    // Wheel events move the shown rows and report them as a viewport; the selection never moves. Each event is
-    // four rows, ten events a page, as the shell reports them. The top row is held by reference, the way the
-    // shell anchors it, so a trim above the list moves nothing on screen.
     var refs: [1200][6]u8 = undefined;
     for (&refs, 0..) |*ref, at| _ = std.fmt.bufPrint(ref, "w{d:0>5}", .{at}) catch unreachable;
     var host: [1200]Listed = undefined;
@@ -7598,7 +7364,6 @@ test "wheel scrolling through the Archived window reads each page edge, stays bo
     var top_ref = state.rows.items[state.order.items[0]].reference;
     var most: usize = 0;
     var reads: usize = 0;
-    // Five pages down: 50 wheel events of four rows.
     for (0..50) |_| {
         const at = position(&state, top_ref) orelse return error.TestExpectedEqual;
         const next = @min(at + 4, state.order.items.len -| 1);
@@ -7609,11 +7374,9 @@ test "wheel scrolling through the Archived window reads each page edge, stays bo
         try serveWindowWith(page, &state, &host, asked);
         most = @max(most, heldArchived(&state));
     }
-    // The list reached row 200 and each page edge read once: five pages, five reads.
     try std.testing.expectEqual(@as(u64, 1200 - 200), archiveSeqOf(&state, top_ref));
     try std.testing.expectEqual(@as(usize, 5), reads);
     try std.testing.expect(state.archived.more_below);
-    // Five pages back up, and the top of the window is read again on the way.
     for (0..50) |_| {
         const at = position(&state, top_ref) orelse return error.TestExpectedEqual;
         const next = at -| 4;
@@ -7644,16 +7407,13 @@ test "Down past the end of the held Archived rows reads the next page and keeps 
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
     try serveWindowWith(page, &state, &host, effects);
-    // Down through the held rows: every press lands on the next row, and the held end is read ahead of the press.
     for (1..150) |want| {
         try serveWindowWith(page, &state, &host, try selectRowBelow(&state, 1));
-        // Trims above the selection shift indices, so the row is checked by its key: row want is key 200 - want.
         try std.testing.expectEqual(@as(u64, 200 - want), archiveSeqAt(&state, selectedAt(&state)));
     }
     try std.testing.expect(heldArchived(&state) > page);
 }
 
-/// The 1200-row Archived list at its head, ten rows a screen, with its first window served.
 fn archivedWheelFixture(refs: *[1200][6]u8, host: *[1200]Listed) !State {
     for (refs, 0..) |*ref, at| _ = std.fmt.bufPrint(ref, "x{d:0>5}", .{at}) catch unreachable;
     for (0..host.len) |index| {
@@ -7669,7 +7429,6 @@ fn archivedWheelFixture(refs: *[1200][6]u8, host: *[1200]Listed) !State {
     return state;
 }
 
-/// One wheel event of four rows, as the shell reports it: the viewport moves and the selection does not.
 fn wheelRows(state: *State, host: []const Listed, top_ref: *Reference, down: bool) !usize {
     const at = position(state, top_ref.*) orelse return error.TestExpectedEqual;
     const next = if (down) @min(at + 4, state.order.items.len -| 1) else at -| 4;
@@ -7687,7 +7446,6 @@ test "archived window: a long wheel scroll after a selection holds the shown row
     for (0..4) |_| try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
     var top_ref = state.rows.items[state.order.items[0]].reference;
     var most: usize = 0;
-    // 250 events, 1000 rows: the span from the selection to the shown rows would hold every one of them.
     for (0..250) |_| {
         _ = try wheelRows(&state, &host, &top_ref, true);
         most = @max(most, heldArchived(&state));
@@ -7718,13 +7476,11 @@ test "archived window: a trim that drops the selected row, then Down, selects fr
     defer state.deinit();
     for (0..4) |_| try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
     var top_ref = state.rows.items[state.order.items[0]].reference;
-    // 100 events, 400 rows: the trim drops the rows above the shown span, the selected row among them.
     for (0..100) |_| _ = try wheelRows(&state, &host, &top_ref, true);
     const span = state.viewport orelse return error.TestExpectedEqual;
     try std.testing.expectEqual(@as(?usize, null), position(&state, state.selected.session));
     const shown_top = position(&state, span.first) orelse return error.TestExpectedEqual;
     try serveWindowWith(archived_page_rows, &state, &host, try press(&state, .next));
-    // Down starts from the top shown row: it selects the row the list shows at its top.
     try std.testing.expectEqual(shown_top, selectedAt(&state));
 }
 
@@ -7787,15 +7543,12 @@ test "archived window: a viewport's lines map to rows past a pinned gap" {
     var host: [1200]Listed = undefined;
     var state = try archivedWheelFixture(&refs, &host);
     defer state.deinit();
-    // A gap at line 3 moves the rows from row 3 on down one line, as the list draws them.
     state.pin_end = 3;
-    // Lines 2..5 are rows 2, the gap, 3 and 4: the viewport's ends are rows 2 and 4, not lines 2 and 5.
     _ = try step(&state, .{ .viewport = .{ .first = 2, .end = 6 } });
     try std.testing.expectEqual(Focus{ .first = 2, .end = 5 }, archivedFocus(&state));
 }
 
 test "the Archived view lists Sessions flat in the Host's order, with no nesting and no pins first" {
-    // A window row carries no pin and no creator (its wire row has neither), so none can reorder or nest it.
     const parent = session("p00001", .{ .stopped = .{ .since = test_now_s - 30, .cause = .stop } }, .{ .label = "parent", .archive_state = .archived, .archive_seq = 30 });
     const pinned = session("q00002", .{ .stopped = .{ .since = test_now_s - 20, .cause = .stop } }, .{ .label = "pinned", .archive_state = .archived, .archive_seq = 20 });
     const child = session("c00003", .{ .stopped = .{ .since = test_now_s - 10, .cause = .stop } }, .{ .label = "child", .archive_state = .archived, .archive_seq = 10 });
@@ -7849,7 +7602,6 @@ test "archive tab switches keep the roster traversal and its pages" {
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
     try changeArchiveView(&state, .active, &effects);
-    // The since walk the Host answers in full is walked again, so the full roster is delivered.
     _ = try respond(&state, .full, testToken(2), &rows);
     try std.testing.expectEqual(rows.len, state.rows.items.len);
     try std.testing.expectEqual(@as(usize, 0), state.pending.items.len);
@@ -9391,7 +9143,6 @@ test "Session pin empty visibility keeps archive membership and never counts a r
         var state = try opened(&.{});
         defer state.deinit();
         state.archive = filter;
-        // The window holds nothing here and is not read: the roster's own rows are what this case checks.
         state.archived.at_head = true;
         state.archived.reanchor = false;
         _ = try refresh(&state, .full, testToken(1), &.{row});
@@ -9450,7 +9201,6 @@ test "session list tabs have explicit destinations active no-op and one selectio
         _ = try step(&state, .{ .input = .{ .key = .left } });
         try std.testing.expectEqual(Selection.sessions, state.selected);
         try std.testing.expectEqual(ArchiveFilter.archived, state.archive);
-        // Leaving Archived shows the live roster at once: no list effect.
         try std.testing.expect(!hasEffect(try step(&state, .{ .input = .{ .key = .enter } }), .list));
         try std.testing.expectEqual(ArchiveFilter.active, state.archive);
         try std.testing.expectEqual(@as(usize, 0), state.request_count);
@@ -10007,9 +9757,6 @@ test "launch core reopens newest active empty Session" {
     try expectEffects(&.{}, try step(&state, .launch_poll));
 }
 
-/// Store rows for the launch core's domain. The matching row for `luna` is
-/// older than a newer non-matching row in `behind_newer_other`; the archived
-/// and populated rows match `luna` but must never be reopened.
 const LaunchStore = enum { none, same, other_provider, other_model, behind_newer_other, archived_and_populated };
 
 fn launchStoreRows(store: LaunchStore, buffer: *[2]Listed) []const Listed {
@@ -10050,7 +9797,6 @@ fn bindingIs(poll: ?Default, want: Default) bool {
     return if (poll) |resolved| resolved.eql(&want) else false;
 }
 
-/// The reference the core must reopen for this store and launch, or null for create.
 fn launchReopen(store: LaunchStore, intent: LaunchKind, binding: ?Default) ?[6]u8 {
     const luna = Default.of("codex", "gpt-6-luna").?;
     const sol = Default.of("codex", "gpt-6-sol").?;
@@ -10070,9 +9816,6 @@ fn launchReopen(store: LaunchStore, intent: LaunchKind, binding: ?Default) ?[6]u
 test "launch core reopens the empty Session that the binding read at poll time resolves to" {
     const luna = Default.of("codex", "gpt-6-luna").?;
     const sol = Default.of("codex", "gpt-6-sol").?;
-    // Bindings arrive only as `defaults_saved` events, which a null save leaves unchanged.
-    // A named launch with no binding yet waits for sign-in; the poll-time binding is what
-    // the later `defaults_saved` supplies, and that poll decides.
     const at_starts = [_]?Default{ null, sol };
     const at_polls = [_]?Default{ null, luna, sol };
     for (std.enums.values(LaunchKind)) |intent| for (at_starts) |at_start| for (at_polls) |at_poll| for (std.enums.values(LaunchStore)) |store| {
@@ -10086,7 +9829,6 @@ test "launch core reopens the empty Session that the binding read at poll time r
         } });
         _ = try step(&state, .{ .launch_size = .{ .size = .{ .width = 140, .height = 40 }, .wide = true } });
         if (intent == .named and at_start == null) {
-            // Still waiting for sign-in: a poll and a null save both leave the overview hidden with no effect.
             try expectEffects(&.{}, try step(&state, .launch_poll));
             try std.testing.expectEqual(.waiting, state.launch);
             try std.testing.expect(state.hidesOverview());
@@ -10097,7 +9839,6 @@ test "launch core reopens the empty Session that the binding read at poll time r
         }
         if (at_poll) |saved| _ = try step(&state, .{ .defaults_saved = saved });
         if (intent == .named and state.default == null) {
-            // Still waiting: no effect until a binding is saved.
             try expectEffects(&.{}, try step(&state, .launch_poll));
             try std.testing.expectEqual(.waiting, state.launch);
             try std.testing.expect(state.hidesOverview());
@@ -10385,14 +10126,6 @@ fn creatorFlashDeadlineCase() !void {
     try std.testing.expectEqual(@as(u64, 0), state.find(a.reference).?.flash_until_ms);
 }
 
-// Frozen against 03aa26d0. The fixture is in the base's visible order:
-// approval, work (newest first), done (newest first), pending. Input is sent
-// backwards; pinned ranks preserve the fixture order. No oracle reads order,
-// Lines, rules, or yours. This preserves the oracle from the base test, except
-// that held active rows (#1938) keep their still mark and show their word.
-// Base semantics intentionally differ: focused highlight follows selected;
-// unfocused highlight AND bold names follow conversing orelse selected, even
-// when that reference is absent. Archive membership precedes empty projection.
 const LinesDomainBase = struct {
     const Shape = enum { empty, unpinned, pinned, both };
     const Fixture = struct { listed: Listed };
@@ -10416,8 +10149,6 @@ const LinesDomainBase = struct {
         };
     }
 
-    /// The slim wire row an Archived window read carries for a Session: the decoder's shape, mapped by
-    /// `Listed.archived` exactly as a window answer is.
     const WireText = struct {
         text: []const u8,
 
@@ -10440,7 +10171,6 @@ const LinesDomainBase = struct {
             .archive_seq = seq,
             .stopped_at = test_now_s - seq,
             .label = if (listed.label) |label| WireText{ .text = label } else null,
-            // A window row a Session is listed by carries its first Message, which makes it visible.
             .first = .{ .position = 0, .admission = seq, .sender = null, .content = null },
             .first_prefix = .{ .text = "archived line" },
         };
@@ -10473,8 +10203,6 @@ const LinesDomainBase = struct {
 
     fn checkMove(state: *State, expected: []const Expected, fixture: []const Fixture, selected: Selection) !void {
         const at = lineOf(expected, fixture, selectionRef(selected)) orelse return;
-        // A next/previous pair round-trips every row, including the last row
-        // through Settings and the rows on either side of the pin gap.
         move(state, .next);
         var next: ?usize = null;
         for (expected[at + 1 ..], at + 1..) |line, index| {
@@ -10492,8 +10220,6 @@ const LinesDomainBase = struct {
         try std.testing.expectEqual(@as(?usize, at), Lines.highlighted(state, true));
     }
     fn checkBoundaries() !void {
-        // Preserve the base's small-list and every pin-split boundaries without
-        // multiplying the work-state Cartesian domain above.
         for (0..9) |total| for (0..total + 1) |pins| {
             var rows: [8]Listed = undefined;
             for (rows[0..total], 0..) |*row, index| {
@@ -10546,12 +10272,9 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
     var bytes_and_styles: u64 = 0;
     const D = LinesDomainBase;
     const caps_domain = [_]Caps{ .{}, .{ .depth = .none }, .{ .unicode = false } };
-    // One owned fixture per outer case; frame allocations are reused per line,
-    // keeping the full Cartesian product bounded independently of its size.
     for (std.enums.values(D.Shape)) |shape| for (std.enums.values(ArchiveFilter)) |filter| for (std.enums.values(ArchiveState)) |archive| {
         var fixture = D.fixtures();
         const total: usize = if (shape == .empty) 0 else fixture.len;
-        // An Archived row is never pinned: its window row has no pin, so the Archived view is flat.
         const pins: usize = if (archive == .archived) 0 else switch (shape) {
             .empty, .unpinned => 0,
             .pinned => total,
@@ -10561,14 +10284,10 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
             entry.listed.archive_state = archive;
             entry.listed.pin_order = if (index < pins) @intCast(100 - index) else null;
             if (archive == .archived) {
-                // The Host keys archived rows newest first; fixture order is the Host order. Each archived
-                // row is the Listed that the Host's window read maps to, not a hand-set archived flag.
                 entry.listed = D.throughWindow(entry.listed, total - index);
             }
         }
         if (pins > 1) {
-            // Covers the first == null arm of ownership, independently of
-            // from_person_at. Its pin keeps it visible with every conversation.
             fixture[1].listed.first = null;
             fixture[1].listed.from_person_at = null;
         }
@@ -10601,8 +10320,6 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
         state.size = .{ .width = 80, .height = 24 };
         _ = try step(&state, .{ .tick = test_now_s * 1000 });
         _ = try respond(&state, .full, testToken(1), input[0..total]);
-        // Archived rows reach the overview through the Archived window only: the Host answers them in one page,
-        // newest first, and the Archived view then holds them. The other filters take the same rows directly.
         if (archive == .archived) {
             var host: [12]Listed = undefined;
             for (0..total) |index| host[index] = fixture[index].listed;
@@ -10698,8 +10415,6 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
                 if (focused) try D.checkMove(&state, expected, &fixture, selected);
             };
         }
-        // Full keyboard traversal independently checks both controls, every
-        // fixture row, the gap skip, and the Settings tail in both directions.
         state.conversing = null;
         state.selected = .new_session;
         move(&state, .previous);
@@ -10728,12 +10443,6 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
         try std.testing.expect(state.selected == .new_session);
     };
     try D.checkBoundaries();
-    // Recorded against base 03aa26d0, then re-recorded when #1938 made every working row spin and held rows show their word.
-    // Re-recorded for the Archived window (Fix 3c). What moved, and only this:
-    // - The Sessions frames (filter active, every archive state) equal main's: 431d67fdd2f5901d.
-    // - An Archived row shows no mark and no work word: archived rows carry no work state.
-    // - Every Archived row shows its age since stop, from the window row's stopped_at.
-    // - The Archived view is flat, in the Host's order: no pin-first order and no nesting.
     try std.testing.expectEqual(@as(u64, 0x55abcd8ea50af260), bytes_and_styles);
 }
 

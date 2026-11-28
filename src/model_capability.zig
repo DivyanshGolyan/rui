@@ -11,7 +11,6 @@ pub const ReasoningEffort = catalog.ReasoningEffort;
 pub const validModelSyntax = catalog.validModelSyntax;
 
 pub const CompactionPolicy = struct {
-    /// Null when the Session's codec does not compact, so no trigger can fire.
     compaction_trigger: ?u64,
     output_reservation: u64,
 };
@@ -81,13 +80,11 @@ pub fn contextWindow(facts: []const catalog.Entry, model: []const u8) u64 {
     return row.context_window orelse product_defaults.unlisted_context_window;
 }
 
-/// The most output tokens a model may take: the catalog's `limit.output`, or the product default when unstated.
 pub fn outputLimit(facts: []const catalog.Entry, model: []const u8) u32 {
     const row = catalog.find(facts, model) orelse return product_defaults.unlisted_output_limit;
     return row.output_limit orelse product_defaults.unlisted_output_limit;
 }
 
-/// The policy of one Session: `compacts` is its pinned codec's (`codecs.compacts`).
 pub fn compactionPolicy(model: []const u8, compacts: bool, trigger_override: ?u64, reservation_override: ?u64) CompactionPolicy {
     _ = model;
     return .{
@@ -98,8 +95,6 @@ pub fn compactionPolicy(model: []const u8, compacts: bool, trigger_override: ?u6
 
 const provider_count = @typeInfo(provider_name.Provider).@"enum".field_names.len;
 
-/// The capabilities of the served names, in the Readinesses order. Names point into the readiness they came from,
-/// so the list must not outlive it.
 pub const Capabilities = struct {
     items: [connection.max_served]provider_selection.Capability = undefined,
     len: usize = 0,

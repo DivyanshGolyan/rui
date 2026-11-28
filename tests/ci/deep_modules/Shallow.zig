@@ -1,8 +1,3 @@
-//! `shallow-module` (deep-modules U15, deslop's shallow.rs): a module that shows more functions
-//! than a reader holds in mind, at least as many as it hides, through a list that is too long:
-//! more things, or more functions of one thing. Every file and directory under `src` is judged
-//! except `src` itself. A thing's functions are its methods and the free functions that use it.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Circle = @import("Circle.zig");
@@ -15,10 +10,8 @@ const ItemId = Items.ItemId;
 const NodeId = Sources.NodeId;
 const ThingId = Graph.ThingId;
 
-/// What a module hides per function it shows, at break-even: a module is shallow when it hides no more than it shows.
 const break_even = 1;
 
-/// The shallow-module diagnostics of `graph`, limited to `scope` when it is set.
 pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, graph: *const Graph.Graph, wrappers: *const Graph.WrapperMap, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
     var total: std.AutoArrayHashMapUnmanaged(NodeId, usize) = .empty;
     for (0..items.list.len) |index| {
@@ -74,12 +67,10 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
     return found.items;
 }
 
-/// Whether `item` is a function that is not a wrapper: one that does work of its own.
 fn working(items: *const Items.Items, wrappers: *const Graph.WrapperMap, item: ItemId) bool {
     return items.get(item).kind == .function and !wrappers.contains(item);
 }
 
-/// The types each free function's code uses, by the thing of each function that is a thing of its own.
 fn typesKnown(arena: Allocator, items: *const Items.Items, graph: *const Graph.Graph) Allocator.Error!std.AutoArrayHashMapUnmanaged(ThingId, std.AutoArrayHashMapUnmanaged(ThingId, void)) {
     var known: std.AutoArrayHashMapUnmanaged(ThingId, std.AutoArrayHashMapUnmanaged(ThingId, void)) = .empty;
     for (graph.uses) |usage| {
@@ -94,11 +85,8 @@ fn typesKnown(arena: Allocator, items: *const Items.Items, graph: *const Graph.G
     return known;
 }
 
-/// One list a reader learns a module by: a thing, and the names of its functions there.
 const List = struct { thing: []const u8, functions: [][]const u8 };
 
-/// The lists of what `module` shows, most functions first, then by thing's name. A method is on its type's
-/// list; a free function is on the list of each type of `module` it knows, or on its own when it knows none.
 fn listsOf(arena: Allocator, items: *const Items.Items, graph: *const Graph.Graph, known: *const std.AutoArrayHashMapUnmanaged(ThingId, std.AutoArrayHashMapUnmanaged(ThingId, void)), sources: *const Sources, module: NodeId, shown: std.AutoArrayHashMapUnmanaged(ItemId, void)) Allocator.Error![]List {
     var by_thing: std.AutoArrayHashMapUnmanaged(ThingId, std.ArrayList([]const u8)) = .empty;
     for (shown.keys()) |function| {
@@ -138,8 +126,6 @@ fn lessList(_: void, a: List, b: List) bool {
 
 const TooLong = struct { notes: []const []const u8, long: []const Diagnostic.Tally };
 
-/// A note for the list of things when it is too long, then for each thing whose functions are: each such list's
-/// name and length, `things` for the list of things.
 fn tooLong(arena: Allocator, lists: []const List) Allocator.Error!TooLong {
     var notes: std.ArrayList([]const u8) = .empty;
     var long: std.ArrayList(Diagnostic.Tally) = .empty;
@@ -157,7 +143,6 @@ fn tooLong(arena: Allocator, lists: []const List) Allocator.Error!TooLong {
     return .{ .notes = notes.items, .long = long.items };
 }
 
-/// The first line of `module`'s own file, when it has one.
 fn location(sources: *const Sources, module: NodeId) ?Diagnostic.Location {
     const own = sources.nodes[@backingInt(module)].own_file orelse return null;
     return .{ .file = sources.files[@backingInt(own)].path, .line = 1, .column = 1 };
@@ -178,7 +163,6 @@ fn checked(arena: Allocator, entries: []const Sources.Memory.Entry) ![]const Dia
     return check(arena, &loaded.sources, &loaded.items, refs, &graph, &wrappers, null);
 }
 
-/// `store.zig` with a `Store` of `shown` methods, which `app.zig` calls, and `hidden` that nothing calls.
 fn storeEntries(arena: Allocator, shown: usize, hidden: usize) ![]const Sources.Memory.Entry {
     var store: std.ArrayList(u8) = .empty;
     var app: std.ArrayList(u8) = .empty;
@@ -198,7 +182,6 @@ fn storeEntries(arena: Allocator, shown: usize, hidden: usize) ![]const Sources.
     });
 }
 
-/// `store.zig` with `count` small types `T{i}`, each with one method, which `app.zig` calls.
 fn typesEntries(arena: Allocator, count: usize) ![]const Sources.Memory.Entry {
     var store: std.ArrayList(u8) = .empty;
     var app: std.ArrayList(u8) = .empty;

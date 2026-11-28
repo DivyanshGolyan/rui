@@ -207,9 +207,6 @@ test "provider interpretation preserves independently reported model evidence" {
     }
 }
 
-/// Where a corpus body came from. `captured` and `captured_redacted` come from a Host's
-/// `diagnostics/failed-responses/`; `documented` follows a provider's published error reference;
-/// `reconstructed` is written from the shape a client parses, and says so in its `source`.
 const Provenance = enum { captured, captured_redacted, documented, reconstructed };
 
 const openai_error_codes = "OpenAI API error codes documentation (platform.openai.com/docs/guides/error-codes)";
@@ -218,7 +215,6 @@ const provider_error_corpus = [_]struct {
     file: []const u8,
     body: []const u8,
     status: u16,
-    /// `stream` bodies are the JSON payload of one SSE `data:` event; the test adds the framing.
     transport: enum { http, stream } = .http,
     provenance: Provenance,
     source: []const u8,
@@ -322,7 +318,6 @@ test "EXR-67 provider error bodies in the corpus classify by their kind" {
                 try std.testing.expectEqual(entry.resets_at, if (decision.fail.quota) |quota| quota.resets_at else null);
             },
             .stream => {
-                // The stream seam reports no reset time, so `resets_at` is checked on HTTP entries only.
                 const sse = try std.fmt.allocPrint(std.testing.allocator, "data: {s}\n\n", .{entry.body});
                 defer std.testing.allocator.free(sse);
                 try expectStreamFailure(sse, expected_kind, entry.code);
@@ -918,8 +913,6 @@ pub const Preparation = struct {
                 try self.page.settings(&self.settings);
                 self.state.image_capability = model_catalog.imageCapability(self.settings.model.slice());
                 if (self.page.compound_inputs) {
-                    // Rebuild every compound input so all selected images are
-                    // counted; planSpan still checks the durable prefix seal.
                     self.state.memos = null;
                     self.writer.encoded_limit = max_ordered_request_bytes;
                 }
@@ -1482,8 +1475,6 @@ pub const Preparation = struct {
         self.state.stage = .sealed;
     }
 
-    // Drift replaces the prefix seal; it never fails the Attempt. The seal only
-    // flags a lost provider cache, so a changed encoding is reported and carried on.
     fn reportDrift() void {
         stderr.diagnostic("rui: a Session's history now encodes differently than its prefix seal; the seal is replaced and the provider cache restarts for it\n", .{});
     }
@@ -1869,8 +1860,6 @@ const PreparationTestSetup = struct {
     }
 
     fn configureImagePolicy(self: *PreparationTestSetup, key: []const u8) !protocol.Bounded(protocol.max_session_bytes) {
-        // Start with a model that has no reasoning effort, so later model
-        // switches exercise image policy rather than retained-effort admission.
         var command = try store.testing.completeConfiguration(key, "", self.workspace, "gpt-4.1");
         command.configuration.tools = try .of(&.{ "bash", "web_search" });
         command.configuration.loaded_tools = try .of(&.{ "bash", "web_search" });
@@ -2163,7 +2152,6 @@ const ComposedCall = struct {
     item_id: []const u8,
     call_id: []const u8,
     name: []const u8 = "bash",
-    /// The call's arguments as they sit inside the item's JSON string; Bash's no-op command by default.
     arguments: []const u8 = "{\\\"cmd\\\":\\\"true\\\",\\\"description\\\":\\\"Run no-op command\\\",\\\"timeout_ms\\\":null}",
 };
 
@@ -2809,7 +2797,6 @@ test "a retry of an Operation prepares the output limit it froze after the catal
     const first_result = try drainPreparation(&first, &setup.storage, 3, 2, 8192);
     defer std.testing.allocator.free(first_result.bytes);
     try std.testing.expectEqual(product_defaults.unlisted_output_limit, first.settings.output_limit);
-    // A listed output limit saved after admission: the Operation keeps the value it froze.
     try setup.storage.saveModelFacts(&.{.{ .id = "model-a", .context_window = null, .output_limit = 4321, .efforts = .{}, .openai_listed = true }}, null);
     var retry_used: std.atomic.Value(u64) = .init(0);
     var retry_retained: ?named_scratch.Owner = null;
@@ -3147,8 +3134,6 @@ test "a Responses Session replays an Operation from another connection as neutra
     const first = try admitted.permit.consume();
     try setup.submit("cross-connection-next", "cross-connection-next-key", session.slice(), "next");
     try settleComposedForTesting(&setup, first, "cross-connection-first", .message, "{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"visible answer\"}]}", &.{});
-    // A model change applies from the next Turn and opens revision 2; the settled Operation
-    // keeps revision 1, which names another connection.
     var change: wire_request.ConfigureCommand = .{};
     change.session = session;
     try change.key.set("cross-connection-change");
@@ -3394,7 +3379,6 @@ test "an Operation effort from another connection is no boundary for the same mo
     try setup.submit("connection-effort-one", "connection-effort-one", session.slice(), "visible original");
     const first = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     try store.settleAnswerItemsForTesting(&setup.storage, &setup.tmp, first, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"visible answer\"}]}"}, "visible answer");
-    // The first Operation's revision names another connection with the same model and dialect.
     try store.testing.setRevisionProviderForTesting(&setup.storage, session.slice(), 2, "openai");
     var high: wire_request.ConfigureCommand = .{};
     high.session = session;
@@ -4397,7 +4381,6 @@ test "a refused effort change retries without the update and later Operations ke
         if (initial) |effort| try change.configuration.reasoning_effort.value.set(@tagName(effort));
 
         try std.testing.expect(try setup.storage.configure(&change, .{}) == .accepted);
-        // Older stored sessions can still have no effective effort.
         if (initial == null) try store.testing.setLegacyNullEffortForTesting(&setup.storage, session.slice());
         try setup.submit("refusal-message", "refusal-message", session.slice(), "continue after a refused change");
         const first = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -5034,7 +5017,6 @@ test "CM-46 a full rebuild replaces a prefix seal its span no longer begins with
         } else {
             try std.testing.expectEqual(@as(?u64, null), current.anchor);
             try std.testing.expectEqual(length, current.span_length);
-            // The replaced seal binds this view, so a clean rebuild keeps it.
             try std.testing.expectEqual(length, try Rebuild.span(&setup, binding, session.slice()));
             try std.testing.expectEqual(current, (try setup.storage.prefixSealForTesting(binding)).?);
         }
@@ -6164,7 +6146,6 @@ test "CM-47 a prepared request's bytes stay as pinned over pages, tool results, 
                 try testing.settleItemsForTesting(&storage, &tmp, answering, &.{item.buffered()}, answer.buffered());
             },
             .peer => {
-                // A Message from another Session: the peer's bash call delivers it.
                 var peer_config = try testing.completeConfiguration("pinned-peer-config", "", workspace, "model-a");
                 peer_config.configuration.tools = try .of(&.{"message_agent"});
                 const peer = (try storage.configure(&peer_config, .{})).accepted.session;
@@ -6197,7 +6178,6 @@ test "CM-47 a prepared request's bytes stay as pinned over pages, tool results, 
                 .peer => try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, peer_parts[0])),
             }
             if (scenario == .peer) {
-                // The peer's Session ID is random per run; pin the header's wording with a fixed ID.
                 const id_at = (std.mem.indexOf(u8, bytes, peer_parts[0]) orelse return error.TestUnexpectedResult) + peer_parts[0].len;
                 @memcpy(bytes[id_at..][0..6], "peer00");
             }
@@ -6285,7 +6265,6 @@ fn expectOrderedPartsForTesting(actual: []const std.json.Value, expected: []cons
     };
 }
 
-/// The codecs that lower image parts. A codec that declines images (anthropic-messages/1 here) is not in these image tests.
 const responses_image_codecs = [_]protocol.Codec{ .@"openai-responses/1", .@"openai-responses/2", .@"openai-responses/3" };
 
 test "canonical ordered Message lowers original PNG JPEG and Text parts on every Responses codec" {
@@ -6310,7 +6289,6 @@ test "canonical ordered Message lowers original PNG JPEG and Text parts on every
             try store.testing.exec(&setup.storage, "UPDATE session_revision SET codec=?1 WHERE session_ref=?2", .{ @tagName(codec), session.slice() });
             try submitOrderedForTesting(&setup, session.slice(), "ordered-message", parts);
             const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
-            // A later Message is outside this Operation's frozen view.
             try setup.submit("ordered-later", "ordered-later", session.slice(), "outside frozen cutoff");
             var entries: [1]history_memo.Table.Entry = @splat(.{});
             var memos: history_memo.Table = .{ .entries = &entries, .scratch_path = setup.root };
@@ -6342,7 +6320,6 @@ test "canonical ordered Message counts images across Messages at the inclusive r
         try submitOrderedForTesting(&setup, session.slice(), "ordered-limit-second", parts);
         const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
         if (count == 1500) {
-            // The live Session now has 1501 images, but this request froze 1500.
             try submitOrderedForTesting(&setup, session.slice(), "ordered-limit-after-cutoff", parts[0..1]);
         }
         if (count == 1501) {
@@ -6456,8 +6433,6 @@ test "canonical ordered Message bypasses an existing Text memo but retains prefi
         .{ .bytes = @embedFile("codecs/fixtures/image-input/pixel.png"), .kind = .{ .image = .{} } },
     };
     try submitOrderedForTesting(&setup, session.slice(), "ordered-memo-next", &parts);
-    // This Text-only Operation predates the queued compound Message. Its memo
-    // must remain usable even while that Message is visible in the live Session.
     phase = "warm Text retry";
     const warm = try prepareMemoForTesting(&setup, first, &memos, .{});
     defer std.testing.allocator.free(warm.bytes);
@@ -6480,7 +6455,6 @@ test "canonical ordered Message bypasses an existing Text memo but retains prefi
     try std.testing.expectEqualStrings(full.bytes, cached.bytes);
     try std.testing.expectEqual(@as(usize, 0), cached.copied);
     try std.testing.expect(old_memo.identical(&memos.held(session.slice()).?));
-    // Reopen the canonical Store with no memo to exercise cold reconstruction.
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{setup.root});
     phase = "close Store";
@@ -6650,7 +6624,6 @@ test "canonical ordered Action Resolution lowers Text PNG JPEG and one Text on e
             try proposeOrderedActionsForTesting(&setup, model, &.{ .{ .item_id = "shot-item", .call_id = "shot\\\"" }, .{ .item_id = "text-item", .call_id = "text-call" } });
             const first = (try setup.storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
             const second = (try setup.storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
-            // Completion order differs from call order; one captured Text stays bytes.
             try settleOrderedForTesting(&setup, second, &.{.{ .bytes = "plain \"text\"\n" }});
             try settleOrderedForTesting(&setup, first, parts);
             const binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -6899,7 +6872,6 @@ test "image model policy checks retained Message and Action inputs" {
                 try settleOrderedForTesting(&setup, action, &.{image});
                 binding = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
             }
-            // The same frozen recipe is checked on a fresh attempt and on retry.
             for (0..2) |attempt| {
                 if (attempt != 0) {
                     try setup.storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "temporary" }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});

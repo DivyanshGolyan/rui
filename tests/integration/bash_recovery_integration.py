@@ -33,7 +33,6 @@ def assert_continuation(endpoint, name, result, stdin="x"):
 
 
 def prove_lost_bash_permit_becomes_indeterminate(state):
-    # EXR-45
     case = start_case(
         state,
         "attempt-before-launch",
@@ -57,7 +56,6 @@ def prove_lost_bash_permit_becomes_indeterminate(state):
 
 
 def prove_effect_without_result_becomes_indeterminate(state):
-    # EXR-46
     marker = state / "effect-before-result-effect"
     case = start_case(state, "effect-before-result", "action.result_ready", f"cat >> {marker}")
     store, _, endpoint, thread, keeper, original_host, original_diagnostics, session = case
@@ -98,7 +96,6 @@ def prove_effect_without_result_becomes_indeterminate(state):
 
 
 def prove_committed_bash_result_survives_restart(state):
-    # EXR-47
     marker = state / "result-after-commit-effect"
     case = start_case(state, "result-after-commit", "action.result_committed", f"cat >> {marker}")
     store, _, endpoint, thread, keeper, original_host, original_diagnostics, session = case

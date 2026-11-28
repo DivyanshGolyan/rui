@@ -14,9 +14,6 @@ pub fn newHasher() Hasher {
     return .init(0);
 }
 
-/// A memo's Key: the Session, the Binding its prefix was built for and the anchor. The Wire's
-/// connection is a static provider name, so only the model is owned here; a memo serves only
-/// the same Binding, compared by `replay_binding.Binding.eql`.
 pub const Key = struct {
     session: protocol.Bounded(protocol.max_session_bytes),
     wire: replay_binding.Wire,

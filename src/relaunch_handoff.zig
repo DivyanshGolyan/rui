@@ -157,8 +157,6 @@ fn readFile(init: std.process.Init, home: []const u8, path: []const u8, store: [
     const stat = try file.stat(init.io);
     if (stat.size > max_encoded_bytes) return error.HandoffTooLarge;
     var buffer: [1024]u8 = undefined;
-    // The JSON scanner peeks into the bounded reader, so that outer reader
-    // owns the buffer. Its file source streams directly into that one buffer.
     var file_reader = file.reader(init.io, &.{});
     var limited = file_reader.interface.limited(.limited64(stat.size), &buffer);
     var source = std.json.Reader.init(init.gpa, &limited.interface);

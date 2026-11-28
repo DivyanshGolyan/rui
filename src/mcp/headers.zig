@@ -13,9 +13,6 @@ pub const sentinel_suffix = "?=";
 
 pub const Error = http1.FieldError || std.Io.Writer.Error || error{HeaderValueTooLong};
 
-/// Writes `name: value` with `value` (decoded UTF-8) as the transport's
-/// Value Encoding asks: as it is when it is plain header-safe ASCII,
-/// otherwise as `=?base64?...?=`.
 pub fn writeValue(writer: *std.Io.Writer, name: []const u8, value: []const u8) Error!void {
     if (value.len > max_value_bytes) return error.HeaderValueTooLong;
     if (isPlain(value)) return http1.writeField(writer, .{ .name = name, .value = value });
@@ -136,8 +133,6 @@ const Params = struct {
     }
 };
 
-/// A JSON integer, without fraction or exponent, within JavaScript's safe
-/// range, as the transport requires of a mirrored integer.
 fn isSafeInteger(value: []const u8) bool {
     if (document.kind(value) != .number) return false;
     const digits = if (value[0] == '-') value[1..] else value;

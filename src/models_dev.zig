@@ -262,7 +262,6 @@ const Parser = struct {
         return limits;
     }
 
-    /// A limit's integer, or null when the value is not a number that fits a u32.
     fn limitNumber(self: *Parser) Error!?u32 {
         const value_tag = self.scanner.peekNextTokenType() catch |err| return parseError(err);
         if (value_tag != .number) {

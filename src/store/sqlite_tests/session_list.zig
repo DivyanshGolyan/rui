@@ -84,8 +84,6 @@ test "a Workspace's changed page reads only its own Sessions, however many other
             return counter.steps;
         }
     };
-    // Keep the workspace index boundary present in both measurements. Otherwise
-    // adding the first larger digest can change the final index-iteration step.
     var boundary_index: usize = 0;
     while (true) : (boundary_index += 1) {
         var name: [48]u8 = undefined;
@@ -325,8 +323,6 @@ test "a live list page whose action candidate page read fails answers main's Ses
 }
 
 test "a list row whose work statement fails answers TurnReadFailed" {
-    // The list reads each row's work in one statement, so its Action, Turn and queue stages fail together. The first
-    // stage's name answers for all of them; the fragment is unique to that statement.
     try expectListStepFailure(listStatementForTesting(error.TurnReadFailed, "AS actions_total"), error.TurnReadFailed, .awaiting);
 }
 
@@ -335,8 +331,6 @@ test "a list row whose latest Turn read fails answers main's TurnReadFailed" {
 }
 
 test "a list page whose creator subtree read fails answers SessionReadFailed" {
-    // One statement reads the subtree and its descendants' work, so the two fail together under the subtree's name.
-    // The fragment is unique to that statement; the work fragments above still name only the roots' work_rows.
     try expectListStepFailure(listStatementForTesting(error.SessionReadFailed, "WHERE member.session_ref<>member.origin"), error.SessionReadFailed, .descendant);
 }
 
@@ -345,7 +339,6 @@ test "a list row whose settings read fails answers SessionReadFailed" {
 }
 
 test "a list page whose settings read fails reports SessionReadFailed before any row renders" {
-    // Each run owns its Store: the control run's CorruptStore fences it, so the armed run starts fresh.
     for ([_]bool{ false, true }) |armed| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -356,7 +349,6 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         const second = try configureTestSession(&storage, "render-order-second");
         try submitTestMessage(&storage, &tmp, "render-order-input", "render-order-message", second.slice(), "q");
         _ = (try storage.admitNextModelAttempt(.{})).?;
-        // A row whose first Message is missing fails its render with CorruptStore.
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
         try store_testing.sqlite_only.exec(&storage, "DELETE FROM content WHERE content_id IN (SELECT content_id FROM message_admission WHERE session_ref=?1)", .{second.slice()});
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
@@ -368,7 +360,6 @@ test "a list page whose settings read fails reports SessionReadFailed before any
         var fault: TestingStatementFault = .{ .sql = listStatementForTesting(error.SessionReadFailed, "SELECT session.session_ref,session.archive_seq,session.parent_ref") };
         fault.arm(storage.sqliteDatabase());
         defer fault.disarm(storage.sqliteDatabase());
-        // The settings rows are read in the page's first round, so a failed read there wins over a later row's render error.
         try std.testing.expectError(error.SessionReadFailed, testingSessionList(&storage, &tmp, .{}, &used, 5));
         try std.testing.expect(fault.failed > 0);
     }
@@ -425,15 +416,9 @@ test "a list page of mixed work takes its deepest row's rounds, and one pass per
             return err;
         };
     try std.testing.expectEqual(2, rounds);
-    // Passes, measured: 1 for the page round (its ceiling and page statements are all distinct, so one pass), then 1 for
-    // the rows' round: the creator subtree, work_rows and list_rows are three distinct statements over the whole page.
-    // Before, work and settings were one statement per row, and a statement repeated in one pass forces the next (was
-    // 8 + 1; before that 1 + 1 + 8 + 6 + 6 + 4 + 2 + 2 + 6 over nine rounds).
     try std.testing.expectEqual(@as(usize, 1 + 1), a.passes);
 }
 
-// The creator-subtree statement is distinct from the rows' statements, so it rides the row round's one pass: a page
-// whose roots have descendants takes two passes, as the same Sessions with no creator links do, for any page size.
 test "a creator subtree adds no list read passes" {
     const Passes = struct {
         fn read(count: usize, linked: bool) !usize {
@@ -704,9 +689,6 @@ test "creation receipt corruption work is bounded by ordinal range in SQLite ste
 }
 
 test "SL-7: a damaged work stage is refused the same way by the one-statement and staged reads" {
-    // Each damage is one stage's column set to a value its CHECK or the decoder refuses. The check-constraint edits
-    // need ignore_check_constraints, as the settings test above does. The staged read's error is the expectation, so
-    // a damage that reads nothing cannot pass by agreeing with nothing (expectError fails on success).
     const Damage = enum { resolved_without_code, in_flight_without_attempt, waiting_without_schedule, ended_without_outcome_time, unknown_outcome, running_without_call, excluded_without_position, queued_with_zero_admission_time, owed_zero_behind_queued, running_unauthorized };
     for (std.enums.values(Damage)) |damage| {
         errdefer std.debug.print("SL-7 damage {t} failed\n", .{damage});
@@ -718,23 +700,18 @@ test "SL-7: a damaged work stage is refused the same way by the one-statement an
         const session = try damaged(&storage, &tmp, damage);
         const compared = try tests.compareWorkForTesting(&storage, session.slice());
         switch (damage) {
-            // TurnOutcome.decode reads an unknown code as a failed outcome, not a refusal: both reads agree on it.
             .unknown_outcome => {
                 try compared.status;
                 const outcome = compared.staged.outcome() orelse return error.TestUnexpectedResult;
                 try std.testing.expectEqualStrings("bogus", outcome.code);
                 try expectSameWork(&storage, session.slice(), &compared);
             },
-            // A running Action that is not authorized is refused by derive, the owner of the Session's state: the status
-            // reads succeed, and both derive their work to the same CorruptStore.
             .running_unauthorized => {
                 try compared.status;
                 try expectSameWork(&storage, session.slice(), &compared);
                 const created_at = try store_testing.queryU64(&storage, "SELECT created_at FROM session WHERE session_ref=?1", .{session.slice()});
                 try std.testing.expectError(error.CorruptStore, compared.staged.work(created_at, sl7_now_ms));
             },
-            // The staged read stops at the queued stage and never reads the owed stage, so its damage is not refused: the
-            // one-statement read decodes the same stages and must agree.
             .owed_zero_behind_queued => {
                 try compared.status;
                 try expectSameWork(&storage, session.slice(), &compared);
@@ -744,8 +721,6 @@ test "SL-7: a damaged work stage is refused the same way by the one-statement an
     }
 }
 
-/// SL-6's comparison, for a damage both reads answer: the derived work of the staged and the one-statement reads agree,
-/// including a refusal from derive, which both must give.
 fn expectSameWork(storage: *Store, session: []const u8, compared: *const tests.CompareWork) !void {
     const created_at = try store_testing.queryU64(storage, "SELECT created_at FROM session WHERE session_ref=?1", .{session});
     const staged = compared.staged.work(created_at, sl7_now_ms);
@@ -797,15 +772,12 @@ fn damaged(storage: *Store, tmp: *std.testing.TmpDir, damage: anytype) !protocol
             try store_testing.sqlite_only.exec(storage, "UPDATE session_stop SET position=NULL WHERE session_ref=?1", .{session.slice()});
             return session;
         },
-        // admitted_at is NOT NULL in this STRICT schema, so a NULL cannot be stored; 0 breaks its CHECK instead.
         .queued_with_zero_admission_time => {
             const session = try configureTestSession(storage, "sl7-queued");
             try submitTestMessage(storage, tmp, "sl7-queued-file", "sl7-queued-message", session.slice(), "queued");
             try store_testing.sqlite_only.exec(storage, "UPDATE message_admission SET admitted_at=0 WHERE session_ref=?1", .{session.slice()});
             return session;
         },
-        // The Session's Message is queued behind an ended Turn, so the staged read stops at the queued stage and never reads
-        // the owed stage. Its obligation_since is damaged to 0, which the owed stage refuses but this read does not reach.
         .owed_zero_behind_queued => {
             const session = try TestingWorkShape.finished.make(storage, tmp, "sl7-owed");
             try submitTestMessage(storage, tmp, "sl7-owed-file", "sl7-owed-message", session.slice(), "queued after the end");
@@ -836,9 +808,6 @@ test "the work rows plan every stage as a keyed search" {
     const c = sqlite.c;
     const statement = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ report_domain.work_rows.sql);
     defer _ = c.sqlite3_finalize(statement);
-    // No stage scans a table, and the page's Sessions are searched by key from the IN list. The three temporary sorts each order one Operation's or one Turn's rows, as the staged
-    // probes they mirror do: the running Action (work_oldest's ORDER BY attempt_at), the newest background result (the one
-    // background probe of latestResolutionAtSql, whose index is in background order) and the latest Turn's stop (WorkLatest's stopped_at). Any other sort is a plan change.
     var temp_sorts: usize = 0;
     while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
         const detail = std.mem.span(c.sqlite3_column_text(statement, 3));
@@ -857,8 +826,6 @@ test "the settings rows plan every Session as a keyed search" {
     const c = sqlite.c;
     const statement = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ session_list_read_domain.list_rows.sql);
     defer _ = c.sqlite3_finalize(statement);
-    // The page's Sessions are searched by key from the IN list, and each first Message, approval and last Turn probe is
-    // keyed on its row's Session ref: no table is scanned.
     var searched = false;
     while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
         const detail = std.mem.span(c.sqlite3_column_text(statement, 3));
@@ -880,11 +847,6 @@ test "the creator subtree plans its descendants' work as keyed searches" {
     const c = sqlite.c;
     const statement = try sqlite.prepare(storage.sqliteDatabase(), "EXPLAIN QUERY PLAN " ++ session_list_read_domain.descendant_work.sql);
     defer _ = c.sqlite3_finalize(statement);
-    // Only the recursive CTE's own rows are scanned: the walk's queue and its members. Every Session, Turn, Operation,
-    // Action and Message is a keyed search (the walk's `parent` and `member` scans read the materialized CTE, and the
-    // cycle test compares two of a row's own columns). The three temporary sorts are work_rows' own, one per descendant:
-    // the running Action, the newest background result and the latest Turn's stop. The recursive UNION adds none, and the
-    // walk has no ORDER BY. Any other sort is a plan change.
     var temp_sorts: usize = 0;
     while (c.sqlite3_step(statement) == c.SQLITE_ROW) {
         const detail = std.mem.span(c.sqlite3_column_text(statement, 3));

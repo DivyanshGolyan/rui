@@ -55,9 +55,6 @@ def runner():
 
 
 def compile_command(targets, part="all", *, jobs=None, pr_mode=False):
-    # Zig async slots also wait for subprocesses. Give every Linux x86_64
-    # producer the same overlap, including LLVM promotion builds. Local
-    # feedback supplies its own serialized budget without changing the graph.
     mode = ["-Dpr-ci=true"] if pr_mode else []
     if jobs is None and platform.system() == "Linux" and platform.machine() == "x86_64":
         jobs = 8
@@ -244,14 +241,11 @@ def remove(root):
 
 
 def compile_here(targets):
-    """Compile into the local artifact directory with setup's package sources, so the
-    manifests setup restored and restat-repaired still hit for identical bytes."""
     remove(roots()["binaries"])
     shutil.copytree(build(targets), roots()["binaries"])
 
 
 def rebuild(targets):
-    """A rejected handoff may have left untrusted package sources: replace them first."""
     remove(roots()["packages"])
     subprocess.run(["bash", "src/fetch_dependencies.sh"], check=True)
     compile_here(targets)
@@ -277,8 +271,6 @@ def restore(artifact_ids, targets):
 
 
 def refuse_stale_table(root=rsql_table.ROOT):
-    """A stale Store table compiles every statement on the slow comptime path, costing minutes
-    before policy rejects the same table, so a build or local compile refuses it first."""
     if stale := rsql_table.fingerprint_error(root):
         print(f"{stale}; no gates executed.", file=sys.stderr)
         raise SystemExit(1)

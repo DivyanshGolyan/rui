@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""The overview as a real terminal shows it (see overview_fixture.py).
-
-Usage: overview_integration.py PATH_TO_RUI [GROUP]. Each group lives in its
-own module and exports `cases()`; with no GROUP, every group runs.
-"""
 import sys
 
 import host_process
@@ -12,7 +7,6 @@ GROUPS = ("smoke", "groups", "counts", "clicks", "keyboard", "tree_counts")
 
 
 def smoke():
-    """The harness itself: an empty Store's overview opens and says so."""
     from overview_fixture import world
     with world("smoke") as w, w.overview() as screen:
         shown = screen.contains("+ New chat")

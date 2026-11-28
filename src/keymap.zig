@@ -19,8 +19,6 @@ pub const Key = enum {
     down,
     left,
     right,
-    /// Tab and Shift-Tab: `app_input.keys` moves focus through the drawn
-    /// order with them before any screen sees them.
     tab,
     shift_tab,
     shift_up,
@@ -115,9 +113,6 @@ pub const every: Keymap(Key) = blk: {
     break :blk map;
 };
 
-/// Input named by a reference row. Submission, newline editing and the
-/// skills trigger are not screen-table keys; naming them here does not
-/// change how the editor or command parser classifies them.
 pub const ReferenceInput = union(enum) {
     key: Key,
     enter,
@@ -126,9 +121,6 @@ pub const ReferenceInput = union(enum) {
     paste_image,
 };
 
-/// The app's one reference list, in pairs across a fitting panel. Every row
-/// names its inputs, including those handled outside screen keymaps. Screen
-/// keys may also be explicitly grouped under a listed key as aliases.
 pub const Reference = struct {
     key: []const u8,
     meaning: []const u8,
@@ -157,7 +149,6 @@ pub const list = [_]Reference{
     .{ .key = "ctrl+c", .meaning = "leave", .keys = &.{.{ .key = .ctrl_c }}, .aliases = &.{.ctrl_d} },
 };
 
-/// What a surface shows to name the retry key: the key a person presses and what it does, spelled from `list` alone.
 pub const retry_hint = hint("ctrl+r", "retries");
 
 fn hint(comptime key: []const u8, comptime does: []const u8) []const u8 {
@@ -167,10 +158,6 @@ fn hint(comptime key: []const u8, comptime does: []const u8) []const u8 {
 
 pub const ListError = enum { empty_row, missing_bound_key, unbound_row, duplicate_key };
 
-/// Check the union: every bound key is listed or explicitly aliased exactly
-/// once; neither a row nor an alias can name a key neither screen binds.
-/// Every row must name input, even when it is not a screen-table key. The
-/// caller supplies actual maps, keeping this value-only owner independent.
 pub fn listError(maps: anytype) ?ListError {
     return referenceError(&list, maps);
 }

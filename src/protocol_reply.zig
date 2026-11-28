@@ -127,12 +127,10 @@ pub const ActivityPage = struct {
                     fact.value = .{ .session_changed = .{ .revision = revision, .field = change.field, .provider_text = if (change.provider_text) |text| text.value else null, .provider = provider } };
                 },
                 .instruction => |instruction| {
-                    // The skill-catalog instruction has neither a Turn nor an authored revision; every other one has both.
                     if ((instruction.turn == null) != (instruction.revision == null)) return error.InvalidActivityPage;
                     fact.value = .{ .instruction = .{ .turn = if (instruction.turn) |turn| try id(turn, false) else null, .revision = if (instruction.revision) |revision| try id(revision, false) else null, .content = try textOf(instruction.content) } };
                 },
                 .skill => |skill| {
-                    // A skill is bound to a Message and its Turn, at a position of its own among the Message's skills; its text is a whole SKILL.md.
                     const content = try textOf(skill.content);
                     if (!skill_reference.validName(skill.name.slice()) or content.length > skill_reference.max_skill_bytes) return error.InvalidActivityPage;
                     fact.value = .{ .skill = .{ .admission = try id(skill.admission, false), .turn = try id(skill.turn, false), .ordinal = try id(skill.ordinal, false), .name = skill.name.value, .content = content } };
@@ -159,7 +157,6 @@ pub const ActivityPage = struct {
                 },
                 .hosted_call => |call| {
                     if (call.presentation.value.publication_position != fact.position or call.presentation.value.line == null) return error.InvalidActivityPage;
-                    // An action of none names nothing; every other action holds as many targets as it serves, up to the most it serves.
                     const total = try id(call.action.targets_total, true);
                     const served = call.action.targets.slice();
                     if (call.action.kind.value == .none and (total != 0 or call.action.pattern != null)) return error.InvalidActivityPage;
@@ -200,7 +197,6 @@ pub const ActivityPage = struct {
             position = fact.position;
             ordinal = fact.ordinal;
         }
-        // The aggregates are read exactly when every kind is asked for, and are counted where the page's own rows stop.
         if ((wire.aggregates != null) != cursor.kinds.eql(.full)) return error.InvalidActivityPage;
         if (wire.aggregates) |wire_aggregates| {
             const last = if (page.facts.direction == .forward and page.facts.more) page.facts.items[page.facts.count - 1] else null;
@@ -271,7 +267,6 @@ pub const HostStatus = union(enum) {
         custody_occupied: usize,
         paused: bool,
         innodb_doublewrite: ?protocol.Bounded(32) = null,
-        /// SHA-256 of the settings frame a detached Host was started with; absent for older Hosts and foreground starts.
         settings_digest: ?@import("host_settings_handoff.zig").Digest = null,
         capabilities: protocol.HostCapabilities,
     },
@@ -327,20 +322,16 @@ test "a model list reply reads as what the Host writes" {
 
 pub const HostInfoFacts = @FieldType(HostStatus, "ready");
 
-/// The current wire's Host information. A Host on another wire is never decoded
-/// here: its facts come from its own executable's `host status` (client.zig).
 pub fn parseHostInfo(body: []const u8, store: []const u8) !HostStatus {
     return .{ .ready = try parseHostInfoFacts(body, store) };
 }
 
-/// A decimal the Host writes: 1 to 20 ASCII digits and no leading zero.
 fn canonicalDecimal(text: []const u8) bool {
     if (text.len == 0 or text.len > 20 or (text.len > 1 and text[0] == '0')) return false;
     for (text) |digit| if (!std.ascii.isDigit(digit)) return false;
     return true;
 }
 
-/// The Host's `{d:.1}` form of a percent: a canonical whole part, a point and one digit.
 fn canonicalPercent(text: []const u8) bool {
     if (text.len < 3 or text[text.len - 2] != '.' or !std.ascii.isDigit(text[text.len - 1])) return false;
     return canonicalDecimal(text[0 .. text.len - 2]);
@@ -725,17 +716,12 @@ pub const ReportReply = union(enum) {
     command: CommandReply,
 };
 
-/// A `public_parts` reply captured in a report file. `decode` checks the whole
-/// list once; `PartList.iterator` then re-reads it one bounded entry at a time.
 pub const PublicPartsReply = union(enum) {
     list: PartList,
     failure: ReadFailure,
 
-    /// What the caller asked for: the owner always, the manifest identity when it holds one.
     pub const Expected = struct { session: []const u8, owner: content_value.Owner, identity: ?content_value.Reference = null };
 
-    /// Validates that the head names the requested Session and owner (and identity, when
-    /// given), that ordinals run contiguously from 0, and that kinds and media are known.
     pub fn decode(io: std.Io, file: std.Io.File, reply: ReportReply, expected: Expected) !PublicPartsReply {
         const bytes = switch (reply) {
             .command => |command| return .{ .failure = try decodeReadFailure(command, false) },
@@ -763,7 +749,6 @@ pub const PartList = struct {
     value: content_value.Value.Parts,
     session: []const u8,
 
-    /// Restartable: each iterator reads the file from its start.
     pub fn iterator(self: *const PartList, out: *PartIterator) !void {
         out.list = self;
         out.read = 0;
@@ -787,8 +772,6 @@ pub const PartIterator = struct {
     }
 };
 
-/// One forward pass over a captured `public_parts` reply. Holds pointers into
-/// itself, so it is opened in place and never moved.
 const PartWalk = struct {
     file_reader: std.Io.File.Reader,
     input: [protocol.content_window_bytes]u8,
@@ -822,7 +805,6 @@ const PartWalk = struct {
 
     fn parse(self: *PartWalk, comptime T: type) !T {
         self.value_fixed.reset();
-        // innerParse, unlike parseFrom*, does not default the member-name bound.
         return std.json.innerParse(T, self.value_fixed.allocator(), &self.json, .{ .ignore_unknown_fields = false, .max_value_len = input_parts.max_name_bytes }) catch error.InvalidPartList;
     }
 
@@ -834,7 +816,6 @@ const PartWalk = struct {
         };
     }
 
-    /// Reads every head member up to and including `"parts":[`, which comes last.
     fn head(self: *PartWalk, session: []const u8) !content_value.Value.Parts {
         if ((self.json.next() catch return error.InvalidPartList) != .object_begin) return error.InvalidPartList;
         const Field = enum { version, type, session, value, parts };
@@ -858,7 +839,6 @@ const PartWalk = struct {
         }
     }
 
-    /// The next part, which must carry `ordinal`, or null at the end of the list.
     fn next(self: *PartWalk, ordinal: u32) !?content_value.Part {
         if ((self.json.peekNextTokenType() catch return error.InvalidPartList) == .array_end) return null;
         if (ordinal == input_parts.max_parts) return error.InvalidPartList;
@@ -1309,7 +1289,6 @@ fn AttentionRows(comptime tag: std.meta.Tag(Current.Attention)) type {
             while (try source.peekNextTokenType() != .array_end) {
                 const row = try std.json.innerParse(@FieldType(Current.Attention, @tagName(tag)), allocator, source, options);
                 inline for (comptime std.meta.fieldNames(@TypeOf(row))) |name| {
-                    // Only a resolved Action's result can be a parts value; call fields and rejections are model text.
                     const parts_allowed = tag == .resolved and comptime std.mem.eql(u8, name, "result");
                     if (@FieldType(@TypeOf(row), name) == Current.Reference and !parts_allowed and @field(row, name).value != .text) return error.InvalidObservation;
                 }
@@ -1359,7 +1338,6 @@ pub const SessionTraversal = struct {
     cursor: SessionListCursor,
     delta: protocol.ListDelta = .full,
     since: ?protocol.SinceToken = null,
-    /// The archive filter of the whole walk, set once when the walk starts and kept across its pages.
     archive: protocol.SessionArchiveFilter = .active,
 
     pub fn init(since: ?protocol.SinceToken) SessionTraversal {
@@ -1404,7 +1382,6 @@ pub const SessionListPage = struct {
                 archive_state: JsonEnum(protocol.SessionArchiveState),
                 pin_order: ?JsonString(20),
                 reference: JsonString(protocol.max_session_bytes),
-                // The Archived key. Live rows carry null; the overview does not read it until the Archived window client.
                 archive_seq: ?JsonString(20),
                 parent: ?JsonString(protocol.session_id_bytes),
                 creator: ?JsonString(protocol.session_id_bytes),
@@ -1521,7 +1498,6 @@ pub const SessionListPage = struct {
             for (result.rows[0..index]) |*previous| if (previous.reference.eql(row.reference.slice())) return error.InvalidSessionPage;
         }
         switch (result.delta) {
-            // A roster request never asks for a window, so a window reply is not this request's answer.
             .window => return error.InvalidSessionPage,
             .not_modified => {
                 const since = cursor.since orelse return error.InvalidSessionPage;
@@ -1581,9 +1557,7 @@ pub const SessionListPage = struct {
     }
 };
 
-/// One Archived window page (`delta` "window"): slim rows, newest archive first, with the page's edge keys.
 pub const ArchivedWindowPage = struct {
-    /// One slim row: the same decoder the wire shape is tested through (`ArchivedRowRead`).
     pub const Row = ArchivedRowRead;
 
     const Rows = JsonArray(ArchivedRowRead, session_list.max_window_rows);
@@ -1596,7 +1570,6 @@ pub const ArchivedWindowPage = struct {
     more_above: bool = false,
     more_below: bool = false,
 
-    /// Reads the reply to `window` and refuses anything the Host could not have answered for that cursor.
     pub fn read(io: std.Io, file: std.Io.File, bytes: u64, window: session_list.ArchivedWindow) !ArchivedWindowPage {
         if (bytes == 0 or bytes > protocol.session_list_reply.max_bytes) return error.InvalidSessionPage;
         const Wire = struct {
@@ -1643,8 +1616,6 @@ pub const ArchivedWindowPage = struct {
         if ((next.first != null) != (result.count != 0) or (next.last != null) != (result.count != 0)) return error.InvalidSessionPage;
         if (next.first) |first| if (try ActivityPage.id(first, false) != result.first.?) return error.InvalidSessionPage;
         if (next.last) |last| if (try ActivityPage.id(last, false) != result.last.?) return error.InvalidSessionPage;
-        // The page's side is fixed by the cursor: head has nothing above it, tail nothing below, and a keyed
-        // read keeps every row on its own side of the key.
         if (result.count > window.rows) return error.InvalidSessionPage;
         switch (window.cursor) {
             .head => if (result.more_above) return error.InvalidSessionPage,
@@ -1827,8 +1798,6 @@ pub const CommandObservation = struct {
         if (reply.status != 200) return error.ObservationFailed;
         if (reply.body.len > protocol.command_observation_reply.max_bytes) return error.ResponseTooLarge;
         const shapes = comptime command_spec.observationDecoderShapes(protocol).values;
-        // Session pin supplies the existing answer envelope without owning the
-        // unrelated input, queue or execution extensions of other mutations.
         const universe = comptime shapes ++ .{ protocol.error_reply, protocol.session_pin_reply.accepted };
         const JsonTypes = struct {
             pub fn Type(comptime T: type) type {
@@ -1959,7 +1928,6 @@ pub const CommandObservation = struct {
             switch (state) {
                 .queued => if (self.binding != null) return error.InvalidObservation,
                 .processing => if (self.binding == null) return error.InvalidObservation,
-                // A newer Message hides the decision while automatic denial is pending.
                 .waiting_for_permission => {},
                 .completed, .failed, .cancelled, .rejected => return error.InvalidObservation,
             }
@@ -2044,7 +2012,6 @@ const JsonFailureReport = struct {
     message_cut: bool,
 };
 
-/// The one reader of a `ContentValue` member.
 pub const JsonContentValue = struct {
     value: content_value.Value,
 
@@ -2053,7 +2020,6 @@ pub const JsonContentValue = struct {
         return .{ .value = try wire.contentValue(protocol.max_sqlite_content_bytes) };
     }
 
-    /// Model text (an answer, an outcome, a call field) is never parts.
     pub fn text(self: JsonContentValue) error{InvalidCharacter}!content_value.Reference {
         return switch (self.value) {
             .text => |reference| reference,
@@ -2069,8 +2035,6 @@ pub const JsonContentValue = struct {
     }
 };
 
-/// One slim Archived row as the window reply sends it (protocol.ArchivedRow.Fields): the first Message as
-/// the live row names it, and the raw prefix of an inline Text one.
 pub const ArchivedRowRead = struct {
     reference: JsonString(protocol.max_session_bytes),
     archive_seq: u64,
@@ -2123,7 +2087,6 @@ pub const JsonNamedPeer = struct {
     }
 };
 
-/// A Message's origin as Activity sends it: `{"person":{}}`, `{"peer":NamedPeer}`, `{"action":"ID"}` or `{"server_event":{}}`.
 pub const JsonOrigin = union(enum) {
     person: struct {},
     peer: JsonNamedPeer,
@@ -2232,8 +2195,6 @@ pub const JsonWorkState = struct {
     }
 };
 
-// The stdlib also accepts numeric enum tags. Host facts require named strings;
-// their closed vocabulary derives the token bound, with JsonString's lifetime.
 pub const JsonToolPresentation = struct {
     value: protocol.ToolPresentation,
 
@@ -2578,7 +2539,6 @@ test "an activity page's queued Messages are none or a span at its boundary" {
         .{ .queued = .{ .count = 2, .oldest_position = 31, .newest_admission = 9, .newest_position = 40, .newest_content = text }, .valid = true },
         .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = text }, .valid = true },
         .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = .{ .parts = .{ .identity = text.text, .owner = .{ .message = 9 } } } }, .valid = true },
-        // The newest Message's value is its own: another owner, or none while one waits, is refused.
         .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = .{ .parts = .{ .identity = text.text, .owner = .{ .message = 8 } } } }, .valid = false },
         .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40, .newest_content = .{ .parts = .{ .identity = text.text, .owner = .{ .action = 9 } } } }, .valid = false },
         .{ .queued = .{ .count = 1, .oldest_position = 40, .newest_admission = 9, .newest_position = 40 }, .valid = false },
@@ -2601,7 +2561,6 @@ test "an activity page's queued Messages are none or a span at its boundary" {
 
 test "an activity page's aggregates are read exactly when every kind is asked for, and are taken where its rows stop" {
     const Direction = @FieldType(protocol.ActivityFacts, "direction");
-    // The whole domain: direction x more x rows x kinds; each takes its own position, and every other answer is refused.
     for ([_]Direction{ .forward, .backward }) |direction| for ([_]bool{ false, true }) |more| for ([_]usize{ 0, 1 }) |rows| for ([_]bool{ true, false }) |full| {
         if (more and rows == 0) continue;
         const expected = activity_facts.Aggregates.position(40, direction == .forward, more, if (rows == 0) null else 7);
@@ -2714,7 +2673,6 @@ test "an activity Message's origin travels as one value and its row kind must ad
         var buffer: [activity_reply.max_page_bytes]u8 = undefined;
         var writer = std.Io.Writer.fixed(&buffer);
         try activity_reply.writePage(&writer, &facts);
-        // An applied User row speaks for any origin; an admission is a person's and a received row anyone else's.
         const allowed = kind == .user or (kind == .received) == (origin != .person);
         if (!allowed) {
             try std.testing.expectError(error.InvalidActivityPage, ActivityPage.parse(writer.buffered(), .{}));
@@ -2967,7 +2925,6 @@ pub fn checkCanonicalFailure(reply: CommandReply) !void {
             canonical,
 
             pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
-                // A plain []const u8 field also accepts JSON byte arrays.
                 if (try source.peekNextTokenType() != .string) return error.UnexpectedToken;
                 const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
                 defer if (token == .allocated_string) allocator.free(token.allocated_string);
@@ -2985,10 +2942,6 @@ pub fn checkCanonicalFailure(reply: CommandReply) !void {
         type: Field = .other,
         code: Field = .other,
     };
-    // Reserve nesting first, including malformed N-opening-delimiter prefixes.
-    // Names/fields decode one byte string at a time and free it before advancing.
-    // With stack growth excluded, FBA grows/shrinks that last allocation in
-    // place. Both byte arrays are bounded by stdlib's capacity growth formula.
     const capacity = comptime std.ArrayList(u8).growCapacity((protocol.max_response_bytes + 7) / 8) +
         std.ArrayList(u8).growCapacity(protocol.max_response_bytes);
     var storage: [capacity]u8 = undefined;
@@ -3539,7 +3492,6 @@ fn listValidationCase2() !void {
     try writer.writeAll("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[");
     const largest = std.math.maxInt(i64);
     var maximal: protocol.SessionRow = .{ .read_version = .{ .instance = @splat(0xab), .generation = std.math.maxInt(u64) }, .archive_state = .archiving, .provider = @import("connection.zig").Name.parse("codex").?, .tools = try .of(&.{"bash"}), .permission_mode = .bypass, .label = .{}, .created_at = largest, .state_change_at = largest, .subtree_state_change_at = largest, .descendant_count = largest, .descendant_needs_you_count = largest, .revision = largest, .end = largest };
-    // An archiving row carries its archive key; the largest one is the longest row.
     maximal.archive_seq = largest;
     maximal.creator = .{};
     try maximal.creator.?.set("zzzzzz");
@@ -3702,8 +3654,6 @@ fn observationFieldSample() !CommandObservation {
     return sample;
 }
 
-// These independently specified minimal fixtures exercise structural ownership
-// through the public parser, including required fields and foreign payloads.
 fn expectObservationFieldPresence(original: *const CommandObservation) !void {
     var original_bytes: [protocol.command_observation_reply.max_bytes]u8 = undefined;
     var original_writer = std.Io.Writer.fixed(&original_bytes);
@@ -3712,8 +3662,6 @@ fn expectObservationFieldPresence(original: *const CommandObservation) !void {
     var sample_bytes: [protocol.command_observation_reply.max_bytes]u8 = undefined;
     var sample_writer = std.Io.Writer.fixed(&sample_bytes);
     try sample.writeJson(&sample_writer);
-    // The sample carries both stop and archive payloads, whose renderer each
-    // emits completion. Only its independent field values are used below.
     const sample_facts = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, sample_writer.buffered(), .{ .duplicate_field_behavior = .use_last });
     defer sample_facts.deinit();
     inline for (comptime std.meta.fieldNames(CommandObservation)) |name| {
@@ -4631,7 +4579,6 @@ test "WIR-4 a public parts reply reads back as the Host writes it and refuses an
     try std.testing.expect(std.meta.eql(content_value.Owner{ .action = 9 }, reply.list.value.owner));
     const iterator = try std.testing.allocator.create(PartIterator);
     defer std.testing.allocator.destroy(iterator);
-    // The iterator restarts from the file each time.
     for (0..2) |_| {
         try reply.list.iterator(iterator);
         const text = (try iterator.next()).?;
@@ -4647,7 +4594,6 @@ test "WIR-4 a public parts reply reads back as the Host writes it and refuses an
         try std.testing.expect(jpeg.ordinal == 2 and jpeg.kind.image.media.format == .jpeg and jpeg.kind.image.name == null);
         try std.testing.expectEqual(@as(?content_value.Part, null), try iterator.next());
     }
-    // A Host refusal decodes as a read failure, not a list.
     const refusal = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"parts_unavailable\",\"code\":\"ContentIsText\"}";
     const failure = (try PublicPartsReply.decode(io, file, .{ .command = .{ .status = 409, .body = refusal } }, expected)).failure;
     try std.testing.expectEqualStrings("ContentIsText", failure.diagnostic.code.slice());
@@ -4687,20 +4633,17 @@ test "WIR-4 a public parts reply reads back as the Host writes it and refuses an
             return error.TestUnexpectedResult;
         } else |err| try std.testing.expectEqual(error.InvalidPartList, err);
     }
-    // An empty list, a short byte count and trailing bytes past the count.
     const empty = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"public_parts\",\"session\":\"k7m2qx\",\"value\":{\"type\":\"parts\",\"bytes\":\"120\",\"sha256\":\"" ++ a ++ "\",\"owner\":{\"action\":\"9\"}},\"parts\":[]}";
     try file.writePositionalAll(io, empty, 0);
     try std.testing.expectError(error.InvalidPartList, PublicPartsReply.decode(io, file, .{ .report = .{ .bytes = empty.len } }, expected));
     try file.writePositionalAll(io, wire ++ "x", 0);
     try std.testing.expectError(error.InvalidPartList, PublicPartsReply.decode(io, file, .{ .report = .{ .bytes = wire.len - 1 } }, expected));
     try std.testing.expectError(error.InvalidPartList, PublicPartsReply.decode(io, file, .{ .report = .{ .bytes = wire.len + 1 } }, expected));
-    // The requested identity binds the manifest.
     identity.length = 119;
     try file.writePositionalAll(io, wire, 0);
     try std.testing.expectError(error.InvalidPartList, PublicPartsReply.decode(io, file, .{ .report = .{ .bytes = wire.len } }, .{ .session = "k7m2qx", .owner = .{ .action = 9 }, .identity = identity }));
 }
 
-/// One Archived window reply for `count` rows whose archive keys run down from `top`, as a Host would write it.
 fn archivedWindowWire(out: *std.Io.Writer.Allocating, top: u64, count: usize, more_above: bool, more_below: bool) ![]const u8 {
     try out.writer.writeAll("{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_list\",\"sessions\":[");
     for (0..count) |index| {
@@ -4723,7 +4666,6 @@ test "Archived window reply: a page is accepted only within the rows asked for a
     defer file.close(io);
     const Case = struct { window: session_list.ArchivedWindow, count: usize, more_above: bool, more_below: bool, accepted: bool };
     const cases = [_]Case{
-        // The page size is the request's: exactly `rows` is read, one more is refused, at the small, the typical and the largest size.
         .{ .window = .{ .cursor = .head, .rows = 1 }, .count = 1, .more_above = false, .more_below = true, .accepted = true },
         .{ .window = .{ .cursor = .head, .rows = 1 }, .count = 2, .more_above = false, .more_below = true, .accepted = false },
         .{ .window = .{ .cursor = .head, .rows = 12 }, .count = 12, .more_above = false, .more_below = true, .accepted = true },
@@ -4731,7 +4673,6 @@ test "Archived window reply: a page is accepted only within the rows asked for a
         .{ .window = .{ .cursor = .head, .rows = 12 }, .count = 40, .more_above = false, .more_below = true, .accepted = false },
         .{ .window = .{ .cursor = .head, .rows = 40 }, .count = 40, .more_above = false, .more_below = true, .accepted = true },
         .{ .window = .{ .cursor = .head, .rows = 12 }, .count = 0, .more_above = false, .more_below = false, .accepted = true },
-        // The cursor fixes the side: head has nothing above, tail nothing below, a keyed read stays on its side of the key.
         .{ .window = .{ .cursor = .head, .rows = 12 }, .count = 3, .more_above = true, .more_below = false, .accepted = false },
         .{ .window = .{ .cursor = .tail, .rows = 12 }, .count = 3, .more_above = true, .more_below = true, .accepted = false },
         .{ .window = .{ .cursor = .tail, .rows = 12 }, .count = 3, .more_above = true, .more_below = false, .accepted = true },
@@ -4810,7 +4751,6 @@ test "CM-68 host info carries each connection's latest usage to the client's fac
     try std.testing.expectEqual(@as(?u64, 1796350153), reported[0].usage.?.primary.?.reset_at);
     try std.testing.expectEqual(@as(?u64, null), reported[0].usage.?.secondary.?.reset_at);
     try std.testing.expectEqual(@as(u64, 300), reported[0].usage.?.secondary.?.minutes);
-    // A connection nothing was read from reports no usage, and a Host keeping no readings reports none for any.
     try std.testing.expectEqual(@as(?protocol.UsageReading, null), reported[1].usage);
     var none = info;
     none.usage = &.{};

@@ -1107,11 +1107,9 @@ def fatal_reporting_cases(state):
         session = human.admit(home, "session", "configure", "--store", store,
             "--workspace", root, "--connection", "codex", "--model", "gpt-6-sol")["admission"]["answer"]["session"]
         missing_session = "000000" if session != "000000" else "000001"
-        # Each diagnostic keeps its own exit whether stderr is open, stopped or disconnected.
         exits = {b"[preference_provider_invalid]": 2, b"[selection_provider_unsupported]": 6}
         diagnostics = [
             (["session", "resume", "--store", str(store), missing_session], b"[internal_unexpected]"),
-            # A connection is a name, not a closed choice: an unknown one is refused as an invalid saved default.
             (["defaults", "configure", "--connection", "unsupported"], b"[preference_provider_invalid]"),
             (["--store", str(store), "--connection", "unsupported", "--model", "gpt-6-sol"], b"[selection_provider_unsupported]"),
         ]

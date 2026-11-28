@@ -1,5 +1,3 @@
-//! Tests for `field-leak` (deep-modules U14): one fixture per case, expected values written by hand.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Diagnostic = @import("Diagnostic.zig");
@@ -218,7 +216,6 @@ test "the report of a field two modules write, with its arms and the fields it k
 
 const inner_text = "pub const Inner = struct {\n    n: u8,\n    pub fn peek(self: *const Inner) u8 {\n        return self.n;\n    }\n    pub fn value(self: Inner) u8 {\n        return self.n;\n    }\n    pub fn bump(self: *Inner) void {\n        self.n += 1;\n    }\n};\npub const Outer = struct {\n    inner: Inner,\n};\npub const Q = struct {\n    inner: Inner,\n    maybe: ?Inner,\n    ptr: *Inner,\n    outer: Outer,\n    head: u8,\n    pub fn full(self: *Q) u8 {\n        self.head += 1;\n        return self.head;\n    }\n};\n";
 
-/// How each receiver path reaches a method of Inner, and which field of Q the call is a use of.
 const Path = struct { text: []const u8, field: []const u8 };
 const paths = [_]Path{
     .{ .text = "x.inner", .field = "q.Q.inner" },

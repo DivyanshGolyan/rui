@@ -1,5 +1,3 @@
-//! The deep-modules test root: one test binary runs every unit's tests.
-
 test {
     _ = @import("Allow.zig");
     _ = @import("Bodies.zig");

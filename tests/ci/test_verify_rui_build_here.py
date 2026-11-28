@@ -232,7 +232,6 @@ class BuildHereTests(unittest.TestCase):
                     self.assertTrue((tmp / 'cache/builds' / identifier / 'manifest.json').is_file())
             self.assertEqual(json.loads(pinned.stdout)['sha'], sha)
 
-            # Existing manifests make path acceptance observable, including traversal.
             outside = tmp / 'outside'
             outside.mkdir()
             (outside / 'manifest.json').write_text(json.dumps({'sha': 'outside'}))

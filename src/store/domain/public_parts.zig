@@ -1,5 +1,3 @@
-//! Session-scoped reads of the parts of one Message or Action Resolution.
-//! Owns the owner-resolution rule; the list certifies, part opens are indexed.
 const std = @import("std");
 const Bounded = @import("../../bounded.zig").Bounded;
 const session_id = @import("../../session_id.zig");
@@ -15,8 +13,6 @@ const Mapped = @import("../../os/pages.zig").Mapped;
 
 pub const Progress = union(enum) {
     pending,
-    /// Manifest digest, decoding, count trailer, contiguous index and every part identity are certified.
-    /// Emitted once, before the first part.
     certified: content_value.Value.Parts,
     part: content_value.Part,
     done,
@@ -44,7 +40,6 @@ comptime {
     if (@sizeOf(Reader) > 512 or @sizeOf(Progress) > 512) @compileError("public part traversal must keep Host stack storage bounded");
 }
 
-/// One bounded effect per call; Store.readPublicParts runs one call per queue entry.
 pub fn step(a: anytype, reader: *Reader) !Progress {
     switch (reader.phase) {
         .resolve => {
@@ -70,9 +65,6 @@ pub fn step(a: anytype, reader: *Reader) !Progress {
     }
 }
 
-/// O(1): owner, then its value, then `content_part(content_id, ordinal)`, then the part row.
-/// The list certifies manifest-to-index agreement; whole reads of the returned
-/// location authenticate the part's bytes against that part's own identity.
 pub fn openPart(a: anytype, session: []const u8, owner: content_value.Owner, ordinal: u32, start: u64) !content.ContentLocation {
     const value = try resolve(a, session, owner);
     var selected: part_row.Result = null;
@@ -84,9 +76,6 @@ pub fn openPart(a: anytype, session: []const u8, owner: content_value.Owner, ord
     return .{ .store = a.store, .content_id = @intCast(row.part_content_id.get()), .reference = .{ .length = row.byte_length, .digest = row.digest } };
 }
 
-/// The one owner rule, shared by `step` and `openPart`; Session scoping lives only here.
-/// A Message belongs to its receiving and its sending Session; an Action to its own
-/// Session through its saved public Resolution. Only a parts value has parts.
 fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content.Value {
     if (owner.id() == 0 or owner.id() > std.math.maxInt(i64)) return error.ContentNotFound;
     const value = switch (owner) {

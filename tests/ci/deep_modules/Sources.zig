@@ -1,8 +1,3 @@
-//! The production file set and the module tree (deep-modules U3). `load` reads
-//! the files that a root reaches through Imports.targets and builds one node per
-//! file and per directory; a directory's own file (`D.zig` beside `D/`, or
-//! `D/D.zig` inside it) is that directory's node.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -27,7 +22,6 @@ pub const LoadError = Imports.Error || error{ Unreadable, ParseError, AmbiguousO
 
 pub const stem = Imports.stem;
 
-/// A literal `@import` outside test declarations, and the file it names.
 pub const Import = struct { literal: []const u8, target: FileId };
 
 pub const File = struct {
@@ -35,12 +29,9 @@ pub const File = struct {
     ast: Ast,
     node: NodeId,
     imports: []const Import,
-    /// The byte offset at which each line starts, the first at 0.
     line_starts: []const u32,
 };
 
-/// `path` is the display path: relative to the root's directory, without `.zig`.
-/// The root node (index 0) has the empty display path.
 pub const Node = struct { name: []const u8, path: []const u8, parent: ?NodeId, own_file: ?FileId };
 
 const Parsed = struct { ast: Ast, imports: []const Imports.Import };
@@ -53,8 +44,6 @@ pub fn display(self: *const Sources, node: NodeId) []const u8 {
     return self.nodes[@backingInt(node)].path;
 }
 
-/// The file that `@import(literal)` names in `file`, or null when that import is
-/// external, sits in a test declaration, or was never read.
 pub fn importTarget(self: *const Sources, file: FileId, literal: []const u8) ?FileId {
     for (self.files[@backingInt(file)].imports) |import| {
         if (std.mem.eql(u8, import.literal, literal)) return import.target;
@@ -66,7 +55,6 @@ pub fn parent(self: *const Sources, node: NodeId) ?NodeId {
     return self.nodes[@backingInt(node)].parent;
 }
 
-/// True when `ancestor` is `node` or one of its ancestors.
 pub fn isWithin(self: *const Sources, node: NodeId, ancestor: NodeId) bool {
     var current: ?NodeId = node;
     while (current) |id| : (current = self.parent(id)) {
@@ -75,8 +63,6 @@ pub fn isWithin(self: *const Sources, node: NodeId, ancestor: NodeId) bool {
     return false;
 }
 
-/// The lowest common ancestor, with the child of it on the way to `a` and the
-/// child on the way to `b`. Null when one node contains the other.
 pub fn commonParent(self: *const Sources, a: NodeId, b: NodeId) ?Common {
     if (self.isWithin(a, b) or self.isWithin(b, a)) return null;
     var b_child = b;
@@ -92,7 +78,6 @@ pub fn commonParent(self: *const Sources, a: NodeId, b: NodeId) ?Common {
     return null;
 }
 
-/// The 1-based line and column of `token` in `file`; the column counts bytes.
 pub fn locate(self: *const Sources, file: FileId, token: Ast.TokenIndex) Location {
     const found = &self.files[@backingInt(file)];
     const offset = found.ast.tokenStart(token);
@@ -118,7 +103,6 @@ fn lessPath(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.lessThan(u8, a, b);
 }
 
-/// Builds the tree nodes, creating directory nodes on demand.
 const Builder = struct {
     arena: Allocator,
     root_dir: []const u8,
@@ -154,8 +138,6 @@ const Builder = struct {
     }
 };
 
-/// Reads `root` and every file it reaches, and builds the module tree.
-/// `failure` says which file failed when the error is not `OutOfMemory`.
 pub fn load(arena: Allocator, reader: Reader, root: []const u8, modules: []const NamedModule, failure: *Failure) LoadError!Sources {
     var parsed: std.StringHashMapUnmanaged(Parsed) = .empty;
     var pending: std.ArrayList([]const u8) = .empty;
@@ -188,7 +170,6 @@ pub fn load(arena: Allocator, reader: Reader, root: []const u8, modules: []const
         while (dir_path.len > 0) : (dir_path = Imports.dirName(dir_path)) try dirs.put(arena, dir_path, {});
     }
 
-    // A file owns a directory when it is `D.zig` beside `D` or `D/D.zig` inside it.
     var owners: std.StringHashMapUnmanaged(FileId) = .empty;
     const owned_dirs = try arena.alloc(?[]const u8, paths.len);
     for (paths, owned_dirs, 0..) |path, *owned_dir, i| {
@@ -229,7 +210,6 @@ pub fn load(arena: Allocator, reader: Reader, root: []const u8, modules: []const
     return .{ .root = root, .files = files, .nodes = try builder.nodes.toOwnedSlice(arena) };
 }
 
-/// The byte offset at which each line of `source` starts.
 fn lineStarts(arena: Allocator, source: []const u8) Allocator.Error![]const u32 {
     var starts: std.ArrayList(u32) = .empty;
     try starts.append(arena, 0);

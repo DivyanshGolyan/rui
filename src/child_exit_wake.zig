@@ -1,8 +1,3 @@
-//! Owns the Host's SIGCHLD disposition. A child's exit wakes the execution
-//! loop at once, so Bash retirement starts when the command ends rather than
-//! at the loop's next 25 ms timeout (#2085). The handler never reaps: the
-//! disposition is a handler, not SIG_IGN, so exited children stay waitable
-//! and Bash still observes its leader without reaping it.
 const std = @import("std");
 
 pub const Wake = struct {
@@ -33,13 +28,10 @@ pub fn restore() void {
     std.posix.sigaction(.CHLD, &action, null);
 }
 
-/// `target` must stay valid until `detach` returns.
 pub fn attach(target: *const Wake) void {
     wake.store(target, .seq_cst);
 }
 
-/// Clears `target` if it is still the attached wake, then returns once no
-/// handler can still be using it. A later attach keeps its own wake.
 pub fn detach(target: *const Wake) void {
     _ = wake.cmpxchgStrong(target, null, .seq_cst, .seq_cst);
     while (writing.load(.seq_cst) != 0) std.atomic.spinLoopHint();

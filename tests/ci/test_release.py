@@ -21,12 +21,6 @@ POLICY = release.download_policy((ROOT / "src/download_policy.zig").read_text())
 
 
 def installer_exit_witnesses(retry_codes):
-    """One curl exit code per distinct installer path, instead of all 256.
-
-    Every code outside the retry set takes the same path (exit with that code),
-    so each retry code, its neighbours (which catch an off-by-one pattern) and
-    the range ends stand for their classes. Each run spawns a shell (~12 ms).
-    """
     witnesses = {0, 1, 255, *retry_codes}
     witnesses.update(code + step for code in retry_codes for step in (-1, 1))
     return sorted(code for code in witnesses if 0 <= code <= 255)
@@ -324,7 +318,6 @@ class CommandTest(unittest.TestCase):
 
 class InstallerTemplateTest(unittest.TestCase):
     def test_installer_policy_follows_the_pinned_source(self):
-        """SH-44: Both adapters follow the pinned release download policy."""
         source = (ROOT / "src/download_policy.zig").read_text()
         policy = release.download_policy(source)
         self.assertEqual((policy.connect_seconds, policy.download_seconds, policy.retry_codes), (10, 300, (6, 28)))
@@ -496,12 +489,10 @@ exit "$TEST_CODE"
             self.assertNotIn("--publish-install", output.read_text())
 
     def test_publication_pastes_the_promotion_table_without_measuring(self):
-        """CI-95: Release pastes the qualification tier's one measurement and never measures again."""
         publication = (ROOT / ".github/workflows/release.yml").read_text().split("  publish:", 1)[1]
         for measuring in ("host_memory.py", "pip install", "Measure the released", "memory_fetch", "rui-linux-x86_64"):
             with self.subTest(measuring=measuring):
                 self.assertNotIn(measuring, publication)
-        # The rui-host-memory artifact arrives with the archives' own download, and its absence keeps the fallback.
         self.assertIn("--pattern 'rui-*'", publication)
         self.assertIn("-path '*/rui-host-memory/host-memory.md'", publication)
         self.assertIn('printf \'### Host memory\\n\\nNot measured:', publication)

@@ -4,7 +4,6 @@ pub const BuiltInTool = enum { bash, find_tools, message_agent, read_image, read
 
 pub const Selection = std.enums.EnumSet(BuiltInTool);
 
-/// How a built-in tool is spelled to a person. Only `web_search` reads as two words.
 pub fn shown(tool: BuiltInTool) []const u8 {
     return switch (tool) {
         .web_search => "web search",
@@ -12,7 +11,6 @@ pub fn shown(tool: BuiltInTool) []const u8 {
     };
 }
 
-/// `shown` for a tool name that may belong to an MCP server, which is left as it is.
 pub fn shownName(name: []const u8) []const u8 {
     const tool = std.meta.stringToEnum(BuiltInTool, name) orelse return name;
     return shown(tool);

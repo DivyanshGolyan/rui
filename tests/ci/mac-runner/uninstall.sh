@@ -1,5 +1,4 @@
 #!/bin/bash
-# Run as the administrator whose gh login owns this repository.
 set -euo pipefail
 umask 077
 REPOSITORY=DivyanshGolyan/rui
@@ -76,7 +75,6 @@ root_uninstall() {
         || fail 'The runner home must remain a root-owned directory; repair installation before removal.'
     home_mode=$(/usr/bin/stat -f '%Lp' "$RUNNER_HOME")
     (( (8#$home_mode & 022) == 0 )) || fail 'The runner home is writable by other users; repair installation before removal.'
-    # Decide against this invocation's fresh API snapshot before releasing state.
     action=$(removal_decision "$stage")
     case $action in
         repair) fail 'Preserving runner account and home. Resolve the identity error above; repair missing local configuration with install.sh, then retry uninstall.sh.' ;;
@@ -91,8 +89,6 @@ root_uninstall() {
     fi
     /bin/rm -f "$PLIST"
     if [[ $action == deregister ]]; then
-        # A finishing job may have changed local files while bootout was running.
-        # Reuse the same policy before SDK removal, which can silently skip them.
         action=$(removal_decision "$stage")
         [[ $action == deregister ]] || fail 'Runner state changed while stopping; preserving account and home for repair.'
         [[ -d $RUNNER_HOME/.rui-runner-hooks && ! -L $RUNNER_HOME/.rui-runner-hooks \
@@ -109,11 +105,9 @@ root_uninstall() {
         /bin/rm -f "$RUNNER_HOME/.rui-runner-hooks/removal-token"
         trap - EXIT
     fi
-    # No receipt bypasses a later API read: keep the identity until cleanup ends.
     if /usr/bin/dscl . -read /Users/ruici >/dev/null 2>&1; then
         /usr/bin/dscl . -delete /Users/ruici
     fi
-    # Keep the identity if deleting any child fails; a retry can confirm absence again.
     shopt -s dotglob nullglob
     for child in "$RUNNER_HOME"/*; do
         [[ $child == "$REGISTRATION" ]] && continue

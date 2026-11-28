@@ -336,9 +336,6 @@ pub fn logout(io: std.Io, browser_path: ?[]const u8, device_code_path: ?[]const 
     };
 }
 
-/// How one connection's sign-in ended: the record names its own way in (a browser sign-in
-/// carries the app registration it was issued to, a device-code one has none), read under the
-/// same lock that ends it, so the decision to revoke or only sign out cannot go stale.
 pub const Ended = union(enum) { browser: Browser, device_code: DeviceCode };
 
 pub fn logoutRecord(io: std.Io, path: []const u8, issuer: Issuer) Ended {
@@ -433,7 +430,6 @@ test "a connection's record says by itself whether its logout revokes a browser 
     const body = "fedramp=0\nid_token=" ++ policy.fixture_id_token ++ "\naccess_token=" ++ policy.fixture_access_token ++
         "\nrefresh_token=synthetic-refresh\nexpires_at=4102444800\nrefreshed_at=100\nstate=ready\n";
     const issuer: Issuer = .{ .fixture = "http://127.0.0.1:9" };
-    // No record, an unreadable one, a device-code one and a browser one (it names its app registration).
     try std.testing.expectEqual(Ended{ .device_code = .absent }, logoutRecord(io, path, issuer));
     try tmp.dir.writeFile(io, .{ .sub_path = "private/work.json", .data = "not a credential\n", .flags = .{ .permissions = .fromMode(0o600) } });
     try std.testing.expectEqual(Ended{ .device_code = .failed }, logoutRecord(io, path, issuer));
@@ -461,11 +457,11 @@ test "logout ends the device-code sign-in in each state it can be in, beside a b
         "\nfedramp=0\nid_token=\naccess_token=\nrefresh_token=\nexpires_at=0\nrefreshed_at=100\nstate=signed_out\n";
     const unreadable = "not a credential\n";
     for ([_]struct { ?[]const u8, DeviceCode }{
-        .{ null, .absent }, // missing: no file
-        .{ signed_out, .absent }, // missing: already signed out
-        .{ ready ++ "ready\n", .removed }, // configured, and renewal_due by the clock alone
-        .{ ready ++ "refresh_pending\n", .removed }, // refresh_required
-        .{ unreadable, .failed }, // credential_error
+        .{ null, .absent },
+        .{ signed_out, .absent },
+        .{ ready ++ "ready\n", .removed },
+        .{ ready ++ "refresh_pending\n", .removed },
+        .{ unreadable, .failed },
     }) |case| {
         for ([_]struct { ?[]const u8, Browser }{ .{ null, .absent }, .{ unreadable, .failed } }) |browser| {
             tmp.dir.deleteFile(io, "private/codex.json") catch {};

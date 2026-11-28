@@ -1,5 +1,3 @@
-//! Test-only control channel. The caller owns the controller and joins this
-//! adapter before deinitializing it. The adapter takes ownership of the fd.
 const std = @import("std");
 const socket = @import("os").socket;
 const pause = @import("pause.zig");
@@ -67,8 +65,6 @@ pub const Adapter = struct {
         self.start_mutex.lockUncancelable(self.io);
         defer self.start_mutex.unlock(self.io);
         while (!self.started and !self.closed) self.start_changed.waitUncancelable(self.io, &self.start_mutex);
-        // A peer may start and then close before this thread wakes; start
-        // happened, so the close is the session's later EOF, not a refusal.
         if (!self.started) return error.Closed;
     }
     pub fn stop(self: *Adapter) void {

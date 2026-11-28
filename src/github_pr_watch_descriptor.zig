@@ -20,7 +20,6 @@ pub fn validLogin(s: []const u8) bool {
     return true;
 }
 
-/// Strict JSON shape: unknown, duplicate and non-string fields are rejected.
 pub fn parse(allocator: std.mem.Allocator, bytes: []const u8) !Arguments {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, bytes, .{}) catch return error.InvalidArguments;
     defer parsed.deinit();

@@ -14,8 +14,6 @@ pub const tools = blk: {
     break :blk names;
 };
 
-/// A fresh Session allows and loads every built-in tool (Divyansh, 2026-11-23); only a model
-/// known not to take images, or a Host that can't read them, leaves out `read_image`.
 pub fn creationTools(accepts_images: bool, can_read_images: bool) []const u8 {
     return if (accepts_images and can_read_images) tools else comptime withoutImages(tools);
 }
@@ -47,7 +45,6 @@ pub const provider_compaction_triggers = [_]struct { provider: []const u8, token
     .{ .provider = "chatgpt", .tokens = 244800 },
 };
 
-/// Input size above which the provider charges a higher rate; the default compaction trigger stays under it.
 pub const price_steps = [_]struct { model: []const u8, tokens: u64 }{
     .{ .model = "gpt-6.1-sol", .tokens = 272000 },
     .{ .model = "gpt-6.1-terra", .tokens = 272000 },
@@ -56,7 +53,6 @@ pub const price_steps = [_]struct { model: []const u8, tokens: u64 }{
 
 pub const unlisted_context_window: u64 = 128000;
 
-/// The output limit a model the catalog does not state gets: Messages requires one.
 pub const unlisted_output_limit: u32 = 32000;
 
 pub const output_reservation: u64 = 0;

@@ -90,7 +90,6 @@ func TestFixtureSessionBindingsRequireExactCanonicalPopulation(t *testing.T) {
 }
 
 func TestCI81CapacityHistoryOracle(t *testing.T) {
-	// CI-81
 	valid := []byte(testRequestEnvelope("k7m2qx") + `"input":[{"role":"user","content":[{"type":"input_text","text":"capacity-2-round-1-0"}]},{"type":"message","id":"capacity-response-capacity-2-round-1-0-message","role":"assistant","content":[{"type":"output_text","text":"capacity answer capacity-2-round-1-0","annotations":[]}]},{"role":"user","content":[{"type":"input_text","text":"capacity-2-round-2-0"}]}]}`)
 	if !requestHistoryValid(valid, "capacity-2-round-2-0", "/workspace", "k7m2qx") {
 		t.Fatal("valid asymmetric stream-zero history was rejected")

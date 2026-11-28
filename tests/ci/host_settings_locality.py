@@ -294,11 +294,6 @@ def scan(source, relative="src/cli.zig", derived=None):
 
 
 def host_child_violations(root=ROOT):
-    """Only spawn composes Host-child argv, including array and slot forms.
-
-    Syntax readers compare strings; they don't assign a serve slot or construct
-    the adjacent command pair. A source gate (not a whole-program alias proof).
-    """
     found = []
     for path in sorted((root / "src").rglob("*.zig")):
         tokens = production(lex(path.read_text()))
@@ -307,8 +302,6 @@ def host_child_violations(root=ROOT):
         for i, name in enumerate(names[:-2]):
             if name != "fn" or names[i + 2] != "(":
                 continue
-            # Function bodies follow parameter/result syntax; no declaration in
-            # this gate's domain has a struct-literal result type.
             brace = next((j for j in range(i + 3, len(names)) if names[j] in ("{", ";")), None)
             if brace is not None and names[brace] == "{":
                 functions.append((brace, close_brace(tokens, brace), names[i + 1]))
@@ -325,9 +318,6 @@ def host_child_violations(root=ROOT):
     return found
 
 
-# Process environment is not a second Host configuration surface.  Dynamic
-# settings-selected secret resolution and retired-name refusal are intake, not
-# post-intake reads. The launch gates are test synchronization, not settings.
 HOST_ENV_ALLOW = frozenset("HOME TMPDIR PATH HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY http_proxy https_proxy all_proxy no_proxy SSL_CERT_FILE SSL_CERT_DIR CURL_CA_BUNDLE".split())
 HOST_LAUNCH_TEST_GATES = frozenset(("RUI_TEST_HOST_AFTER_FREEZE_GATE", "RUI_TEST_HOST_STORE_LOCKED_GATE"))
 
@@ -335,7 +325,6 @@ HOST_LAUNCH_TEST_GATES = frozenset(("RUI_TEST_HOST_AFTER_FREEZE_GATE", "RUI_TEST
 def host_environment_violations(root=ROOT):
     src = root / "src"
     paths = set(src.glob("server*.zig")) | set(src.glob("provider*.zig")) | {src / "host_start.zig"}
-    # provider_login is the client-side interactive login owner, not a Host adapter.
     paths.discard(src / "provider_login.zig")
     found = []
     for path in sorted(paths):
@@ -350,7 +339,6 @@ def host_environment_violations(root=ROOT):
             if token.text != "getenv" and not any(re.search(r"(?:^env$|environ)", x, re.I) for x in receiver):
                 continue
             owner = next((names[j + 1] for j in range(i - 1, -1, -1) if names[j] == "fn" and names[j + 2:j + 3] == ["("]), None)
-            # keyBytes is the one loader of a key named by the settings document (provider or connection).
             if path.name == "host_start.zig" and owner == "keyBytes":
                 continue
             value = unquote(names[i + 2]) if i + 2 < len(names) else None
@@ -362,8 +350,6 @@ def host_environment_violations(root=ROOT):
 
 
 
-# A credential location is owned once. Imports permit callers to use an alias,
-# while literal checks also cover intake and client files, not only Host adapters.
 CREDENTIAL_LOCATION_CALLERS = frozenset(("host_start.zig", "cli.zig", "provider_login.zig", "HostLifecycle.zig"))
 CREDENTIAL_VARIABLE = re.compile(r"RUI_[A-Z0-9_]+_(?:CREDENTIAL|KEY)_FILE\Z")
 

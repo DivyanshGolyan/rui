@@ -107,7 +107,6 @@ pub const Store = struct {
     release_bulk_memory: bool = false,
     testing_content_work: if (@import("builtin").is_test) TestingContentWork else void = if (@import("builtin").is_test) .{} else {},
 
-    /// The served connection set the Host opened this Store with.
     pub fn servedSet(self: *Store) *provider_route.Served {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).served;
     }
@@ -116,7 +115,6 @@ pub const Store = struct {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).model_timings;
     }
 
-    /// The Access passes this Store ran, in test builds.
     pub fn testingAccessPasses(self: *const Store) *u64 {
         return &@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).testing_access_passes;
     }
@@ -303,10 +301,6 @@ pub const Store = struct {
         return &owned.tools;
     }
 
-    /// Replaces the Host tool set. The caller keeps `offered` alive until a later
-    /// `saveHostToolSet` returns; readers of `hostTools()` read it only inside Store access.
-    /// The pair `hostTools()` reports is swapped inside the queued write that commits
-    /// the final `host_tool_set` row, so a queued reader sees the old pair or the new one.
     pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
         if (!offered.valid()) return error.InvalidHostToolSet;
         for (std.enums.values(tool_record.Tool)) |tool| {
@@ -413,8 +407,6 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, tool_set_domain.hostToolRecordsOf(&access, set, ordinal, rows));
     }
 
-    /// Test seam: the digests the offer and the saved selection rebuild from set `set`'s rows, read in one
-    /// Store entry so both see the same rows.
     pub fn readToolDigestsForTesting(self: *Store, set: u64, names: *const command_input.ToolsField, offer: *tool_offer_domain.Freeze, selection: *tool_set_domain.SavedSelection) !void {
         selection.names = names;
         return self.queue().run(readToolDigestsForTestingHeld, .{ self, set, offer, selection });
@@ -469,14 +461,11 @@ pub const Store = struct {
         return @ptrCast(self.scratch(.settlement));
     }
 
-    /// The arena one transaction's app declaration parses into. Store entries are serialized, so each entry
-    /// resets it before it starts.
     pub fn declarationArena(self: *Store) std.mem.Allocator {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return owned.declarations.allocator();
     }
 
-    /// Empties the arena; a transition calls it once, in its first step, so its rounds share one declaration.
     pub fn resetDeclarations(self: *Store) void {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         owned.declarations = .init(&owned.declaration_bytes);
@@ -496,15 +485,11 @@ pub const Store = struct {
         return &owned.commit_wake;
     }
 
-    /// The Host's intake subscribes here (see `commitSubscriber`).
     pub fn commitSubscriber(self: *Store) *std.atomic.Value(?*const CommitSubscriber) {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.commit_subscriber;
     }
 
-    /// Readers outside the Store queue (intake) hold the change ring's lock only while
-    /// they copy or read the ring's counters. Every record holds it for its one write,
-    /// so a reader sees whole entries.
     pub fn lockChanges(self: *Store) void {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         owned.changes_lock.lockUncancelable(self.io);
@@ -515,8 +500,6 @@ pub const Store = struct {
         owned.changes_lock.unlock(self.io);
     }
 
-    /// Records a commit into the change ring, then wakes the execution waiter and
-    /// the commit subscriber, in that order.
     fn recordCommit(self: *Store, generation: u64, touched: *const change_ring.Touched) void {
         self.lockChanges();
         self.changes.record(generation, touched);
@@ -525,10 +508,6 @@ pub const Store = struct {
         if (self.commitSubscriber().load(.acquire)) |subscriber| subscriber.notify(subscriber.context);
     }
 
-    /// Makes every commit so far durable. Commits on the execution loop leave the
-    /// SQLite WAL unsynced; the Store settles before a launch handoff and before
-    /// any other thread hears an answer, so nothing outside the loop observes a
-    /// commit an OS crash could still lose ([Store durability](docs/contracts/store.md#store-durability)).
     pub fn settle(self: *Store) error{StoreFenced}!void {
         self.engine.settle(&@as(*OutOfLine, @fieldParentPtr("ring", self.changes)).synced_version) catch |err| {
             stderr.print("rui: Store sync failed: {s}\n", .{@errorName(err)});
@@ -648,7 +627,6 @@ pub const Store = struct {
         call: *const fn (context: *anyopaque, session: []const u8) void,
     };
 
-    /// The optional receipt is owned by the caller and must outlive the reply.
     pub fn configureWithCreationCommittedInto(self: *Store, command: *const content_custody.ConfigureCommand, preset: ?*const configuration_domain.PresetDecision, initial_skills: ?*const skills_domain.Initial, reload_capture: ?*const skills_domain.Capture, allocator: std.mem.Allocator, committed: ?CreationCommitted, receipt: ?*command_reply.CreationConfiguration, faults: Faults) error{OutOfMemory}!ConfigureReply {
         return self.queue().write(configureHeld, .{ self, command, preset, initial_skills, reload_capture, allocator, committed, receipt, faults });
     }
@@ -692,8 +670,6 @@ pub const Store = struct {
                 else => reply = .infrastructure_failure,
             }
         };
-        // A fresh refusal's detail comes from the lane round (Configure.committed). A replayed refusal reaches no lane
-        // round, so its detail is read from the Host set alone.
         if (reply == .rejected and reply.rejected.replayed)
             reply.rejected.message = configuration_domain.missingToolMessage(self.hostTools().host_tool_set, reply.rejected.code, &command.configuration.tools);
         return reply;
@@ -727,7 +703,6 @@ pub const Store = struct {
         return self.submitMessageCapturedSkillsInto(command, committed, initial_skills, captured_skill, null, faults);
     }
 
-    /// The optional receipt is owned by the caller and must outlive the reply.
     pub fn submitMessageCapturedSkillsInto(self: *Store, command: *const content_custody.MessageCommand, committed: ?MessageCommitted, initial_skills: ?*const skills_domain.Initial, captured_skill: ?*const skills_domain.MessageCapture, receipt: ?*command_reply.CreationConfiguration, faults: Faults) MessageReply {
         return self.submitMessageQueued(command, committed, initial_skills, captured_skill, null, receipt, faults);
     }
@@ -752,7 +727,6 @@ pub const Store = struct {
         return self.submitMessagePartsCapturedSkillsInto(command, loan, committed, initial_skills, captured_skill, null, faults);
     }
 
-    /// Receipt storage is caller-owned and must outlive the reply.
     pub fn submitMessagePartsCapturedSkillsInto(
         self: *Store,
         command: *const content_custody.MessageCommand,
@@ -767,7 +741,6 @@ pub const Store = struct {
         return self.submitMessageQueued(command, committed, initial_skills, captured_skill, &saving, receipt, faults);
     }
 
-    /// Fixture adapter for a compound Message and its captured skills.
     pub fn submitMessagePartsCapturedSkillsForTesting(
         self: *Store,
         command: *const content_custody.MessageCommand,
@@ -1101,8 +1074,6 @@ pub const Store = struct {
         }
     }
 
-    /// Returns before visitor output when canonical pressure needs preparation.
-    /// The caller owns and may cancel the scanner between short Store entries.
     pub fn readSessionReportStep(self: *Store, session_ref: []const u8, profile: cli_value.ReportProfile, visitor: anytype, pressure: *session_report_read.Pressure, token: *?change_ring.SessionToken) !bool {
         var watched: session_report_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
         return self.queue().run(SessionReportHeld(@TypeOf(visitor)).readSessionReportHeld, .{ self, session_ref, profile, &watched, pressure, token });
@@ -1150,8 +1121,6 @@ pub const Store = struct {
         return .{ .generation = self.commitGeneration(), .next = next };
     }
 
-    /// `pages` holds the read's page buffers. The caller allocates them before the queue runs the read, so a
-    /// failed allocation never reaches the held Store and the buffers stay off Host stacks.
     pub fn readSessionList(self: *Store, request: *const session_list.ListSessions, visitor: anytype, pages: *session_list_read.Scratch) !void {
         try request.validate();
         var watched: session_list_read.Watched(@TypeOf(visitor)) = .{ .visitor = visitor };
@@ -1225,8 +1194,6 @@ pub const Store = struct {
         };
     }
 
-    /// A compound preflight advances one canonical read per call. No Entry or
-    /// transaction survives a progress result.
     pub fn admitModelAttemptStep(self: *Store, admission_kind: ModelAdmissionKind, faults: Faults, start: ?historical_domain.Start, preparation: *model_admission_domain.AdmissionPreparation) !model_admission_domain.AdmissionProgress {
         std.debug.assert(preparation.kind == null or preparation.kind == admission_kind);
         errdefer preparation.deinit();
@@ -1338,7 +1305,6 @@ pub const Store = struct {
             .read_image => self.queue().run(readImageExecutionInputHeld, .{ self, binding, out }),
             .github_pr_watch => self.queue().run(readGithubPrWatchExecutionInputHeld, .{ self, binding, out }),
             .mcp => self.queue().run(readMcpExecutionInputHeld, .{ self, binding, out }),
-            // An app call runs in its app; the Host hands it no execution input.
             .core, .provider, .app => @compileError("only Action runners have execution input"),
         };
     }
@@ -1452,8 +1418,6 @@ pub const Store = struct {
         parts: ?@import("../InputCapture.zig").Loan,
         faults: Faults,
     ) !ActionSettlement {
-        // The serialized settlement lends the existing Store workspace to its
-        // compound publisher, including failures before the first Entry.
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
         defer self.scratch_use = .none;
@@ -1462,8 +1426,6 @@ pub const Store = struct {
         return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = result, .saving = saving, .io = self.io }, faults);
     }
 
-    /// Publishes the ordered value at the Action's sole immutable Resolution.
-    /// A single Text uses the same byte representation as settleActionAttempt.
     pub fn settleActionAttemptParts(
         self: *Store,
         binding: ActionAttemptBinding,
@@ -1627,7 +1589,6 @@ pub const Store = struct {
             .mcp => action_domain.nextAction(&access, .mcp, capacity),
             .read_image => action_domain.nextAction(&access, .read_image, capacity),
             .github_pr_watch => action_domain.nextAction(&access, .github_pr_watch, capacity),
-            // App calls are claimed by their app (a later unit); execution never selects them.
             .core, .provider, .app => unreachable,
         });
     }
@@ -1693,7 +1654,6 @@ pub const Store = struct {
         return entry.finish(Ordinary.public_parts, @import("domain/public_parts.zig").step(&access, reader));
     }
 
-    /// One indexed part of a Session-scoped owner's parts value, at `start`.
     pub fn openPublicPart(self: *Store, session: []const u8, owner: @import("../content_value.zig").Owner, part: u32, start: u64) !ContentLocation {
         return self.queue().run(openPublicPartHeld, .{ self, session, owner, part, start });
     }
@@ -1799,8 +1759,6 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, work.step(&access));
     }
 
-    /// A missing or stale floor witness requests preparation without settling
-    /// the Attempt. Its recipe is checked again inside the final transaction.
     pub fn settleModelAttemptFailurePrepared(
         self: *Store,
         binding: AttemptBinding,
@@ -1990,16 +1948,12 @@ comptime {
     if (@sizeOf(Store) > 712) @compileError(std.fmt.comptimePrint("Store is {d} bytes; keep large state out of line", .{@sizeOf(Store)}));
 }
 
-/// A second commit subscriber, fixed at one slot: the Host's intake, which
-/// reads the change ring off the Store queue. `notify` runs on the committing
-/// thread after the ring has recorded the commit, so it must not block.
 pub const CommitSubscriber = struct {
     context: *anyopaque,
     notify: *const fn (context: *anyopaque) void,
 };
 
 const OutOfLine = struct {
-    /// The parse arena for one transaction's app declaration (tool_record.app_tools); reset by `declarationArena`.
     declaration_bytes: [@import("../tool_record.zig").app_tools.arena_bytes]u8 = undefined,
     declarations: std.heap.FixedBufferAllocator = undefined,
     model_timings: @import("../model_timing.zig").Source,
@@ -2011,11 +1965,8 @@ const OutOfLine = struct {
     commit_wake: std.atomic.Value(?*std.Io.Event),
     commit_subscriber: std.atomic.Value(?*const CommitSubscriber),
     changes_lock: std.Io.Mutex,
-    /// The SQLite data version the WAL was last synced at (Store.settle).
     synced_version: u32,
-    /// The Access passes this Store ran, on every engine, in test builds (RoundMeter's pass budgets).
     testing_access_passes: if (@import("builtin").is_test) u64 else void,
-    /// The served connections, out of line so the Store keeps its size.
     served: provider_route.Served,
     scratch: Scratch align(scratch_align),
 };
@@ -2034,14 +1985,6 @@ comptime {
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }
 
-/// The change ring, and the scratch beside it, in pages of their own,
-/// which the kernel faults in only as they are written: an idle Host keeps
-/// none of the ring's 88 KiB resident. A configure, a creating Message or
-/// a success settlement writes the scratch's pages once, and they stay
-/// resident for the Store's life: at most 23712 bytes, a configure's
-/// reads; a settlement batch uses 21136 (its offered names now budget the lane's app names too).
-/// Not `Allocator.create`, whose ReleaseSafe 0xAA fill would write every
-/// page now.
 fn createRing() error{OutOfMemory}!*change_ring.Ring {
     const bytes = std.heap.page_allocator.rawAlloc(@sizeOf(OutOfLine), .of(OutOfLine), @returnAddress()) orelse return error.OutOfMemory;
     const owned: *OutOfLine = @ptrCast(@alignCast(bytes));
@@ -2072,7 +2015,6 @@ pub const Ordinary = struct {
     const page = error{ SessionNotFound, InvalidCursor };
     const content = error{ContentNotFound};
     const activity_content = content || error{ContentIsParts};
-    /// A text route on a parts value refuses it as ordinary: the parts routes serve it.
     const public_parts = error{ ContentNotFound, ContentIsText };
     const public_part = public_parts || error{RangeOutOfBounds};
     pub const action = error{ActionNotFound};

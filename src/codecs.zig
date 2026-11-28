@@ -57,7 +57,6 @@ fn Responses(comptime version: responses.Version) type {
         pub const hostedCall = responses.hostedCall;
         pub const nextHostedTarget = responses.nextHostedTarget;
         pub const finish = responses.finish;
-        /// Responses compacts: its compaction Operation and trigger are real.
         pub const compacts = true;
 
         pub fn initial(starting_effort: ?codec_abi.Effort) responses.Carry {
@@ -74,7 +73,6 @@ fn Responses(comptime version: responses.Version) type {
     };
 }
 
-/// The wire grammar that writes a codec's bags. The one owner of codec-to-dialect.
 pub fn dialect(codec: protocol.Codec) codec_abi.Dialect {
     return switch (codec) {
         inline else => |tag| module(tag).dialect,
@@ -87,8 +85,6 @@ pub fn declaresTools(codec: protocol.Codec) bool {
     };
 }
 
-/// Whether a provider compacts a conversation on this codec. A codec that does not never
-/// receives a compaction Operation (`compaction_trigger` declines).
 pub fn compacts(codec: protocol.Codec) bool {
     return switch (codec) {
         inline else => |tag| module(tag).compacts,
@@ -194,8 +190,6 @@ pub const Stream = PerCodec("Stream");
 
 pub const InterpretScratch = EachCodec("InterpretScratch");
 
-/// Starts `codec`'s stream state at `stream`, its owner's address: a codec's state can be kilobytes,
-/// so it is never built in the caller's frame and copied.
 pub noinline fn begin(stream: *Stream, codec: protocol.Codec, operation: codec_abi.Operation) void {
     switch (codec) {
         inline else => |tag| {
@@ -527,7 +521,7 @@ fn expectLegacyImageGolden(codec: protocol.Codec, compact: bool, actual: []const
         .@"openai-responses/1" => if (compact) @embedFile("codecs/fixtures/image-input/1-compaction.json") else @embedFile("codecs/fixtures/image-input/1-regular.json"),
         .@"openai-responses/2" => if (compact) @embedFile("codecs/fixtures/image-input/2-compaction.json") else @embedFile("codecs/fixtures/image-input/2-regular.json"),
         .@"openai-responses/3" => if (compact) @embedFile("codecs/fixtures/image-input/3-compaction.json") else @embedFile("codecs/fixtures/image-input/3-regular.json"),
-        .@"anthropic-messages/1" => unreachable, // Responses image goldens only
+        .@"anthropic-messages/1" => unreachable,
     };
     try std.testing.expectEqualStrings(expected, actual);
 }
@@ -591,7 +585,7 @@ test "additive image inputs use typed parts and preserve whole-element carry" {
             .@"openai-responses/1" => @embedFile("codecs/fixtures/image-input/1-image.json"),
             .@"openai-responses/2" => @embedFile("codecs/fixtures/image-input/2-image.json"),
             .@"openai-responses/3" => @embedFile("codecs/fixtures/image-input/3-image.json"),
-            .@"anthropic-messages/1" => unreachable, // Responses image goldens only
+            .@"anthropic-messages/1" => unreachable,
         };
         try std.testing.expectEqualStrings(expected, out.buffered());
         const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, out.buffered(), .{});
@@ -602,7 +596,6 @@ test "additive image inputs use typed parts and preserve whole-element carry" {
         try std.testing.expectEqualStrings("user", user.get("role").?.string);
         const parts = user.get("content").?.array.items;
         try std.testing.expectEqual(@as(usize, 4), parts.len);
-        // Every text part must be original text: no image placeholder or pseudo-image text.
         for (parts[0..3], [_][]const u8{ "", "What is in this screenshot?", "" }) |part, text| {
             try std.testing.expectEqualStrings("input_text", part.object.get("type").?.string);
             try std.testing.expectEqualStrings(text, part.object.get("text").?.string);
@@ -678,7 +671,6 @@ test "additive typed image pieces stay bounded over the new value domain" {
 
 fn fragmentCarry(codec: protocol.Codec) Carry {
     return switch (codec) {
-        // The fragment is a Responses carry: the Messages arm is never built for it.
         inline else => |tag| if (comptime tag == .@"anthropic-messages/1") unreachable else @unionInit(Carry, @tagName(tag), .{ .version = module(tag).initial(null).version, .input = .first }),
     };
 }

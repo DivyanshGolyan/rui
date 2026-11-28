@@ -96,7 +96,6 @@ test "a Message to an existing Session with require_model is refused only while 
             defer changed_condition.removeTemporaryContent(std.testing.io) catch unreachable;
             try std.testing.expect(storage.submitMessageWithModel(&changed_condition, null, .{}) == .conflict);
 
-            // Stored with the flag, retried without it: also a conflict.
             var dropped_condition = wire_request.MessageCommand{};
             try dropped_condition.key.set("existing-served-required");
             try dropped_condition.session.set(session.slice());
@@ -104,7 +103,6 @@ test "a Message to an existing Session with require_model is refused only while 
             defer dropped_condition.removeTemporaryContent(std.testing.io) catch unreachable;
             try std.testing.expect(storage.submitMessageWithModel(&dropped_condition, null, .{}) == .conflict);
 
-            // A refused key stays refused after the provider is served again; the person sends a new Message.
             storage.servedSet().* = protocol.servedBuiltIns(.endpoint);
             var replay = wire_request.MessageCommand{ .require_model = true };
             try replay.key.set("existing-unserved-required");
@@ -154,8 +152,6 @@ test "a Message with require_model follows the Session's archive state and provi
             var storage: Store = undefined;
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
-            // Rows run in this order: the Message-producing archiving setup comes before the accepted row,
-            // so that row's pending model work cannot be admitted by another row's setup.
             const rows = [_]AdmissionRow{
                 .{ .name = "archived", .setup = .archived, .served_first = false, .state = .archived, .served_replay = true, .refused = .model_capability_unavailable },
                 .{ .name = "archiving", .setup = .archiving, .served_first = false, .state = .archiving, .served_replay = true, .refused = .session_archiving },
@@ -786,8 +782,6 @@ test "failed message import rolls back content command and admission" {
 }
 
 test "INS-12 every public reader projects parts with their owner" {
-    // Also: a compound Message retains ordered input across replay and saved refusal.
-    // Keep the exercised owner set in sync with schema annotations.
     comptime {
         const expected = [_][]const u8{
             "core_command.primary_content_id",
@@ -932,7 +926,6 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expect(refused_replay.replayed);
             try std.testing.expectEqual(.parts, refused_replay.form);
             try std.testing.expectEqualDeep(manifest, refused_replay.content);
-            // Both admission and conversation retain the same compound value.
             try std.testing.expectEqual(id, try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE command_key='compound-message'", .{}));
             try std.testing.expectEqual(id, try store_testing.queryU64(&storage, "SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND entry_kind=1", .{session.slice()}));
             {
@@ -954,7 +947,6 @@ test "INS-12 every public reader projects parts with their owner" {
                 try std.testing.expectEqual(@as(usize, 2), shown);
             }
 
-            // Exercise each Action value column in a session whose Message is text.
             const action_session = try shared_fixtures.configureTestSessionAsk(&storage, "compound-action-config");
             try submitTestMessage(&storage, &tmp, "compound-action-input", "compound-action-message", action_session.slice(), "run actions");
             const action_model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
@@ -998,7 +990,6 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expect(compound_result.output == null);
             try std.testing.expect(!storage.isFenced());
 
-            // One captured Text has the same identity and replay as the scalar path.
             const single_session = try configureTestSession(&storage, "single-text-config");
             const single_text = "one ordinary text";
             const single_file = try tmp.dir.createFile(std.testing.io, "single-text-message", .{ .read = true });
@@ -1029,7 +1020,6 @@ test "INS-12 every public reader projects parts with their owner" {
             const single_id = try store_testing.queryU64(&storage, "SELECT primary_content_id FROM core_command WHERE command_key='single-text-key'", .{});
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT form FROM content WHERE content_id=?1", .{single_id}));
 
-            // The Store shares the value across Sessions, while each admission owns its own read.
             const second_session = try configureTestSession(&storage, "deduplicated-parts-config");
             try command.key.set("deduplicated-parts-message");
             try command.session.set(second_session.slice());
@@ -1072,7 +1062,6 @@ test "INS-12 every public reader projects parts with their owner" {
             try std.testing.expect(observed_refusal.kind == .message and observed_refusal.kind.message == null);
             try std.testing.expect(!storage.isFenced());
 
-            // A background notice has no owner, so a parts value there is damage, and it fences.
             try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, .{ .session = action_session }));
             try std.testing.expect(storage.isFenced());
         }
@@ -1118,7 +1107,6 @@ test "INS-12 every public reader projects parts with their owner" {
             }
             switch (source) {
                 .assistant => {
-                    // Keep the assistant entry and its source item linked so the projection sees the parts form.
                     try store_testing.exec(&storage, "UPDATE model_output_item SET message_content_id=?1 WHERE operation_id=?2 AND item_kind=2", .{ content, binding.operation_id });
                     try store_testing.exec(&storage, "UPDATE conversation_entry SET content_id=?1 WHERE source_operation_id=?2 AND entry_kind=3", .{ content, binding.operation_id });
                 },
@@ -1178,7 +1166,6 @@ test "background Action publication replay fences on compound content" {
     }.run);
 }
 
-/// The report names a parts value owned by `kind` `id`.
 fn expectPartsOwner(report: []const u8, comptime kind: []const u8, id: u64) !void {
     var buffer: [64]u8 = undefined;
     const owner = try std.fmt.bufPrint(&buffer, "\"owner\":{{\"" ++ kind ++ "\":\"{d}\"}}", .{id});
@@ -1402,7 +1389,6 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
                 try std.testing.expectEqual(@as(?u64, expected), submitted.accepted.configuration.?.compaction_trigger);
                 try std.testing.expectEqual(expected, try store_testing.queryU64(&storage, "SELECT compaction_trigger FROM session_revision WHERE session_ref=?1 AND revision=1", .{configured_session.slice()}));
                 try std.testing.expectEqual(expected, try store_testing.queryU64(&storage, "SELECT compaction_trigger FROM session_revision WHERE session_ref=?1 AND revision=1", .{message_session.slice()}));
-                // Legacy revisions stored no override and creating Messages did not set created.
                 try store_testing.exec(&storage, "UPDATE session_revision SET compaction_trigger=NULL WHERE session_ref=?1 AND revision=1", .{configured_session.slice()});
                 try store_testing.exec(&storage, "UPDATE session_revision SET compaction_trigger=NULL WHERE session_ref=?1 AND revision=1", .{message_session.slice()});
                 try store_testing.exec(&storage, "UPDATE core_command SET created=0 WHERE command_key=?1", .{message.key.slice()});
@@ -1411,7 +1397,6 @@ test "legacy creation receipts resolve null compaction and replay creating Messa
                 var storage: Store = undefined;
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                // Legacy NULL revisions use the historical default, even if current defaults change.
                 const expected: u64 = 115200;
                 var configured_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
                 const configured = try storage.configureInto(&create, &configured_receipt, .{});
@@ -1532,7 +1517,6 @@ test "caller owned creation receipt survives later Store operations and failed c
                         try std.testing.expect(first.accepted.configuration.? == &receipt);
                     }
                     original = receipt;
-                    // The convenience wrappers do not borrow or return a receipt.
                     var ordinary_create = create;
                     try ordinary_create.key.set("owned-receipt-wrapper-config");
                     const ordinary_config = try storage.configure(&ordinary_create, .{});

@@ -34,7 +34,6 @@ LABEL = "ci-red"
 ESCAPE_LABEL = "escape:"
 REPEAT_LABEL = "escape-repeat"
 REPEAT_WINDOW = timedelta(days=14)
-# The classes a selection rule can fix; a second issue of one of these within the window is a repeat.
 FIXABLE = frozenset({"own-files", "promotion-only", "live-mysql", "macos", "upgrade"})
 ESCAPE_REASONS = {
     "own-files": "the PR tier runs this target only when the diff touches its own files, so a change elsewhere skips it.",
@@ -46,16 +45,12 @@ ESCAPE_REASONS = {
     "cold-cache-timeout": "a cold cache takes longer than the PR tier's warm runs, so the step's time limit is reached only in Promote.",
     "unknown": "no rule places this job or target in a class, so it needs classifying by hand.",
 }
-# Whole-tier jobs: the renderer contracts, the release build and the cache-execution proof run only in Promote.
 WHOLE_TIER_JOB = re.compile(r"\b(?:renderer|release_build) /|\bcache execution\b")
 MACOS_JOB = re.compile(r"\bmacos")
 UPGRADE_JOB = re.compile(r"\bupgrade \(")
-# A timed-out job's cancelled steps that build or test: the cold-cache time limit.
 COLD_STEP = re.compile(r"build|compile|test|run (?:required|selected)", re.IGNORECASE)
 MYSQL = re.compile(r"mysql", re.IGNORECASE)
-# The step that fails whenever the live MySQL dialect binary did not run; it counts only as a job's sole failure.
 DIALECT_STEP = "Require that the live MySQL dialect check ran"
-# A shard names its targets in parentheses: "linux suites (a+b)"; the check-full parts are named full-<part>.
 SHARD_TARGETS = re.compile(r"\(([^()]+)\)\s*$")
 PART_TARGETS = {matrix_name("check-full", part): "check-full" for part in FULL_PARTS}
 FIXED_BY = re.compile(r"Fixed by ([0-9a-f]{40})\b")
@@ -70,9 +65,6 @@ COMMAND = re.compile(r"^error: process (?:exited with code \d+|terminated with s
                      r"failed command: (.+)$", re.M)
 SCRIPT = re.compile(r"tests/integration/[\w./-]+\.py")
 FAILED_COMMAND = re.compile(r"^failed command: (.+)$", re.M)
-# A terminal launcher emits the same envelope, retaining an assertion error
-# when its process supplies one instead of a signal. The name can itself
-# contain a quoted failure phrase, so its closing delimiter is the last one.
 ZIG_CRASH = re.compile(r"^error: '(.+)' (terminated with signal \w+|failed(?: \([\w.]+\))?)", re.M)
 # A failing assertion can print its diagnostics between the test's name and its
 # FAIL record; the record never lies past the next numbered test.
@@ -84,22 +76,16 @@ WHITESPACE = re.compile(r"^([^\s:][^:\n]*):\d+: (trailing whitespace|new blank l
 WHITESPACE_PATHS = 10
 CARETS = re.compile(r"[\s~^]+")
 FRAME = re.compile(r'^  File "([^"]+)", line \d+, in \S+$')
-# An aggregate's own steps: its requirement, and the explain step that names its failed jobs (failure_cause.py explain),
-# which exits non-zero whenever it names one. Either failing alone means the aggregate only reports its needs.
 AGGREGATE_STEPS = ("Require every selected ", "Name each failed job and its cause")
-# The lines a promotion step writes for its failure: its suspects, any manual bisect verdict and its output excerpt.
 PROMOTION_LINE = re.compile(rf"^(?:{re.escape(SUSPECT_PREFIX)}|{re.escape(BISECT_PREFIX)}|{re.escape(EXCERPT_PREFIX)}).+$",
                             re.M)
-# A job with no parsed cause shows this many trailing log lines, unless its log already carries an excerpt.
 UNPARSED_TAIL_LINES = 40
-# The runner's own error line that ends a failed step; the fallback tail ends there, not in later cleanup steps.
 STEP_EXIT = "##[error]Process completed with exit code"
 # GitHub refuses an issue body over 65536 characters, so a detail keeps lines and total length well under it.
 DETAIL_LINE_WIDTH = 400
 DETAIL_CHARS = 30000
 TRUNCATED = "... (truncated; the run's log has the rest)"
 ESCAPE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-# Seconds before each repeated log download; a log can lag its job's completion.
 LOG_RETRY_DELAYS = (10, 30)
 
 
@@ -294,7 +280,6 @@ def bounded(detail):
 
 
 def fenced(text):
-    """Text inside a tilde fence longer than any tilde run it holds, so log text cannot close it."""
     fence = "~" * max(3, 1 + max((len(run) for run in re.findall(r"~+", text)), default=0))
     return [fence, text, fence]
 
@@ -313,7 +298,6 @@ def render(state, detail, escape=""):
 
 
 def known_issues(repository):
-    """Each ci-red issue as (number, state, signature state, escape class or "", created time)."""
     rows = json.loads(gh("issue", "list", "--repo", repository, "--state", "all", "--label", LABEL,
                          "--limit", "1000", "--json", "number,state,body,labels,createdAt"))
     return [(row["number"], row["state"], state,
@@ -323,11 +307,6 @@ def known_issues(repository):
 
 
 def repeat_of(escape, issues, now):
-    """The newest issue of this escape class created within REPEAT_WINDOW before now, or None.
-
-    Only a class a selection rule can fix repeats; the class is compared whole, so a target-keyed class
-    repeats only for its own target.
-    """
     if not escape or escape.split(":")[0] not in FIXABLE:
         return None
     earlier = [number for number, _, _, kind, created in issues if kind == escape and now - REPEAT_WINDOW <= created]
@@ -335,7 +314,6 @@ def repeat_of(escape, issues, now):
 
 
 def ensure_labels(repository, colours):
-    """Create each label a filing needs, right before the issue create or edit that uses it."""
     for label, colour in colours:
         gh("label", "create", label, "--repo", repository, "--force", "--color", colour)
 
@@ -359,7 +337,6 @@ def contains(repository, sha, ancestor):
 
 
 def file_cause(repository, issues, cause, workflow, sha, url, labels, now, prior):
-    """File one cause. `issues` grows with this run's new issues; `prior` is the issue list before the run's jobs."""
     note = f"{workflow} failed on `{sha}`: {url}"
     matches = sorted((row for row in issues if row[2]["signature"] == cause.signature),
                      key=lambda row: (row[1] == "OPEN", row[0]))
@@ -372,7 +349,6 @@ def file_cause(repository, issues, cause, workflow, sha, url, labels, now, prior
             return number
         recorded.update(last_sha=sha, workflows=sorted({*recorded["workflows"], workflow}))
         ensure_labels(repository, [(label, "D93F0B") for label in labels])
-        # The body's class is the issue's label, so a hand-relabelled issue keeps its own class.
         gh("issue", "edit", str(number), "--repo", repository, "--body", render(recorded, cause.detail, kind),
            *(arg for label in labels for arg in ("--add-label", label)))
         if state != "OPEN":
@@ -439,11 +415,6 @@ def annotations(repository, job):
 
 
 def cause_targets(cause, cases):
-    """The target names a cause could name: its zig test binary, or every fixture of the file it failed in.
-
-    `cases` maps each fixture name to its file. A python file the table does not name also names the target of
-    its stem (mysql_wire_integration.py); the caller keeps only names a shard covers.
-    """
     if cause.zig_binary:
         return [cause.zig_binary]
     names = []
@@ -455,7 +426,6 @@ def cause_targets(cause, cases):
 
 
 def shard_targets(job):
-    """The targets a job's shard names, in order; a whole-tier job names none."""
     named = SHARD_TARGETS.search(job["name"])
     return [PART_TARGETS.get(token, token) for token in named[1].split("+")] if named else []
 
@@ -464,17 +434,12 @@ EscapeOwners = namedtuple("EscapeOwners", "own_files selected unit_roots never f
 
 
 def escape_owners():
-    """The selection owners the classifier reads. Imported here: select_tests reads the repository when it loads."""
     from select_tests import FIXTURES, PR_NEVER_TARGETS, PR_OWN_FILE_TARGETS, PR_SELECTED_TARGETS, PR_UNIT_ROOTS, covers
     return EscapeOwners(own_files=PR_OWN_FILE_TARGETS, selected=PR_SELECTED_TARGETS, unit_roots=PR_UNIT_ROOTS, never=PR_NEVER_TARGETS,
                         fixtures=frozenset(FIXTURES), covers=covers)
 
 
 def target_class(target, leg, owners):
-    """The class of one target: what keeps the PR tier from running it, or the tier that does.
-
-    A unit root the PR tier always runs is pr-tier even where promotion's core also lists it (test-logic).
-    """
     if target in owners.own_files:
         return f"own-files:{target}"
     if leg:
@@ -489,11 +454,6 @@ def target_class(target, leg, owners):
 
 
 def cause_text(job, cause):
-    """The words a cause's own failure carries, for the MySQL leg check: never the job's name or the step names.
-
-    A parsed cause's signature names its file or test; an unparsed one names the job and its failed steps, so
-    only its paths, test names and binary count. A failure whose only failed step is the dialect check counts.
-    """
     failed = failed_steps(job)
     parsed = not re.match(r"[^\n]*: job '", cause.signature)
     text = [cause.signature] if parsed else []
@@ -504,7 +464,6 @@ def cause_text(job, cause):
 
 
 def escape_class(job, cause, owners, cases):
-    """Why the ready PR tier did not run a failed job's cause: its class label, without the escape prefix."""
     steps = job.get("steps") or ()
     timed = job.get("conclusion") == "timed_out" or any(step.get("conclusion") == "cancelled" for step in steps)
     stopped = [step["name"] for step in steps if step.get("conclusion") == "cancelled"] if timed else failed_steps(job)
@@ -517,8 +476,6 @@ def escape_class(job, cause, owners, cases):
     if WHOLE_TIER_JOB.search(job["name"]):
         return "promotion-only"
     leg = any(MYSQL.search(part) for part in cause_text(job, cause) if part)
-    # A named target counts when the shard covers it through one of its own targets, or the job lists none. A binary
-    # or fixture no shard target covers (unit-store-tests in check-full) leaves the shard's targets to classify.
     shard = shard_targets(job)
     named = [name for name in cause_targets(cause, cases)
              if not shard or any(owners.covers(name, {target}) for target in shard)]
@@ -532,7 +489,6 @@ def escape_class(job, cause, owners, cases):
 
 
 def unparsed_cause(log, workflow, job):
-    """A signature naming the failed step, so it stays stable across runs; the log's tail says what happened."""
     # A timed-out job marks the step it stopped in cancelled, not failed.
     failed = failed_steps(job) or [step["name"] for step in job.get("steps") or ()
                                    if step.get("conclusion") == "cancelled"]
@@ -547,7 +503,6 @@ def unparsed_cause(log, workflow, job):
 
 
 def job_causes(log, cases, workflow, job):
-    """A job's causes, each with the promotion lines that locate it attached to its detail."""
     if log is None:
         return [Cause(f"{workflow}: job '{job['name']}' log unavailable")]
     causes = failure_causes(log, cases) or [unparsed_cause(log, workflow, job)]
@@ -574,8 +529,6 @@ def main(now=None):
     issues, cases = known_issues(repository), fixtures()
     prior = list(issues)
     owners = escape_owners()
-    # One refused gh call costs only its own job or cause: run 77 stopped at a comment on the issue it had
-    # just created and filed nothing after it. Every failure is reported, and the step still fails.
     failed = []
     for job in run_jobs(repository, args.run_id):
         if job["conclusion"] not in ("failure", "timed_out") or aggregate_only(job):
@@ -600,8 +553,6 @@ def main(now=None):
 
 
 def verdict_line(job, cause, filed):
-    """One check-run annotation per filed cause, so triage reads a red run's verdict from the report job's
-    annotations instead of every job's steps and logs (a Promote run's job list alone is about 80K characters)."""
     issue = "#" + str(filed).strip().rsplit("/", 1)[-1]
     fields = (job["name"], ", ".join(failed_steps(job)) or "no failed step", cause.signature[:300],
               cause.escape or "no escape class", issue)
@@ -609,7 +560,6 @@ def verdict_line(job, cause, filed):
 
 
 def command_data(text):
-    """A workflow command's message, escaped as GitHub's toolkit does so log text cannot end it early."""
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 

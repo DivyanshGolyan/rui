@@ -54,8 +54,6 @@ class LeaseTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             environ = {live_engines.MYSQL_SOCKET: str(Path(directory) / "server.sock")}
             with live_engines.mysql_lease(environ, exclusive=True) as writer:
-                # Independent open descriptions see the same server lock, even
-                # through a symlink spelling of its socket directory.
                 import hashlib
                 key = hashlib.sha256(os.path.realpath(environ[live_engines.MYSQL_SOCKET]).encode()).hexdigest()
                 path = Path(tempfile.gettempdir()) / f"rui-unit-mysql-{key}.lock"
@@ -77,14 +75,10 @@ class LeaseTest(unittest.TestCase):
             flock = fcntl.flock
             with live_engines.mysql_lease(environ, exclusive=True) as writer:
                 def probe(observe, description, **kwargs):
-                    # An independent open description represents the other
-                    # cohort. Observe its real nonblocking acquisition once.
                     self.assertFalse(observe(), "competing writer entered the non-atomic downgrade gap")
                     raise ProbeComplete
                 def convert(descriptor, operation):
                     if descriptor == writer and operation == fcntl.LOCK_SH:
-                        # flock permits this unlock/relock implementation. The
-                        # first ordinary test is active during the whole gap.
                         flock(writer, fcntl.LOCK_UN)
                         try:
                             with patch.object(host_process, "wait_for", side_effect=probe):
@@ -97,8 +91,6 @@ class LeaseTest(unittest.TestCase):
                         flock(descriptor, operation)
                 with patch.object(fcntl, "flock", side_effect=convert):
                     fcntl.flock(writer, fcntl.LOCK_SH)
-                # The writer turn protects only competing exclusive cohorts;
-                # ordinary readers still overlap after the downgrade.
                 with live_engines.mysql_lease(environ) as reader:
                     self.assertNotEqual(reader, writer)
             with live_engines.mysql_lease(environ, exclusive=True):
@@ -158,7 +150,6 @@ class LeaseTest(unittest.TestCase):
                 for descriptor in opened:
                     with self.assertRaises(OSError):
                         os.fstat(descriptor)
-                # A cancelled owner leaves neither lease held.
                 with live_engines.mysql_lease(environ, exclusive=True, timeout=.1):
                     pass
 
