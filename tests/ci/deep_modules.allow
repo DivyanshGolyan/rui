@@ -205,7 +205,6 @@ hand-set-flag codecs/responses.Encoder.tool_comma
 hand-set-flag h2/Connection.Connection.protocol_failure
 hand-set-flag h2/Connection.Connection.tls_wants_write
 hand-set-flag line.Line.resync_owed
-hand-set-flag overview_view.Effects.redraw
 hand-set-flag overview_view.State.list_stale
 hand-set-flag server_execution.NativeTurn.fenced
 hand-set-flag session_report_reply.Reply.first

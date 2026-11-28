@@ -577,16 +577,14 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 }
             }
             if (self.app_sessions.scrollReport()) |scroll| try appScrolled(self, ctx, scroll.top, scroll.height);
-            const presentation = try self.eventResult(.{ .presentation_tick = .{
+            _ = try self.eventResult(.{ .presentation_tick = .{
                 .now_ms = self.animationMs(),
                 .list_visible = if (self.root.size.width == 0) null else self.root.size.width >= Root.split_at or self.root.session == null,
                 .host_unavailable = hostHeld(self),
             } });
-            ctx.redraw = ctx.redraw or presentation.redraw;
             try self.appReleaseWatch(ctx);
             const launch = try self.eventResult(.launch_poll);
             try self.appNext(ctx, launch.next);
-            ctx.redraw = ctx.redraw or launch.redraw;
             if (self.state.initialPresentation(true) == .released) {
                 if (self.root.input.layer == .main and self.root.input.mainFocused()) {
                     if (self.root.session) |session| try ctx.requestFocus(session);
@@ -1391,7 +1389,7 @@ fn event(self: *Self, value: view.Event) error{OutOfMemory}!?Next {
     return (try self.eventResult(value)).next;
 }
 
-const EventResult = struct { next: ?Next = null, intent_admission: view.IntentAdmission = .refused, redraw: bool = false };
+const EventResult = struct { next: ?Next = null, intent_admission: view.IntentAdmission = .refused };
 
 fn eventResult(self: *Self, value: view.Event) !EventResult {
     const held_host = self.state.holdsHost();
@@ -1427,7 +1425,7 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
         .exit => return .{ .next = .leave, .intent_admission = effects.intent_admission },
     };
     self.sendStatuses();
-    return .{ .next = next, .intent_admission = effects.intent_admission, .redraw = effects.redraw };
+    return .{ .next = next, .intent_admission = effects.intent_admission };
 }
 
 fn sendStatuses(self: *Self) void {
