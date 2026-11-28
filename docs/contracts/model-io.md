@@ -393,7 +393,7 @@ A control cancels the stream immediately and releases its custody in the same tu
 The Host consumes the finished outcome for Attempt settlement and custody.
 
 Transport retains the completed scratch through its cleanup boundary.
-The [adapter-view experiments](../../research/README.md#provider-wire-contract) support this shape, not production qualification.
+The [provider-wire probe](../../research/README.md#provider-wire-contract) supports this shape, not production qualification.
 
 ##### History memo
 
