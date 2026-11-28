@@ -4,32 +4,15 @@
 Tracking issue: [#1729](https://github.com/DivyanshGolyan/rui/issues/1729).
 
 Rui's tests are derived from its promises, not from its code or its bug history.
-Each area keeps an invariant catalog: the promises a user or caller relies on, written top-down from the product level to each module.
-Every test owns one catalog invariant, and every invariant has one owner test.
+Every test owns one promise a user or caller relies on, stated in its name.
+Every promise has one owner test.
 The approach follows Design by Contract (preconditions, postconditions and invariants define the system), specification-first design (write down the promise before the code), property-based testing (state what always holds and check it over generated inputs) and deterministic simulation (check invariants over a seeded world, with time passed in as a value).
-
-## Invariant catalogs
-
-Each area has `docs/invariants/<area>.md`, derived from the [README](../../README.md) and the area's contract under [docs/contracts](../contracts).
-One row per invariant:
-
-| Column | Content |
-| --- | --- |
-| Id | Area prefix and number, such as `ADM-3`; never reused |
-| Level | Product, Host, Surface or Module (below) |
-| Invariant | One sentence stating behavior a user or caller observes |
-| Seam | The public boundary that observes it |
-| Owner test | The single test that checks it, named as it appears in the source |
-| Source | The contract section or owning `src` file |
-
-A catalog is the smallest set of invariants that would catch every real bug in its area.
-A contract change that adds or alters a promise changes the catalog in the same PR.
 
 ## What a test must be
 
 A test is kept only when all of these hold:
 
-1. **It owns one invariant.** It names its catalog id in its name or first line. A test with no invariant is deleted.
+1. **It owns one promise.** Its name states the promise; a test with no promise is deleted. A name that starts with an identifier such as `SUI-4` keeps that identifier unique across the tree (`tests/ci/test_test_ids.py`).
 2. **It checks behavior through a public seam:** the CLI, the wire protocol, screen state, the Store file, or a module's public API. Renaming or moving a private function never breaks it.
 3. **It fails only when its invariant breaks.** Every red is a bug in Rui or in the harness, and a harness bug is fixed at its root.
 4. **It is deterministic:** the same result on Linux and macOS, alone or in parallel, run after run. No sleeps, no wall clock, no real network, no fixed ports, no state shared with another test.
@@ -47,10 +30,10 @@ A test is kept only when all of these hold:
 
 Most tests live at the Module and Surface levels; the Product level stays at tens of scenarios.
 
-## Bugs refine the catalog
+## Bugs refine the tests
 
-A bug shows that the catalog was missing a promise or stated it too loosely.
-Its fix names the promise it broke, adds or sharpens that invariant at the right level, and extends the invariant's owner test.
+A bug shows that a promise was missing or stated too loosely.
+Its fix names the promise it broke and extends that promise's owner test at the right level.
 No test exists only to replay one bug.
 
 Provider wire classification is tested over the corpus in `src/testing/fixtures/provider-errors/`; each body states its provenance (captured, captured_redacted, documented or reconstructed); a new provider shape or refusal code enters as a corpus body, captured whenever one is available (import it from the Host's `diagnostics/failed-responses/` with secrets redacted), and the CI check refuses a refusal code with no body unless it is on the shrink-only uncaptured list.
@@ -90,9 +73,9 @@ They keep running until their area moves over, and nobody extends them.
 
 Every PR that changes production logic moves the tests of the owners it touches onto these rules, in the same PR:
 
-1. Add or update the catalog rows for the touched owners' promises.
-2. Write or extend each row's owner test under the rules above.
-3. Delete the legacy tests those rows replace, and point CI selection at the new tests.
+1. Name the touched owners' promises.
+2. Write or extend each promise's owner test under the rules above.
+3. Delete the legacy tests those replace, and point CI selection at the new tests.
 
 A PR that touches production logic and leaves its owners' legacy tests in place says why in its body.
 Documentation, CI and test-only PRs carry no migration duty.
