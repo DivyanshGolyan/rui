@@ -70,7 +70,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 96, .digest = 0x3c118fb5fc591e54 },
     .{ .schema_version = 97, .digest = 0x3a4f2e911f30dd94 },
     .{ .schema_version = 98, .digest = 0x33aaf4fc84c93236 },
-    .{ .schema_version = 99, .digest = 0 },
+    .{ .schema_version = 99, .digest = 0xc2f9d6cad1d34caa },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
