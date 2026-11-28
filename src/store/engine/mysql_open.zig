@@ -147,11 +147,6 @@ fn refusal(facts: *const FactsRow) ?policy.StartError {
     });
 }
 
-/// Releases the Store's GET_LOCK held by this session. COM_QUIT alone frees
-/// it only once the server has ended the session, after close returns, so a
-/// Host reopening the Store at once (including after a refused admission)
-/// could find it locked. A refusal can come mid-result, so the remaining
-/// results are read first; the server has already run those statements.
 pub fn releaseLock(conn: *wire.Connection) void {
     while (!conn.isReady()) _ = conn.next() catch return;
     if (conn.batchLen() != 0) return;
@@ -160,7 +155,6 @@ pub fn releaseLock(conn: *wire.Connection) void {
     _ = conn.next() catch {};
 }
 
-/// Closes a connection that may hold the Store's lock, releasing it first.
 pub fn closeOwned(conn: *wire.Connection) void {
     releaseLock(conn);
     conn.close();
@@ -188,7 +182,6 @@ pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2
     if (before.epoch != epoch) return error.OwnershipLost;
     if (holder.id) |session| {
         if (session != old_connection_id) return error.StoreLocked;
-        // Alone: a session that ended meanwhile fails KILL, which would stop a batch.
         try conn.batch().print("KILL {d}", .{old_connection_id});
         try conn.sendBatch();
         switch (try conn.next()) {
@@ -197,7 +190,6 @@ pub fn reclaim(conn: *wire.Connection, database: []const u8, store_id: *const [2
         }
     }
     w = conn.batch();
-    // KILL returns before the session ends; the lock waits for its end.
     try w.writeAll("SELECT @@max_allowed_packet,CONNECTION_ID(),GET_LOCK(");
     try text(w, database);
     try w.print(",{d});SELECT epoch,commit_seq FROM store_owner WHERE owner_key=1", .{reclaim_lock_wait_s});

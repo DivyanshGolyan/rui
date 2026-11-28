@@ -8,9 +8,6 @@ pub const Queue = struct {
     head: ?*Job = null,
     tail: ?*Job = null,
     owner: std.atomic.Value(std.Thread.Id) = .init(0),
-    /// The thread whose commits may stay unsynced until someone else could
-    /// observe them: the execution loop. Every other thread's answer, and
-    /// every handoff to a launch, settles first.
     deferring: std.atomic.Value(std.Thread.Id) = .init(0),
     batch: Batch,
 
@@ -21,7 +18,6 @@ pub const Queue = struct {
         closed: *const fn (*anyopaque) bool,
         arm: *const fn (*anyopaque, bool) void,
         recover: *const fn (*anyopaque) bool,
-        /// Makes every commit so far durable; false fences the Store.
         settle: *const fn (*anyopaque) bool,
     };
 
@@ -50,7 +46,6 @@ pub const Queue = struct {
         std.debug.assert(self.take(&job));
         defer self.release();
         const answer = @call(.auto, body, args);
-        // A failed sync fences the Store; the answer already read stands.
         if (!self.defers()) _ = self.batch.settle(self.batch.context);
         return answer;
     }

@@ -36,11 +36,6 @@ pub const Version = enum {
     }
 };
 
-/// How version three asks for compaction, at the end of a compaction
-/// request. The provider refuses a threshold under 1000 tokens, and a
-/// compaction Operation runs only on a large context, so 1000 always
-/// compacts. No tool choice keeps the reply the provider writes while it
-/// compacts from calling a function or searching the web.
 const compaction_request = ",\"tool_choice\":\"none\",\"context_management\":[{\"type\":\"compaction\",\"compact_threshold\":1000}]";
 
 pub const Carry = struct {
@@ -277,8 +272,6 @@ pub const Encoder = struct {
         out.content(0, .json_string_v1);
         out.literal("\",\"description\":\"");
         out.content(1, .json_string_v1);
-        // Explicit: an omitted `strict` lets the provider make the schema
-        // strict, requiring every field; Rui checks calls.
         out.literal("\",\"strict\":false,\"parameters\":");
         out.content(2, .verbatim);
         out.literal("}");
@@ -340,13 +333,8 @@ comptime {
     for (std.meta.fieldNames(RefusalCode)) |name| std.debug.assert(name.len <= json.max_text_bytes);
 }
 
-/// What one member of an error object says: `.absent` (missing, null, not a string, or
-/// repeated where a repeat voids it), `.unreadable` (a string with no readable text), or the text.
 const Authority = union(enum) { absent, unreadable, text: []const u8 };
 
-/// The refusal word an error object names. A string `code` is the authority whenever it is
-/// present, even an unreadable one, which names nothing and never falls back to `type`.
-/// Without a string `code`, the `type` string is the authority.
 fn refusalWord(code: Authority, kind: Authority) ?[]const u8 {
     const named = switch (code) {
         .absent => kind,
@@ -1452,7 +1440,6 @@ pub const InterpretScratch = struct {
     }
 };
 
-/// Responses events are whole in one SSE event: the data passes through unchanged.
 pub fn normalize(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) void {
     _ = stream;
     out.* = .{ .whole = true };
@@ -1662,7 +1649,6 @@ fn streamError(scratch: *InterpretScratch, data: []const u8, reported: ?*const N
     return error.ReportedProviderFailure;
 }
 
-/// A string member's text, decoded into `text` (which the caller keeps alive while the result is used).
 fn textAuthority(data: []const u8, member: *const Named, text: *json.Text) Authority {
     if (member.shape != .string) return .absent;
     if (member.decoded > json.max_text_bytes) return .unreadable;
@@ -1858,8 +1844,6 @@ pub fn hostedCall(data: []const u8, item: *const codec_abi.OutputItem) codec_abi
     return call;
 }
 
-/// The next target of `call` in provider order, or null at the end. A search names its `query` first, then each string
-/// of `queries`; a first string of `queries` equal to `query` is the same search and is skipped.
 pub fn nextHostedTarget(data: []const u8, call: *const codec_abi.HostedCall, cursor: *codec_abi.HostedCursor) ?Range {
     while (true) switch (cursor.state) {
         .single => {
@@ -2340,9 +2324,7 @@ test "a web search call reads as its action, its targets, its pattern and its ou
         .{ .item = "{ \"action\" : { \"url\" : \"https://a.b\" , \"type\" : \"open_page\" } , \"status\" : \"failed\" }", .action = .open_page, .targets = &.{"https://a.b"}, .failed = true },
         .{ .item = "{\"action\":{\"type\":\"find_in_page\",\"url\":\"u\",\"pattern\":\"p\",\"pattern\":\"q\"},\"action\":{\"type\":\"search\"}}", .action = .find_in_page, .targets = &.{"u"}, .pattern = "p" },
         .{ .item = "{\"action\":{\"type\":\"search\",\"query\":7}}", .action = .search },
-        // Every string of `queries`, in provider order.
         .{ .item = "{\"action\":{\"type\":\"search\",\"queries\":[ \"first\" , \"second\", \"third\" ]}}", .action = .search, .targets = &.{ "first", "second", "third" } },
-        // A `query` comes first and its repeat at the head of `queries` is the same search.
         .{ .item = "{\"action\":{\"type\":\"search\",\"queries\":[\"a\",\"b\"],\"query\":\"a\"}}", .action = .search, .targets = &.{ "a", "b" } },
         .{ .item = "{\"action\":{\"type\":\"search\",\"query\":\"a\",\"queries\":[\"b\",\"a\"]}}", .action = .search, .targets = &.{ "a", "b", "a" } },
         .{ .item = "{\"action\":{\"type\":\"search\",\"queries\":[]}}", .action = .search },

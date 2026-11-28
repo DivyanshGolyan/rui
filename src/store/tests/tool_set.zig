@@ -164,7 +164,6 @@ test "loaded tools preserve and intersect a saved subset through the tool set" {
     }.run);
 }
 
-// All subsets of an ordinary Action, discovery, and a provider tool, in bit order.
 const loaded_tool_selections = [_][]const []const u8{
     &.{},
     &.{"bash"},
@@ -199,8 +198,6 @@ test "loaded tools configure implicit changes cover every three-tool intent and 
             defer storage.close() catch unreachable;
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-            // Every valid prior intent. Expected replacements are explicit oracles,
-            // including empty and nonempty intersections without discovery.
             const Prior = struct { tools: usize, loaded: usize, expected: [8]usize };
             const prior_intents = [_]Prior{
                 .{ .tools = 0, .loaded = 0, .expected = .{ 0, 1, 2, 3, 4, 5, 6, 7 } },
@@ -257,7 +254,6 @@ test "loaded tools configure explicit selections retain membership and reachabil
             const a = Outcome.accepted;
             const o = Outcome.outside;
             const u = Outcome.unreachable_set;
-            // Rows select tools; columns select explicitly loaded tools.
             const outcomes = [8][8]Outcome{
                 .{ a, o, o, o, o, o, o, o },
                 .{ u, a, o, o, o, o, o, o },
@@ -307,7 +303,6 @@ test "loaded tools configure fallback changes saved and resumed Sessions only wi
         fn run(case: *store_testing.Case) !void {
             const original_tools = loaded_tool_selections[7];
             const original_loaded = loaded_tool_selections[3];
-            // Both an empty intersection and a surviving ordinary tool need fallback.
             for ([_]usize{ 4, 5 }) |next_index| {
                 const next_tools = loaded_tool_selections[next_index];
                 var tmp = std.testing.tmpDir(.{});
@@ -354,7 +349,6 @@ test "loaded tools configure fallback changes saved and resumed Sessions only wi
                     try expectCurrentLoadedRevision(&storage, session.slice(), 3);
                     try expectLoadedRevision(&storage, session.slice(), 1, original_tools, original_loaded);
                     try expectLoadedRevision(&storage, session.slice(), 2, original_tools, original_loaded);
-                    // Requests completed before the change keep their frozen offers.
                     const old_offer = try store_testing.queryU64(&storage, "SELECT tool_set_id FROM model_operation WHERE session_ref=?1 AND settings_revision=2", .{session.slice()});
                     try expectToolSetNames(&storage, old_offer, original_loaded);
                     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE session_ref=?1 AND settings_revision=1 AND tool_set_id=?2", .{ session.slice(), old_offer }));
@@ -1091,8 +1085,6 @@ test "creation receipts retain maximum configured and loaded tools" {
     }.run);
 }
 
-// SH-118: an app record a lane root declares reads back through the offer and the saved selection with the digest it
-// was saved with, on both engines.
 test "SH-118 a tool record read back from the Store through the offer, the selection and readHostToolSet has the digest it was saved with" {
     try store_testing.forEachEngine(struct {
         fn run(engine: *store_testing.Case) !void {
@@ -1110,14 +1102,12 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
             const app_set = try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM session WHERE session_ref=?1", .{reply.accepted.session.slice()});
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record WHERE owner='app' AND name='ask' AND replay='safe' AND restart_limit=2 AND wait_ms=5000", .{}));
 
-            // The declared record's digest, rebuilt by the same owner the offer and the selection use.
             const decl_arena = try std.testing.allocator.alloc(u8, app_tools.arena_bytes);
             defer std.testing.allocator.free(decl_arena);
             var decl_fixed: std.heap.FixedBufferAllocator = .init(decl_arena);
             const declared = app_tools.parse(decl_fixed.allocator(), declaration).declared;
             const saved_digest = tool_record.recordDigest(&declared.records[0]);
 
-            // The offer and the saved selection rebuild it from the same rows.
             const names = try command_input.ToolsField.of(&.{"ask"});
             var offer: tool_offer_domain.Freeze = .{};
             var selection: tool_set_domain.SavedSelection = .{ .names = &names };
@@ -1135,9 +1125,6 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
     }.run);
 }
 
-// SH-144: a lane root's configure saves its declared app tools as one tool set that the Session names; replacing the
-// declaration changes that set, an empty list clears it, a child refuses a declaration by name, and a replayed
-// create keeps one set. Both engines run the same Store API calls.
 fn declareAppTools(configuration: *wire_request.Configuration, bytes: []const u8) void {
     configuration.app_tools = .{ .state = .value, .borrowed = bytes.ptr, .length = bytes.len, .digest = protocol.contentDigest(bytes) };
 }
@@ -1163,7 +1150,6 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             try std.testing.expect(first_set > 0);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT member_count FROM tool_set WHERE tool_set_id=?1", .{first_set}));
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record WHERE owner='app' AND name='ask' AND replay='safe' AND restart_limit=2 AND wait_ms=5000", .{}));
-            // The saved set's digest is the set digest of the declared record, as the offer and selection rebuild it.
             const decl_arena = try std.testing.allocator.alloc(u8, app_tools.arena_bytes);
             defer std.testing.allocator.free(decl_arena);
             var decl_fixed: std.heap.FixedBufferAllocator = .init(decl_arena);
@@ -1175,12 +1161,10 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             var selection: tool_set_domain.SavedSelection = .{ .names = &set_names };
             try storage.readToolDigestsForTesting(first_set, &set_names, &offer, &selection);
             try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection()).digest);
-            // A replayed create answers the same Session and keeps its set.
             const replay = try storage.configure(&create, .{});
             try std.testing.expect(replay.accepted.replayed);
             try std.testing.expectEqual(first_set, try store_testing.queryU64(&storage, "SELECT app_tool_set_id FROM session WHERE session_ref=?1", .{root}));
 
-            // A configure with a new declaration replaces the set and records the change once.
             var replace: wire_request.ConfigureCommand = .{};
             try replace.key.set("app-root-replace");
             try replace.session.set(root);
@@ -1190,7 +1174,6 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             try std.testing.expect(second_set != first_set);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_change WHERE session_ref=?1 AND field='app_tools'", .{root}));
 
-            // An empty list clears the declaration: the Session names no set.
             var clear: wire_request.ConfigureCommand = .{};
             try clear.key.set("app-root-clear");
             try clear.session.set(root);
@@ -1198,7 +1181,6 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             try std.testing.expect((try storage.configure(&clear, .{})) == .accepted);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE session_ref=?1 AND app_tool_set_id IS NULL", .{root}));
 
-            // A child, attached to the root, may not declare app tools.
             var child: wire_request.ConfigureCommand = .{};
             try child.key.set("app-child");
             child.configuration = try shared_fixtures.testingAgentSpec(&.{}, "bypass");
@@ -1209,7 +1191,6 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             declareAppTools(&child.configuration, second);
             const refused = try storage.configure(&child, .{});
             try std.testing.expectEqual(protocol.ConfigurationRejection.app_tools_on_child, refused.rejected.code);
-            // An empty list is a declaration too: a child refuses it as well.
             try child.key.set("app-child-empty");
             declareAppTools(&child.configuration, "[]");
             const refused_empty = try storage.configure(&child, .{});
@@ -1218,11 +1199,8 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
     }.run);
 }
 
-// SH-145: a lane root's configure or create saves a declared app tool set of any supported size in one transaction,
-// whether its texts are fresh or already stored, and the set reads back with every declared record.
 const declared_counts = [_]usize{ 1, 8, app_tools.max_records };
 
-/// One declaration of `count` tools whose texts carry `tag`; `wait_ms` changes each record's digest without changing its texts.
 fn writeAppDeclaration(buffer: []u8, count: usize, tag: []const u8, wait_ms: u32) ![]const u8 {
     var writer = std.Io.Writer.fixed(buffer);
     try writer.writeByte('[');
@@ -1272,8 +1250,6 @@ test "SH-145 a lane root saves a declared app tool set of every supported size o
             var tag_buffer: [32]u8 = undefined;
             var key_buffer: [64]u8 = undefined;
             for (declared_counts) |count| {
-                // Fresh texts are tagged per count and operation, so no earlier declaration has stored them. The
-                // stored-texts declaration repeats the tag with another wait_ms: its records differ, its texts do not.
                 const fresh_create = try writeAppDeclaration(&document, count, try std.fmt.bufPrint(&tag_buffer, "c{d}-create", .{count}), 1000);
                 var create = try store_testing.completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh125-create-fresh-{d}", .{count}), "", workspace, "model-a");
                 declareAppTools(&create.configuration, fresh_create);
@@ -1316,13 +1292,10 @@ test "SH-145 a lane root saves a declared app tool set of every supported size o
     }.run);
 }
 
-// SH-161..SH-172: the tools a model request carries from its lane's declared app tools, read through the request page
-// the provider reads (admission freezes the offer; the page walks its tool set).
 const two_app_tools = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"other\",\"description\":\"Other.\",\"input_schema\":{\"type\":\"object\"}}]";
 const ask_app_tool = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
 const unserved_answer = "No app is serving this tool yet.";
 
-/// The tools one model request carries, by name and owner, in the order its request page lists them.
 const Offered = struct {
     count: usize = 0,
     names: [@import("../../tool_name.zig").max_offered_tools]@FieldType(historical_domain.HistoricalTool, "name") = undefined,
@@ -1336,13 +1309,11 @@ const Offered = struct {
     }
 };
 
-/// Admits the Session's next model request after a Message, and returns its binding.
 fn admitMessage(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, session: []const u8) !AttemptBinding {
     try submitTestMessage(storage, tmp, key, key, session, "question");
     return (try storage.admitNextModelAttempt(.{})).?.permit.binding;
 }
 
-/// Reads the tools the request `binding` carries, as its request page walks them.
 fn offerOf(storage: *Store, binding: AttemptBinding, out: *Offered) !void {
     var view: TestingPage = undefined;
     view.open(storage, binding);
@@ -1364,7 +1335,6 @@ fn offerOf(storage: *Store, binding: AttemptBinding, out: *Offered) !void {
 fn createRoot(storage: *Store, key: []const u8, declaration: ?[]const u8, buffer: []u8) ![]const u8 {
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
     var create = try store_testing.completeConfiguration(key, "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
-    // The creation profile, so a child that names no tools is within its parent's tools (as a Host's own roots are).
     create.configuration.tools = .{};
     if (declaration) |document| declareAppTools(&create.configuration, document);
     const reply = try storage.configure(&create, .{});
@@ -1379,7 +1349,6 @@ fn copyRef(buffer: []u8, ref: []const u8) []const u8 {
 
 const ChildReply = union(enum) { accepted: []const u8, rejected: protocol.ConfigurationRejection };
 
-/// A child attached to `parent`: it names `tools`, or none when `tools` is null.
 fn configureChild(storage: *Store, key: []const u8, parent: []const u8, tools: ?[]const []const u8, buffer: []u8) !ChildReply {
     var child: wire_request.ConfigureCommand = .{};
     try child.key.set(key);
@@ -1670,8 +1639,6 @@ test "SH-172 after an unserved app call settles, the next model request carries 
     }.run);
 }
 
-// SH-170: a model call to an app tool that no app serves yet resolves its Action once, as failed, with the text the
-// model reads; the Action's answer is one content row, and no app call waits on a runner.
 test "SH-170 a model call to an app tool no app serves yet resolves once as failed with the text the model reads" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1700,9 +1667,6 @@ test "SH-170 a model call to an app tool no app serves yet resolves once as fail
     }.run);
 }
 
-// SH-160: configure and start_agent resolve a lane's names alike. A Host tool and a lane app tool are accepted and an
-// unknown name is refused by name. The app tool reaches a child through its parent's own tools, so the lane round,
-// not an earlier Host-only check, decides on both paths.
 const lane_declaration = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
 const LaneCase = struct { name: []const u8, refused: bool };
 const lane_cases = [_]LaneCase{
@@ -1724,7 +1688,6 @@ test "SH-160 configure and start_agent resolve a lane's names alike: a Host tool
             var key_buffer: [96]u8 = undefined;
             var text_buffer: [256]u8 = undefined;
             for (lane_cases, 0..) |lane_case, index| {
-                // The root declares the app tool, then names it once the lane holds it: configure reads the lane on update.
                 var create = try completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh160-root-{d}", .{index}), "", workspace, "model-a");
                 declareAppTools(&create.configuration, lane_declaration);
                 create.configuration.tools = try .of(&.{ "find_tools", "start_agent" });
@@ -1737,7 +1700,6 @@ test "SH-160 configure and start_agent resolve a lane's names alike: a Host tool
                 names.configuration.tools = try .of(&.{ "ask", "find_tools", "start_agent" });
                 try std.testing.expect((try storage.configure(&names, .{})) == .accepted);
 
-                // configure: a child of the root names the case's tool on create.
                 var child: wire_request.ConfigureCommand = .{};
                 try child.key.set(try std.fmt.bufPrint(&key_buffer, "sh160-child-{d}", .{index}));
                 child.configuration = try testingAgentSpec(&.{lane_case.name}, "ask");
@@ -1748,9 +1710,6 @@ test "SH-160 configure and start_agent resolve a lane's names alike: a Host tool
                     try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, configured.rejected.code);
                 } else try std.testing.expect(configured == .accepted);
 
-                // start_agent refuses an unknown name by name. Its acceptance of a Host or lane name is covered elsewhere (the MCP
-                // missing-tool test starts a child). An app-only name reaches the model's offer, which this branch does not project
-                // yet (pr-b2b does), so this check runs only for the unknown name.
                 if (!lane_case.refused) continue;
                 var start_root_command = try completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh160-start-root-{d}", .{index}), "", workspace, "model-a");
                 declareAppTools(&start_root_command.configuration, lane_declaration);
@@ -1777,9 +1736,6 @@ test "SH-160 configure and start_agent resolve a lane's names alike: a Host tool
     }.run);
 }
 
-// SH-173: an app tool never shares a name with a Host tool. A declaration that names a Host tool, an MCP tool included, is
-// refused by name on configure. An app tool that a Host tool of its name arrives beside is not offered on the next request,
-// narrowed or not, and the Host tool takes the name in the offer.
 test "SH-173 an app tool never shares a name with a Host tool: a clashing declaration is refused by name, and a later Host tool takes the name in the offer" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1791,7 +1747,6 @@ test "SH-173 an app tool never shares a name with a Host tool: a clashing declar
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
 
-            // An MCP tool named like the declared app tool is in the Host set: the declaration is refused by name.
             const clash = comptime testingHostToolRecords(&.{.{ .name = "ask", .owner = .mcp, .server = "notes", .description = "Saved tool", .input_schema = "{\"type\":\"object\"}" }});
             var clash_digests: [clash.len][32]u8 = undefined;
             for (&clash, &clash_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
@@ -1801,7 +1756,6 @@ test "SH-173 an app tool never shares a name with a Host tool: a clashing declar
             const refused = try storage.configure(&refused_create, .{});
             try std.testing.expectEqual(protocol.ConfigurationRejection.app_tool_host_clash, refused.rejected.code);
 
-            // With no clash, an unnarrowed root offers both its app tools, and a root that names one offers that one alone.
             try storage.saveHostToolSet(&tool_defs.built_in_tool_set);
             var buffer: [128]u8 = undefined;
             const root = try createRoot(&storage, "sh173-root", two_app_tools, &buffer);
@@ -1823,12 +1777,10 @@ test "SH-173 an app tool never shares a name with a Host tool: a clashing declar
             try std.testing.expectEqual(tool_record.Owner.app, narrow.owner("ask").?);
             try std.testing.expect(narrow.owner("other") == null);
 
-            // A Host tool named `other` arrives: the root's next request offers the Host tool, not the app tool, and keeps `ask`.
             const shadow = comptime testingHostToolRecords(&.{.{ .name = "other", .owner = .mcp, .server = "notes", .description = "Later tool", .input_schema = "{\"type\":\"object\"}" }});
             var shadow_digests: [shadow.len][32]u8 = undefined;
             for (&shadow, &shadow_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
             try storage.saveHostToolSet(&.{ .records = &shadow, .digests = &shadow_digests });
-            // The Host tool joins the root's selection by name: a profile does not offer every Host tool, only the ones named.
             var takes_name: wire_request.ConfigureCommand = .{};
             try takes_name.key.set("sh173-takes-name");
             try takes_name.session.set(root);
@@ -1844,9 +1796,6 @@ test "SH-173 an app tool never shares a name with a Host tool: a clashing declar
     }.run);
 }
 
-// SH-174: a request's offer holds the Host's whole tool set beside every app tool a lane declares, with each app name at
-// the full 64 bytes. The offer is sized from max_offered_tools, which counts the Host tools and
-// the app records, so this is the largest offer the owner admits.
 test "SH-174 a request offers the Host's full tool set beside every app tool a lane declares, at the largest name sizes" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1855,7 +1804,6 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
                 @setEvalBranchQuota(10_000_000);
                 const count = tool_name.max_offered_tools - app_tools.max_records - tool_defs.built_in_tool_set.records.len;
                 var records: [count]tool_defs.Record = undefined;
-                // The root names every Host tool: those names and the stubs fill the configurable list's bytes (its separators counted once).
                 var builtin_bytes: usize = 0;
                 var builtin_count: usize = 0;
                 for (tool_defs.built_in_tool_set.records) |record| {
@@ -1879,7 +1827,6 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
                 break :blk records;
             };
             const records = comptime testingHostToolRecords(&host_extras);
-            // The names the root configures: the Host's built-ins, then every stub.
             const configured_names = comptime blk: {
                 var names: [tool_defs.built_in_tool_set.records.len + host_extras.len][]const u8 = undefined;
                 var at: usize = 0;
@@ -1902,7 +1849,6 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
             defer storage.close() catch unreachable;
             try storage.saveHostToolSet(&.{ .records = &records, .digests = &digests });
 
-            // Every app name is 64 bytes, so the app names take the whole app-name budget.
             var document: [app_tools.max_document_bytes]u8 = undefined;
             var writer = std.Io.Writer.fixed(&document);
             try writer.writeByte('[');
@@ -1945,13 +1891,11 @@ test "SH-174 a request offers the Host's full tool set beside every app tool a l
 const ask_and_other_declaration = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"other\",\"description\":\"Other.\",\"input_schema\":{\"type\":\"object\"}}]";
 const lookup_and_ask_declaration = "[{\"name\":\"lookup\",\"description\":\"App lookup.\",\"input_schema\":{\"type\":\"object\"}},{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
 
-/// The Session reference a configure returned, copied out of the reply so a later configure cannot overwrite it.
 fn keepRef(buffer: []u8, ref: []const u8) []const u8 {
     @memcpy(buffer[0..ref.len], ref);
     return buffer[0..ref.len];
 }
 
-/// A configure that must be accepted: a refusal fails the test by naming the step and the code it returned.
 fn expectAccepted(step: []const u8, reply: anytype) !void {
     switch (reply) {
         .accepted => {},
@@ -1960,10 +1904,6 @@ fn expectAccepted(step: []const u8, reply: anytype) !void {
     }
 }
 
-// SH-175: one lane resolver decides a configure's names: the declaration the request carries (create, replace or clear),
-// else the saved lane, with Host precedence. A parent narrows its children's app tools only by naming app tools the Host
-// does not shadow. start_agent resolves the same names through the same lane round; its acceptance of an app-only
-// name needs the model offer projecting app tools, which pr-b2b adds, so it is not checked on this branch.
 test "SH-175 configure resolves names through the lane's effective declaration, and a Host-shadowed app tool narrows no parent" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -1977,7 +1917,6 @@ test "SH-175 configure resolves names through the lane's effective declaration, 
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var refs: [4][128]u8 = undefined;
 
-            // Create: the declaration and a selection of its name in one request.
             var created = try completeConfiguration("sh175-create", "", workspace, "model-a");
             declareAppTools(&created.configuration, ask_and_other_declaration);
             created.configuration.tools = try .of(&.{ "ask", "find_tools" });
@@ -1985,7 +1924,6 @@ test "SH-175 configure resolves names through the lane's effective declaration, 
             try expectAccepted("created", created_reply);
             const root = keepRef(&refs[0], created_reply.accepted.session.slice());
 
-            // Replace: the new declaration drops `other`, so naming it is refused; naming the kept `ask` is accepted.
             var replace_other: wire_request.ConfigureCommand = .{};
             try replace_other.key.set("sh175-replace-other");
             try replace_other.session.set(root);
@@ -1999,7 +1937,6 @@ test "SH-175 configure resolves names through the lane's effective declaration, 
             replace_ask.configuration.tools = try .of(&.{ "ask", "find_tools" });
             try expectAccepted("replace_ask", try storage.configure(&replace_ask, .{}));
 
-            // Clear: an empty declaration leaves the lane no app tools, so naming `ask` is refused.
             var clear: wire_request.ConfigureCommand = .{};
             try clear.key.set("sh175-clear");
             try clear.session.set(root);
@@ -2007,15 +1944,12 @@ test "SH-175 configure resolves names through the lane's effective declaration, 
             clear.configuration.tools = try .of(&.{"ask"});
             try std.testing.expectEqual(protocol.ConfigurationRejection.unknown_tool, (try storage.configure(&clear, .{})).rejected.code);
 
-            // Omitted: an update without appTools keeps the saved declaration, so the name resolves.
             var omitted: wire_request.ConfigureCommand = .{};
             try omitted.key.set("sh175-omitted");
             try omitted.session.set(root);
             omitted.configuration.tools = try .of(&.{ "ask", "find_tools" });
             try expectAccepted("omitted", try storage.configure(&omitted, .{}));
 
-            // A root declares `lookup` while the Host has none, and names it. Then an MCP `lookup` arrives in the Host set:
-            // it shadows the app tool, so a declaration that names it is refused by name (app_tool_host_clash).
             var shadowed = try completeConfiguration("sh175-shadowed", "", workspace, "model-a");
             declareAppTools(&shadowed.configuration, lookup_and_ask_declaration);
             shadowed.configuration.tools = try .of(&.{"lookup"});
@@ -2031,8 +1965,6 @@ test "SH-175 configure resolves names through the lane's effective declaration, 
             clashing.configuration.tools = try .of(&.{"ask"});
             try std.testing.expectEqual(protocol.ConfigurationRejection.app_tool_host_clash, (try storage.configure(&clashing, .{})).rejected.code);
 
-            // A child of that root names `ask`: the shadowed `lookup` narrows nothing, so `ask` is offered to it.
-            // A child inherits its parent's workspace, so its spec names none.
             var child_ask: wire_request.ConfigureCommand = .{};
             try child_ask.key.set("sh175-child-ask");
             child_ask.configuration = try testingAgentSpec(&.{"ask"}, "ask");
@@ -2040,7 +1972,6 @@ test "SH-175 configure resolves names through the lane's effective declaration, 
             try child_ask.configuration.parent.value.set(shadow_root);
             try expectAccepted("child_ask", try storage.configure(&child_ask, .{}));
 
-            // A real subset: the root names `ask` alone of its two app tools, so its child may not name `other`.
             var subset_root_command = try completeConfiguration("sh175-subset-root", "", workspace, "model-a");
             declareAppTools(&subset_root_command.configuration, ask_and_other_declaration);
             subset_root_command.configuration.tools = try .of(&.{ "ask", "find_tools" });
@@ -2059,9 +1990,6 @@ test "SH-175 configure resolves names through the lane's effective declaration, 
 
 const ask_only_declaration = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
 
-// SH-176: settlement classifies a call by the owner its frozen offer gives the name. A Host tool that takes an app tool's
-// name while the request is in flight does not reclassify the call the model was offered as the app's. A Host tool
-// already present at admission is what the projection offers, and the app tool it shadows is not offered.
 test "SH-176 settlement classifies a call by its frozen offer's owner, and a Host tool present at admission shadows the app tool" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -2079,7 +2007,6 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
             var root_buffer: [128]u8 = undefined;
             for ([_]bool{ false, true }) |narrowed| {
                 const tag = if (narrowed) "narrow" else "wide";
-                // In flight: the Host tool takes the app tool's name after the request is admitted, before it settles.
                 try storage.saveHostToolSet(&tool_defs.built_in_tool_set);
                 var create = try store_testing.completeConfiguration(try std.fmt.bufPrint(&key_buffer, "sh176-root-{s}", .{tag}), "", workspace, "model-a");
                 declareAppTools(&create.configuration, two_app_tools);
@@ -2103,9 +2030,6 @@ test "SH-176 settlement classifies a call by its frozen offer's owner, and a Hos
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND resolution_code='failed'", .{binding.operation_id}));
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE parent_operation_id=?1 AND resolution_code IS NULL", .{binding.operation_id}));
 
-                // At admission: the root was declared before the Host tool came, and now the Host tool is in the set, so the next request
-                // offers the Host tool for the name and no app tool of that name.
-                // A selection saved before the Host tool came holds the app member; the narrowed root names the tool again to hold the Host one.
                 if (narrowed) {
                     var refresh: wire_request.ConfigureCommand = .{};
                     try refresh.key.set(try std.fmt.bufPrint(&key_buffer, "sh176-refresh-{s}", .{tag}));

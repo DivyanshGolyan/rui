@@ -175,7 +175,6 @@ fn visibleEntrySql(comptime entry: []const u8) []const u8 {
     return "NOT EXISTS(SELECT 1 FROM message_admission hidden WHERE hidden.admission_id=" ++ entry ++ ".source_admission_id AND hidden.source_kind=4)";
 }
 
-/// One CTE arm per source kind. SQLite allows 4 terms in a compound SELECT, so Action values (kind 4) sit in their own CTE beside the other inputs.
 fn activityVisibleInputs(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime users: bool, comptime sources: []const u8) []const u8 {
     comptime var sql: []const u8 = "";
     inline for (sources, 0..) |source, index| {
@@ -194,8 +193,6 @@ fn activityVisibleInputs(comptime range: fn (comptime []const u8, comptime []con
 
 const input_kinds: []const u8 = &.{ 1, 2, 3, 5 };
 
-/// Published Action values (source kind 4): the same Activity rows as finals, in their own CTE.
-/// `order` bounds the two arms to one page, like the other grouped sources, so a long history of values stays one index walk.
 fn activityValueInputs(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     return activityVisibleInputs(range, kinds, false, &.{4}) ++ " UNION ALL " ++ activityVisibleInputs(range, kinds, true, &.{4}) ++ order;
 }
@@ -204,8 +201,6 @@ fn kindOn(comptime kinds: []const u8, comptime kind: u5) []const u8 {
     return std.fmt.comptimePrint("({s}/{d})%2=1", .{ kinds, @as(u64, 1) << kind });
 }
 
-/// The entries delivered to a Turn that no other source owns: the model's text (kind 3), the instruction text it was given (kind 2)
-/// and the skill text bound to a Message (kind 4). SQLite allows 4 terms in a compound SELECT, so the three sit in their own CTE beside the other inputs.
 fn activityDeliveredEntries(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) []const u8 {
     return "SELECT e.session_position AS position,0 AS ordinal,3 AS kind,e.source_admission_id AS id FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
         "WHERE e.session_ref=?1 AND e.entry_kind=3 AND " ++ kindOn(kinds, 3) ++ " AND " ++ range("e.session_position", "0") ++
@@ -243,7 +238,6 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
     };
 }
 
-/// Every kind bit. Codes 8 and 9 belonged to the deleted `sent` and `send_failed` kinds; no row carries them, so their bits select nothing.
 const all_activity_kinds = std.fmt.comptimePrint("{d}", .{(@as(u64, 1) << 18) - 2});
 
 fn activityKindCode(kind: activity_facts.Item.Kind) u5 {
@@ -474,17 +468,13 @@ pub const public_entry_joins = "LEFT JOIN turn t ON t.turn_id=e.turn_id " ++
     "LEFT JOIN model_output_item item ON item.operation_id=e.source_operation_id AND item.item_ordinal=e.source_item_ordinal " ++
     "LEFT JOIN content c ON c.content_id=e.content_id";
 
-/// An instruction entry's text is public and equals what its source saved: an authored revision's `instructions_content_id`, or the Skill catalog's instruction.
 const instruction_entry_consistent = "(e.entry_kind=2 AND c.content_id IS NOT NULL AND c.private=0 AND ((e.source_catalog_position IS NULL AND e.turn_id IS NOT NULL AND t.session_ref=e.session_ref AND " ++
     "EXISTS(SELECT 1 FROM session_revision r WHERE r.session_ref=e.session_ref AND r.revision=e.source_revision AND r.instructions_content_id=e.content_id)) OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR ";
 
-/// A skill entry's text is the public SKILL.md its Message saved, bound to a Message of the entry's own Session and Turn.
-/// The Conversation reports read the same fact, so one owner serves both.
 pub const skill_entry_consistent = "(e.entry_kind=4 AND c.content_id IS NOT NULL AND c.private=0 AND t.session_ref=e.session_ref AND EXISTS(SELECT 1 FROM message_skill skill " ++
     "JOIN message_admission owner ON owner.admission_id=skill.admission_id WHERE skill.admission_id=e.source_skill_admission_id AND skill.position=e.source_skill_position " ++
     "AND skill.content_id=e.content_id AND owner.session_ref=e.session_ref AND owner.turn_id=e.turn_id)) OR ";
 
-/// The Conversation entry a position holds. The public Conversation hides Action values (source kind 4) and instruction and skill entries (kinds 2 and 4); the Activity feed keeps them.
 fn entryRead(comptime hide_values: bool) type {
     return rsql.Read(.{
         .sql = publicEntryRead("e.content_id,e.turn_id,e.source_revision,CASE WHEN e.entry_kind=1 THEN m.admitted_at END AS admitted_at," ++
@@ -502,8 +492,6 @@ fn entryRead(comptime hide_values: bool) type {
 const public_entry = entryRead(true);
 const activity_entry = entryRead(false);
 
-/// The Action whose saved Resolution a tool result row shows: the owner of a parts result.
-/// A rejection or a background notice has none.
 fn resolutionActionSql(comptime call: []const u8, comptime action: []const u8) []const u8 {
     return "CASE WHEN " ++ call ++ ".rejection_content_id IS NULL AND " ++ action ++ ".background_content_id IS NULL THEN " ++ action ++ ".action_id END";
 }
@@ -539,21 +527,18 @@ const public_tool_result = rsql.Read(.{
     .compound = true,
 });
 
-/// `owner` is the Message admission or the resolved Action that may hold a parts value; null for model text.
 pub const PublicContent = struct { id: i64, value: content_value.Value, tool_operation: ?u64, admitted_at: ?u64, at: u64, source_action: ?u64 = null, owner: ?content_value.Owner = null, turn: ?u64 = null, revision: ?u64 = null };
 
 const PublicContentRead = struct {
     position: u64,
     ordinal: u64,
     sender: ?*?activity_facts.NamedPeer = null,
-    /// The Activity row a skill entry fills; null for every other read.
     skill: ?*activity_facts.Item.Skill = null,
     content: PublicContent = undefined,
     missing: missing_assistant_entry.Result = null,
     metadata: content_metadata.Row = undefined,
     outcome: ToolOutcomeCheck = .{},
     count: RowCount = .{},
-    /// The Activity feed keeps Action values; the public Conversation hides them.
     values: bool = false,
 
     fn queue(read: *PublicContentRead, a: *ReadAccess, session: []const u8) void {
@@ -572,7 +557,6 @@ const PublicContentRead = struct {
         if (!row.consistent) return error.CorruptStore;
         if (@TypeOf(row.*) == public_entry.Row or @TypeOf(row.*) == activity_entry.Row) {
             read.content = .{ .id = @intCast(row.content_id.get()), .value = undefined, .tool_operation = null, .admitted_at = if (row.admitted_at) |second| second.get() else null, .at = row.recorded_at.get(), .source_action = if (row.source_action) |action| action.get() else null, .owner = if (row.admission) |admission| .{ .message = admission.get() } else null, .turn = if (row.turn_id) |turn| turn.get() else null, .revision = if (row.source_revision) |revision| revision.get() else null };
-            // A skill entry fills the row it was read for; any other entry read for a skill row, or a skill entry read for another kind, is inconsistent.
             if (row.skill_admission) |admission| {
                 const skill = read.skill orelse return error.CorruptStore;
                 skill.* = .{ .admission = admission.get(), .turn = (row.turn_id orelse return error.CorruptStore).get(), .ordinal = (row.skill_position orelse return error.CorruptStore).get(), .name = row.skill_name orelse return error.CorruptStore, .content = undefined };
@@ -636,12 +620,9 @@ const stored_presentation = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// The columns and join that bring a resolved call's outcome line to a read, with the label of the Session it names.
-/// Every read that builds a presentation selects these from the action as `a`, so the outcome has one reader.
 pub const outcome_columns = "a.outcome_text,a.outcome_link_at,a.outcome_link_session,outcome_session.label AS outcome_label,a.outcome_completion";
 pub const outcome_join = "LEFT JOIN session outcome_session ON outcome_session.session_ref=a.outcome_link_session";
 
-/// What `outcome_columns` read, kept together until `presentationOf` turns it into a Line.
 pub const StoredOutcome = struct {
     text: ?Bounded(tool_presentation.max_description_bytes) = null,
     link_at: ?u64 = null,
@@ -663,30 +644,23 @@ pub const StoredOutcome = struct {
     }
 };
 
-/// The columns and joins that bring a saved call's facts to a read: its tool's name (inline, bounded), the rejection, the label the
-/// model gave, the Session it named and that Session's label now. Every read that shows a call's line selects these from the call
-/// as `call`, so the line has one reader (`StoredCall.line`). `prefix` names the columns; `name` and `subject` name the joined rows.
 pub fn call_line_columns(comptime call: []const u8, comptime name: []const u8, comptime subject: []const u8, comptime prefix: []const u8) []const u8 {
     return "CASE WHEN " ++ name ++ ".byte_length<=" ++ std.fmt.comptimePrint("{d}", .{activity_read.CallText.max_tool_bytes}) ++ " THEN @payload(" ++ name ++ ") END AS " ++ prefix ++ "tool," ++
         call ++ ".rejection_code AS " ++ prefix ++ "rejection," ++ call ++ ".label AS " ++ prefix ++ "label," ++ call ++ ".subject AS " ++ prefix ++ "subject," ++
         subject ++ ".label AS " ++ prefix ++ "subject_label";
 }
 
-/// `join` is "JOIN" where the call is always there and "LEFT JOIN" where the call may be absent.
 pub fn call_line_joins(comptime join: []const u8, comptime call: []const u8, comptime name: []const u8, comptime subject: []const u8) []const u8 {
     return join ++ " content " ++ name ++ " ON " ++ name ++ ".content_id=" ++ call ++ ".name_content_id " ++ call_subject_join(call, subject);
 }
 
-/// Only the Session a call named, for a read that has already joined the tool's name.
 pub fn call_subject_join(comptime call: []const u8, comptime subject: []const u8) []const u8 {
     return "LEFT JOIN session " ++ subject ++ " ON " ++ subject ++ ".session_ref=" ++ call ++ ".subject";
 }
 
 pub const CallTool = activity_read.CallText.Tool;
-/// The Session a call named: a Session ID, which is all the write path saves and all the column holds.
 pub const CallSubject = Bounded(session_id.bytes);
 
-/// What `call_line_columns` read, kept together until `line` turns it into the call's Line.
 pub const StoredCall = struct {
     tool: ?CallTool = null,
     rejection: ?tool_proposal.Rejection = null,
@@ -694,8 +668,6 @@ pub const StoredCall = struct {
     subject: ?CallSubject = null,
     subject_label: ?Bounded(tool_presentation.max_label_bytes) = null,
 
-    /// The call's line (`tool_line.of`), or null where it has none. A name too long to be a tool's names no tool, so a call that a tool
-    /// served with one is a corrupt Store, and a call nothing served has no line.
     pub fn line(self: *const StoredCall) error{CorruptStore}!?tool_presentation.Line {
         const tool = self.tool orelse return if (self.rejection != null) null else error.CorruptStore;
         return tool_line.of(.{
@@ -707,7 +679,6 @@ pub const StoredCall = struct {
         }) catch return error.CorruptStore;
     }
 
-    /// The line as one plain text a reader that cannot draw a link shows: a Session it names stands as its label or its ID.
     pub fn text(self: *const StoredCall) error{CorruptStore}!?Bounded(tool_presentation.max_description_bytes) {
         const shown = try self.line() orelse return null;
         return shown.description() orelse error.CorruptStore;
@@ -756,8 +727,6 @@ const PresentationRead = struct {
     }
 };
 
-/// The one place a call's saved facts, a derived code and an authorization become a presentation.
-/// A resolved call that recorded an outcome line shows it, finished as that outcome chose; every other row shows its call line, plain, as `done`.
 pub fn presentationOf(
     call: StoredCall,
     outcome: StoredOutcome,
@@ -770,8 +739,6 @@ pub fn presentationOf(
     return tool_presentation.ToolPresentation.of(try call.line(), derived, .done, publication_position);
 }
 
-/// A hosted call's row: the action it took, how many targets the Store holds, and the leading bytes of the first target and of
-/// the pattern, from which its line is derived here and never stored. Both prefixes are public inline text or the row is corrupt.
 const hosted_call = rsql.Read(.{
     .sql = "SELECT item.hosted_action,item.call_failed,item.hosted_pattern_content_id AS pattern_content_id,op.resolved_at," ++
         "op.session_ref=item.session_ref AND op.attempt_ordinal=item.attempt_ordinal AND op.purpose=0 AND " ++
@@ -802,7 +769,6 @@ const hosted_call = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// The first served targets of a hosted call, each as the reference to its exact public text and the content that holds it.
 const hosted_targets = rsql.Read(.{
     .sql = "SELECT target.target_ordinal AS ordinal,target.content_id,content.byte_length AS length,content.digest,content.private=0 AND content.form=0 AS inline_public " ++
         "FROM model_output_item item @index(model_output_hosted_history) JOIN hosted_target target ON target.operation_id=item.operation_id AND target.item_ordinal=item.item_ordinal " ++
@@ -814,7 +780,6 @@ const hosted_targets = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// A hosted call row. The conversation page reads only the presentation; an Activity row also reads the action's facts into `action`.
 const HostedRead = struct {
     position: u64,
     presentation: *tool_presentation.ToolPresentation,
@@ -822,7 +787,6 @@ const HostedRead = struct {
     at: u64 = 0,
     count: RowCount = .{},
     served: ServedTargets = .{},
-    /// The content of each served target and of the pattern, for the `activity-content` field that names one.
     target_ids: [activity_facts.Item.HostedAction.Targets.max_served]u64 = undefined,
     pattern_id: ?u64 = null,
 
@@ -862,9 +826,7 @@ const HostedRead = struct {
     fn keep(read: *HostedRead, row: *const hosted_call.Row) error{CorruptStore}!void {
         if (!row.consistent) return error.CorruptStore;
         const kind = std.enums.fromInt(hosted_action.HostedAction, row.hosted_action) orelse return error.CorruptStore;
-        // An action of none names nothing, so a row that holds targets under it was not written by a settlement.
         if (kind == .none and (row.targets_total != 0 or row.pattern_content_id != null)) return error.CorruptStore;
-        // A settlement keeps at most `max_targets`, so a count past it was written by something else.
         if (row.targets_total > hosted_action.max_targets) return error.CorruptStore;
         const target: []const u8 = if (row.target_prefix) |*prefix| prefix.slice() else "";
         const pattern: []const u8 = if (row.pattern_prefix) |*prefix| prefix.slice() else "";
@@ -884,7 +846,6 @@ const HostedRead = struct {
         if (action.targets.len != @min(action.targets_total, activity_facts.Item.HostedAction.Targets.max_served)) return error.CorruptStore;
     }
 
-    /// The content that holds the row's `field`th exact string, counted over the targets served and then the pattern (`Item.body`).
     fn content(read: *const HostedRead, field: u8) ?struct { id: u64, reference: content_value.Reference } {
         const action = read.action orelse return null;
         const served = action.targets.served();
@@ -987,7 +948,6 @@ pub const activity_search_budget = 8 * 1024 * 1024;
 const SearchScratch = struct {
     window: [content_domain.ContentReader.content_window_bytes]u8 = undefined,
     matcher: word_search.Matcher = undefined,
-    /// The hits of the current entry, from one text value or from each of its Text parts in order.
     hits: [3]activity_facts.Search.Hit = undefined,
     hit_count: usize = 0,
     cursor: content_parts.Cursor = undefined,
@@ -1036,7 +996,6 @@ pub fn searchActivity(a: *ReadAccess, request: *const activity_read.ActivitySear
             try readItems(1, a, session_ref, end, &.{at}, (&scratch.item)[0..1], null, &located);
             scratch.hit_count = 0;
             scratch.matcher.init(request.query.slice());
-            // `Item.body` is the one owner of which rows have text and what it is; this read only searches it.
             switch (scratch.item.body()) {
                 .none => {},
                 .call => |call| {
@@ -1053,9 +1012,6 @@ pub fn searchActivity(a: *ReadAccess, request: *const activity_read.ActivitySear
                         collectHits(scratch, null);
                     },
                     .parts => |value| {
-                        // The manifest is read before any part, so a value whose manifest does not
-                        // fit the remaining budget waits for the continuation, which starts after
-                        // the last entry scanned. A first entry always fits the whole budget.
                         if (value.identity.length > budget) {
                             lower = position;
                             out.next = .{ .position = position, .ordinal = ordinal };
@@ -1100,8 +1056,6 @@ fn fieldReference(field: activity_read.ProposalFieldReference) ContentReference 
     return .{ .length = field.length, .digest = field.digest };
 }
 
-/// Searches a row's public texts as one stream, a newline between fields, each charged to the budget.
-/// No match spans the newline, and a field the budget cannot reach is not searched.
 fn searchFields(a: *ReadAccess, scratch: *SearchScratch, fields: []const ContentReference, budget: *usize) !void {
     for (fields, 0..) |reference, index| {
         if (budget.* == 0) return;
@@ -1123,8 +1077,6 @@ fn collectHits(scratch: *SearchScratch, part: ?u32) void {
     }
 }
 
-/// Searches each Text part of a parts value on its own, so no match spans two parts;
-/// hits name their part. The cursor certifies the manifest before the first part.
 fn searchParts(a: *ReadAccess, scratch: *SearchScratch, query: []const u8, value: content_domain.Value, budget: *usize) !void {
     scratch.cursor.init(value);
     while (try scratch.cursor.next(a)) |part| {
@@ -1384,7 +1336,6 @@ const call_details = rsql.Read(.{
     .cardinality = .optional,
 });
 
-/// The line of the call a details read found, as the text its Activity row carries. Checked against the proposal first.
 fn callDetailsText(details: *const call_details.Row, metadata: *const activity_read.ProposalMetadata) error{CorruptStore}!?activity_read.CallText.Description {
     try checkCallDetails(details, metadata);
     const stored: StoredCall = .{ .tool = details.tool.*, .rejection = details.rejection, .label = details.label.*, .subject = details.subject, .subject_label = details.subject_label };
@@ -1549,7 +1500,6 @@ const ItemRead = struct {
     round: u8 = 0,
     done: bool = false,
     kind: u8 = 0,
-    /// Which of a hosted row's exact strings `activity-content` opens (`Item.body` order); other rows have one text.
     field: u8 = 0,
     state: union {
         first: struct { missing: missing_assistant_entry.Result, row: activity_item.Result },
@@ -1679,14 +1629,12 @@ const ItemRead = struct {
                         const found = content.read.content;
                         item.at = found.at;
                         if (read.kind == 3) {
-                            // An assistant entry has no owner, so its projection is text or fenced.
                             item.value = .{ .assistant = .{ .content = found.value.text, .final = content.answer != null } };
                             read.exposes(@intCast(found.id), found.value);
                             read.done = true;
                             return;
                         }
                         if (read.kind == 16 or read.kind == 17) {
-                            // Instruction and skill text have no owner, so their projection is text or fenced.
                             const text = switch (found.value) {
                                 .text => |reference| reference,
                                 .parts => return error.CorruptStore,
@@ -1728,7 +1676,6 @@ const ItemRead = struct {
                     item.at = outcome.read.at;
                     if (outcome.read.content_id != null) return;
                 } else {
-                    // An outcome has no owner, so its projection is text or fenced.
                     const content = try content_parts.publicValue(&outcome.metadata, null);
                     item.value.turn_ended.content = content.text;
                     read.exposes(outcome.read.content_id.?, content);
@@ -1889,7 +1836,6 @@ pub fn openActivityContent(a: *ReadAccess, request: *const activity_read.ReadAct
         error.ContentNotFound => return err,
         else => return store_core.fence(a.store, err),
     };
-    // Only a hosted row holds more than one exact text, so a field other than the first names nothing on any other row.
     if (request.field != 0 and item.value != .hosted_call) return error.ContentNotFound;
     const content = located orelse return error.ContentNotFound;
     return .{ .store = a.store, .content_id = content.id, .reference = switch (content.value) {

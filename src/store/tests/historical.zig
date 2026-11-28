@@ -467,7 +467,6 @@ test "a tool walk longer than a page reads the rest from its next member, in ord
             break :extras tools;
         });
         fn run(case: *store_testing.Case) !void {
-            // Computed at run time: a comptime digest of every record cost 2.6 s of compile (issue #1919).
             var digests: [records.len][32]u8 = undefined;
             for (&records, &digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
             const host_tool_set: tool_defs.HostToolSet = .{ .records = &records, .digests = &digests };
@@ -1021,8 +1020,6 @@ test "historical compound detection follows compatible base floors own floors an
                     var command = try completeConfiguration("compound-selection-model", session.slice(), workspace, "model-b");
                     try std.testing.expect((try storage.configure(&command, .{})) == .accepted);
                 }
-                // Give the successor new context so its overflow can request
-                // another compaction instead of correctly exhausting this Turn.
                 try submitTestMessage(&storage, &tmp, "compound-selection-fourth", "compound-selection-fourth", session.slice(), "fourth");
                 const request = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try expectSelectedCompound(&storage, request, @intFromBool(first_compound) + @as(usize, @intFromBool(change_model)));
@@ -1081,8 +1078,6 @@ test "historical compound action-final provenance fences a Message that differs 
             try store_testing.submitTestMessageParts(&storage, &tmp, "forged-final-parts", session.slice(), &.{ .{ .bytes = "first" }, .{ .bytes = "second" } });
             const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
             const content = try store_testing.queryU64(&storage, "SELECT content_id FROM message_admission WHERE command_key='forged-final-parts'", .{});
-            // Keep the canonical Resolution plain and forge its otherwise
-            // consistent final Message to reference an unrelated compound value.
             try store_testing.exec(&storage, "UPDATE core_command SET primary_content_id=?1 WHERE command_key IN (SELECT command_key FROM message_admission WHERE source_action_id=?2)", .{ content, action });
             try store_testing.exec(&storage, "UPDATE message_admission SET content_id=?1 WHERE source_action_id=?2", .{ content, action });
             try store_testing.exec(&storage, "UPDATE conversation_entry SET content_id=?1 WHERE source_admission_id IN (SELECT admission_id FROM message_admission WHERE source_action_id=?2)", .{ content, action });

@@ -35,9 +35,6 @@ pub fn next(self: *EventStream, input: []const u8, data: *std.Io.Writer) Error!S
         const byte = input[at];
         at += 1;
         if (self.bom_read != 3) {
-            // A stream may start with a byte order mark. Part of one is
-            // part of the first line, as the U+FFFD it decodes to would be:
-            // it starts a field name no field has.
             if (byte == bom[self.bom_read]) {
                 self.bom_read += 1;
                 continue;
@@ -114,7 +111,6 @@ fn endLine(self: *EventStream, data: *std.Io.Writer) Error!bool {
             self.has_data = false;
             return true;
         },
-        // A name with no colon is a field with an empty value.
         .name => {
             self.startValue(data) catch return error.EventTooLarge;
             if (self.state == .skip) self.state = .line_start;

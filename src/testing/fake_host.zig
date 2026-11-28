@@ -1,13 +1,9 @@
-//! A scripted Host for client tests: a private Store lease and socket whose
-//! connections a test's `host.answer(fd)` serves one at a time, so client
-//! reads run over the real wire against replies the test chose.
 const std = @import("std");
 const socket_os = @import("os").socket;
 const protocol = @import("../protocol.zig");
 const platform = @import("../platform.zig");
 const host_endpoint = @import("../host_endpoint.zig");
 
-/// Serves `host.answer(fd)` on a fresh private Store socket while `action.run(host, dir, root)` runs.
 pub fn withHost(host: anytype, action: anytype) !void {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -53,7 +49,6 @@ fn Serving(comptime Host: type) type {
 }
 
 pub const Request = struct {
-    /// The request head, starting with its request line.
     head: []const u8,
     body: []const u8,
 
@@ -62,7 +57,6 @@ pub const Request = struct {
     }
 };
 
-/// Reads one whole request into `buffer`; null when the peer closed before sending one.
 pub fn readRequest(fd: std.posix.fd_t, buffer: *[8192]u8) !?Request {
     var used: usize = 0;
     const body_start = while (true) {
@@ -78,7 +72,6 @@ pub fn readRequest(fd: std.posix.fd_t, buffer: *[8192]u8) !?Request {
     return .{ .head = buffer[0..body_start], .body = buffer[body_start .. body_start + length] };
 }
 
-/// Writes one whole response; a peer that already left ends it quietly.
 pub fn respond(fd: std.posix.fd_t, status: []const u8, kind: []const u8, extra: []const u8, body: []const u8) void {
     var header: [512]u8 = undefined;
     const head = std.fmt.bufPrint(&header, "HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n{s}\r\n", .{ status, kind, body.len, extra }) catch unreachable;
@@ -92,13 +85,11 @@ pub fn respond(fd: std.posix.fd_t, status: []const u8, kind: []const u8, extra: 
     }
 }
 
-/// Answers with exact content bytes, framed as a whole content stream.
 pub fn respondContent(fd: std.posix.fd_t, bytes: []const u8) void {
     var extra: [128]u8 = undefined;
     respond(fd, "200 OK", "application/octet-stream", std.fmt.bufPrint(&extra, "X-Rui-Content-Bytes: {d}\r\nX-Rui-Next-Offset: {d}\r\n", .{ bytes.len, bytes.len }) catch unreachable, bytes);
 }
 
-/// Answers with an ordinary refusal.
 pub fn refuse(fd: std.posix.fd_t, kind: protocol.ErrorType, code: []const u8) void {
     var out: [256]u8 = undefined;
     var writer = std.Io.Writer.fixed(&out);

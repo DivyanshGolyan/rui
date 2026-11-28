@@ -544,8 +544,6 @@ test "INS-12 Full capture rejects an invalid canonical form and fences" {
         const session = try configureTestSessionAsk(&storage, "invalid-form-full-config");
         try submitTestMessage(&storage, &tmp, "invalid-form-full-first", "invalid-form-full-first", session.slice(), "first");
         try submitTestMessage(&storage, &tmp, "invalid-form-full-message", "invalid-form-full-message", session.slice(), "pending");
-        // The stop keeps pending input out of Current pressure. Full still
-        // includes the damaged Message after the valid first Message.
         var stop = try completeSessionStop("invalid-form-full-stop", session.slice());
         try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
         try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=ON");

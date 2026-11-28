@@ -298,13 +298,11 @@ const ToolNames = struct {
     row: set_names.Row,
     tools: [tool_defs.max_tools][]const u8,
     loaded: [tool_defs.max_tools][]const u8,
-    /// The app tool set the Session declares (its lane root's appTools): names only, as the other lists.
     app_row: app_names.Row = undefined,
     app_found: store_access.Found = undefined,
     app: [app_tools.max_records][]const u8 = undefined,
 };
 
-/// The lane root's declared set, read through the lane Session that holds it: a child's own app_tool_set_id is NULL.
 const app_names = rsql.Read(.{
     .sql = "SELECT lane.app_tool_set_id AS set_id," ++ tool_set.namesSql("lane.app_tool_set_id") ++ " AS names FROM session lane WHERE lane.session_ref=?1",
     .Args = struct { lane: []const u8 },

@@ -486,8 +486,6 @@ test "schema 53 moves forward with loaded tools defaulting to NULL" {
         try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ table, .{})) > 0);
         try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM " ++ table ++ " WHERE loaded_tool_set_id IS NOT NULL", .{}));
     }
-    // The step to 89 deletes the saved refusals that named no missing setting and keeps every other
-    // command; their keys are fresh again and are refused with the settings they lack.
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE command_key IN ('legacy-configure','legacy-create-message')", .{}));
     try std.testing.expect((try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command", .{})) > 0);
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM core_command WHERE missing_settings IS NOT NULL", .{}));
@@ -505,7 +503,6 @@ test "schema 53 moves forward with loaded tools defaulting to NULL" {
     try std.testing.expect(message_replay == .rejected);
     try std.testing.expect(!message_replay.rejected.replayed);
     try std.testing.expectEqual(protocol.MessageRejection.missing_settings, message_replay.rejected.code);
-    // The saved set exists exactly on a missing_settings row, and only as 1 through 7.
     const database = storage.sqliteDatabase();
     for ([_][:0]const u8{
         "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq,missing_settings) VALUES('bad-a',1,'',zeroblob(32),0,'missing_settings',0,0,900001,NULL)",
@@ -738,10 +735,6 @@ fn admission(comptime zero_digest: []const u8, comptime key: []const u8, comptim
         seq ++ ",'" ++ session ++ "','" ++ key ++ "',(SELECT MIN(content_id) FROM content),1793781800," ++ from ++ ");";
 }
 
-// Format 87 Sessions covering every creator case: started by another Session (peer01), started by a
-// person and later messaged by a Session (pers01), first Message sent to itself (sefx01), no Message
-// (empt01), and a saved creator that differs from the first sender (kept01).
-// `zero_digest` is the dialect's 32 zero bytes; the MySQL migration check loads the same fixture.
 pub fn format87FixtureSql(comptime zero_digest: []const u8) []const u8 {
     return copySession("peer01", "101") ++ copySession("pers01", "102") ++ copySession("sefx01", "103") ++
         copySession("empt01", "104") ++ copySession("kept01", "105") ++
@@ -782,12 +775,9 @@ test "schema 88 creator migration names the Session that sent each Session's fir
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session WHERE session_ref='peer01' AND creator_ref='rhvzwc'"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session WHERE session_ref='kept01' AND creator_ref='rhvzwc'"));
     try std.testing.expectEqual(@as(u32, 3), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session WHERE session_ref IN ('pers01','sefx01','empt01') AND creator_ref IS NULL"));
-    // The migration names a creator and nothing else: no lifecycle parent appears.
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session WHERE session_ref IN ('peer01','pers01','sefx01','empt01','kept01') AND parent_ref IS NOT NULL"));
-    // Baseline Sessions keep their creator unless their own first Message came from another Session.
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session s JOIN before_creators b ON b.session_ref=s.session_ref WHERE b.creator_ref IS NOT NULL AND s.creator_ref IS NOT b.creator_ref"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_foreign_key_check"));
-    // The step to 97 drops the sender-side record and keeps each peer Message's sender.
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM sqlite_schema WHERE name IN ('sent_rejection','message_admission_sent')"));
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_table_info('message_admission') WHERE name='sender_position'"));
     try std.testing.expect(try sqlite.pragmaInt(raw, "SELECT count(*) FROM message_admission WHERE source_kind=2 AND sender_session_ref IS NOT NULL") > 0);

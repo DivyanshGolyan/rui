@@ -31,10 +31,6 @@ pub const Error = error{
     ProtocolViolation,
 };
 
-/// The server hashes the password after SASLprep, which maps and
-/// normalizes non-ASCII text and is the identity on printable ASCII.
-/// Accepting only printable ASCII keeps both sides equal without carrying
-/// the Unicode tables.
 pub fn checkPassword(password: []const u8) Error!void {
     for (password) |byte| if (byte < 0x20 or byte > 0x7e) return error.UnsupportedPassword;
 }

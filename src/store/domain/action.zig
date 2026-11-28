@@ -154,7 +154,6 @@ fn builtinCallSql(comptime runner: tool_defs.Runner) []const u8 {
     return "EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.runnerTest("tool.owner", "tool.name", runner) ++ ")";
 }
 
-/// The call's offered tool record, selecting `selected` over it. Its derived runner is `tool_defs.sql`.
 fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []const u8, comptime selected: []const u8) []const u8 {
     return "SELECT " ++ selected ++ " FROM model_tool_call tool_call " ++
         "JOIN content name ON name.content_id=tool_call.name_content_id " ++ mcpOfferJoinsSql(operation) ++
@@ -199,7 +198,6 @@ test "automatic Message denial keeps its original selection predicate" {
     );
 }
 
-/// External decisions cannot be made after a Message has superseded the approval.
 pub fn externalDecisionEligibleSql(comptime action: []const u8, comptime turn: []const u8) []const u8 {
     return action ++ ".authorized=0 AND " ++ action ++ ".resolution_code IS NULL AND (" ++ turn ++ ".outcome_code IS NULL OR " ++ action ++ ".background_position IS NOT NULL) AND NOT " ++
         messageDeclinesApprovalWithIndexSql(action, " @index(message_admission_position)");
@@ -280,7 +278,6 @@ const SelectionTool = blk: {
     break :blk @Enum(u8, .exhaustive, names, &values);
 };
 
-/// The built-in runners that execute on the Host, in the same lane as MCP calls: they take a credit and are not Core tools.
 fn isLocalTool(tool: SelectionTool) bool {
     return tool == .read_image or tool == .github_pr_watch;
 }
@@ -632,7 +629,6 @@ fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, bindin
     try a.run();
     if (!found.get()) return error.StaleActionAttemptBinding;
     const position = (row.position orelse return error.CorruptStore).get();
-    // Corrupt proposal fields must fence the Store even when the runner no longer matches.
     const proposal = try reads_domain.proposal(a, out.session.slice(), position);
     if (!row.runner_matches) return error.StaleActionAttemptBinding;
     const reference = proposal.fields[@backingInt(tool_proposal.Field.arguments)];
@@ -671,25 +667,16 @@ const resolve_unattempted_action = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// What the row of a resolved call shows beyond its call line. Every resolver answers it, so a tool
-/// that has something to say about how its call went cannot forget to: the compiler lists the callers.
 pub const Shown = union(enum) {
-    /// Nothing more than the call line, derived at read from the label and subject saved at settlement.
     call_line,
-    /// The words that say what running the call did, and how a success finishes. The write reads the slices inside
-    /// in place, so they point into the caller's transition, not into a copy.
     outcome: ShownOutcome,
 };
 
-/// The outcome line of a call that handed work to another Session: fixed words, then the Session it reached.
-/// Both slices are read in place by the queued write, so they point into storage the caller keeps until it commits
-/// (a string constant and the Session reference its transition already holds).
 pub const ShownOutcome = struct {
     words: []const u8,
     session: []const u8,
     completion: tool_presentation.Completion,
 
-    /// The words must be a valid line around that Session; a caller's constant or its own Session reference cannot fail this.
     pub fn sent(words: []const u8, session: []const u8) ShownOutcome {
         _ = tool_presentation.Line.linked(words, session, "") catch unreachable;
         return .{ .words = words, .session = session, .completion = .sent };
@@ -896,8 +883,6 @@ pub const SettleAttempt = struct {
     }
 };
 
-// App calls are not recovered here: their cut-off is the app_call owner (design U6). The runner comes from
-// `attemptRunnerSql`, which reads the one runner table, so this excludes exactly the rows `Runner.of` maps to app.
 const uncertain_actions = rsql.Read(.{
     .sql = "SELECT action.action_id FROM action_operation action @index(action_operation_unresolved_attempt) " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
@@ -929,16 +914,11 @@ fn recoveryContent(runner: tool_defs.Runner) error{CorruptStore}!content_domain.
             @setEvalBranchQuota(1_000_000);
             break :blk .ofBytes(kind.indeterminateText(), false);
         },
-        // App calls never reach recovery (`uncertain_actions` excludes them), so one here is a corrupt Store.
         .app => error.CorruptStore,
         .core, .provider => unreachable,
     };
 }
 
-/// Every runner, so the recovery switches over `Runner` decide each one. Core commands resolve their call in
-/// the transaction that admits it, so they never reach recovery. A call matching no offered record runs as
-/// Bash. Names are unique within a tool set (a clashing MCP name is prefixed or left out; see EXR-69),
-/// so the subquery yields at most one row.
 fn attemptRunnerSql() []const u8 {
     return "COALESCE((" ++ offeredCallSelectSql("action", "operation", tool_defs.sql.runnerOf("tool.owner", "tool.name")) ++ "),'" ++ @tagName(tool_defs.default_runner) ++ "')";
 }
@@ -1042,8 +1022,6 @@ const next_mcp_action = rsql.Read(.{
 });
 pub const next_mcp_action_sql = next_mcp_action.sql;
 
-/// The selection of an authorized, unattempted call of a built-in runner that executes on the Host,
-/// ordered by Action id; `ready_sql` is the predicate the core lane's selection shares for `read_image`.
 fn LocalSelection(comptime runner: tool_defs.Runner) type {
     return struct {
         const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ eligibleSql("action", "operation", "active") ++ " AND " ++ builtinCallSql(runner);

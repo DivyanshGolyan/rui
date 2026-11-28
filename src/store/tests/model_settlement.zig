@@ -398,7 +398,6 @@ const OversizedItem = struct {
                         @as(u64, if (item == .find_in_page) 3 else 1),
                         @intFromBool(item == .failed_search),
                     }));
-                    // The facts are saved as public content, never as the line: one target, and the pattern only for a find.
                     const target_digest = protocol.contentDigest(if (item == .find_in_page) "ziglang.org" else "zig");
                     try std.testing.expectEqual(1, try store_testing.queryU64(storage, "SELECT count(*) FROM hosted_target t JOIN content c ON c.content_id=t.content_id " ++
                         "WHERE t.operation_id=?1 AND t.item_ordinal=?2 AND t.target_ordinal=0 AND c.private=0 AND c.digest=?3", .{ operation, ordinal, store_testing.Blob{ .bytes = &target_digest } }));

@@ -1,6 +1,3 @@
-//! The test MCP server's held listen stream, driven over the real client transport. Kept apart from
-//! test_server.zig so the fixture does not import the client it serves.
-
 const std = @import("std");
 const Exchange = @import("../http1/Exchange.zig");
 const http1 = @import("../http1/request.zig");
@@ -10,14 +7,10 @@ const Script = @import("test_server.zig");
 const Listening = Script.Listening;
 const jsonReply = Script.jsonReply;
 
-/// Reads the stream's body into `got` until `needle` is in it. Bytes read past an earlier needle stay in
-/// `got`, so a later call still finds an event that arrived in the same read.
 fn readUntil(exchange: *Exchange, needle: []const u8, got: []u8, length: *usize) !void {
     var poll_fd = [_]std.c.pollfd{.{ .fd = exchange.fd, .events = 0, .revents = 0 }};
     while (std.mem.indexOf(u8, got[0..length.*], needle) == null) {
         switch (try exchange.advance()) {
-            // Only an exchange that has nothing buffered waits on the socket: a head and its body
-            // can arrive in one read, and polling then would wait for bytes already taken.
             .waiting => {
                 poll_fd[0].events = exchange.events();
                 if (std.c.poll(&poll_fd, 1, 10_000) <= 0) return error.ConnectionLost;
@@ -75,15 +68,12 @@ test "EXR-78 a held subscriptions/listen stream gets a pushed list change while 
     listening.finish();
 }
 
-/// Writes the subscribe request for `id` into `bytes` and points `stream` at it. The caller keeps `bytes` alive
-/// for the exchange; the caller deinits `stream`.
 fn subscribe(at: http1.Target, id: u64, bytes: *[1024]u8, stream: *Exchange) !void {
     var writer: std.Io.Writer = .fixed(bytes);
     try post.writeListen(&writer, .{ .target = at, .bearer_token = "t" }, .{ .name = "rui", .version = "test" }, id);
     try stream.init(at, writer.buffered());
 }
 
-/// Reads the stream until the server closes it without a chunked end: the connection ends with an error or a close.
 fn expectConnectionEnd(exchange: *Exchange) !void {
     var poll_fd = [_]std.c.pollfd{.{ .fd = exchange.fd, .events = 0, .revents = 0 }};
     while (true) {
@@ -122,7 +112,6 @@ test "EXR-82 a finished listen stream sends its completion result and then the c
 
     listening.finish();
     try readUntil(&stream, "\"resultType\":\"complete\"", &got, &length);
-    // After the completion the stream ends with its chunked terminator, not a dropped connection.
     var poll_fd = [_]std.c.pollfd{.{ .fd = stream.fd, .events = 0, .revents = 0 }};
     while (true) {
         switch (try stream.advance()) {

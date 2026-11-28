@@ -68,8 +68,6 @@ const subscription_key = "io.modelcontextprotocol/subscriptionId";
 const acknowledged_method = "notifications/subscriptions/acknowledged";
 const tools_changed_method = "notifications/tools/list_changed";
 
-/// Reads one event of the `subscriptions/listen` stream that answers request `id`.
-/// A final result is the graceful end; an error answering `id` (or null) is a refusal.
 pub fn readNotice(bytes: []const u8, id: u64) (document.Error || Invalid)!listen.Event {
     try document.check(bytes);
     const object: Object = .whole(bytes);
@@ -98,7 +96,6 @@ fn notice(bytes: []const u8, method: Value) Invalid!listen.Event {
     return .ignored;
 }
 
-/// A final result ends the stream only when its resultType is "complete"; any other result cut the stream short.
 fn isComplete(result: []const u8) bool {
     const kind_value = document.member(result, "resultType") orelse return false;
     return document.kind(kind_value) == .string and document.keyIs(document.contents(kind_value), "complete");
@@ -110,7 +107,6 @@ fn paramsOf(bytes: []const u8) Invalid!?[]const u8 {
     return value;
 }
 
-/// The subscriptionId in an object's `_meta`, or null when it names none.
 fn subscriptionIn(object: ?[]const u8) Invalid!?u64 {
     const found = object orelse return null;
     const meta = document.member(found, "_meta") orelse return null;
@@ -120,7 +116,6 @@ fn subscriptionIn(object: ?[]const u8) Invalid!?u64 {
     return std.fmt.parseInt(u64, value, 10) catch error.InvalidResult;
 }
 
-/// An acknowledgment's filter keeps `toolsListChanged` only when it is `true`.
 fn honoursTools(filter: ?[]const u8) bool {
     const found = filter orelse return false;
     if (document.kind(found) != .object) return false;
@@ -308,7 +303,6 @@ const AnswerFields = struct {
 pub const ListPage = struct {
     tools: []const u8,
     next_cursor: ?[]const u8,
-    /// The page's `ttlMs` when it is a positive whole number of milliseconds; null otherwise.
     ttl_ms: ?u64,
 };
 
@@ -325,8 +319,6 @@ pub fn readList(result: []const u8) Invalid!ListPage {
     return .{ .tools = tools, .next_cursor = cursor, .ttl_ms = ttl };
 }
 
-/// A `ttlMs` value that names a positive whole number of milliseconds; absent, zero, negative,
-/// fractional, non-numeric or beyond u64 values name none.
 fn positiveTtl(value: []const u8) ?u64 {
     if (document.kind(value) != .number) return null;
     const ms = std.fmt.parseInt(u64, value, 10) catch return null;

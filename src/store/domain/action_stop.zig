@@ -154,7 +154,6 @@ pub const Stop = struct {
             .model => |m| try std.fmt.bufPrint(&t.input.scratch.stop_key, "a/{d}", .{m.binding.action_id}),
             .command => |c| try std.fmt.bufPrint(&t.input.scratch.stop_key, "c/{s}", .{c.key.slice()}),
         };
-        // Each authority records its own selection; every reader uses this one table.
         switch (t.input.source) {
             .model => t.result = .{ .model = if (choice == .pending) .pending else .selected },
             .command => {

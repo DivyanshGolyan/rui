@@ -1,12 +1,7 @@
-//! A rule value answered over the one row a statement inserts. `column_rules.acceptsRow` calls `accepts`; the columns a rule reads
-//! are found at compile time, so a statement that binds too few of them pays nothing at run time.
 const std = @import("std");
 const rule = @import("rule.zig");
 const evaluator = @import("eval.zig");
 
-/// Whether a row satisfies a row-local `rule_value` over a row whose columns are `bound`, with `values` in the same order, each null or a union
-/// with `null`, `int` and `octets` cases (the shape a bound value has); true when the rule reads a column that is not bound or has no value,
-/// since such a rule is left to the engine's own CHECK. A null value in `values` is one the caller cannot state. A rule the evaluator cannot answer is refused.
 pub inline fn accepts(comptime rule_value: anytype, comptime bound: []const []const u8, values: anytype) bool {
     const names = comptime reads(rule_value);
     var row: [names.len]evaluator.Value = undefined;
@@ -27,8 +22,6 @@ fn positionOf(comptime bound: []const []const u8, comptime name: []const u8) ?us
     return null;
 }
 
-/// The columns a row-local rule reads, each once, in first-read order. A rule over other tables (a subquery) has none to name:
-/// it is refused at compile time, since a row alone cannot answer it.
 fn reads(comptime expr: anytype) []const []const u8 {
     comptime {
         @setEvalBranchQuota(1_000_000);

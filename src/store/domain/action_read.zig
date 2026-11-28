@@ -71,7 +71,6 @@ fn readValues(a: anytype, after: u64, rows: *const ValueRows, page: *read.Values
     }
 }
 
-/// Native and model reads agree: a parts Resolution is its owned parts value with no window.
 pub fn actionRead(a: anytype, request: *const read.Request, out: *read.Read) !void {
     if (request.action_id == 0 or request.action_id > std.math.maxInt(i64)) return error.ActionNotFound;
     var selected: metadata.Result = null;
@@ -115,8 +114,6 @@ pub fn actionRead(a: anytype, request: *const read.Request, out: *read.Read) !vo
     window.more = window.next < reference.length;
 }
 
-/// The sole immutable Resolution, shared by native `action read`, `stop_action` and
-/// background final input rendering. Both stream its existing content.
 pub const SavedResolution = struct {
     resolution: read.Resolution,
     value: content.Value,

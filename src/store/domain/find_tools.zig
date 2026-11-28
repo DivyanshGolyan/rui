@@ -92,8 +92,6 @@ const FirstLine = struct {
     }
 };
 
-/// The result text's writer allocates from the Action's arena, and an allocation it cannot make reaches it as
-/// `WriteFailed`. Out of memory is this transition's ordinary retry, so the write reports it as `OutOfMemory`.
 fn grown(result: std.Io.Writer.Error!void) error{OutOfMemory}!void {
     return result catch error.OutOfMemory;
 }

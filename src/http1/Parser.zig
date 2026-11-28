@@ -50,27 +50,16 @@ const State = union(enum) {
     until_close,
     done,
 
-    /// What happened to the framing of a response; the input to `State.next`.
     const Transition = union(enum) {
-        /// A final head arrived; its framing picks the body state.
         head: Head,
-        /// This many body bytes were consumed from a length or chunk body.
         body: u64,
-        /// A length-framed body has no bytes left.
         body_end,
-        /// A chunk-size line declared this many bytes (0 starts trailers).
         chunk_line: u64,
-        /// The CRLF that ends a chunk's data arrived.
         chunk_crlf,
-        /// The empty line that ends trailers arrived.
         trailers_end,
-        /// The peer closed the connection.
         connection_closed,
     };
 
-    /// The one decision table for `State`. A transition that does not apply
-    /// to the current state leaves it unchanged, except a connection close
-    /// before the body is complete, which is an error.
     fn next(state: State, transition: Transition) Error!State {
         return switch (transition) {
             .head => |head| switch (state) {
@@ -498,8 +487,6 @@ test "a head arriving a byte at a time is scanned once" {
     try std.testing.expectEqual(Event.end, (try parser.next(response[step.used..])).event);
 }
 
-/// Streams that frame their own end, with the status and body each yields.
-/// `closes` marks a body with no framing, which ends only when the connection closes.
 const Complete = struct { stream: []const u8, status: u16, body: []const u8, closes: bool = false };
 const complete_streams = [_]Complete{
     .{ .stream = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", .status = 200, .body = "hello" },
@@ -511,10 +498,6 @@ const complete_streams = [_]Complete{
     .{ .stream = "HTTP/1.1 200 OK\r\n\r\nstream", .status = 200, .body = "stream", .closes = true },
 };
 
-/// Reads `stream` with the whole buffer in hand, one call at a time, as a
-/// caller does. A message that frames its end reaches `.end`, consumes nothing
-/// after it, and still finishes cleanly; a body with no framing has no `.end`
-/// until the connection closes.
 fn expectEndsWhole(stream: []const u8, closes: bool) !void {
     var parser: Parser = .{};
     var rest = stream;
@@ -539,7 +522,6 @@ fn expectEndsWhole(stream: []const u8, closes: bool) !void {
     try std.testing.expectEqual(Event.end, try parser.finish());
 }
 
-/// Every proper prefix of a message that frames its end is a response cut short.
 fn expectTruncatedAtEveryCut(stream: []const u8) !void {
     for (0..stream.len) |cut| {
         var out: Collected = .{};
@@ -554,9 +536,6 @@ test "EXR-106 the parser moves through every state x transition as its framing r
         if (!case.closes) try expectTruncatedAtEveryCut(case.stream);
     }
 
-    // Supporting table: the same transitions named one by one, including ones
-    // `Parser.next` never drives (`body_end` with bytes left, body bytes from a
-    // non-body state), which the API checks above cannot reach.
     const Row = struct { from: State, transition: State.Transition, want: Error!State };
     const plain: Head = .{ .status = 200, .fields = "" };
     const sized: Head = .{ .status = 200, .fields = "Content-Length: 5\r\n" };

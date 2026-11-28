@@ -132,8 +132,6 @@ pub fn caPath(self: *const Peer) []const u8 {
     return self.ca_path_buffer[0..self.ca_path_len];
 }
 
-/// The directory holding `caPath()`'s CA under its subject hash, as
-/// OpenSSL's directory lookup (`SSL_CERT_DIR`) expects.
 pub fn caDirectory(self: *const Peer, buffer: []u8) ![:0]const u8 {
     return std.fmt.bufPrintSentinel(buffer, "{s}/certs", .{std.fs.path.dirname(self.caPath()).?}, 0);
 }
