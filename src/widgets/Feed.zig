@@ -5,10 +5,12 @@ pub fn Feed(comptime Key: type) type {
         const Self = @This();
 
         pub const Entry = struct { key: Key, lines: []const u32 };
+        pub const Pin = struct { key: Key, line: u32 = 0, row: u32 = 0 };
         pub const Anchor = union(enum) {
             end,
-            at: struct { key: Key, line: u32 = 0, row: u32 = 0 },
+            at: Pin,
         };
+        pub const Event = union(enum) { follow, pin: Pin };
         pub const Edges = struct { start: bool, end: bool };
         pub const Need = enum { none, above, below };
         pub const Visible = struct {
@@ -28,9 +30,18 @@ pub fn Feed(comptime Key: type) type {
             return self.anchor == .end;
         }
 
+        pub fn apply(self: *Self, event: Event) void {
+            switch (event) {
+                .follow => {
+                    self.anchor = .end;
+                    self.banked_rows = 0;
+                },
+                .pin => |at| self.anchor = .{ .at = at },
+            }
+        }
+
         pub fn follow(self: *Self) void {
-            self.anchor = .end;
-            self.banked_rows = 0;
+            self.apply(.follow);
         }
 
         pub fn visible(self: Self, entries: []const Entry, height: u32) Visible {
@@ -125,10 +136,10 @@ pub fn Feed(comptime Key: type) type {
             self.banked_rows = if (up) -extra else extra;
             if (layout.total == 0) return;
             if (!up and target >= bottom and edges.end) {
-                self.follow();
+                self.apply(.follow);
             } else {
                 const view = locate(entries, target);
-                self.anchor = .{ .at = .{ .key = entries[view.first].key, .line = view.line, .row = view.row } };
+                self.apply(.{ .pin = .{ .key = entries[view.first].key, .line = view.line, .row = view.row } });
             }
         }
 
@@ -328,6 +339,32 @@ test "Feed resize preserves logical line within a long entry; replace clamps eac
     try std.testing.expect(feed.following());
     try std.testing.expectEqual(@as(i64, 0), feed.banked_rows);
     try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 3, .row = 12 }, feed.visible(&.{narrow}, 8));
+}
+
+test "SUI-203 Feed anchor apply: follow clears the pin and banked rows, a pin keeps them" {
+    const F = Feed(u64);
+    const Case = struct { name: []const u8, start: F.Anchor, event: F.Event, expected: F.Anchor, following: bool, banked: i64 };
+    const pinned: F.Anchor = .{ .at = .{ .key = 20, .line = 1, .row = 2 } };
+    const pin: F.Event = .{ .pin = .{ .key = 30, .line = 2, .row = 1 } };
+    const pinned_to: F.Anchor = .{ .at = .{ .key = 30, .line = 2, .row = 1 } };
+    const cases = [_]Case{
+        .{ .name = "follow from end", .start = .end, .event = .follow, .expected = .end, .following = true, .banked = 0 },
+        .{ .name = "follow from pin", .start = pinned, .event = .follow, .expected = .end, .following = true, .banked = 0 },
+        .{ .name = "pin from end", .start = .end, .event = pin, .expected = pinned_to, .following = false, .banked = -5 },
+        .{ .name = "pin replaces pin", .start = pinned, .event = pin, .expected = pinned_to, .following = false, .banked = -5 },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("case={s}\n", .{case.name});
+        var feed: F = .{ .anchor = case.start, .banked_rows = -5 };
+        feed.apply(case.event);
+        try std.testing.expectEqualDeep(case.expected, feed.anchor);
+        try std.testing.expectEqual(case.following, feed.following());
+        try std.testing.expectEqual(case.banked, feed.banked_rows);
+    }
+    var feed: F = .{ .anchor = pinned, .banked_rows = 7 };
+    feed.follow();
+    try std.testing.expectEqual(@as(i64, 0), feed.banked_rows);
+    try std.testing.expect(feed.following());
 }
 
 test "Feed banks bounded overscroll, spends loaded rows, and clears reversal and true edges" {
