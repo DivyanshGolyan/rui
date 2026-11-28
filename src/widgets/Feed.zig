@@ -30,7 +30,6 @@ pub fn Feed(comptime Key: type) type {
             return self.anchor == .end;
         }
 
-        /// The one decision table for the anchor: following drops the pinned row and any banked rows; a pin keeps the banked rows.
         pub fn apply(self: *Self, event: Event) void {
             switch (event) {
                 .follow => {

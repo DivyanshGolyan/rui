@@ -38,7 +38,6 @@ pub fn rowStep(row: policy.Row, key: RowKey) RowStep {
     };
 }
 
-/// The one writer of the row: it applies `rowStep` and drops a press the move leaves behind.
 pub fn route(self: *Self, key: RowKey) Route {
     const step = rowStep(self.row, key);
     if (step.row != self.row or key == .reset) self.pressed = null;
@@ -48,7 +47,6 @@ pub fn route(self: *Self, key: RowKey) Route {
 
 pub const Event = union(enum) { adopt: u64, withdraw };
 
-/// The one decision table for the request: a new request or a withdrawal clears the card's draw, highlight, press and row together.
 pub fn apply(self: *Self, event: Event) void {
     switch (event) {
         .adopt => |action| {
@@ -206,7 +204,6 @@ test "SUI-202 adopt and withdraw reset the card through one table" {
                 .withdraw => consent.withdraw(),
             }
             if (step == .adopt_same) {
-                // Same request: nothing resets, so the start state holds.
                 try std.testing.expectEqual(@as(?u64, 17), consent.request);
                 try std.testing.expectEqual(@as(?u64, 17), consent.drawn);
                 try std.testing.expectEqual(if (start == .moved_right) policy.Choice.deny else policy.Choice.allow_once, consent.highlight);
@@ -214,14 +211,12 @@ test "SUI-202 adopt and withdraw reset the card through one table" {
                 try std.testing.expectEqual(if (start == .draft) policy.Row.draft else policy.Row.selector, consent.row);
                 continue;
             }
-            // A new request or a withdrawal clears the draw, highlight, press and row.
             try std.testing.expectEqual(if (step == .adopt_new) @as(?u64, 29) else null, consent.request);
             try std.testing.expectEqual(@as(?u64, null), consent.drawn);
             try std.testing.expectEqual(policy.Choice.allow_once, consent.highlight);
             try std.testing.expectEqual(@as(?policy.Decision, null), consent.pressed);
             try std.testing.expectEqual(policy.Row.selector, consent.row);
             if (step == .adopt_new) {
-                // The reset card decides only the new request, from its default choice.
                 try std.testing.expect(consent.draw());
                 try std.testing.expectEqual(null, consent.handle(.{ .release = .deny }, false));
                 try std.testing.expectEqual(policy.Decision{ .action = 29, .choice = .allow_once }, consent.handle(.enter, false).?);

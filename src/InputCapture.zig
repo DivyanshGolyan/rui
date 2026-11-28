@@ -37,7 +37,6 @@ const Pending = struct {
 /// refused operation fails it, and a successful `seal` settles it.
 const State = enum { building, sealed, failed };
 
-/// What happened to the capture: an operation was refused, or seal succeeded.
 const Event = enum { refused, sealed };
 
 /// The one decision table for `state`. A settled capture stays settled.
@@ -51,7 +50,6 @@ fn next(state: State, event: Event) State {
     };
 }
 
-/// The only write of `state`: every operation reports what happened here.
 fn apply(self: *InputCapture, event: Event) void {
     self.state = next(self.state, event);
 }
