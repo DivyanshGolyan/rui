@@ -12,7 +12,7 @@ The approach follows Design by Contract (preconditions, postconditions and invar
 
 A test is kept only when all of these hold:
 
-1. **It owns one promise.** Its name states the promise; a test with no promise is deleted. A name that starts with an identifier such as `SUI-4` keeps that identifier unique across the tree (`tests/ci/test_test_ids.py`).
+1. **It owns one promise.** Its name states the promise; a test with no promise is deleted. An identifier such as `SUI-4` may tag several tests of one promise, but a full test name is unique across the tree (`tests/ci/test_test_ids.py`).
 2. **It checks behavior through a public seam:** the CLI, the wire protocol, screen state, the Store file, or a module's public API. Renaming or moving a private function never breaks it.
 3. **It fails only when its invariant breaks.** Every red is a bug in Rui or in the harness, and a harness bug is fixed at its root.
 4. **It is deterministic:** the same result on Linux and macOS, alone or in parallel, run after run. No sleeps, no wall clock, no real network, no fixed ports, no state shared with another test.

@@ -1,4 +1,4 @@
-"""An identifier-prefixed test name such as `SUI-4 ...` names one test, so `-Dtest-filter=SUI-4` selects it alone."""
+"""An identifier may tag several tests of one promise, but each identifier-prefixed test name is unique, so filtering by the full name selects one test."""
 import re
 import unittest
 from collections import defaultdict
@@ -18,7 +18,7 @@ def named_tests():
 
 
 class TestIdsTest(unittest.TestCase):
-    def test_identifier_prefixed_names_are_unique(self):
+    def test_identifier_prefixed_full_names_are_unique(self):
         duplicates = {name: paths for name, paths in named_tests().items() if len(paths) > 1}
         self.assertEqual(duplicates, {})
 
