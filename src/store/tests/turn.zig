@@ -200,13 +200,10 @@ test "INS-22 the step to format 99 moves a saved failure line into the message, 
             defer storage.close() catch unreachable;
             const Row = struct { turn: u64, message: ?[]const u8, cut: u64 };
             const rows = [_]Row{
-                // A whole line is the message.
                 .{ .turn = 3, .message = "provider_http_400: bad request", .cut = 0 },
-                // A line that ended in the mark loses it to the flag.
                 .{ .turn = 4, .message = "provider_http_400: truncated", .cut = 1 },
                 // A line that is only the mark has no text to cut: it stays as it was said.
                 .{ .turn = 5, .message = "…", .cut = 0 },
-                // A Turn that saved no line has no report, and a completed or cancelled one keeps none.
                 .{ .turn = 6, .message = null, .cut = 0 },
                 .{ .turn = 7, .message = null, .cut = 0 },
                 .{ .turn = 1, .message = null, .cut = 0 },
@@ -219,7 +216,6 @@ test "INS-22 the step to format 99 moves a saved failure line into the message, 
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE " ++ where ++ " AND outcome_report_message IS NULL", .{ row.turn, row.cut }));
                 }
             }
-            // Only the completed Turn still names content: its answer.
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_content_id IS NOT NULL", .{}));
             try std.testing.expectEqual(@as(u64, 5), try store_testing.queryU64(&storage, "SELECT outcome_content_id FROM turn WHERE turn_id=1", .{}));
         }
@@ -275,7 +271,6 @@ test "INS-22 a Turn keeps a provider failure as its code and message with their 
                 try std.testing.expectEqual(report.code.cut, ended.report.code.cut);
                 try std.testing.expectEqual(report.message.cut, ended.report.message.cut);
                 try std.testing.expectEqual(report.isEmpty(), ended.report.isEmpty());
-                // The Turn keeps no content for it.
                 try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE session_ref=?1 AND outcome_content_id IS NOT NULL", .{session.slice()}));
                 index += 1;
             };

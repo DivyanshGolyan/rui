@@ -576,7 +576,6 @@ def http_quota_cases(state, processes, endpoints):
         assert operation["resolution"]["code"] == code, operation
         diagnostic = operation["resolution"]["content"]["text"]
         assert json.loads(diagnostic) == {"refusal": refusal, "resets_at": reset}, diagnostic
-        # The provider's words are the Turn's report, not its content: the session report's outcome content is the answer only.
         assert report["full"]["turns"][0]["outcome"]["content"] is None, report
         assert observe(store, key)["result"] == result["result"]
         stop_host(reopened)
@@ -820,7 +819,6 @@ def stream_failure_cases(state, processes, endpoints):
             detail = json.loads(operation["resolution"]["content"]["text"])
             assert detail == {"reason": "TemporaryProviderFailure", "stage": "event", "byte_offset": "6", "output_index": None}, detail
         outcome = command("session", "inspect", "--store", store, "--session", session, "--profile", "full")["full"]["turns"][0]["outcome"]
-        # A failed Turn keeps the provider's words as its report, never as content; a completed one keeps its answer.
         if code != "completed":
             assert outcome["content"] is None, (label, outcome)
         stop_host(host)

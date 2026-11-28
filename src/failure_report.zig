@@ -7,7 +7,6 @@ const outcome_code = @import("outcome_code.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const utf8_validation = @import("utf8_validation.zig");
 
-/// A part read from a provider is cut at this many bytes.
 pub const max_part_bytes = outcome_code.max_report_part_bytes;
 /// A part restored from a Store holds up to this many bytes: a failure saved before format 99 is one whole line in the message.
 pub const max_stored_bytes = outcome_code.max_report_bytes;
@@ -73,8 +72,7 @@ pub const Report = struct {
         return self.code.text.len == 0 and self.message.text.len == 0;
     }
 
-    /// A Report as a Store keeps it: each part is the text it kept, a cut part has text, no part holds a control byte or invalid UTF-8,
-    /// and the one-line rendering fits.
+    /// A Report as a Store keeps it. Refuses what reading a provider could never produce: a control byte, invalid UTF-8, a cut part with no text, a line over the bound.
     pub fn restore(code: ?[]const u8, code_cut: bool, message: ?[]const u8, message_cut: bool) error{Invalid}!Report {
         var report: Report = .{};
         for ([_]*Part{ &report.code, &report.message }, [_]?[]const u8{ code, message }, [_]bool{ code_cut, message_cut }) |part, saved, cut| {

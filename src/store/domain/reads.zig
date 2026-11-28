@@ -994,7 +994,6 @@ const SearchScratch = struct {
     cursor: content_parts.Cursor = undefined,
     item: activity_facts.Item = undefined,
     workspace: Bounded(workspace_path.max_bytes) = undefined,
-    /// A failure report's one line, which the matcher reads like a content window.
     report_line: [outcome_code.max_report_bytes]u8 = undefined,
 };
 

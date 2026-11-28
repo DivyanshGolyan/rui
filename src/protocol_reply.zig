@@ -2037,7 +2037,6 @@ pub const JsonFirstMessage = struct {
     }
 };
 
-/// The reader of a `FailureReport` member.
 const JsonFailureReport = struct {
     code: ?JsonString(failure_report.max_part_bytes),
     message: ?JsonString(failure_report.max_stored_bytes),

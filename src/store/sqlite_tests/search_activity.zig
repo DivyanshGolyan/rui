@@ -394,8 +394,6 @@ fn instructionSkillAndHostedText() !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-/// A failed Turn's text is the provider's words, saved inline as its report: found by the code or the message, with the cut mark
-/// the one-line rendering shows, and a Turn with no report has no text.
 fn failureReportText() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -409,7 +407,6 @@ fn failureReportText() !void {
     var long: [300]u8 = undefined;
     @memset(&long, 'y');
     @memcpy(long[0..9], "longstart");
-    // Code only, message only, both, a message cut at its bound, and none.
     const reports = [_]failure_report.Report{
         report("codeonlyword", ""),
         report("", "messageonlyword"),
@@ -464,7 +461,6 @@ test "INS-8 searchActivity matches only documented public text with bounded snip
     try textPartsAreSearchedEachAlone();
     // Instruction text, skill text and a hosted search's targets and pattern, and the filters that exclude them.
     try instructionSkillAndHostedText();
-    // A failed Turn's provider words, saved inline as its report.
     try failureReportText();
     // The budget: an empty page keeps a usable cursor, and an entry that exactly exhausts it has none.
     try budgetEmptyPageKeepsUsableCursor();

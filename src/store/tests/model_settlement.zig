@@ -682,7 +682,6 @@ test "model rejection diagnostic is atomic Attempt-bound provenance not Turn out
                     try std.testing.expectEqual(@as(u64, if (request_id.len == 0) 0 else 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_operation WHERE request_id IS NOT NULL", .{}));
                     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item", .{}));
                     try expectActivityOutcome(&storage, session.slice(), binding, .failed, "unsupported_provider_output");
-                    // The provider's words are the Turn's report and the diagnostic is only the Operation's content: the Turn links no content.
                     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_report_message=?1 AND outcome_content_id IS NULL", .{"provider words"}));
                 }
             }

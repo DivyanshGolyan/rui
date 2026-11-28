@@ -18,7 +18,6 @@ pub const TurnOutcome = union(enum) {
     cancelled,
     retry_exhausted,
     resource_exceeded,
-    /// The provider's failure code.
     failed: []const u8,
     pub const Tag = std.meta.Tag(TurnOutcome);
 
@@ -38,7 +37,6 @@ pub const TurnOutcome = union(enum) {
         return fixedCode(outcome) orelse outcome.failed;
     }
 
-    /// The answer a completed Turn saved.
     pub fn content(outcome: TurnOutcome) ?i64 {
         return switch (outcome) {
             .completed => |answer| answer,
@@ -46,7 +44,6 @@ pub const TurnOutcome = union(enum) {
         };
     }
 
-    /// Whether this ending carries the provider's words.
     pub fn reports(outcome: TurnOutcome) bool {
         return switch (outcome) {
             .retry_exhausted, .resource_exceeded, .failed => true,
@@ -101,7 +98,6 @@ pub const TurnOutcome = union(enum) {
 /// The columns a Turn's saved Report is read from, in the order of `SavedReport`'s fields.
 pub const report_columns = "t.outcome_report_code,t.outcome_report_message,t.outcome_report_code_cut,t.outcome_report_message_cut";
 
-/// A Turn row's Report columns as a Row carries them.
 pub const SavedReport = struct {
     code: ?Bounded(failure_report.max_part_bytes),
     message: ?Bounded(failure_report.max_stored_bytes),

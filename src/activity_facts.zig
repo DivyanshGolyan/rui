@@ -42,7 +42,7 @@ pub const Item = struct {
         call: struct { name: activity_read.ProposalFieldReference, arguments: activity_read.ProposalFieldReference },
         /// A hosted call's text is its served targets, then its pattern, joined by newlines.
         hosted: HostedBody,
-        /// A failed Turn's text is the provider's words as one line, `Report.joined`; they are saved inline, not as content.
+        /// A failed Turn's words are saved inline as its report, not as content.
         report: *const failure_report.Report,
     };
 

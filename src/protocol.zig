@@ -2368,7 +2368,6 @@ pub const FailureReportJson = struct {
     pub const json_shape = .{ "{\"code\":", Hole{ .optional_string = failure_report.max_part_bytes }, ",\"message\":", Hole{ .optional_string = failure_report.max_stored_bytes }, ",\"code_cut\":", Hole.boolean, ",\"message_cut\":", Hole.boolean, "}" };
     pub const max_json_bytes = shapeBytes(json_shape);
 
-    /// A Turn that ended without the provider's words has no report.
     pub fn optional(report: failure_report.Report) ?FailureReportJson {
         return if (report.isEmpty()) null else .{ .value = report };
     }

@@ -106,7 +106,6 @@ fn writeField(out: *std.Io.Writer, comptime Owner: type, comptime name: []const 
         .presentation => try writePresentation(out, present),
         // The kind and how many targets the Store holds; the targets and the pattern are the row's body.
         .hosted => try out.print(" {s}.kind={s} {s}.targets_total={d}", .{ name, @tagName(present.kind), name, present.targets_total }),
-        // The provider's words as one line, "code: message", with a cut mark after a cut part.
         .report => if (!present.isEmpty()) {
             var line: [outcome_code.max_report_bytes]u8 = undefined;
             try out.print(" {s}=", .{name});
