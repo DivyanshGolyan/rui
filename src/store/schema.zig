@@ -9,7 +9,7 @@ const sqlite = @import("sqlite.zig");
 const c = sqlite.c;
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 100;
+pub const schema_version: u32 = 101;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -71,7 +71,8 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 97, .digest = 0x3a4f2e911f30dd94 },
     .{ .schema_version = 98, .digest = 0x33aaf4fc84c93236 },
     .{ .schema_version = 99, .digest = 0x4fa780a816aec326 },
-    .{ .schema_version = 100, .digest = 0x5e6531aa1d5e540c },
+    .{ .schema_version = 100, .digest = 0x32472df44c110cb6 },
+    .{ .schema_version = 101, .digest = 0xeec149791a5faa17 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1167,18 +1168,235 @@ pub const migrations = [_]Migration{
             "UPDATE turn SET outcome_content_id=NULL WHERE outcome_code<>'completed' AND outcome_content_id IS NOT NULL",
         },
     },
-    // A refused effort change keeps the provider's report as a code and a message with cut flags in a side table, as a failed Turn
-    // does since 99. `session_change.provider_text` stays for a later format to drop (a drop ships a release after its replacement):
-    // new refusals write '' there, and the line saved before 100 becomes the message with no code, where a "…" at its end becomes
-    // the cut flag instead (#2282 W7).
+    // MySQL keeps its strict form until its own step; `DO 0` because a step with no statement sends MySQL an empty query (error 1065).
     .{
         .from = 99,
         .sqlite = &.{
-            "CREATE TABLE session_change_report(\n session_ref TEXT NOT NULL,\n position INTEGER NOT NULL CHECK(position>0),\n ordinal INTEGER NOT NULL CHECK(ordinal>=0),\n report_code TEXT CHECK(report_code IS NULL OR length(CAST(report_code AS BLOB)) BETWEEN 1 AND 256),\n report_message TEXT CHECK(report_message IS NULL OR length(CAST(report_message AS BLOB)) BETWEEN 1 AND 520),\n report_code_cut INTEGER NOT NULL DEFAULT 0 CHECK(report_code_cut IN (0,1)),\n report_message_cut INTEGER NOT NULL DEFAULT 0 CHECK(report_message_cut IN (0,1)),\n PRIMARY KEY(session_ref,position,ordinal),\n FOREIGN KEY(session_ref,position,ordinal) REFERENCES session_change(session_ref,position,ordinal),\n CHECK(report_code IS NOT NULL OR report_message IS NOT NULL)\n) STRICT, WITHOUT ROWID",
+            "ALTER TABLE store_meta RENAME TO store_meta_before_100",
+            "CREATE TABLE store_meta(\n meta_key TEXT PRIMARY KEY NOT NULL,\n meta_value TEXT NOT NULL\n) STRICT",
+            "INSERT INTO store_meta(meta_key,meta_value) SELECT meta_key,meta_value FROM store_meta_before_100",
+            "DROP TABLE store_meta_before_100",
+            "ALTER TABLE content RENAME TO content_before_100",
+            "CREATE TABLE content(\n content_id INTEGER PRIMARY KEY NOT NULL,\n digest BLOB NOT NULL,\n byte_length INTEGER NOT NULL,\n private INTEGER NOT NULL,\n payload BLOB NOT NULL, form INTEGER NOT NULL DEFAULT 0,\n UNIQUE(digest,byte_length,private)\n) STRICT",
+            "INSERT INTO content(content_id,digest,byte_length,private,payload,form) SELECT content_id,digest,byte_length,private,payload,form FROM content_before_100",
+            "DROP TABLE content_before_100",
+            "ALTER TABLE content_part RENAME TO content_part_before_100",
+            "CREATE TABLE content_part(\n content_id INTEGER NOT NULL,\n ordinal INTEGER NOT NULL,\n part_content_id INTEGER NOT NULL,\n PRIMARY KEY(content_id,ordinal)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO content_part(content_id,ordinal,part_content_id) SELECT content_id,ordinal,part_content_id FROM content_part_before_100",
+            "DROP TABLE content_part_before_100",
+            "ALTER TABLE tool_record RENAME TO tool_record_before_100",
+            "CREATE TABLE tool_record(\n tool_record_id INTEGER PRIMARY KEY NOT NULL,\n name TEXT NOT NULL,\n remote_name TEXT NOT NULL,\n owner TEXT NOT NULL,\n server TEXT NOT NULL,\n replay TEXT NOT NULL,\n restart_limit INTEGER NOT NULL,\n wait_ms INTEGER NOT NULL,\n description_content_id INTEGER NOT NULL,\n input_schema_content_id INTEGER NOT NULL,\n UNIQUE(name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id)\n) STRICT",
+            "INSERT INTO tool_record(tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id) SELECT tool_record_id,name,remote_name,owner,server,replay,restart_limit,wait_ms,description_content_id,input_schema_content_id FROM tool_record_before_100",
+            "DROP TABLE tool_record_before_100",
+            "ALTER TABLE tool_set RENAME TO tool_set_before_100",
+            "CREATE TABLE tool_set(\n tool_set_id INTEGER PRIMARY KEY NOT NULL,\n digest BLOB NOT NULL UNIQUE,\n member_count INTEGER NOT NULL\n) STRICT",
+            "INSERT INTO tool_set(tool_set_id,digest,member_count) SELECT tool_set_id,digest,member_count FROM tool_set_before_100",
+            "DROP TABLE tool_set_before_100",
+            "ALTER TABLE tool_set_member RENAME TO tool_set_member_before_100",
+            "CREATE TABLE tool_set_member(\n tool_set_id INTEGER NOT NULL,\n ordinal INTEGER NOT NULL,\n tool_record_id INTEGER NOT NULL,\n PRIMARY KEY(tool_set_id,ordinal)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO tool_set_member(tool_set_id,ordinal,tool_record_id) SELECT tool_set_id,ordinal,tool_record_id FROM tool_set_member_before_100",
+            "DROP TABLE tool_set_member_before_100",
+            "ALTER TABLE host_tool_set RENAME TO host_tool_set_before_100",
+            "CREATE TABLE host_tool_set(\n slot INTEGER PRIMARY KEY NOT NULL,\n tool_set_id INTEGER NOT NULL\n) STRICT",
+            "INSERT INTO host_tool_set(slot,tool_set_id) SELECT slot,tool_set_id FROM host_tool_set_before_100",
+            "DROP TABLE host_tool_set_before_100",
+            "ALTER TABLE model_fact RENAME TO model_fact_before_100",
+            "CREATE TABLE model_fact(\n model_id TEXT PRIMARY KEY NOT NULL,\n context_window INTEGER,\n efforts INTEGER NOT NULL,\n openai_listed INTEGER NOT NULL,\n generation INTEGER NOT NULL,\n output_limit INTEGER\n) STRICT",
+            "INSERT INTO model_fact(model_id,context_window,efforts,openai_listed,generation,output_limit) SELECT model_id,context_window,efforts,openai_listed,generation,output_limit FROM model_fact_before_100",
+            "DROP TABLE model_fact_before_100",
+            "ALTER TABLE model_catalog_source RENAME TO model_catalog_source_before_100",
+            "CREATE TABLE model_catalog_source(\n slot INTEGER PRIMARY KEY NOT NULL,\n etag TEXT,\n generation INTEGER NOT NULL,\n fetched_at INTEGER NOT NULL\n) STRICT",
+            "INSERT INTO model_catalog_source(slot,etag,generation,fetched_at) SELECT slot,etag,generation,fetched_at FROM model_catalog_source_before_100",
+            "DROP TABLE model_catalog_source_before_100",
+            "ALTER TABLE session RENAME TO session_before_100",
+            "CREATE TABLE session(\n session_ref TEXT PRIMARY KEY NOT NULL,\n workspace TEXT NOT NULL,\n provider TEXT NOT NULL,\n prefix_seal BLOB,\n model TEXT NOT NULL,\n instructions_content_id INTEGER NOT NULL,\n tool_set_id INTEGER NOT NULL,\n loaded_tool_set_id INTEGER,\n permission_mode INTEGER NOT NULL,\n output_schema_content_id INTEGER,\n revision INTEGER NOT NULL,\n compaction_trigger INTEGER,\n output_reservation INTEGER,\n reasoning_effort TEXT,\n label TEXT,\n created_at INTEGER NOT NULL,\n next_position INTEGER NOT NULL,\n created_seq INTEGER NOT NULL UNIQUE,\n workspace_digest BLOB NOT NULL,\n workspace_key INTEGER NOT NULL,\n parent_ref TEXT, obligation_since INTEGER, creator_ref TEXT, archive_seq INTEGER, app_tool_set_id INTEGER, app_lane TEXT\n) STRICT",
+            "INSERT INTO session(session_ref,workspace,provider,prefix_seal,model,instructions_content_id,tool_set_id,loaded_tool_set_id,permission_mode,output_schema_content_id,revision,compaction_trigger,output_reservation,reasoning_effort,label,created_at,next_position,created_seq,workspace_digest,workspace_key,parent_ref,obligation_since,creator_ref,archive_seq,app_tool_set_id,app_lane) SELECT session_ref,workspace,provider,prefix_seal,model,instructions_content_id,tool_set_id,loaded_tool_set_id,permission_mode,output_schema_content_id,revision,compaction_trigger,output_reservation,reasoning_effort,label,created_at,next_position,created_seq,workspace_digest,workspace_key,parent_ref,obligation_since,creator_ref,archive_seq,app_tool_set_id,app_lane FROM session_before_100",
+            "DROP TABLE session_before_100",
+            "ALTER TABLE core_command RENAME TO core_command_before_100",
+            "CREATE TABLE core_command(\n command_key TEXT NOT NULL UNIQUE,\n kind INTEGER NOT NULL,\n target TEXT NOT NULL,\n input_digest BLOB NOT NULL,\n primary_content_id INTEGER,\n secondary_content_id INTEGER,\n accepted INTEGER NOT NULL,\n code TEXT NOT NULL,\n revision INTEGER NOT NULL,\n created INTEGER NOT NULL,\n command_seq INTEGER PRIMARY KEY NOT NULL,\n missing_settings INTEGER\n) STRICT",
+            "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,missing_settings) SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq,missing_settings FROM core_command_before_100",
+            "DROP TABLE core_command_before_100",
+            "ALTER TABLE session_revision RENAME TO session_revision_before_100",
+            "CREATE TABLE session_revision(\n session_ref TEXT NOT NULL,\n revision INTEGER NOT NULL,\n command_key TEXT NOT NULL UNIQUE,\n workspace TEXT NOT NULL,\n provider TEXT NOT NULL,\n codec TEXT NOT NULL,\n codec_options BLOB,\n model TEXT NOT NULL,\n instructions_content_id INTEGER NOT NULL,\n instructions_updated INTEGER NOT NULL,\n tool_set_id INTEGER NOT NULL,\n loaded_tool_set_id INTEGER,\n permission_mode INTEGER NOT NULL,\n output_schema_content_id INTEGER,\n compaction_trigger INTEGER,\n output_reservation INTEGER,\n reasoning_effort TEXT,\n label TEXT,\n effort_source_revision INTEGER NOT NULL DEFAULT 1, app_tool_set_id INTEGER,\n PRIMARY KEY(session_ref,revision)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,codec_options,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,label,effort_source_revision,app_tool_set_id) SELECT session_ref,revision,command_key,workspace,provider,codec,codec_options,model,instructions_content_id,instructions_updated,tool_set_id,loaded_tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,label,effort_source_revision,app_tool_set_id FROM session_revision_before_100",
+            "DROP TABLE session_revision_before_100",
+            "ALTER TABLE session_change RENAME TO session_change_before_100",
+            "CREATE TABLE session_change(\n session_ref TEXT NOT NULL,\n position INTEGER NOT NULL,\n ordinal INTEGER NOT NULL,\n revision INTEGER NOT NULL,\n field TEXT NOT NULL,\n changed_at INTEGER NOT NULL,\n provider_text TEXT,\n refused_operation_id INTEGER,\n PRIMARY KEY(session_ref,position,ordinal),\n UNIQUE(session_ref,revision,field)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) SELECT session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id FROM session_change_before_100",
+            "DROP TABLE session_change_before_100",
+            "ALTER TABLE message_admission RENAME TO message_admission_before_100",
+            "CREATE TABLE message_admission(\n admission_id INTEGER PRIMARY KEY NOT NULL,\n session_ref TEXT NOT NULL,\n command_key TEXT NOT NULL UNIQUE,\n content_id INTEGER NOT NULL,\n admission_position INTEGER,\n turn_id INTEGER,\n admitted_at INTEGER NOT NULL,\n sender_session_ref TEXT,\n source_action_id INTEGER UNIQUE,\n source_kind INTEGER NOT NULL,\n UNIQUE(admission_id,source_kind)\n) STRICT",
+            "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,turn_id,admitted_at,sender_session_ref,source_action_id,source_kind) SELECT admission_id,session_ref,command_key,content_id,admission_position,turn_id,admitted_at,sender_session_ref,source_action_id,source_kind FROM message_admission_before_100",
+            "DROP TABLE message_admission_before_100",
+            "ALTER TABLE action_value RENAME TO action_value_before_100",
+            "CREATE TABLE action_value(\n action_id INTEGER NOT NULL,\n ordinal INTEGER NOT NULL,\n handle TEXT NOT NULL,\n publication_key TEXT NOT NULL,\n content_id INTEGER NOT NULL,\n admission_id INTEGER UNIQUE,\n published_at INTEGER NOT NULL,\n PRIMARY KEY(action_id,ordinal),\n UNIQUE(handle,publication_key)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO action_value(action_id,ordinal,handle,publication_key,content_id,admission_id,published_at) SELECT action_id,ordinal,handle,publication_key,content_id,admission_id,published_at FROM action_value_before_100",
+            "DROP TABLE action_value_before_100",
+            "ALTER TABLE turn RENAME TO turn_before_100",
+            "CREATE TABLE turn(\n turn_id INTEGER PRIMARY KEY NOT NULL,\n session_ref TEXT NOT NULL,\n first_admission_id INTEGER NOT NULL,\n input_cutoff INTEGER NOT NULL,\n operation_id INTEGER NOT NULL,\n outcome_code TEXT,\n outcome_content_id INTEGER,\n outcome_position INTEGER,\n outcome_at INTEGER,\n continuation_operation_id INTEGER, outcome_report_code TEXT, outcome_report_message TEXT, outcome_report_code_cut INTEGER NOT NULL DEFAULT 0, outcome_report_message_cut INTEGER NOT NULL DEFAULT 0\n) STRICT",
+            "INSERT INTO turn(turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at,continuation_operation_id,outcome_report_code,outcome_report_message,outcome_report_code_cut,outcome_report_message_cut) SELECT turn_id,session_ref,first_admission_id,input_cutoff,operation_id,outcome_code,outcome_content_id,outcome_position,outcome_at,continuation_operation_id,outcome_report_code,outcome_report_message,outcome_report_code_cut,outcome_report_message_cut FROM turn_before_100",
+            "DROP TABLE turn_before_100",
+            "ALTER TABLE session_stop RENAME TO session_stop_before_100",
+            "CREATE TABLE session_stop(\n command_key TEXT PRIMARY KEY NOT NULL,\n session_ref TEXT NOT NULL,\n selected_turn_id INTEGER,\n position INTEGER,\n admission_cutoff INTEGER NOT NULL,\n stopped_at INTEGER NOT NULL,\n parent_caused INTEGER NOT NULL DEFAULT 0, action_cutoff INTEGER NOT NULL DEFAULT 0\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at,parent_caused,action_cutoff) SELECT command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at,parent_caused,action_cutoff FROM session_stop_before_100",
+            "DROP TABLE session_stop_before_100",
+            "ALTER TABLE session_archive_command RENAME TO session_archive_command_before_100",
+            "CREATE TABLE session_archive_command(\n command_key TEXT PRIMARY KEY NOT NULL,\n archived INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_archive_command(command_key,archived) SELECT command_key,archived FROM session_archive_command_before_100",
+            "DROP TABLE session_archive_command_before_100",
+            "ALTER TABLE session_pin RENAME TO session_pin_before_100",
+            "CREATE TABLE session_pin(\n session_ref TEXT PRIMARY KEY NOT NULL,\n command_key TEXT UNIQUE\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_pin(session_ref,command_key) SELECT session_ref,command_key FROM session_pin_before_100",
+            "DROP TABLE session_pin_before_100",
+            "ALTER TABLE session_pin_command RENAME TO session_pin_command_before_100",
+            "CREATE TABLE session_pin_command(\n command_key TEXT PRIMARY KEY NOT NULL,\n pinned INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_pin_command(command_key,pinned) SELECT command_key,pinned FROM session_pin_command_before_100",
+            "DROP TABLE session_pin_command_before_100",
+            "ALTER TABLE session_stop_owed RENAME TO session_stop_owed_before_100",
+            "CREATE TABLE session_stop_owed(\n child_ref TEXT NOT NULL,\n cause_ref TEXT NOT NULL,\n cause_position INTEGER NOT NULL,\n settled INTEGER NOT NULL,\n PRIMARY KEY(child_ref,cause_ref,cause_position)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_stop_owed(child_ref,cause_ref,cause_position,settled) SELECT child_ref,cause_ref,cause_position,settled FROM session_stop_owed_before_100",
+            "DROP TABLE session_stop_owed_before_100",
+            "ALTER TABLE session_forward RENAME TO session_forward_before_100",
+            "CREATE TABLE session_forward(\n forward_id INTEGER PRIMARY KEY NOT NULL,\n target_ref TEXT NOT NULL,\n child_ref TEXT NOT NULL,\n kind INTEGER NOT NULL,\n source_id INTEGER NOT NULL,\n position INTEGER,\n ordinal INTEGER NOT NULL,\n delivered_at INTEGER,\n message_delivered INTEGER,\n suppress_message INTEGER NOT NULL DEFAULT 0,\n UNIQUE(target_ref,kind,source_id)\n) STRICT",
+            "INSERT INTO session_forward(forward_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at,message_delivered,suppress_message) SELECT forward_id,target_ref,child_ref,kind,source_id,position,ordinal,delivered_at,message_delivered,suppress_message FROM session_forward_before_100",
+            "DROP TABLE session_forward_before_100",
+            "ALTER TABLE model_interruption_command RENAME TO model_interruption_command_before_100",
+            "CREATE TABLE model_interruption_command(\n command_key TEXT PRIMARY KEY NOT NULL,\n session_ref TEXT NOT NULL,\n turn_id TEXT NOT NULL,\n operation_id TEXT NOT NULL\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO model_interruption_command(command_key,session_ref,turn_id,operation_id) SELECT command_key,session_ref,turn_id,operation_id FROM model_interruption_command_before_100",
+            "DROP TABLE model_interruption_command_before_100",
+            "ALTER TABLE model_operation RENAME TO model_operation_before_100",
+            "CREATE TABLE model_operation(\n operation_id INTEGER PRIMARY KEY NOT NULL,\n turn_id INTEGER NOT NULL,\n session_ref TEXT NOT NULL,\n settings_revision INTEGER NOT NULL,\n input_cutoff INTEGER NOT NULL,\n admission_position INTEGER NOT NULL,\n purpose INTEGER NOT NULL DEFAULT 0,\n compaction_trigger INTEGER,\n output_reservation INTEGER NOT NULL,\n reasoning_effort TEXT,\n output_item_count INTEGER,\n attempt_ordinal INTEGER NOT NULL,\n auth_refresh_claimed INTEGER NOT NULL DEFAULT 0,\n retry_due_at_ms INTEGER,\n last_failure_code TEXT,\n resolution_code TEXT,\n resolution_content_id INTEGER,\n response_id TEXT,\n model_evidence BLOB,\n request_id TEXT,\n usage_uncached_tokens INTEGER,\n usage_cache_read_tokens INTEGER,\n usage_cache_write_tokens INTEGER,\n usage_output_tokens INTEGER,\n interrupted_by_command_key TEXT,\n attempt_at INTEGER,\n retry_scheduled_at INTEGER,\n resolved_at INTEGER,\n history_floor INTEGER,\n history_level INTEGER,\n history_dropped INTEGER,\n tool_set_id INTEGER NOT NULL,\n effort_source_revision INTEGER NOT NULL DEFAULT 1,\n previous_reasoning_effort TEXT,\n effort_update INTEGER NOT NULL DEFAULT 0,\n previous_effort_override TEXT, latency_ms INTEGER, first_event_ms INTEGER,\n context_window INTEGER NOT NULL, output_limit INTEGER NOT NULL DEFAULT 32000,\n UNIQUE(operation_id,session_ref)\n) STRICT",
+            "INSERT INTO model_operation(operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,output_item_count,attempt_ordinal,auth_refresh_claimed,retry_due_at_ms,last_failure_code,resolution_code,resolution_content_id,response_id,model_evidence,request_id,usage_uncached_tokens,usage_cache_read_tokens,usage_cache_write_tokens,usage_output_tokens,interrupted_by_command_key,attempt_at,retry_scheduled_at,resolved_at,history_floor,history_level,history_dropped,tool_set_id,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,latency_ms,first_event_ms,context_window,output_limit) SELECT operation_id,turn_id,session_ref,settings_revision,input_cutoff,admission_position,purpose,compaction_trigger,output_reservation,reasoning_effort,output_item_count,attempt_ordinal,auth_refresh_claimed,retry_due_at_ms,last_failure_code,resolution_code,resolution_content_id,response_id,model_evidence,request_id,usage_uncached_tokens,usage_cache_read_tokens,usage_cache_write_tokens,usage_output_tokens,interrupted_by_command_key,attempt_at,retry_scheduled_at,resolved_at,history_floor,history_level,history_dropped,tool_set_id,effort_source_revision,previous_reasoning_effort,effort_update,previous_effort_override,latency_ms,first_event_ms,context_window,output_limit FROM model_operation_before_100",
+            "DROP TABLE model_operation_before_100",
+            "ALTER TABLE message_skill RENAME TO message_skill_before_100",
+            "CREATE TABLE message_skill(\n admission_id INTEGER NOT NULL,\n position INTEGER NOT NULL,\n name TEXT NOT NULL,\n content_id INTEGER NOT NULL,\n PRIMARY KEY(admission_id,position)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO message_skill(admission_id,position,name,content_id) SELECT admission_id,position,name,content_id FROM message_skill_before_100",
+            "DROP TABLE message_skill_before_100",
+            "ALTER TABLE session_skill_catalog RENAME TO session_skill_catalog_before_100",
+            "CREATE TABLE session_skill_catalog(\n session_ref TEXT NOT NULL,\n position INTEGER NOT NULL,\n catalog_content_id INTEGER NOT NULL,\n PRIMARY KEY(session_ref,position)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_skill_catalog(session_ref,position,catalog_content_id) SELECT session_ref,position,catalog_content_id FROM session_skill_catalog_before_100",
+            "DROP TABLE session_skill_catalog_before_100",
+            "ALTER TABLE conversation_entry RENAME TO conversation_entry_before_100",
+            "CREATE TABLE conversation_entry(\n session_ref TEXT NOT NULL,\n entry_ordinal INTEGER NOT NULL,\n session_position INTEGER NOT NULL,\n entry_kind INTEGER NOT NULL,\n turn_id INTEGER,\n source_admission_id INTEGER UNIQUE,\n source_kind INTEGER,\n source_revision INTEGER,\n source_catalog_position INTEGER,\n source_skill_admission_id INTEGER,\n source_skill_position INTEGER,\n source_operation_id INTEGER,\n source_item_ordinal INTEGER,\n content_id INTEGER NOT NULL,\n recorded_at INTEGER NOT NULL,\n PRIMARY KEY(session_ref,entry_ordinal),\n UNIQUE(session_ref,session_position),\n UNIQUE(session_ref,source_revision),\n UNIQUE(session_ref,source_catalog_position),\n UNIQUE(source_skill_admission_id,source_skill_position)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind,source_revision,source_catalog_position,source_skill_admission_id,source_skill_position,source_operation_id,source_item_ordinal,content_id,recorded_at) SELECT session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind,source_revision,source_catalog_position,source_skill_admission_id,source_skill_position,source_operation_id,source_item_ordinal,content_id,recorded_at FROM conversation_entry_before_100",
+            "DROP TABLE conversation_entry_before_100",
+            "ALTER TABLE model_output_item RENAME TO model_output_item_before_100",
+            "CREATE TABLE model_output_item(\n operation_id INTEGER NOT NULL,\n item_ordinal INTEGER NOT NULL,\n session_ref TEXT NOT NULL,\n session_position INTEGER NOT NULL,\n item_kind INTEGER NOT NULL,\n message_content_id INTEGER,\n attempt_ordinal INTEGER NOT NULL,\n item_id_digest BLOB NOT NULL,\n replay_omits_reasoning_text INTEGER NOT NULL,\n phase INTEGER NOT NULL DEFAULT 0,\n extras_content_id INTEGER NOT NULL,\n part_count INTEGER NOT NULL,\n hosted_action INTEGER,\n hosted_pattern_content_id INTEGER,\n call_failed INTEGER NOT NULL DEFAULT 0,\n PRIMARY KEY(operation_id,item_ordinal),\n UNIQUE(session_ref,session_position),\n UNIQUE(operation_id,item_id_digest)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO model_output_item(operation_id,item_ordinal,session_ref,session_position,item_kind,message_content_id,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,phase,extras_content_id,part_count,hosted_action,hosted_pattern_content_id,call_failed) SELECT operation_id,item_ordinal,session_ref,session_position,item_kind,message_content_id,attempt_ordinal,item_id_digest,replay_omits_reasoning_text,phase,extras_content_id,part_count,hosted_action,hosted_pattern_content_id,call_failed FROM model_output_item_before_100",
+            "DROP TABLE model_output_item_before_100",
+            "ALTER TABLE hosted_target RENAME TO hosted_target_before_100",
+            "CREATE TABLE hosted_target(\n operation_id INTEGER NOT NULL,\n item_ordinal INTEGER NOT NULL,\n target_ordinal INTEGER NOT NULL,\n content_id INTEGER NOT NULL,\n PRIMARY KEY(operation_id,item_ordinal,target_ordinal)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO hosted_target(operation_id,item_ordinal,target_ordinal,content_id) SELECT operation_id,item_ordinal,target_ordinal,content_id FROM hosted_target_before_100",
+            "DROP TABLE hosted_target_before_100",
+            "ALTER TABLE model_output_part RENAME TO model_output_part_before_100",
+            "CREATE TABLE model_output_part(\n operation_id INTEGER NOT NULL,\n item_ordinal INTEGER NOT NULL,\n part_ordinal INTEGER NOT NULL,\n part_array INTEGER NOT NULL,\n part_kind INTEGER NOT NULL,\n text_length INTEGER,\n text_content_id INTEGER,\n extras_content_id INTEGER NOT NULL,\n PRIMARY KEY(operation_id,item_ordinal,part_ordinal)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO model_output_part(operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id) SELECT operation_id,item_ordinal,part_ordinal,part_array,part_kind,text_length,text_content_id,extras_content_id FROM model_output_part_before_100",
+            "DROP TABLE model_output_part_before_100",
+            "ALTER TABLE model_tool_call RENAME TO model_tool_call_before_100",
+            "CREATE TABLE model_tool_call(\n operation_id INTEGER NOT NULL,\n session_ref TEXT NOT NULL,\n call_ordinal INTEGER NOT NULL,\n item_ordinal INTEGER NOT NULL,\n name_content_id INTEGER NOT NULL,\n call_id_content_id INTEGER NOT NULL,\n arguments_content_id INTEGER NOT NULL,\n label TEXT,\n subject TEXT,\n field_metadata BLOB NOT NULL,\n rejection_code TEXT,\n rejection_content_id INTEGER,\n acceptance_position INTEGER,\n action_kind INTEGER,\n PRIMARY KEY(operation_id,call_ordinal),\n UNIQUE(operation_id,item_ordinal),\n UNIQUE(operation_id,call_id_content_id),\n UNIQUE(operation_id,call_ordinal,action_kind)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,label,subject,field_metadata,rejection_code,rejection_content_id,acceptance_position,action_kind) SELECT operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,label,subject,field_metadata,rejection_code,rejection_content_id,acceptance_position,action_kind FROM model_tool_call_before_100",
+            "DROP TABLE model_tool_call_before_100",
+            "ALTER TABLE action_operation RENAME TO action_operation_before_100",
+            "CREATE TABLE action_operation(\n action_id INTEGER PRIMARY KEY NOT NULL,\n parent_operation_id INTEGER NOT NULL,\n call_ordinal INTEGER NOT NULL,\n session_ref TEXT NOT NULL,\n tool_kind INTEGER NOT NULL,\n permission_revision INTEGER NOT NULL,\n authorized INTEGER NOT NULL,\n attempt_ordinal INTEGER NOT NULL DEFAULT 0,\n bash_timeout_override_ms INTEGER,\n attempt_timeout_ms INTEGER,\n sender_handle TEXT,\n resolution_code TEXT,\n resolution_content_id INTEGER,\n acceptance_position INTEGER,\n attempt_at INTEGER,\n decided_at INTEGER,\n resolved_at INTEGER,\n approval_position INTEGER, background_content_id INTEGER, background_position INTEGER, background_at INTEGER, outcome_text TEXT, outcome_link_at INTEGER, outcome_link_session TEXT, outcome_completion INTEGER,\n UNIQUE(parent_operation_id,call_ordinal)\n) STRICT",
+            "INSERT INTO action_operation(action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,attempt_ordinal,bash_timeout_override_ms,attempt_timeout_ms,sender_handle,resolution_code,resolution_content_id,acceptance_position,attempt_at,decided_at,resolved_at,approval_position,background_content_id,background_position,background_at,outcome_text,outcome_link_at,outcome_link_session,outcome_completion) SELECT action_id,parent_operation_id,call_ordinal,session_ref,tool_kind,permission_revision,authorized,attempt_ordinal,bash_timeout_override_ms,attempt_timeout_ms,sender_handle,resolution_code,resolution_content_id,acceptance_position,attempt_at,decided_at,resolved_at,approval_position,background_content_id,background_position,background_at,outcome_text,outcome_link_at,outcome_link_session,outcome_completion FROM action_operation_before_100",
+            "DROP TABLE action_operation_before_100",
+            "ALTER TABLE permission_decision_command RENAME TO permission_decision_command_before_100",
+            "CREATE TABLE permission_decision_command(\n command_key TEXT PRIMARY KEY NOT NULL,\n action_id TEXT NOT NULL,\n decision TEXT NOT NULL\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO permission_decision_command(command_key,action_id,decision) SELECT command_key,action_id,decision FROM permission_decision_command_before_100",
+            "DROP TABLE permission_decision_command_before_100",
+            "ALTER TABLE action_stop RENAME TO action_stop_before_100",
+            "CREATE TABLE action_stop(\n stop_key TEXT PRIMARY KEY NOT NULL,\n source_action_id INTEGER UNIQUE,\n source_command_key TEXT UNIQUE,\n target_action_id INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO action_stop(stop_key,source_action_id,source_command_key,target_action_id) SELECT stop_key,source_action_id,source_command_key,target_action_id FROM action_stop_before_100",
+            "DROP TABLE action_stop_before_100",
+            "ALTER TABLE action_stop_command RENAME TO action_stop_command_before_100",
+            "CREATE TABLE action_stop_command(\n command_key TEXT PRIMARY KEY NOT NULL,\n action_id TEXT NOT NULL,\n resolution_position INTEGER\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO action_stop_command(command_key,action_id,resolution_position) SELECT command_key,action_id,resolution_position FROM action_stop_command_before_100",
+            "DROP TABLE action_stop_command_before_100",
+            "ALTER TABLE action_control_command RENAME TO action_control_command_before_100",
+            "CREATE TABLE action_control_command(\n command_key TEXT PRIMARY KEY NOT NULL,\n action_id TEXT NOT NULL,\n selected_action_id INTEGER,\n selection TEXT,\n selection_position INTEGER\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO action_control_command(command_key,action_id,selected_action_id,selection,selection_position) SELECT command_key,action_id,selected_action_id,selection,selection_position FROM action_control_command_before_100",
+            "DROP TABLE action_control_command_before_100",
+            "CREATE INDEX message_admission_activity ON message_admission(session_ref,source_kind,admission_position)",
+            "CREATE INDEX conversation_entry_activity_user ON conversation_entry(session_ref,entry_kind,source_kind,session_position)",
+            "CREATE INDEX conversation_entry_activity_assistant ON conversation_entry(session_ref,entry_kind,session_position)",
+            "CREATE INDEX action_stop_target ON action_stop(target_action_id)",
+            "CREATE INDEX content_part_by_part ON content_part(part_content_id)",
+            "CREATE INDEX session_obligation_parent ON session(parent_ref,obligation_since,session_ref) WHERE obligation_since IS NOT NULL",
+            "CREATE INDEX session_forward_owed_message ON session_forward(target_ref,message_delivered)",
+            "CREATE INDEX session_workspace_list ON session(workspace_digest,created_seq)",
+            "CREATE INDEX session_creator ON session(creator_ref,session_ref)",
+            "CREATE INDEX session_tab ON session(archive_seq,created_seq)",
+            "CREATE UNIQUE INDEX turn_one_active_per_session ON turn(session_ref) WHERE outcome_code IS NULL",
+            "CREATE INDEX turn_tool_continuation ON turn(operation_id) WHERE outcome_code IS NULL AND continuation_operation_id=operation_id",
+            "CREATE INDEX message_admission_session_order ON message_admission(session_ref,turn_id,admission_id)",
+            "CREATE INDEX message_admission_pending ON message_admission(admission_id,session_ref) WHERE turn_id IS NULL",
+            "CREATE INDEX message_admission_session_pending ON message_admission(session_ref,admission_id) WHERE turn_id IS NULL",
+            "CREATE INDEX message_admission_person ON message_admission(session_ref,admission_position) WHERE source_kind=1",
+            "CREATE INDEX message_admission_unpositioned ON message_admission(session_ref) WHERE admission_position IS NULL",
+            "CREATE INDEX message_admission_position ON message_admission(session_ref,admission_position)",
+            "CREATE INDEX core_command_target_order ON core_command(target,kind,command_seq)",
+            "CREATE INDEX session_revision_instructions ON session_revision(session_ref,instructions_content_id)",
+            "CREATE INDEX session_revision_output_schema ON session_revision(session_ref,output_schema_content_id)",
+            "CREATE INDEX session_stop_exclusion ON session_stop(session_ref,admission_cutoff,position)",
+            "CREATE INDEX session_stop_unpositioned ON session_stop(session_ref) WHERE position IS NULL",
+            "CREATE INDEX session_stop_position ON session_stop(session_ref,position)",
+            "CREATE INDEX session_stop_turn ON session_stop(selected_turn_id)",
+            "CREATE INDEX session_parent ON session(parent_ref) WHERE parent_ref IS NOT NULL",
+            "CREATE INDEX session_stop_open ON session_stop_owed(settled,child_ref)",
+            "CREATE INDEX session_forward_message ON session_forward(message_delivered,source_id)",
+            "CREATE INDEX session_forward_open ON session_forward(forward_id) WHERE position IS NULL",
+            "CREATE INDEX session_forward_feed ON session_forward(target_ref,position)",
+            "CREATE INDEX action_operation_session_order ON action_operation(session_ref,action_id)",
+            "CREATE UNIQUE INDEX action_operation_sender_handle ON action_operation(sender_handle) WHERE sender_handle IS NOT NULL",
+            "CREATE INDEX action_operation_acceptance ON action_operation(session_ref,acceptance_position)",
+            "CREATE INDEX action_operation_session_results ON action_operation(session_ref,parent_operation_id,acceptance_position) WHERE acceptance_position IS NOT NULL AND background_position IS NULL",
+            "CREATE INDEX action_operation_approval ON action_operation(session_ref,approval_position) WHERE approval_position IS NOT NULL",
+            "CREATE INDEX action_operation_unaccepted ON action_operation(session_ref) WHERE acceptance_position IS NULL",
+            "CREATE INDEX action_operation_executable ON action_operation(action_id) WHERE authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0",
+            "CREATE INDEX action_operation_unresolved_attempt ON action_operation(action_id) WHERE resolution_code IS NULL AND attempt_ordinal=1",
+            "CREATE INDEX action_operation_indeterminate ON action_operation(session_ref,parent_operation_id,call_ordinal) WHERE resolution_code='indeterminate'",
+            "CREATE INDEX model_tool_call_session_order ON model_tool_call(session_ref,operation_id,call_ordinal)",
+            "CREATE INDEX model_tool_call_session_results ON model_tool_call(session_ref,operation_id,acceptance_position) WHERE acceptance_position IS NOT NULL",
+            "CREATE INDEX model_tool_call_acceptance ON model_tool_call(session_ref,acceptance_position) WHERE acceptance_position IS NOT NULL",
+            "CREATE INDEX model_operation_retry_due ON model_operation(retry_due_at_ms,operation_id) WHERE resolution_code IS NULL AND attempt_ordinal<4",
+            "CREATE INDEX model_operation_retry_exhausted ON model_operation(operation_id) WHERE resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_ordinal=4",
+            "CREATE INDEX model_operation_session_history ON model_operation(session_ref,operation_id)",
+            "CREATE INDEX action_operation_background ON action_operation(session_ref,background_position)",
+            "CREATE INDEX action_operation_background_results ON action_operation(session_ref,parent_operation_id,background_position) WHERE background_position IS NOT NULL",
+            "CREATE INDEX action_operation_background_ready ON action_operation(parent_operation_id,action_id) WHERE background_position IS NOT NULL AND authorized=1 AND resolution_code IS NULL AND attempt_ordinal=0",
+            "CREATE INDEX action_operation_awaiting ON action_operation(session_ref,action_id) WHERE authorized=0 AND resolution_code IS NULL",
+            "CREATE INDEX model_operation_turn_history ON model_operation(turn_id,operation_id)",
+            "CREATE INDEX session_change_refused_operation ON session_change(refused_operation_id,session_ref,revision)",
+            "CREATE UNIQUE INDEX model_operation_effort_source ON model_operation(operation_id,session_ref,effort_source_revision)",
+            "CREATE INDEX model_operation_admission ON model_operation(session_ref,admission_position)",
+            "CREATE INDEX model_operation_context_history ON model_operation(session_ref,admission_position) WHERE (resolution_code='answer' OR resolution_code='compacted' OR resolution_code='tool_proposals')",
+            "CREATE INDEX model_operation_compaction_bases ON model_operation(session_ref,admission_position) WHERE purpose=1 AND resolution_code='compacted'",
+            "CREATE INDEX conversation_entry_history ON conversation_entry(session_ref,session_position)",
+            "CREATE INDEX model_output_history ON model_output_item(session_ref,session_position)",
+            "CREATE INDEX model_output_call_history ON model_output_item(session_ref,session_position) WHERE item_kind=3",
+            "CREATE INDEX model_output_hosted_history ON model_output_item(session_ref,session_position) WHERE item_kind=5",
+            "CREATE INDEX model_output_compaction_history ON model_output_item(session_ref,session_position) WHERE item_kind=4",
+            "CREATE INDEX model_output_compaction_anchor ON model_output_item(operation_id,item_ordinal) WHERE item_kind=4",
+            "CREATE INDEX turn_session_latest ON turn(session_ref,turn_id DESC)",
+            "CREATE INDEX turn_unpositioned ON turn(session_ref) WHERE (outcome_code IS NULL)!=(outcome_position IS NULL)",
+            "CREATE INDEX turn_outcome_unpositioned ON turn(session_ref) WHERE outcome_position IS NULL",
+            "CREATE INDEX turn_outcome_position ON turn(session_ref,outcome_position)",
+        },
+        .mysql = &.{"DO 0"},
+    },
+    // A refused effort change keeps the provider's report as a code and a message with cut flags in a side table, as a failed Turn
+    // does since 99. The table has no CHECK or FOREIGN KEY, so it reads the same in the strict and the plain form of a SQLite Store.
+    // `session_change.provider_text` stays for a later format to drop (a drop ships a release after its replacement): new refusals
+    // write '' there, and the line saved before 101 becomes the message with no code, where a "…" at its end becomes the cut flag
+    // instead (#2282 W7).
+    .{
+        .from = 100,
+        .sqlite = &.{
+            "CREATE TABLE session_change_report(\n session_ref TEXT NOT NULL,\n position INTEGER NOT NULL,\n ordinal INTEGER NOT NULL,\n report_code TEXT,\n report_message TEXT,\n report_code_cut INTEGER NOT NULL DEFAULT 0,\n report_message_cut INTEGER NOT NULL DEFAULT 0,\n PRIMARY KEY(session_ref,position,ordinal)\n) STRICT, WITHOUT ROWID",
             "INSERT INTO session_change_report(session_ref,position,ordinal,report_message,report_message_cut) SELECT session_ref,position,ordinal,CASE WHEN length(CAST(provider_text AS BLOB))>3 AND substr(CAST(provider_text AS BLOB),-3)=x'e280a6' THEN CAST(substr(CAST(provider_text AS BLOB),1,length(CAST(provider_text AS BLOB))-3) AS TEXT) ELSE provider_text END,length(CAST(provider_text AS BLOB))>3 AND substr(CAST(provider_text AS BLOB),-3)=x'e280a6' FROM session_change WHERE provider_text IS NOT NULL AND length(CAST(provider_text AS BLOB))>0",
         },
         .mysql = &.{
-            "CREATE TABLE session_change_report(\n session_ref VARCHAR(6) NOT NULL,\n position BIGINT NOT NULL,\n ordinal BIGINT NOT NULL,\n report_code TEXT,\n report_message TEXT,\n report_code_cut TINYINT NOT NULL DEFAULT 0,\n report_message_cut TINYINT NOT NULL DEFAULT 0,\n PRIMARY KEY(session_ref,position,ordinal),\n FOREIGN KEY(session_ref,position,ordinal) REFERENCES session_change(session_ref,position,ordinal),\n CHECK(position>0),\n CHECK(ordinal>=0),\n CHECK(report_code IS NULL OR OCTET_LENGTH(report_code) BETWEEN 1 AND 256),\n CHECK(report_message IS NULL OR OCTET_LENGTH(report_message) BETWEEN 1 AND 520),\n CHECK(report_code_cut IN (0,1)),\n CHECK(report_message_cut IN (0,1)),\n CHECK(report_code IS NOT NULL OR report_message IS NOT NULL)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "CREATE TABLE session_change_report(\n session_ref VARCHAR(6) NOT NULL,\n position BIGINT NOT NULL,\n ordinal BIGINT NOT NULL,\n report_code LONGTEXT,\n report_message LONGTEXT,\n report_code_cut BIGINT NOT NULL DEFAULT 0,\n report_message_cut BIGINT NOT NULL DEFAULT 0,\n PRIMARY KEY(session_ref,position,ordinal)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
             "INSERT INTO session_change_report(session_ref,position,ordinal,report_message,report_message_cut) SELECT session_ref,position,ordinal,CONVERT(CASE WHEN OCTET_LENGTH(provider_text)>3 AND RIGHT(CAST(provider_text AS BINARY),3)=0xE280A6 THEN SUBSTRING(CAST(provider_text AS BINARY),1,OCTET_LENGTH(provider_text)-3) ELSE CAST(provider_text AS BINARY) END USING utf8mb4),OCTET_LENGTH(provider_text)>3 AND RIGHT(CAST(provider_text AS BINARY),3)=0xE280A6 FROM session_change WHERE provider_text IS NOT NULL AND OCTET_LENGTH(provider_text)>0",
         },
     },
@@ -2156,10 +2374,16 @@ fn eqlList(comptime a: []const []const u8, comptime b: []const []const u8) bool 
     return true;
 }
 
+pub const stored_form: Form = .strict;
+
 pub fn bootstrap(database: *c.sqlite3, selector: []const u8) !void {
+    try bootstrapIn(database, selector, stored_form);
+}
+
+pub fn bootstrapIn(database: *c.sqlite3, selector: []const u8, comptime form: Form) !void {
     try sqlite.exec(database, "BEGIN EXCLUSIVE");
     errdefer sqlite.rollback(database);
-    try sqlite.exec(database, ddl(.sqlite));
+    try sqlite.exec(database, ddlIn(.sqlite, form));
     try sqlite.exec(database, identity_sql);
     try sqlite.exec(database, version_sql);
     const statement = try sqlite.prepare(database, store_meta_sql);
@@ -2255,40 +2479,49 @@ fn writeMigrationBackup(io: std.Io, database: *c.sqlite3) !void {
     if (std.c.fsync(directory.handle) != 0) return error.MigrationBackupFailed;
 }
 
-fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch) !void {
-    {
-        const expected = comptime objects(.sqlite);
-        const statement = try sqlite.prepare(database, "SELECT type,name,tbl_name,sql FROM sqlite_schema");
-        defer _ = c.sqlite3_finalize(statement);
-        var matched: usize = 0;
-        rows: while (true) {
-            switch (c.sqlite3_step(statement)) {
-                c.SQLITE_DONE => break,
-                c.SQLITE_ROW => {},
-                else => return error.StatementFailed,
-            }
-            const kind = try columnText(statement, 0);
-            if (c.sqlite3_column_type(statement, 3) == c.SQLITE_NULL) {
-                if (!std.mem.eql(u8, kind, "index")) return error.WrongStoreSchema;
-                for (expected) |object| {
-                    if (object.kind == .table and std.mem.eql(u8, object.name, try columnText(statement, 2))) continue :rows;
-                }
-                return error.WrongStoreSchema;
-            }
-            const name = try columnText(statement, 1);
+fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !void {
+    const expected = comptime objectsIn(.sqlite, form);
+    const statement = try sqlite.prepare(database, "SELECT type,name,tbl_name,sql FROM sqlite_schema");
+    defer _ = c.sqlite3_finalize(statement);
+    var matched: usize = 0;
+    rows: while (true) {
+        switch (c.sqlite3_step(statement)) {
+            c.SQLITE_DONE => break,
+            c.SQLITE_ROW => {},
+            else => return error.StatementFailed,
+        }
+        const kind = try columnText(statement, 0);
+        if (c.sqlite3_column_type(statement, 3) == c.SQLITE_NULL) {
+            if (!std.mem.eql(u8, kind, "index")) return error.WrongStoreSchema;
             for (expected) |object| {
-                if (!std.mem.eql(u8, object.name, name)) continue;
-                if (!std.mem.eql(u8, @tagName(object.kind), kind) or !std.mem.eql(u8, object.sql, try columnText(statement, 3))) {
-                    if (@import("builtin").is_test) std.debug.print("SQLite canonical object mismatch {s}\nexpected: {s}\nfound: {s}\n", .{ name, object.sql, try columnText(statement, 3) });
-                    return error.WrongStoreSchema;
-                }
-                matched += 1;
-                continue :rows;
+                if (object.kind == .table and std.mem.eql(u8, object.name, try columnText(statement, 2))) continue :rows;
             }
             return error.WrongStoreSchema;
         }
-        if (matched != expected.len) return error.WrongStoreSchema;
+        const name = try columnText(statement, 1);
+        for (expected) |object| {
+            if (!std.mem.eql(u8, object.name, name)) continue;
+            if (!std.mem.eql(u8, @tagName(object.kind), kind) or !std.mem.eql(u8, object.sql, try columnText(statement, 3))) {
+                if (report and @import("builtin").is_test) std.debug.print("SQLite canonical object mismatch {s}\nexpected: {s}\nfound: {s}\n", .{ name, object.sql, try columnText(statement, 3) });
+                return error.WrongStoreSchema;
+            }
+            matched += 1;
+            continue :rows;
+        }
+        return error.WrongStoreSchema;
     }
+    if (matched != expected.len) return error.WrongStoreSchema;
+}
+
+fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch) !void {
+    validateObjects(database, stored_form, false) catch |first| {
+        if (first != error.WrongStoreSchema) return first;
+        const other: Form = if (stored_form == .strict) .plain else .strict;
+        validateObjects(database, other, false) catch |second| {
+            if (second != error.WrongStoreSchema) return second;
+            return validateObjects(database, stored_form, true);
+        };
+    };
     if (!try metaEquals(database, "format", format_text)) return error.WrongStoreVersion;
     {
         const statement = try sqlite.prepare(database, "SELECT meta_value FROM store_meta WHERE meta_key='store_id'");
@@ -2802,29 +3035,10 @@ test "schema 57 preserves Commands and stop references while adding nullable arc
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM sqlite_schema WHERE name='core_command_target_order' AND sql='CREATE INDEX core_command_target_order ON core_command(target,kind,command_seq)'"));
     try sqlite.exec(database, "INSERT INTO core_command(command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq) VALUES('archive-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,10),('restore-request',6,'rhvzwc',zeroblob(32),NULL,NULL,1,'',0,0,11)");
-    for ([_][:0]const u8{
-        "UPDATE session_stop SET parent_caused=-1 WHERE command_key='fixture-stop'",
-        "UPDATE session_stop SET parent_caused=2 WHERE command_key='fixture-stop'",
-        "UPDATE session_stop SET parent_caused=NULL WHERE command_key='fixture-stop'",
-        "UPDATE session_forward SET suppress_message=-1 WHERE source_id=1",
-        "UPDATE session_forward SET suppress_message=2 WHERE source_id=1",
-        "UPDATE session_forward SET suppress_message=NULL WHERE source_id=1",
-        "UPDATE core_command SET command_key='fixture-stop' WHERE command_key='archive-request'",
-        "UPDATE session SET archive_seq=-1 WHERE session_ref='rhvzwc'",
-        "UPDATE session SET archive_seq=999 WHERE session_ref='rhvzwc'",
-        "INSERT INTO session_archive_command(command_key,archived) VALUES('missing-request',1)",
-    }) |statement| try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, statement));
     try sqlite.exec(database, "INSERT INTO session_stop(command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at) VALUES('archive-request','rhvzwc',NULL,NULL,0,1)");
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT parent_caused FROM session_stop WHERE command_key='archive-request'"));
     try sqlite.exec(database, "UPDATE session SET archive_seq=10 WHERE session_ref='rhvzwc'");
     try sqlite.exec(database, "INSERT INTO session_archive_command(command_key,archived) VALUES('archive-request',1),('restore-request',0)");
-    for ([_][:0]const u8{
-        "UPDATE session SET archive_seq=0 WHERE session_ref='rhvzwc'",
-        "UPDATE session_archive_command SET archived=-1 WHERE command_key='archive-request'",
-        "UPDATE session_archive_command SET archived=2 WHERE command_key='archive-request'",
-        "UPDATE session_archive_command SET archived=NULL WHERE command_key='archive-request'",
-        "INSERT INTO session_archive_command(command_key,archived) VALUES('archive-request',0)",
-    }) |statement| try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, statement));
     try sqlite.exec(database, "UPDATE session_forward SET suppress_message=1 WHERE source_id=1");
     try sqlite.exec(database, "UPDATE session SET archive_seq=NULL WHERE session_ref='rhvzwc'");
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='rhvzwc' AND archive_seq IS NULL"));
@@ -2869,7 +3083,6 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
         for (0..100) |index| bytes[index * 2 ..][0..2].* = "é".*;
         break :line bytes;
     };
-    const utf8_overlong = utf8_line ++ "a";
     {
         const statement = try sqlite.prepare(database, "UPDATE model_tool_call SET description=?1 WHERE operation_id=2 AND call_ordinal=0");
         defer _ = c.sqlite3_finalize(statement);
@@ -2918,12 +3131,6 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
             defer _ = c.sqlite3_finalize(statement);
             try sqlite.bindText(statement, 1, line);
             try sqlite.expectDone(statement);
-        }
-        for ([_][]const u8{ ascii_overlong, utf8_overlong, "" }) |line| {
-            const statement = try sqlite.prepare(database, sql);
-            defer _ = c.sqlite3_finalize(statement);
-            try sqlite.bindText(statement, 1, line);
-            try std.testing.expectEqual(c.SQLITE_CONSTRAINT, c.sqlite3_step(statement));
         }
     }
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM model_tool_call WHERE operation_id=2 AND call_ordinal=0 AND length(CAST(label AS BLOB))=200 AND label='" ++ utf8_line ++ "'"));
@@ -3089,8 +3296,6 @@ test "schema 80 creator migration retains all prior session facts and backfills 
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='brhkcj' AND creator_ref='d8mv7p'"));
         try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(database, "SELECT count(*) FROM session WHERE session_ref='rhvzwc' AND creator_ref='brhkcj'"));
         try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(database, "SELECT count(*) FROM pragma_foreign_key_check"));
-        try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE session SET creator_ref='zzzzzz' WHERE session_ref='d8mv7p'"));
-        try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(database, "UPDATE session SET creator_ref=session_ref WHERE session_ref='d8mv7p'"));
     }
 }
 
@@ -3196,6 +3401,25 @@ test "schema 82 backfills input sources and preserves admissions" {
         var found = false;
         for (migrations[81 - migration_baseline].sqlite) |statement| found = found or std.mem.eql(u8, object.sql, statement);
         try std.testing.expect(found);
+    }
+}
+
+test "open admits a Store of either form and refuses a Store with another object" {
+    inline for (.{ Form.strict, Form.plain }) |form| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [store_path.max_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+        var path_buffer: [store_path.max_bytes + 32]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/form.sqlite3", .{root}, 0);
+        var raw: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(raw);
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
+        const database = raw.?;
+        try bootstrapIn(database, root, form);
+        try openExisting(std.testing.io, database, root, null, null);
+        try sqlite.exec(database, "CREATE TABLE stray(a INTEGER)");
+        try std.testing.expectError(error.WrongStoreSchema, openExisting(std.testing.io, database, root, null, null));
     }
 }
 

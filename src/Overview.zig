@@ -6543,7 +6543,7 @@ test "App settings Model borrow ends on every Overview menu replacement or relea
         const page = &overview.root.settings_page;
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(page.model_choice.active);
-        try std.testing.expectEqual(&overview.state.menu, page.model_choice.menu);
+        try std.testing.expectEqual(view.models(&overview.state).menu.?, page.model_choice.menu);
         try std.testing.expect(try overview.event(.{ .models = .unanswered }) == null);
         try std.testing.expect(page.model_choice.active);
         if (release) {
@@ -6629,7 +6629,7 @@ fn sui4ModelFilter() !void {
         const page = &overview.root.settings_page;
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(page.model_choice.active);
-        try std.testing.expectEqual(&overview.state.menu, page.model_choice.menu);
+        try std.testing.expectEqual(view.models(&overview.state).menu.?, page.model_choice.menu);
         try app_events.send(&ctx, id, overview.root.widget(), page.widget());
         var filtered = try rig.shown(width, 24);
         defer filtered.deinit();

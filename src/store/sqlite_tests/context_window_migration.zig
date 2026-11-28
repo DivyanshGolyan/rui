@@ -48,7 +48,5 @@ test "frozen context window schema 69 migration pins legacy policy and rolls bac
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE operation_id=3 AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_at=1"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM model_operation WHERE operation_id=4 AND resolution_code='context_overflow' AND history_floor=3 AND history_level=2 AND history_dropped=4 AND output_reservation=8"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_table_info('model_operation') WHERE name='context_window' AND \"notnull\"=1 AND dflt_value IS NULL"));
-    try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(raw, "UPDATE model_operation SET context_window=4294967296 WHERE operation_id=1"));
-    try std.testing.expectError(error.SqliteExecFailed, sqlite.exec(raw, "UPDATE model_operation SET context_window=NULL WHERE operation_id=1"));
     try store_schema.openExisting(std.testing.io, raw, root, null, null);
 }

@@ -428,20 +428,14 @@ pub const tables = blk: {
             .name = "session_change_report",
             .columns = &.{
                 .{ .name = "session_ref", .type = .{ .text = null } },
-                .{ .name = "position", .type = .int, .range = .{ .min = 1 } },
-                .{ .name = "ordinal", .type = .int, .range = .{ .min = 0 } },
-                .{ .name = "report_code", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_part_bytes } }, .nullable = true },
-                .{ .name = "report_message", .type = .{ .text = .{ .min = 1, .max = @import("../outcome_code.zig").max_report_bytes } }, .nullable = true },
-                .{ .name = "report_code_cut", .type = .flag, .default = "0" },
-                .{ .name = "report_message_cut", .type = .flag, .default = "0" },
+                .{ .name = "position", .type = .int },
+                .{ .name = "ordinal", .type = .int },
+                .{ .name = "report_code", .type = .{ .text = null }, .nullable = true },
+                .{ .name = "report_message", .type = .{ .text = null }, .nullable = true },
+                .{ .name = "report_code_cut", .type = .int, .default = "0" },
+                .{ .name = "report_message_cut", .type = .int, .default = "0" },
             },
             .primary_key = &.{ "session_ref", "position", "ordinal" },
-            .foreign_keys = &.{
-                .{ .columns = &.{ "session_ref", "position", "ordinal" }, .references = "session_change", .referenced = &.{ "session_ref", "position", "ordinal" } },
-            },
-            .checks = &.{
-                r.any(&.{ r.isNotNull(r.field("report_code")), r.isNotNull(r.field("report_message")) }),
-            },
             .without_rowid = true,
         },
         .{

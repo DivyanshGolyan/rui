@@ -44,7 +44,8 @@ MySQL open compares every forceable index's name and refuses a renamed one as `s
 This admission digest is computed, not stored, so tightening its comparison changes no format.
 
 `rui store schema --engine mysql` prints the canonical DDL for the DB team to apply to an empty database.
-The schema renders in two forms from one value: `strict` (every CHECK and FOREIGN KEY, what production stores) and `plain` (same tables, keys and indexes, no CHECK or FOREIGN KEY), which the v1 rebaseline will store, with the Host and `rui store check` holding the rules.
+The schema renders in two forms from one value: `strict` (every CHECK and FOREIGN KEY, what a new Store is created with) and `plain` (same tables, keys and indexes, no CHECK or FOREIGN KEY), which the v1 rebaseline will store, with the Host and `rui store check` holding the rules.
+Format 100 migrates a SQLite Store to the plain form, and open admits a SQLite Store of either form; a MySQL Store stays strict until its own step.
 `rui store check` runs one read-only count per rule or reference; with `--engine mysql` it only prints the statements, and the Host never connects to a MySQL Store for the check.
 `rui store schema --from N` prints the composed forward MySQL migrations from N (D223); the command never applies SQL.
 
@@ -64,7 +65,7 @@ Migration choices a reader of the step text cannot recover:
 - Step 96 does not carry a hosted web search's saved sentence; old items read "Search the web".
 - Step 97 removes the sender-side record of a peer send, which the call's tool row replaces; a saved refusal's command row is unchanged, so replays answer as before.
 - Step 99 moves a saved failure line into `outcome_report_message` with no code, strips a trailing cut mark into the cut flag, and clears `outcome_content_id` on every Turn that did not complete, because a saved line cannot be split back into its parts (Divyansh, 2026-11-28).
-- Step 100 does the same for a refused effort change in the side table `session_change_report`: the saved `provider_text` line becomes `report_message` with no code and a trailing cut mark becomes `report_message_cut`. `provider_text` stays, written empty by new refusals, until a later format drops it (#2282 W7).
+- Step 101 does the same for a refused effort change in the side table `session_change_report`: the saved `provider_text` line becomes `report_message` with no code and a trailing cut mark becomes `report_message_cut`. `provider_text` stays, written empty by new refusals, until a later format drops it (#2282 W7).
 - [Session provenance](sessions.md#session-provenance) owns the creator rules of steps 80 and 88.
 
 A column's own value rules (an integer range, an octet length, a closed tag set, a charset or an initial) are values of its `schema.Column`, which owns each rule once: the same value renders the CHECK and is evaluated by `column_rules.accepts` through `engine.admit` before any statement is sent, so no round trip is added.

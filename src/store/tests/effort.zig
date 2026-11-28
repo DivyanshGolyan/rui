@@ -580,9 +580,9 @@ test "sparse creation and default reset replay keep admitted catalog defaults" {
     }.run);
 }
 
-fn savedRefusal99() history.Start {
+fn savedRefusal100() history.Start {
     @setEvalBranchQuota(100_000);
-    return .{ .format = 99, .sql = history.FormatSql.neutral(
+    return .{ .format = 100, .sql = history.FormatSql.neutral(
         "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) SELECT 'refusal-config',1,'d8mv7p',input_digest,1,'',2,0,100 FROM core_command WHERE command_key='fixture-answer-config';" ++
             "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,codec_options,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,label) " ++
             "SELECT session_ref,2,'refusal-config',workspace,provider,codec,codec_options,model,instructions_content_id,0,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,'high',label FROM session_revision WHERE session_ref='d8mv7p' AND revision=1;" ++
@@ -593,13 +593,13 @@ fn savedRefusal99() history.Start {
     ) };
 }
 
-test "the step to format 100 carries a saved effort refusal line into its report" {
+test "the step to format 101 carries a saved effort refusal line into its report" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
-            const start = comptime savedRefusal99();
+            const start = comptime savedRefusal100();
             try history.openAt(case, &storage, &tmp, std.testing.io, &start);
             defer storage.close() catch unreachable;
             var request: protocol.ActivityPage = .{ .kinds = .initOne(.session_changed) };

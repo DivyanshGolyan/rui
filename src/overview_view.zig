@@ -613,9 +613,9 @@ pub const ModelsView = struct {
 /// What the model picker may show: the menu once it was read or holds entries, whether it is ready, and the Host's limited providers.
 pub fn models(state: *const State) ModelsView {
     return .{
-        .menu = if (state.menu_read == .read or state.menu.entries.len > 0) &state.menu else null,
-        .revision = state.menu_revision,
-        .ready = state.modelsReady(),
+        .menu = if (state.models.read == .read or state.models.menu.entries.len > 0) &state.models.menu else null,
+        .revision = state.models.revision,
+        .ready = state.models.ready(),
         .limited = if (state.host) |host| host.limited else .{},
     };
 }
@@ -632,6 +632,72 @@ pub fn latestUnknownConfigure(state: *const State, reference: Reference) ?@impor
 pub fn canHoldSend(state: *const State) bool {
     return state.request_count < max_requests;
 }
+
+/// The shared model menu and the question of whether a read of it is under way. Every change to either goes through `apply`.
+const Models = struct {
+    menu: model_picker.Menu = .{},
+    revision: u64 = 0,
+    read: model_picker_view.Read = .unread,
+    asking: bool = false,
+
+    const Transition = union(enum) {
+        /// A consumer opened that needs the menu.
+        ask,
+        /// The list tick found a menu still loading.
+        refresh,
+        answered: struct { read: ModelsRead, left: bool },
+        release,
+    };
+
+    /// Returns whether the shell must now send a model list request.
+    fn apply(self: *Models, gpa: Allocator, event: Transition) bool {
+        switch (event) {
+            .ask => return self.ask(),
+            .refresh => return self.menu.loading() and self.ask(),
+            .answered => |answer| {
+                self.asking = false;
+                switch (answer.read) {
+                    .menu => |menu| {
+                        var owned = menu;
+                        // A late answer must not resurrect a menu the Overview already released.
+                        if (answer.left) {
+                            owned.deinit(gpa);
+                            return false;
+                        }
+                        self.revision += 1;
+                        self.menu.deinit(gpa);
+                        self.menu = owned;
+                        self.read = .read;
+                    },
+                    .unanswered => self.read = .unanswered,
+                    .invalid => self.read = .invalid,
+                }
+            },
+            .release => {
+                self.revision += 1;
+                self.menu.deinit(gpa);
+                self.read = .unread;
+            },
+        }
+        return false;
+    }
+
+    fn ask(self: *Models) bool {
+        if (self.asking) return false;
+        if (self.read == .read and !self.menu.loading()) return false;
+        self.asking = true;
+        return true;
+    }
+
+    fn ready(self: *const Models) bool {
+        if (self.asking) return false;
+        return switch (self.read) {
+            .unread => false,
+            .read => !self.menu.loading(),
+            .unanswered, .invalid => true,
+        };
+    }
+};
 
 pub const ModelsRead = union(enum) {
     menu: model_picker.Menu,
@@ -1001,13 +1067,7 @@ pub const State = struct {
 
     host_line: bool = false,
 
-    menu: model_picker.Menu = .{},
-
-    menu_revision: u64 = 0,
-
-    menu_read: model_picker_view.Read = .unread,
-
-    asking_models: bool = false,
+    models: Models = .{},
 
     token: ?Token = null,
     walk_since: bool = false,
@@ -1060,15 +1120,6 @@ pub const State = struct {
         self.cwd = try self.intern(options.cwd);
     }
 
-    pub fn modelsReady(self: *const State) bool {
-        if (self.asking_models) return false;
-        return switch (self.menu_read) {
-            .unread => false,
-            .read => !self.menu.loading(),
-            .unanswered, .invalid => true,
-        };
-    }
-
     pub fn savedProvider(self: *const State, explicit: ?[]const u8, saved: ?[]const u8) ?[]const u8 {
         return explicit orelse saved orelse if (self.default) |*binding| binding.provider.slice() else null;
     }
@@ -1079,12 +1130,6 @@ pub const State = struct {
     pub fn nextStart(self: *const State) ?Default {
         return self.default;
     }
-    fn releaseModels(self: *State) void {
-        self.menu_revision += 1;
-        self.menu.deinit(self.gpa);
-        self.menu_read = .unread;
-    }
-
     fn parentPress(self: *State, candidate: ?Reference, at_ms: ?u64) enum { open, wait, toggle } {
         const pending = self.parent_click;
         self.cancelParentClick();
@@ -1127,7 +1172,7 @@ pub const State = struct {
     }
 
     pub fn deinit(self: *State) void {
-        self.menu.deinit(self.gpa);
+        self.models.menu.deinit(self.gpa);
         for (self.workspaces.items) |bytes| self.gpa.free(bytes);
         inline for (.{ &self.rows, &self.by_reference, &self.order, &self.workspaces, &self.workspace_order, &self.lines, &self.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
     }
@@ -1842,7 +1887,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         },
         .leave => {
             state.left = true;
-            state.releaseModels();
+            _ = state.models.apply(state.gpa, .release);
         },
         .layout => |frame| {
             state.size = frame.size;
@@ -1932,7 +1977,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 state.next_list_ms = 0;
             }
         },
-        .models => |read| readModels(state, read),
+        .models => |read| _ = state.models.apply(state.gpa, .{ .answered = .{ .read = read, .left = state.left } }),
         .defaults_saved => |saved| {
             if (saved) |binding| state.default = binding;
         },
@@ -1949,9 +1994,9 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
     for (effects.slice()) |effect| switch (effect) {
         .open => |reference| {
             if (state.entryOf(reference)) |entry| state.want(entry, attention.Status.opened(entry.status), false);
-            askModels(state, &effects);
+            askModels(state, &effects, .ask);
         },
-        .open_settings => askModels(state, &effects),
+        .open_settings => askModels(state, &effects, .ask),
         else => {},
     };
     return effects;
@@ -1961,26 +2006,6 @@ fn releaseInitialPresentation(state: *State) void {
     if (state.presentation != .holding) return;
     state.presentation = .released;
     state.presentation_revision +%= 1;
-}
-
-fn readModels(state: *State, read: ModelsRead) void {
-    state.asking_models = false;
-    switch (read) {
-        .menu => |menu| {
-            var owned = menu;
-            if (state.left) return owned.deinit(state.gpa);
-            state.menu_revision += 1;
-            state.menu.deinit(state.gpa);
-            state.menu = owned;
-            state.menu_read = .read;
-        },
-        .unanswered => {
-            state.menu_read = .unanswered;
-        },
-        .invalid => {
-            state.menu_read = .invalid;
-        },
-    }
 }
 
 pub fn writeDeparture(state: *const State, _: ?ReasoningEffort, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -2056,15 +2081,13 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
         state.next_list_ms = now_ms + list_interval_ms;
         state.walk_since = state.token != null;
         effects.add(.{ .list = .{ .since = state.token, .archive = .active } });
-        if (state.menu.loading()) askModels(state, effects);
+        askModels(state, effects, .refresh);
     }
 }
 
-fn askModels(state: *State, effects: *Effects) void {
-    if (state.left or state.holdsHost() or state.asking_models) return;
-    if (state.menu_read == .read and !state.menu.loading()) return;
-    state.asking_models = true;
-    effects.add(.list_models);
+fn askModels(state: *State, effects: *Effects, event: Models.Transition) void {
+    if (state.left or state.holdsHost()) return;
+    if (state.models.apply(state.gpa, event)) effects.add(.list_models);
 }
 
 pub fn admitsDefaultsEdit(state: *const State) bool {
@@ -7991,29 +8014,29 @@ test "shared model reads are admitted by core openings and deduplicated across f
             else => .{ .open = "models".* },
         };
         try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
-        try std.testing.expect(state.asking_models);
+        try std.testing.expect(!models(&state).ready);
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         for ([_]ModelsRead{ .invalid, .unanswered }) |answer| {
             try expectEffects(&.{}, try step(&state, .{ .models = answer }));
-            try std.testing.expect(!state.asking_models);
+            try std.testing.expect(models(&state).ready);
             try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
             try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         }
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .pending }}) } }));
-        try std.testing.expect(state.menu.loading() and !state.asking_models);
+        try std.testing.expect(models(&state).menu != null and !models(&state).ready);
         try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .pending }}) } }));
         try expectEffects(&.{ .{ .list = .{ .since = testToken(1), .archive = .active } }, .list_models }, try step(&state, .{ .tick = state.next_list_ms }));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } }));
-        try std.testing.expect(!state.asking_models and !state.menu.loading());
+        try std.testing.expect(models(&state).ready);
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
-        const revision = state.menu_revision;
+        const revision = models(&state).revision;
         try expectEffects(&.{}, try step(&state, .leave));
         try expectEffects(&.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* }));
-        try std.testing.expect(!state.asking_models and state.menu_revision > revision);
+        try std.testing.expect(models(&state).revision > revision);
     }
 }
 
@@ -8035,7 +8058,6 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
         }
         const wanted = hold == .active and answer != .complete;
         try expectEffects(if (wanted) &.{ .open_settings, .list_models } else &.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
-        try std.testing.expectEqual(wanted, state.asking_models);
         try expectEffects(&.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
         const ticked = try step(&state, .{ .tick = state.next_list_ms });
         try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, ticked);
@@ -10838,6 +10860,45 @@ test "the model query shows the menu once read, and is ready only when nothing i
             .loading, .complete => 1,
             .left => 2,
         }), shown.revision);
+    };
+}
+
+test "the model menu owner asks once per unanswered need and counts a revision only for a replaced or released menu" {
+    const Prior = enum { unread, asking, invalid, unanswered, loading, complete };
+    const Next = enum { open, tick, loading_menu, complete_menu, invalid, unanswered, leave };
+    const codex = provider_route.nameOf(.codex);
+    for (std.enums.values(Prior)) |prior| for (std.enums.values(Next)) |next| {
+        var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
+        defer state.deinit();
+        switch (prior) {
+            .unread => {},
+            .asking => _ = try step(&state, .{ .clicked = .{ .target = .settings } }),
+            .invalid => _ = try step(&state, .{ .models = .invalid }),
+            .unanswered => _ = try step(&state, .{ .models = .unanswered }),
+            .loading => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .pending }}) } }),
+            .complete => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } }),
+        }
+        const revision = models(&state).revision;
+        const asks = prior != .asking and prior != .complete;
+        const list: Effect = .{ .list = .{ .since = testToken(1), .archive = .active } };
+        switch (next) {
+            .open => try expectEffects(if (asks) &.{ .{ .open = "models".* }, .list_models } else &.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* })),
+            .tick => try expectEffects(if (prior == .loading) &.{ list, .list_models } else &.{list}, try step(&state, .{ .tick = test_now_s * 1000 + list_interval_ms })),
+            .loading_menu, .complete_menu => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = if (next == .loading_menu) .pending else .{ .live = .{ .bytes = "model-a\n" } } }}) } }),
+            .invalid => _ = try step(&state, .{ .models = .invalid }),
+            .unanswered => _ = try step(&state, .{ .models = .unanswered }),
+            .leave => _ = try step(&state, .leave),
+        }
+        const shown = models(&state);
+        const replaced = next == .loading_menu or next == .complete_menu or next == .leave;
+        try std.testing.expectEqual(revision + @intFromBool(replaced), shown.revision);
+        switch (next) {
+            .loading_menu => try std.testing.expect(shown.menu != null and !shown.ready),
+            .complete_menu, .invalid, .unanswered => try std.testing.expect(shown.ready),
+            .leave => try std.testing.expect(shown.menu == null and !shown.ready),
+            .open => try std.testing.expectEqual(prior == .complete, shown.ready),
+            .tick => try std.testing.expectEqual(prior == .invalid or prior == .unanswered or prior == .complete, shown.ready),
+        }
     };
 }
 
