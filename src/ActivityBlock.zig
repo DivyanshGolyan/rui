@@ -83,7 +83,6 @@ fn notePiece(self: *const Self, text: []const u8, width: usize) usize {
     return length;
 }
 
-/// The cells the note's sign takes on its first row; its words wrap after it.
 fn noteLead(self: *const Self, note: Say) usize {
     return session_line.cells(note.sign(), self.view.method);
 }

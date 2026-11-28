@@ -161,7 +161,6 @@ func TestMissingPhysicalFootprintCannotQualifyPortableSample(t *testing.T) {
 }
 
 func TestCI80CapacityRequestDigestOracle(t *testing.T) {
-	// CI-80
 	for _, test := range []struct {
 		workspace string
 		store     string

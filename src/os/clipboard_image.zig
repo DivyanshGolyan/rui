@@ -7,8 +7,6 @@ const allocator = std.heap.page_allocator;
 
 pub const command_key = builtin.os.tag == .macos;
 
-/// Reads a local clipboard image. The caller frees returned bytes with the page allocator.
-/// Returns null if no supported image or usable local clipboard is available.
 pub fn read(io: std.Io, environment: *const std.process.Environ.Map) !?[]u8 {
     for ([_][]const u8{ "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY" }) |name| {
         if (environment.contains(name)) return null;
@@ -73,8 +71,6 @@ const Sources = struct {
     }
 };
 
-/// Writes the Windows clipboard's image, or its one copied file within `max_bytes`, to stdout as raw bytes; the caller
-/// validates them. The file's size is checked before it is read, so a large copied file is never loaded.
 const windows_clipboard_script =
     "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;" ++
     "$o=[Console]::OpenStandardOutput();" ++
@@ -92,7 +88,6 @@ fn readLinux(io: std.Io, environment: *const std.process.Environ.Map) !?[]u8 {
     const Result = union(enum) { read: anyerror!?[]u8, deadline: std.Io.Cancelable!void };
     var storage: [2]Result = undefined;
     var pending = std.Io.Select(Result).init(io, &storage);
-    // The deadline covers both clipboard transfers and helper exit after EOF.
     defer while (pending.cancel()) |result| switch (result) {
         .read => |outcome| if (outcome catch null) |bytes| allocator.free(bytes),
         .deadline => {},
@@ -167,7 +162,6 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
     try fixture.dir.writeFile(io, .{ .sub_path = "image.png", .data = png });
     try fixture.dir.writeFile(io, .{ .sub_path = "image.jpg", .data = jpeg });
     try fixture.dir.writeFile(io, .{ .sub_path = "x11.png", .data = x11_png });
-    // Each helper answers its own clipboard: the image it holds, text, or nothing.
     try fixture.dir.writeFile(io, .{
         .sub_path = "powershell.exe",
         .data =
@@ -208,8 +202,6 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
 
     const Holds = enum { png, jpeg, text, empty };
     const Expected = enum { none, windows, wayland_png, wayland_jpeg, x11 };
-    // Eligibility comes from the environment alone; a WSL marker puts the Windows clipboard ahead of WSLg's displays,
-    // and a source without a supported image falls through to the next.
     for ([_]struct { wsl: ?[]const u8 = null, wayland: bool = false, x11: bool = false, windows: Holds = .empty, wayland_holds: Holds = .empty, x11_holds: Holds = .empty, expected: Expected }{
         .{ .windows = .jpeg, .wayland_holds = .png, .x11_holds = .png, .expected = .none },
         .{ .wayland = true, .x11 = true, .wayland_holds = .png, .x11_holds = .png, .expected = .wayland_png },
@@ -243,7 +235,6 @@ test "SUI-119 clipboard image reads the supported local clipboard" {
         if (expected) |want| try testing.expectEqualSlices(u8, want, bytes orelse return error.TestUnexpectedResult) else try testing.expectEqual(null, bytes);
     }
 
-    // A missing helper (WSL interop off, no wl-clipboard) is an unavailable source, and the next one answers.
     try environment.put("WAYLAND_DISPLAY", "wayland-0");
     try environment.put("FIXTURE_WINDOWS", "jpeg");
     try environment.put("FIXTURE_WAYLAND", "png");

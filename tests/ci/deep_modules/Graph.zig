@@ -1,9 +1,3 @@
-//! Who knows what (deep-modules U11, deslop's graph): a thing is a type with everything
-//! written for it, a free function, or a free constant that is not an alias. A use is a
-//! reference from production code to an item of a thing, seen through wrappers: a use of
-//! a forwarder is a use of what is behind it, and a wrapper's own references are no use.
-//! Things that know each other in a circle are a tangle.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Components = @import("Components.zig");
@@ -16,41 +10,28 @@ const ItemId = Items.ItemId;
 pub const ThingId = enum(u32) { _ };
 pub const TangleId = enum(u32) { _ };
 
-/// The type, function or constant a thing is named by, and the module it is defined in,
-/// which is also the home of its fields and methods.
 pub const Thing = struct { item: ItemId, home: Sources.NodeId };
 
-/// An item that a reference uses, past wrappers.
 pub const Use = struct {
-    /// The reference, by its place in the references.
     reference: u32,
-    /// The thing whose code holds the reference.
     user: ?ThingId,
-    /// What is used, past wrappers.
     item: ItemId,
-    /// The wrapper the reference names, if it names one.
     through: ?ItemId,
-    /// For a field: the user only reads its value.
     copies: bool,
 };
 
 pub const Graph = struct {
     things: []const Thing,
-    /// By ItemId: the thing each item is part of.
     thing_of: []const ?ThingId,
     uses: []const Use,
-    /// Each set of two or more things that know each other in a circle.
     tangles: []const []const ThingId,
-    /// By ThingId: the tangle each thing is in.
     tangle_of: []const ?TangleId,
 };
 
 pub const WrapperMap = std.AutoHashMapUnmanaged(ItemId, Wrappers.Wrapper);
 
-/// The most wrappers followed in one chain. A chain of forwarders that calls itself has no end.
 const max_hops = 64;
 
-/// The things, uses and tangles of a program whose references and wrappers are given.
 pub fn build(arena: Allocator, items: *const Items.Items, references: []const References.Reference, wrappers: *const WrapperMap) Allocator.Error!Graph {
     const assigned = try assignThings(arena, items);
     const uses = try collectUses(arena, items, references, wrappers, assigned.thing_of);
@@ -64,9 +45,6 @@ pub fn build(arena: Allocator, items: *const Items.Items, references: []const Re
     };
 }
 
-/// The thing that `id` is part of, or null when it is no thing's part. A type is a thing
-/// itself, and a function, constant or field belongs to the type around it. A free function
-/// or constant under a namespace is a thing of its own. Aliases and namespaces are no thing.
 fn rootOf(items: *const Items.Items, id: ItemId) ?ItemId {
     var current = id;
     while (true) {
@@ -104,7 +82,6 @@ fn assignThings(arena: Allocator, items: *const Items.Items) Allocator.Error!Ass
     return .{ .things = things.items, .thing_of = thing_of };
 }
 
-/// One item that a reference reaches, and whether the reference only reads it.
 const Hop = struct { item: ItemId, copies: bool };
 
 fn collectUses(arena: Allocator, items: *const Items.Items, references: []const References.Reference, wrappers: *const WrapperMap, thing_of: []const ?ThingId) Allocator.Error![]const Use {
@@ -131,9 +108,6 @@ fn collectUses(arena: Allocator, items: *const Items.Items, references: []const 
     return uses.items;
 }
 
-/// What `reference` uses, and whether it only reads each: the item it names, or what is
-/// behind that when it is a wrapper. A forwarder's callers never see its fields, so those
-/// are only read. What an accessor lends is read only where the code only reads it.
 fn behind(arena: Allocator, wrappers: *const WrapperMap, reference: References.Reference, copies: bool, out: *std.ArrayList(Hop)) Allocator.Error!void {
     var at = reference.item;
     for (0..max_hops) |_| {
@@ -156,10 +130,6 @@ fn behind(arena: Allocator, wrappers: *const WrapperMap, reference: References.R
     try out.append(arena, .{ .item = at, .copies = false });
 }
 
-/// Whether a reference only reads what it reaches: a copy of a field, a borrow of plain
-/// data, a method call on a number, or a call of a method that takes its receiver by value or
-/// by const pointer. A call of an accessor that lends to read counts
-/// what it lends, directly or through forwarders.
 fn copiesOf(items: *const Items.Items, wrappers: *const WrapperMap, reference: References.Reference) bool {
     if (items.get(reference.item).kind == .field) return onlyReads(items, reference.access, &.{reference.item}, reference.callee);
     var called = reference.item;
@@ -298,7 +268,6 @@ test "a use of a forwarder is a use of what is behind it, and the forwarder's ow
             forwarded += 1;
         }
         if (usage.user == queue) {
-            // Only the field type `inner: Inner` is a use by Queue; the wrapper's body is no use.
             try testing.expectEqual(@as(?ItemId, null), usage.through);
             try testing.expectEqual(loaded.item("src/main.zig", "Inner"), usage.item);
             from_queue += 1;

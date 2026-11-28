@@ -1290,8 +1290,6 @@ test "canonical compound pressure fences a missing complete index before a pendi
                     try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
                 }
                 const manifest_bytes = try store_testing.queryU64(&storage, "SELECT c.byte_length FROM message_admission m JOIN content c ON c.content_id=m.content_id WHERE m.session_ref=?1 AND c.form=1", .{session.slice()});
-                // The saved usage is 990 tokens. Exercise both a manifest that
-                // would itself cross the byte limit and one that would pass it.
                 const byte_limit: u64 = if (under_limit) 4040 else 40;
                 try std.testing.expectEqual(under_limit, manifest_bytes < byte_limit);
                 try store_testing.exec(&storage, "DELETE FROM content_part WHERE content_id IN (SELECT content_id FROM message_admission WHERE session_ref=?1)", .{session.slice()});
@@ -1377,7 +1375,6 @@ test "compound Action Resolution pressure counts Text bytes and images through u
                 const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try std.testing.expectEqual(if (length >= 40) ModelOperationKind.compaction else ModelOperationKind.assistant_response, try storage.modelOperationKind(next));
                 if (length < 40) {
-                    // A later provider usage report covers the complete value.
                     try store_testing.settleItemsForTestingWithUsage(&storage, &tmp, next, &.{
                         "{\"type\":\"message\",\"id\":\"covered-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}",
                     }, "done", "{\"input_tokens\":100,\"output_tokens\":0}");

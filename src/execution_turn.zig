@@ -60,7 +60,6 @@ pub const State = struct {
     capacity_was_full: bool = false,
     retry_deadlines: ?struct { through: u64, generation: u64, next: ?u64 } = null,
 
-    /// When the next model retry falls due, as the last pass left it.
     pub fn retryOutlook(self: *const State, now_unix_ms: ?u64) @import("host_drain.zig").RetryOutlook {
         if (self.work) |work| if (!work.found.retry) return .none;
         if (self.idle_retry == null) return .unknown;
@@ -76,7 +75,6 @@ test "a retry outlook is none without retry work, unknown until a pass read it, 
     const at_ms: u64 = 50_000;
     const Case = struct { work: ?bool, read: bool, due: ?u64, now: ?u64, want: RetryOutlook };
     const cases = [_]Case{
-        // No scan yet: retries may exist.
         .{ .work = null, .read = false, .due = null, .now = at_ms, .want = .unknown },
         .{ .work = false, .read = false, .due = null, .now = at_ms, .want = .none },
         .{ .work = false, .read = true, .due = at_ms + 1, .now = at_ms, .want = .none },

@@ -1,8 +1,3 @@
-//! A clickable label on one row: `‹`, `↓ 3 new`, `ctrl+x stop`, `ctrl+r
-//! retries`, `+2 more running · info`. A press and release on it runs
-//! `on_click`, the same action as its key; moving off before release
-//! cancels. Hover changes only its look and the pointer shape. Mouse events never
-//! take keyboard focus; the screen focus owner invokes `activate`.
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -17,7 +12,6 @@ userdata: *anyopaque,
 on_click: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void,
 pressed: bool = false,
 hovered: bool = false,
-/// Derived style fact from the screen focus owner, never changed by events.
 focused: bool = false,
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -28,7 +22,6 @@ pub fn width(self: *const Self) u16 {
     return @intCast(@min(vaxis.gwidth.gwidth(self.label, self.method), std.math.maxInt(u16)));
 }
 
-/// Runs the semantic action selected by the screen focus owner.
 pub fn activate(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     ctx.consumeAndRedraw();

@@ -38,8 +38,6 @@ int rui_raise_descriptor_limit(size_t required) {
     return setrlimit(RLIMIT_NOFILE, &limit) == 0 ? 0 : errno;
 }
 
-/* Only async-signal-safe operations run after fork. The parent owns the
- * CLOEXEC pipe until exec succeeds or a fixed-size errno is returned. */
 static void fail_child(int report, int code) {
     (void)write(report, &code, sizeof(code));
     _exit(127);
@@ -78,8 +76,6 @@ static void fail_launch(int report, int code, int exact) {
 
 #if defined(__APPLE__)
 static int launch_helper(char *const *argv, int exact) {
-    // Only the spawn action can admit settings on fd 5. Unlike report/ack,
-    // leave it open across the final exec; the consuming child closes it.
     if (fcntl(launch_report_fd, F_SETFD, FD_CLOEXEC) < 0) fail_launch(launch_report_fd, errno, exact);
     if (exact && fcntl(launch_ack_fd, F_SETFD, FD_CLOEXEC) < 0) fail_launch(launch_report_fd, errno, exact);
     if (setsid() < 0) fail_launch(launch_report_fd, errno, exact);
@@ -102,9 +98,6 @@ __attribute__((constructor(101))) static void early_launch_helper(void) {
 }
 #endif
 
-/* Scope SIGPIPE suppression to the serving thread's readiness write. A
- * disconnected reader must reach Zig's failed-start diagnostic, not kill the
- * process; other threads and future workload children keep their signals. */
 int rui_write_readiness(int fd, const unsigned char *data, size_t length) {
     sigset_t blocked, previous;
     sigemptyset(&blocked);
@@ -135,8 +128,6 @@ int rui_write_readiness(int fd, const unsigned char *data, size_t length) {
     return failure != 0 ? failure : result;
 }
 
-/* Private launch input is never a public stdin policy. The transfer owner
- * polls the nonblocking writer alongside both startup diagnostic readers. */
 int rui_launch_input_pipe(int *reader, int *writer) {
     if (!reader || !writer || reader == writer) return EINVAL;
     *reader = -1;
@@ -160,8 +151,6 @@ int rui_launch_input_pipe(int *reader, int *writer) {
     return 0;
 }
 
-/* One write only: partial progress, EAGAIN and EINTR belong to the Zig pump.
- * Suppress only this thread's newly generated SIGPIPE, not an earlier signal. */
 long rui_write_launch_input(int fd, const unsigned char *data, size_t length) {
     sigset_t blocked, previous, pending;
     sigemptyset(&blocked);
@@ -432,7 +421,6 @@ int rui_launch_detached_reported(const char *executable, const char *const *argv
     *output_read = -1;
     *launched_pid = 0;
     *launched_started = 0;
-    // Borrow the caller input, but move our copy above all reserved actions.
     int input = settings_read < 0 ? -1 : fcntl(settings_read, F_DUPFD_CLOEXEC, launch_first_unreserved_fd);
     if (settings_read >= 0 && input < 0) return errno;
     for (int i = 0; i < 2; ++i) {

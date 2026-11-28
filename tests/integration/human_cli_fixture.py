@@ -156,8 +156,6 @@ DIALOG_EDGES = "\u2506|"
 
 
 def dialog_content(row):
-    """A row as a dialog lays it: inside the card's stitched edges past their column of
-    ground, or the pane's own content when no card edge crosses the row."""
     edges = [index for index, char in enumerate(row) if char in DIALOG_EDGES]
     return row[edges[0] + 2:edges[-1]].rstrip() if len(edges) >= 2 else pane_content(row)
 
@@ -192,7 +190,6 @@ def composer_ready(screen, x, y):
 
 
 def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
-    """The first frame `accept` takes after `keys`; with `chat`, also once the terminal title names that chat (the chat footer never does)."""
     capture = terminal_capture(master)
     found = []
 
@@ -217,7 +214,6 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
             chunk = os.read(master, 65536)
             assert chunk, ("terminal closed before keyed frame", keys)
             capture.feed(chunk)
-            # The title is not part of a frame: it can arrive after the frame that opened the chat.
             if not found and chat is not None and arrived(capture.completed, capture.screen.cursor.x, capture.screen.cursor.y):
                 found.append(capture.completed)
     finally:
@@ -309,8 +305,6 @@ def chat_info_frame(master, timeout=15):
 
 def app_settings_open(master):
     overview_frame(master, lambda screen: "Settings" in screen, b"\x1b[F")
-    # Settings is a dialog: its footer is the last row inside the card, or the screen's last
-    # row when the screen is too small for a card.
     return panel_frame(master, lambda screen: any(dialog_content(row).split() == ["Settings", "esc"] for row in screen.split("\n")), b"\r")
 
 

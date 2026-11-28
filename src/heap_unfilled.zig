@@ -1,5 +1,3 @@
-//! Heap allocation that leaves its bytes unwritten until the producer fills them.
-
 const std = @import("std");
 
 /// One `T` on the heap whose bytes stay unwritten until its initializer or

@@ -55,8 +55,6 @@ def needs_you():
         done = w.session("--label", "Answered already")
         send(w, done, "just say hi")
         wait_state(w, done, "finished")
-        # Siblings sort by their latest state change, in whole seconds; start the
-        # question in a later second so it is strictly the newest.
         finished_second = int(time.time())
         wait_for(lambda: int(time.time()) > finished_second, "the next wall-clock second", timeout=3)
         asking = w.session("--permission-mode", "ask", "--label", "Asks before running")
@@ -94,7 +92,6 @@ def queued_in_active():
         first = w.session("--label", "First peer task")
         second = w.session("--label", "Second peer task")
         dispatcher = w.session("--label", "Dispatcher", "--tools", "message_agent", "--permission-mode", "bypass")
-        # message_agent is the one way a Session sends another Session a Message that names its sender.
         dict.__getitem__(replies, "dispatch two Messages")[0] = fixture.sse_tool_calls("dispatch", [
             ("message_agent", "call-first", json.dumps({"id": first, "text": "first task"})),
             ("message_agent", "call-second", json.dumps({"id": second, "text": "second task"}))])
@@ -112,11 +109,8 @@ def queued_in_active():
                 assert "Queued" not in frame, frame
                 working = row(frame, "First peer task")
                 queued = row(frame, "Second peer task")
-                # The Dispatcher sent each peer its first Message, so both nest under it.
                 assert re.fullmatch(r"   [│╰] [◜◝◞◟] First peer task *", working), working
                 assert re.fullmatch(r"   [│╰] ◌ Second peer task +now", queued), queued
-                # Rows sort by their latest state change in whole seconds, which these
-                # three share, so this case checks marks, not order.
                 assert lines.index(row(frame, "Dispatcher")) < min(lines.index(working), lines.index(queued)), frame
                 guides = [line[3] for line in lines if line in (working, queued)]
                 assert guides == ["│", "╰"], frame

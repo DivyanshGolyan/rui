@@ -11,12 +11,10 @@ const retry_words = keymap.retry_hint ++ " original";
 
 pub const Held = struct { kind: submission.Kind, state: submission.State, failure: ?Failure = null };
 
-/// A held original that failed: what the line says (the sign is drawn from its tone) and the key that ends it.
 pub const Failure = struct { say: Say, key: Key };
 
 pub const Key = enum { retry, discard, status };
 
-/// The words that end the line offering `action`, and are the part of it a click runs. The only place they are spelled.
 fn keyWords(action: Key) []const u8 {
     return switch (action) {
         .retry => retry_words,
@@ -29,9 +27,7 @@ pub const Presentation = struct {
     note: ?Say = null,
     status: ?Say = null,
     action: ?Key = null,
-    /// `keyWords(action)`, or empty when nothing offers an action.
     action_words: []const u8 = "",
-    /// What the notice row names for `action` while the original is held, or empty.
     recovery_notice: []const u8 = "",
     details: bool = false,
     details_available: bool = false,
@@ -39,11 +35,9 @@ pub const Presentation = struct {
     in_flight: bool = false,
 };
 
-/// What ends a rejected original's line: the key that discards it.
 pub const rejection_suffix = " · " ++ keyWords(.discard);
 pub const too_large: Say = .attention("Environment too large; nothing sent · " ++ keyWords(.status));
 
-/// The refusal of a chat Message whose Session's provider this Host does not serve; the fix is in the Host's settings.
 pub fn writeUnserved(writer: *std.Io.Writer, provider: ?@import("connection.zig").Name) !void {
     const shown = if (provider) |name| if (@import("provider_route.zig").builtInOf(name)) |built_in| built_in.shown() else name.slice() else "This Session's provider";
     try writer.print("{s}{s}", .{ shown, unserved_advice });
@@ -57,7 +51,6 @@ pub const unserved_capacity = blk: {
     break :blk longest + unserved_advice.len;
 };
 
-/// The longest words a held original's line can carry: a rejection quotes the Host's code, and the unserved refusal names the provider.
 pub const max_line_bytes = @max(
     "Decision rejected: ".len + 4 * protocol.max_code_bytes + rejection_suffix.len,
     unserved_capacity + rejection_suffix.len,
@@ -119,8 +112,6 @@ pub const reason_not_ready: Say = .attention("Not ready; nothing denied · " ++ 
 pub const Refusal = @import("session_keys.zig").Facts.Send.Refusal;
 
 pub const Busy = struct {
-    /// The reason `session_keys.Facts.Send.refusal` gave, or null when sending
-    /// is open and only a pending original or command refused the input.
     refusal: ?Refusal,
     held: ?Held,
     action: ?Action,
@@ -131,8 +122,6 @@ pub const host_not_ready: Say = .attention("Host not ready.");
 pub const opening_not_ready: Say = .attention("Chat still opening.");
 pub const saving_not_ready: Say = .attention("Chat info still saving.");
 
-/// The notice for a refused send. `.upgrade` is not here: its words depend on
-/// the Upgrade's phase, which `session_upgrade.refusal` owns.
 pub fn busy(facts: Busy) Say {
     if (facts.refusal) |refusal| switch (refusal) {
         .command => return .attention("Command still running."),
@@ -255,8 +244,6 @@ test "every way Enter is refused names its own reason, whatever original or Acti
         const send: Send = .{ .command_active = bits & 1 != 0, .upgrade = bits & 2 != 0, .saving = bits & 4 != 0, .rejected = bits & 8 != 0, .host_held = bits & 16 != 0, .opening = bits & 32 != 0, .preparing = bits & 64 != 0, .submitting = bits & 128 != 0 };
         errdefer std.debug.print("send={any}\n", .{send});
         try std.testing.expectEqual(bits == 0, send.allowed());
-        // The first refusing fact in the contract's order, listed here
-        // independently of `Send.refusal`.
         const expected: ?[]const u8 = if (send.command_active)
             "Command still running."
         else if (send.upgrade)
@@ -276,15 +263,12 @@ test "every way Enter is refused names its own reason, whatever original or Acti
         if (expected) |words| for (helds) |held| for (actions) |action| for ([_]bool{ false, true }) |letter| {
             try expectAttention(words, busy(.{ .refusal = send.refusal(), .held = held, .action = action, .letter = letter }));
         };
-        // A send still under way refuses with no reason of its own: the held
-        // original or Action says what is pending.
         if (send.refusal() == .submitting) {
             try expectAttention("Input still pending. Keep editing; Ctrl-R retries the original.", busy(.{ .refusal = .submitting, .held = null, .action = null, .letter = false }));
             try expectAttention("Decision pending. Keep editing; Ctrl-R retries that decision.", busy(.{ .refusal = .submitting, .held = helds[2], .action = null, .letter = false }));
         }
         if (bits == std.math.maxInt(u8)) break;
     }
-    // The reasons this PR words fit the narrowest chat footer.
     for ([_]Say{ host_not_ready, opening_not_ready, saving_not_ready }) |said| try std.testing.expect(said.sign().len + said.words.len <= 46);
 }
 
@@ -351,8 +335,6 @@ test "SUI-14 message and decision notices retain their placement during opening 
 
 pub const Departure = struct { store: []const u8, opened: ?[]const u8, action: ?u64 };
 
-/// The notice a departing terminal prints: how to come back, and for an open Session the
-/// commands that name its Store, its Session and any pending Action.
 pub fn writeDeparture(writer: *std.Io.Writer, facts: Departure) !void {
     try writer.writeAll("\nYour chats keep working while you are away.\nCome back with: rui\n");
     if (facts.opened) |session| {
@@ -377,7 +359,6 @@ pub fn writeDeparture(writer: *std.Io.Writer, facts: Departure) !void {
 }
 
 test "SUI-62 departure names the Store, the Session and the pending Action" {
-    // Decodes one `$'...'` word the way a POSIX shell reads it, into `out`; returns the value and the index after the word.
     const decodeWord = struct {
         fn decode(text: []const u8, out: []u8) !struct { value: []const u8, end: usize } {
             if (!std.mem.startsWith(u8, text, "$'")) return error.NotQuotedWord;
@@ -406,11 +387,9 @@ test "SUI-62 departure names the Store, the Session and the pending Action" {
             }
         }
     }.decode;
-    // A 4095-byte Store escapes to about 8 KiB per shell word, and one departure writes four of them.
     var storage: [64 * 1024]u8 = undefined;
     var out = std.Io.Writer.fixed(&storage);
     const ordinary = "\nYour chats keep working while you are away.\nCome back with: rui\n";
-    // Literal lines for the plain Store and one Session with a pending Action.
     try writeDeparture(&out, .{ .store = "/s", .opened = "k7m2qx", .action = 7 });
     try std.testing.expectEqualStrings(ordinary ++
         "Resume: rui session resume --store $'/s' k7m2qx\n" ++
@@ -425,7 +404,6 @@ test "SUI-62 departure names the Store, the Session and the pending Action" {
     try writeDeparture(&out, .{ .store = "/s", .opened = null, .action = 7 });
     try std.testing.expectEqualStrings(ordinary ++ "Overview: rui --store $'/s'\n", out.buffered());
 
-    // Every Store text and Session, with and without a Session and an Action, round-trips through shell words.
     const hostile_store = "it's a \\ \n\xe2\x80\xae ";
     var long_buffer: [4095]u8 = undefined;
     for (&long_buffer, 0..) |*byte, index| byte.* = "a'\\\n "[index % 5];
@@ -438,7 +416,6 @@ test "SUI-62 departure names the Store, the Session and the pending Action" {
         try writeDeparture(&out, .{ .store = store, .opened = session, .action = action });
         var rest = out.buffered()[ordinary.len..];
         var decoded: [4096]u8 = undefined;
-        // Resume line: the Store word, then the bare Session ID.
         const resume_prefix = "Resume: rui session resume --store ";
         try std.testing.expect(std.mem.startsWith(u8, rest, resume_prefix));
         const resumed = try decodeWord(rest[resume_prefix.len..], &decoded);
@@ -472,7 +449,6 @@ test "SUI-62 departure names the Store, the Session and the pending Action" {
         try std.testing.expectEqual(@as(usize, 0), rest.len);
     };
 
-    // Overview with no Session: the Store word alone.
     for (stores) |store| {
         out.end = 0;
         try writeDeparture(&out, .{ .store = store, .opened = null, .action = null });

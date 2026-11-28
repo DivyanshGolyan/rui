@@ -672,7 +672,6 @@ test "served work intents imply admission across permission and control states" 
                 try std.testing.expectEqual(work.actions.decide, work.first_action);
                 if (scenario == .mixed) try std.testing.expect(work.actions.decide.? > old_action);
                 if (scenario == .message_decline) {
-                    // The approval is still settling, but no external decision is actionable.
                     const observed = try store_testing.observeCommandForTesting(&storage, "intent-first");
                     try std.testing.expectEqual(protocol.MessageRequestState.waiting_for_permission, observed.requestState().?);
                     try std.testing.expectEqual(@as(?u64, null), observed.kind.message.?.work.?.first_action);
@@ -829,8 +828,6 @@ test "Current reports preserve equal distinct and empty loaded tool names" {
     }.run);
 }
 
-// SH-146: a Current report names the app tools its lane root declares, on the root, a child and a grandchild alike;
-// a re-declaration and a clear reach all three.
 fn expectReportedAppTools(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, expected: []const []const u8) !void {
     const body = try testingSessionReport(storage, tmp, session, 1024 * 1024);
     defer std.testing.allocator.free(body);
@@ -909,8 +906,6 @@ test "SH-146 Current reports name the lane root's app tools on the root, a child
     }.run);
 }
 
-// SH-147: a Full report names the app tools each revision itself declared, across a declaration, a re-declaration
-// and a clear, and agrees with the Current report at a lane root's newest revision; a child's revisions declare none.
 fn expectFullRevisionAppTools(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, expected: []const []const []const u8) !void {
     const body = try testingSessionReportWithProfile(storage, tmp, session, 1024 * 1024, .full);
     defer std.testing.allocator.free(body);
@@ -947,7 +942,6 @@ test "SH-147 Full reports name each revision's app tools across a declaration, a
             const root = root_reply.accepted.session.slice();
             try expectFullRevisionAppTools(&storage, &tmp, root, &.{&.{ "ask", "look" }});
 
-            // A child declares nothing: its revisions are empty while its Current names its lane's tools.
             var child: wire_request.ConfigureCommand = .{};
             try child.key.set("app-full-child");
             child.configuration = try shared_fixtures.testingAgentSpec(&.{}, "bypass");

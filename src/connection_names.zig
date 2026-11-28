@@ -1,12 +1,7 @@
-//! Keyed containers over connection names, bounded by the served set's size.
-//! They hold no provider knowledge: a name is a key, nothing more.
-
 const std = @import("std");
 const connection = @import("connection.zig");
 const max_served = connection.max_served;
 
-/// A bounded set of connection names: at most `max_served`, each once. The
-/// keyed container for anything a Host serves, in place of an enum set.
 pub const NameSet = struct {
     names: [max_served]connection.Name = undefined,
     len: usize = 0,
@@ -31,7 +26,6 @@ pub const NameSet = struct {
         for (other.slice()) |name| try self.insert(name);
     }
 
-    /// The set holding exactly these names, for fixtures and the built-in set.
     pub fn of(names: []const connection.Name) NameSet {
         var set: NameSet = .{};
         for (names) |name| set.insert(name) catch unreachable;
@@ -39,8 +33,6 @@ pub const NameSet = struct {
     }
 };
 
-/// A bounded map from connection name to a value, at most `max_served` names.
-/// Looked up by name; an absent name has no value.
 pub fn NameArray(comptime T: type) type {
     return struct {
         const Self = @This();
@@ -62,13 +54,11 @@ pub fn NameArray(comptime T: type) type {
             self.len += 1;
         }
 
-        /// The stored value for a name, by pointer, so a large value is not copied.
         pub fn find(self: *const Self, name: connection.Name) ?*const T {
             for (self.names[0..self.len], 0..) |*one, index| if (one.eql(name)) return &self.values[index];
             return null;
         }
 
-        /// The stored value for a name, by mutable pointer, for an owner that updates it in place.
         pub fn findMut(self: *Self, name: connection.Name) ?*T {
             for (self.names[0..self.len], 0..) |*one, index| if (one.eql(name)) return &self.values[index];
             return null;

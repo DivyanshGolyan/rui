@@ -7,8 +7,6 @@ const Selection = keymap.Selection;
 const textScalar = keymap.textScalar;
 
 const chords = std.enums.EnumArray(Key, []const Chord).init(.{
-    // A CSI-u report (Kitty or tmux extended keys) can name Alt-Escape;
-    // it still means Esc. Legacy ESC ESC already decodes as Esc.
     .escape = &.{ .{ .code = vaxis.Key.escape }, .{ .code = vaxis.Key.escape, .mods = .{ .alt = true } } },
     .ctrl_c = &.{.{ .code = 'c', .mods = .{ .ctrl = true } }},
     .ctrl_d = &.{.{ .code = 'd', .mods = .{ .ctrl = true } }},
@@ -57,8 +55,6 @@ pub fn classify(value: vaxis.Key) Press {
     // Every binding matches exact modifiers. Vaxis's looser match accepts a
     // key's associated text or shifted key and drops Shift, so Ctrl-Shift-J
     // with text j would send and Shift-Enter with text CR would too.
-    // Root names Tab for focus traversal; the draft still edits it through
-    // its literal-tab path when the screen routes it here.
     if (value.matchExact(vaxis.Key.tab, .{})) return .{ .edit = .tab };
     if (named(value)) |key_name| return .{ .key = key_name };
     if (isEnter(value)) return .enter;
@@ -78,9 +74,6 @@ pub fn classify(value: vaxis.Key) Press {
     if (value.matchExact('b', .{ .alt = true })) return .{ .edit = .word_left };
     if (value.matchExact('f', .{ .alt = true })) return .{ .edit = .word_right };
     if (value.mods.alt or value.mods.super or value.mods.hyper or value.mods.meta) return .chord;
-    // An unbound Ctrl key is dropped and reported the same way, the draft
-    // kept: vaxis represents C0 controls as Ctrl keys or textless Kitty
-    // codepoints, and a typed one is a key, never text.
     const control = value.codepoint < 0x20 and value.codepoint != vaxis.Key.enter and value.codepoint != vaxis.Key.tab and value.codepoint != vaxis.Key.escape;
     if (value.mods.ctrl or control) return .chord;
     if (!textScalar(value.codepoint, false)) return .control;

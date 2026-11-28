@@ -74,8 +74,6 @@ pub const Result = struct {
         facts: protocol_reply.HostInfoFacts,
         selector: @import("host_settings.zig").OsBytes(protocol.max_store_bytes) = .{ .len = 0 },
         diagnostics_directory: @import("host_settings.zig").OsBytes(protocol.max_store_bytes) = .{ .len = 0 },
-        /// The serving Host was already running or won a launch race, so it
-        /// did not start with this command's settings.
         adopted: bool = false,
     };
     pub const Failure = struct {

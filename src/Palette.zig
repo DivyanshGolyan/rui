@@ -22,7 +22,6 @@ on_select: ?*const fn (*anyopaque, *vxfw.EventContext, commands.Shown.Pick) anye
 hover: Hover = .{},
 first: usize = 0,
 
-/// Resolve the list's styles through the same screen roles as its surface.
 pub fn setCaps(self: *Self, caps: overview.Caps) void {
     self.caps = caps;
     self.style = widget_style.of(caps, .{ .background = .ground });
@@ -146,8 +145,6 @@ fn descriptionColumn(list: *const commands.List, width: u16, method: vaxis.gwidt
     }
     if (widest == 0) return 0;
     const preferred = list.column orelse widest;
-    // Give descriptions room as the palette narrows, down to the shortest
-    // name's own gap. Longer names set only their own description's start.
     return @max(shortest, @min(preferred, width -| preferred));
 }
 
@@ -162,7 +159,6 @@ fn clipName(line: vaxis.Window, name: []const u8) []const u8 {
     return name;
 }
 
-/// Draw a row's matching bytes without changing its fitting or wrapping.
 fn printMarked(line: vaxis.Window, text: []const u8, span: ?commands.Span, plain: vaxis.Style, strong: vaxis.Style) void {
     const mark = span orelse {
         _ = line.printSegment(.{ .text = text, .style = plain }, .{ .wrap = .none });
@@ -174,8 +170,6 @@ fn printMarked(line: vaxis.Window, text: []const u8, span: ?commands.Span, plain
         _ = line.printSegment(.{ .text = text, .style = plain }, .{ .wrap = .none });
         return;
     }
-    // A byte match may end before a combining mark. Window segments start
-    // fresh grapheme iterators, so expand to whole clusters before splitting.
     var clusters = vaxis.unicode.graphemeIterator(text);
     while (clusters.next()) |cluster| {
         if (cluster.start >= end) break;
@@ -310,7 +304,6 @@ test "Palette selection uses the shared ink wash for plain and matching cells in
             const plain = widget_style.of(caps, .{ .background = .selection });
             const strong = widget_style.of(caps, .{ .bold = true, .background = .selection });
             const column = commands.conversation.description_column;
-            // Moving onto the selected row never replaces its ink wash with hover.
             for ([_]i17{ 0, 1 }) |pointed| {
                 palette.hover.point = .{ .col = 2, .row = pointed };
                 const surface = try palette.widget().draw(ctx);
@@ -426,7 +419,7 @@ test "Palette description fitting keeps whole wide and combining clusters" {
             shown.list.column = null;
             shown.list.entries[0].description = case.text;
             if (case.query) |query| shown.list.entries[0].matches = @import("skill_completion.zig").match(query, "archive", case.text).?.spans;
-            const column: usize = 10; // /archive and a two-cell gap
+            const column: usize = 10;
             const width: u16 = @intCast(column + case.room + 4);
             var palette: Self = .{ .menu = &menu, .caps = .{ .unicode = case.unicode, .width = method } };
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -496,7 +489,6 @@ test "Palette panel keeps every selected row visible across tiny bounds budgets 
                         try std.testing.expectEqual(vaxis.Color.default, cell.style.bg);
                     }
                     if (width - 2 * inset >= 5) try std.testing.expectEqualStrings("/", surface.readCell(inset + 2, @intCast(row)).char.grapheme);
-                    // Every cell belongs to the plain panel or the selection bar.
                     for (0..surface.size.height) |panel_row| for (0..width) |col| {
                         const cell = surface.readCell(@intCast(col), @intCast(panel_row));
                         const expected_style = if (panel_row == row) widget_style.of(caps, .{ .background = .selection }) else palette.style;

@@ -29,7 +29,6 @@ fn sqliteType(comptime column: schema.Column) []const u8 {
     };
 }
 
-/// Values at and around every edge a column's own rules draw.
 fn candidates(comptime column: schema.Column, out: *std.ArrayList(Value), arena: std.mem.Allocator) !void {
     try out.append(arena, .null);
     switch (column.type) {
@@ -61,7 +60,6 @@ fn candidates(comptime column: schema.Column, out: *std.ArrayList(Value), arena:
                 if (length > 0) bytes[0] = first;
                 try out.append(arena, .{ .octets = bytes });
                 if (length > 0 and (column.charset != null or column.initial != null)) {
-                    // Every printable byte at the lead and at the end, so each range edge, literal and neighbour of a set is probed.
                     var byte: u8 = 32;
                     while (byte < 127) : (byte += 1) {
                         if (byte == '\'') continue;
@@ -139,7 +137,6 @@ fn wordByte(byte: u8) bool {
     return std.ascii.isAlphanumeric(byte) or byte == '_';
 }
 
-/// Whether `name` appears in `text` as a whole word.
 fn mentions(comptime text: []const u8, comptime name: []const u8) bool {
     comptime {
         var at: usize = 0;
@@ -151,7 +148,6 @@ fn mentions(comptime text: []const u8, comptime name: []const u8) bool {
     }
 }
 
-/// The columns of `table` a rule's text reads.
 fn readBy(comptime table: schema.Table, comptime text: []const u8) []const schema.Column {
     comptime {
         @setEvalBranchQuota(1_000_000);
@@ -163,7 +159,6 @@ fn readBy(comptime table: schema.Table, comptime text: []const u8) []const schem
     }
 }
 
-/// Small values for one column: NULL, the edges, and every literal the rule names.
 fn smallDomain(comptime column: schema.Column, comptime text: []const u8) []const evaluator.Value {
     comptime {
         @setEvalBranchQuota(1_000_000);
@@ -201,9 +196,6 @@ fn stated(value: evaluator.Value) Value {
     };
 }
 
-/// The Host's answer over the same row, bound in the reverse order and held once as a table rule and once as a column rule: it refuses exactly
-/// what SQLite's CHECK refuses (an answer of 0, never NULL), and leaves the rule to the engine when a column it reads has no stated value
-/// or is not bound at all.
 fn admission(comptime rule: rules.Expr, comptime text: []const u8, comptime names: []const []const u8, row: []const evaluator.Value, answer: evaluator.Value) !void {
     const refused = answer == .int and answer.int == 0;
     const reversed = comptime blk: {
@@ -227,7 +219,6 @@ fn admission(comptime rule: rules.Expr, comptime text: []const u8, comptime name
     try std.testing.expect(column_rules.acceptsRow(as_table, reversed[1..], values[1..]));
 }
 
-/// Every row over the small domains of the columns `rule` reads: the evaluator never errors and answers what SQLite answers.
 fn agreeWithSqlite(database: *c.sqlite3, comptime table: schema.Table, comptime rule: rules.Expr, checked: *usize) !void {
     const text = comptime rules.render(rule);
     const read = comptime readBy(table, text);
@@ -334,7 +325,6 @@ test "SH-179 an inserted row a cross-column rule of its table refuses fails befo
     try admit(Insert, &part);
     part.part = 1;
     try std.testing.expectError(error.ColumnRuleRefused, admit(Insert, &part));
-    // The same table written without binding part_content_id: the rule reads a column the statement does not bind.
     const Partial = rsql.Write(.{
         .sql = "INSERT INTO content_part(content_id,ordinal,part_content_id) VALUES(?1,?2,7)",
         .Args = struct { content: u64, ordinal: u64 },
@@ -464,8 +454,6 @@ test "SH-178 a byte set holds its ranges and literals, a leading or trailing das
     try std.testing.expect(!char_set.inSet("", 'a'));
 }
 
-/// One content_part row that breaks a column rule (ordinal below 0), a cross-column rule (a part that is its own
-/// container) and both references (no content row 5), so every kind of check has exactly one violator to find.
 const broken_part = "INSERT INTO content_part(content_id,ordinal,part_content_id) VALUES(5,-1,5)";
 
 fn violatorsOf(name: []const u8, broken: bool) u32 {
@@ -506,7 +494,6 @@ test "SH-184 store check's statements run on MySQL and count the rows that break
     for ([_]bool{ false, true }) |broken| {
         if (broken) try std.testing.expect(try mysql_testing.takes(broken_part));
         for (all) |check| {
-            // A scalar subquery that finds two rows is refused, so the statement is taken exactly when the count is the one expected.
             const asks = try std.fmt.allocPrint(arena, "SELECT IF(({s})={d},1,(SELECT 1 UNION SELECT 2))", .{ check.sql, violatorsOf(check.name, broken) });
             if (!try mysql_testing.takes(asks)) {
                 std.debug.print("store check {s} did not count {d}\n", .{ check.name, violatorsOf(check.name, broken) });
@@ -515,9 +502,6 @@ test "SH-184 store check's statements run on MySQL and count the rows that break
         }
     }
 }
-
-// SH-184 over the schema's whole domain: an independent list of the checks, and every reference, own column rule and
-// cross-column rule driven through a plain SQLite Store, each against an oracle that is not the statement under test.
 
 const Cell = evaluator.Value;
 
@@ -551,7 +535,6 @@ fn cellSql(arena: std.mem.Allocator, column: schema.Column, cell: Cell) ![]const
 
 const Override = struct { column: []const u8, cell: Cell };
 
-/// One row of `table` with every column at its normal cell, except the overrides, inserted on SQLite.
 fn insertCells(database: *c.sqlite3, arena: std.mem.Allocator, table: schema.Table, overrides: []const Override) !void {
     var names: std.ArrayList(u8) = .empty;
     var values: std.ArrayList(u8) = .empty;
@@ -657,7 +640,6 @@ test "SH-184 a reference counts a missing parent, and not a present parent or a 
                 overlap = overlap or std.mem.eql(u8, part, target);
             };
             if (key.columns.len > 1) composite += 1;
-            // No parent row: every part set and none matching is one violator, and so is a single part that differs.
             for (key.columns, 0..) |_, differing| {
                 if (own and overlap) continue;
                 try clearTable(database, arena, table.name);
@@ -669,13 +651,11 @@ test "SH-184 a reference counts a missing parent, and not a present parent or a 
                 try std.testing.expectEqual(@as(u32, 1), try countOf(database, all, name));
                 cases += 1;
             }
-            // Its parent row present: nothing to count.
             try clearTable(database, arena, table.name);
             try clearTable(database, arena, parent.name);
             if (!own) try insertCells(database, arena, parent, &.{});
             try insertCells(database, arena, table, &.{});
             try std.testing.expectEqual(@as(u32, 0), try countOf(database, all, name));
-            // A part that is NULL makes the reference unknown, whatever the other parts name.
             for (key.columns) |part| {
                 if (!columnNamed(table, part).nullable or (own and overlap)) continue;
                 try clearTable(database, arena, table.name);
@@ -751,7 +731,6 @@ test "SH-184 a cross-column rule counts the rows the rule value answers false, a
         for (table.columns) |column| if (column.engines.on(.sqlite)) try names.append(arena, column.name);
         inline for (table.checks, 0..) |rule, position| {
             const name = try std.fmt.allocPrint(arena, "{s}#{d}", .{ table.name, position });
-            // The normal row, then each column on its own set to NULL, to the other cell, and (for an integer) to 0 and 1.
             var variants: std.ArrayList(Override) = .empty;
             try variants.append(arena, .{ .column = "", .cell = .null });
             for (table.columns) |column| {

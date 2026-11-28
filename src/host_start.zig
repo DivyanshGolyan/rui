@@ -341,11 +341,7 @@ fn saveConnectionWithFault(init: std.process.Init, dir: []const u8, endpoint_edi
     };
 }
 
-/// The OpenAI connection a sign-in saves: named openai, its key in the private key file, the Responses
-/// dialect. It replaces any connection named openai in the document's connections list and keeps the others.
 fn openAiConnectionText(gpa: std.mem.Allocator, endpoint: []const u8, key_file: []const u8) ![]const u8 {
-    // The admitted endpoint is kept exactly: a conventional `/responses` endpoint is its
-    // base URL with the format's default path; any other is its origin with an explicit path.
     const split = splitEndpoint(endpoint);
     var path_field: std.Io.Writer.Allocating = .init(gpa);
     defer path_field.deinit();
@@ -386,7 +382,6 @@ test "a saved sign-in endpoint resolves back to exactly the admitted URL" {
     }
 }
 
-/// Writes the sign-in's OpenAI connection into the document's connections list. The providers object is untouched.
 fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, endpoint: []const u8, key_file: []const u8, failure: *start_report.Failure) !void {
     var out: std.Io.Writer.Allocating = .init(gpa);
     defer out.deinit();
@@ -405,9 +400,6 @@ fn putOpenAiConnection(gpa: std.mem.Allocator, document: *std.json.Value, endpoi
     try put(gpa, document, "connections", list);
 }
 
-/// The frozen launch assignment for a confirmed sign-in: the saved connections list with
-/// the confirmed `openai` pair in place, merged by the same owner the save uses, so the
-/// launched Host serves every sibling connection the document keeps.
 pub fn connectionAssignment(init: std.process.Init, gpa: std.mem.Allocator, dir: []const u8, connection: *const Connection) ![]const u8 {
     const settings = try init.gpa.create(hs.Settings);
     defer init.gpa.destroy(settings);
@@ -465,7 +457,6 @@ pub const ConnectionInfo = struct {
     pub fn reusable(self: *const @This()) bool {
         return self.readiness.usable() and !self.unauthenticated and self.key_source != null;
     }
-    /// The key source the Host reads for this connection; null when it sends no key.
     pub fn servedKey(self: *const @This()) @FieldType(@This(), "key_source") {
         return if (self.unauthenticated) null else self.key_source;
     }
@@ -474,8 +465,6 @@ pub const ConnectionInfo = struct {
     }
 };
 
-/// Fills `entry` from the connection named openai when the document has one, and reports whether it did.
-/// Its endpoint and key source are the ones the Host serves; the reuse checks read them in a provider entry's shape.
 fn servedOpenAi(init: std.process.Init, settings: *const hs.Settings, entry: *hs.ProviderEntry(.api_key)) !bool {
     for (settings.connections.entries) |*item| {
         const served = &item.value;
@@ -518,8 +507,6 @@ fn defaultKeySource(init: std.process.Init, key: *hs.Secret(.provider_saved)) !v
     try key.useFile(path);
 }
 
-/// Sets each key connection the document names to its readiness: configured when its key loads and is
-/// valid, missing when no key is there, credential_error otherwise. Built-in readiness is left as it is.
 pub fn inspectConnections(init: std.process.Init, dir: []const u8, readiness: *provider_selection.Readinesses) !void {
     const settings = try init.gpa.create(hs.Settings);
     defer init.gpa.destroy(settings);
@@ -609,7 +596,6 @@ pub fn listPaths(out: *std.Io.Writer) !void {
 
 const AutomaticBuffer = [std.enums.values(protocol.Provider).len]protocol.Provider;
 
-/// The providers a Host with no saved `providers` object serves automatically: each one whose credential is usable.
 fn automaticProviders(init: std.process.Init, buffer: *AutomaticBuffer) []const protocol.Provider {
     var count: usize = 0;
     inline for (std.enums.values(protocol.Provider)) |provider| {
@@ -642,10 +628,6 @@ fn defaultProviders(init: std.process.Init, settings: *hs.Settings, failure: *st
     }
 }
 
-/// Owner of a saved-document provider edit. A `providers.NAME...` assignment or unset on a document with no
-/// `providers` object first materializes the automatic set, so the edit changes only that provider. An unset
-/// of anything else under `providers` on such a document changes nothing. Assigning `providers` itself, or
-/// editing a document that already has `providers`, is a plain exact put or remove.
 fn editProviders(gpa: std.mem.Allocator, document: *std.json.Value, path: []const u8, value: ?std.json.Value, automatic: []const protocol.Provider) !void {
     if (std.mem.startsWith(u8, path, "providers.") and !document.object.contains("providers")) {
         const name = path["providers.".len..];
@@ -668,8 +650,6 @@ pub fn fillAt(init: std.process.Init, parsed: *const cli_args.Parsed, dir: []con
     try finishSources(init, settings, intent, failure);
 }
 
-/// One placement owner for serving, starting and directory-based client lookup.
-/// Reading placement never resolves a secret or inspects provider credentials.
 pub fn anchorPlacement(init: std.process.Init, settings: *hs.Settings, dir: []const u8, failure: *start_report.Failure) !void {
     return platform.anchorPlacement(init.io, settings, dir, failure);
 }
@@ -680,7 +660,6 @@ fn existingPlacement(io: std.Io, dir: []const u8) !platform.Paths {
 
 pub const savedPlacement = platform.savedPlacement;
 
-/// A private, empty Host directory: tests must not read the checkout's cwd.
 fn testHostDir(tmp: *std.testing.TmpDir, buffer: *[std.Io.Dir.max_path_bytes]u8) ![]const u8 {
     var host = try tmp.dir.createDirPathOpen(std.testing.io, "host-dir", .{ .permissions = .fromMode(0o700) });
     defer host.close(std.testing.io);
@@ -768,9 +747,6 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
     return hs.seal(settings, failure);
 }
 
-/// Loads the key and resolves the URL of each key connection the settings serve, into
-/// `connected`. Connection keys are read here, through keyBytes, and nowhere else; their
-/// bytes live in `connected` and never in the settings value.
 pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, failure: *start_report.Failure) !void {
     connected.wipe();
     for (settings.connections.entries) |*entry| {
@@ -799,7 +775,6 @@ pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, 
     }
 }
 
-/// The sign-in a connection's credential is, or null for a key connection.
 fn signInKind(credential: *const served_connection.Credential) ?providers.Connected.SignInKind {
     return switch (credential.*) {
         .oauth => .plan,
@@ -815,8 +790,6 @@ fn connectionFailure(failure: *start_report.Failure, name: []const u8, field: []
     return error.SettingsInvalid;
 }
 
-/// A connection named like a built-in provider replaces that provider's entry, so the
-/// replaced entry is neither resolved, sealed nor served: one effective selection.
 fn supersedeProviders(settings: *hs.Settings) void {
     for (settings.connections.entries) |*entry| {
         inline for (std.enums.values(protocol.Provider)) |named| {
@@ -858,10 +831,6 @@ fn resolutionFailure(failure: *start_report.Failure, path: []const u8, source: a
     return error.SettingsInvalid;
 }
 
-/// Why a named secret source gave no usable value, naming the variable or file a caller must fix.
-/// `resolve` reports an unset variable or an absent file as ApiKeyMissing and a malformed key or
-/// MySQL URL as InvalidApiKey or SettingsInvalid; every other error is the private file reader's,
-/// named as it is.
 fn sourceRefusal(buffer: *[start_report.max_refusal_message_bytes]u8, path: []const u8, source: anytype, err: anyerror) []const u8 {
     const named = switch (source) {
         .env => |*name| switch (err) {
@@ -876,7 +845,6 @@ fn sourceRefusal(buffer: *[start_report.max_refusal_message_bytes]u8, path: []co
         },
         .default, .literal => std.fmt.bufPrint(buffer, "{s}: credential source is unusable ({s})", .{ path, @errorName(err) }),
     } catch null;
-    // A long file path or name may not fit the refusal bound; the setting path and cause always do.
     return named orelse std.fmt.bufPrint(buffer, "{s}: credential source is unusable ({s})", .{ path, @errorName(err) }) catch unreachable;
 }
 
@@ -905,13 +873,11 @@ test "a secret source refusal names the variable or file and why it gave no usab
     }
 }
 
-/// Where an API key's bytes come from: a named environment variable or an owner-only file.
 pub const KeySource = union(enum) {
     env: []const u8,
     file: []const u8,
 };
 
-/// The one loader of API key bytes: provider keys and connection keys both read through it.
 fn keyBytes(init: std.process.Init, source: KeySource, buffer: []u8) ![]const u8 {
     return switch (source) {
         .env => |name| init.environ_map.get(name) orelse error.ApiKeyMissing,
@@ -919,8 +885,6 @@ fn keyBytes(init: std.process.Init, source: KeySource, buffer: []u8) ![]const u8
     };
 }
 
-/// The one owner of a served connection's key policy: a saved, file or env source names where the key
-/// is. A command source and a non-key credential are not key sources and are refused.
 pub fn connectionKeySource(init: std.process.Init, name: []const u8, credential: *const served_connection.Credential, path_buffer: []u8) !KeySource {
     const key = switch (credential.*) {
         .key => |key| key,
@@ -934,8 +898,6 @@ pub fn connectionKeySource(init: std.process.Init, name: []const u8, credential:
     };
 }
 
-/// Loads a served connection's key into buffer and checks that it is a valid API key. Start,
-/// readiness and the OpenAI connection read a connection's key only through here.
 pub fn loadConnectionKey(init: std.process.Init, name: []const u8, credential: *const served_connection.Credential, buffer: []u8) ![]const u8 {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const bytes = try keyBytes(init, try connectionKeySource(init, name, credential, &path_buffer), buffer);
@@ -992,10 +954,6 @@ pub fn storeKind(settings: *const hs.Settings) start_report.Store {
 
 pub const Admission = enum { foreground, detached };
 
-/// Shared --check/serve intake: detached checks use the starter's read and
-/// placement admission, without rebasing a running Host's argv. Both doors
-/// finish provider selection and resolve before the caller's proxy precondition
-/// and `admitSelected` anchor/seal. No Store or Host is opened here.
 pub fn intake(init: std.process.Init, parsed: *const cli_args.Parsed, dir: []const u8, settings: *hs.Settings, failure: *start_report.Failure, admission: Admission) !void {
     switch (admission) {
         .foreground => try fillAt(init, parsed, dir, settings, failure),
@@ -1551,7 +1509,6 @@ test "Host start saved edits below providers materialize the automatic set and o
     defer private.close(init.io);
     var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const dir = root[0..try private.realPath(init.io, &root)];
-    // With HOME holding no sign-in, the automatic set is codex alone.
     const Start = enum { automatic, explicit };
     const Change = enum { endpoint, whole, unset };
     const cases = [_]struct { start: Start, change: Change, served: []const []const u8 }{
@@ -1589,7 +1546,6 @@ test "Host start saved provider edits have one owner over the automatic set" {
     defer arena.deinit();
     const Start = enum { automatic, explicit };
     const Edit = enum { set_endpoint, set_whole, unset_codex, unset_openai, unset_codex_endpoint };
-    // Index 0 is the automatic set [codex]; index 1 is [codex, chatgpt, openai]. Null means no providers object.
     const Row = struct { start: Start, edit: Edit, expected: [2]?[]const u8 };
     const rows = [_]Row{
         .{ .start = .automatic, .edit = .set_endpoint, .expected = .{ "{\"codex\":{},\"openai\":{\"endpoint\":\"https://example.test/v1\"}}", "{\"codex\":{},\"chatgpt\":{},\"openai\":{\"endpoint\":\"https://example.test/v1\"}}" } },
@@ -1705,7 +1661,6 @@ test "SH-176 a connection under a non-built-in name is served at its own URL and
         settings.* = .{};
         defer settings.deinit();
         var failure: start_report.Failure = undefined;
-        // The built-in openai entry names a key that is unset: it is superseded, so its key is never read.
         const document = try std.fmt.allocPrint(arena.allocator(), "{{\"providers\":{{\"openai\":{{\"key\":{{\"env\":\"RUI_TEST_UNSET_PROVIDER_KEY\"}}}}}},\"connections\":[" ++ connection_text ++ "]}}", .{name});
         try hs.apply(settings, arena.allocator(), document, .file, checks, &failure);
         var connected: providers.Connected = .{};
@@ -1762,8 +1717,6 @@ test "Host start refused JSON input allocations erase secret bytes before releas
     try std.testing.expect(!observer.stale);
 }
 
-/// Whether a saved edit of this settings path reaches a value `restartSources` pins to
-/// the running Host's own (Active Capacity), so a restart would not apply it.
 pub fn restartKeeps(path: []const u8) bool {
     const capacity = hs.path("execution.activeCapacity");
     return std.mem.eql(u8, path, capacity) or
@@ -1807,7 +1760,6 @@ test "Host start unset retains exact provider sets and selected Store arms" {
     var json = try parse(arena.allocator(), shown.written(), &failure);
     try std.testing.expect(lookup(json, "providers.openai") != null);
     try std.testing.expect(lookup(json, "providers.codex") != null);
-    // Unsetting openai on the materialized automatic set removes only openai; codex stays.
     try savedEdit(init, dir, "providers.openai", null, &failure);
     shown.clearRetainingCapacity();
     try showSaved(init, dir, &shown.writer, &failure);
@@ -1829,9 +1781,6 @@ extern "c" fn rui_launch_detached_reported(executable: [*:0]const u8, argv: [*:n
 pub const Progress = struct { context: *anyopaque, report: *const fn (*anyopaque, []const u8) void };
 pub const Spawn = struct { dir: []const u8, settings_file: ?[]const u8 = null, assignments: []const []const u8 = &.{}, frozen: ?[]const u8 = null };
 
-/// Finish a running Host's semantic sources, not a child launch plan: observed
-/// runtime capacity stays authoritative LAST. The caller owns a wiping arena
-/// and has authenticated the running release identity.
 pub fn restartSources(allocator: std.mem.Allocator, sources: Spawn, active_capacity: usize) !Spawn {
     const assignments = try allocator.alloc([]const u8, sources.assignments.len + 1);
     @memcpy(assignments[0..sources.assignments.len], sources.assignments);
@@ -1882,18 +1831,13 @@ pub fn launchFailure(result: *HostLaunchResult, kind: HostLaunchResult.Cause.Kin
     if (store) |canonical| result.outcome.failed.store.set(canonical) catch unreachable;
 }
 
-/// Reports a handover's Store answer as the start's failure: a refusal keeps its typed cause, a
-/// failed entry keeps its stage and cause, and every other outcome is the handover's own line.
-/// Each is read unchanged by the Overview and the terminal.
 pub fn handoverFailed(result: *HostLaunchResult, selected: @import("host_activation.zig").Selected) void {
     switch (selected) {
-        // Nothing was stopped: the Store's Host was never confirmed, so the failure is ordinary.
         .failed => launchFailure(result, .setup, error.HostRestartFailed, null),
         .outcome => |outcome| if (outcome == .refused) {
             launchFailure(result, .child_refused, error.HostStartupFailed, null);
             result.outcome.failed.cause.refusal_code = outcome.refused.failure.code;
         } else {
-            // Certainty crosses every caller: an unconfirmed handover is never an ordinary failure.
             const err: anyerror = if (@import("caller_exit.zig").selectedHandover(selected) == .unconfirmed) error.HostRestartUnconfirmed else error.HostRestartFailed;
             launchFailure(result, .setup, err, null);
         },
@@ -1999,10 +1943,6 @@ fn anchorAssignment(gpa: std.mem.Allocator, cwd: *Cwd, assignment: []const u8, f
     return assignment;
 }
 
-/// Read every layer a detached launch applies and refuse what cannot run in
-/// `/` without stdin: a stdin or relative --settings, a relative @FILE, any
-/// relative path or `file:` source in any layer, and the stdin lifetime. The
-/// Host directory itself is the anchored default, never relative.
 fn readDetached(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
     if (request.settings_file) |file| {
         if (std.mem.eql(u8, file, "-")) return invalid(failure, "settings", "a Host started by bare rui or rui host start has no stdin; pass a document on stdin with rui host serve --settings -");
@@ -2058,7 +1998,6 @@ fn relativeLeaf(comptime T: type, value: *const T, name: *LeafName) bool {
     return false;
 }
 
-/// A connection's key file is a path like any other: relative only when the Host has no base.
 fn relativeConnections(value: *const @import("connection.zig").Connections, name: *LeafName) bool {
     const at = name.len;
     for (value.entries) |*entry| {
@@ -2118,9 +2057,6 @@ fn relativeBelow(comptime T: type, value: *const T, name: *LeafName) bool {
     return false;
 }
 
-/// Admission before any effect: detached-safe sources and saved placement.
-/// Non-placement overrides are replayable; placement must also be visible to
-/// a later client given only the Host directory.
 pub fn checkStart(init: std.process.Init, request: Spawn, failure: *start_report.Failure) !void {
     const settings = try init.gpa.create(hs.Settings);
     defer init.gpa.destroy(settings);
@@ -2129,8 +2065,6 @@ pub fn checkStart(init: std.process.Init, request: Spawn, failure: *start_report
     _ = try readStart(init, request, settings, failure);
 }
 
-/// Retain this caller-owned unresolved allocation through route selection and
-/// freezing. Full --check may resolve it only AFTER the source-only frame exists.
 pub fn freezeStart(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !settings_handoff.Owned {
     const intent = try readStart(init, request, settings, failure);
     var canonical: [protocol.max_store_bytes]u8 = undefined;
@@ -2157,15 +2091,10 @@ pub fn finishDetached(init: std.process.Init, settings: *hs.Settings, intent: Pr
     try resolveProviders(init, settings, failure);
 }
 
-/// One detached source/placement owner for spawn and settings --check. Keep
-/// provider finishing/resolution out of this read-only phase: attachment and
-/// saved connection editing do not eagerly need another provider's login.
 fn readStart(init: std.process.Init, request: Spawn, settings: *hs.Settings, failure: *start_report.Failure) !ProviderIntent {
     const intent = try readDetached(init, request, settings, failure);
     try anchorPlacement(init, settings, request.dir, failure);
-    // Only overridden sources need a comparison with the saved placement.
     if (request.settings_file == null and request.assignments.len == 0) return intent;
-    // Only saved placement is discoverable by subsequent directory clients.
     const saved_settings = try init.gpa.create(hs.Settings);
     defer init.gpa.destroy(saved_settings);
     saved_settings.* = .{};
@@ -2237,15 +2166,11 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
     };
     const frame_bytes = typed.frozen orelse frozen.?.bytes;
     const admitted_directory = (settings_handoff.inspect(frame_bytes) catch unreachable).directory;
-    // Placement and the selected directory come from the same retained intake,
-    // before creating a directory or publishing a child. Never select again
-    // from saved sources (or the original directory alias) after freezing.
     var paths = platform.placementPaths(io, settings) catch |err| return launchFailure(result, .store_access, err, null);
     paths.host_directory.set(admitted_directory) catch unreachable;
     @import("upgrade_process.zig").waitForTestGate(init.gpa, io, init.environ_map.get("RUI_TEST_HOST_AFTER_FREEZE_GATE"), null, .fromSeconds(300)) catch |err| return launchFailure(result, .interrupted, err, null);
     var dir = std.Io.Dir.cwd().createDirPathOpen(io, admitted_directory, .{ .permissions = .fromMode(0o700) }) catch |err| return launchFailure(result, .setup, err, null);
     dir.close(io);
-    // The settings handoff is this build's private format: launch this build.
     const executable = @import("self_executable.zig").path(io) catch |err| return launchFailure(result, .setup, err, paths.selector());
     const gpa = std.heap.c_allocator;
     const first: usize = if (request.settings_file == null) 5 else 7;
@@ -2335,8 +2260,6 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
         const observed = ops.observe(ops.context, io, &paths, until);
         const contended = refusal != null and refusal.?.code == .store_locked;
         const full = result.startup_len == HostLaunchResult.max_startup_bytes or report_len == report_bytes.len;
-        // A losing child can exit before the winner is ready. EOF ends that
-        // child, not the caller's existing opportunity to adopt a ready owner.
         if ((!contended and (refusal != null or startup_closed)) or full) {
             if (observed != .ready) {
                 if (refusal) |failure| return launchRefusal(result, failure, paths.selector());
@@ -2361,8 +2284,6 @@ pub noinline fn spawn(init: std.process.Init, typed: Spawn, ops: Ops, progress: 
             .access_failure => return launchFailure(result, .store_access, error.StoreAccessFailed, paths.selector()),
             .unavailable, .owned_unavailable => {
                 if (contended and startup_closed) {
-                    // Reuse the acknowledged interposition owner: a fixture
-                    // can hold the former premature-refusal transition.
                     const remaining = @max(0, until - ops.now(ops.context, io));
                     @import("upgrade_process.zig").waitForTestGate(gpa, io, init.environ_map.get("RUI_TEST_HOST_STORE_LOCKED_GATE"), null, .fromNanoseconds(@intCast(remaining))) catch |err| return launchFailure(result, .interrupted, err, paths.selector());
                 }
@@ -2644,7 +2565,6 @@ test "Host start placement agrees across Store interface and every door without 
             } else try std.testing.expectEqualStrings(if (store == .here) dir else elsewhere, paths.store_identity.slice());
         }
     };
-    // Long default placement remains short, unlike an explicit interface.
     const component: [150]u8 = @splat('d');
     const long = try std.fs.path.join(arena.allocator(), &.{ tmp.root[0..tmp.root_len], &component });
     var failure: start_report.Failure = undefined;
@@ -2702,12 +2622,10 @@ test "inspectConnection reports the key source the Host will use" {
     const a = arena.allocator();
     var failure: start_report.Failure = undefined;
 
-    // No key anywhere: nothing usable, and no source is reported.
     const none = try inspectConnection(init, try std.fs.path.join(a, &.{ home, "none" }));
     try std.testing.expectEqual(@import("provider_selection.zig").Readiness.missing, none.readiness);
     try std.testing.expect(none.key_source == null);
 
-    // Default key file present and no configured source: the default file is the source.
     const default_dir = try std.fs.path.join(a, &.{ home, "default" });
     try provider_login.key(init, "sk-inspect-default-key-0001");
     try savedEdit(init, default_dir, "providers", "{\"openai\":{}}", &failure);
@@ -2718,7 +2636,6 @@ test "inspectConnection reports the key source the Host will use" {
     try std.testing.expectEqual(std.meta.Tag(@TypeOf(from_default.key_source.?)).file, std.meta.activeTag(from_default.key_source.?));
     try std.testing.expectEqualStrings(default_path, from_default.key_source.?.file.slice());
 
-    // Configured file present: the configured file wins over the default file.
     const configured_path = try std.fs.path.join(a, &.{ home, ".config", "rui", "configured.key" });
     try api_key.install(configured_path, "sk-inspect-configured-key-0001");
     const configured_dir = try std.fs.path.join(a, &.{ home, "configured" });
@@ -2729,7 +2646,6 @@ test "inspectConnection reports the key source the Host will use" {
     try std.testing.expectEqual(std.meta.Tag(@TypeOf(from_configured.key_source.?)).file, std.meta.activeTag(from_configured.key_source.?));
     try std.testing.expectEqualStrings(configured_path, from_configured.key_source.?.file.slice());
 
-    // Configured file missing: missing, and the named path is the reported source.
     const absent_path = try std.fs.path.join(a, &.{ home, ".config", "rui", "absent.key" });
     const absent_dir = try std.fs.path.join(a, &.{ home, "absent" });
     const absent_edit = try std.fmt.allocPrint(a, "{{\"openai\":{{\"key\":{{\"file\":\"{s}\"}}}}}}", .{absent_path});
@@ -2739,7 +2655,6 @@ test "inspectConnection reports the key source the Host will use" {
     try std.testing.expectEqual(std.meta.Tag(@TypeOf(from_absent.key_source.?)).file, std.meta.activeTag(from_absent.key_source.?));
     try std.testing.expectEqualStrings(absent_path, from_absent.key_source.?.file.slice());
 
-    // Configured environment variable set: configured, reported as the env source.
     const env_dir = try std.fs.path.join(a, &.{ home, "env" });
     try savedEdit(init, env_dir, "providers", "{\"openai\":{\"key\":{\"env\":\"RUI_TEST_OPENAI_KEY\"}}}", &failure);
     const from_env = try inspectConnection(init, env_dir);
@@ -2747,7 +2662,6 @@ test "inspectConnection reports the key source the Host will use" {
     try std.testing.expectEqual(std.meta.Tag(@TypeOf(from_env.key_source.?)).env, std.meta.activeTag(from_env.key_source.?));
     try std.testing.expectEqualStrings("RUI_TEST_OPENAI_KEY", from_env.key_source.?.env.slice());
 
-    // Configured environment variable unset: missing, and the variable name is reported.
     const unset_dir = try std.fs.path.join(a, &.{ home, "unset" });
     try savedEdit(init, unset_dir, "providers", "{\"openai\":{\"key\":{\"env\":\"RUI_TEST_OPENAI_KEY_ABSENT\"}}}", &failure);
     const from_unset = try inspectConnection(init, unset_dir);
@@ -2760,7 +2674,6 @@ test "inspectConnection reports the key source the Host will use" {
     var rui = try std.Io.Dir.openDirAbsolute(io, rui_dir, .{});
     defer rui.close(io);
 
-    // Configured file readable by others: refused as insecure, and the named file is the reported source.
     const insecure_path = try std.fs.path.join(a, &.{ rui_dir, "insecure.key" });
     try api_key.install(insecure_path, "sk-inspect-insecure-key-0001");
     try rui.setFilePermissions(io, "insecure.key", .fromMode(0o644), .{});
@@ -2772,7 +2685,6 @@ test "inspectConnection reports the key source the Host will use" {
     try std.testing.expectEqual(std.meta.Tag(@TypeOf(from_insecure.key_source.?)).file, std.meta.activeTag(from_insecure.key_source.?));
     try std.testing.expectEqualStrings(insecure_path, from_insecure.key_source.?.file.slice());
 
-    // Configured file whose content is not one key (a space inside): unreadable, and the file is the reported source.
     const invalid_path = try std.fs.path.join(a, &.{ rui_dir, "invalid.key" });
     try rui.writeFile(io, .{ .sub_path = "invalid.key", .data = "sk-two words\n" });
     try rui.setFilePermissions(io, "invalid.key", .fromMode(0o600), .{});
@@ -2784,14 +2696,12 @@ test "inspectConnection reports the key source the Host will use" {
     try std.testing.expectEqual(std.meta.Tag(@TypeOf(from_invalid.key_source.?)).file, std.meta.activeTag(from_invalid.key_source.?));
     try std.testing.expectEqualStrings(invalid_path, from_invalid.key_source.?.file.slice());
 
-    // Explicit providers that omit openai, with the default key file present: no OpenAI key and no source.
     const omitted_dir = try std.fs.path.join(a, &.{ home, "omitted" });
     try savedEdit(init, omitted_dir, "providers", "{\"chatgpt\":{}}", &failure);
     const from_omitted = try inspectConnection(init, omitted_dir);
     try std.testing.expectEqual(Readiness.missing, from_omitted.readiness);
     try std.testing.expectEqual(false, from_omitted.key_source != null);
 
-    // Unauthenticated: no credential is sent, so it names no key source.
     const open_dir = try std.fs.path.join(a, &.{ home, "open" });
     try savedEdit(init, open_dir, "providers", "{\"openai\":{\"unauthenticated\":true}}", &failure);
     const from_open = try inspectConnection(init, open_dir);
@@ -3085,7 +2995,6 @@ test "Host start guided reuse refuses source-only and auth-only supersession bef
         try std.testing.expect(admitted.reusable());
         if (change == .unauthenticated) {
             var failure: start_report.Failure = undefined;
-            // The served OpenAI is the connection, which has no unauthenticated form; its key source changes instead.
             try savedEdit(init, dir, "connections", "[{\"name\":\"openai\",\"label\":\"OpenAI\",\"base_url\":\"https://first.example/v1\",\"credential\":{\"kind\":\"key\",\"source\":{\"kind\":\"env\",\"name\":\"GUIDED_ENV_KEY\"},\"placement\":\"bearer\"},\"headers\":[],\"refusals\":[],\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/2\",\"web_search\":true}],\"assign\":[],\"models\":{\"list\":\"openai\"}}]", &failure);
         } else {
             const second = try saveConnection(init, dir, .{ .base = "https://first.example/v1" }, .{ .provided = "second-key" }, "custom-model", Gate.yes);
@@ -3333,7 +3242,6 @@ test "Host detached check shares source admission then resolves and seals withou
             try std.testing.expectEqual(start_report.StartError.settings_invalid, failure.code);
         }
     };
-    // Check resolves/seals MySQL input, but never dials or locks it.
     var host = try tmp.dir.openDir(init.io, "host-dir", .{});
     defer host.close(init.io);
     try host.writeFile(init.io, .{ .sub_path = "host.json", .data = "{\"providers\":{},\"store\":{\"mysql\":{\"url\":{\"env\":\"CHECK_MYSQL_URL\"}}}}" });
@@ -3351,7 +3259,6 @@ test "Host restart sources preserve current release provider semantics" {
     const gpa = std.testing.allocator;
     var environment: std.process.Environ.Map = .init(gpa);
     defer environment.deinit();
-    // Signed out with no key: the current automatic set is codex alone.
     try environment.put("HOME", "/nonexistent-upgrade-provider-test-home");
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -3366,11 +3273,8 @@ test "Host restart sources preserve current release provider semantics" {
     try host.writeFile(init.io, .{ .sub_path = "without.json", .data = "{\"execution\":{\"activeCapacity\":2}}" });
     for ([_][]const u8{"without.json"}) |name| try host.setFilePermissions(init.io, name, .fromMode(0o600), .{});
     const Served = struct { codex: bool = false, openai: bool = false, chatgpt: bool = false };
-    // Each `served` is what the Host serves: a document without `providers`
-    // or a launch without providers serves the current automatic set.
     const Case = struct { argv: []const []const u8, served: Served };
     for ([_]Case{
-        // This release's Host with unset providers keeps the current default.
         .{ .argv = &.{ "rui", "host", "serve", "--store", dir }, .served = .{ .codex = true } },
         .{ .argv = &.{ "rui", "host", "serve", "--store", dir, "--settings", without }, .served = .{ .codex = true } },
         .{ .argv = &.{ "rui", "host", "serve", "--store", dir, "--set", "providers.chatgpt={}" }, .served = .{ .chatgpt = true } },

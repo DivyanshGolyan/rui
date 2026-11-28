@@ -221,8 +221,6 @@ test "a Full list declares its statement, list and values, and each group of hoo
     try std.testing.expect(comptime report_domain.listError(FailingList) == null);
     try expectListError(Stray, "a Full list declares only its statement, failed, list, kept_rows, values and its hooks, not chunk_limit: ");
     try expectListError(Half, "a Full list declares all of a group of hooks or none: check in ");
-    // `@hasDecl` sees a private `check` only from its own file, so here
-    // the group is incomplete; report.zig's own test covers a private hook.
     try expectListError(Hidden, "a Full list declares all of a group of hooks or none: check in ");
     try expectListError(Missing, "a Full list declares pub list: ");
 }

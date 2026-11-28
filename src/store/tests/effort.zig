@@ -207,7 +207,6 @@ test "effort refusal requires an emitted Operation update across configure cycle
                 create.configuration.reasoning_effort.state = if (initial == null) .explicit_null else .value;
                 if (initial) |value| try create.configuration.reasoning_effort.value.set(@tagName(value));
                 const session = (try storage.configure(&create, .{})).accepted.session;
-                // Retain the historical null case after fresh null requests became default resets.
                 if (initial == null) try store_testing.setLegacyNullEffortForTesting(&storage, session.slice());
                 if (legacy_codec) try store_testing.exec(&storage, "UPDATE session_revision SET codec='openai-responses/1' WHERE session_ref=?1", .{session.slice()});
                 if (scenario != .first) try answerTestTurn(&storage, &tmp, session.slice(), "wire-effort-first", &.{.{ .encoded = "ok", .decoded = "ok" }});
@@ -291,7 +290,6 @@ test "effort provenance excludes refused Operations across unrelated revisions" 
                     try create.configuration.reasoning_effort.value.set(@tagName(value));
                 } else create.configuration.reasoning_effort.state = .explicit_null;
                 const session = (try storage.configure(&create, .{})).accepted.session;
-                // Retain the historical null case after fresh null requests became default resets.
                 if (effort == null) try store_testing.setLegacyNullEffortForTesting(&storage, session.slice());
                 try answerTestTurn(&storage, &tmp, session.slice(), "provenance-first", &.{.{ .encoded = "ok", .decoded = "ok" }});
                 if (legacy) try store_testing.setLegacyNullEffortForTesting(&storage, session.slice());
@@ -424,7 +422,6 @@ test "admitted effort carry agrees with replay recipe across the owner domain" {
                     try create.configuration.reasoning_effort.value.set(@tagName(value));
                 } else create.configuration.reasoning_effort.state = .explicit_null;
                 const session = (try storage.configure(&create, .{})).accepted.session;
-                // Retain the historical null case after fresh null requests became default resets.
                 if (top == null) try store_testing.setLegacyNullEffortForTesting(&storage, session.slice());
                 try answerTestTurn(&storage, &tmp, session.slice(), "carry-first", &.{.{ .encoded = "ok", .decoded = "ok" }});
                 var change: wire_request.ConfigureCommand = .{};

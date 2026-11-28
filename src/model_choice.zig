@@ -20,7 +20,6 @@ pub const Snapshot = struct {
     menu: ?*const picker.Menu = null,
     revision: u64 = 0,
     ready: bool = true,
-    /// The connections at a usage limit now: their rows say so and name another connection that serves the model.
     limited: connection_names.NameSet = .{},
 };
 pub const Source = struct {
@@ -28,7 +27,6 @@ pub const Source = struct {
     read: *const fn (*anyopaque) Snapshot,
 };
 
-/// What the caller decides before each draw: the look, whether the list shows its overflow, and what a pick calls.
 pub const Props = struct {
     unicode: bool = true,
     show_more: bool = true,
@@ -154,7 +152,6 @@ fn drawInput(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     return surface;
 }
 
-/// The connection name the open choice picks for.
 pub fn providerName(self: *const Self) []const u8 {
     return self.provider.slice();
 }
@@ -294,7 +291,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const targets = try ctx.arena.alloc(Hover.Rect, shown.len);
     for (targets, 0..) |*target, y| target.* = .{ .row = @intCast(y), .width = size.width };
     self.hover.targets = targets;
-    // The fallback lists every built-in provider for every model: it says nothing about what the Host serves, so it carries no notes.
     const limited = if (self.menu == &fallback) connection_names.NameSet{} else if (self.source) |source| source.read(source.context).limited else connection_names.NameSet{};
     for (shown, 0..) |at, y| {
         const entry = self.menu.entries[at];
@@ -303,7 +299,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         for (0..size.width) |x| surface.writeCell(@intCast(x), @intCast(y), .{ .style = style });
         const inset = RowInset.bounds(size.width);
         paint(ctx, surface, line.text, @intCast(y), @min(3, inset.end), inset.end, style);
-        // The drawn cells point at their bytes, so the note lives in the frame's arena.
         const note_bytes = try ctx.arena.alloc(u8, picker.max_limit_note);
         if (picker.limitNote(note_bytes[0..picker.max_limit_note], entry.providers, self.provider, limited, self.props.unicode)) |note| {
             var dim = style;
@@ -345,7 +340,6 @@ fn press(choice: *Self, ctx: *vxfw.EventContext, key: u21) !void {
     try choice.widget().handleEvent(ctx, .{ .key_press = .{ .codepoint = key } });
 }
 
-/// How many of the two rows above the overflow line, or of three without it, are drawn in `style` at column 5.
 fn styledRows(surface: vxfw.Surface, style: vaxis.Style) usize {
     var count: usize = 0;
     for (0..surface.size.height) |at_row| {
@@ -378,7 +372,6 @@ test "SUI-185 a model choice uses the inputs it was last given, all of them at o
     const selection: vaxis.Style = .{ .bg = .{ .index = 2 } };
     const quiet: vaxis.Style = .{ .bg = .{ .index = 4 } };
 
-    // Presented with a look, ASCII and overflow: the focused row, the other rows and the overflow line are drawn with it.
     choice.present(.{ .unicode = false, .show_more = true, .userdata = &first, .on_pick = Fixture.pickModel, .ground = ground, .selection = selection, .quiet = quiet });
     choice.open(&menu, provider_route.nameOf(.codex), "gpt-5.5");
     try press(&choice, &ctx, vaxis.Key.up);
@@ -388,7 +381,6 @@ test "SUI-185 a model choice uses the inputs it was last given, all of them at o
     try std.testing.expectEqualStrings("v", drawn.readCell(3, 2).char.grapheme);
     try std.testing.expectEqual(quiet, drawn.readCell(3, 2).style);
 
-    // A pick calls the callback and userdata it was last presented with, and presenting another replaces both.
     const picked_first = menu.entries[choice.focus.selected().?].id;
     try press(&choice, &ctx, vaxis.Key.enter);
     try std.testing.expectEqualStrings(picked_first, first.picked.?);
@@ -400,7 +392,6 @@ test "SUI-185 a model choice uses the inputs it was last given, all of them at o
     try std.testing.expectEqualStrings(picked_second, second.picked.?);
     try std.testing.expectEqualStrings(picked_first, first.picked.?);
 
-    // Inputs the latest present leaves out are back at their defaults: Unicode overflow arrow, the default look.
     choice.open(&menu, provider_route.nameOf(.codex), "gpt-5.5");
     try press(&choice, &ctx, vaxis.Key.up);
     drawn = try choice.widget().draw(draw_ctx);
@@ -408,7 +399,6 @@ test "SUI-185 a model choice uses the inputs it was last given, all of them at o
     try std.testing.expectEqual((Props{}).quiet, drawn.readCell(3, 2).style);
     try std.testing.expectEqual(@as(usize, 1), styledRows(drawn, (Props{}).selection));
 
-    // Without the overflow setting the last row is a row, not the overflow line.
     choice.present(.{ .show_more = false, .userdata = &second, .on_pick = Second.pickModel });
     drawn = try choice.widget().draw(draw_ctx);
     try std.testing.expect(!std.mem.eql(u8, "↓", drawn.readCell(3, 2).char.grapheme));
@@ -528,7 +518,7 @@ test "Model choice invalidates every replaced or released source before keys mou
             &.{old[0]},
             &.{ old[1], old[0] },
             &.{},
-            &.{ .{ .id = "new-a", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&provider_route.built_in_names) }, old[0] }, // same length
+            &.{ .{ .id = "new-a", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&provider_route.built_in_names) }, old[0] },
         };
         menu: picker.Menu = .{ .entries = &old },
         revision: u64 = 0,
@@ -671,7 +661,7 @@ test "Model choice Panel field keeps its input visible and compacts indented mat
         try std.testing.expect(screen.cursor_vis);
         try std.testing.expectEqual(@as(u16, 6), screen.cursor.row);
         try std.testing.expectEqual(@as(u16, 19), screen.cursor.col);
-        try std.testing.expectEqualStrings(" ", screen.readCell(19, 6).?.char.grapheme); // No saved value or filter label.
+        try std.testing.expectEqualStrings(" ", screen.readCell(19, 6).?.char.grapheme);
         try std.testing.expectEqualStrings("M", screen.readCell(3, 6).?.char.grapheme);
         try std.testing.expectEqual(@as(u16, @intCast(@min(count, 8))), panel.custom_height);
         try std.testing.expectEqualStrings("A", screen.readCell(3, 7 + panel.custom_height).?.char.grapheme);
@@ -987,7 +977,6 @@ test "SUI-186 a model on a limited connection says so and names another connecti
         try std.testing.expectEqual(is_limited, std.mem.indexOf(u8, rows[1], "limit reached on work") != null);
         try std.testing.expect(std.mem.indexOf(u8, rows[1], "try") == null);
     };
-    // With no readable model list the fallback entries name no serving facts, so no note and no recommendation.
     var limits: Limits = .{ .menu = &fallback, .limited = connection_names.NameSet.of(&.{work}) };
     var choice: Self = .{};
     choice.openSource(.{ .context = &limits, .read = Limits.read }, work, "");

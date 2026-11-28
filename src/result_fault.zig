@@ -1,4 +1,3 @@
-//! Fault decisions for the shared tool-result settlement route.
 const std = @import("std");
 const media = @import("input_media.zig");
 
@@ -11,8 +10,6 @@ pub const Failure = union(enum) {
 pub const Fault = enum { rejected, storage_full, superseded, suppressed, uncertain };
 pub const storage_failed_text = "The Host's scratch storage filled while saving this result.";
 
-/// Source errors describe input; unexpected capture and Store errors leave the
-/// result uncertain. Seal failures are fenced at the adapter boundary.
 pub fn classify(failure: Failure) Fault {
     const err = switch (failure) {
         inline else => |value| value,

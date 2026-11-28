@@ -1,14 +1,10 @@
-//! Fixtures that compare what a row says, not how it tags its leading glyph, read it through `visible`.
 const std = @import("std");
 const Text = @import("../TerminalText.zig");
 
-/// A user line's leading `›` as production tags it, without the decoration that keeps it out of copies.
 pub const user_line = Text.user_leader;
 
 var storage: [16 * 1024]u8 = undefined;
 
-/// `bytes` without the leader tags (`Text.leader_on`, `quoted_leader_on`, `leader_off`), valid until the next call.
-/// The tags' own invariant (SUI-176) is checked where the producers are, so other fixtures need not repeat them.
 pub fn visible(bytes: []const u8) []const u8 {
     var length: usize = 0;
     var at: usize = 0;
@@ -28,7 +24,6 @@ pub fn visible(bytes: []const u8) []const u8 {
     return storage[0..length];
 }
 
-/// Both sides read through `visible`, for an expectation built from production constants that carry tags.
 pub fn expectVisible(expected: []const u8, actual: []const u8) !void {
     var buffer: [4096]u8 = undefined;
     var length: usize = 0;

@@ -1,11 +1,3 @@
-"""A CI script imports in the sparse checkout its workflow step gives it.
-
-Each step that runs `python3 tests/ci/<script>.py` after an `actions/checkout`
-with `sparse-checkout:` gets only those paths. The script is imported there, in
-a fresh process with tests/ci first on the path, so an import-time read of a
-path outside the sparse set fails here, not in the run. The script is imported,
-never run, so its `__main__` block does not execute.
-"""
 from pathlib import Path
 import re
 import shutil
@@ -35,7 +27,6 @@ spec.loader.exec_module(module)
 
 
 def steps_of(text):
-    """Return (job, lines) for each step of each job, in order, from the block YAML the workflows use."""
     steps, job, step = [], None, None
     for line in text.split("\njobs:\n", 1)[1].splitlines():
         if match := JOB.match(line):
@@ -52,7 +43,6 @@ def steps_of(text):
 
 
 def sparse_script_runs():
-    """Return (workflow, job, script, sparse paths, cone mode) for each script a step runs after a sparse checkout."""
     runs = []
     for path in sorted(WORKFLOWS.glob("*.yml")):
         checkout = None
@@ -72,7 +62,6 @@ def sparse_script_runs():
 
 
 def sparse_paths(text, match):
-    """Read a sparse-checkout value the way actions/checkout does: one path per line, inline or as a block scalar."""
     value = match[1]
     if value[0] not in "|>":
         return [value]
@@ -87,7 +76,6 @@ def sparse_paths(text, match):
 
 
 def sparse_tree(destination, paths, cone):
-    """Copy what the sparse checkout holds: the named paths, plus in cone mode the repository's top-level files."""
     if cone:
         for entry in ROOT.iterdir():
             if entry.is_file():
@@ -117,7 +105,6 @@ class SparseCheckoutImportTest(unittest.TestCase):
     def test_each_script_a_sparse_step_runs_imports_in_its_sparse_checkout(self):
         runs = sparse_script_runs()
         found = {(workflow, job, Path(script).name) for workflow, job, script, _, _ in runs}
-        # The parser must see the steps this policy is about, or it checks nothing.
         self.assertIn(("infra-retry.yml", "retry", "failure_cause.py"), found)
         self.assertIn(("check.yml", "linux", "failure_cause.py"), found)
         self.assertIn(("screens-comment.yml", "comment", "screens_comment.py"), found)

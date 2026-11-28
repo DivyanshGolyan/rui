@@ -196,8 +196,6 @@ test "a compaction's floor weighs compound Message parts and skills as one whole
         const room = candidate.?;
         try std.testing.expectEqual(@as(u8, 2), room.choice.level);
         try std.testing.expectEqual(newest - 1, room.choice.floor);
-        // Let the production settlement owner apply the floor, then inspect the
-        // next frozen view rather than installing a fixture floor through SQL.
         try storage.settleModelAttemptFailure(compaction, .{ .uncorrelated = "provider_context_overflow" }, .context_overflow, .{});
         const retry = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
         var view: store_testing.TestingPage = undefined;
@@ -338,8 +336,6 @@ test "canonical compound pressure classifies invalid forms alone and beside vali
                 try store_testing.sqlite_only.exec(&storage, "UPDATE content SET form=?1 WHERE content_id=(SELECT content_id FROM message_admission WHERE command_key='invalid-form-pressure-damaged')", .{tag});
                 try sqlite.exec(storage.sqliteDatabase(), "PRAGMA ignore_check_constraints=OFF");
                 if (report) {
-                    // Assert the pressure owner requests canonical classification,
-                    // independently of report projection's own corruption checks.
                     try expectMalformedPressurePreparationForTesting(&storage, session.slice());
                     try std.testing.expectError(error.CorruptStore, tests.testingSessionReport(&storage, &tmp, session.slice(), 1024 * 1024));
                 } else {

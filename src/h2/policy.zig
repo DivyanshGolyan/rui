@@ -25,9 +25,6 @@ pub const Cause = enum(u8) {
     local_failure,
 };
 
-/// Whether a `content-encoding` value names no coding but `identity`, the
-/// only one the request accepted. Empty list elements are ignored (RFC
-/// 9110 section 5.6.1).
 pub fn identityOnly(content_encoding: []const u8) bool {
     var codings = std.mem.tokenizeScalar(u8, content_encoding, ',');
     while (codings.next()) |element| {

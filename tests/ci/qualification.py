@@ -48,8 +48,6 @@ def shards(targets, platform="linux", limit=LINUX_SHARDS, *, mysql_suites=None, 
         return {"include": rows}
 
     if platform == "macos":
-        # One hosted job runs every native target. Promotion can run both check-full
-        # partitions in that job; standalone qualification retains the unsplit gate.
         rows = []
         remaining = [t for t in targets if t not in RESOURCES]
         if remaining:

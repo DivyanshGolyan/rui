@@ -1,11 +1,8 @@
 const std = @import("std");
 const max_depth = @import("json_limits.zig").max_depth;
 
-/// The JSON value a captured document must be: a schema is an object, an app tools declaration an array.
 pub const Root = enum { object, array };
 
-/// The token run the encoder is inside: a string or a number split across input bytes, or neither.
-/// `next` is the one decision table for it; the encoder reads `fragment` and moves it only through `next`.
 pub const Fragment = enum {
     none,
     string,
@@ -174,8 +171,6 @@ test "schema objects normalize incrementally like DOM serialization" {
 }
 
 test "CM-76 the encoder's fragment follows a string or number split across feed calls" {
-    // A fixed object fed one byte at a time: the fragment is `string` inside the split key and
-    // `number` inside the split value, and returns to `none` where each token ends.
     const input = "{\"k\":12}";
     const fragments = [_]Fragment{ .none, .none, .string, .none, .none, .number, .number, .none };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
@@ -194,7 +189,6 @@ test "CM-76 the encoder's fragment follows a string or number split across feed 
     }
     try std.testing.expectEqualStrings(input, output.written());
 
-    // An array root split inside an escape and a fractional number normalizes to the same text.
     const array = "[\"a\\n\",-2.5e1,true]";
     var array_output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer array_output.deinit();
@@ -205,8 +199,6 @@ test "CM-76 the encoder's fragment follows a string or number split across feed 
     }
     try std.testing.expectEqualStrings(array, array_output.written());
 
-    // Supporting check: the table's cell for each (state, event) pair. The cells the scanner never
-    // presents to the encoder, such as a string_end from none, are table-only.
     const Cell = struct { from: Fragment, event: Fragment.Event, next: Fragment };
     const cells = [_]Cell{
         .{ .from = .none, .event = .text, .next = .string },
@@ -222,7 +214,6 @@ test "CM-76 the encoder's fragment follows a string or number split across feed 
         .{ .from = .string, .event = .number_end, .next = .none },
         .{ .from = .number, .event = .number_end, .next = .none },
     };
-    // Each (state, event) pair is listed exactly once.
     var listed = std.mem.zeroes([std.enums.values(Fragment).len][std.enums.values(Fragment.Event).len]u8);
     for (cells) |cell| {
         try std.testing.expectEqual(cell.next, cell.from.next(cell.event));

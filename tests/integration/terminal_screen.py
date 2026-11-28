@@ -15,9 +15,6 @@ DIVIDER_GLYPHS = (VERTICAL_DIVIDER, "│", "|")
 RULE_PATTERN = "[" + re.escape("".join(RULE_GLYPHS)) + "]"
 DIVIDER_PATTERN = "[" + re.escape("".join(DIVIDER_GLYPHS)) + "]"
 
-# The split layout draws its divider in this column (src/Root.zig list_width), and
-# only there: the list also draws `│` as tree guides and the chat draws `┆` as quote
-# marks, so a divider glyph anywhere else on a row is content.
 PANE_COLUMN = 40
 JUNCTION_GLYPHS = ("┼", "┤", "+")
 
@@ -72,12 +69,10 @@ class Frame(collections.namedtuple("Frame", "columns lines cursor visible cells 
 
 
 def names_chat(title, label):
-    """Whether the terminal title is the one Rui sets while chat `label` is open: `LABEL · rui`, then ` · N needs you`."""
     return title == f"{label} · rui" or title.startswith(f"{label} · rui · ")
 
 
 def chat_footer_shown(frame):
-    """Whether the narrow chat's footer, which leads with the back control and never names the chat, is drawn."""
     return any(line == " ‹" or line.startswith(" ‹ ") for line in frame.split("\n"))
 
 
@@ -247,7 +242,6 @@ class ScreenCapture:
 
     @property
     def title(self):
-        """The window title the program set with OSC 0 or 2, empty before it sets one."""
         value = String()
         assert library().ghostty_terminal_get(self.terminal, DATA_TITLE, ctypes.byref(value)) == 0
         return ctypes.string_at(value.ptr, value.len).decode("utf-8", "replace") if value.len else ""

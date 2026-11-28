@@ -1,4 +1,3 @@
-"""CLI preset capture and the shared native resolver on either real Store engine."""
 import json
 import pathlib
 import subprocess
@@ -10,7 +9,6 @@ from product_defaults import compaction_trigger, start_effort
 
 
 def preset_creation(binary, root, store_settings, env):
-    # Exercise the socket limit even when the fixture runner has a short TMPDIR.
     long_root = pathlib.Path(root) / ("long-root-" + "x" * 80)
     with host_process.short_interface_directory() as runtime:
         _preset_creation(binary, long_root, store_settings, env, runtime)
@@ -122,7 +120,6 @@ def _preset_creation(binary, root, store_settings, env, runtime):
         if "sqlite" in store_settings:
             invoke("host", "set", "--store", store_settings["sqlite"]["dir"], "interface.dir", runtime)
         launch({"restricted": preset})
-        # Poison ordinary fresh preferences and cwd: none may replace the preset seed.
         invoke("defaults", "configure", "--connection", "codex", "--model", "gpt-6-sol",
                "--permission-mode", "bypass", "--reasoning-effort", "high")
         before = sessions()
@@ -141,7 +138,6 @@ def _preset_creation(binary, root, store_settings, env, runtime):
         assert any(line.startswith("{") and json.loads(line).get("error", {}).get("code") == "result_not_found"
                    for line in result.stderr.splitlines()), result
 
-        # The public native Configure door resolves the same complete settings spec.
         native = settings_fixture.post(socket, "configure", {
             "version": settings_fixture.WIRE, "kind": "configure", "store": store, "session": "",
             "key": "preset-native-parity", "preset": "restricted", "configuration": {}})
@@ -187,8 +183,6 @@ def _preset_creation(binary, root, store_settings, env, runtime):
         assert changed["compaction_trigger_override"] == "2000" and changed["output_reservation_override"] is None, changed
         assert changed["label"] is None and changed["output_schema"] is None and changed["instructions"]["bytes"] == "0", changed
 
-        # Explicit policy nulls now ask the Host for the selected model's
-        # defaults, including when they override a preset's explicit policies.
         unknown_model = "unlisted-preset-model"
         unknown_effort, unknown_effort_capture = capture("--preset", "restricted", "--model", unknown_model,
             "--reasoning-effort", "default", "--test-drop-reply", "after-commit", unlisted=unknown_model)
@@ -220,8 +214,6 @@ def _preset_creation(binary, root, store_settings, env, runtime):
         assert recover(missing, expect=3)["answer"]["code"] == "unknown_preset"
         update, _ = capture("--session", session, "--preset", "restricted", expect=3)
         assert recover(update, expect=3)["answer"]["code"] == "preset_on_update"
-        # The preset refusal belongs to the Host even when an addressed Session
-        # does not exist and effort default would normally trigger a client read.
         known = sessions()
         unknown = next(f"{number:06d}" for number in range(len(known) + 1) if f"{number:06d}" not in known)
         unknown_update, unknown_capture = capture("--session", unknown, "--preset", "restricted",
@@ -241,7 +233,6 @@ def _preset_creation(binary, root, store_settings, env, runtime):
         assert sessions() - before == {session, native_session, loaded_session, changed_session, unknown_effort_session,
                                                 reset_effort_session, reset_compact_session}
 
-        # A later configuration must not rewrite the original Configure admission answer.
         invoke("session", "configure", "--store", store, "--session", session, "--label", "Later label")
         assert inspect(session)["session"]["revision"] == "2"
         assert value("request", "inspect", base)["observation"] == original_admission
@@ -256,7 +247,6 @@ def _preset_creation(binary, root, store_settings, env, runtime):
             assert refusal["replayed"] is True and refusal["code"] == code, refusal
         assert value("request", "inspect", base)["observation"] == original_admission
 
-        # Changing a field hidden by an explicit override preserves the effective resolution.
         launch({"restricted": dict(preset, model="gpt-6-sol"), "missing": preset})
         assert recover(base, expect=3)["answer"]["status"] == "conflict"
         assert recover(loaded_only, expect=3)["answer"]["status"] == "conflict"

@@ -2,10 +2,8 @@ const std = @import("std");
 const store = @import("store.zig");
 const InputCapture = @import("InputCapture.zig");
 
-/// The text or captured input a tool delivers as its Action result.
 pub const Value = union(enum) { text: []const u8, parts: InputCapture.Loan };
 
-/// Core calls have no execution custody; attempt calls carry their Store binding.
 pub const Delivery = union(enum) {
     attempt: store.ActionAttemptBinding,
     core: store.ActionAttemptBinding,
@@ -16,9 +14,6 @@ pub const Settlement = union(enum) {
     core: bool,
 };
 
-/// The single Store settlement boundary for both delivery kinds. Core callers
-/// propagate Store errors to their existing dispatch boundary; attempt callers
-/// decide custody and fencing above this function.
 pub fn deliver(database: *store.Store, delivery: Delivery, code: store.ActionResolutionCode, value: Value, faults: store.Faults) !Settlement {
     return switch (delivery) {
         .core => |binding| .{ .core = switch (value) {
@@ -36,8 +31,6 @@ pub fn deliver(database: *store.Store, delivery: Delivery, code: store.ActionRes
     };
 }
 
-// Runners may use Store reads and effect transactions, but settlement is owned
-// by this module. Restrict the check to production code above the first test.
 test "core runners use the shared settlement boundary" {
     const sources = .{ @embedFile("read_transcript.zig"), @embedFile("stop_action_tool.zig") };
     inline for (sources) |source| {

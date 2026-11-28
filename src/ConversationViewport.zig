@@ -61,8 +61,6 @@ const user_start_bit: RetainedStyle = 1 << 11;
 const user_end_bit: RetainedStyle = 1 << 12;
 const full_width_bit: RetainedStyle = 1 << 13;
 const decoration_bit: RetainedStyle = 1 << 14;
-/// The glyph that leads a row, set by the row's producer (`TerminalText.leader_on`); `quoted_bit` marks one whose
-/// wrapped lines draw the bar.
 const leader_bit: RetainedStyle = 1 << 9;
 const quoted_bit: RetainedStyle = 1 << 15;
 const AllText = struct {
@@ -252,8 +250,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (!styled) return .{};
             const uri = self.address(position);
             if (!std.mem.startsWith(u8, uri, TerminalText.session_link)) return .{ .uri = uri };
-            // The borrowed ID's address identifies this occurrence even on painted spaces.
-            // vaxis emits neither URI nor params for an internal link.
             return .{ .params = session_id.fromLink(uri) orelse "" };
         }
 
@@ -576,8 +572,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
 
         const Hang = struct { bytes: usize, cells: u16, quoted: bool = false, mark: usize = 0, mark_column: u16 = 0 };
 
-        /// Where a line's wrapped rows hang. The row's producer tagged its leading glyph (`TerminalText.leader_on`);
-        /// only that tag makes a hang or a bar, so prose that merely starts with a glyph and a space gets neither.
         fn hanging(self: *const Self, from: usize, end: usize, width: u16, user: bool) Hang {
             var bytes: usize = 0;
             while (from + bytes < end and self.bytes[from + bytes] == ' ') bytes += 1;
@@ -672,8 +666,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             };
         }
 
-        // A cap has no source cells. Map its lower edge to the end of its
-        // message line so a drag starting there selects toward the body.
         pub fn selectionLine(self: *const Self, layout: Layout, position: Position) usize {
             if (!styled or position.offset >= self.length) return position.offset;
             const end = self.lineEnd(position.offset);

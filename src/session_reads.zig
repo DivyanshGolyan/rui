@@ -44,7 +44,6 @@ pub const RenderedRow = struct {
     collapsed_count: usize = 0,
     message_key: ?[36]u8 = null,
     excluded_key: ?[36]u8 = null,
-    /// An applied person-Message or a Stop: the rows after which an older queue aggregate is stale.
     queue_terminal: bool = false,
 };
 
@@ -67,8 +66,6 @@ pub fn copyName(buffer: *[copy_name_bytes]u8, session: []const u8) []const u8 {
     return std.fmt.bufPrint(buffer, "rui-{s}-answer.md", .{session}) catch unreachable;
 }
 
-/// `parts` holds the certified part list of the parts value being drawn or staged, which
-/// `scratch` may be staging the display bytes of at the same time.
 pub const Files = struct { scratch: std.Io.File, action: std.Io.File, inspection: std.Io.File, details: std.Io.File, actions: [2]std.Io.File, parts: std.Io.File };
 
 pub const Moment = struct { revision: u64, end: u64 };
@@ -80,7 +77,6 @@ pub const Line = struct {
 
     read: ?Moment = null,
     label: ?Bounded(protocol.max_label_bytes) = null,
-    /// The Session's first Message, whose first line names an unlabelled Session.
     first: ?First = null,
     folder: ?Bounded(protocol.max_workspace_bytes) = null,
     model: Bounded(protocol.max_model_bytes) = .{},
@@ -114,7 +110,6 @@ pub const Line = struct {
         };
     }
 
-    /// The chat's name for the terminal title: its label, else its first line, else `reference`.
     pub fn title(self: *const Line, hint: *const Hint, reference: []const u8) []const u8 {
         if (self.read == null) return reference;
         const label: ?[]const u8 = if (self.label) |*text| text.slice() else null;
@@ -148,7 +143,6 @@ fn readHint(reads: client.SessionReads, job: *const Job, first: Line.First) !Hin
     return if (line.len == 0) .absent else .{ .line = line };
 }
 
-/// The first display line of the Message at `position`, whose stored value is `value`.
 fn readFirstLine(reads: client.SessionReads, job: *const Job, position: u64, value: content_value.Value, refused: enum { absent, fails }) !?queued_line.Line {
     var buffer: [session_line.max_line_bytes + 1]u8 = undefined;
     const reply = value_reads.firstLineWith(reads, position, value, job.files.parts, &buffer) catch |err| switch (err) {
@@ -264,7 +258,6 @@ pub const Job = struct {
     }
 };
 
-/// `has_images`: the editor has no image attachments, and resending only the text would drop them.
 pub const RetryFailure = enum { no_message, too_large, has_images };
 pub const RetryMessage = struct { ending: Key, position: u64, length: usize };
 const Retry = union(enum) { stale, message: RetryMessage, failure: RetryFailure };
@@ -352,7 +345,6 @@ pub fn recall(raw: *anyopaque, task: *Task) !void {
         if (page.facts.count == 0) return;
         const row = page.facts.items[0];
         const at: Input.Recalled = .{ .position = row.position, .end = page.facts.end };
-        // Only a text Message can return to the editor; a parts Message passes like one that fails the text check.
         if (row.value.admission.content == .text) if (row.value.admission.content.text.length <= Input.capacity) if (try stageRecalled(requests, job, task.io, at, row.value.admission.content.text)) |found| {
             job.result.recalled = found;
             return;
@@ -492,7 +484,6 @@ fn scanWorker(raw: *anyopaque, task: *Task, prepare_permission: bool) !void {
     };
     const paths = try requests.resolveActivityRoute(job.store, job.session, pageCursor(job, plan));
     const reads = client.SessionReads.bound(requests, &paths, job.session);
-    // Asked before the page, so a Turn that takes the Message after this answer still finds its row in the page.
     if (job.accepted) |probe| job.result.accepted = try readAccepted(requests, &paths, job.session, probe);
     try scanAt(job, task, reads, plan);
     if (prepare_permission) if (job.result.work.work.first_action) |action| {
@@ -503,10 +494,6 @@ fn scanWorker(raw: *anyopaque, task: *Task, prepare_permission: bool) !void {
     };
 }
 
-/// The one Store read that settles a held accepted Message, whether or not its row lies on the loaded
-/// page: the Host's answer for its key, asked of the route the Activity read resolved, and only when
-/// that route is the canonical Store whose receipt took the Message. A transport or Host failure is the
-/// read's failure, as for the page; only an answer that is not this Message's leaves it unverified.
 fn readAccepted(requests: client.Requests, paths: *const @import("platform.zig").Paths, session: []const u8, probe: Submission.Probe) !Submission.Verdict {
     if (!paths.store_identity.eql(probe.store.slice())) return .elsewhere;
     const address = protocol_reply.MessageAddress.init(probe.store.slice(), session, &probe.key) catch return .unverified;
@@ -544,7 +531,6 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
         if (job.result.line) |*line| if (job.hint_wanted and line.label == null) if (line.first) |first| {
             job.result.hint = try readHint(reads, job, first);
         };
-        // An `.all` read asks for every kind, so its page names the Session's live calls and queued Messages.
         const aggregates = page.facts.aggregates orelse return error.InvalidActivityPage;
         job.result.live = View.Live.init(aggregates.call_activity);
         job.result.queued = aggregates.queued;
@@ -1005,7 +991,6 @@ fn lastAnswer(requests: client.Requests, store: []const u8, session: []const u8)
     };
     if (page.facts.count == 0) return null;
     const item = page.facts.items[0];
-    // The Store serves an assistant entry's text or fences it, so the content is always a text reference.
     const text = item.value.assistant.content;
     return .{ .position = item.position, .ordinal = item.ordinal, .content = .{ .bytes = text.length, .digest = text.digest } };
 }
@@ -1277,12 +1262,10 @@ const FakeHost = struct {
     work_state: ?protocol.WorkState = null,
     refuse_content: bool = false,
     content_texts: ?[]const []const u8 = null,
-    /// Serves the parts routes; a Message whose content is parts reads through it.
     parts: ?*value_reads.PartsHost = null,
     pages: usize = 0,
     contents: usize = 0,
     others: usize = 0,
-    /// The body served for a keyed observation; unset closes the connection unanswered.
     observation: ?[]const u8 = null,
     observed: usize = 0,
     output: [4096]u8 = undefined,
@@ -1305,7 +1288,6 @@ const FakeHost = struct {
         return .{ .admission = .{ .admission = admission, .key = .{}, .turn = null, .state = .queued, .content = textValue(), .admitted_at = 1 } };
     }
 
-    /// A Message that arrived from another Session: a row the Session draws.
     fn received(admission: u64, peer: protocol.NamedPeer) protocol.ActivityItem.Message {
         var value = message(admission).admission;
         value.origin = .{ .peer = peer };
@@ -1473,7 +1455,6 @@ test "SUI-164 one observation read settles an accepted Message on the Store that
             var probe: Submission.Probe = .{ .store = paths.store_identity, .key = key.* };
             if (action.case.store == .other) try probe.store.set("/another-store");
             const settled = readAccepted(.{ .io = io }, &paths, "k7m2qx", probe);
-            // No answer is the read's failure, as for the page; it never reads as a verdict.
             if (action.case.verdict) |verdict| try std.testing.expectEqual(verdict, try settled) else try std.testing.expect(std.meta.isError(settled));
             try std.testing.expectEqual(@as(usize, @intFromBool(action.case.asked)), host.observed);
             try std.testing.expectEqual(@as(usize, 0), host.pages + host.others);
@@ -1762,7 +1743,6 @@ test "CLI-36 one Session scan and permission retain their resolved Store route" 
             try dir.symLink(io, ".", "route-alias", .{ .is_directory = true });
             var alias_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const alias = try std.fmt.bufPrint(&alias_buffer, "{s}/route-alias", .{root});
-            // Each role gets its own file: permission reads arguments from scratch while writing its display to action.
             const names = [_][]const u8{ "scan-scratch", "scan-inspection", "scan-action", "scan-details", "scan-actions-0", "scan-actions-1", "scan-parts" };
             var files: [names.len]std.Io.File = undefined;
             for (names, &files) |name, *file| file.* = try dir.createFile(io, name, .{ .read = true });
@@ -2690,7 +2670,6 @@ test "chat info worker owns typed model and label bytes until completion" {
 }
 
 test "SUI-16 session_reads recall passes over a Message the draft refuses in one step, whatever refuses it" {
-    // null: a Message with parts, which the editor cannot hold.
     for ([_]?[]const u8{ "\x01x", "\u{301}x", null }) |refused| for (0..3) |bad| {
         errdefer std.debug.print("refused={any} bad position={d}\n", .{ refused, bad + 1 });
         var texts = [_][]const u8{ "older", "middle", "newer" };

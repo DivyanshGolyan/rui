@@ -220,7 +220,6 @@ fn run(case: Case) !void {
             try stop.key.set("mcp-image-stop");
             stop.session = session;
             try expectHere(@src(), storage.stopSession(&stop, .{}) == .accepted);
-            // Model a completed image arriving just after the stop committed.
             try std.testing.expectEqual(store.ActionSettlement.Outcome.session_stop, (try settleImageParts(storage, &tmp, stopped_binding)).outcome);
             _ = host.lifecycle.advance(.stopping);
             active.shutdown(.{ .allocator = host.allocator, .io = host.io, .retention = host.retention });
@@ -381,13 +380,10 @@ fn run(case: Case) !void {
             try std.testing.expect(std.mem.indexOf(u8, report, "invalid base64") != null);
         }
         if (case == .image) {
-            // A second image settlement with the already resolved binding is stale.
             try std.testing.expectError(error.StaleActionAttemptBinding, settleImageParts(storage, &tmp, action_binding));
             try std.testing.expect(!storage.isFenced());
         }
         if (case == .image) {
-            // Reopen the Store before selecting work or preparing the continuation.
-            // The persisted image must be replayed without dispatching MCP again.
             try storage.close();
             try store.testingStoreWith(&.{ .engine = .sqlite }, storage, &tmp, std.testing.io, .{ .host_tool_set = &host_tool_set });
         }

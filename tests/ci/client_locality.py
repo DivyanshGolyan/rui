@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Ratchet Session policy out of clients and into the Host (#1620).
-
-This is a source check, not call-graph or semantic analysis. Classifier checks
-cover known function names; renamed or differently expressed policy can escape.
-The import inventory shares the production graph used by CI selection.
-"""
 import ast
 from pathlib import Path
 import sys
@@ -23,8 +17,6 @@ TS_DEFAULT = "hard-codes a Session default"
 ORIGIN_FACT = "re-derives a Message origin"
 ISSUES = {DEFAULT_IMPORT: "#1621", CLASSIFIER: "#1622", TS_DEFAULT: "#1621", ORIGIN_FACT: "#2282"}
 
-# Shared dependencies can be in graph.host even though these client entry points
-# themselves must remain covered. Keep the requested minimum inventory together.
 REQUIRED_SOURCES = (
     "src/cli.zig", "src/cli_args.zig", "src/client.zig",
     "src/configure_input.zig", "src/new_session_selection.zig", "src/Overview.zig",
@@ -34,8 +26,6 @@ REQUIRED_SOURCES = (
     "src/chat_info.zig", "src/SignIn.zig",
 )
 
-# Each pair is existing policy, with the issue responsible for removing it.
-# New pairs are forbidden once this file exists at the trusted review base.
 ALLOWED = {
     ("src/HostLifecycle.zig", "imports product_defaults.zig"): "#1621",
     ("src/SignIn.zig", "imports product_defaults.zig"): "#1621",
@@ -94,8 +84,6 @@ def classifier_sites(tokens, typescript):
             qualified = owner + "." + function if owner and function == "of" else function
             if qualified not in ({"modelCallCurrent"} if typescript else CLASSIFIERS):
                 continue
-            # These known signatures have no inline struct or error-set return
-            # types, so the first brace following their parameters is the body.
             start = names.index("{", i + 2)
             end = close_brace(tokens, start)
             body = names[start + 1:end]
@@ -115,8 +103,6 @@ def default_sites(tokens):
             end = next((j for j in range(i + 1, len(names)) if names[j] in ("{", ";")), None)
             if end is not None and names[end] == "{":
                 type_scopes.add(end)
-        # An inline object after a parameter/variable annotation is a type,
-        # just like an interface body. An object property value is not.
         if name == ":" and names[i + 1:i + 2] == ["{"]:
             annotation = (bool(stack and stack[-1][0] == "(")
                           or names[max(0, i - 2):i - 1] in (["const"], ["let"], ["var"])
@@ -137,8 +123,6 @@ def default_sites(tokens):
             continue
         object_field = (i > 0 and names[i - 1] in ("{", ",")
                         and bool(stack and stack[-1][0] == "{"))
-        # Object fields, variable/parameter defaults and nullish/boolean
-        # fallbacks. Type declarations describe accepted values, not defaults.
         j, ternary = i + 1, False
         while j < len(names) and names[j] not in (",", ";", "}"):
             conditional = (names[j] == "?" and names[j + 1:j + 2] not in (["?"], ["."])
@@ -167,11 +151,6 @@ def default_sites(tokens):
 
 
 def origin_fact_sites(tokens):
-    """Who admitted a Message is the Host's typed `origin`, so a client never rebuilds it from `source_action`.
-
-    The Activity wire carries `origin` only; the public Conversation page still declares `source_action` until
-    #2351 removes it, and `wire.ts` is outside this scan, so a client reading that field today is the finding.
-    """
     for token in tokens:
         if (unquote(token.text.removeprefix("@")) or token.text) == "source_action":
             yield token.line, ORIGIN_FACT

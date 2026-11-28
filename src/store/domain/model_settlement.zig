@@ -393,7 +393,6 @@ pub const SettleFailure = struct {
         binding: AttemptBinding,
         failure: *const ModelFailure,
         disposition: *const ModelFailureClass,
-        /// Where the report is written as one line: queued statements read it in place, so the caller's frame keeps it.
         report_line: *[outcome_code.max_report_bytes]u8,
     };
     pub const Result = void;
@@ -1029,7 +1028,6 @@ pub const Batch = struct {
         return batch.offered_app_names.slice();
     }
 
-    /// Points the success read's app names at this Batch's buffer, which the read fills and the settlement's tools borrow.
     fn pointOfferedApps(batch: *Batch, success: *success_facts.Row) void {
         success.app_names = &batch.offered_app_names;
     }
@@ -1229,7 +1227,6 @@ noinline fn collectCalls(batch: *Batch, output: *const ValidatedOutput, io: std.
                             std.debug.assert(fits);
                         } else |_| {}
                     } else if (facts.tool != null and facts.tool.?.owner == .app) {
-                        // The unserved app result importCall records: one shared identity, like a rejection's text.
                         const fits = batch.add(.ofBytes(tool_record.Runner.app.unservedText(), false));
                         std.debug.assert(fits);
                     }
@@ -1566,8 +1563,6 @@ const Settlement = struct {
         });
     }
 
-    /// One `hosted_target` row per target record of the item, in provider order. The contents were imported with the item,
-    /// so each lookup finds the row it wrote.
     noinline fn recordTargets(s: *Settlement, a: anytype, batch: *Batch, item_ordinal: u64, expected: u64, start: u64, end: u64) !void {
         var metadata = try OutputMetadataReader.init(s.io, s.output.metadata);
         metadata.offset = start;
@@ -1767,7 +1762,6 @@ const Settlement = struct {
         try s.recordCall(a, &fields, .{ name_content_id, call_id_content_id, arguments_content_id }, &call_facts, rejection_code, rejection_content_id, unserved_content_id);
     }
 
-    /// The result of an app call no app serves yet: imported once per Batch, the same way a rejection's text is.
     noinline fn unservedContent(s: *Settlement, a: anytype, batch: *Batch) !u64 {
         const text = tool_record.Runner.app.unservedText();
         if (s.faults.output_import) return error.InjectedContentImportFailure;
@@ -1786,7 +1780,6 @@ const Settlement = struct {
         var field_metadata: FieldCertificate.Bytes = undefined;
         for (fields.*, 0..) |field, at| FieldCertificate.write(&field_metadata, at, .{ .length = field.decoded_length, .digest = field.content_digest });
         const label = try callLabel(call_facts, s.io, s.output.source, record);
-        // Copied, not borrowed: the insert is queued, and the facts are reused for the next call before it is stepped.
         var subject: ?tool_record.Description = null;
         if (call_facts.subject()) |text| subject = try tool_record.Description.from(text);
 
@@ -1807,7 +1800,6 @@ const Settlement = struct {
             .session = s.session,
         });
         if (rejection_code != null) return;
-        // An app call resolves at once, so it needs no approval.
         const authorized = call_facts.tool.?.runner() == .core or s.settling.permission_mode or unserved_content_id != null;
         const action_id = try a.identity(.action_id);
         a.write(insert_action, .{
@@ -1907,9 +1899,6 @@ fn writeDecoded(io: std.Io, output: *const ValidatedOutput, sink: store_access.C
     try writeChecked(sink, &decoded.hash, decoded.window[0..count], written, length);
 }
 
-/// What a call is saved under as its label: a Bash call's `description` argument, and an MCP call's when it gave a valid one, else
-/// the tool's own name (the words an MCP call has always read as). Null for every other call: a built-in tool's words and an app
-/// call's lack of them are derived at read (`tool_line.of`), so the Store holds no sentence for them.
 noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.Io.File, arguments: OutputMetadataRecord) !?tool_record.Description {
     if (facts.tool) |*tool| if (tool.runner() == .mcp) {
         var fallback: tool_record.Description = .{ .len = 0 };
@@ -1928,7 +1917,6 @@ noinline fn callLabel(facts: *const tool_defs.CallFacts, io: std.Io, file: std.I
         var description: tool_record.Description = .{ .len = 0 };
         var decoded = std.Io.Writer.fixed(&description.bytes);
         try mcp_document.writeDecoded(&decoded, contents);
-        // The model's words are repaired as they are saved (one tidy line); a label with no words left names the tool.
         const words = saved_label.readWords(saved_label.max_bytes, decoded.buffered()) orelse return fallback;
         try description.set(words.slice());
         return description;

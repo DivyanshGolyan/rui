@@ -21,8 +21,6 @@ pub const Shard = struct {
     }
 };
 
-/// Caller owns the returned slice. Timings for the other root do not inform this
-/// root's median, so one table can serve both roots.
 pub fn ownedTimings(allocator: std.mem.Allocator, times: []const Timing, root: usize) ![]Timing {
     var count: usize = 0;
     for (times) |entry| if (@backingInt(owner(entry.name)) == root) {
@@ -40,17 +38,10 @@ pub fn ownedTimings(allocator: std.mem.Allocator, times: []const Timing, root: u
 const Weighted = struct { index: usize, name: []const u8, seconds: f64 };
 
 pub fn exclusive(name: []const u8) bool {
-    // These fixtures construct thousands of historical entries through public
-    // Store writes and MySQL replay. Four concurrent clients push a single
-    // fixture past the unchanged 300-second test deadline. Give both fixtures
-    // the existing exclusive window, before ordinary shard peers start.
     const isolated = [_][]const u8{
         "store.tests.model_admission.test.model admission work excludes accepted compaction base history, in rounds",
         "store.tests.model_admission.test.model admission work excludes usage-covered accepted tool and instruction history, in rounds",
-        // SESSION Handler reads include internal dictionary reads. Peer fixture
-        // DDL must not churn shared metadata caches during this exact comparison.
         "store.mysql_testing.test.store.mysql obligation reconciliation reads stay flat in completed Turn history",
-        // Changes innodb_flush_log_at_trx_commit for its own run, a server global; moved from mysql_testing.zig into the engine contract.
         "store.engine_contract.test.SH-2 a COMMIT whose answer was lost is saved once or not at all, and the caller is told which",
         "store.tests.session_list.test.SL-1: Session list rolls up eligible descendants beyond the page",
     };
@@ -69,24 +60,16 @@ pub fn exclusive(name: []const u8) bool {
 }
 
 fn fixedOwner(name: []const u8) bool {
-    // Session tests still mutate one fixed schema. Dialect/migration schemas
-    // and shadow PREPARE schemas have a namespace per process instead. The
-    // exclusive prelude also owns the contention-sensitive history fixtures and
-    // the exact physical Handler-read comparison.
-    // SH-104's MySQL rows use the session schema, moved here from mysql_session_tests.zig.
     const session_schema = "store.engine_contract.test.SH-104 every value a statement binds reads back equal";
     return exclusive(name) or std.mem.eql(u8, name, session_schema) or std.mem.startsWith(u8, name, "store.mysql_session_tests.");
 }
 
 fn stableShard(name: []const u8, count: usize) usize {
-    // FNV-1a is explicit so missing-test placement survives toolchain upgrades.
     var hash: u64 = 14695981039346656037;
     for (name) |byte| hash = (hash ^ byte) *% 1099511628211;
     return @intCast(hash % count);
 }
 
-/// Caller owns the returned slice. Removed measurements do not schedule tests;
-/// new tests keep hash placement and contribute the recorded median to loads.
 pub fn assign(allocator: std.mem.Allocator, names: []const []const u8, times: []const Timing, count: usize) ![]usize {
     if (count == 0) return error.InvalidUnitShard;
     const result = try allocator.alloc(usize, names.len);
@@ -118,8 +101,6 @@ pub fn assign(allocator: std.mem.Allocator, names: []const []const u8, times: []
         if (fixedOwner(name) or duration == null) {
             const shard = if (fixedOwner(name)) 0 else stableShard(name, count);
             result[index] = shard;
-            // Exclusive work delays every shard before the parallel phase;
-            // charge only ordinary work when balancing that phase.
             if (!exclusive(name)) loads[shard] += duration orelse median;
         } else {
             known[known_count] = .{ .index = index, .name = name, .seconds = duration.? };
@@ -219,7 +200,6 @@ test "history fixtures own a contention-free window for every shard count" {
         try std.testing.expectEqual(@as(usize, 0), placement[1]);
         for (placement) |index| try std.testing.expect(index < count);
         if (count == 4) {
-            // A shared prelude must not leave shard zero idle afterward.
             for (0..count) |shard| {
                 var ordinary: usize = 0;
                 for (placement[2..]) |index| if (index == shard) {
@@ -259,7 +239,6 @@ test "session handler comparison has exclusive ownership for every shard count" 
         defer std.testing.allocator.free(placement);
         try std.testing.expectEqual(@as(usize, 0), placement[0]);
         try std.testing.expectEqual(@as(usize, 0), placement[1]);
-        // Their shared-window cost must not displace ordinary work from zero.
         try std.testing.expectEqual(@as(usize, 0), placement[2]);
     }
 }
@@ -279,9 +258,6 @@ test "owned timings keep one root's entries and a missing test adds only its med
     defer allocator.free(store);
     try std.testing.expectEqual(@as(usize, 1), store.len);
 
-    // Eight recorded tests weigh 10 each, so the median is 10. The ninth is
-    // missing: it is hash-placed and charged that median, so LPT over the eight
-    // known tests must keep every shard within one median of the others.
     const names = [_][]const u8{ "k0", "k1", "k2", "k3", "k4", "k5", "k6", "k7", "missing" };
     var known: [8]Timing = undefined;
     for (&known, names[0..8]) |*entry, name| entry.* = .{ .name = name, .seconds = 10 };

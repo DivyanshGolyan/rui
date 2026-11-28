@@ -60,13 +60,10 @@ pub fn List(comptime Target: type) type {
             userdata: *anyopaque,
             moved: *const fn (*anyopaque, *vxfw.EventContext, Held) anyerror!void,
         };
-        /// `held` is a left drag, `released` the release that ends it. Presses stay `on_press` clicks, and a free
-        /// pointer anywhere on screen is the root's to report.
         pub const Held = struct { over: ?Target, phase: enum { held, released } };
         pub const Span = struct { row: i17, height: u16, target: ?Target, alternate_target: ?Target = null, regions: []const Region = &.{} };
         pub const Range = struct { first: u32 = 0, end: u32 = 0 };
         pub const Presence = struct { userdata: *anyopaque, changed: *const fn (*anyopaque, *vxfw.EventContext, bool) anyerror!void };
-        /// The top line and the lines shown by the draw after a wheel scroll.
         pub const Scroll = struct { top: u32, height: u32, pointer_row: i16 };
         pub const Edge = enum { above, below };
         pub const Counts = struct { above: u32, below: u32 };
@@ -77,12 +74,9 @@ pub fn List(comptime Target: type) type {
         selected: ?u32 = null,
         anchor: ?struct { index: u32, row: u16 } = null,
         on_presence: ?Presence = null,
-        /// A wheel event asked for a scroll report; `wheel_drawn` is set once a draw has applied it.
         wheel_due: bool = false,
         wheel_drawn: bool = false,
-        /// The pointer row of the last wheel event, reported with the scroll: the List takes the wheel before its holder sees it.
         wheel_row: i16 = 0,
-        /// Whether the last draw moved the list by a wheel scroll rather than a selection or a trim.
         wheel_applied: bool = false,
         edges: ?Edges = null,
         on_press: ?Press = null,
@@ -99,15 +93,12 @@ pub fn List(comptime Target: type) type {
         shown_at: []const Span = &.{},
         last_size: ?vxfw.Size = null,
         hover: Hover = .{},
-        /// The list row where the rows' surface starts: the above marker's height at the last draw.
         content_row: u16 = 0,
 
         pub fn widget(self: *Self) vxfw.Widget {
             return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
         }
 
-        /// The rows' surface below the above marker. The hit test hands it mouse rows from its own top, so it moves
-        /// them to the list's rows (where shown_at, hover and the wheel's pointer row are kept) before the list sees them.
         fn contentWidget(self: *Self) vxfw.Widget {
             return .{ .userdata = self, .eventHandler = contentEvent, .drawFn = draw };
         }
@@ -149,8 +140,6 @@ pub fn List(comptime Target: type) type {
                     return pointer.moved(pointer.userdata, ctx, .{ .over = over, .phase = held });
                 }
             }
-            // The wheel's shown rows are reported after the draw applies it (scrollReport), never from here:
-            // the content surface's own handler consumes the wheel, and the top moves only at the next draw.
             try self.list.handleEvent(ctx, input);
             if (mouse.button == .wheel_up or mouse.button == .wheel_down) {
                 self.wheel_due = true;
@@ -158,7 +147,6 @@ pub fn List(comptime Target: type) type {
             }
         }
 
-        /// The drawn row under a pointer inside the list's width, if any.
         fn spanAt(self: *const Self, mouse: vaxis.Mouse) ?Span {
             const size = self.last_size orelse return null;
             if (mouse.col < 0 or mouse.col >= size.width) return null;
@@ -166,13 +154,11 @@ pub fn List(comptime Target: type) type {
             return null;
         }
 
-        /// A column's target in a drawn row: the region under it, else the row's own target.
         fn targetIn(span: Span, col: i16) ?Target {
             for (span.regions) |region| if (col >= region.start and col < region.end) return region.target;
             return span.target;
         }
 
-        /// The shown rows after a wheel scroll, once a draw has applied it. Returns null until then, and once per scroll.
         pub fn scrollReport(self: *Self) ?Scroll {
             if (!self.wheel_drawn) return null;
             self.wheel_due = false;
@@ -352,7 +338,6 @@ pub fn List(comptime Target: type) type {
 
         fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
             const self: *Self = @ptrCast(@alignCast(raw));
-            // A wheel's pending lines are applied by this draw; the anchor then follows the new top, not the old one.
             self.wheel_applied = self.list.scroll.pending_lines != 0;
             defer if (self.wheel_due) {
                 self.wheel_drawn = true;
@@ -401,8 +386,6 @@ pub fn List(comptime Target: type) type {
             }
             if (self.anchor != null and !self.wheel_applied) {
                 const anchor = self.anchor.?;
-                // Keep the captured physical row, including marker rows and mixed heights.
-                // A boundary can make the exact offset impossible; choose the closest one.
                 var best = window;
                 var best_distance: u32 = std.math.maxInt(u32);
                 var candidate = window.first;
@@ -752,17 +735,14 @@ test "List reports a wheel scroll after the draw applies it, even when the conte
     const drawn = try list.widget().draw(ctx);
     try std.testing.expectEqual(@as(?TestList.Scroll, null), list.scrollReport());
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    // The App's hit test sends the wheel to the widget the content surface draws with, as it would on screen.
     try Testing.content(drawn).widget.handleEvent(&events, .{ .mouse = .{ .col = 0, .row = 1, .button = .wheel_down, .type = .press, .mods = .{} } });
     try std.testing.expect(events.consume_event);
-    // Nothing is reported before the draw that moves the top.
     try std.testing.expectEqual(@as(?TestList.Scroll, null), list.scrollReport());
     _ = try list.widget().draw(ctx);
     const report = list.scrollReport() orelse return error.TestExpectedEqual;
     try std.testing.expect(report.top > 0);
     try std.testing.expectEqual(list.list.scroll.top, report.top);
     try std.testing.expectEqual(list.shown.end -| list.shown.first, report.height);
-    // One report per scroll.
     try std.testing.expectEqual(@as(?TestList.Scroll, null), list.scrollReport());
 }
 
@@ -773,7 +753,6 @@ test "List wheel moves past an anchored top row, and the anchor then follows the
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 4);
     _ = try list.widget().draw(ctx);
-    // The shell anchors the top row it shows; a wheel scroll must still move the list past it, not snap back to it.
     list.anchor = .{ .index = list.list.scroll.top, .row = 0 };
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try Testing.content(try list.widget().draw(ctx)).widget.handleEvent(&events, .{ .mouse = .{ .col = 0, .row = 1, .button = .wheel_down, .type = .press, .mods = .{} } });
@@ -796,7 +775,6 @@ test "List under an above marker maps the rows surface's mouse rows to the rows 
     defer arena.deinit();
     const ctx = Testing.context(arena.allocator(), 5);
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    // Wheel down until the above marker shows: the rows surface then starts one row below the list's top.
     var drawn = try list.widget().draw(ctx);
     while (list.content_row == 0) {
         try Testing.content(drawn).widget.handleEvent(&events, .{ .mouse = .{ .col = 0, .row = 0, .button = .wheel_down, .type = .press, .mods = .{} } });
@@ -805,7 +783,6 @@ test "List under an above marker maps the rows surface's mouse rows to the rows 
     }
     const rows_surface = Testing.content(drawn);
     try std.testing.expect(rows_surface.widget.eventHandler != list.widget().eventHandler);
-    // The App hands the rows surface rows from its own top; each must reach the row drawn there on screen.
     for (0..rows_surface.size.height) |local| {
         const screen: i17 = @as(i17, @intCast(local)) + list.content_row;
         const span = for (list.shown_at) |span| {

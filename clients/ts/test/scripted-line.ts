@@ -4,13 +4,8 @@ import type { Link } from "../src/sessions.ts";
 
 type Exchange = Link["exchange"];
 
-/**
- * A client whose line is scripted: `changed` and `resync` play the Host's frames, and `lines` records each watched set the
- * client sent. Reads go through `exchange`, so a test decides what the feed holds.
- */
 export function scriptedLink(exchange: Exchange) {
 	const lines: string[][] = [];
-	// As the Host does: a watch set nudges each listed Session once, so the new watcher's first read comes from that nudge.
 	const line: LineControl = { watch: (sessions) => {
 		lines.push([...sessions]);
 		for (const session of sessions) follows.nudge(session);
@@ -26,10 +21,6 @@ export function scriptedLink(exchange: Exchange) {
 	};
 }
 
-/**
- * A Session's feed as the Host serves it: rows appended in order, pages of 16 from a cursor, and `not_modified` when the
- * request's token is the current one. `reads` counts every page request.
- */
 export function fakeFeed(sessions: readonly string[] = ["k7m2qx"]) {
 	const rows = new Map<string, { position: number; key: string }[]>(sessions.map((session) => [session, []]));
 	let reads = 0;
@@ -55,7 +46,6 @@ export function fakeFeed(sessions: readonly string[] = ["k7m2qx"]) {
 	};
 	return {
 		exchange,
-		/** Commits rows to `session`, in order; the test then plays the nudge. */
 		append(session: string, ...keys: string[]): void {
 			const feed = rows.get(session);
 			if (!feed) throw new Error(`unknown session ${session}`);
@@ -69,7 +59,6 @@ function json(value: unknown): Buffer {
 	return Buffer.from(JSON.stringify(value));
 }
 
-/** The next `count` entries' keys, pulled one at a time. A `stop` row carries its key. */
 export async function nextKeys(feed: AsyncIterator<unknown>, count: number): Promise<string[]> {
 	const keys: string[] = [];
 	for (let index = 0; index < count; index++) {
@@ -86,7 +75,6 @@ function keyOf(entry: unknown): string {
 	return value.key;
 }
 
-/** Lets pending promise continuations run, without a timer. */
 export async function settle(turns = 20): Promise<void> {
 	const { setImmediate: turn } = await import("node:timers/promises");
 	for (let index = 0; index < turns; index++) await turn();

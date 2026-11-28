@@ -1,4 +1,3 @@
-"""Provider error bodies in the corpus classify by their kind, and every refusal code the Responses codec names has a body or is listed as uncaptured."""
 import json
 import re
 import unittest
@@ -14,13 +13,11 @@ ENTRY = re.compile(r'\.file = "([^"]+)",\s*\.body = @embedFile\("testing/fixture
 PROVENANCE = re.compile(r'\.provenance = \.(\w+),\s*\.source = ')
 PROVENANCES = {'captured', 'captured_redacted', 'documented', 'reconstructed'}
 REFUSAL_ENUM = re.search(r'const RefusalCode = enum \{(.*?)\n\};', CODEC.read_text(), re.DOTALL)
-# Refusal codes with no corpus body yet. This list may only shrink: when a body lands for a code, delete the code here.
 UNCAPTURED = {
     'organization_spend_limit_exceeded', 'project_spend_limit_exceeded', 'subscription_sharing_usage_limit_exceeded',
     'subscription_sharing_usage_unavailable', 'credit_balance_exhausted', 'cyber_policy', 'bio_policy',
     'misalignment_policy_violation', 'invalid_prompt', 'model_not_found',
 }
-# Codes the Responses codec reads that are not RefusalCode members but still classify a body.
 EXTRA_CODES = {'context_length_exceeded'}
 
 

@@ -503,8 +503,6 @@ pub fn setLegacyNullEffortForTesting(storage: *Store, session: []const u8) !void
     try exec(storage, "UPDATE model_operation SET previous_effort_override=NULL WHERE session_ref=?1", .{session});
 }
 
-/// Names the connection of a settled revision, so a test can replay an Operation whose
-/// connection differs from the Session's current one (a Session moves only to a served connection of its own wire format).
 pub fn setRevisionProviderForTesting(storage: *Store, session: []const u8, revision: u64, provider: []const u8) !void {
     try exec(storage, "UPDATE session_revision SET provider=?3 WHERE session_ref=?1 AND revision=?2", .{ session, revision, provider });
 }
@@ -560,9 +558,6 @@ pub fn expectSqliteObligationProjection(comptime sql: [:0]const u8, comptime ddl
     }
 }
 
-/// Gives every Session that has no revision row its first revision, carrying the Session's
-/// provider and the codec the Session pins (the test fixtures use codex on openai-responses/1).
-/// The command key is a fixture text, so foreign keys are off for this insert only.
 pub fn fixtureRevisions(database: *sqlite.c.sqlite3) !void {
     const foreign_keys = try sqlite.pragmaInt(database, "PRAGMA foreign_keys");
     try sqlite.exec(database, "PRAGMA foreign_keys=OFF");
@@ -664,8 +659,6 @@ pub fn failReadsOf(storage: *Store, comptime table: []const u8) !void {
         "WHERE abs(-9223372036854775808) IS NOT NULL");
 }
 
-/// Test-only: while armed, a COMMIT on a SQLite Store fails (the commit hook refuses it), so an injected commit
-/// failure leaves the transaction rolled back.
 pub fn failCommits(storage: *Store, armed: bool) void {
     const hook: ?*const fn (?*anyopaque) callconv(.c) c_int = if (armed) refuseCommit else null;
     _ = sqlite.c.sqlite3_commit_hook(storage.sqliteDatabase(), hook, null);
@@ -675,7 +668,6 @@ fn refuseCommit(_: ?*anyopaque) callconv(.c) c_int {
     return 1;
 }
 
-/// Test-only: one table as `SELECT *` returns it on either engine. Each field is its bytes, null for SQL NULL.
 pub const TableRows = struct { names: []const []const u8, rows: []const []const ?[]const u8 };
 
 pub fn tableRows(storage: *Store, arena: std.mem.Allocator, table: []const u8) !TableRows {
@@ -703,7 +695,6 @@ fn sqliteTableRows(database: *sqlite.c.sqlite3, arena: std.mem.Allocator, table:
     return .{ .names = names, .rows = try rows.toOwnedSlice(arena) };
 }
 
-/// Integers are their decimal text, which is what MySQL's text protocol sends for them; text and blobs are their bytes.
 fn sqliteField(statement: *sqlite.c.sqlite3_stmt, column: c_int, arena: std.mem.Allocator) !?[]const u8 {
     return switch (sqlite.c.sqlite3_column_type(statement, column)) {
         sqlite.c.SQLITE_NULL => null,
@@ -722,19 +713,6 @@ fn sqliteField(statement: *sqlite.c.sqlite3_stmt, column: c_int, arena: std.mem.
     };
 }
 
-/// Test-only logical-row digest (design C10): every table of the SQLite schema, row by row, as one hash that does not
-/// depend on how a run numbered, timed or keyed its rows. What is normalised, and why:
-/// - session references become their creation order (`created_seq`) wherever they appear, and content is hashed as
-///   its stored bytes with those references replaced (`content.digest` becomes that hash);
-/// - the clock readings (`clock_columns`), `store_meta` selector and id, `model_catalog_source.fetched_at`, the
-///   random `action_value.handle` and the command input's digest (`core_command.input_digest`, which hashes text
-///   carrying the run's references) are masked, keeping only whether each is NULL;
-/// - `session_forward.forward_id` is masked only when `mask_forward_id` says so (the rerun leg, against a SQLite digest
-///   masked the same way): the identity a forward takes is burned when its insert writes no row, and a recovery reloads
-///   the counter from the table, so the run that reconnected numbers its surviving row differently (see `masked`);
-/// - MySQL's generated `*_lead` helper columns are dropped, and tables only MySQL has (`store_owner`,
-///   `content_chunk`) are outside the digest. A MySQL content's bytes come from its chunks, a SQLite content's from
-///   its payload, since ContentReader would refuse a parts-form content (its digest is not a hash of its bytes).
 pub fn logicalDigest(storage: *Store, mask_forward_id: bool) ![32]u8 {
     const schema = @import("schema.zig");
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -773,30 +751,9 @@ fn hashLength(hasher: *std.crypto.hash.sha2.Sha256, length: usize) void {
     hasher.update(&bytes);
 }
 
-/// Test-only reply digest (design C10): every reply a journey reads, in the order it reads them, as one hash that does
-/// not depend on how a run numbered, timed or keyed its rows, or on the random identity of the Store instance. `keep`
-/// records a reply where the journey receives it and returns it unchanged; a reply a call fills through an out-parameter
-/// is kept after that call. Its bytes are kept until `finish`, which canonicalises them as `logicalDigest` does, and
-/// masks what legitimately differs per run or per engine:
-/// - a session reference (a value of a session-id type: `Bounded(session_id.bytes)`, `Bounded(session_id.max_reference_bytes)`,
-///   or a `change_ring.Id`) is numbered by the order its value first appears (an entry point's own Store holds its
-///   Sessions, so this Store's rows cannot number them); a session reference inside text is its creation order;
-/// - a content's digest is the digest of its stored bytes with references replaced;
-/// - a commit counter (`generation` of `change_ring.Token`, `change_ring.SessionToken` and `Store.RetryDeadlineRead`) is
-///   not kept, on any leg: MySQL's count moves on entry points that save nothing (#1940), so it is not compared until
-///   #1940 is fixed. A catalog generation (`model_facts` Source and Fact) is data and is kept;
-/// - a clock reading is kept as whether it is set, as `clock_columns` masks it in the rows, and a Unix second in text is
-///   masked the same way;
-/// - a Store's selector (`HistoricalSettings.store`, its location), a session affinity (a hash over that selector) and an
-///   action's `sender_handle` (random per run) are kept as whether they are set, as logicalDigest masks their rows;
-/// - a forward's identity (`forward_id`, and the integer of a `forward` union) is kept on the plain legs and left out by
-///   `finish(storage, true)`, the rerun leg's comparison: that leg numbers it differently (see `masked`).
-/// A tag or error name is kept as written. Replies a shared helper consumes (for example `submitTestMessage`) are not kept.
 pub const ReplyDigest = struct {
     gpa: std.mem.Allocator,
-    /// Every byte kept, a forward's identity included.
     stream: std.ArrayList(u8) = .empty,
-    /// The same bytes with no forward identity: what `finish(storage, true)` digests.
     unforwarded: std.ArrayList(u8) = .empty,
     six: std.AutoHashMapUnmanaged([6]u8, u64) = .empty,
 
@@ -825,7 +782,6 @@ pub const ReplyDigest = struct {
                 std.mem.writeInt(u128, &bytes, @bitCast(@as(i128, value)), .little);
                 self.put(&bytes);
             },
-            // The integer, not the name: a non-exhaustive enum (rsql.Positive) has values without a name.
             .@"enum" => self.write(@as(@typeInfo(T).@"enum".tag_type, @backingInt(value))),
             .optional => if (value) |inner| {
                 self.put(&.{1});
@@ -854,15 +810,11 @@ pub const ReplyDigest = struct {
                     if (comptime isSessionText(T)) self.sessionText(value.slice()) else self.text(value.slice());
                     return;
                 }
-                // A struct's `count` names how many entries of its array are set; the rest is unset memory (Recovery.calls).
                 const counted = comptime countedArray(T);
                 const commit_counter = comptime isCommitCounter(T);
                 inline for (@typeInfo(T).@"struct".field_names) |field_name| {
                     const field_value = @field(value, field_name);
                     if (comptime commit_counter and std.mem.eql(u8, field_name, "generation")) continue;
-                    // A per-run or per-engine value, kept as whether it is set: a Store's selector (its location, masked as
-                    // logicalDigest masks the store_selector row), a session affinity (a hash of that selector and the
-                    // session reference), and an action's sender handle (random, as logicalDigest masks action_value.handle).
                     if (comptime maskedField(T, field_name)) {
                         self.put(&.{@intFromBool(field_value.len != 0)});
                         continue;
@@ -884,7 +836,6 @@ pub const ReplyDigest = struct {
                 } else if (T == change_ring.Id) self.sessionText(&value) else self.text(&value);
             },
             .pointer => |info| switch (info.size) {
-                // A pointer to the Store or to a request view is the run's handle, not a reply's content (a view holds allocators).
                 .one => if (info.child == store_core.Store) self.name("store") else if (info.child == historical_domain.RequestPage) self.name("view") else self.write(value.*),
                 .slice => if (info.child == u8) self.text(value) else {
                     self.length(value.len);
@@ -902,17 +853,14 @@ pub const ReplyDigest = struct {
         return false;
     }
 
-    /// The commit counter a token or a retry read carries: each engine's count of changed rows differs (#1940).
     fn isCommitCounter(comptime T: type) bool {
         return T == change_ring.Token or T == change_ring.SessionToken or T == store_core.Store.RetryDeadlineRead;
     }
 
-    /// The types a session reference is held in: numbered by first appearance, not by its length.
     fn isSessionText(comptime T: type) bool {
         return T == Bounded(session_id.bytes) or T == Bounded(session_id.max_reference_bytes);
     }
 
-    /// The array a struct's `count` sizes, when it has one: the first array field besides `count`.
     fn countedArray(comptime T: type) ?[]const u8 {
         if (!@hasField(T, "count")) return null;
         for (@typeInfo(T).@"struct".field_names) |field_name| {
@@ -937,7 +885,6 @@ pub const ReplyDigest = struct {
         };
     }
 
-    /// A session reference's text: a six-byte value is numbered by the order it first appears; any other length is kept.
     fn sessionText(self: *ReplyDigest, bytes: []const u8) void {
         self.length(bytes.len);
         if (bytes.len != session_id.bytes) return self.put(bytes);
@@ -953,7 +900,6 @@ pub const ReplyDigest = struct {
         self.put(bytes);
     }
 
-    /// A tag or an error name, kept as written (it is not a session reference, whatever its length).
     fn name(self: *ReplyDigest, bytes: []const u8) void {
         self.text(bytes);
     }
@@ -969,15 +915,12 @@ pub const ReplyDigest = struct {
         self.unforwarded.appendSlice(self.gpa, bytes) catch |err| @panic(@errorName(err));
     }
 
-    /// A forward's identity: kept in `stream` only, so `finish(storage, true)` leaves it out.
     fn writeForward(self: *ReplyDigest, value: anytype) void {
         var bytes: [16]u8 = undefined;
         std.mem.writeInt(u128, &bytes, @bitCast(@as(i128, value)), .little);
         self.stream.appendSlice(self.gpa, &bytes) catch |err| @panic(@errorName(err));
     }
 
-    /// The digest of every reply kept, canonicalised against the run's rows and its Store instance. `mask_forward` leaves
-    /// out each forward's identity: the rerun leg's comparison.
     pub fn finish(self: *const ReplyDigest, storage: *Store, mask_forward: bool) ![32]u8 {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
@@ -1012,7 +955,6 @@ pub const ReplyDigest = struct {
                 if (i + 32 <= bytes.len and std.mem.eql(u8, bytes[i..][0..32], &instance_hex)) {
                     try out.appendSlice(self.gpa, "instance");
                     i += 32;
-                    // A text token's commit counter follows the instance as ".N" (the read version).
                     if (i < bytes.len and bytes[i] == '.') {
                         i += 1;
                         while (i < bytes.len and std.ascii.isDigit(bytes[i])) i += 1;
@@ -1025,7 +967,6 @@ pub const ReplyDigest = struct {
                     i += 32;
                     continue;
                 };
-                // A reading of the clock in a text reply: a Unix second (ten digits from 1), as the rows mask a time.
                 if (std.ascii.isDigit(bytes[i]) and (i == 0 or !std.ascii.isDigit(bytes[i - 1]))) {
                     var end = i;
                     while (end < bytes.len and std.ascii.isDigit(bytes[end])) end += 1;
@@ -1073,8 +1014,6 @@ fn sessionOrdinals(storage: *Store, arena: std.mem.Allocator) !Ordinals {
     return ordinals;
 }
 
-/// Each content's stored bytes by content id. Read from the engine's own storage, not ContentReader: a parts-form
-/// content's digest is not a hash of its bytes, so ContentReader would refuse it and fence the Store.
 fn contentPayloads(storage: *Store, arena: std.mem.Allocator) !std.AutoHashMap(i64, []const u8) {
     var payloads: std.AutoHashMap(i64, []const u8) = .init(arena);
     if (storage.engine != .mysql) {
@@ -1134,14 +1073,12 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
     var out: std.ArrayList(u8) = .empty;
     const is_content = std.mem.eql(u8, table, "content");
     for (names, row) |name, field| {
-        // MySQL adds generated index helpers (`*_lead`) that SQLite does not have: not part of the logical rows.
         if (!contains(kept, name)) continue;
         if (is_content and std.mem.eql(u8, name, "payload")) continue;
         var value: ?[]const u8 = field;
         if (is_content and std.mem.eql(u8, name, "digest")) {
             value = try canonicalDigest(arena, content_digests, field);
         } else if (std.mem.eql(u8, name, "field_metadata")) {
-            // Three (length, digest) entries, each digest a content's: the digest as its canonical content's.
             const copy = try arena.dupe(u8, field orelse return error.CorruptStore);
             var at: usize = 0;
             while (at + 40 <= copy.len) : (at += 40) {
@@ -1162,7 +1099,6 @@ fn logicalRow(arena: std.mem.Allocator, ordinals: *const Ordinals, content_diges
     return out.toOwnedSlice(arena);
 }
 
-/// The column names of a rendered CREATE TABLE: the indented definitions that are not table constraints.
 fn sqliteColumns(comptime sql: []const u8) []const []const u8 {
     comptime {
         @setEvalBranchQuota(1_000_000);
@@ -1194,7 +1130,6 @@ fn appendLength(arena: std.mem.Allocator, out: *std.ArrayList(u8), length: usize
     try out.appendSlice(arena, &bytes);
 }
 
-/// Clock readings: each Store's run takes its own. Kept as NULL or not, so a missing time still differs.
 const clock_columns = [_][]const u8{
     "admitted_at", "attempt_at",       "background_at", "changed_at",  "created_at",  "decided_at",      "delivered_at",
     "fetched_at",  "outcome_at",       "published_at",  "recorded_at", "resolved_at", "retry_due_at_ms", "retry_scheduled_at",
@@ -1202,17 +1137,8 @@ const clock_columns = [_][]const u8{
 };
 
 fn masked(table: []const u8, name: []const u8, names: []const []const u8, row: []const ?[]const u8, mask_forward_id: bool) bool {
-    // A digest of the command's input, which carries the run's session references: a digest of text this digest
-    // cannot rebuild from the rows.
     if (std.mem.eql(u8, table, "core_command") and std.mem.eql(u8, name, "input_digest")) return true;
-    // Burned identity: `forward.queue` takes a forward_id before its INSERT ... SELECT, which writes no row when the
-    // session has no parent or the same forward is already queued (the second queue of a source, in the journey). The
-    // counter keeps that number, so later forwards number one higher than the rows show. A recovery reloads the counter
-    // from the table maximum and drops the burned number, so the rerun leg's surviving forward takes a lower number.
-    // In the journey no other identity diverges between the legs. Masked only where the caller says so (the rerun leg,
-    // compared with a SQLite digest masked the same way); every other column is still compared.
     if (mask_forward_id and std.mem.eql(u8, table, "session_forward") and std.mem.eql(u8, name, "forward_id")) return true;
-    // A random handle the Store draws for each published value (32 hex digits), so it differs per run by design.
     if (std.mem.eql(u8, table, "action_value") and std.mem.eql(u8, name, "handle")) return true;
     for (clock_columns) |clock| if (std.mem.eql(u8, name, clock)) return true;
     if (std.mem.eql(u8, table, "store_meta") and std.mem.eql(u8, name, "meta_value")) {
@@ -1222,8 +1148,6 @@ fn masked(table: []const u8, name: []const u8, names: []const []const u8, row: [
     return false;
 }
 
-/// Each content's raw digest mapped to the digest of its stored bytes with session references replaced: what a
-/// content's digest means in the logical rows, whatever the run's references were.
 const Digests = std.AutoHashMap([32]u8, [32]u8);
 
 fn contentDigests(storage: *Store, arena: std.mem.Allocator, ordinals: *const Ordinals, payloads: *const std.AutoHashMap(i64, []const u8)) !Digests {
@@ -1237,7 +1161,6 @@ fn contentDigests(storage: *Store, arena: std.mem.Allocator, ordinals: *const Or
         if (raw.len != 32) return error.CorruptStore;
         const id = try std.fmt.parseInt(i64, row[id_at] orelse return error.CorruptStore, 10);
         const length = try std.fmt.parseInt(usize, row[length_at] orelse return error.CorruptStore, 10);
-        // An empty content has no MySQL chunk; its bytes are empty all the same.
         const bytes = payloads.get(id) orelse if (length == 0) "" else return error.CorruptStore;
         if (bytes.len != length) return error.CorruptStore;
         const canonical = try canonicalText(arena, ordinals, bytes);
@@ -1354,7 +1277,6 @@ pub fn submitTestMessage(
     try std.testing.expect(storage.submitMessageWithModel(&command, null, .{}) == .accepted);
 }
 
-/// Submits a Message that binds `bound`, in order, as its skills.
 pub fn submitTestMessageWithSkills(
     storage: *Store,
     tmp: *std.testing.TmpDir,
@@ -1446,8 +1368,6 @@ pub fn settleTestActionParts(storage: *Store, tmp: *std.testing.TmpDir, binding:
     try std.testing.expectEqual(@import("domain/action.zig").ActionSettlement.Outcome.effect, reply);
 }
 
-/// The Conversation rows (what the person and model said, and each Tool Result) newest first, read through Activity:
-/// `end` fixes the page's last position, and `before_position` and `before_ordinal` continue below a row a page ended on.
 pub const ConversationRows = struct {
     session: Bounded(session_id.max_reference_bytes) = .{},
     end: u64 = 0,
@@ -1490,8 +1410,6 @@ pub fn answerTestTurn(
     try settleAnswerTestTurn(storage, tmp, binding, name, parts);
 }
 
-/// Settles a final answer for the admitted attempt `binding` without admitting a Message first. A Message a person
-/// admits after an approval declines it, so a fixture that keeps the approval open settles the answer through here.
 pub fn settleAnswerTestTurn(
     storage: *Store,
     tmp: *std.testing.TmpDir,

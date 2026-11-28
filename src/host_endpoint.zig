@@ -18,23 +18,15 @@ const host_settings = @import("host_settings.zig");
 
 pub const socket_name = host_settings.socket_name;
 
-/// The lock file of the previous release. One release only: `lockVerified`
-/// refuses a D it holds, and `dissolve` removes the file once it is free.
 const legacy_lock_name = "rui.lock";
 
 /// Bounded so `D/rui.sock` fits Darwin's 104-byte `sun_path`.
 pub const Path = host_settings.OsBytes(host_settings.max_runtime_dir_bytes);
 
-/// Where D comes from. A derived D, a 32-lowercase-hex child of the per-user
-/// runtime directory, is Rui's: it is censused, swept and removed once empty.
-/// Any other (a configured `interface.dir`) belongs to the user, and only
-/// Rui's files in it are ever removed.
 pub const Interface = union(enum) {
     derived: Path,
     configured: Path,
 
-    /// The one classification, shared with `census`: the shape of the path
-    /// decides, so a Host and a census never disagree about who owns D.
     pub fn init(directory: []const u8) !Interface {
         var buffer: [runtime_directory.max_runtime_directory_bytes]u8 = undefined;
         return within(try runtime_directory.runtimeDirectory(&buffer), directory);
@@ -63,14 +55,9 @@ fn derivedName(name: []const u8) bool {
     return true;
 }
 
-/// Proof, held in this process, that this open file description holds an
-/// exclusive flock on D and D's path names that inode now. Only `lockVerified`
-/// makes one. The lock is the descriptor: closing it unlocks, as SIGKILL does.
 const Held = struct {
     dir: std.Io.Dir,
 
-    /// Unlinks `D/rui.sock` when it is a Unix socket. Anything else at that
-    /// name is not Rui's and stays.
     fn clearSocket(self: *const Held, io: std.Io) !void {
         const stat = self.dir.statFile(io, socket_name, .{ .follow_symlinks = false }) catch |err| switch (err) {
             error.FileNotFound => return,
@@ -83,16 +70,8 @@ const Held = struct {
         };
     }
 
-    /// The one teardown, under D's lock so no census or claim interleaves: the
-    /// socket, then a free legacy lock file, then a derived D if it is empty
-    /// (MySQL scratch, diagnostics and `host.stopped` stay). A previous-release
-    /// Host that holds `rui.lock` makes this `.busy`, with nothing removed. A
-    /// crash or failure at any step leaves a free D, which the next census or
-    /// claim proves and finishes. Always releases the lock.
     fn dissolve(self: *Held, io: std.Io, interface: *const Interface) !Teardown {
         defer self.release(io);
-        // Held through the socket unlink and the rmdir below: a legacy Host that
-        // starts now cannot take the lock, so its socket is not removed under it.
         const legacy = takeLegacyLock(self.dir.handle) catch |err| switch (err) {
             error.LegacyLockHeld => return .busy,
             else => return err,
@@ -105,8 +84,6 @@ const Held = struct {
             error.FileNotFound => {},
             else => return err,
         };
-        // A Host that lost D (EndpointLost) holds an inode the path no longer names. The path may now
-        // name another Host's freshly claimed D, so only the held inode's own name is ever removed.
         if (interface.* == .derived and namesDirectory(io, interface.path(), self.dir.handle)) std.Io.Dir.cwd().deleteDir(io, interface.path()) catch |err| switch (err) {
             error.FileNotFound, error.DirNotEmpty => {},
             else => return err,
@@ -124,19 +101,11 @@ const Teardown = enum { done, busy };
 
 const LockResult = union(enum) {
     held: Held,
-    /// Another open file description holds D, a previous-release Host holds
-    /// its `rui.lock`, or D was replaced while this call took its lock.
     busy,
-    /// D does not exist.
     absent,
-    /// D is not a private directory of this user, or it is a node Rui does
-    /// not expect at D's path.
     unusable: anyerror,
 };
 
-/// Test seam: the steps of `claim`, `lockVerified` and `occupancyOnce` call
-/// `pauseAt`, so a test can change the world exactly there. The hook exists
-/// only in test builds and is a no-op until a test sets it.
 const Stage = enum { created, opened, checked };
 fn noPauseHook(_: Stage) void {}
 var pause_hook: if (builtin.is_test) *const fn (Stage) void else void = if (builtin.is_test) noPauseHook else {};
@@ -144,7 +113,6 @@ inline fn pauseAt(stage: Stage) void {
     if (builtin.is_test) pause_hook(stage);
 }
 
-/// The single decision point for endpoint ownership.
 fn lockVerified(io: std.Io, directory: []const u8) LockResult {
     const dir = openDirectory(directory) catch |err| return switch (err) {
         error.FileNotFound => .absent,
@@ -171,7 +139,6 @@ fn lockVerified(io: std.Io, directory: []const u8) LockResult {
     return .{ .held = .{ .dir = dir } };
 }
 
-/// Opens D itself. A symlink at D's own name is refused rather than followed.
 fn openDirectory(directory: []const u8) !std.Io.Dir {
     const fd = try std.posix.openat(std.Io.Dir.cwd().handle, directory, .{
         .ACCMODE = .RDONLY,
@@ -189,7 +156,6 @@ fn privateDirectory(fd: std.posix.fd_t) !void {
     if (stat.st_mode & 0o077 != 0) return error.InsecureDirectoryPermissions;
 }
 
-/// Whether D's path still names the inode `fd` holds.
 fn namesDirectory(io: std.Io, directory: []const u8, fd: std.posix.fd_t) bool {
     var held: c.struct_stat = undefined;
     if (c.fstat(fd, &held) != 0) return false;
@@ -201,12 +167,6 @@ fn namesDirectory(io: std.Io, directory: []const u8, fd: std.posix.fd_t) bool {
 
 const Legacy = enum { absent, free, held, unusable };
 
-/// One release only (#2128): a previous-release Host locks `D/rui.lock`, not
-/// D. A new Host must not claim, census or remove that Host's live socket, so
-/// a held legacy lock makes D busy. `dissolve` takes the same lock before it
-/// removes anything. A lock created after that check can still race: a
-/// previous-release Host that starts during a census is not excluded until
-/// its file exists. Remove this with `takeLegacyLock` and `legacyState`.
 fn legacyState(dir: std.posix.fd_t) Legacy {
     const fd = std.posix.openat(dir, legacy_lock_name, .{
         .ACCMODE = .RDONLY,
@@ -225,9 +185,6 @@ fn legacyState(dir: std.posix.fd_t) Legacy {
     };
 }
 
-/// One release only (#2128): the previous release's lock, taken exclusively
-/// by the caller, or `null` when the file is absent. `error.LegacyLockHeld`
-/// when a previous-release Host holds it.
 fn takeLegacyLock(dir: std.posix.fd_t) !?std.posix.fd_t {
     const fd = std.posix.openat(dir, legacy_lock_name, .{
         .ACCMODE = .RDONLY,
@@ -246,7 +203,6 @@ fn takeLegacyLock(dir: std.posix.fd_t) !?std.posix.fd_t {
     }
 }
 
-/// A Host's endpoint, from `claim` until `retire`.
 pub const Endpoint = struct {
     io: std.Io,
     interface: Interface,
@@ -256,10 +212,6 @@ pub const Endpoint = struct {
         return std.fmt.bufPrint(buffer, "{s}/{s}", .{ self.interface.path(), socket_name });
     }
 
-    /// Clears a socket a dead Host left at `D/rui.sock`, binds, listens and
-    /// sets mode 0600. Fails with `error.EndpointLost`, before touching
-    /// anything, when D was removed after `claim` (a stalled Host whose empty
-    /// D a cleaner took): binding would land in whatever now sits at that path.
     pub fn listen(self: *Endpoint, options: std.Io.net.UnixAddress.ListenOptions) !std.Io.net.Server {
         const held = &self.held.?;
         if (!namesDirectory(self.io, self.interface.path(), held.dir.handle)) return error.EndpointLost;
@@ -274,14 +226,10 @@ pub const Endpoint = struct {
         return server;
     }
 
-    /// A stopping Host closed its listener: unlink the socket and keep the
-    /// lock, which still tells status readers a Host owns D until it exits.
     pub fn unbind(self: *Endpoint) !void {
         if (self.held) |*held| try held.clearSocket(self.io);
     }
 
-    /// Idempotent; every exit path calls it. A failed unlink is left for the
-    /// next census or claim, which can prove it dead.
     pub fn retire(self: *Endpoint) !void {
         var held = self.held orelse return;
         self.held = null;
@@ -289,17 +237,8 @@ pub const Endpoint = struct {
     }
 };
 
-/// The window a Host start waits for an inspect (a census look), which holds
-/// the lock for microseconds, before it reports the directory in use.
 const claim_wait_ns = 100 * std.time.ns_per_ms;
 
-/// Host start: creates D (0700), holds its lock and sets D's times to now, once,
-/// through the held descriptor. Between this claim and `listen` D is empty, so
-/// only a cleaner that ignores locks, after D stalls for its whole age, can
-/// remove it; `listen` then refuses a removed D. After the bind, D is protected
-/// because it is non-empty and locked, and the bind and unbind refresh its
-/// mtime. Does not touch `rui.sock`; that waits for `listen`, after the caller
-/// owns its Store.
 pub fn claim(io: std.Io, interface: Interface) error{ RuntimeDirectoryInUse, RuntimeDirectoryUnusable }!Endpoint {
     const until = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + claim_wait_ns;
     while (true) {
@@ -315,7 +254,6 @@ pub fn claim(io: std.Io, interface: Interface) error{ RuntimeDirectoryInUse, Run
                 return .{ .io = io, .interface = interface, .held = held };
             },
             .unusable => return error.RuntimeDirectoryUnusable,
-            // `absent`: a census removed the empty D between our mkdir and open.
             .busy, .absent => {
                 if (std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds >= until) return error.RuntimeDirectoryInUse;
                 std.Io.sleep(io, .fromNanoseconds(std.time.ns_per_ms), .awake) catch return error.RuntimeDirectoryInUse;
@@ -340,21 +278,13 @@ fn createDirectory(io: std.Io, interface: *const Interface) !void {
     };
 }
 
-/// What one look at an interface directory found.
 pub const Sighting = enum {
-    /// This call proved the endpoint dead and removed it.
     reclaimed,
-    /// D was already gone.
     vanished,
-    /// Someone holds D's lock: a live or starting Host. Probe its socket.
     busy,
-    /// D is not a private directory of this user, or a node Rui did not make
-    /// is at `D/rui.sock` (a regular file or a symlink), or a dissolve failed.
-    /// Rui never leaves this state, and never removes it.
     unprovable,
 };
 
-/// Takes D's lock without creating D; a free D is dissolved. Never blocks.
 pub fn inspect(io: std.Io, interface: *const Interface) Sighting {
     switch (lockVerified(io, interface.path())) {
         .held => |value| {
@@ -370,14 +300,8 @@ pub fn inspect(io: std.Io, interface: *const Interface) Sighting {
     }
 }
 
-/// Whether some Host holds D, read without removing anything: the MySQL Store's
-/// observation, which asks this owner instead of reading the lock itself. A
-/// shared flock on D is taken and dropped, and a previous-release holder of
-/// `rui.lock` counts as held.
 pub const Occupancy = enum { held, free, absent, unusable };
 
-/// Looks again when a stopping Host removed or replaced D between the open
-/// and the name check, a race that is normal and not an access failure.
 const occupancy_attempts = 4;
 
 pub fn occupancy(io: std.Io, directory: []const u8) Occupancy {
@@ -387,7 +311,6 @@ pub fn occupancy(io: std.Io, directory: []const u8) Occupancy {
     return .unusable;
 }
 
-/// One look; null when D's path stopped naming the locked inode.
 fn occupancyOnce(io: std.Io, directory: []const u8) ?Occupancy {
     const dir = openDirectory(directory) catch |err| return switch (err) {
         error.FileNotFound => .absent,
@@ -401,7 +324,6 @@ fn occupancyOnce(io: std.Io, directory: []const u8) ?Occupancy {
         .AGAIN => return .held,
         else => return .unusable,
     }
-    // As in lockVerified: a lock on a D replaced since the open says nothing about D's path.
     if (!namesDirectory(io, directory, dir.handle)) return null;
     return switch (legacyState(dir.handle)) {
         .absent, .free => .free,
@@ -410,17 +332,11 @@ fn occupancyOnce(io: std.Io, directory: []const u8) ?Occupancy {
     };
 }
 
-/// The upgrade census: inspects every derived D of this user, removing the
-/// dead ones, and returns the socket paths of the rest (sorted, owned by the
-/// caller). Flat sockets of older releases are not endpoints and stay; the
-/// process census finds a live Host there.
 pub fn census(allocator: std.mem.Allocator, io: std.Io) ![][]u8 {
     var buffer: [runtime_directory.max_runtime_directory_bytes]u8 = undefined;
     return censusIn(allocator, io, try runtime_directory.runtimeDirectory(&buffer), null);
 }
 
-/// Host start, best effort: the census without its report, skipping this
-/// Host's own D, so killed Hosts' endpoints do not pile up between upgrades.
 pub noinline fn sweepNeighbors(allocator: std.mem.Allocator, own: *const Endpoint) void {
     var buffer: [runtime_directory.max_runtime_directory_bytes]u8 = undefined;
     const runtime = runtime_directory.runtimeDirectory(&buffer) catch return;
@@ -454,15 +370,12 @@ fn censusIn(allocator: std.mem.Allocator, io: std.Io, runtime: []const u8, skip:
         if (skip != null and std.mem.eql(u8, skip.?, interface.path())) continue;
         switch (inspect(io, &interface)) {
             .reclaimed, .vanished => continue,
-            // A Host before its bind has no socket yet; the process census finds it.
             .busy => if (!socketPresent(io, &interface)) continue,
             .unprovable => {},
         }
         try found.ensureUnusedCapacity(allocator, 1);
         found.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s}/{s}", .{ interface.path(), socket_name }));
     }
-    // Paths are distinct (each names a different directory entry), so an
-    // unstable sort gives the same order; pdq needs no stack cache.
     std.mem.sortUnstable([]u8, found.items, {}, struct {
         fn less(_: void, a: []u8, b: []u8) bool {
             return std.mem.lessThan(u8, a, b);
@@ -478,14 +391,9 @@ fn socketPresent(io: std.Io, interface: *const Interface) bool {
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 const socket_fixture = @import("socket_fixture.zig");
 const testing = std.testing;
 
-/// What is left in one D, read independently of this module.
 const Left = struct {
     directory: bool = true,
     legacy: bool = false,
@@ -506,12 +414,10 @@ fn leftIn(io: std.Io, directory: []const u8) !Left {
     return left;
 }
 
-/// Who holds D's lock. A `null` lock in a row means D is absent.
 const LockState = enum { free, held_elsewhere };
 const LegacyFile = enum { absent, free, held_elsewhere };
 const SocketState = enum { absent, socket, regular, symlink };
 
-/// The open descriptors a test keeps: a holder keeps its lock until released.
 const Holders = struct {
     dir: ?std.Io.Dir = null,
     legacy: ?std.Io.File = null,
@@ -526,10 +432,7 @@ fn expectFlock(fd: std.posix.fd_t) !void {
     try testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(std.posix.system.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB)));
 }
 
-/// Builds one present D in a row's state. A free lock is no holder; a held
-/// one is a descriptor that holds the flock, which the caller releases.
 fn arrange(io: std.Io, directory: []const u8, lock: LockState, legacy: LegacyFile, socket: SocketState, extra: bool) !Holders {
-    // A flock needs a real descriptor: the directory is reopened the way a Host opens it.
     (try std.Io.Dir.cwd().createDirPathOpen(io, directory, .{ .permissions = .fromMode(0o700) })).close(io);
     var holders: Holders = .{ .dir = try openDirectory(directory) };
     errdefer holders.release(io);
@@ -545,7 +448,6 @@ fn arrange(io: std.Io, directory: []const u8, lock: LockState, legacy: LegacyFil
         .socket => {
             var buffer: [std.Io.net.UnixAddress.max_len]u8 = undefined;
             const address = try std.Io.net.UnixAddress.init(try std.fmt.bufPrint(&buffer, "{s}/{s}", .{ directory, socket_name }));
-            // A closed listener leaves its node, as a killed Host's does.
             var listener = try address.listen(io, .{});
             listener.deinit(io);
         },
@@ -566,15 +468,12 @@ fn acceptsConnection(io: std.Io, path: []const u8) bool {
 const Actor = enum { census, host };
 
 const OwnershipRow = struct {
-    /// null: D is absent.
     lock: ?LockState,
     legacy: LegacyFile = .absent,
     socket: SocketState = .absent,
     extra: bool = false,
-    /// What a census look reports, and what it leaves.
     sighting: Sighting,
     after: Left,
-    /// What `claim` then `listen` does from this state.
     serves: enum { yes, in_use, unexpected_socket },
 };
 
@@ -585,7 +484,6 @@ fn ownershipRow(io: std.Io, derived: *const Interface, row: OwnershipRow, actor:
     if (actor == .census) {
         try testing.expectEqual(row.sighting, inspect(io, derived));
         try testing.expectEqual(row.after, try leftIn(io, directory));
-        // The next look finds what the first left: removal is final.
         const again = inspect(io, derived);
         try testing.expect(again == row.sighting or (row.sighting == .reclaimed and again == .vanished));
         return;
@@ -608,7 +506,6 @@ fn ownershipRow(io: std.Io, derived: *const Interface, row: OwnershipRow, actor:
     var socket_buffer: [std.Io.net.UnixAddress.max_len]u8 = undefined;
     const socket = try endpoint.socketPath(&socket_buffer);
     try testing.expect(acceptsConnection(io, socket));
-    // Liveness: no look while the holder lives removes its socket.
     try testing.expectEqual(Sighting.busy, inspect(io, derived));
     try testing.expect(acceptsConnection(io, socket));
     listener.deinit(io);
@@ -635,9 +532,6 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
     }
     try testing.expect(try Interface.within(root, root) == .configured);
 
-    // Ownership table. Expected outcomes are the contract's, written out per
-    // row: only the holder of D's lock lets anything be removed, and only a
-    // Unix socket, a free legacy lock file and an empty derived D go.
     const rows = [_]OwnershipRow{
         .{ .lock = null, .sighting = .vanished, .after = .{ .directory = false }, .serves = .yes },
         .{ .lock = .free, .sighting = .reclaimed, .after = .{ .directory = false }, .serves = .yes },
@@ -659,12 +553,6 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
         try std.Io.Dir.cwd().deleteTree(io, directory);
     };
 
-    // Interleavings: one actor's step meets an interference at a point in that
-    // step, and the outcome is the contract's. A row's `step` is a hook point
-    // inside claim, lockVerified or occupancy, or `claimed`, the moment after
-    // claim returns, before listen or retire. Rows whose interference is a
-    // held legacy rui.lock before the look are covered by the ownership table
-    // for claim and inspect; occupancy has its own row.
     const Caller = enum { claim, listen, inspect, occupancy, retire };
     const Step = enum { created, opened, checked, claimed };
     const Meddle = enum { none, replace, replace_every, remove, legacy_lock };
@@ -677,21 +565,13 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
         outcome: Outcome,
     };
     const interleavings = [_]Row{
-        // A D replaced after the open: the lock proves nothing, and the next look reclaims the new D.
         .{ .caller = .inspect, .step = .opened, .meddle = .replace, .outcome = .busy_then_reclaimed },
-        // A stopping Host removes D after occupancy's open: looks again, and finds it absent.
         .{ .caller = .occupancy, .step = .opened, .meddle = .remove, .outcome = .absent },
-        // D replaced every time it is opened: occupancy gives up as unusable.
         .{ .caller = .occupancy, .step = .opened, .meddle = .replace_every, .outcome = .unusable },
-        // A census removes the empty D between claim's mkdir and open: claim retries and holds it.
         .{ .caller = .claim, .step = .created, .meddle = .remove, .outcome = .claim_holds },
-        // D removed after claim, before listen: listen refuses to bind into it.
         .{ .caller = .listen, .step = .claimed, .meddle = .remove, .outcome = .listen_lost },
-        // A Host that lost D retires; the replacement claim at the path is left alone.
         .{ .caller = .retire, .step = .claimed, .meddle = .replace, .outcome = .replacement_survives },
-        // A previous-release Host locks rui.lock after the check: the teardown keeps its socket.
         .{ .caller = .inspect, .step = .checked, .meddle = .legacy_lock, .socket = .socket, .outcome = .busy_keeps_files },
-        // A previous-release Host locks rui.lock during occupancy's look: the look reports held.
         .{ .caller = .occupancy, .step = .opened, .meddle = .legacy_lock, .outcome = .held },
     };
     const Script = struct {
@@ -765,7 +645,6 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
                 .inspect => {
                     try testing.expectEqual(Sighting.busy, inspect(io, &derived));
                     if (row.outcome == .busy_then_reclaimed) {
-                        // The new D is free and empty; the look that follows reclaims it.
                         try testing.expectEqual(Sighting.reclaimed, inspect(io, &derived));
                         try testing.expectEqual(Left{ .directory = false }, try leftIn(io, directory));
                     } else {
@@ -786,8 +665,6 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
         try std.Io.Dir.cwd().deleteTree(io, directory);
     }
 
-    // Crash points: a Host killed after each step of its life leaves a state
-    // the next look proves dead and removes, and the next claim serves from.
     const Crash = enum { created, claimed, bound, socket_unlinked };
     for (std.enums.values(Crash)) |crash| {
         errdefer std.debug.print("endpoint crash point: {s}\n", .{@tagName(crash)});
@@ -800,7 +677,6 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
                         var listener = try endpoint.listen(.{});
                         listener.deinit(io);
                     }
-                    // SIGKILL: the kernel closes every descriptor, nothing else.
                     endpoint.held.?.release(io);
                 },
             }
@@ -817,7 +693,6 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
         }
     }
 
-    // A second claim of a held D is in use; a configured D keeps the directory.
     {
         var first = try claim(io, derived);
         try testing.expectError(error.RuntimeDirectoryInUse, claim(io, derived));
@@ -833,9 +708,6 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
         try testing.expectEqual(Left{}, try leftIn(io, configured.path()));
     }
 
-    // The census: dead endpoints go and are not reported; a live one, and a
-    // socket nobody can prove dead, are reported and left; a Host before its
-    // bind is left to the process census; other names are never touched.
     {
         const names = [_][]const u8{ "00000000000000000000000000000001", "00000000000000000000000000000002", "00000000000000000000000000000003", "00000000000000000000000000000004" };
         var paths: [names.len][Path.max_bytes]u8 = undefined;
@@ -862,7 +734,6 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
         try testing.expectEqual(Left{}, try leftIn(io, interfaces[3].path()));
         _ = try runtime.dir.statFile(io, "not-an-endpoint", .{});
         _ = try runtime.dir.statFile(io, "0123456789abcdef0123456789abcdef.sock", .{});
-        // A sweep from the starting Host leaves itself and every live endpoint alone.
         starting.held.?.release(io);
         const swept = try censusIn(testing.allocator, io, root, interfaces[3].path());
         defer freeSockets(testing.allocator, swept);
@@ -874,10 +745,6 @@ test "SH-11 only the holder of an interface directory's lock removes its endpoin
     }
 }
 
-/// The cleaners' published rules as pure predicates over one node (evidence.md
-/// has the sources). A node is removed only when its timestamps are older than
-/// the cleaner's age, so a node the Host refreshed is kept by its times, and a
-/// node it holds is kept by its lock, where the cleaner honours one.
 const Cleaner = enum {
     /// Apple 110.clean-tmps (crontabs-54) and tmp_cleaner (macOS 14+, reported):
     /// `-type f` with every timestamp old, and `-type d -empty` with mtime old.
@@ -901,16 +768,11 @@ const Cleaner = enum {
     }
 };
 
-/// One node as a cleaner's rule reads it.
 const Node = struct {
     kind: enum { directory, socket, regular },
-    /// A directory with no entries left (a cleaner removes it only then).
     empty: bool = false,
-    /// A socket that accepts connections (E11: a live socket is spared).
     live: bool = false,
-    /// Someone holds LOCK_EX on it.
     locked: bool = false,
-    /// Its timestamps are older than the cleaner's age.
     old: bool = false,
 };
 
@@ -933,7 +795,6 @@ fn oldAt(cleaner: Cleaner, timestamp: std.Io.Timestamp, now: i96) bool {
     return timestamp.nanoseconds < now - cleaner.ageNs();
 }
 
-/// Whether someone else holds LOCK_EX on the open node `fd`. A probe, as a lock-honouring cleaner takes it.
 fn lockHeldElsewhere(fd: std.posix.fd_t) !bool {
     return switch (std.posix.errno(std.posix.system.flock(fd, std.posix.LOCK.EX | std.posix.LOCK.NB))) {
         .SUCCESS => false,
@@ -942,16 +803,12 @@ fn lockHeldElsewhere(fd: std.posix.fd_t) !bool {
     };
 }
 
-/// Whether someone else holds LOCK_EX on D. The directory is opened the way a lock-honouring cleaner opens it.
 fn directoryLocked(io: std.Io, directory: []const u8) !bool {
     const dir = try openDirectory(directory);
     defer dir.close(io);
     return lockHeldElsewhere(dir.handle);
 }
 
-/// Applies one cleaner's pass to the entries of D, removing what its rule
-/// removes, then to D itself. Ages come from the real timestamps, and locks
-/// from real probes. Returns whether D went.
 fn applyCleaner(io: std.Io, cleaner: Cleaner, directory: []const u8) !bool {
     const now = std.Io.Clock.real.now(io).nanoseconds;
     const dir = std.Io.Dir.cwd().openDir(io, directory, .{ .iterate = true }) catch |err| switch (err) {
@@ -975,7 +832,6 @@ fn applyCleaner(io: std.Io, cleaner: Cleaner, directory: []const u8) !bool {
         };
         if (cleanerRemoves(cleaner, node)) try dir.deleteFile(io, entry.name) else remaining += 1;
     }
-    // D is read after its entries went, so an unlink's mtime bump keeps an emptied D young for this pass.
     const node: Node = .{
         .kind = .directory,
         .empty = remaining == 0,
@@ -994,8 +850,6 @@ fn backdate(fd: std.posix.fd_t) !void {
     if (c.futimens(fd, &epoch) != 0) return error.BackdateFailed;
 }
 
-/// Sets the node at `path` to the epoch without following a symlink, so the
-/// cleaner model's age rule reaches a socket the way a real cleaner does.
 fn backdatePath(path: []const u8) !void {
     var buffer: [std.Io.net.UnixAddress.max_len + 1]u8 = undefined;
     if (path.len >= buffer.len) return error.BackdateFailed;
@@ -1014,9 +868,6 @@ test "SH-121 no OS temp cleaner's rules remove a node of a live endpoint" {
     const directory = try std.fmt.bufPrint(&directory_buffer, "{s}/{s}", .{ root, "0123456789abcdef0123456789abcdef" });
     const derived = try Interface.within(root, directory);
 
-    // claimed_over_old: an empty D from days ago, which the claim refreshes.
-    // old_legacy_lock: the pre-#2128 endpoint, an old D holding an old regular
-    // rui.lock that a previous-release Host locks.
     const Phase = enum { claimed, claimed_over_old, claimed_stalled, bound, unbound, old_legacy_lock };
     for (std.enums.values(Phase)) |phase| for (std.enums.values(Cleaner)) |cleaner| {
         errdefer std.debug.print("endpoint cleaner row: phase={s} cleaner={s}\n", .{ @tagName(phase), @tagName(cleaner) });
@@ -1028,7 +879,6 @@ test "SH-121 no OS temp cleaner's rules remove a node of a live endpoint" {
                 try backdate(holders.dir.?.handle);
                 _ = try applyCleaner(io, cleaner, directory);
             }
-            // Only v254 and later, which skip a locked regular file, keep it (E10).
             try testing.expectEqual(cleaner == .tmpfiles_254, (try leftIn(io, directory)).legacy);
             try std.Io.Dir.cwd().deleteTree(io, directory);
             continue;
@@ -1055,18 +905,13 @@ test "SH-121 no OS temp cleaner's rules remove a node of a live endpoint" {
                 try endpoint.unbind();
             },
         }
-        // Aged D: a stalled claim (its times are as old as the claim's), and a
-        // bound D whose socket keeps it non-empty and locked. A fresh claim, and
-        // an unbind, leave D's own refresh in place.
         if (phase == .claimed_stalled or phase == .bound) try backdate(endpoint.held.?.dir.handle);
-        // A bound D's socket is old too: only its live probe spares it.
         if (phase == .bound) {
             var socket_path_buffer: [std.Io.net.UnixAddress.max_len]u8 = undefined;
             try backdatePath(try std.fmt.bufPrint(&socket_path_buffer, "{s}/{s}", .{ directory, socket_name }));
         }
         const removed = try applyCleaner(io, cleaner, directory);
         if (removed) {
-            // Only a stalled claim under a cleaner that ignores locks loses D.
             try testing.expectEqual(Phase.claimed_stalled, phase);
             try testing.expect(cleaner == .darwin_find or cleaner == .tmpfiles_pre242);
             try testing.expectError(error.EndpointLost, endpoint.listen(.{}));

@@ -34,13 +34,9 @@ BACKGROUND = HERE / "background_delivery" / "BackgroundDelivery.tla"
 DELIVERY = ("DeliveredAtMostOnce", "ResolvedOnce", "CreditsHeld")
 SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "OnlyLatestOwnerWrites")
 
-# (name, spec, config, invariants that hold, known findings)
 CHECKS = (
     ("mysql ownership, exact lock", OWNERSHIP, "ExactLock.cfg",
      SAFETY + ("NotSavedMeansNotSaved", "RerunOnlyUnsaved"), ()),
-    # The contract says GET_LOCK only refuses early; the epoch fence owns
-    # the Store. Safety holds without the lock. Reclaim's "nothing landed"
-    # does not: it reads commit_seq as final once it holds the lock.
     ("mysql ownership, advisory lock", OWNERSHIP, "AdvisoryLock.cfg",
      SAFETY, ("RerunOnlyUnsaved",)),
     ("background delivery, #1550", BACKGROUND, "Pr1550.cfg",
@@ -49,7 +45,6 @@ CHECKS = (
      DELIVERY + ("StopWins",), ()),
 )
 
-# (spec, switch, config, invariant that must break)
 MUTATIONS = (
     (OWNERSHIP, "BreakFenceEpoch", "AdvisoryLock.cfg", "OnlyLatestOwnerWrites"),
     (OWNERSHIP, "BreakLockWait", "ExactLock.cfg", "RerunOnlyUnsaved"),
@@ -79,8 +74,6 @@ def tla2tools():
 
 
 def config_text(spec, config, invariants, switch=None, properties=True):
-    """The config with `invariants` in place of its own, keeping its
-    PROPERTIES only when `properties`, so one rule can be checked alone."""
     text = (spec.parent / config).read_text()
     head = text.split("INVARIANTS")[0]
     temporal = text.split("PROPERTIES", 1)[1] if "PROPERTIES" in text and properties else None
@@ -93,9 +86,7 @@ def config_text(spec, config, invariants, switch=None, properties=True):
 
 
 def run(spec, config, invariants, switch=None, properties=True):
-    """TLC's verdict: (None, output) when every invariant holds, else (name, output)."""
     with tempfile.TemporaryDirectory() as scratch:
-        # TLC reads the config beside the spec, so both are copied in.
         (Path(scratch) / spec.name).write_text(spec.read_text())
         (Path(scratch) / f"{spec.stem}.cfg").write_text(config_text(spec, config, invariants, switch, properties))
         result = subprocess.run(
@@ -117,7 +108,6 @@ def run(spec, config, invariants, switch=None, properties=True):
 
 
 def path_of(output):
-    """The violating behaviour as numbered action names."""
     return [f"{n}. {action}" for n, action in re.findall(r"^State (\d+): <(\w+)", output, re.M)]
 
 

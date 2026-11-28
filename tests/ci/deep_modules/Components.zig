@@ -1,13 +1,8 @@
-//! Strongly connected components (deep-modules U11): the sets of nodes in which each
-//! reaches every other, by Tarjan's algorithm. It keeps its own stack of frames instead
-//! of recursing, so a long chain cannot overflow the thread's stack.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 const unseen = std.math.maxInt(u32);
 
-/// A node being walked, and how many of its edges are taken.
 const Frame = struct { node: u32, edge: u32 };
 
 const Tarjan = struct {
@@ -55,7 +50,6 @@ const Tarjan = struct {
         }
     }
 
-    /// Takes the stack down to `root`: that is one component, kept when it has two or more members.
     fn pop(self: *Tarjan, root: u32) Allocator.Error!void {
         var members: std.ArrayList(u32) = .empty;
         while (self.stack.pop()) |member| {
@@ -77,9 +71,6 @@ fn lessCircle(_: void, a: []const u32, b: []const u32) bool {
     return std.mem.order(u32, a, b) == .lt;
 }
 
-/// Each set of two or more nodes that reach each other, each sorted, the sets sorted by
-/// their first node. `edges[node]` are the nodes that `node` reaches in one step; a node
-/// that reaches only itself is no set.
 pub fn circles(arena: Allocator, edges: []const []const u32) Allocator.Error![]const []const u32 {
     const count = edges.len;
     var state: Tarjan = .{
@@ -98,15 +89,11 @@ pub fn circles(arena: Allocator, edges: []const []const u32) Allocator.Error![]c
     return state.found.items;
 }
 
-/// A tie by the names of its two members.
 pub const Edge = struct { user: []const u8, used: []const u8 };
 
-/// The indexes of the ties of the shortest circle through the first of `ties`, the first
-/// first. Of two as short, the cheaper ties come first, as the caller sorted them.
 pub fn shortestCircle(arena: Allocator, ties: []const Edge) Allocator.Error![]usize {
     const start = ties[0].user;
     const end = ties[0].used;
-    // By member, the tie it was first reached by, going out from `end`.
     var reached: std.StringHashMapUnmanaged(?usize) = .empty;
     try reached.put(arena, end, null);
     var queue: std.ArrayList([]const u8) = .empty;
@@ -149,12 +136,10 @@ test "a ring is one circle" {
 }
 
 test "a chord inside a ring keeps one circle, and a node the ring only leads to is left out" {
-    // 0 -> 1 -> 2 -> 0, 0 -> 2 is a chord, 2 -> 3 leads out of the ring.
     try expectCircles(&.{&.{ 0, 1, 2 }}, &.{ &.{ 1, 2 }, &.{2}, &.{ 0, 3 }, &.{} });
 }
 
 test "two separate circles are both found, and a one-way edge joins neither" {
-    // 0 <-> 1, 2 <-> 3, and 1 -> 2 which is one way only.
     try expectCircles(&.{ &.{ 0, 1 }, &.{ 2, 3 } }, &.{ &.{1}, &.{ 0, 2 }, &.{3}, &.{2} });
 }
 
@@ -164,7 +149,6 @@ test "a self-loop makes no circle" {
 }
 
 test "each circle of deslop's graph test is found and the rest left out" {
-    // 0 -> 1 -> 2 -> 0, 2 -> 3, 3 -> 4 -> 3, 5 alone.
     try expectCircles(&.{ &.{ 0, 1, 2 }, &.{ 3, 4 } }, &.{ &.{1}, &.{2}, &.{ 0, 3 }, &.{4}, &.{3}, &.{} });
 }
 

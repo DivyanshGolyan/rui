@@ -324,7 +324,6 @@ func (h *Host) StopWithExit(allowance time.Duration) (HostExit, error) {
 // tests/integration/os_semantics.py owns the same limit for the Python fixtures.
 const UnixPathLimit = 104
 
-// UnixPathError names an AF_UNIX path that the harness refuses.
 type UnixPathError struct {
 	Path   string
 	Length int
@@ -334,7 +333,6 @@ func (e *UnixPathError) Error() string {
 	return fmt.Sprintf("AF_UNIX path is %d bytes, at or over the %d-byte limit (Darwin's sun_path): %q", e.Length, UnixPathLimit, e.Path)
 }
 
-// CheckUnixPath refuses a socket path at or over UnixPathLimit bytes.
 func CheckUnixPath(path string) error {
 	if len(path) >= UnixPathLimit {
 		return &UnixPathError{Path: path, Length: len(path)}
@@ -342,8 +340,6 @@ func CheckUnixPath(path string) error {
 	return nil
 }
 
-// DialUnix connects to a Unix socket at path after CheckUnixPath. These two functions are
-// the only owners of AF_UNIX listen and dial calls in tests/qualification (see unix_boundary_test.go).
 func DialUnix(path string, timeout time.Duration) (net.Conn, error) {
 	if err := CheckUnixPath(path); err != nil {
 		return nil, err
@@ -351,7 +347,6 @@ func DialUnix(path string, timeout time.Duration) (net.Conn, error) {
 	return net.DialTimeout("unix", path, timeout)
 }
 
-// ListenUnix binds a Unix listener at path after CheckUnixPath.
 func ListenUnix(path string) (*net.UnixListener, error) {
 	if err := CheckUnixPath(path); err != nil {
 		return nil, err

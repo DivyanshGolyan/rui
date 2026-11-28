@@ -1,6 +1,5 @@
 const std = @import("std");
 
-/// The answer to one captured Configure, independent of any later Current read.
 pub const Original = struct {
     key: [36]u8,
     store: @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes),
@@ -13,7 +12,6 @@ pub const Outcome = union(enum) {
     unconfirmed: Original,
 };
 
-/// Once a send may have reached the Host, failure retains the original key.
 pub fn failed(original: Original, may_have_reached_host: bool) Outcome {
     return if (may_have_reached_host) .{ .unconfirmed = original } else .not_sent;
 }

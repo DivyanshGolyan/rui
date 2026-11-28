@@ -1,7 +1,3 @@
-//! The deep-modules command. This file is the only one that does I/O: it reads the production
-//! sources and the allow file from the current directory, prints the report and sets the exit
-//! status. It decides no lint.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Sources = @import("Sources.zig");
@@ -15,29 +11,19 @@ const default_root = "src/cli.zig";
 const max_file_bytes = 64 * 1024 * 1024;
 const usage_line = "usage: deep-modules [--root PATH] [--module NAME=PATH]... [--allow PATH | --update-allow PATH] [--all] [SCOPE]";
 
-/// What one run was asked to do. Absent fields keep their defaults.
 pub const Options = struct {
-    /// The root file the production walk starts from.
     root: []const u8 = default_root,
-    /// Named modules, as `--module name=path`: what `@import(name)` means in the walk.
     modules: []const Sources.NamedModule = &.{},
-    /// The allow file that judges the diagnostics.
     allow: ?[]const u8 = null,
-    /// Rewrites this file from the current diagnostics, and exits 0. Wins over `allow`.
     update_allow: ?[]const u8 = null,
-    /// Also prints the diagnostics the allow file covers.
     all: bool = false,
-    /// Reports only what concerns this module display path (and the modules below it).
     scope: ?[]const u8 = null,
 };
 
-/// The reason an argument list was refused.
 pub const Usage = struct { reason: []const u8 = "" };
 
 pub const ParseError = error{ Usage, OutOfMemory };
 
-/// Parses the arguments after the program name. A refused list sets `usage.reason`.
-/// A repeated single-valued option takes its last value, so a `--` argument can override the defaults.
 pub fn parseArgs(arena: Allocator, args: []const []const u8, usage: *Usage) ParseError!Options {
     var options: Options = .{};
     var modules: std.ArrayList(Sources.NamedModule) = .empty;
@@ -89,7 +75,6 @@ fn refuse(arena: Allocator, usage: *Usage, comptime format: []const u8, args: an
 
 const Error = error{ Fault, OutOfMemory, WriteFailed };
 
-/// The I/O of one run: the io handle the files go through, and the message of a fault.
 const Run = struct {
     io: std.Io,
     arena: Allocator,
@@ -129,7 +114,6 @@ fn isListed(list: []const Diagnostic.Diagnostic, d: Diagnostic.Diagnostic) bool 
     return false;
 }
 
-/// Runs the lints and judges them, prints, and returns the exit status: 0 clean, 1 new findings or stale entries.
 fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
     const arena = run.arena;
     var failure: Sources.Failure = .{};
@@ -160,7 +144,6 @@ fn check(run: *Run, options: Options, out: *std.Io.Writer) Error!u8 {
         };
     }
     const verdict = try Allow.judge(arena, diagnostics, allowed);
-    // A scoped run sees only its own diagnostics, so entries for other modules would look stale.
     const stale: []const Allow.Entry = if (scope == null) verdict.stale else &.{};
 
     var printed: usize = 0;

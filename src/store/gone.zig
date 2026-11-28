@@ -1,27 +1,13 @@
-//! What the Host answers when the row a stored reference names is gone.
-//!
-//! The Store carries no FOREIGN KEY in its v1 form, so a database team may delete any row directly and the database
-//! will not object. The Host's rule is that a gone target has a typed outcome and is never `CorruptStore`.
-//! This file owns the table of those outcomes, one per reference of the schema value, so the generated test that
-//! deletes each target in turn is driven by the same list `rui store check` reads. A reference not yet decided is
-//! `.undecided`; the test names each one, and deciding one is a one-line change (design: #2371).
 const std = @import("std");
 const schema = @import("schema.zig");
 
 pub const Outcome = enum {
-    /// The Session is gone: reads and commands answer `SessionNotFound`; a Turn running on it ends with a typed error.
     session_not_found,
-    /// A link from one Session to another (a forward, a stop owed) whose other end is gone: the link is treated as
-    /// absent, and a stop owed to a gone child counts as settled.
     link_absent,
-    /// Shared content whose row is gone: the read carries a typed "content unavailable" part, and a Turn that needed it
-    /// fails with a typed error.
     content_unavailable,
-    /// Not decided yet; the Host may still read this as `CorruptStore`.
     undecided,
 };
 
-/// The outcome for a reference of `table`, named by the key's own columns and parent.
 pub fn outcome(comptime table: []const u8, comptime key: schema.ForeignKey) Outcome {
     if (std.mem.eql(u8, key.references, "content")) return .content_unavailable;
     if (std.mem.eql(u8, key.references, "session")) {
@@ -31,7 +17,6 @@ pub fn outcome(comptime table: []const u8, comptime key: schema.ForeignKey) Outc
     return .undecided;
 }
 
-/// The references of the schema value still `.undecided`, as `table(columns)->parent`.
 pub fn undecided() []const []const u8 {
     return comptime blk: {
         var names: []const []const u8 = &.{};
@@ -45,8 +30,6 @@ pub fn undecided() []const []const u8 {
     };
 }
 
-/// Every reference of the schema value with the outcome it must have, written out by hand and not derived from
-/// `outcome`, so a branch of `outcome` that changes fails here. A new reference, or one decided, is a line to change.
 const expected = [_]struct { []const u8, Outcome }{
     .{ "content_chunk(content_id)->content", .content_unavailable },
     .{ "content_part(content_id)->content", .content_unavailable },

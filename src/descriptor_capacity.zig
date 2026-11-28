@@ -20,7 +20,6 @@ pub const Requirement = struct {
     execution: usize,
     authentication: usize,
     self_wake: usize,
-    /// Open lines are served on intake outside its exchange population.
     lines: usize,
     total: usize,
 };

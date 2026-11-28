@@ -1,25 +1,19 @@
-//! Which settings a new Session still lacks. Every creation path (configure, a creating Message, and
-//! start_agent through them) asks this one owner, so a refusal names every missing setting at once.
 const std = @import("std");
 const connection = @import("connection.zig");
 const provider_route = @import("provider_route.zig");
 const product_defaults = @import("product_defaults.zig");
 
-/// A setting a new Session must end up with. The stored bit of each is `1 << value`, so the
-/// values are part of the Store format.
 pub const Setting = enum(u2) {
     model = 0,
     workspace = 1,
     connection = 2,
 };
 
-/// A non-empty set of missing settings, listed in `Setting` order.
 pub const Missing = struct {
     bits: u3,
 
     pub const all: Missing = .{ .bits = 0b111 };
 
-    /// The saved column value: 1 through 7. Anything else is a corrupt Store.
     pub fn fromStored(value: u64) error{CorruptStore}!Missing {
         if (value == 0 or value > 0b111) return error.CorruptStore;
         return .{ .bits = @intCast(value) };
@@ -52,7 +46,6 @@ pub const Missing = struct {
         }
     };
 
-    /// `["model","workspace"]`, the wire's `missing` list.
     pub fn writeJson(self: Missing, out: *std.Io.Writer) !void {
         try out.writeByte('[');
         var settings = self.iterator();
@@ -67,7 +60,6 @@ pub const Missing = struct {
 
     pub const max_json_bytes = "[\"model\",\"workspace\",\"connection\"]".len;
 
-    /// Reads the wire list back: one to three distinct setting names.
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !Missing {
         _ = allocator;
         _ = options;
@@ -93,12 +85,10 @@ fn bit(setting: Setting) u3 {
     return @as(u3, 1) << @backingInt(setting);
 }
 
-/// What a creation request brings. `parent` supplies workspace and provider by inheritance.
 pub const Creation = struct {
     model: bool,
     workspace: bool,
     parent: bool,
-    /// The provider the request names, or the parent's when `parent` is set.
     provider: ?connection.Name,
     served: *const provider_route.Served,
 };
@@ -118,8 +108,6 @@ pub fn check(creation: Creation) Outcome {
     return .{ .complete = .{ .provider = provider.? } };
 }
 
-/// The provider a new Session gets: the named one, else the only served one, else the product
-/// default when the Host serves none. Null when the Host serves several and none was named.
 pub fn resolveProvider(named: ?connection.Name, served: *const provider_route.Served) ?connection.Name {
     if (named) |provider| return provider;
     var selected: ?connection.Name = null;
@@ -138,7 +126,6 @@ test "check names every missing setting over model, workspace, parent, provider 
     try two.put(provider_route.builtIn(.codex, .endpoint));
     const Set = enum { none, one, two };
     const Case = struct { model: bool, workspace: bool, parent: bool, provider: ?connection.Name, served: Set, expected: []const u8 };
-    // Expected values are literals: a missing list, or "ok:<provider>".
     const cases = [_]Case{
         .{ .model = true, .workspace = true, .parent = false, .provider = null, .served = .none, .expected = "ok:codex" },
         .{ .model = true, .workspace = true, .parent = false, .provider = null, .served = .one, .expected = "ok:openai" },

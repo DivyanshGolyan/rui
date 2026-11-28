@@ -2,8 +2,6 @@ const std = @import("std");
 const transport = @import("github_transport.zig");
 const watch = @import("github_pr_watch.zig");
 
-/// One instance belongs to a Host. A burst covers an entire bounded poll;
-/// exhaustion returns immediately and leaves scheduling to the watch runner.
 pub const Budget = struct {
     io: std.Io,
     next_ns: std.atomic.Value(i64) = .init(0),
@@ -14,7 +12,6 @@ pub const Budget = struct {
         return initEvery(io, std.time.ns_per_s);
     }
 
-    /// A budget that refills one request every `interval` nanoseconds; a loopback fixture shortens it.
     pub fn initEvery(io: std.Io, interval: i64) Budget {
         const now: i64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds);
         return .{ .io = io, .next_ns = .init(now -| (burst - 1) * interval), .interval = interval };
@@ -42,8 +39,6 @@ const max_bytes = 4 * 1024 * 1024;
 const max_entry = 512 * 1024;
 const Entry = struct { key: [32]u8, response: transport.Response, bytes: usize };
 
-/// Private per-watch cache. Bodies are bounded, never written to the Store and
-/// wiped on eviction. No request credential or authorization header is kept.
 pub const Cache = struct {
     entries: [max_entries]?Entry = @splat(null),
     bytes: usize = 0,
@@ -70,8 +65,6 @@ pub const Cache = struct {
         }
     }
 
-    /// Retain only complete 200 responses with a bounded validator. Replacing
-    /// the same key invalidates its old validator even if the new one is unusable.
     pub fn put(self: *Cache, allocator: std.mem.Allocator, login: []const u8, endpoint: transport.Endpoint, head: ?watch.Digest, response: *const transport.Response) !void {
         const key = makeKey(login, endpoint, head);
         for (&self.entries) |*entry| if (entry.*) |*value| {
@@ -102,8 +95,6 @@ pub const Cache = struct {
     }
 };
 
-/// A 304 may be converted only from the matching retained 200; callers own
-/// the returned copy and must dispose it like any transport response.
 pub fn clone(allocator: std.mem.Allocator, response: *const transport.Response) !transport.Response {
     var result: transport.Response = .{ .status = 200, .body = try allocator.dupe(u8, response.body) };
     errdefer result.deinit(allocator);

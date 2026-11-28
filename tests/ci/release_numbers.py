@@ -3,13 +3,11 @@ import re
 import subprocess
 
 SCHEMA = "src/store/schema.zig"
-# The files that state the Store schema: how each engine spells it (SCHEMA) and the tables, columns and indexes it spells (catalog.zig).
 SCHEMA_SOURCES = (SCHEMA, "src/store/catalog.zig")
 VERSION = re.compile(r"^pub const schema_version: u32 = (\d+);$", re.MULTILINE)
 ROW = re.compile(r"\.\{ \.schema_version = (\d+), \.digest = 0x([0-9a-fA-F]+) \}")
 MIGRATIONS = re.compile(r"^pub const migrations = \[_\]Migration\{", re.MULTILINE)
 FROM = re.compile(r"\.from\s*=\s*(\d+)")
-# The inputs a MySQL 8.4 migration check reads beyond schema.zig's code: the migration fixtures and the check's own sources.
 MIGRATION_INPUTS = ("src/store/migration_*", "src/store/mysql_dialect_check.zig", "src/store/testing.zig",
                     "src/store/mysql_testing.zig")
 
@@ -108,12 +106,10 @@ ZIG_TOKEN = re.compile(r"""
 
 
 def zig_code(source):
-    """The tokens of Zig source with comments and layout removed. Multiline string lines are kept whole."""
     return [match[0] for match in ZIG_TOKEN.finditer(source) if match.lastgroup not in ("gap", "comment")]
 
 
 def code_changed(before, after):
-    """Whether two revisions of schema.zig differ in code, so not only in comments or layout."""
     if before == after:
         return False
     if before is None or after is None:
@@ -122,13 +118,6 @@ def code_changed(before, after):
 
 
 def touches_mysql_migration(paths, contents):
-    """Whether a change touches what the live MySQL 8.4 migration check reads, so a ready PR must run it.
-
-    True when a migration input (MIGRATION_INPUTS) changed, or when a schema source (SCHEMA_SOURCES: schema.zig, catalog.zig) changed in code. The MySQL
-    DDL is generated from the same tables, indexes and helpers as its SQLite DDL, and its step table is one part of
-    that code, so a comment or layout edit is the only schema source change that does not trigger. `contents` maps each
-    changed schema source to its (base, head) text, as select_tests.revision_contents does.
-    """
     if any(fnmatch.fnmatchcase(path, pattern) for path in paths for pattern in MIGRATION_INPUTS):
         return True
     sources = [path for path in SCHEMA_SOURCES if path in paths]
@@ -149,7 +138,6 @@ SQL_TOKEN = re.compile(r"""
   | (?P<punct>[(),])
   | (?P<other>\S)
 """, re.VERBOSE | re.DOTALL)
-# The search functions, each with the argument index of the haystack; the other argument is the needle.
 SEARCH_HAYSTACK = {"LOCATE": 1, "INSTR": 0, "POSITION": 1}
 CHECK_SEARCH_CALLS = set(SEARCH_HAYSTACK)
 CHECK_SEARCH_OPERATORS = {"LIKE", "REGEXP", "RLIKE", "="}
@@ -185,7 +173,6 @@ def is_operator(token):
 
 
 def open_of(tokens, position):
-    """The index of the '(' that directly encloses the token at position, or None at the top level."""
     depth = 0
     for index in range(position - 1, -1, -1):
         if tokens[index] == ("punct", ")"):
@@ -210,7 +197,6 @@ def close_of(tokens, open_):
 
 
 def operator_needles(tokens, first, last):
-    """The string literal a search operator compares the expression tokens[first..last] with, on either side."""
     needles = []
     after = last + 1
     if after < len(tokens) and is_word(tokens[after], {"NOT"}):
@@ -228,7 +214,6 @@ def operator_needles(tokens, first, last):
 
 
 def search_call_needles(tokens, open_):
-    """The needles of a search call whose haystack argument holds CHECK_CLAUSE; literal arguments elsewhere are needles."""
     name = tokens[open_ - 1][1].upper()
     close = close_of(tokens, open_)
     parts, current, depth = [], [], 0
@@ -249,18 +234,12 @@ def search_call_needles(tokens, open_):
     holding = [number for number, part in enumerate(parts)
                if any(is_check_clause(tokens[index]) for index in part)]
     if len(parts) <= haystack or holding != [haystack]:
-        return []  # CHECK_CLAUSE is the needle, searched for inside a literal: no quoted needle is searched
+        return []
     return [tokens[part[0]][1] for number, part in enumerate(parts)
             if number != haystack and len(part) == 1 and tokens[part[0]][0] == "str"]
 
 
 def search_needles(tokens, index):
-    """The literal needles a CHECK_CLAUSE token at index is searched with.
-
-    The searched expression is the token itself, widened through each enclosing call that takes it as a whole
-    argument (LOWER, REPLACE, ...). At each width the neighbouring search operator (LIKE, NOT LIKE, REGEXP, NOT REGEXP,
-    =) gives the needle; a search function that takes the expression as its haystack gives its literal arguments.
-    """
     needles = []
     first = last = index
     while True:
@@ -278,14 +257,12 @@ def search_needles(tokens, index):
 
 
 def quoted_check_needles(sql):
-    """The needle values, with quotes decoded, that a MySQL statement searches CHECK_CLAUSE for and that contain a quote."""
     tokens = sql_tokens(sql)
     return [needle for index, token in enumerate(tokens) if is_check_clause(token)
             for needle in search_needles(tokens, index) if QUOTES & set(needle)]
 
 
 def check_clause_lint(steps):
-    """Each MySQL step's search of CHECK_CLAUSE by a quoted needle, as {from: [needle, ...]}."""
     failures = {}
     for start, text in steps.items():
         if ".mysql=&.{" not in text:

@@ -241,7 +241,6 @@ def tier_two(state):
 
 
 def restarted_bash(state):
-    # EXR-48
     case = recovery.start_case(state, "wait-restart", "action.result_ready",
                                lambda marker: f"cat >> {marker}", stdin="x")
     store, marker, endpoint, thread, keeper, original, diagnostics, session = case
@@ -284,8 +283,6 @@ def saved_capture_routes(state):
                 if explicit_interface:
                     setting("interface.dir", interfaces.enter_context(host_process.short_interface_directory()))
                 if explicit_interface:
-                    # Capture admission already supports a private parent alias;
-                    # reopening its companion must admit that same pinned directory.
                     (home / ".config").mkdir(mode=0o700)
                     (home / ".config/rui").mkdir(mode=0o700)
                     (home / "capture-files").mkdir(mode=0o700)

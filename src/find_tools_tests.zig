@@ -7,7 +7,6 @@ const store = @import("store.zig");
 const Store = store.Store;
 const testing = store.testing;
 
-/// Reads a search call and settles it, the way the Host settles a search that asks nothing.
 fn settleSearch(storage: *Store, arena: std.mem.Allocator, input: *const store.CoreActionInput, faults: store.Faults) !void {
     const found = try loader.read(storage, arena, input);
     try std.testing.expect(!found.reloads());

@@ -133,7 +133,6 @@ class ReadyPrShapeTest(unittest.TestCase):
         self.assertIsNone(self.hook.ready_call(other))
 
     def test_pr_2305_without_a_screen_line_is_refused_and_with_one_passes(self):
-        # #2305 (one assertion in src/chat_info.zig) was marked ready with this body; admission rejected it 20 minutes later.
         body = "No issue: main is red on two tests since #2284 added `watch_github_pr`.\n\n## Summary\n\n```\nx\n```\n"
         api = lambda method, path: ({"body": body, "base": {"ref": "main"}} if path.endswith("/pulls/9")
                                     else [{"filename": "src/chat_info.zig"}, {"filename": "tests/integration/product_defaults.py"}])
@@ -147,7 +146,6 @@ class ReadyPrShapeTest(unittest.TestCase):
         self.assertIsNone(self.hook.refusal((9, None, fixed, None), api, judge))
 
     def test_the_judged_diff_is_against_the_prs_own_base(self):
-        # a stacked PR changes only what it adds to its parent; judging against main blames it for the parent's files
         seen = []
         judge = lambda paths, body, **kw: seen.append((paths, kw["base"])) or None
         api = lambda method, path: (
@@ -177,8 +175,6 @@ class ReadyPrShapeTest(unittest.TestCase):
         self.assertIn("not blocking", stderr.getvalue())
 
 
-# What the "Clean up TUI internals" thread told Divyansh on 2026-11-25 (09:47 and 09:52 UTC) and put on its checklist,
-# while no decision card was open: he asked "what do you need from me?" and found nothing to answer.
 UNASKED_MESSAGES = (
     "U10 (tool picker names) is merged as #2288. U11, U9, U8 and U6 are open as #2292, #2295, #2299 and #2303, each "
     "with one review done and its findings fixed; I'm waiting on CI and will merge each on green. U4, U5 and U7 "
@@ -190,10 +186,6 @@ UNASKED_CHECKLIST = ("TUI internals (U group of #2282)\n\n✓ U10 Tool picker na
 
 
 def transcript(*turns, refused=False):
-    """A Claude Code transcript file: each turn is the tool names the assistant called after a person's message.
-
-    `refused` makes every tool call of the last turn come back as an error, as a hook's refusal does.
-    """
     lines = []
     for number, tools in enumerate(turns):
         failed = refused and number == len(turns) - 1
@@ -226,8 +218,6 @@ def tearDownModule():
 
 
 class WaitingDomainTest(unittest.TestCase):
-    """The hook's whole input domain for a post_message that mentions the person."""
-
     def verdict(self, text, path=None):
         return run_waiting("post_message", text, path or transcript([])).returncode
 
@@ -299,7 +289,6 @@ class WaitingNeedsAQuestionTest(unittest.TestCase):
         self.assertEqual(run_waiting("post_message", UNASKED_MESSAGES[1], "/nonexistent").returncode, 0)
 
 
-# The card Divyansh answered "didn't understand" on 2026-11-25 09:53 UTC, and the 2026-11-23 #937 card he said the same of.
 CODE_CARDS = (
     {"question": 'Let a line that starts with "$ ", "│ " or "- " stop getting a quote bar?',
      "options": [{"label": "Yes, tag lines at the source",

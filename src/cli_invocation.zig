@@ -1,7 +1,6 @@
 const std = @import("std");
 const cli_args = @import("cli_args.zig");
 
-// Finding F2: the catalog previously named a help owner that did not exist.
 test "CLI-1 help is decided by argv alone" {
     for ([_]?bool{ null, false, true }) |exists| {
         for ([_][]const u8{ "--help", "-h" }) |flag| {
@@ -98,7 +97,6 @@ test "CLI-2 invalid invocation is refused before effects" {
         try writeRefusal(&writer, route.refused);
         try std.testing.expectEqualStrings(case.line, writer.buffered());
     }
-    // A help-looking token used as an option value is not a help request.
     for ([_][]const []const u8{
         &.{ "rui", "session", "configure", "--model", "--help" },
         &.{ "rui", "session", "configure", "--session", "-h" },

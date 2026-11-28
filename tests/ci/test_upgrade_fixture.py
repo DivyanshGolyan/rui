@@ -1,4 +1,3 @@
-"""Pure checks for Upgrade fixture ownership and readiness; no native fixture is launched."""
 import copy
 import importlib.util
 import os
@@ -138,8 +137,6 @@ class UpgradeEmptyChatTest(unittest.TestCase):
             ready = [{"socket": "first.sock"}, {"socket": "second.sock"}]
             first.status = Mock(return_value={"status": "ready", "instance": "first"})
             second.status = Mock(return_value={"status": "ready", "instance": "second"})
-            # Exercise the actual Case.start_host -> Case.build path and its
-            # file copies; only the native launch/socket observation is mocked.
             with patch.object(self.fixture, "start_ready_process", side_effect=zip(children, ready)) as start, \
                     patch.object(self.fixture, "peer_pid", side_effect=[101, 102]):
                 first_child, first_status = first.start_host(sources_only=True)

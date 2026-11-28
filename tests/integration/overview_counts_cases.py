@@ -103,9 +103,6 @@ def unconfirmed_status():
             screen.keys(b"\r")
             screen.wait(lambda f: "first done" in f and names_chat(screen.title, "Talk") and chat_footer_shown(f), "the conversation, the terminal title naming it")
             before = requests(w)
-            # The reply is lost: the Message never reaches the Host and the
-            # connection closes, so the send ends unconfirmed at once instead
-            # of after the client's 60-second wait for a silent Host.
             proxy = canonical_fixture.ReplyProxy(w.host, "/v1/message", lambda response: response,
                 before_forward=lambda record: False)
             try:

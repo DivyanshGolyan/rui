@@ -21,14 +21,10 @@ pub const Layer = union(enum) {
     }
 };
 
-/// Semantic identities in pane-major drawn order. The frame includes only
-/// controls that actually occupied cells; no viewport predicates live here.
 pub const Target = enum { list, settings_row, input, back, model, effort, info, latest, details, needs, stop };
 pub const Field = enum { input, model, effort };
 pub const FooterField = enum { model, effort };
 pub const FooterFocus = Field;
-/// Root and Session core submit field interactions to this owner; no shell
-/// retains a second field value.
 pub const FooterInput = union(enum) { enter, escape, text, click: ?FooterField, other };
 pub const FooterDecision = struct {
     focus: FooterFocus,
@@ -36,7 +32,6 @@ pub const FooterDecision = struct {
     forward: bool = false,
 };
 
-/// Drawn clicks carry their identity even if newer facts removed the field.
 pub fn footerInput(focus: FooterFocus, has_effort: bool, input: FooterInput) FooterDecision {
     return switch (input) {
         .click => |field| .{ .focus = .input, .open_choice = field, .forward = field == null },
@@ -66,11 +61,8 @@ pub const Frame = struct {
     }
 };
 
-/// Focus moves through the drawn order. Every screen sees the keys bound
-/// here only when no drawn order takes them.
 pub const Move = enum { next, previous };
 
-/// The app's own key table: Tab and Shift-Tab, decided before any screen.
 pub const keys: keymap.Keymap(Move) = .init(.{
     .escape = null,
     .ctrl_c = null,
@@ -102,21 +94,16 @@ pub const keys: keymap.Keymap(Move) = .init(.{
     .ctrl_end = null,
 });
 
-/// The one wrapping traversal over a drawn order.
 pub fn tabNext(order: []const Target, current: Target, reverse: bool) ?Target {
     return tabNextValue(Target, order, current, reverse);
 }
 
-/// Panels provide their drawn field identities; the wrapping policy is the
-/// same owner used by the app's semantic frame and Session footer fallback.
 pub fn tabNextValue(comptime T: type, order: []const T, current: T, reverse: bool) ?T {
     if (order.len == 0) return null;
     const at = std.mem.indexOfScalar(T, order, current) orelse return if (reverse) order[order.len - 1] else order[0];
     return order[(at + (if (reverse) order.len - 1 else @as(usize, 1))) % order.len];
 }
 
-/// A modal filter and its drawn results share one focus value. The filter
-/// retains its candidate for Enter; there is no second widget focus flag.
 pub const ChoiceFocus = union(enum) {
     filter: ?usize,
     row: usize,
@@ -147,13 +134,9 @@ pub const ChoiceFocus = union(enum) {
 
 pub const State = struct {
     layer: Layer = .main,
-    /// The sole composer/footer field; shells only project this value.
     field: Field = .input,
-    /// Keyboard navigation is in the list, while a wide chat stays drawn.
     area: union(enum) { main, list, settings_row, button: Target } = .main,
 
-    /// Between a bracketed paste's start and end. Keys inside it are pasted
-    /// text, never actions.
     pasting: bool = false,
 
     pub fn listFocused(self: State) bool {
@@ -169,9 +152,7 @@ pub const Facts = struct {
     settings: Settings = .{},
     wide: bool = false,
     frame: Frame = .{},
-    /// The drawn slash list owns Tab before focus traversal.
     accepts_tab: bool = false,
-    /// Semantic identity hit in the most recently drawn frame.
     mouse_target: ?Target = null,
 
     pub const Settings = struct {
@@ -185,7 +166,6 @@ pub const Facts = struct {
 
 pub const Input = union(enum) {
     key: Key,
-    /// A core requests a footer interaction through this same transition.
     footer: struct { has_effort: bool, input: FooterInput },
     footer_tab: struct { has_effort: bool, reverse: bool },
     paste_start,
@@ -197,7 +177,6 @@ pub const Input = union(enum) {
     back_to_list,
     session_closed,
     focus_chat,
-    /// Return to the composer after a pointer action or consent decision.
     focus_input,
     open_settings,
     show_main,
@@ -207,7 +186,6 @@ pub const Input = union(enum) {
 
     pub const Key = struct {
         named: ?keymap.Key,
-        /// Enter as the line editor reads it.
         enter: bool = false,
         printable: bool = false,
     };
@@ -230,8 +208,6 @@ pub const Effects = struct {
         reset,
     };
     pub const Focus = enum { main, list, settings, sign_in };
-    /// What a key the overview takes arrived under, and whether it is
-    /// pasted text.
     pub const Delivery = struct { under: Layer.Covered, pasted: bool, wide: bool = false, list_origin: bool = true };
     pub const Route = union(enum) {
         pass,
@@ -276,8 +252,6 @@ pub fn step(state: *State, facts: Facts, input: Input) Effects {
 }
 
 fn stepInner(state: *State, facts: Facts, input: Input) Effects {
-    // Under main, resuming the chat only moves keys, as a chat-pane click
-    // does. A page over main is left first, exactly as showing main leaves it.
     if (input == .focus_chat and state.layer == .main) return if (facts.session_open) focusChat(state) else .{};
     switch (input) {
         .footer => |interaction| {
@@ -385,8 +359,6 @@ fn stepInner(state: *State, facts: Facts, input: Input) Effects {
 
     if (state.layer == .main and input == .mouse and !facts.frame.modal and facts.mouse_target != null and (input.mouse == .click or input.mouse == .list_click or input.mouse == .chat_click)) {
         var effect: Effects = .{ .redraw = true };
-        // A pointer activates the drawn control through its normal widget
-        // path. Focus is decided here first, never by the shell callback.
         const target = facts.mouse_target.?;
         chooseFocus(state, if (target == .model or target == .effort) .input else target, &effect);
         return effect;
@@ -517,7 +489,6 @@ pub fn sui4RootRouting() !void {
         .{ .events = &.{.colors}, .effects = .{ .route = .colors } },
         .{ .events = &.{.focus_out}, .effects = .{} },
         .{ .events = &.{.pasted_click}, .effects = .{ .route = .swallow } },
-        // Sign-in takes keys and pastes; the paste is still one.
         .{ .layers = &signing, .events = &pressed, .effects = .{ .route = .sign_in } },
         .{ .layers = &signing, .events = &.{.paste_start}, .effects = .{ .route = .sign_in }, .pasting = true },
         .{ .layers = &signing, .events = &.{.paste_end}, .effects = .{ .route = .sign_in }, .pasting = false },
@@ -704,7 +675,6 @@ test "App input list activation and chat-pane click share one focus transition t
         const resume_effects = step(&activated, facts, .focus_chat);
         try std.testing.expectEqual(Effects.Route.pass, resume_effects.route);
         if (layer != .main) {
-            // Over a page, activation leaves it as showing main does.
             var shown: State = .{ .layer = layer, .area = if (list_focused) .list else .main };
             try std.testing.expectEqualDeep(step(&shown, facts, .show_main), resume_effects);
             try std.testing.expectEqualDeep(shown, activated);
@@ -717,8 +687,6 @@ test "App input list activation and chat-pane click share one focus transition t
         if (!session_open or !wide) continue;
         var clicked: State = .{ .layer = layer, .area = if (list_focused) .list else .main };
         const click_effects = step(&clicked, facts, .{ .mouse = .chat_click });
-        // A pointer into chat additionally chooses the composer; resuming
-        // by keyboard preserves the existing footer field.
         try std.testing.expectEqual(@as(?Field, .input), click_effects.field);
         try std.testing.expectEqual(resume_effects.focus, click_effects.focus);
         try std.testing.expectEqual(resume_effects.page, click_effects.page);
@@ -767,7 +735,6 @@ test "App input Tab order follows each drawn frame at wide and narrow widths and
             const facts: Facts = .{ .wide = wide, .session_open = session_open, .frame = frame, .settings = .{ .takes_key = true, .reference_open = shown == .keys } };
             const result = step(&state, facts, .{ .key = .{ .named = if (reverse) .shift_tab else .tab } });
             if (shown == .settings or shown == .keys) {
-                // The page owns its fields; the read-only Keys reference has no stops.
                 try std.testing.expectEqual(Effects.Route.pass, result.route);
                 try std.testing.expect(result.focus == null and result.activate == null);
             } else if (shown == .info) {

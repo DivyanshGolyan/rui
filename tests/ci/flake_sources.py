@@ -28,7 +28,6 @@ def target(path):
 
 
 def mask(source, language):
-    """Replace comments and literals with spaces while preserving positions."""
     if language == 'py':
         lines = source.splitlines(keepends=True)
         offsets = [0]
@@ -51,7 +50,6 @@ def mask(source, language):
 
 
 def zig_tests(code):
-    """Keep Zig test block bodies, including nested braces, and discard production."""
     chars = ['\n' if c == '\n' else ' ' for c in code]
     for match in re.finditer(r'\btest\s+(?:[A-Za-z_]\w*\s*)?\{', code):
         start = match.end() - 1
@@ -66,12 +64,10 @@ def zig_tests(code):
     return ''.join(chars)
 
 
-# The one test-scope classifier every rule uses: whole files that only tests compile.
 ZIG_TEST_ONLY = re.compile(r"(?:^|/)(?:tests?|testing)/|_tests/|tests?\.zig$")
 
 
 def inventory(source, path):
-    # Callers may adjust their inventory, so never expose the cached value.
     return dict(inventory_details(source, path))
 
 
@@ -122,7 +118,6 @@ def inventory_details(source, path):
     else:
         def count(rule, pattern):
             counts[rule] += len(list(re.finditer(pattern, code, re.MULTILINE)))
-        # Walk balanced loop bodies so nested branches do not hide state reads or waits.
         for loop in re.finditer(r'\b(?:while|for)\s*\(', code):
             pos = loop.end()
             depth = 1
@@ -171,7 +166,6 @@ def scan(root=ROOT):
 
 
 def check(found, allowed):
-    """Compare flat (path, rule) counts with the exact checked-in allowance."""
     failures = []
     for key in sorted(set(found) | set(allowed)):
         observed, budget = found.get(key, 0), allowed.get(key, 0)
@@ -324,7 +318,6 @@ def sleep_python_tree(text):
 
 @lru_cache(maxsize=2048)
 def sleep_details(text, language, test_only=False):
-    """Compute a file's sleep counts and named scopes once per content."""
     offenses = Counter()
     names = set()
     if language == "zig":

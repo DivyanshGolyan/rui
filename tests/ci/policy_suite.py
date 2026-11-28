@@ -26,7 +26,6 @@ SERIAL_TESTS = {
 
 
 def suite(skips: list[str], start: str = "tests/ci") -> unittest.TestSuite:
-    """Discover the policy tests and omit the selected module or class prefixes."""
     prefixes = tuple(unit + "." for unit in skips)
 
     def kept(tests):
@@ -57,7 +56,6 @@ def suite(skips: list[str], start: str = "tests/ci") -> unittest.TestSuite:
 
 
 def units(tests: unittest.TestSuite) -> list[list[unittest.TestCase]]:
-    """Keep shared unittest fixtures and cleanups in the same task."""
     tests = list(tests)
     modules = {}
     for test in tests:
@@ -67,7 +65,6 @@ def units(tests: unittest.TestSuite) -> list[list[unittest.TestCase]]:
         try:
             source = inspect.getsource(module)
         except (OSError, TypeError):
-            # Unknown module code may register a module cleanup.
             modules[module] = True
         else:
             modules[module] = (hasattr(module, "setUpModule") or hasattr(module, "tearDownModule")
@@ -95,12 +92,9 @@ def units(tests: unittest.TestSuite) -> list[list[unittest.TestCase]]:
 
 
 def run(tests, *, standins=False):
-    """Run tests in this process; return their verbose log and failure details, counts and success."""
     stream = io.StringIO()
     result = unittest.TextTestResult(unittest.runner._WritelnDecorator(stream), True, 2)
     if standins:
-        # Discovery stand-ins have no fixtures. Running them outside a suite
-        # avoids consuming cleanups registered while discovering real modules.
         for test in tests:
             test.run(result)
     else:
@@ -111,7 +105,6 @@ def run(tests, *, standins=False):
 
 
 def run_names(start: str, names: list[str]):
-    """Worker entry: load the named tests the way discovery imports them, then run them."""
     path = str(Path(start).resolve())
     if path not in sys.path:
         sys.path.insert(0, path)
@@ -119,7 +112,6 @@ def run_names(start: str, names: list[str]):
 
 
 def loadable(group) -> bool:
-    """Discovery reports an unimportable module as a stand-in test that names cannot reload."""
     return all(type(test).__module__ != "unittest.loader" for test in group)
 
 

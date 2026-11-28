@@ -58,8 +58,6 @@ def turn_ended(store, session):
 
 
 def prove_spill_delivery_outcomes(state):
-    # EXR-49
-    # Stop is accepted only after both complete captures have become spills.
     for mode in ("normal", "session-stop", "action-stop"):
         name = f"spill-delivery-{mode}"
         store = state / f"{name}-store"
@@ -100,8 +98,6 @@ def prove_spill_delivery_outcomes(state):
                                  f"{name} continuation")
             fixture.wait_for(lambda: execution_custody_idle(store, session), f"{name} custody release")
             result = result_text(store, session)
-            # The normal result continues to the model, whose exchange holds its own
-            # scratch until the turn ends; measure the spills alone after that.
             report = fixture.wait_for(lambda: turn_ended(store, session), f"{name} turn end")
             used = int(report["execution"]["scratch_used_bytes"])
             remaining = set((store / "scratch").glob(f"bash-*-{action}-*.tmp"))
@@ -1473,7 +1469,6 @@ def main():
             lambda: action_for(store, session), "pre-launch stoppable Action"
         )
         fixture.stop_host(host)
-        # EXR-56
         prelaunch_stop_gate = PauseGate("action.before_handoff")
         host = fixture.start_host(
             store,
@@ -1528,7 +1523,6 @@ def main():
             "SELECT authorized,attempt_ordinal FROM action_operation WHERE session_ref=?",
             (session,),
         ) == [(1, 0)]
-        # EXR-50
         before_launch_gate = PauseGate("action.before_handoff")
         host = fixture.start_host(
             store,
@@ -1648,7 +1642,6 @@ def main():
             ("cancelled",)
         ]
 
-        # EXR-51
         settlement_gate = PauseGate("action.result_ready")
         settlement_cleanup_gate.touch()
         host = fixture.start_host(
@@ -1746,7 +1739,6 @@ def main():
         )
 
         fixture.stop_host(host)
-        # EXR-55
         observed_exit_gate = PauseGate("action.bash_exit_observed")
         host = fixture.start_host(
             store,

@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""The build's Zig files: build.zig and the modules it imports from build/.
-
-Checks that read the build read every file here, so moving code between
-build modules cannot hide a target or a call from them.
-"""
 import json
 from pathlib import Path
 import re
@@ -17,12 +12,10 @@ def files(root=ROOT):
 
 
 def source(root=ROOT):
-    """Every build file's text, for checks that look for a call anywhere in the build."""
     return "\n".join(path.read_text() for path in files(root))
 
 
 def steps(root=ROOT):
-    """Each build target and the build file that defines it."""
     defined = {}
     for path in files(root):
         for name in STEP.findall(path.read_text()):
@@ -50,12 +43,6 @@ def _registry_ids(text, path):
 
 
 def unit_root_rows(root=ROOT):
-    """Build test identities with membership derived from operational composition.
-
-    Only build/unit.zig is needed for target/source discovery. The same groups
-    drive native compilation/serial execution and the build's shell arguments;
-    compositions attach those groups and ordinary roots to actual gate parts.
-    """
     path = root / "build/unit.zig"
     text = path.read_text()
     rows = {}
@@ -118,11 +105,6 @@ def unit_root_rows(root=ROOT):
 
 
 def unit_roots(root=ROOT):
-    """Enrich build identities with the test runner's namespace partition rule.
-
-    Mapping needs both owners: an absent or changed runner must fail closed.
-    Target/source discovery uses unit_root_rows instead and needs no runner.
-    """
     rows = unit_root_rows(root)
     partition_path = root / "src/unit_test_partition.zig"
     partition_source = partition_path.read_text()

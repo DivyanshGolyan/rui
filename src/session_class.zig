@@ -1,8 +1,3 @@
-//! What a Session means to the person looking at the list: whether it is listed, whose it is,
-//! what it asks of them, which kind of work it shows and which provider trouble the list tells them about. One pure function of the facts a viewer
-//! holds about the Session and of the viewer's own inputs, so every screen that lists Sessions
-//! agrees; a screen draws the answer and never re-derives it from raw fields.
-
 const std = @import("std");
 const session_work = @import("session_work.zig");
 const session_archive = @import("session_archive.zig");
@@ -14,28 +9,20 @@ pub const WorkState = session_work.WorkState;
 
 pub const Standing = session_work.Standing;
 
-/// The kind of work a viewer reads: its own unanswered stop already reads as stopping, whatever the Host last served.
 pub fn withStop(work: Kind, stop_pending: bool) Kind {
     return if (stop_pending) .stopping else work;
 }
 
-/// The facts a viewer holds about one Session. Borrowed, never stored: the caller builds it from its own row.
 pub const Facts = struct {
-    /// The work as the Host last served it.
     state: *const WorkState,
     archive: session_archive.State,
-    /// The Host's latest list answer still names the Session.
     in_list: bool,
     creator: bool,
     pinned: bool,
     first_message: bool,
-    /// A person wrote to it, not only a peer.
     from_person: bool,
-    /// An Action of it awaits this viewer's decision.
     decidable: bool,
-    /// This viewer has its chat open.
     open: bool,
-    /// This viewer's own stop is unanswered: the Session already counts as working it down.
     stop_pending: bool,
     provider: ?connection.Name,
     model: []const u8,
@@ -44,24 +31,15 @@ pub const Facts = struct {
 pub const Viewer = struct {
     filter: session_archive.Filter,
     now_ms: u64,
-    /// When this device last signed in, in seconds: a failure older than it was about a credential since replaced.
     login_at: ?u64 = null,
 };
 
 pub const Class = struct {
-    /// The kind of work shown: an Archived row reads stopped, a pending stop reads stopping, an awaited decision reads approval.
     kind: Kind,
-    /// What the Host's work asks of the person. This viewer's own pending stop changes the kind shown and where the Session counts, never what the work asks.
     standing: Standing,
-    /// Listed by default: still named by the Host, inside the archive filter, and either made, pinned or written to,
-    /// or open in this viewer's chat. An empty Session nobody opened is not shown.
     visible: bool,
-    /// The person wrote in it, or it has no first Message yet.
     yours: bool,
-    /// A Session a peer started that asks nothing of the person: its row recedes.
     quiet: bool,
-    /// Where the counts line counts it, or nowhere: only a visible, unarchived Session counts, and this viewer's own pending stop
-    /// counts it as working.
     counted: ?Standing,
 };
 
@@ -74,8 +52,6 @@ pub fn classify(facts: Facts, viewer: Viewer) Class {
         .approval
     else
         withStop(std.meta.activeTag(state), facts.stop_pending);
-    // Standing follows the work as handed in. The overview advances each row's work with its clock on every tick, so a retry that has
-    // fallen due arrives here as pending; `kind` also reads it so for a row not yet advanced.
     const own: Standing = if (archived) .done else session_work.standing(facts.state.*, facts.decidable);
     const yours = !facts.first_message or facts.from_person;
     const visible = facts.in_list and viewer.filter.includes(facts.archive) and (facts.creator or facts.pinned or facts.first_message or facts.open);
@@ -89,7 +65,6 @@ pub fn classify(facts: Facts, viewer: Viewer) Class {
     };
 }
 
-/// How many visible, unarchived Sessions sit in each standing; the overview's counts line.
 pub const Counts = struct {
     needs_you: usize = 0,
     working: usize = 0,
@@ -109,7 +84,6 @@ pub const Counts = struct {
 
 pub const Trouble = failure_class.Trouble;
 
-/// The Sessions a viewer holds, read one at a time, so the classifier needs neither a copy of them nor their owner's type.
 pub const Rows = struct {
     context: *const anyopaque,
     count: usize,
@@ -120,21 +94,13 @@ pub const Rows = struct {
     }
 };
 
-/// Provider trouble across the Sessions a viewer sees.
 pub const Band = struct {
     trouble: Trouble,
-    /// The Sessions retrying, for rate limits.
     sessions: u32 = 0,
     resets_at: ?u64 = null,
     provider: ?connection.Name = null,
 };
 
-/// The one provider trouble to tell the person about, or null. A failure is current until its scope answers again: a
-/// visible, unarchived row on its connection for a usage limit, otherwise on its provider and model, whose answered state (a
-/// finished turn, or a tool call it proposed) began at or after it. Rows on another provider say nothing about this one's quota
-/// or sign-in. Sign-in and key failures end
-/// at the viewer's last sign-in, a quota failure at its reset; the order of `Trouble` is the order of precedence, with
-/// rate limits last.
 pub fn trouble(rows: Rows, viewer: Viewer) ?Band {
     const Held = struct { row: usize, failed: WorkState.Failed };
     var newest: [std.enums.values(Trouble).len]?Held = @splat(null);
@@ -170,8 +136,6 @@ fn listedAndLive(facts: Facts, viewer: Viewer) bool {
     return facts.archive != .archived and classify(facts, viewer).visible;
 }
 
-/// `account_wide` is a usage limit, which every model of the connection shares, so an answer from any of them ends it; a
-/// credential or plan failure is only answered by the same model.
 fn reachedSince(rows: Rows, failed_row: usize, since: u64, viewer: Viewer, account_wide: bool) bool {
     const failed = rows.get(failed_row);
     for (0..rows.count) |index| {
@@ -189,9 +153,6 @@ const Probe = struct {
     standing: Standing,
 };
 
-// The work states with the standing each must have, written from the base client classification
-// independently of `session_work.standing`; a failed Turn is its own standing, and a waiting decision (`decidable`) asks
-// the person in every state.
 const probes = [_]Probe{
     .{ .work = .{ .idle = .{ .since = 1 } }, .standing = .done },
     .{ .work = .{ .pending = .{ .since = 1 } }, .standing = .queued },
@@ -218,7 +179,6 @@ test "SUI-169 a Session's class follows its work, archive state, listing and the
             const decidable = bits & 32 != 0;
             const open = bits & 64 != 0;
             for ([_]bool{ false, true }) |stop_pending| {
-                // A retry that has fallen due reads as pending work in its kind only; its standing follows the state handed in.
                 for ([_]u64{ 1_000, 5_000 }) |now_ms| {
                     const facts: Facts = .{ .state = &probe.work, .archive = archive, .in_list = in_list, .creator = creator, .pinned = pinned, .first_message = first_message, .from_person = from_person, .decidable = decidable, .open = open, .stop_pending = stop_pending, .provider = null, .model = "" };
                     const got = classify(facts, .{ .filter = filter, .now_ms = now_ms });
@@ -241,7 +201,6 @@ test "SUI-169 a Session's class follows its work, archive state, listing and the
                     var counts: Counts = .{};
                     counts.add(got);
                     const counted = got.visible and !archived;
-                    // This viewer's unanswered stop moves the Session into working for the count only.
                     const counted_as: Standing = if (stop_pending) .working else expected_standing;
                     try std.testing.expectEqual(counted and counted_as == .needs_you, counts.needs_you == 1);
                     try std.testing.expectEqual(counted and counted_as == .working, counts.working == 1);
@@ -300,7 +259,6 @@ test "SUI-170 provider trouble follows failures, answers since, sign-in and rese
     const proposed: WorkState = .{ .bash = .{ .since = 150, .call = 0, .description = null, .running = 1, .approvals = 0 } };
     const thinking: WorkState = .{ .working = .{ .since = 300 } };
 
-    // Each case is the rows of one list, then the band the viewer is told about.
     const Case = struct { rows: []const Facts, viewer: Viewer = viewer, expected: ?Band };
     var archived_answer = listedFacts(&answered_later, "codex", "m");
     archived_answer.archive = .archived;
@@ -319,13 +277,11 @@ test "SUI-170 provider trouble follows failures, answers since, sign-in and rese
         .{ .rows = &.{listedFacts(&quota, "codex", "m")}, .expected = .{ .trouble = .quota, .resets_at = now_s + 60, .provider = connection.Name.parse("codex") } },
         .{ .rows = &.{listedFacts(&spent_quota, "codex", "m")}, .expected = null },
         .{ .rows = &.{listedFacts(&other_failure, "codex", "m")}, .expected = null },
-        // A later answer on the same provider and model clears a sign-in failure; an earlier one, another model, another provider or a row nobody lists does not.
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), listedFacts(&answered_later, "codex", "m") }, .expected = null },
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), listedFacts(&proposed, "codex", "m") }, .expected = null },
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), listedFacts(&thinking, "codex", "m") }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("codex") } },
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), listedFacts(&answered_before, "codex", "m") }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("codex") } },
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), listedFacts(&answered_later, "codex", "other") }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("codex") } },
-        // A usage limit belongs to the connection: another model's answer ends it, another provider's does not; a plan failure stays per model.
         .{ .rows = &.{ listedFacts(&quota, "codex", "m"), listedFacts(&answered_later, "codex", "other") }, .expected = null },
         .{ .rows = &.{ listedFacts(&quota, "codex", "m"), listedFacts(&answered_later, "openai", "m") }, .expected = .{ .trouble = .quota, .resets_at = now_s + 60, .provider = connection.Name.parse("codex") } },
         .{ .rows = &.{ listedFacts(&plan, "codex", "m"), listedFacts(&answered_later, "codex", "other") }, .expected = .{ .trouble = .quota, .resets_at = now_s + 60, .provider = connection.Name.parse("codex") } },
@@ -333,29 +289,21 @@ test "SUI-170 provider trouble follows failures, answers since, sign-in and rese
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), archived_answer }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("codex") } },
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), unlisted_answer }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("codex") } },
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), empty_answer }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("codex") } },
-        // A sign-in after the failure clears a credential failure but not a quota failure.
         .{ .rows = &.{listedFacts(&sign_in, "codex", "m")}, .viewer = .{ .filter = .active, .now_ms = viewer.now_ms, .login_at = 100 }, .expected = null },
         .{ .rows = &.{listedFacts(&api_key, "codex", "m")}, .viewer = .{ .filter = .active, .now_ms = viewer.now_ms, .login_at = 99 }, .expected = .{ .trouble = .api_key, .provider = connection.Name.parse("codex") } },
         .{ .rows = &.{listedFacts(&quota, "codex", "m")}, .viewer = .{ .filter = .active, .now_ms = viewer.now_ms, .login_at = 5000 }, .expected = .{ .trouble = .quota, .resets_at = now_s + 60, .provider = connection.Name.parse("codex") } },
-        // Precedence, and the newest failure of a trouble is the one named.
         .{ .rows = &.{ listedFacts(&quota, "codex", "m"), listedFacts(&sign_in, "openai", "m"), listedFacts(&limited, "codex", "m") }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("openai") } },
         .{ .rows = &.{ listedFacts(&quota, "codex", "m"), listedFacts(&limited, "codex", "m") }, .expected = .{ .trouble = .quota, .resets_at = now_s + 60, .provider = connection.Name.parse("codex") } },
-        // The newest failure of a trouble is the one named, in either row order; a tie keeps the first row.
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), listedFacts(&newer_sign_in, "openai", "m") }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("openai") } },
         .{ .rows = &.{ listedFacts(&newer_sign_in, "openai", "m"), listedFacts(&sign_in, "codex", "m") }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("openai") } },
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), listedFacts(&sign_in, "openai", "m") }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("codex") } },
-        // Only the newest failure is judged against the answers: an answer to it hides an older failure of the same trouble too.
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), listedFacts(&newer_sign_in, "openai", "m"), listedFacts(&answered_later, "openai", "m") }, .expected = null },
-        // An archived or unlisted failure names nothing.
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), archived_failure }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("codex") } },
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), unlisted_failure }, .expected = .{ .trouble = .sign_in, .provider = connection.Name.parse("codex") } },
-        // A failure that is over, answered or ended, falls through to rate limits.
         .{ .rows = &.{ listedFacts(&spent_quota, "codex", "m"), listedFacts(&limited, "codex", "m") }, .expected = .{ .trouble = .rate_limit, .sessions = 1 } },
         .{ .rows = &.{ listedFacts(&sign_in, "codex", "m"), listedFacts(&answered_later, "codex", "m"), listedFacts(&limited, "codex", "n") }, .expected = .{ .trouble = .rate_limit, .sessions = 1 } },
-        // A reset time that has just been reached ends a quota failure; a sign-in at the failure's own second is the last that clears it.
         .{ .rows = &.{listedFacts(&edge_quota, "codex", "m")}, .expected = null },
         .{ .rows = &.{listedFacts(&sign_in, "codex", "m")}, .viewer = .{ .filter = .all, .now_ms = viewer.now_ms, .login_at = 101 }, .expected = null },
-        // Rate limits count their Sessions; a due retry reads as pending work, and other retries ask nothing.
         .{ .rows = &.{ listedFacts(&limited, "codex", "m"), listedFacts(&limited, "codex", "n"), listedFacts(&transient, "codex", "m") }, .expected = .{ .trouble = .rate_limit, .sessions = 2 } },
         .{ .rows = &.{ listedFacts(&due_limit, "codex", "m"), listedFacts(&transient, "codex", "m") }, .expected = null },
     };
@@ -364,8 +312,6 @@ test "SUI-170 provider trouble follows failures, answers since, sign-in and rese
         try std.testing.expectEqualDeep(case.expected, trouble(testRows(&case.rows), case.viewer));
     }
 
-    // The whole domain of the answered-since rule: a failed row on (codex, m) against another row's provider, model, work state and age.
-    // A usage limit is ended by an answer on its connection from any model; a sign-in or plan failure only by the same model.
     const Other = struct { provider: []const u8, model: []const u8 };
     const others = [_]Other{ .{ .provider = "codex", .model = "m" }, .{ .provider = "codex", .model = "other" }, .{ .provider = "openai", .model = "m" } };
     for ([_][]const u8{ "provider_quota", "provider_plan", "provider_http_401" }) |code| for (others) |other| for (std.enums.values(session_work.Kind)) |kind| for ([_]u64{ 90, 100, 110 }) |since| {

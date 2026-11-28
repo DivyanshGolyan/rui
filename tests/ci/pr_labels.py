@@ -20,12 +20,10 @@ MAX_DEPTH = 10
 
 
 def unavailable(error):
-    """A missing, deleted or transferred issue; Goal validation checks only the text."""
     return isinstance(error, subprocess.CalledProcessError) and re.search(r"HTTP (404|410)\b", error.stderr or "")
 
 
 def goal_issues(body, repo):
-    """Issue numbers named on visible goal lines (Goal: or Fixes), in order."""
     issue = re.compile(r"(?<![\w/])(?:#([0-9]+)|https://github\.com/" + re.escape(repo) + r"/issues/([0-9]+))(?![\w/])")
     numbers = []
     for text in goal_lines(body):
@@ -34,7 +32,6 @@ def goal_issues(body, repo):
 
 
 def workstream(api, repo, number):
-    """Workstream labels on the issue or its nearest labelled parent."""
     parent = re.compile(r"/repos/" + re.escape(repo) + r"/issues/([0-9]+)$")
     wanted = {name.casefold(): name for name in WORKSTREAMS}
     for _ in range(MAX_DEPTH):
@@ -66,7 +63,6 @@ def labels_for(api, repo, pr):
 
 
 def label(api, repo, pr):
-    """Add the PR's missing workstream labels; return what was added."""
     present = {entry["name"].casefold() for entry in pr["labels"]}
     missing = sorted(name for name in labels_for(api, repo, pr) if name.casefold() not in present)
     if missing:

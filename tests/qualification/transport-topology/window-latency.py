@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Disposable HTTP/2 receive-credit latency comparison against the real Host."""
 import hashlib
 import json
 import pathlib

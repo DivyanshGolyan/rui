@@ -23,7 +23,6 @@ pub fn verdict(expect: Expect, changed: u64, stated: u64) Verdict {
 }
 pub const Class = enum { none, ordinary, fencing };
 pub const Source = enum { statement, finish, reset };
-// Finding F3: all Store pass and recovery paths share this fencing list.
 pub fn fences(err: anyerror) bool {
     return err == error.StoreConnectionLost or err == error.CommitOutcomeUnknown or err == error.OwnershipLost;
 }
@@ -34,7 +33,6 @@ pub fn surviving(statement: Class, tail_failed: bool, finish: Class, reset: Clas
     return result;
 }
 
-// Expected values are transcribed from access.zig before its shell uses this core.
 test "SH-95 a pass is sent when it is full, repeats a statement or would not fit" {
     const modes = [_]struct { mode: Mode, cap: u8 }{
         .{ .mode = .read, .cap = 8 },   .{ .mode = .survey, .cap = 24 },
@@ -68,8 +66,6 @@ test "SH-96 a write must change the rows it states, and a fencing failure outran
     const S: ?Source = .statement;
     const F: ?Source = .finish;
     const R: ?Source = .reset;
-    // Each class dimension is none, ordinary, fencing. A failed tail is
-    // reached only when the statement class is none, so it has no other rows.
     const without_tail = [3][3][3]?Source{
         .{ .{ N, R, R }, .{ F, F, R }, .{ F, F, R } },
         .{ .{ S, S, R }, .{ S, S, R }, .{ F, F, R } },
@@ -82,7 +78,6 @@ test "SH-96 a write must change the rows it states, and a fencing failure outran
     var admitted: usize = 0;
     var excluded: usize = 0;
     for ([_]bool{ false, true }) |tail| for (classes, 0..) |statement, s| for (classes, 0..) |finish, f| for (classes, 0..) |reset, r| {
-        // passWith only steps the tail when no statement has failed.
         if (tail and statement != .none) {
             excluded += 1;
             continue;

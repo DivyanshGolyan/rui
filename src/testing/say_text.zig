@@ -1,8 +1,6 @@
-//! Test helpers that compare a notice as the footer draws it: its sign for attention, then its words.
 const std = @import("std");
 const Say = @import("../marks.zig").Say;
 
-/// `expected` is the line as the footer draws it, sign included, spelled out or given as a Say.
 pub fn expect(expected: anytype, said: Say) !void {
     var want_buffer: [2048]u8 = undefined;
     var shown_buffer: [2048]u8 = undefined;

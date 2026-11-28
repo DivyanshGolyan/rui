@@ -1,6 +1,3 @@
-//! One private saved Host document reader. Callers supply the canonical Host
-//! directory; selector policy, placement derivation and secret resolution live
-//! with their own owners. Scratch and parsed JSON belong to the wiping caller.
 const std = @import("std");
 const hs = @import("host_settings.zig");
 const start_report = @import("start_report.zig");
@@ -23,8 +20,6 @@ pub fn checkPreset(gpa: std.mem.Allocator, spec: std.json.ObjectMap) error{OutOf
 
 pub fn read(io: std.Io, settings_gpa: std.mem.Allocator, scratch: std.mem.Allocator, host: []const u8, settings: *hs.Settings, checks: hs.Checks, failure: *start_report.Failure) !std.json.Value {
     const path = try std.fs.path.join(scratch, &.{ host, "host.json" });
-    // Absence is not a private-file admission. Legacy or not-yet-created Host
-    // directories need no settings permissions until a document exists.
     _ = std.Io.Dir.cwd().statFile(io, path, .{ .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound => return .{ .object = .{} },
         else => return unreadable(failure),

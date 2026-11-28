@@ -66,24 +66,18 @@ pub const Served = provider_route.Served;
 pub const servedBuiltIns = provider_route.builtIns;
 pub const servedEntry = provider_route.builtIn;
 
-/// One served connection as host_info reports it: its name, label and route.
 pub const ConnectionFact = struct {
     name: connection.Name,
     label: provider_route.Label,
     route: Route,
-    /// The latest usage the Host saw this connection report; null until it has seen one.
     usage: ?UsageReading = null,
 };
 
-/// The served connections a Host reports, in served order, at most one per
-/// served name.
-/// host_info's capabilities as a Host reports them.
 pub const HostCapabilities = struct {
     bash: bool,
     connections: Connections = .{},
 };
 
-/// Fixture helper: the built-in connections served at each route, in provider order, and no others.
 pub fn connectionsOfRoutes(routes: std.enums.EnumFieldStruct(Provider, Route, null)) Connections {
     var out: Connections = .{};
     inline for (@typeInfo(Provider).@"enum".field_names) |field| {
@@ -105,7 +99,6 @@ pub const Connections = struct {
         return self.items[0..self.len];
     }
 
-    /// The route a name is served at, `unserved` when the name is absent.
     pub fn route(self: *const Connections, name: []const u8) Route {
         for (self.slice()) |fact| if (std.mem.eql(u8, fact.name.slice(), name)) return fact.route;
         return .unserved;
@@ -249,22 +242,18 @@ pub const PermissionDecisionCommand = command_input.PermissionDecisionCommand;
 
 pub const content_value = @import("content_value.zig");
 
-/// The certified part list of a Session-scoped Message or Action owner.
 pub const PublicParts = struct {
     store: Bounded(max_store_bytes) = .{},
     session: Bounded(max_session_bytes) = .{},
     owner: content_value.Owner = .{ .message = 0 },
 };
 
-/// One part's exact bytes, framed as conversation content.
 pub const PublicPartContent = struct {
     store: Bounded(max_store_bytes) = .{},
     session: Bounded(max_session_bytes) = .{},
     owner: content_value.Owner = .{ .message = 0 },
-    /// At most `input_parts.max_parts - 1`.
     part: u32 = 0,
     start: u64 = 0,
-    /// Requires `start` 0, exactly as conversation content.
     stream: bool = false,
 };
 
@@ -360,17 +349,11 @@ pub const ToolPresentation = tool_presentation.ToolPresentation;
 pub const ToolLine = tool_presentation.Line;
 pub const ToolCompletion = tool_presentation.Completion;
 
-/// A row's words and the Session they name, as facts: the words before the reference, the reference
-/// with the label the Store read for it, and the words after it. A UI draws the reference however it
-/// can, so none of them slices a byte offset or learns which tool wrote the row.
 pub const ToolLineJson = struct {
     value: ToolLine,
 
     pub const openapi_name = "ToolLine";
     pub const json_shape = .{ "{\"before\":", Hole{ .optional_string = max_tool_description_bytes }, ",\"peer\":", Hole{ .optional_json = NamedPeerJson }, ",\"after\":", Hole{ .optional_string = max_tool_description_bytes }, "}" };
-    /// `before` and `after` share one 200-byte budget, so their two holes never both reach their own
-    /// maximum. With a reference present both are strings, and the worst line splits the budget: its
-    /// escaped bytes are those of one 200-byte string plus the quotes of the second.
     const hole_bytes = Hole.maxBytes(.{ .optional_string = max_tool_description_bytes });
     pub const max_json_bytes = shapeBytes(json_shape) - 2 * hole_bytes + Hole.maxBytes(.{ .string = max_tool_description_bytes }) + "\"\"".len;
 
@@ -404,7 +387,6 @@ pub const ToolPresentationJson = struct {
     }
 };
 
-/// The exact text of a stored string, by its length and digest: the reference a hosted call's targets and pattern are served as.
 pub const ContentTextJson = struct {
     reference: content_value.Reference,
 
@@ -417,8 +399,6 @@ pub const ContentTextJson = struct {
     }
 };
 
-/// A hosted call's action as the wire carries it: what it did, the first targets' exact texts, how many targets the Store holds,
-/// and the pattern. The line a reader shows is not here: it is derived from these, and a client may derive its own.
 pub const HostedActionJson = struct {
     value: activity_facts.Item.HostedAction,
 
@@ -471,7 +451,6 @@ pub const NamedPeerJson = struct {
 
 pub const Origin = activity_facts.Item.Origin;
 
-/// Who admitted a Message: `{"person":{}}`, `{"peer":{"session":...,"label":...}}`, `{"action":"ID"}` or `{"server_event":{}}`.
 pub const OriginJson = struct {
     value: Origin,
 
@@ -782,8 +761,6 @@ pub const session_list_reply = struct {
     pub const changed_tail = facts ++ .{ "{\"through\":\"", Hole.decimal, "\",\"after_reference\":", Hole{ .string = session_id_bytes }, "}}" };
     pub const last_tail = facts ++ .{"null}"};
     pub const window_tail = facts ++ .{ "{\"first\":", Hole.optional_id, ",\"last\":", Hole.optional_id, ",\"more_above\":", Hole.boolean, ",\"more_below\":", Hole.boolean, "}}" };
-    /// A live page carries up to session_list_page_size full rows; a window page up to max_window_rows slim
-    /// rows. The reply bound is the larger of the two, so a window page fits the same budget.
     pub const max_bytes = shapeBytes(head) + @max(jsonListBytes(session_list_page_size, SessionRow.max_json_bytes), jsonListBytes(session_list.max_window_rows, ArchivedRow.Fields.max_json_bytes)) + maxShapeBytes(.{ full_tail, changed_tail, last_tail, window_tail });
 };
 
@@ -797,7 +774,6 @@ fn RequestOf(comptime Custody: type) type {
         const Request = @This();
 
         host_info: struct { store: Bounded(max_store_bytes) = .{} },
-        /// `drain_seconds` asks for a draining pause: 1..86400, or null for a plain stop.
         host_stop: struct { store: Bounded(max_store_bytes) = .{}, drain_seconds: ?u32 = null },
         host_pause: struct { store: Bounded(max_store_bytes) = .{}, paused: bool = false },
         configure: ConfigureCommand,
@@ -824,7 +800,6 @@ fn RequestOf(comptime Custody: type) type {
         public_part_content: PublicPartContent,
         skill_suggestions: ReadSkillSuggestions,
         model_list: struct { store: Bounded(max_store_bytes) = .{} },
-        /// `server` names one configured MCP server; null asks every server.
         tools_reload: struct { store: Bounded(max_store_bytes) = .{}, server: ?Bounded(@import("tool_record.zig").max_server_bytes) = null },
         tools_status: struct { store: Bounded(max_store_bytes) = .{} },
 
@@ -884,12 +859,6 @@ fn ParserOf(comptime Custody: type) type {
         captured: []const ContentField = &.{},
         spec_field: Bounded(32) = .{},
 
-        /// Members of every request object may come in any order, as JSON
-        /// allows, so a client generated in any language can build one (D212).
-        /// The first pass reads `version`, `kind` and `store` wherever they sit
-        /// and counts content strings as they arrive; the second sets the
-        /// command's arm in `out` and fills it in place, meeting the content
-        /// strings in the same order.
         pub fn parse(self: *Parser, out: *Request) !void {
             const start = self.source.start;
             const header = try self.scanHeader();
@@ -1360,7 +1329,6 @@ fn ParserOf(comptime Custody: type) type {
                             .content => if (entry.json_object) try self.readSchema(value, false) else try self.readContentString(value),
                             .tools => try self.readToolList(value),
                             .decimal_policy => try self.readSpecDecimal(&value.value),
-                            // The declaration's bytes arrive as a captured document, like an output schema; tool_record.app_tools validates them.
                             .app_tools => try self.readSchema(value, true),
                         }
                     },
@@ -1585,7 +1553,6 @@ fn ParserOf(comptime Custody: type) type {
             out.part = @intCast(part);
         }
 
-        /// `{"message":"ID"}` or `{"action":"ID"}`: exactly one known owner kind and a positive id.
         fn readOwner(self: *Parser) !content_value.Owner {
             try self.expectByte('{');
             var members: Members = .{};
@@ -1904,7 +1871,6 @@ fn ParserOf(comptime Custody: type) type {
             if (!std.unicode.utf8ValidateSlice(destination.slice())) return error.InvalidUtf8;
         }
 
-        /// Reads the placeholder of a captured document: an object schema, or an app tools array when `array`.
         fn readSchema(self: *Parser, field: *ContentField, comptime array: bool) !void {
             self.content_ordinal += 1;
             if (self.content_ordinal > self.captured.len) return if (array) error.NeedArray else error.NeedSchema;
@@ -2304,13 +2270,11 @@ pub const inspect_session_request = struct {
 pub const list_sessions_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"list_sessions\",\"store\":", store_hole, ",\"workspace\":", Hole{ .optional_string = max_workspace_bytes } };
     pub const archive = .{ ",\"archive\":\"", Hole{ .tag = SessionArchiveFilter }, "\"" };
-    /// The Archived window's archive: the constant `archived`, the only filter a window read takes.
     pub const archived_archive = .{",\"archive\":\"archived\""};
     pub const cursor = .{ ",\"after\":\"", Hole.decimal, "\",\"ceiling\":\"", Hole.decimal, "\"" };
     pub const since = .{ ",\"since\":\"", Hole{ .text = SinceToken.max_bytes }, "\"" };
     pub const through = .{ ",\"through\":\"", Hole.decimal, "\"" };
     pub const after_reference = .{ ",\"after_reference\":", Hole{ .string = session_id_bytes } };
-    /// The Archived window cursor, one field: `head`, `tail`, `below:<key>` or `above:<key>`.
     pub const window = .{ ",\"window\":\"", Hole{ .text = session_list.archived_cursor_text_bytes }, "\",\"limit\":\"", Hole.decimal, "\"" };
     pub const tail = .{"}"};
     pub const all = head ++ archive ++ cursor ++ since ++ through ++ after_reference ++ tail;
@@ -2341,7 +2305,6 @@ pub const activity_page_request = struct {
     pub const tail = .{"}"};
     pub const all = head ++ since ++ tail;
 };
-/// The Message admission or Action that holds a parts value: `{"message":"ID"}` or `{"action":"ID"}`.
 pub const OwnerJson = struct {
     owner: content_value.Owner,
 
@@ -2359,7 +2322,6 @@ pub const OwnerJson = struct {
     }
 };
 
-/// One stored Content value: exact text bytes, or a parts manifest with the owner that addresses its parts.
 pub const ContentValueJson = struct {
     value: content_value.Value,
 
@@ -2370,7 +2332,6 @@ pub const ContentValueJson = struct {
     pub const openapi_shapes = .{ text_shape, parts_shape };
     pub const max_json_bytes = maxShapeBytes(openapi_shapes);
 
-    /// Model text, which is never parts: an answer, an outcome, a call field.
     pub fn text(reference: content_value.Reference) ContentValueJson {
         return .{ .value = .{ .text = reference } };
     }
@@ -2387,7 +2348,6 @@ pub const ContentValueJson = struct {
     }
 };
 
-/// The stored input of an accepted Message, whose parts are owned by its admission.
 pub const MessageInputJson = struct {
     value: content_value.Value,
 
@@ -2411,17 +2371,14 @@ pub const public_part_content_request = struct {
     pub const all = head ++ stream ++ tail;
 };
 
-/// The whole certified part list of one parts value, written into a report capture.
 pub const public_parts_reply = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"public_parts\",\"session\":", session_hole, ",\"value\":", Hole{ .json = ContentValueJson }, ",\"parts\":[" };
     pub const text = .{ "{\"ordinal\":\"", Hole.decimal, "\",\"type\":\"text\",\"bytes\":\"", Hole.decimal, "\",\"sha256\":\"", Hole{ .hex = 32 }, "\"}" };
     pub const image = .{ "{\"ordinal\":\"", Hole.decimal, "\",\"type\":\"image\",\"mime\":", Hole{ .string = 10 }, ",\"width\":\"", Hole.decimal, "\",\"height\":\"", Hole.decimal, "\",\"name\":", Hole{ .optional_string = @import("input_parts.zig").max_name_bytes }, ",\"bytes\":\"", Hole.decimal, "\",\"sha256\":\"", Hole{ .hex = 32 }, "\"}" };
     pub const tail = .{"]}"};
     pub const max_part_bytes = maxShapeBytes(.{ text, image });
-    /// The whole reply at its largest: every part an image with the longest name.
     pub const max_bytes = shapeBytes(head) + @import("input_parts.zig").max_parts * (max_part_bytes + 1) + shapeBytes(tail);
 
-    /// The server's only writer of this reply: `head` once, then each `part`, then `finish`.
     pub fn Writer(comptime Capture: type) type {
         return struct {
             capture: *Capture,
@@ -2447,7 +2404,6 @@ pub const public_parts_reply = struct {
         };
     }
 
-    /// Renders one bounded shape on the stack, then hands the bytes to the capture.
     fn appendCapture(capture: anytype, comptime shape: anytype, args: anytype) !void {
         var buffer: [@max(shapeBytes(head), max_part_bytes, shapeBytes(tail))]u8 = undefined;
         var out: std.Io.Writer = .fixed(&buffer);
@@ -2457,7 +2413,6 @@ pub const public_parts_reply = struct {
 };
 pub const activity_content_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"activity_content\",\"store\":", store_hole, ",\"session\":", session_hole, ",\"position\":\"", Hole.decimal, "\",\"ordinal\":\"", Hole.decimal, "\"" };
-    /// Which of the row's exact texts to open; omitted is the first, which is the only one of every row but a hosted call.
     pub const field = .{ ",\"field\":\"", Hole.decimal, "\"" };
     pub const tail = .{"}"};
     pub const all = head ++ field ++ tail;
@@ -2624,7 +2579,6 @@ pub const action_read_reply = struct {
     pub const item = .{ "{\"ordinal\":\"", Hole.decimal, "\",\"key\":", Hole{ .string = 128 }, ",\"text\":", Hole{ .string = @import("action_read.zig").page_bytes }, "}" };
     pub const values_head = ",\"values\":{\"items\":";
     pub const values_tail = .{ ",\"next\":\"", Hole.decimal, "\",\"more\":", Hole.boolean, "}}" };
-    // The total text budget is shared by all items, rather than repeated per item.
     pub const max_bytes = maxShapeBytes(.{ head ++ pending, head ++ final, head ++ parts }) + values_head.len + 2 + jsonListBytes(@import("action_read.zig").page_items, shapeBytes(item) - 6 * @import("action_read.zig").page_bytes) + 6 * @import("action_read.zig").page_bytes + shapeBytes(values_tail);
 };
 
@@ -2671,7 +2625,6 @@ pub const command_observation_reply = struct {
     pub const cancelled = .{ ",\"result\":{\"status\":\"cancelled\",\"code\":", Hole{ .string = max_code_bytes }, "}" };
     pub const failed = .{ ",\"result\":{\"status\":\"failed\",\"code\":", Hole{ .string = max_code_bytes }, "}" };
     pub const work_base = .{ ",\"work\":{\"state\":", Hole{ .json = WorkStateJson }, ",\"first_action\":", Hole.optional_id };
-    // The observation reservation adds the exact same bounded derived fields as every work reply.
     pub const work = work_base ++ SessionWork.extra_fields ++ .{"}"};
     pub const recovery = .{ ",\"recovery\":", Hole{ .json = MessageRecoveryJson } };
 
@@ -2731,18 +2684,14 @@ pub const max_mutation_response_bytes = blk: {
     break :blk bytes;
 };
 
-/// One usage window a connection reported. `minutes` names the window whichever slot it came in (10080 is the week); `reset_at` is Unix seconds.
 pub const UsageWindow = struct { used_percent: f64, minutes: u64, reset_at: ?u64 };
 
-/// The latest usage a connection reported and when the Host saw it (Unix seconds).
 pub const UsageReading = struct { observed_at: u64, primary: ?UsageWindow, secondary: ?UsageWindow };
 
-/// A reported percentage above this is written as this: the wire keeps a bounded number.
 pub const max_usage_percent: f64 = 1_000_000;
 
 const usage_percent_bytes = 24;
 
-/// The percent a reply shows: never below zero (a signed zero is zero, so the Host's own output stays readable) and never above `max_usage_percent`.
 fn usagePercent(used: f64) f64 {
     if (!(used > 0)) return 0;
     return @min(used, max_usage_percent);
@@ -2785,7 +2734,6 @@ pub const host_info_reply = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"host_info\",\"store\":", Hole{ .string = max_store_bytes }, ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"active_capacity\":\"", Hole.decimal, "\",\"intake_capacity\":\"", Hole.decimal, "\",\"descriptor_limit\":\"", Hole{ .text = Hole.maxBytes(.decimal) }, "\",\"started_at\":\"", Hole.decimal, "\",\"custody_occupied\":\"", Hole.decimal, "\",\"paused\":", Hole.boolean };
     pub const doublewrite = .{ ",\"innodb_doublewrite\":", Hole{ .string = 32 } };
     pub const settings_digest = .{ ",\"settings_digest\":\"", Hole{ .hex = 32 }, "\"" };
-    /// The served connections: `connections_head`, one `connection` per served name separated by commas, then `connections_tail`.
     pub const connections_head = ",\"capabilities\":{\"bash\":true,\"connections\":[";
     pub const connection_entry = .{ "{\"name\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"label\":", Hole{ .string = @import("connection.zig").max_label_bytes }, ",\"route\":\"", Hole{ .tag = Route }, "\",\"usage\":", Hole{ .optional_json = UsageReadingJson }, "}" };
     pub const connections_tail = "]}}";
@@ -2803,35 +2751,27 @@ pub const model_list_reply = struct {
         return head.len + model_list.providersBytes(facts) + tail.len;
     }
 };
-/// `instance` names the Host that took the ask; `asked` lists the configured servers a reload asked, in configured order.
 pub const tools_reload_reply = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"tools_reload_reply\",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"asked\":[" };
     pub const entry = .{ "{\"server\":", Hole{ .string = @import("tool_record.zig").max_server_bytes }, ",\"generation\":\"", Hole.decimal, "\"}" };
     pub const tail = "]}";
-    /// The bound for `servers` configured servers, each one entry.
     pub fn maxBytes(comptime servers: usize) usize {
         return shapeBytes(head) + jsonListBytes(servers, shapeBytes(entry)) + tail.len;
     }
 };
-/// `instance` names the Host that replied; `servers` lists every configured server in configured order. `tools` counts the server's MCP tools in the set.
 pub const tools_status_reply = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"tools_status\",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"servers\":[" };
     pub const entry = .{ "{\"server\":", Hole{ .string = @import("tool_record.zig").max_server_bytes }, ",\"state\":\"", Hole{ .tag = @import("mcp/relist.zig").State }, "\",\"last\":\"", Hole{ .tag = @import("mcp/relist.zig").Last }, "\",\"finished\":\"", Hole.decimal, "\",\"tools\":\"", Hole.decimal, "\",\"left_out\":\"", Hole.decimal, "\",\"listen\":\"", Hole{ .tag = @import("mcp/listen.zig").State }, "\"}" };
     pub const tail = "]}";
-    /// The bound for `servers` configured servers, each one entry.
     pub fn maxBytes(comptime servers: usize) usize {
         return shapeBytes(head) + jsonListBytes(servers, shapeBytes(entry)) + tail.len;
     }
 };
 pub const host_stop_ack = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"host_stop_reply\",\"status\":\"acknowledged\"}";
-/// A draining pause in force: the Host stops once its running work ends, or
-/// at `until_unix_ms` at the latest.
 pub const host_drain_reply = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"host_stop_reply\",\"status\":\"draining\",\"until_unix_ms\":\"", Hole.decimal, "\"}" };
 pub const host_pause_reply = .{ "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"host_pause_reply\",\"paused\":", Hole.boolean, "}" };
 pub const max_response_bytes = @max(@max(max_mutation_response_bytes, max_host_info_response_bytes), @max(@max(host_stop_ack.len, shapeBytes(host_drain_reply)), shapeBytes(host_pause_reply)));
 
-// Trace and readiness paths used the pre-creation-receipt response bound.
-// Keep that independent of the larger, caller-owned mutation reply buffer.
 pub const max_diagnostic_buffer_bytes = blk: {
     var bytes: usize = max_control_error_response_bytes;
     for (std.meta.tags(CommandKind)) |kind| {
@@ -3270,7 +3210,6 @@ test "Archived window wire: the window and its row limit decode both ways, refus
         try std.testing.expectEqualDeep(case.window, request.window);
     }
 
-    // Encode and decode: the request field is written by the same shapes a client uses.
     var buffer: [512]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     const cursors = [_]session_list.ArchivedCursor{ .head, .tail, .{ .below = 77 }, .{ .above = 1 } };
@@ -3397,7 +3336,6 @@ test "protocol sparse creation preserves all omitted settings independent of fie
                 var source: MetadataSource = .{ .input = writer.buffered() };
                 const captured: Tested.ContentField = .{ .state = .value, .length = 3, .digest = contentDigest("abc") };
                 var parser: Tested.Parser = .{ .source = &source, .captured = &.{captured} };
-                // A creation without a model parses: the Host names it with every other missing setting.
                 const request = try parseForTest(&parser);
                 const configuration = if (comptime std.mem.eql(u8, kind, "message")) &request.message.configuration.? else &request.configure.configuration;
                 inline for (fields, 0..) |field, index| {
@@ -3809,7 +3747,6 @@ test "session pin parser requires an explicit desired value and binds semantic r
 }
 
 test "Action read request preserves canonical identity and optional cursor" {
-    // ARD-2
     const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"read_action\",\"store\":\"s\",\"session\":\"k7m2qx\",\"action\":\"42\"";
     inline for (.{ "}", ",\"offset\":\"0\"}", ",\"offset\":\"16383\"}" }, .{ 0, 0, 16383 }) |tail, offset| {
         var source: MetadataSource = .{ .input = head ++ tail };
@@ -3916,7 +3853,6 @@ test "diagnostic buffer retains the noncreation response bound" {
     }
 }
 
-/// Owner, part, start and stream grammar of `public_parts` and `public_part_content`.
 fn publicPartSelectorGrammar() !void {
     const Owner = content_value.Owner;
     const owners = [_]struct { json: []const u8, failure: ?anyerror = null, owner: Owner = .{ .message = 1 } }{
@@ -3949,7 +3885,6 @@ fn publicPartSelectorGrammar() !void {
     };
     for (owners) |owner| {
         var buffer: [512]u8 = undefined;
-        // The list takes exactly a session and an owner.
         for ([_][]const u8{ "", ",\"part\":\"0\"" }, 0..) |extra, index| {
             const json = try std.fmt.bufPrint(&buffer, "{{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"public_parts\",\"store\":\"s\",\"owner\":{s},\"session\":\"k7m2qx\"{s}}}", .{ owner.json, extra });
             var source: MetadataSource = .{ .input = json };
@@ -3986,7 +3921,6 @@ fn publicPartSelectorGrammar() !void {
             try std.testing.expectError(error.RouteKindMismatch, parseForTest(&wrong_parser));
         }
     }
-    // The request writers emit what the parser accepts.
     var body: RequestBuffer = .{};
     try body.appendShape(public_part_content_request.all, .{ "s", "k7m2qx", OwnerJson{ .owner = .{ .action = 42 } }, @as(u64, 7), @as(u64, 0) });
     var source: MetadataSource = .{ .input = body.slice() };
@@ -4026,7 +3960,6 @@ test "MCP tool reload and status requests round-trip, with an optional server na
         var parser = Tested.Parser{ .source = &source };
         try std.testing.expectError(error.UnexpectedField, parseForTest(&parser));
     }
-    // The shapes write what the parser reads, at their bounds.
     var named: FixedJsonBuffer(tools_reload_request.max_bytes) = .{};
     try named.appendShape(tools_reload_request.named, .{ "s", "docs" });
     try std.testing.expect(try std.json.validate(std.testing.allocator, named.slice()));

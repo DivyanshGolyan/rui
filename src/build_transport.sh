@@ -69,11 +69,6 @@ exit 1
 SHIM
 chmod +x "$no_packages"
 
-# Linux runners have a host pkg-config and the Mac runner has none (#1932). PATH here
-# mirrors every entry, in order, as its own link directory with pkg-config left out,
-# so no step can reach a host copy. Keeping one directory per entry keeps a wrapper
-# that runs "the next command of its name on PATH" (an rm guard, a compiler cache)
-# able to find that next command, which one flat directory would hide.
 hidden_root="$build_root/path"
 hidden_path=
 entry_index=0
@@ -81,7 +76,6 @@ old_ifs=$IFS
 IFS=:
 set -f
 for dir in $PATH; do
-    # Globbing stays off only while PATH is split; each entry below globs its own directory.
     set +f
     case "$dir" in
         /*) ;;

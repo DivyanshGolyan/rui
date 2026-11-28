@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Keep one deps-behind issue listing pinned dependencies behind upstream (#1893).
-
-Reads the pins in build.zig.zon, asks each tracked upstream for its newest
-release and keeps a single open issue current. Never fails its run, never
-opens a PR, never closes the issue.
-"""
 import os
 import re
 import subprocess

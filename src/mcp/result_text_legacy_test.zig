@@ -1,4 +1,3 @@
-//! Frozen base renderer used only by the excerpt compatibility oracle.
 const std = @import("std");
 const utf8_validation = @import("../utf8_validation.zig");
 const reply = @import("reply.zig");
@@ -118,8 +117,6 @@ fn render(out: *std.Io.Writer, ended: Ended) !Code {
     return renderSink(&sink, ended, true);
 }
 
-/// Render text to sink.out and deliver image blocks to sink.image/badImage.
-/// Callbacks receive the parsed block and its original JSON, borrowed from ended.
 pub fn renderParts(sink: anytype, ended: Ended) !Code {
     return renderSink(sink, ended, false);
 }

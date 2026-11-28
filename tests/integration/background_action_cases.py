@@ -1,4 +1,3 @@
-"""Real-Host background Action cases shared by the focused and Bash fixtures."""
 import hashlib
 import json
 import shlex
@@ -378,7 +377,6 @@ def prove_automatic_background(state, *, deadline=None):
 
 
 def prove_message_background_and_stop(state, *, deadline=None):
-    """A new Message interrupts a running call, then the model stops it."""
     from bash_fixture import dispose_owner_case
 
     deadline = time.monotonic() + 180 if deadline is None else deadline
@@ -465,7 +463,6 @@ def prove_message_background_and_stop(state, *, deadline=None):
     return evidence
 
 def prove_client_action_stop(state, *, deadline=None):
-    """Stop through capture and native ingress, including lost-output recovery."""
     from bash_fixture import dispose_owner_case
     from canonical_fixture import announced
 
@@ -505,7 +502,6 @@ def prove_client_action_stop(state, *, deadline=None):
             command("action", "background", "--store", store, "--session", session, "--action", action,
                     "--key", "background", "--record", case / "background.json")
             wait_for(lambda: fixture.completed_observation(store, "message"), "original receipt continuation")
-            # A generated handle is delivered before the deliberately lost reply.
             pending = subprocess.run([str(fixture.RUI), "action", "stop", "--store", str(store), "--session", session, "--action", action,
                                       "--test-drop-reply", "after-commit"], text=True, capture_output=True, timeout=15)
             assert pending.returncode == 4 and pending.stdout == "" and "[reply_unconfirmed]" in pending.stderr, pending
@@ -547,7 +543,6 @@ def prove_client_action_stop(state, *, deadline=None):
 
 
 def prove_background_action_values(state, *, deadline=None):
-    """Values wake the Session in order while their Bash Action stays alive."""
     from bash_fixture import dispose_owner_case
 
     deadline = time.monotonic() + 150 if deadline is None else deadline

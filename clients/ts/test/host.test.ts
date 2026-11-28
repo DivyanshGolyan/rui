@@ -31,7 +31,6 @@ function newStore(): string {
 	return join(realpathSync(mkdtempSync(join(tmpdir(), "rui-ts-"))), "store");
 }
 
-// Rui.connect uses mkdtemp(tmpdir() + "/rui-"), whose suffix is six alphanumerics.
 const clientRuntimeName = /^rui-[A-Za-z0-9]{6}$/;
 
 function runtimeDirs(): Set<string> {
@@ -136,9 +135,6 @@ test("an explicit interface never adopts a competing Host for either Store", { s
 	}
 });
 
-// A Buffer directory travels as hex bytes. Only invalid UTF-8 (0xff) can show
-// lossy text decoding, and APFS refuses such names (EILSEQ), as #1419 found
-// for credential files; macOS keeps the byte route with a name it accepts.
 for (const [name, suffix, platformSkip] of [
 	["OS-byte", Buffer.of(255), process.platform === "darwin" ? "APFS refuses non-UTF-8 file names" : false],
 	["non-ASCII UTF-8 byte", Buffer.from("\u00e9"), false],

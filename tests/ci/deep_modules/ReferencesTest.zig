@@ -1,6 +1,3 @@
-//! The tests for References.zig (deep-modules U9): the access classification as one table,
-//! and fixtures that collect must read as written. Expected values are written by hand.
-
 const std = @import("std");
 const Ast = std.zig.Ast;
 const Fixture = @import("Fixture.zig");
@@ -21,7 +18,6 @@ const holder_source =
 
 const Row = struct { stmt: []const u8, expect: Access };
 
-/// Each statement puts `x.f` (or `x.f.g`) in one place. A context that uses no place gives copy.
 const rows = [_]Row{
     .{ .stmt = "x.f = v;", .expect = .assign },
     .{ .stmt = "x.f += 1;", .expect = .assign },
@@ -41,7 +37,6 @@ const rows = [_]Row{
     .{ .stmt = "x.f.* = v;", .expect = .assign },
 };
 
-/// The access of the `x.f` access in the statement, taken from the last context that gives it a place, as `collect` does.
 fn accessIn(tree: *const Ast, field: Ast.Node.Index) Access {
     var found: Access = .copy;
     for (0..tree.nodes.len) |i| {
@@ -52,7 +47,6 @@ fn accessIn(tree: *const Ast, field: Ast.Node.Index) Access {
     return found;
 }
 
-/// The `x.f` node: the first field access on `x` whose name is `f`.
 fn fieldNode(tree: *const Ast) ?Ast.Node.Index {
     for (0..tree.nodes.len) |i| {
         const node: Ast.Node.Index = @fromBackingInt(@intCast(i));
@@ -127,22 +121,14 @@ test "collect finds decls across files, methods on typed params, field writes th
     const list = loaded.item("src/main.zig", "Cell.list");
     const cell = loaded.item("src/main.zig", "Cell");
 
-    // A decl reached through an import alias: `a.Thing` in g's parameter type.
     try testing.expectEqual(Access.copy, accessOf(refs, thing, loaded.item("src/main.zig", "g")).?);
-    // A method call on a typed parameter: `c.bump()`.
     try testing.expectEqual(Access.copy, accessOf(refs, bump, loaded.item("src/main.zig", "g")).?);
-    // A field write through self: `self.n += 1` in bump.
     try testing.expectEqual(Access.assign, accessOf(refs, n, bump).?);
-    // A read of self's field: `return self.n` in read.
     try testing.expectEqual(Access.copy, accessOf(refs, n, loaded.item("src/main.zig", "Cell.read")).?);
-    // An index write through a typed param: `c.list[0] = 1` in idx.
     try testing.expectEqual(Access.assign, accessOf(refs, list, loaded.item("src/main.zig", "idx")).?);
-    // A borrow: `return &c.n` in ptr.
     try testing.expectEqual(Access.borrow, accessOf(refs, n, loaded.item("src/main.zig", "ptr")).?);
-    // Struct literal field names with a known result type, from the return type and a var annotation.
     try testing.expectEqual(Access.copy, accessOf(refs, n, loaded.item("src/main.zig", "lit")).?);
     try testing.expectEqual(Access.copy, accessOf(refs, list, loaded.item("src/main.zig", "decl")).?);
-    // The annotated type name itself is a reference.
     try testing.expectEqual(Access.copy, accessOf(refs, cell, loaded.item("src/main.zig", "decl")).?);
 }
 
@@ -159,7 +145,6 @@ test "references in test blocks and receivers of unknown type record nothing" {
         try testing.expect(ref.item != probe);
         try testing.expect(ref.item != probe_q);
     }
-    // `v.count` and `v.bump()` on an anytype parameter: nothing is recorded in h.
     const h = loaded.item("src/main.zig", "h");
     for (refs) |ref| try testing.expect(ref.holder != h);
 }
@@ -203,7 +188,6 @@ test "a function nested in a function body binds its params and locals in the ho
     const loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = nested_source }}, "src/main.zig");
     const refs = try References.collect(a, &loaded.sources, &loaded.items);
 
-    // `alias.n` in the nested read: alias is a local of read, typed from the parameter c: *Cell.
     const n = loaded.item("src/main.zig", "Cell.n");
     try testing.expectEqual(Access.copy, accessOf(refs, n, loaded.item("src/main.zig", "outer")).?);
 }
@@ -228,11 +212,8 @@ test "an anytype parameter takes the one type its production calls agree on, and
     const loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = anytype_source }}, "src/main.zig");
     const refs = try References.collect(a, &loaded.sources, &loaded.items);
 
-    // Both calls of show pass a *Cell, so v is a *Cell and `v.n` is a read of Cell.n.
     const n = loaded.item("src/main.zig", "Cell.n");
     try testing.expectEqual(Access.copy, accessOf(refs, n, loaded.item("src/main.zig", "show")).?);
-    // other is called with a *Cell and a Cell: no single type, so nothing is recorded in other.
-    // esc is used as a value (`cb = esc`), so its callers cannot all be seen: nothing is recorded in esc.
     for (refs) |ref| {
         try testing.expect(ref.holder != loaded.item("src/main.zig", "other"));
         try testing.expect(ref.holder != loaded.item("src/main.zig", "esc"));

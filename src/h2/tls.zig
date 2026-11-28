@@ -14,16 +14,9 @@ pub const Context = struct {
     bio_method: *c.BIO_METHOD,
     deferred: bool,
 
-    /// TLS 1.2 or later, with only the AEAD suites HTTP/2 allows on 1.2 and
-    /// no renegotiation (RFC 9113 9.2), so no certificate arrives after the
-    /// verified one; ALPN `h2` only; no session cache, so every
-    /// connection verifies the peer afresh; RELEASE_BUFFERS, so an idle
-    /// connection holds no OpenSSL record buffers; partial writes from a
-    /// moving buffer, for nghttp2's frame buffer.
     pub fn init(trust: h2.Trust) h2.EndpointError!Context {
         const ctx = tls_client.newContext() orelse return error.OutOfMemory;
         errdefer c.SSL_CTX_free(ctx);
-        // Inverted convention: 0 is success.
         if (c.SSL_CTX_set_alpn_protos(ctx, alpn_h2, alpn_h2.len) != 0) return error.OutOfMemory;
         const bio_method = newBioMethod() orelse return error.OutOfMemory;
         errdefer c.BIO_meth_free(bio_method);
@@ -127,7 +120,6 @@ pub fn newBioMethod() ?*c.BIO_METHOD {
 pub fn attachSocket(ssl: *c.SSL, method: *c.BIO_METHOD, fd: std.posix.fd_t) bool {
     const bio = c.BIO_new(method) orelse return false;
     c.BIO_set_data(bio, @ptrFromInt(@as(usize, @intCast(fd)) + 1));
-    // One BIO for both directions consumes one reference.
     c.SSL_set_bio(ssl, bio, bio);
     return true;
 }

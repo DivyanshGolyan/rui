@@ -77,7 +77,6 @@ class RoundTripHistoryTests(unittest.TestCase):
                 histories[index] = [*request["input"][1:], reasoning, message]
 
     def test_ci_82_round_trip_history_oracle_rejects_corruption(self):
-        # CI-82
         transport.assert_round_trip_history(self.streams, 2, 3, self.answers, self.sessions)
         baseline, *original = json.loads(self.streams[-1][3])["input"]
         mutations = {
@@ -351,7 +350,6 @@ class ManagedDescriptorTests(unittest.TestCase):
                         self.assertEqual(kwargs["required_fields"]["intake_capacity"], str(intake))
                         self.assertEqual(kwargs["required_fields"]["descriptor_requirement"], str(limit))
                         self.assertEqual(kwargs["required_fields"]["descriptor_limit"], str(limit))
-                        # Each probe sits one below the minimum intake's requirement, first assuming 3 inherited descriptors.
                         below_minimum = full - inherited - codex_h2.ORDINARY_EXCHANGE_DESCRIPTORS * (100 - 10) - 1
                         self.assertEqual(launches, [below_minimum + 3] + ([below_minimum + 4] if inherited == 4 else []))
                         return SimpleNamespace(pid=1), {}

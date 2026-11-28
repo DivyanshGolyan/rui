@@ -6,7 +6,6 @@ const keymap = @import("keymap.zig");
 pub fn event(editor: *Editor, input: vaxis.vxfw.Event, pasting: bool, failure: *?[]const u8) Editor.KeyOutcome {
     const outcome = editor.appEvent(keymap.every, input, pasting);
     switch (outcome) {
-        // The editor owns the lock; this only reports the refusal.
         .refused => failure.* = " · text couldn't be entered",
         .append, .redraw, .submit => failure.* = null,
         else => {},

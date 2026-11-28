@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Read a Store seeded by the `seed CLI mixed parts fixture` unit test."""
 import hashlib
 import json
 import pathlib
@@ -8,7 +7,6 @@ import tempfile
 import subprocess
 import sys
 
-# Both build artifacts must remain addressable after the seed changes cwd.
 sys.argv[1:3] = [str(pathlib.Path(arg).resolve()) for arg in sys.argv[1:3]]
 
 import host_process
@@ -26,7 +24,6 @@ def refused(*arguments):
 
 
 def INS_10_public_part_cli(store, seed, values):
-    # INS-10: the exact list for each owner, the exact bytes of every part, and refusals without payload.
     parts = []
     for ordinal, (kind, content, media) in enumerate(values):
         part = {"ordinal": str(ordinal), "type": kind}
@@ -57,20 +54,15 @@ def INS_10_public_part_cli(store, seed, values):
             wrong = ["--store", str(store), "--session", session, flag, identity]
             refused(resource, "list-parts", *wrong)
             refused(resource, "read-part", *wrong, "--part", "1")
-    # Both owners hold one deduplicated value.
     assert len(identities) == 1, identities
     text = ["--store", str(store), "--session", seed["session"], "--admission", seed["text_admission"]]
     refused("session", "list-parts", *text)
     refused("session", "read-part", *text, "--part", "0")
-    # An Action read projects the parts value with its owner instead of refusing it.
     read = fixture.command("action", "read", "--store", str(store), "--session", seed["session"], "--action", seed["action"])
     content = read["final"]["content"]
     assert content["type"] == "parts" and content["owner"] == {"action": seed["action"]}, read
     assert (content["bytes"], content["sha256"]) in identities, read
-    # An offset into a parts value has no text to window.
     refused("action", "read", "--store", str(store), "--session", seed["session"], "--action", seed["action"], "--offset", "1")
-    # Keyed observation of a compound Message reports its parts form (CLI-19 owns identity agreement);
-    # the Host keeps serving.
     observation = fixture.command("request", "inspect", "--store", str(store),
                                   "--key", "cli-mixed-message")["observation"]
     assert (observation["status"], observation["kind"], observation["target"]) == (

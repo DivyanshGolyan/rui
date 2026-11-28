@@ -9,8 +9,6 @@ pub const max_label_bytes = saved_label.max_label_bytes;
 
 pub const max_session_bytes = session_id.max_reference_bytes;
 
-/// A Session a row points at: its reference as written, and the label the Store holds when the row is read.
-/// A writer supplies the reference alone; the label is filled in at read, so a rename shows on every row.
 pub const NamedPeer = struct {
     session: Bounded(max_session_bytes),
     label: Bounded(max_label_bytes) = .{},
@@ -20,12 +18,6 @@ pub const NamedPeer = struct {
     }
 };
 
-/// What a tool row says: one line of words with at most one typed reference inside it.
-///
-/// `words` holds the line without the reference's name; `link.at` is where that name belongs, so the
-/// words and the reference stay separate facts and every surface decides for itself how to draw a link.
-/// A Line that exists is valid: `plain` and `linked` are the only ways to make one, and a read checks
-/// the same rules again (`valid`) before it hands the Line to a reader.
 pub const Line = struct {
     words: Bounded(max_description_bytes) = .{},
     link: ?Link = null,
@@ -36,20 +28,15 @@ pub const Line = struct {
 
     pub const Error = error{InvalidLine};
 
-    /// Words alone: a Bash description, "Find tools", an MCP call's description argument.
     pub fn plain(words: []const u8) Error!Line {
         if (!ToolPresentation.validDescription(words)) return error.InvalidLine;
         return .{ .words = Bounded(max_description_bytes).from(words) catch return error.InvalidLine };
     }
 
-    /// The line a saved label reads as: savedWords as a plain Line. Total.
     pub fn ofSaved(saved: []const u8) Line {
         return plain(saved_label.callWords(saved).slice()) catch unreachable;
     }
 
-    /// Words with one Session named between them: `linked("Messaged ", id, "")`.
-    /// `before` and `after` are the tool's own words, so they are never cut to fit; a reference too long
-    /// for the line is the caller's error, not a truncation.
     pub fn linked(before: []const u8, session: []const u8, after: []const u8) Error!Line {
         var line: Line = .{ .link = .{ .at = before.len, .peer = .{
             .session = Bounded(max_session_bytes).from(session) catch return error.InvalidLine,
@@ -62,8 +49,6 @@ pub const Line = struct {
         return line;
     }
 
-    /// The Line as a wire or Store read hands it over: words, an optional reference with the label
-    /// that read saw, words. The one way a Line enters this process from outside.
     pub fn fromParts(before: []const u8, peer: ?NamedPeer, after: []const u8) Error!Line {
         const named = peer orelse {
             if (after.len != 0) return error.InvalidLine;
@@ -74,14 +59,12 @@ pub const Line = struct {
         return line;
     }
 
-    /// The label the Store read for this Line's reference. A Line without one keeps its ID.
     pub fn setLabel(self: *Line, label: []const u8) Error!void {
         const link = if (self.link) |*value| value else return error.InvalidLine;
         if (!validLabel(label)) return error.InvalidLine;
         link.peer.label = Bounded(max_label_bytes).from(label) catch return error.InvalidLine;
     }
 
-    /// Every rule a Line obeys, checked again on the way out of the Store.
     pub fn valid(self: *const Line) bool {
         if (self.words.len > max_description_bytes or !std.unicode.utf8ValidateSlice(self.words.slice())) return false;
         if (!oneLine(self.words.slice())) return false;
@@ -93,7 +76,6 @@ pub const Line = struct {
         return true;
     }
 
-    /// The Line as a plain call description, a reference standing as its name; null when it does not fit.
     pub fn description(self: *const Line) ?Bounded(max_description_bytes) {
         var out: Bounded(max_description_bytes) = .{};
         var walk = self.parts();
@@ -109,7 +91,6 @@ pub const Line = struct {
         return out;
     }
 
-    /// The Line in display order: words before the reference, the reference, words after it.
     pub fn parts(self: *const Line) Parts {
         return .{ .line = self };
     }
@@ -134,7 +115,6 @@ pub const Line = struct {
         }
     };
 
-    /// The Line as text, a reference standing as its name: the transcript tool, search, logs, ASCII output.
     pub fn writePlain(self: *const Line, out: *std.Io.Writer) !void {
         var walk = self.parts();
         while (walk.next()) |part| switch (part) {
@@ -164,11 +144,8 @@ pub const Line = struct {
 };
 
 pub const ToolPresentation = struct {
-    /// The words of the row. Null only for a call no tool served (`unknown_tool`, `invalid_arguments`).
     line: ?Line,
     code: Code,
-    /// The mark this row shows, decided once by `signOf` where the row is read. Every surface maps a
-    /// Sign to its own glyph, so none of them repeats that rule.
     sign: Sign,
     publication_position: ?u64,
 
@@ -188,8 +165,6 @@ pub const ToolPresentation = struct {
         unknown_tool,
         invalid_arguments,
 
-        /// Whether a row of this code sits against the row after it with no blank line between. Only a plain
-        /// success does: a background call has the same mark but is still running work, so it keeps its space.
         pub fn packs(self: Code) bool {
             return switch (self) {
                 .succeeded => true,
@@ -197,7 +172,6 @@ pub const ToolPresentation = struct {
             };
         }
 
-        /// The words after a row's mark that its code adds to the call's own words, or null when the mark says it all.
         pub fn words(self: Code) ?[]const u8 {
             return switch (self) {
                 .unresolved, .pending_permission, .succeeded, .failed, .cancelled => null,
@@ -214,8 +188,6 @@ pub const ToolPresentation = struct {
 
     pub const Sign = enum { needs_you, active, finished, sent, failed, stopped };
 
-    /// The one constructor a Store read uses: the line as saved, the code as derived, the finish the tool chose.
-    /// A call no tool served has no words, and nothing else may lack them.
     pub fn of(line: ?Line, code: Code, completion: Completion, publication_position: ?u64) error{CorruptStore}!ToolPresentation {
         if (line) |shown| if (!shown.valid()) return error.CorruptStore;
         if (line == null) switch (code) {
@@ -225,7 +197,6 @@ pub const ToolPresentation = struct {
         return .{ .line = line, .code = code, .sign = signOf(code, completion), .publication_position = publication_position };
     }
 
-    /// True when this row's mark is one its code could have produced: the check an ingress makes.
     pub fn consistent(self: *const ToolPresentation) bool {
         return self.sign == signOf(self.code, .done) or self.sign == signOf(self.code, .sent);
     }
@@ -277,12 +248,8 @@ test "TPR-5 a tool code says once whether its row packs against the next and the
     }
 }
 
-/// What kind of finish a successful call was. Closed: a new member is a wire change.
-/// `sent` means the call handed work to another Session, so the row reads as an arrow, not a tick.
 pub const Completion = enum(u8) { done, sent };
 
-/// The one rule that turns a resolution and a tool's chosen finish into a mark.
-/// A tool's choice refines a successful finish alone; failure, denial and cancellation stay the system's.
 pub fn signOf(code: ToolPresentation.Code, completion: Completion) ToolPresentation.Sign {
     return switch (code) {
         .unresolved => .active,
@@ -332,10 +299,8 @@ test "TPR-1 a tool row's line keeps its words and its reference apart in display
         .{ .line = Line.linked("Messaged ", "k7m2qx", ""), .plain = "Messaged k7m2qx", .parts = &.{ "w:Messaged ", "p:k7m2qx" } },
         .{ .line = Line.linked("Read ", "k7m2qx", "'s transcript"), .plain = "Read k7m2qx's transcript", .parts = &.{ "w:Read ", "p:k7m2qx", "w:'s transcript" } },
         .{ .line = Line.linked("", "k7m2qx", " answered"), .plain = "k7m2qx answered", .parts = &.{ "p:k7m2qx", "w: answered" } },
-        // Words may be blank when a reference carries the line, and a café in them stays one scalar wide.
         .{ .line = Line.linked("", "k7m2qx", ""), .plain = "k7m2qx", .parts = &.{"p:k7m2qx"} },
         .{ .line = Line.linked("Café ", "k7m2qx", ""), .plain = "Café k7m2qx", .parts = &.{ "w:Café ", "p:k7m2qx" } },
-        // Invalid: blank words with no reference, newlines, overlong words, an empty or unprintable reference.
         .{ .line = Line.plain("") },
         .{ .line = Line.plain(" \t") },
         .{ .line = Line.plain("one\ntwo") },
@@ -388,7 +353,6 @@ test "TPR-1 a reference's label comes from the read and replaces its ID in the w
         try std.testing.expectError(error.InvalidLine, line.setLabel(invalid));
     var words = try Line.plain("Find tools");
     try std.testing.expectError(error.InvalidLine, words.setLabel("Review the WAL"));
-    // A Line read back with a reference inside a scalar, or past its words, is not a Line.
     var split = try Line.linked("Café ", "k7m2qx", "");
     split.link.?.at = 4;
     try std.testing.expect(!split.valid());

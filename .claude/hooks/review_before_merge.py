@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Refuse a merge or auto-merge of a Rui PR whose latest review is missing or unclean (tests/ci/merge_review.py).
-
-An unreadable review record (no network, no `gh`) lets the merge through with a warning:
-the hook catches a forgotten review, and GitHub's own checks still gate the merge.
-"""
 import json
 import re
 import shlex
@@ -15,7 +10,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests" / "ci"))
 
 REPO = "DivyanshGolyan/rui"
 MERGE_TOOLS = ("mcp__github__merge_pull_request", "mcp__github__enable_pr_auto_merge")
-# `gh pr merge` options that take a value, so the value is not mistaken for the PR selector.
 VALUE_FLAGS = {"-b", "--body", "-F", "--body-file", "-t", "--subject", "-A", "--author-email", "--match-head-commit"}
 SELECTOR = re.compile(r"^(?:https?://\S*/pull/|#)?(\d+)/?$")
 
@@ -25,7 +19,6 @@ def gh_view(command):
 
 
 def selector_number(selector, repo, view=gh_view):
-    """The PR number a `gh pr merge` selector names; a branch or none means the current branch's PR (gh resolves it)."""
     match = SELECTOR.match(selector or "")
     if match:
         return int(match[1])
@@ -33,7 +26,6 @@ def selector_number(selector, repo, view=gh_view):
 
 
 def gh_merges(command):
-    """(repo, selector) for each `gh pr merge` and each PUT to .../pulls/N/merge in a shell command."""
     merges = []
     for segment in re.split(r"[;&|\n]+", command):
         try:
@@ -62,7 +54,6 @@ def gh_merges(command):
 
 
 def merged_prs(payload, view=gh_view):
-    """The Rui PR numbers this tool call would merge; resolving a branch selector may call `gh`."""
     tool, args = payload.get("tool_name", ""), payload.get("tool_input", {})
     if tool in MERGE_TOOLS:
         slug = f"{args.get('owner')}/{args.get('repo')}"
@@ -74,7 +65,6 @@ def merged_prs(payload, view=gh_view):
 
 
 def judge(payload, pr_refusal, view=gh_view):
-    """(exit code, message) for a tool call; an unreadable review record lets the merge through."""
     try:
         for number in merged_prs(payload, view):
             if reason := pr_refusal(int(number)):

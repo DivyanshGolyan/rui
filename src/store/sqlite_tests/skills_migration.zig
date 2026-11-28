@@ -90,7 +90,6 @@ test "skills schema 56 wire 9 upgrades populated rows to the current Store" {
 
 test "skills schema 58 wire 10 upgrades populated archive and refusal rows to the current Store" {
     const Extra = struct {
-        /// Format 85 has no session_archive table; the archive request is named by session.archive_seq.
         fn seed(raw: *c.sqlite3, archive: *const protocol.SessionArchiveCommand, refused: *const wire_request.MessageCommand, archive_column: bool) !void {
             const archive_digest = archive.semanticDigest();
             const refusal_digest = refused.semanticDigest();

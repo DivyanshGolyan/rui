@@ -1,7 +1,3 @@
-//! The engine contract: what every engine must honour for the Store's rule suites to run on one engine
-//! (docs/contracts/store.md "Store tests per engine"). Each test owns one promise;
-//! promises that name a MySQL-only witness run it on the plain MySQL leg only, and the rule suites use SQLite alone.
-
 const action_domain = @import("domain/action.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
@@ -72,7 +68,6 @@ const ms = @import("mysql_session_tests.zig");
 const mt = @import("mysql_testing.zig");
 const pt = @import("pin_tests.zig");
 
-// Fixtures moved from the mechanism suites (src/store/tests/transition.zig, access.zig and the rest).
 const Worker = struct {
     storage: *pt.Store,
     gate: *std.Io.Event,
@@ -450,7 +445,6 @@ fn contentRoundBudget(engine: store_testing.Engine, point: EntryPoint) u16 {
     };
 }
 
-// Moved from src/store/tests/transition.zig: "a transition's commit lands its writes, positions and identities and answers committed"
 fn sh103_a_transition_s_commit_lands_its_writes(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -469,7 +463,6 @@ fn sh103_a_transition_s_commit_lands_its_writes(case: *store_testing.Case) !void
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/tests/transition.zig: "a transition that ends done leaves nothing it queued"
 fn sh103_a_transition_that_ends_done_leaves_nothing(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -484,7 +477,6 @@ fn sh103_a_transition_that_ends_done_leaves_nothing(case: *store_testing.Case) !
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/tests/transition.zig: "a transition's declined guard answers declined and leaves nothing it queued"
 fn sh103_a_transition_s_declined_guard_answers_declined(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -499,7 +491,6 @@ fn sh103_a_transition_s_declined_guard_answers_declined(case: *store_testing.Cas
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/tests/transition.zig: "a transition's failure hook runs when a step or its commit fails, and only then"
 fn sh103_a_transition_s_failure_hook_runs_when(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -521,7 +512,6 @@ fn sh103_a_transition_s_failure_hook_runs_when(case: *store_testing.Case) !void 
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/tests/transition.zig: "a transition's guard that it does not decline fails it and leaves nothing it queued"
 fn sh103_a_transition_s_guard_that_it_does(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -536,7 +526,6 @@ fn sh103_a_transition_s_guard_that_it_does(case: *store_testing.Case) !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live reused savepoint replaces its position and preserves earlier writes"
 fn sh5_store_mysql_live_reused_savepoint_replaces_its() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -556,8 +545,6 @@ fn sh5_store_mysql_live_reused_savepoint_replaces_its() !void {
     try mysql.control(.commit);
     try std.testing.expectEqual(@as(u64, 2), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000001,9000002)", .{}));
     try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000003", .{}));
-    // Replacing, told from nesting: the second SAVEPOINT replaced the first, so one RELEASE of the name leaves nothing for
-    // ROLLBACK TO to reach. The release goes to the server as raw SQL, because the engine's own release is a no-op here.
     try mysql.control(.begin);
     _ = try mt.liveWrite(&storage, mt.live_insert, .{ .id = 9000004, .digest = protocol.contentDigest("nesting-probe-first") });
     try mysql.control(.savepoint);
@@ -572,8 +559,6 @@ fn sh5_store_mysql_live_reused_savepoint_replaces_its() !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-// SH-5 on SQLite: a savepoint reused inside one transaction nests, so the first survives a release of the second, as the
-// MySQL leg's replacing probe shows the other way round.
 fn sh5_store_sqlite_reused_savepoint_nests_its(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -596,8 +581,6 @@ fn sh5_store_sqlite_reused_savepoint_nests_its(case: *store_testing.Case) !void 
     try storage.engine.control(.commit);
     try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000001,9000002)", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id=9000003", .{}));
-    // Nesting, told from replacing: one RELEASE of the name takes only the inner savepoint, so ROLLBACK TO still reaches the
-    // outer one. Raw SQL, as on MySQL, so the probe does not depend on the control layer's own bookkeeping.
     try storage.engine.control(.begin);
     try store_testing.sqliteExec(storage.sqliteDatabase(), insert, .{ @as(u64, 9000004), store_testing.Blob{ .bytes = &protocol.contentDigest("nesting-probe-first") } });
     try storage.engine.control(.savepoint);
@@ -611,7 +594,6 @@ fn sh5_store_sqlite_reused_savepoint_nests_its(case: *store_testing.Case) !void 
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/pin_tests.zig: "Session pin concurrent commands derive distinct ranks from serialized command sequence"
 fn sh5_session_pin_concurrent_commands_derive_distinct_ranks(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -651,7 +633,6 @@ fn sh5_session_pin_concurrent_commands_derive_distinct_ranks(case: *store_testin
     for (ranks[1..], ranks[0 .. ranks.len - 1]) |rank, previous| try std.testing.expect(rank > previous);
 }
 
-// Moved from src/store/tests/model_facts.zig: "model fact effort masks are format-defined on every engine"
 fn sh104_model_fact_effort_masks_are_format_defined(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -671,7 +652,6 @@ fn sh104_model_fact_effort_masks_are_format_defined(case: *store_testing.Case) !
     try store_testing.exec(&storage, insert, .{ "full", @as(i64, 63) });
 }
 
-// Moved from src/store/mysql_session_tests.zig: "every Args type round-trips through a literal into its Row type, extremes included"
 fn sh104_every_args_type_round_trips_through_a() !void {
     const allocator = std.testing.allocator;
     const connection = try allocator.create(Connection);
@@ -730,7 +710,6 @@ fn sh104_every_args_type_round_trips_through_a() !void {
     try std.testing.expect(connection.queries >= 6);
 }
 
-// Moved from src/store/mysql_session_tests.zig: "optional Args round-trip as NULL and as values into optional Row fields"
 fn sh104_optional_args_round_trip_as_null_and() !void {
     const allocator = std.testing.allocator;
     const connection = try allocator.create(Connection);
@@ -778,7 +757,6 @@ fn sh104_optional_args_round_trip_as_null_and() !void {
     try std.testing.expectEqual(null, row.at);
 }
 
-// Moved from src/store/mysql_session_tests.zig: "text literals compare binary and without padding, and text that is not UTF-8 is refused"
 fn sh104_text_literals_compare_binary_and_without_padding() !void {
     const allocator = std.testing.allocator;
     const connection = try allocator.create(Connection);
@@ -825,7 +803,6 @@ fn sh104_text_literals_compare_binary_and_without_padding() !void {
     try std.testing.expectEqual(0, count.count);
 }
 
-// Moved from src/store/tests/access.zig: "a queued read's destination holds poison until the pass that steps it"
 fn sh105_a_queued_read_s_destination_holds_poison(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -859,7 +836,6 @@ fn sh105_a_queued_read_s_destination_holds_poison(case: *store_testing.Case) !vo
     try std.testing.expectEqualSlices(u8, session.slice(), &second.head.ref);
 }
 
-// Moved from src/store/tests/access.zig: "a queued readInto's Found is pending until the pass that steps it"
 fn sh105_a_queued_readinto_s_found_is_pending(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -887,7 +863,6 @@ fn sh105_a_queued_readinto_s_found_is_pending(case: *store_testing.Case) !void {
     try std.testing.expect(!missing.get());
 }
 
-// Moved from src/store/tests/access.zig: "a counted write commits only when it changes the rows its caller states"
 fn sh105_a_counted_write_commits_only_when_it(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -909,7 +884,6 @@ fn sh105_a_counted_write_commits_only_when_it(case: *store_testing.Case) !void {
     try std.testing.expectEqual(@as(u64, 7), try store_testing.queryU64(&storage, dated, .{}));
 }
 
-// Moved from src/store/tests/access.zig: "an .each visitor supplies storage for a big Row through decoded"
 fn sh105_an_each_visitor_supplies_storage_for_a() !void {
     const Big = struct { bytes: [1025]u8 };
     const Small = struct { id: u64 };
@@ -920,7 +894,6 @@ fn sh105_an_each_visitor_supplies_storage_for_a() !void {
     try std.testing.expectEqualStrings("rsql: a visitor's decoded field is the Row or *Row its .each read decodes, " ++ @typeName(Small), comptime store_access.eachVisitorError(Small, struct { decoded: Big }).?);
 }
 
-// Moved from src/store/tests/transition.zig: "a transition's round names the failed step of each statement it names, and the round's name answers for the rest"
 fn sh105_a_transition_s_round_names_the_failed(case: *store_testing.Case) !void {
     inline for (.{ .{ "session", error.TestingHeadRead }, .{ "content", error.TestingRead } }) |failing| {
         var tmp = std.testing.tmpDir(.{});
@@ -936,7 +909,6 @@ fn sh105_a_transition_s_round_names_the_failed(case: *store_testing.Case) !void 
     }
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live CLIENT_FOUND_ROWS counts an unchanged matched UPDATE"
 fn sh105_store_mysql_live_client_found_rows_counts() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -949,7 +921,6 @@ fn sh105_store_mysql_live_client_found_rows_counts() !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live first Access guard survives a later duplicate and keeps failedOn identity"
 fn sh105_store_mysql_live_first_access_guard_survives() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -990,7 +961,6 @@ fn sh105_store_mysql_live_first_access_guard_survives() !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/tests/transition.zig: "a transition with a wide pass steps twenty statements a pass, an ordinary one twelve"
 fn sh106_a_transition_with_a_wide_pass_steps(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1010,7 +980,6 @@ fn sh106_a_transition_with_a_wide_pass_steps(case: *store_testing.Case) !void {
     try std.testing.expectEqual([2]u64{ 1, 2 }, passes);
 }
 
-// Moved from src/store/tests/transition.zig: "a step sees its transaction open once it queues from begin on, and never before begin"
 fn sh106_a_step_sees_its_transaction_open_once(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1026,7 +995,6 @@ fn sh106_a_step_sees_its_transaction_open_once(case: *store_testing.Case) !void 
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/tests/transition.zig: "a transition's paged round runs again for each page"
 fn sh106_a_transition_s_paged_round_runs_again(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1040,7 +1008,6 @@ fn sh106_a_transition_s_paged_round_runs_again(case: *store_testing.Case) !void 
     try std.testing.expectEqual(rounds + sessions + 1, storage.testing_content_work.rounds);
 }
 
-// Moved from src/store/tests/transition.zig: "a transition's follow reads ride its commit's message where that message carries reads, and cost no round"
 fn sh106_a_transition_s_follow_reads_ride_its(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1060,7 +1027,6 @@ fn sh106_a_transition_s_follow_reads_ride_its(case: *store_testing.Case) !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/tests/transition.zig: "a transition's rounds before begin read outside its transaction and the rest inside"
 fn sh106_a_transition_s_rounds_before_begin_read(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1073,7 +1039,6 @@ fn sh106_a_transition_s_rounds_before_begin_read(case: *store_testing.Case) !voi
     try std.testing.expect(!storage.engine.inTransaction());
 }
 
-// Moved from src/store/tests/model_settlement.zig: "a success settlement sends its rows twenty statements a pass"
 fn sh106_a_success_settlement_sends_its_rows_twenty(case: *store_testing.Case) !void {
     if (case.engine != .mysql or case.rerun) return;
     var tmp = std.testing.tmpDir(.{});
@@ -1094,7 +1059,6 @@ fn sh106_a_success_settlement_sends_its_rows_twenty(case: *store_testing.Case) !
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/tests/access.zig: "buffered payload boundaries and streamed payloads preserve the same bytes under queue pressure"
 fn sh107_buffered_payload_boundaries_and_streamed_payloads_preserve(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1163,7 +1127,6 @@ fn sh107_buffered_payload_boundaries_and_streamed_payloads_preserve(case: *store
     }
 }
 
-// Moved from src/store/tests/access.zig: "a content sink opens only on a content row its Access itself queued, in the same round"
 fn sh107_a_content_sink_opens_only_on_a(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1217,7 +1180,6 @@ fn sh107_a_content_sink_opens_only_on_a(case: *store_testing.Case) !void {
     try TestingScript(Sinks).run(&entry, &sinks);
 }
 
-// Moved from src/store/tests/content.zig: "multiwindow content import and deduplication preserve all bytes"
 fn sh107_multiwindow_content_import_and_deduplication_preserve_all(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1253,7 +1215,6 @@ fn sh107_multiwindow_content_import_and_deduplication_preserve_all(case: *store_
     try std.testing.expectEqual(length, offset);
 }
 
-// Moved from src/store/tests/content.zig: "large raw content opens without materializing its payload"
 fn sh107_large_raw_content_opens_without_materializing_its(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1283,7 +1244,6 @@ fn sh107_large_raw_content_opens_without_materializing_its(case: *store_testing.
     for (last) |byte| try std.testing.expectEqual(@as(u8, 'q'), byte);
 }
 
-// Moved from src/store/tests/access.zig: "every round of a write Access dates its rows with the transaction's second"
 fn sh108_every_round_of_a_write_access_dates(case: *store_testing.Case) !void {
     const Clock = struct {
         var ahead: std.Io.Duration = .zero;
@@ -1344,7 +1304,6 @@ fn sh108_every_round_of_a_write_access_dates(case: *store_testing.Case) !void {
     try store_core.rollbackAfterError(&storage, .{});
 }
 
-// Moved from src/store/tests/access.zig: "canonical step faults fence rather than reading as ordinary misses"
 fn sh3_canonical_step_faults_fence_rather_than_reading(case: *store_testing.Case) !void {
     const Route = enum { result, view, purpose, handoff, failure, success };
     for (std.enums.values(Route)) |route| {
@@ -1384,13 +1343,10 @@ fn sh3_canonical_step_faults_fence_rather_than_reading(case: *store_testing.Case
         const unprepared = route == .view and storage.engine == .sqlite;
         try std.testing.expectError(if (route == .result) error.ResultReadFailed else if (unprepared) error.StatementPrepareFailed else error.OperationReadFailed, result);
         try std.testing.expect(storage.isFenced());
-        // A later entry is refused, so the fence reaches every writer and not only the one that met the fault.
         try std.testing.expectError(error.StoreFenced, storage.commandResult("step-fault-message"));
     }
 }
 
-// Negative control for SH-3 (SH-4's ordinary outcomes): an unknown command is a declared refusal that leaves the
-// Store serving, so the fence checks above are not satisfied by any refusal.
 fn sh3_an_ordinary_outcome_leaves_the_store_serving(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1403,7 +1359,6 @@ fn sh3_an_ordinary_outcome_leaves_the_store_serving(case: *store_testing.Case) !
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/tests/session_list.zig: "a list Action step fault keeps its named error and fences"
 fn sh3_a_list_action_step_fault_keeps_its(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1422,7 +1377,6 @@ fn sh3_a_list_action_step_fault_keeps_its(case: *store_testing.Case) !void {
     defer if (storage.engine == .sqlite) fault.disarm(storage.sqliteDatabase());
     var used = std.atomic.Value(u64).init(0);
     const expected = switch (storage.engine) {
-        // The list reads a row's Actions inside its one work statement, whose failure is TurnReadFailed.
         .sqlite => error.TurnReadFailed,
         .mysql => error.SessionReadFailed,
     };
@@ -1431,7 +1385,6 @@ fn sh3_a_list_action_step_fault_keeps_its(case: *store_testing.Case) !void {
     try std.testing.expect(storage.isFenced());
 }
 
-// Moved from src/store/tests/access.zig: "the touch oracle names a sender whose sent Message changed without its touch"
 fn sh109_the_touch_oracle_names_a_sender_whose(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1463,7 +1416,6 @@ fn sh109_the_touch_oracle_names_a_sender_whose(case: *store_testing.Case) !void 
     }
 }
 
-// Moved from src/store/tests/access.zig: "an Access that touches a fifth Session records everything and still commits"
 fn sh109_an_access_that_touches_a_fifth_session(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1500,7 +1452,6 @@ fn sh109_an_access_that_touches_a_fifth_session(case: *store_testing.Case) !void
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(DISTINCT created_at) FROM session", .{}));
 }
 
-// Moved from src/store/tests/access.zig: "the touch oracle names a Session whose rows changed without a touch"
 fn sh109_the_touch_oracle_names_a_session_whose(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1526,7 +1477,6 @@ fn sh109_the_touch_oracle_names_a_session_whose(case: *store_testing.Case) !void
     try std.testing.expectEqualStrings(session, &storage.changes.changed(generation, generation + 1, null, null, &out)[0]);
 }
 
-// Moved from src/store/tests/access.zig: "an entry point that changed rows sets the commit wake, and a read leaves it unset"
 fn sh109_an_entry_point_that_changed_rows_sets(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1542,8 +1492,6 @@ fn sh109_an_entry_point_that_changed_rows_sets(case: *store_testing.Case) !void 
     try std.testing.expect(wake.isSet());
 }
 
-/// The Entry.release commit site: each commit notifies the commit subscriber exactly once,
-/// after it has recorded the commit, so the notices match the generations committed.
 fn sh109_each_commit_notifies_the_subscriber_once(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1569,7 +1517,6 @@ fn sh109_each_commit_notifies_the_subscriber_once(case: *store_testing.Case) !vo
     try std.testing.expectEqual(storage.commit_generation.load(.acquire) - generation, counter.count);
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql touch oracle observes and clears uncommitted entry writes without changing rollback"
 fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1608,12 +1555,9 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     try std.testing.expectEqual(@as(u64, 0), try mt.queryU64(&storage, "SELECT count(*) FROM session WHERE label='oracle uncommitted'", .{}));
 }
 
-// Test-only: the SQLite leg's logical-row digests, which each MySQL leg of the journey must reproduce: the plain leg
-// compares the first, the rerun leg the second (forward_id masked, as its comment in logicalDigest says).
 const SqliteDigests = struct { plain: [32]u8, masked: [32]u8, replies: [32]u8, replies_masked: [32]u8 };
 var sh110_sqlite_digest: ?SqliteDigests = null;
 
-// Moved from src/store/tests/round_budget.zig: "each Store entry point takes its round budget on its common path"
 fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1676,8 +1620,6 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
         std.debug.print("stop budget setup failed: {s}\n", .{@errorName(err)});
         return err;
     };
-    // The SQLite leg runs first in forEachEngine, so each MySQL leg compares with the leg of the same test run.
-    // The rerun leg masks forward_id (see logicalDigest and ReplyDigest.finish), so the SQLite leg records both ways.
     if (case.engine == .sqlite) {
         sh110_sqlite_digest = .{
             .plain = try store_testing.logicalDigest(&storage, false),
@@ -1686,7 +1628,6 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
             .replies_masked = try replies.finish(&storage, true),
         };
     } else {
-        // A MySQL leg with no SQLite digest before it has nothing to compare with: that is a failed run, not a pass.
         const expected = sh110_sqlite_digest orelse return error.SqliteLegDigestMissing;
         const logical = try store_testing.logicalDigest(&storage, case.rerun);
         const want = if (case.rerun) expected.masked else expected.plain;
@@ -1708,7 +1649,6 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
             failed = true;
             continue;
         };
-        // A run-again leg writes more rounds by design (tests/action.zig:479), so rounds are asserted on the other legs.
         if (!case.rerun and measured.rounds != round_budgets.get(point)) failed = true;
         if (!case.rerun and measured.content_rounds != contentRoundBudget(case.engine, point)) failed = true;
         if (case.engine == .mysql and !case.rerun) {
@@ -1789,11 +1729,11 @@ fn compoundTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, r
     _ = replies.keep(message);
     try view.page.openMessage(message.input.?);
     try std.testing.expectError(error.PageRead, view.page.nextMessagePart());
-    try storage.readRequestPage(&view.page); // One bounded raw manifest window.
+    try storage.readRequestPage(&view.page);
     keepRequestPage(replies, &view.page);
     try std.testing.expectError(error.PageRead, view.page.nextMessagePart());
     meter.start();
-    try storage.readRequestPage(&view.page); // One bounded index page.
+    try storage.readRequestPage(&view.page);
     try meter.stop(.readHistoricalMessagePart);
     keepRequestPage(replies, &view.page);
     var count: usize = 0;
@@ -1804,8 +1744,6 @@ fn compoundTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, r
     try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
 }
 
-/// A request page's reads: the entries its window holds and the tool and message counters it reads. Its cursors hold
-/// allocators and pointers to other reads, so the struct is not kept whole.
 fn keepRequestPage(replies: *store_testing.ReplyDigest, page: *const historical_domain.RequestPage) void {
     _ = replies.keep(page.entries[0..page.entries_end]);
     _ = replies.keep(page.message_cursor == null);
@@ -1896,7 +1834,6 @@ fn plainTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repl
     try meter.stop(.pinSession);
 }
 
-/// One Turn of a built-in Host runner whose Action is selected and read back by `nextAction`.
 fn localRunnerTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_testing.ReplyDigest, comptime runner: tool_defs.Runner) !void {
     const tool = if (runner == .read_image) "read_image" else "watch_github_pr";
     const decoded = if (runner == .read_image) "{\"path\":\"image.png\"}" else "{\"url\":\"https://github.com/org/repo/pull/42\"}";
@@ -2307,7 +2244,6 @@ fn toolTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, repli
     meter.start();
     std.testing.allocator.free(try replies.keep(testingSessionList(storage, tmp, .{ .archive = .archived, .window = .{ .cursor = .head, .rows = 40 } }, &used, 3)));
     try meter.stop(.readArchivedWindow);
-    // A changed page: one Session is created after the token, so the page names it and its ancestor batch runs in one round.
     const since: protocol.SinceToken = .{ .instance = storage.instance, .generation = storage.commit_generation.load(.acquire) };
     _ = try replies.keep(configureTestSession(storage, "budget-changed"));
     meter.start();
@@ -2359,7 +2295,6 @@ fn compactedTurn(storage: *Store, tmp: *std.testing.TmpDir, meter: *RoundMeter, 
     try std.testing.expectEqual(@as(u16, 0), rounds.taken().rounds);
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live a connection lost around COMMIT reconnects and reports what landed"
 fn sh2_store_mysql_live_a_connection_lost_around() !void {
     for ([_]Drop{ .before_commit, .after_commit }) |drop| {
         var tmp = std.testing.tmpDir(.{});
@@ -2394,7 +2329,6 @@ fn sh2_store_mysql_live_a_connection_lost_around() !void {
     }
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live a reconnect onto a server admission refuses does not resume"
 fn sh2_store_mysql_live_a_reconnect_onto_a() !void {
     if (!try mt.available()) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
@@ -2421,7 +2355,6 @@ fn sh2_store_mysql_live_a_reconnect_onto_a() !void {
     try std.testing.expectEqual(@as(u64, 0), storage.engine.mysql.state.testing_shape.reconnects);
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live a reconnect never ends a session that does not hold the Store's lock"
 fn sh2_store_mysql_live_a_reconnect_never_ends() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2446,7 +2379,6 @@ fn sh2_store_mysql_live_a_reconnect_never_ends() !void {
     }
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live a COMMIT and the reads after it share one message"
 fn sh2_store_mysql_live_a_commit_and_the() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2471,7 +2403,6 @@ fn sh2_store_mysql_live_a_commit_and_the() !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live a connection lost after COMMIT's OK keeps the commit and never runs it again"
 fn sh2_store_mysql_live_a_connection_lost_after() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2496,7 +2427,6 @@ fn sh2_store_mysql_live_a_connection_lost_after() !void {
     try std.testing.expectEqual(seq + 1, try mt.queryU64(&storage, "SELECT commit_seq FROM store_owner WHERE owner_key=1", .{}));
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live a COMMIT lost with reads after it answers them once it landed, and saves nothing otherwise"
 fn sh2_store_mysql_live_a_commit_lost_with() !void {
     const Case = struct { drop: Drop, armed: bool };
     for ([_]Case{
@@ -2548,7 +2478,6 @@ fn sh2_store_mysql_live_a_commit_lost_with() !void {
     }
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live a write whose connection was lost with nothing saved runs again, unseen"
 fn sh2_store_mysql_live_a_write_whose_connection() !void {
     for ([_]Drop{ .next_pass, .before_commit }) |drop| {
         var tmp = std.testing.tmpDir(.{});
@@ -2568,7 +2497,6 @@ fn sh2_store_mysql_live_a_write_whose_connection() !void {
     }
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live a batch that loses its connection mid-pass runs every write again"
 fn sh2_store_mysql_live_a_batch_that_loses() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2599,7 +2527,6 @@ fn sh2_store_mysql_live_a_batch_that_loses() !void {
     try std.testing.expectEqual(@as(u64, 2), try mt.queryU64(&storage, "SELECT count(*) FROM content WHERE content_id IN (9000300,9000301)", .{}));
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live a write that loses its connection twice fences"
 fn sh2_store_mysql_live_a_write_that_loses() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2618,7 +2545,6 @@ fn sh2_store_mysql_live_a_write_that_loses() !void {
     try std.testing.expect(storage.isFenced());
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live GET_LOCK excludes a second Store on the same database"
 fn sh27_store_mysql_live_get_lock_excludes_a() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2631,19 +2557,14 @@ fn sh27_store_mysql_live_get_lock_excludes_a() !void {
     try std.testing.expect(!storage.isFenced());
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live epoch backup fence works while GET_LOCK remains held"
 fn sh27_store_mysql_live_epoch_backup_fence_works() !void {
     try mt.liveBackupFence("epoch");
 }
 
-// Moved from src/store/mysql_testing.zig: "store.mysql live commit sequence backup fence works while GET_LOCK remains held"
 fn sh27_store_mysql_live_commit_sequence_backup_fence() !void {
     try mt.liveBackupFence("commit_seq");
 }
 
-// Design C2 and SH-115 on SQLite: a transition whose COMMIT is refused saves nothing it queued, and its caller hears
-// the refusal as the SQLite engine's COMMIT error. MySQL has no injected refused COMMIT: its failed COMMITs are lost
-// answers, owned by SH-2, so this runs on SQLite alone.
 fn sh115_a_transition_s_commit_failure_saves_nothing(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2691,7 +2612,6 @@ const cardinality_each = rsql.Read(.{
     .cardinality = .each,
 });
 
-// Runs one read through its own Access, so the read's own check decides the answer.
 fn runCardinalityRead(storage: *Store, comptime S: type, destination: *S.Result) !void {
     const entry = try store_core.enter(storage, .none);
     defer entry.release();
@@ -2710,7 +2630,6 @@ const CardinalityVisitor = struct {
     }
 };
 
-// Owner of SH-116: a read answers the rows its cardinality names and nothing else, on every engine.
 fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2722,7 +2641,6 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
     var at_most: cardinality_at_most.Result = undefined;
     var at_most_one: cardinality_at_most_one.Result = undefined;
     var visitor: CardinalityVisitor = .{};
-    // No Session yet: .one needs a row, .optional and .at_most take none, and .each visits none.
     try std.testing.expectError(error.CorruptStore, runCardinalityRead(&storage, cardinality_one, &one));
     try runCardinalityRead(&storage, cardinality_optional, &optional);
     try std.testing.expectEqual(@as(?cardinality_optional.Row, null), optional);
@@ -2737,7 +2655,6 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
         try a.run();
     }
     try std.testing.expectEqual(@as(u64, 0), visitor.visited);
-    // One Session: every cardinality takes its one row.
     _ = try configureTestSession(&storage, "cardinality-one");
     try runCardinalityRead(&storage, cardinality_one, &one);
     try std.testing.expectEqual(try store_testing.queryU64(&storage, "SELECT next_position FROM session", .{}), one.next_position);
@@ -2745,8 +2662,6 @@ fn sh116_a_read_answers_the_rows_its_cardinality_names(case: *store_testing.Case
     try std.testing.expect(optional != null);
     try runCardinalityRead(&storage, cardinality_at_most, &at_most);
     try std.testing.expectEqual(@as(usize, 1), at_most.len);
-    // Two Sessions: .one and .optional refuse a second row, .at_most 1 refuses it too, .at_most 2 takes both, and .each's
-    // limit stops it at one row.
     _ = try configureTestSession(&storage, "cardinality-two");
     try std.testing.expectError(error.CorruptStore, runCardinalityRead(&storage, cardinality_one, &one));
     try std.testing.expectError(error.CorruptStore, runCardinalityRead(&storage, cardinality_optional, &optional));
@@ -2917,9 +2832,6 @@ test "SH-27 a second owner fences the first before its next write" {
     }.run);
 }
 
-// Moved from src/store/tests/historical.zig: "an admission closes the request's view it opened when its commit fails or its settings do not settle".
-// The lost-answer fault and the refusing trigger are MySQL's, so SQLite (no connection to lose) and the rerun leg return
-// here, as the test did in historical.zig.
 fn sh117_an_admission_closes_the_request_s_view(case: *store_testing.Case) !void {
     if (case.engine != .mysql or case.rerun) return;
     var tmp = std.testing.tmpDir(.{});

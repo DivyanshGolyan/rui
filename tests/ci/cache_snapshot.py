@@ -31,7 +31,7 @@ REFERENCE = re.compile(r"(?:^|/)o/([a-f0-9]{32})(?:/|$)")
 PRODUCTS = frozenset(("rui-release-safe-check", "rui-release-small-check",
                       "rui-debug-check", "rui-upgrade-release-fixture", "rui-pr-check"))
 ELF = struct.Struct("<16sHHIQQQIHHHHHH")
-HEADER = struct.Struct("<QQq16sB")  # std.Build.Cache.Manifest.File, Zig 0.17.1
+HEADER = struct.Struct("<QQq16sB")
 # Access time given to every restored manifest before compilation (1970-01-02).
 # Zig reads a manifest whenever its step checks for a hit; Linux moves an atime
 # older than a day on the next read under relatime and strictatime alike.
@@ -63,7 +63,6 @@ def records(raw):
 
 
 def real_namespace(directory):
-    """Reject aliases at every existing or broken component, before any use."""
     directory = Path(directory).absolute()
     if any(part.is_symlink() for part in (directory, *directory.parents)):
         raise SnapshotError(f"symlinked namespace: {directory}")
@@ -78,8 +77,6 @@ def cache_namespaces(roots):
 
 
 def manifests(roots):
-    # The producer must have exited before audit. Detect ordinary concurrent
-    # writes as well: validation and cache-cat must inspect the same bytes.
     files = []
     paths = []
     unfinalized = []
@@ -134,9 +131,6 @@ def manifests(roots):
         bases.append(Path(compiler).resolve().parent / "lib")
     references = set()
     for path in set(paths):
-        # Prefix roots can alias local/global caches and nested screen builds.
-        # Union known interpretations rather than guessing a single context;
-        # resolve aliases as well as retaining literal cache path references.
         candidates = [Path(path)] if Path(path).is_absolute() else [base / path for base in bases]
         spellings = {path, os.path.normpath(path)}
         for candidate in candidates:
@@ -168,9 +162,6 @@ def obsolete_cli(directory, products=PRODUCTS):
 
 
 def linked_output(directory):
-    """One linked Zig compile's output: native executables or shared libraries,
-    their compilation-unit objects and in-directory library aliases. C objects,
-    archives and generated sources are other classes and stay."""
     entries = list(directory.iterdir())
     names = {path.name for path in entries}
     linked = False
@@ -190,31 +181,16 @@ def linked_output(directory):
 
 
 def reads_move_atime(before_ns, after_ns):
-    """Whether one read moved the probe's access time forward from the mark.
-
-    Unchanged means noatime; backwards means the clock or filesystem cannot be
-    trusted to order reads after the mark. Either keeps the CLI-only rule.
-    """
     return after_ns > before_ns
 
 
 def unread_names(record, atimes):
-    """Manifests still at the mark's access time, or None without a usable mark.
-
-    record is the decoded mark (None when absent or unreadable); atimes maps
-    each local manifest name to its access time in nanoseconds.
-    """
     if not isinstance(record, dict) or record.get("atime") is not True:
         return None
     return {name for name, atime in atimes.items() if atime == UNREAD_NS}
 
 
 def mark(local, record):
-    """After restat and before compilation, make every local manifest unread.
-
-    Writes the record only when a probe shows reads move the access time, so a
-    noatime filesystem leaves publication on the CLI-only rule.
-    """
     local = Path(local).absolute()
     real_namespace(local)
     probe = local / "rui-atime-probe"
@@ -239,10 +215,6 @@ def mark(local, record):
 
 
 def unread_manifests(local, record):
-    """Local manifests no step read since the mark; None without a usable mark.
-
-    Call before anything else reads manifests, including zig cache-cat.
-    """
     try:
         decoded = json.loads(Path(record).read_text())
     except (OSError, ValueError):
@@ -265,8 +237,6 @@ def native_cli(executable):
     if len(header) != ELF.size:
         return False
     ident, kind, machine, version, _, phoff, _, _, ehsize, phsize, phnum, *_ = ELF.unpack(header)
-    # Complete x86_64 executable/PIE headers and program table; unknown or
-    # truncated files are outside the understood producer-output class.
     return (ident[:7] == b"\x7fELF\x02\x01\x01" and kind in (2, 3)
             and machine == 62 and version == 1 and ehsize == ELF.size
             and phoff >= ELF.size and phsize == 56 and phnum > 0
@@ -315,18 +285,12 @@ def protected_outputs(local, prefixes, manifest_roots):
 
 
 def audit(local, global_cache, *, prefixes=(), unread=None):
-    """With unread (setup's mark), every linked output whose local owners all
-    stayed unread is eligible; without it, only the five CLI layouts."""
     roots = [Path(local), Path(global_cache)]
     if unread is not None and not prefixes:
         raise SnapshotError("read liveness needs the current producer outputs")
     outputs, references, owners, manifest_count, input_count, unfinalized = manifests(roots)
     live = outputs | references
     protected, products = protected_outputs(roots[0], prefixes, live) if prefixes else (set(), PRODUCTS)
-    # Revision-specific generated options give old CLI compiles distinct input
-    # manifests. Their own old output hashes are not active graph roots. Keep
-    # ALL input references, nested/unknown output classes, and the actual
-    # installed current executables; only this explicit CLI class may expire.
     cli_live = references | protected if prefixes else live
     report = dict(manifests=manifest_count, inputs=input_count, unfinalized_manifests=unfinalized,
                   unread_manifests=None if unread is None else len(unread), retained_hashes=len(live),
@@ -361,11 +325,6 @@ def audit(local, global_cache, *, prefixes=(), unread=None):
 
 
 def invalidate_manifest_owners(report, local):
-    """Invalidate proven old CLI hits before their output directories disappear.
-
-    Called only after a successful, quiescent complete producer. An interrupted
-    sweep can leave unused outputs, never complete manifests for removed ones.
-    """
     local = Path(local).absolute()
     cache_namespaces([local])
     manifests_to_remove = {}
@@ -382,7 +341,6 @@ def invalidate_manifest_owners(report, local):
                     or path.is_symlink() or file_digest(path) != owner["sha256"]):
                 raise SnapshotError("owning manifest changed before invalidation")
             manifests_to_remove[path] = owner["sha256"]
-    # Validate the whole plan before the first unlink.
     for path in manifests_to_remove:
         path.unlink()
     return len(manifests_to_remove)
@@ -399,7 +357,6 @@ def compact(local, global_cache, *, prefixes, unread=None):
 
 
 def publication_prefix(env):
-    """The existing producer receipt owns freshness, profile and selection."""
     if (env.get("GITHUB_REF") != "refs/heads/main" or env.get("GITHUB_EVENT_NAME") not in ("push", "workflow_dispatch", "workflow_call", "schedule")
             or env.get("RUNNER_OS") != "Linux" or env.get("RUNNER_ARCH") != "X64"):
         raise SnapshotError("only the native Linux x86_64 main publisher compacts")
@@ -432,16 +389,12 @@ def publication_prefix(env):
 
 
 def publication_report(env, key, local, global_cache, *, prefixes=()):
-    """Every build candidate passes this owner before receiving its save key."""
     original = env.get("RUI_CACHE_BUILD_KEY", "")
     compiled = r"rui-build-v4-Linux-X64-[^-]+-[^-]+-compiled\."
     if not any(re.match(compiled, value) for value in (original, key)):
         return dict(key=key)
-    # A failed/cancelled compile has no authoritative current output set. Never
-    # publish its whole restored cache under a newer partial fallback key.
     if key != original:
         raise SnapshotError("Linux compiled partial publication requires successful complete compaction")
-    # Read access times before publication_prefix or the audit read anything.
     temporary = env.get("RUNNER_TEMP")
     unread = unread_manifests(local, Path(temporary) / MARK) if temporary else None
     prefix = publication_prefix(env)

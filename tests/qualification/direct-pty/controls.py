@@ -23,7 +23,6 @@ def absent(pid):
 
 
 def probe(binary, output, name):
-    """Faults live only in the control interpreter, never production helpers."""
     import driver
     import scenarios
     owned = []

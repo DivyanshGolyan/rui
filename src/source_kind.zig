@@ -1,6 +1,5 @@
 const std = @import("std");
 
-/// Where an admitted input came from. The numbers are the saved `message_admission.source_kind` column and never change.
 pub const SourceKind = enum(u8) {
     person = 1,
     peer = 2,
@@ -10,8 +9,6 @@ pub const SourceKind = enum(u8) {
 
     pub const Admission = enum { admission, received };
 
-    /// Does input from this source have a row a person reading the conversation is shown?
-    /// A background Action's final input and published values are stored and served but draw none.
     pub fn personFacing(self: SourceKind) bool {
         return switch (self) {
             .person, .peer, .server_event => true,
@@ -19,11 +16,6 @@ pub const SourceKind = enum(u8) {
         };
     }
 
-    /// The Activity row kind that admits input from this source (the Activity kind of the same name): a person's
-    /// words as `admission` (their applied `user` entry speaks later), every other source as `received`.
-    /// A published Action value is a `received` row once the Activity feed lists values (#2286), and nothing writes
-    /// `server_event` yet, so its row shape (no sender, no action) is not exercised by any reader.
-    /// This module is a leaf so the Store and Activity can both import it without joining a cycle.
     pub fn admitsAs(self: SourceKind) Admission {
         return switch (self) {
             .person => .admission,

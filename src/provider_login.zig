@@ -14,8 +14,6 @@ pub fn createConfigDirectory(io: std.Io, home: []const u8) !void {
     dir.close(io);
 }
 
-/// A name has one file for both ways in, so a live sign-in of the other kind there would be
-/// overwritten without its grant ever being revoked: refuse until it is signed out.
 fn refuseOtherKind(snapshot: *const credentials.Record, browser: bool) !void {
     if (snapshot.state != .ready) return;
     if ((snapshot.client_id.slice().len != 0) != browser) return error.SignInKindMismatch;

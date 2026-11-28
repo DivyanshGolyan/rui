@@ -1,10 +1,6 @@
-//! Source backed by the descriptor acquired for read_image.
 const std = @import("std");
 const intake = @import("image_intake.zig");
 
-/// Borrows the opened file; the owner closes it after intake finishes. The
-/// descriptor prevents pathname replacement from redirecting the read. Changes
-/// that preserve length are not detected as a separate snapshot condition.
 pub const FileSource = struct {
     io: std.Io,
     file: std.Io.File,

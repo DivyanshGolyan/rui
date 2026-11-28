@@ -96,8 +96,6 @@ pub fn deadlineMs(self: *const Running) u64 {
     return self.deadline_ms;
 }
 
-/// The returned ending borrows the answer allocation until deinit. The
-/// caller must render and settle it before releasing Running.
 pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
     switch (self.state) {
         .done => return null,

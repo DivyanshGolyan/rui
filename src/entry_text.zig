@@ -1,9 +1,3 @@
-//! The one text form of an Activity row's facts, for a reader that has only text (the `read_transcript` tool).
-//!
-//! `writeFacts` walks the row's payload by reflection and prints each field as ` name=value`, so a field added to
-//! an Activity row prints without an edit here, and a field of a type this module has not classified is a compile
-//! error naming it. A caller that wants a field in different words lists it in `skipped` with the reason.
-//! An integer field whose name ends in `_at` is an instant in seconds and prints as RFC 3339 UTC; the row's own time is `at`.
 const std = @import("std");
 const activity_read = @import("activity_read.zig");
 const bounded = @import("bounded.zig");
@@ -12,11 +6,8 @@ const content_value = @import("content_value.zig");
 const facts = @import("activity_facts.zig");
 const tool_presentation = @import("tool_presentation.zig");
 
-/// Fields no token is printed for, each owned by another part of the line.
 const skipped = .{
-    // The caller prints the origin word (person, a peer's Session, `Action N`).
     .{ "Message", "origin" },
-    // Display words, printed by the caller as the row's line.
     .{ "ProposalMetadata", "description" },
     .{ "ApprovalRequested", "description" },
 };
@@ -67,8 +58,6 @@ fn shortName(comptime T: type) []const u8 {
     return full[dot + 1 ..];
 }
 
-/// Prints ` at=<time>` and then ` name=value` for every fact of `item`, in declaration order.
-/// Null optionals print nothing. Body values (content references) are printed by the caller's body preview.
 pub noinline fn writeFacts(out: *std.Io.Writer, item: *const facts.Item) std.Io.Writer.Error!void {
     try out.writeAll(" at=");
     try writeInstant(out, item.at);
@@ -100,7 +89,6 @@ fn writeField(out: *std.Io.Writer, comptime Owner: type, comptime name: []const 
             try std.json.Stringify.value(present.slice(), .{}, out);
         },
         .presentation => try writePresentation(out, present),
-        // The kind and how many targets the Store holds; the targets and the pattern are the row's body.
         .hosted => try out.print(" {s}.kind={s} {s}.targets_total={d}", .{ name, @tagName(present.kind), name, present.targets_total }),
         .body => {},
     }
@@ -111,12 +99,9 @@ fn writePresentation(out: *std.Io.Writer, presentation: tool_presentation.ToolPr
     if (presentation.publication_position) |position| try out.print(" publication_position={d}", .{position});
 }
 
-/// RFC 3339 UTC, whole seconds. The civil date is computed from the day count (days since 1970-01-01) so a core
-/// holds no clock type.
 fn writeInstant(out: *std.Io.Writer, seconds: u64) std.Io.Writer.Error!void {
     const days: i64 = @intCast(seconds / 86_400);
     const second_of_day = seconds % 86_400;
-    // Civil-from-days over eras of 400 years, counted from 0000-03-01.
     const shifted = days + 719_468;
     const era = @divFloor(shifted, 146_097);
     const day_of_era: i64 = shifted - era * 146_097;
@@ -146,7 +131,6 @@ test "INS-14 an instant prints as RFC 3339 UTC" {
     try std.testing.expectEqualStrings("1970-01-01T00:00:00Z2001-09-09T01:46:40Z2024-02-29T23:59:59Z2100-01-01T00:00:00Z", out.buffered());
 }
 
-/// A value of `T` with every field present, for the owner test.
 fn filled(comptime T: type) T {
     switch (@typeInfo(T)) {
         .int => return 1,

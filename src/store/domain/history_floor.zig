@@ -141,8 +141,6 @@ const units = rsql.Read(.{
     .compound = true,
 });
 
-// The output and all its Tool Results remain one indivisible history unit.
-// Only units containing parts need this bounded follow-up scan.
 const result_parts = rsql.Read(.{
     .sql = "SELECT a.action_id,c.content_id,c.form,c.digest,c.byte_length FROM model_operation current " ++
         "JOIN model_operation parent ON parent.session_ref=current.session_ref AND parent.admission_position=?2 " ++
@@ -255,8 +253,6 @@ pub const FloorSearch = struct {
     }
 };
 
-/// A certified result for one immutable Operation recipe. Later Messages and
-/// final background Action outcomes do not change its selected unit prefix.
 pub const Prepared = struct {
     operation: u64,
     facts: floor_facts.Row,
@@ -279,8 +275,6 @@ pub const Prepared = struct {
     }
 };
 
-/// Caller-owned continuation. Each step performs one SQL page or one raw
-/// manifest window, with no Entry or transaction retained between steps.
 pub const Preparation = struct {
     search: FloorSearch = undefined,
     facts: floor_facts.Row = undefined,

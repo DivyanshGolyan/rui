@@ -24,7 +24,6 @@ from host_process import HeldReplies, HostDiagnostics, PauseGate, TestHTTPServer
 import os_semantics
 from product_defaults import DEFAULTS
 
-# Open lines: src/line.zig capacity, outside intake's exchange population.
 LINE_DESCRIPTORS = 16
 
 
@@ -284,7 +283,6 @@ def prove_borrower_oracle():
 
 
 def prove_bash_spawn_with_full_client_population(state, required):
-    # EXR-52
     store = state / "bash-client-overlap-store"
     gate = PauseGate("action.attempt_committed")
     releases = [state / f"bash-release-{ordinal}" for ordinal in range(2)]
@@ -327,7 +325,6 @@ def prove_bash_spawn_with_full_client_population(state, required):
     expected_routes = []
     arrivals = []
     try:
-        # The test-only pause socket consumes one descriptor for the Host lifetime.
         witness_limit = required + 2 + 1 + 1
         host, ready = start_ready_process(
             limited_host(
@@ -643,7 +640,6 @@ def prove_accept_pressure(state):
 
 
 def prove_accept_inheritance(state, library):
-    # EXR-53
     root = state / "accept-inheritance"
     root.mkdir(mode=0o700)
     store, hold, ready, release = (root / name for name in ("store", "hold", "ready", "release"))

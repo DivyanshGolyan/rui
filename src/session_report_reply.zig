@@ -25,8 +25,6 @@ pub fn Reply(comptime Capture: type) type {
         first: bool = true,
         tools_json: [tool_name.max_offered_names_json_bytes]u8 = undefined,
 
-        /// A reply that writes its report into `capture` and carries the Execution facts it cannot read itself.
-        /// Fills `reply` in place: its tools buffer is larger than 1 KiB, so it is never returned by value.
         pub fn init(reply: *@This(), capture: *Capture, execution: session_report.Execution) void {
             reply.* = .{ .capture = capture, .execution = execution };
         }
@@ -263,7 +261,6 @@ fn writeOptionalText(capture: anytype, value: ?session_report.Text, text: anytyp
     if (value) |content| try writeText(capture, content, text) else try capture.append("null");
 }
 
-/// Text is inlined; a parts value is its `ContentValue`, whose owner addresses its parts.
 fn writeStored(capture: anytype, value: session_report.Stored, text: anytype) !void {
     switch (value) {
         .text => |content| try writeText(capture, content, text),
@@ -547,7 +544,6 @@ pub const FullJson = struct {
         pub const openapi_name = "domainreport_full_shapeFullRevisionContent";
         pub const openapi_shapes = .{ Inline.json_shape, OwnedReference.json_shape };
     };
-    /// A Message or Action value: text inlined, or a parts `ContentValue`.
     pub const Stored = struct {
         pub const openapi_name = "domainreport_full_shapeFullStored";
         pub const openapi_shapes = .{ Inline.json_shape, protocol.ContentValueJson.parts_shape };

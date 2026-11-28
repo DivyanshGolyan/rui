@@ -1,4 +1,3 @@
-"""Creation preferences across real clients against a changed Host catalog."""
 import json
 import os
 import pathlib
@@ -146,8 +145,6 @@ def preferences_bridge(binary, root, store_settings, env):
                     preferences.write_bytes(original)
                     assert replay["answer"]["replayed"] is True and replay["context"]["session"] == receipt["context"]["session"], replay
 
-                # A saved provider must not replace an attached parent's provider.
-                # The selected model still uses the Host catalog for preferences.
                 original = preferences.read_bytes()
                 preferences.write_text(original.decode().replace("connection=openai", "connection=codex"))
                 try:

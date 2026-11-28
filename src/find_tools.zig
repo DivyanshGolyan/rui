@@ -3,7 +3,6 @@ const core = @import("core_tools.zig");
 const relist = @import("server_mcp_relist.zig").Relist;
 const storage = @import("store.zig");
 
-/// One `find_tools` call as read from its arguments. A refusal is settled without a search.
 pub const Call = struct {
     words: core.FindTools = .{},
     refusal: ?[]const u8 = null,
@@ -25,8 +24,6 @@ pub fn read(store: *storage.Store, arena: std.mem.Allocator, input: *const stora
     return call;
 }
 
-/// Writes a reload's report: the MCP servers asked to list again, or that none is configured. The lists land later,
-/// so the report names no tools; a later search finds them.
 pub fn writeReload(out: *std.Io.Writer, asked: []const relist.Asked) !void {
     if (asked.len == 0) return out.writeAll("No MCP servers are configured, so nothing was reloaded.");
     try out.print("Asked {d} MCP server{s} to list {s} tools again: ", .{ asked.len, if (asked.len == 1) "" else "s", if (asked.len == 1) "its" else "their" });
@@ -37,7 +34,6 @@ pub fn writeReload(out: *std.Io.Writer, asked: []const relist.Asked) !void {
     try out.writeAll(". New tools can be searched for with find_tools after a server answers.");
 }
 
-/// Settles the call's one Tool Result. A reload's report is already in `call.words.report`.
 pub fn settle(store: *storage.Store, input: *const storage.CoreActionInput, call: *const Call, arena: std.mem.Allocator, faults: storage.Faults) !void {
     _ = try store.findTools(input.binding, arena, &call.words, call.refusal, faults);
 }

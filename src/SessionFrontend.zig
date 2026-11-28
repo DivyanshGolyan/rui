@@ -374,7 +374,6 @@ pub const AppHooks = struct {
     leave: *const fn (*anyopaque, *vxfw.EventContext, Outcome) anyerror!void,
     copy: *const fn (*anyopaque, std.Io.File, u64, u64) anyerror!void,
     on_open: *const fn (*anyopaque, *vxfw.EventContext, *const [session_id.bytes]u8) anyerror!void,
-    /// A one-line notice the Session opens with, shown on its first input turn.
     notice: ?Say = null,
 };
 
@@ -531,7 +530,6 @@ fn reserveConfigure(self: *Self, intent: []const u8) !overview_view.IntentAdmiss
     return self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .reserve = intent } });
 }
 
-/// A reserved Configure is exactly one whose save effect is still `.configure`.
 fn finishConfigure(self: *Self, outcome: @import("configure_outcome.zig").Outcome) !void {
     if (self.info_effect != .configure) return;
     _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = outcome } });
@@ -547,7 +545,6 @@ fn finishConfigure(self: *Self, outcome: @import("configure_outcome.zig").Outcom
     self.dirty = true;
 }
 
-/// The queued inspection is the Configure that `info_effect` reserved: a typed edit or a configuring slash line.
 fn configureJob(self: *const Self) bool {
     return self.job.info_edit != null or self.job.info_slash;
 }
@@ -705,8 +702,6 @@ fn clickCommand(self: *Self, text: []const u8) !void {
     try self.slashCommand(text);
 }
 
-/// The one set of facts that decides whether Enter may send, read by the key
-/// step and by the refusal notice alike.
 fn sendFacts(self: *const Self) session_keys.Facts.Send {
     const held = self.heldOriginal();
     return .{
@@ -723,14 +718,10 @@ fn sendFacts(self: *const Self) session_keys.Facts.Send {
 
 fn sayBusy(self: *Self, action: ?session_notice.Action, letter: bool) void {
     const refusal = self.sendFacts().refusal();
-    // An accepted Message not yet in the feed is pending only when nothing
-    // ahead of it in `Send.refusal` holds the send.
     if (refusal == .submitting and self.submission.messageHeld() and self.submission.intent == null) {
         self.refreshAcceptedMessage();
         return;
     }
-    // The Host line is a past reading: a send refused on it asks for a fresh
-    // one, so a Host that came back is seen at once (#1947).
     if (refusal == .host) _ = self.hostFailure();
     self.notice = if (refusal == .upgrade) session_upgrade.refusal(self.upgradePhase()) else session_notice.busy(.{ .refusal = refusal, .held = self.heldOriginal(), .action = action, .letter = letter });
 }
@@ -911,12 +902,9 @@ fn hostFailure(self: *Self) bool {
     return true;
 }
 
-/// A palette click chooses the drawn row, then uses the input's Enter path:
-/// command choices run, incomplete words and skills replace the draft.
 fn appSelectCommand(raw: *anyopaque, ctx: *vxfw.EventContext, pressed: slash_commands_shared.Shown.Pick) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.app_consent.request != null) return;
-    // A rejected editor still needs the existing Enter refusal effects.
     const source = self.menuSource();
     const taken = self.menu.accepting(source, .{ .pick = pressed }) orelse return;
     _ = self.menu.accept(source, taken);
@@ -1524,7 +1512,6 @@ test "Settings over an approval keeps the faded chat inert to the wheel and clic
         var ctx = held.context();
         try held.root.openSettings(&ctx);
         const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = size, .cell_size = .{} });
-        // The approval still shows, faded, beneath the dialog.
         const faded = frame.children[0].surface;
         var text: std.Io.Writer.Allocating = .init(held.arena.allocator());
         for (faded.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
@@ -1532,13 +1519,11 @@ test "Settings over an approval keeps the faded chat inert to the wheel and clic
         const anchor = held.screen.anchor;
         const fills = self.reading.fills;
         const request = self.app_consent.request;
-        // Every corner and edge midpoint lies on the faded screen or the card's margin.
         const width: u16 = size.width.?;
         const height: u16 = size.height.?;
         for ([_][2]u16{ .{ 0, 0 }, .{ height / 2, 0 }, .{ height - 1, width - 1 }, .{ height / 2, width - 1 }, .{ height - 1, 0 } }) |point| {
             var hits: std.ArrayList(vxfw.HitResult) = .empty;
             try frame.hitTest(held.arena.allocator(), &hits, .{ .row = point[0], .col = point[1] });
-            // Root alone: its capture runs once, and nothing behind the dialog sees the event.
             try std.testing.expectEqual(@as(usize, 1), hits.items.len);
             try std.testing.expect(hits.items[0].widget.eql(held.root.widget()));
             for ([_]vaxis.Mouse.Button{ .wheel_up, .wheel_down, .left }) |button| for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
@@ -2702,8 +2687,6 @@ fn refreshAcceptedMessage(self: *Self) void {
     self.dirty = true;
 }
 
-/// The refresh also asked the Host what became of the held accepted Message, which the loaded page
-/// may not hold. A row the page did show has already settled it, and the answer then adds nothing.
 fn settleAccepted(self: *Self, key: [36]u8, verdict: Submission.Verdict) void {
     if (!self.submission.settleAccepted(key, verdict)) return;
     switch (verdict) {
@@ -3183,7 +3166,6 @@ fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
         },
         .rejected => |rejected| {
             var writer = std.Io.Writer.fixed(&self.failure_buffer);
-            // A Message to an existing Session gets this code only from Store admission's served-provider check (SubmitMessage.decide).
             if (rejected.kind == .message and std.mem.eql(u8, rejected.code.slice(), @tagName(protocol.MessageRejection.model_capability_unavailable))) {
                 try session_notice.writeUnserved(&writer, self.line.provider);
             } else {
@@ -3868,7 +3850,6 @@ const HeldFrontend = struct {
         _ = try held.draw();
     }
 
-    /// A frame through Root, as App draws one: Tab follows the order it drew.
     fn frame(held: *HeldFrontend) !void {
         _ = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
     }
@@ -3896,7 +3877,6 @@ const HeldFrontend = struct {
         return held.rendered(try held.draw());
     }
 
-    /// The whole frame as App draws it through Root, dialogs included.
     fn shownThroughRoot(held: *HeldFrontend) ![]const u8 {
         testEnsureQueue(&held.self);
         return held.rendered(try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} }));
@@ -4117,7 +4097,6 @@ test "SUI-143 SessionFrontend selection routes Root targets while links and quot
     };
     const FocusPath = struct {
         fn deliver(held: *HeldFrontend, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
-            // Mirror vxfw FocusHandler's capture-to-focused-composer route.
             const field = held.root.input.field;
             ctx.consume_event = false;
             ctx.phase = .capturing;
@@ -4167,13 +4146,10 @@ test "SUI-143 SessionFrontend selection routes Root targets while links and quot
     try std.testing.expectEqualStrings(url, actions.uri[0..actions.uri_len]);
     try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
 
-    // Focus events with no held selection pass through to the composer.
     try FocusPath.deliver(held, &ctx, .focus_out);
     try FocusPath.deliver(held, &ctx, .focus_in);
     try std.testing.expect(!held.self.app_content.selectionHeld());
 
-    // Terminal focus loss is captured by Root and SessionFrontend before the
-    // focused composer receives it; focus-in alone must not cancel a gesture.
     try FocusPath.deliver(held, &ctx, .focus_out);
     try FocusPath.deliver(held, &ctx, .focus_in);
     try std.testing.expect(!held.self.app_content.selectionHeld());
@@ -4298,7 +4274,6 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
 
         if (path == .leave_and_return) {
-            // The hit-test helper does not synthesize the vxfw hover transition.
             try held.self.app_content.widget().handleEvent(&ctx, .mouse_leave);
             try Reports.send(&ctx, frame, 32, .{ .row = start.row, .col = Root.list_width }, 'M');
             try std.testing.expectEqual(!alt, held.self.app_content.dragging());
@@ -4392,7 +4367,6 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
 
 var bar_shown: [2048]u8 = undefined;
 
-/// What the footer draws now: the notice as drawn (its sign for attention), else the state text.
 fn barShows(held: *HeldFrontend) ![]const u8 {
     _ = try held.draw();
     const said = held.self.chrome.status.bar.notice orelse return held.self.chrome.state.text;
@@ -5016,8 +4990,6 @@ test "a fresh Session draws its own command list after the first frame" {
     try stepKeys(held, "/set");
     try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) == null);
     try held.frame();
-    // The fresh Session owns the row it just drew. Per #1526, Tab accepts
-    // that row instead of navigating to a footer control.
     try std.testing.expect(self.menu.accepting(self.menuSource(), .enter) != null);
     try held.keys("\t");
     try std.testing.expectEqualStrings("/setup", self.input.takeCommand().?);
@@ -5091,10 +5063,7 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     try std.testing.expect(self.submission.retry == null);
     try held.settle();
     try std.testing.expectEqualStrings("/result " ++ original, held.self.menu.shown.?.list.entries[0].word);
-    // Tab leaves the highlighted row and draft intact; Enter retains its action.
     try held.keys("\x1b[B");
-    // Focus follows controls actually drawn: provide the Model control and
-    // render through Root. The narrow chat's Back control precedes Model.
     self.line.read = .{ .revision = 1, .end = 1 };
     try self.line.model.set("gpt-5.5");
     try held.frame();
@@ -5647,8 +5616,6 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
             try std.testing.expect(held.root.settings_page.reference_open);
             try std.testing.expect(!held.self.info_open);
             try std.testing.expect(std.mem.indexOf(u8, shown, "earlier message") != null);
-            // The shared Keys row legitimately says "open chat · info actions".
-            // Only that occurrence of the info marker may appear here.
             const info_count = std.mem.count(u8, shown, " · info");
             try std.testing.expectEqual(@intFromBool(std.mem.indexOf(u8, shown, "open chat · info actions") != null), info_count);
             for ([_][]const u8{ "Copy last answer", "/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice", "ctrl+g", "ctrl+d", "ctrl+n", "ctrl+end", "ctrl+c/d", "pgup/pgdn", "first session", "latest / last", "scroll / select" }) |stale|
@@ -5672,8 +5639,6 @@ test "SUI-4 late activity inspection cannot cover Settings Keys" {
         try std.testing.expect(self.info_open and self.inspection.status_requested);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Copy last answer") != null);
 
-        // Freeze the activity read while info owns it, then defer settlement
-        // until after the user has closed info and opened Settings > Keys.
         checkpoint = "freeze activity";
         const job = self.freeze(.activity);
         try std.testing.expect(job.open_status and job.watch_status);
@@ -7164,7 +7129,6 @@ test "SUI-165 a refresh asks the Host about a held accepted Message and settles 
             self.shown_notice.dismiss();
         } else try say_text.expect(said, self.notice.?);
         try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
-        // A page that already accounted for the Message leaves nothing for the answer to say.
         self.notice = null;
         self.settleAccepted(key, verdict);
         try std.testing.expectEqual(released, self.notice == null and self.shown_notice.current(self.nowMs()) == null);
@@ -7936,7 +7900,6 @@ test "SUI-166 attached terminal rows fence older queue aggregates without losing
     try fixture.page(.fill_below, &.{.{ .key = 45, .text = row_text.user_line ++ "queued-19\n", .queue_terminal = true }}, false, true);
     try std.testing.expect(self.queuedRow() == null);
     try std.testing.expect(std.mem.indexOf(u8, try fixture.held.shown(), "queued-19") != null);
-    // A frozen catch-up page read before that row attached cannot repaint the Message as waiting.
     self.reading.phase = .activity;
     self.reading.feed_read = .scan;
     self.job.feed_page = FeedPolicy.request(.scan, self.feedState());
@@ -7946,7 +7909,6 @@ test "SUI-166 attached terminal rows fence older queue aggregates without losing
     try self.job.result.queued_line.?.line.set("queued-19");
     try self.applyReader(.complete);
     try std.testing.expect(self.queuedRow() == null);
-    // A later aggregate keeps its own queue and count.
     self.job.result.queue_cutoff = 50;
     self.job.result.queued = .{ .count = 2, .oldest_position = 48, .newest_admission = 23, .newest_position = 50 };
     self.job.result.queued_line = .{ .admission = 23, .line = .{} };
@@ -7990,7 +7952,6 @@ test "SUI-166 a replay page whose aggregate is refused still hands off the keyed
     self.submission.holdAccepted(ticket, @splat('K'), .{});
     defer self.submission.disposeMessage();
     try fixture.page(.opening, &.{.{ .key = 1, .text = "earlier\n" }}, true, true);
-    // A newer aggregate is held: the replay's first page below is partial, so its cutoff is older.
     try std.testing.expect(self.queue_horizon.adopt(100));
     self.live.queued = .{ .count = 2, .oldest_position = 3, .newest_admission = 7, .newest_position = 50 };
     self.live.queued_line = .{ .admission = 7, .line = .{} };
@@ -8051,8 +8012,6 @@ fn queuedAndTakenAcrossWork() !void {
         try std.testing.expect(std.mem.indexOf(u8, taken, "◌ waiting two") != null);
     }
 
-    // The tool may be rejected before the follow-up is sent or after it is queued.
-    // Repainting after draft edits must preserve the one visible representation.
     const assertFrame = struct {
         fn check(held: *HeldFrontend, draft: []const u8, queued: bool) !void {
             const shown = try held.shown();
@@ -9439,7 +9398,6 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     var opening = std.Io.Writer.fixed(&opening_buffer);
     try activity_reply.writePage(&opening, &facts);
     facts.direction = .forward;
-    // The row read asks for the one tool row, not every kind, so its page reads no aggregates.
     facts.aggregates = null;
     facts.items[0] = tool;
     facts.count = 1;
@@ -9843,8 +9801,6 @@ test "failed reply retry reader keeps every read failure at the shared settlemen
                     }
                     try activity_reply.writePage(&out, &facts);
                 }
-                // One write: the reader may refuse the head alone and close, so a body sent
-                // in a second write could meet a closed peer depending on scheduling.
                 var response: [512 + buffer.len]u8 = undefined;
                 var reply = std.Io.Writer.fixed(&response);
                 try reply.print("HTTP/1.1 {s}\r\nContent-Type: {s}\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n{s}\r\n", .{ status, kind, out.buffered().len, extra });
@@ -10511,8 +10467,6 @@ test "Enter while the Host line or opening holds sending keeps the draft, names 
             return null;
         }
     };
-    // `accepted`: an earlier Message is accepted but not yet in the feed; the
-    // Host or opening still names the refusal ahead of it.
     for ([_]bool{ false, true }) |stopped| for ([_]bool{ false, true }) |opening| for ([_]bool{ false, true }) |accepted| {
         if (!stopped and !opening) continue;
         const held = try HeldFrontend.create();
@@ -11297,8 +11251,6 @@ test "App Session palette refuses clicks on stale drafts closed lists and during
 }
 
 test "App Session rejected editor clicks retain Enter refusal effects" {
-    // Expected notices and draft endings come from the base refusal owner,
-    // independently of menu acceptance. Pointer still enters that same route.
     const Case = struct { reason: keymap.Refusal, clears: bool, notice: []const u8 };
     const cases = [_]Case{
         .{ .reason = .invalid, .clears = true, .notice = "! Input rejected; nothing sent. Enter plain text or paste again." },
@@ -11398,7 +11350,6 @@ test "chat footer navigation opens existing standalone choices and preserves dra
         self.line.effort = effort;
         try held.keys("kept draft\x1b[D\x1b[D");
         const cursor = self.input.composition().cursor;
-        // Root's drawn order at this narrow width: input, ‹, Model, Effort.
         try held.frame();
         try held.keys("\t\t");
         try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
@@ -11645,16 +11596,12 @@ test "chat footer deferred model choice is cancelled by text paste tab or backgr
             0 => try held.keys("!"),
             1 => try held.keys("\x1b[200~!\t\x1b[201~"),
             2 => {
-                // Tab visits only drawn controls: the footer draws Model once
-                // the line names one, and the narrow chat draws ‹ before it.
                 self.line.read = .{ .revision = 1, .end = 1 };
                 try self.line.model.set("gpt-5.5");
                 try held.frame();
                 try held.keys("\t\t");
             },
             else => {
-                // Pointer ownership belongs to Root, not a Session capture
-                // handler. Exercise the real drawn background hit path.
                 for ([_]u16{ 46, 140 }) |width| {
                     held.size = .{ .width = width, .height = 24 };
                     try self.footerClick(&ctx, .model);
@@ -11722,7 +11669,6 @@ test "chat footer permission transitions follow the current line with absent cur
         }
         var ctx = held.context();
         defer ctx.cmds.deinit(std.testing.allocator);
-        // Root's drawn order holds Effort only while the current line has one.
         const focus = @import("app_input.zig");
         try held.frame();
         try std.testing.expect(std.mem.indexOfScalar(focus.Target, held.root.focus_frame.slice(), .effort) == null);
@@ -12072,7 +12018,6 @@ test "App Session Tab projection visits only drawn input and chrome controls at 
                 try std.testing.expectEqualStrings("draft", held.self.input.composition().bytes);
             }
         }
-        // A panel replaces the cycle, including when it was opened by a footer control.
         var events = held.context();
         try chromeClick(.status)(&held.self, &events);
         _ = try held.root.widget().draw(ctx);
@@ -12105,14 +12050,9 @@ test "App Session composer click recovers submission from every drawn focus targ
     };
     for ([_]u16{ 46, 140 }) |width| {
         var visited: focus.Frame = .{};
-        // A fresh owner for each target keeps a successful send from blocking
-        // the next case. Exercise every identity, distinguishing drawn Tab
-        // traversal from explicitly seeded retained-owner domain coverage.
         for (std.enums.values(focus.Target)) |target| {
             const held = try HeldFrontend.create();
             defer held.destroy();
-            // The default fixture's empty sidebar occupies no cells. Supply
-            // visible list content so wide list focus is genuinely projected.
             var list_text: vxfw.Text = .{ .text = "Session list" };
             held.root.list = list_text.widget();
             held.size = .{ .width = width, .height = 30 };
@@ -12142,8 +12082,6 @@ test "App Session composer click recovers submission from every drawn focus targ
             const drawn = std.mem.indexOfScalar(focus.Target, order, target) != null;
             if (drawn) {
                 visited.append(target);
-                // Drawn controls are reached through captured Tab, not by
-                // assigning their field or Root's button/list state directly.
                 var steps: usize = 0;
                 while (focus.currentFocus(held.root.input) != target) : (steps += 1) {
                     try std.testing.expect(steps < held.root.focus_frame.len);
@@ -12152,11 +12090,6 @@ test "App Session composer click recovers submission from every drawn focus targ
             }
             const frame = try held.root.widget().draw(draw_ctx);
             if (!drawn) {
-                // Separate domain coverage for retained focus identities whose
-                // controls are absent in this frame (e.g. a resolved needs/stop
-                // state, or the list after narrowing). The frame is the normal
-                // sendable chat; only its old semantic owner is seeded. These
-                // cases do not claim that Tab can reach an undrawn control.
                 switch (target) {
                     .list => held.root.input.area = .list,
                     .settings_row => held.root.input.area = .settings_row,
@@ -12167,8 +12100,6 @@ test "App Session composer click recovers submission from every drawn focus targ
             try std.testing.expectEqual(target, focus.currentFocus(held.root.input));
             const at = Locate.composer(frame, held.self.app_input.composer.widget()) orelse return error.TestUnexpectedResult;
             var ctx = held.context();
-            // Hit testing includes Root capture, as App does, even when its
-            // semantic focus still belongs to a sidebar or chrome button.
             for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
                 try Pointer.mouse(&ctx, frame, .{ .row = at.row, .col = at.col, .button = .left, .type = kind, .mods = .{} });
             }
@@ -12182,7 +12113,6 @@ test "App Session composer click recovers submission from every drawn focus targ
             try std.testing.expect(held.self.submission.intent.? == .message);
             try std.testing.expectEqualStrings("click recovered draft", try held.self.input.message(held.self.submission.intent.?.message));
             try std.testing.expectEqual(@as(u64, 1), held.self.admission.sent);
-            // Enter sent the draft, rather than activating the old control.
             try std.testing.expect(held.left == null);
             try std.testing.expect(!modalFocus(&held.self));
             try std.testing.expect(held.root.input.layer == .main);
@@ -12209,8 +12139,6 @@ test "App Session Tab encodings preserve drafts except when accepting a drawn ro
         .{ .text = "//copy" },
     };
     const Tab = struct { bytes: []const u8, accepts: bool = true };
-    // Legacy, Kitty/CSI-u press and repeat, and tmux extended-key reports.
-    // A release is parsed but never dispatched as a press.
     const tabs = [_]Tab{
         .{ .bytes = "\t" },
         .{ .bytes = "\x1b[9u" },
@@ -12458,13 +12386,11 @@ test "Session modal custody changes before a new focus projection is drawn" {
         try std.testing.expect(!held.root.focus_frame.modal);
         const area = held.root.input.area;
         const field = held.root.input.field;
-        // Open then Tab without drawing: no background target may take it.
         try held.keys("\t");
         try std.testing.expectEqual(area, held.root.input.area);
         try std.testing.expectEqual(field, held.root.input.field);
         try held.frame();
         try std.testing.expect(held.root.focus_frame.modal);
-        // Close then Tab in one batch: stale modal projection cannot retain custody.
         try held.keys("\x07");
         try std.testing.expect(!modalFocus(&held.self));
         const current = focus.currentFocus(held.root.input);
@@ -12500,8 +12426,6 @@ test "consent and full panels compose across adoption, nested choices, and draft
                 },
             }
         }
-        /// Whether the consent card shows: in the chat itself under Chat info, or, under the
-        /// Settings dialog, in the faded screen Root draws beneath the card.
         fn consentShown(held: *HeldFrontend, panel: PanelCase) !bool {
             const drawn = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
             if (panel == .info) return std.mem.indexOf(u8, try held.rendered(drawn), "Allow once") != null;
@@ -12540,9 +12464,6 @@ test "consent and full panels compose across adoption, nested choices, and draft
         if (!adopt_before) file = try held.adopt(3);
         try std.testing.expectEqual(@as(?u64, 0xa), held.self.app_consent.request);
         try std.testing.expect(held.self.app_input.permission == &held.self.app_card);
-        // Chat info replaces the consent card; Settings is a dialog above the chat, where the
-        // card stays visible but faded and takes no input.
-        // A draft typed before the request keeps focus, so the selector waits behind it.
         const selector_shown = panel == .settings and !(adopt_before and draft);
         try std.testing.expectEqual(selector_shown, try Steps.consentShown(held, panel));
         try std.testing.expect(std.mem.indexOf(u8, try held.shownThroughRoot(), if (panel == .settings) "ask first" else "run without asking") != null);

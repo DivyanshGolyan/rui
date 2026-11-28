@@ -1,6 +1,3 @@
-//! The allow file: diagnostics a tree keeps for now, and the rules that judge a run against it.
-//! Pure: it reads no file and runs no git. The caller passes the text in.
-
 const std = @import("std");
 const dg = @import("Diagnostic.zig");
 
@@ -13,18 +10,15 @@ pub const Entry = struct {
     key: []const u8,
 };
 
-/// The entries of an allow file, sorted by lint and then key, each once.
 pub const AllowList = struct {
     entries: []const Entry,
 };
 
 pub const Parsed = union(enum) {
     entries: AllowList,
-    /// The 1-based number of the first line that is not `<lint> <key>`.
     invalid: usize,
 };
 
-/// Parses `text`, allocating from `a`. Blank lines and `#` comments are skipped.
 pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Parsed {
     var list: std.ArrayList(Entry) = .empty;
     var lines = std.mem.splitScalar(u8, text, '\n');
@@ -49,21 +43,15 @@ pub fn parse(a: Allocator, text: []const u8) Allocator.Error!Parsed {
     return .{ .entries = .{ .entries = list.items[0..kept] } };
 }
 
-/// Whether `entry` allows `d`: the same lint and key, or, for a circle, a key whose members are all among
-/// the entry's. Shrinking an allowed circle stays allowed.
 pub fn covers(entry: Entry, d: Diagnostic) bool {
     return allows(entry, d.lint, d.key);
 }
 
 pub const Verdict = struct {
-    /// Diagnostics that no entry covers.
     new: []const Diagnostic,
-    /// Entries that cover no current diagnostic.
     stale: []const Entry,
 };
 
-/// Judges `current` against `allowed`. Growth of the allow file is not judged here: a rename changes keys
-/// without growing it, so the policy ratchet (tests/ci/deep_modules_allowance.py) compares sizes instead.
 pub fn judge(a: Allocator, current: []const Diagnostic, allowed: AllowList) Allocator.Error!Verdict {
     var new: std.ArrayList(Diagnostic) = .empty;
     for (current) |d| {
@@ -79,7 +67,6 @@ pub fn judge(a: Allocator, current: []const Diagnostic, allowed: AllowList) Allo
     };
 }
 
-/// The allow file text for `current`: a header, then one `<lint> <key>` line per distinct diagnostic.
 pub fn write(a: Allocator, current: []const Diagnostic) Allocator.Error![]const u8 {
     const entries = try a.alloc(Entry, current.len);
     for (current, entries) |d, *entry| entry.* = .{ .lint = d.lint, .key = d.key };

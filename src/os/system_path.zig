@@ -17,11 +17,6 @@ pub const Buffer = if (os.tag == .macos) struct {
     names: [max_name_bytes]u8,
 } else struct {};
 
-/// Writes the system PATH into `out` and returns it. On macOS this is
-/// path_helper's: `/etc/paths`, then each regular file in `/etc/paths.d` in
-/// its name order, one entry per line, first copy kept. A file it cannot
-/// open is skipped with a note on stderr, as path_helper warns. Elsewhere,
-/// or when the result does not fit, `fixed`.
 pub fn read(io: std.Io, buffer: *Buffer, out: *[max_bytes]u8) error{Canceled}![]const u8 {
     if (os.tag != .macos) return copyFixed(out);
     var etc = std.Io.Dir.cwd().openDir(io, "/etc", .{}) catch |err| return fallback(err, out);
@@ -57,7 +52,6 @@ fn readFiles(io: std.Io, etc: std.Io.Dir, buffer: *Buffer, out: *[max_bytes]u8) 
     var name_bytes: []u8 = &buffer.names;
     var iterator = directory.iterate();
     while (try iterator.next(io)) |entry| {
-        // path_helper reads regular files one level deep; it never follows a link.
         if (entry.kind != .file) continue;
         if (count == max_names or entry.name.len > name_bytes.len) return error.SystemPathTooLong;
         @memcpy(name_bytes[0..entry.name.len], entry.name);
@@ -70,9 +64,6 @@ fn readFiles(io: std.Io, etc: std.Io.Dir, buffer: *Buffer, out: *[max_bytes]u8) 
     return length;
 }
 
-/// Appends each line of one regular file. A file that cannot be opened is
-/// skipped, and one that fails mid-read keeps the lines before the failure,
-/// as path_helper's fgetln loop does.
 fn appendFile(io: std.Io, directory: std.Io.Dir, path: []const u8, buffer: *Buffer, out: *[max_bytes]u8, length: usize) !usize {
     const kind = (directory.statFile(io, path, .{ .follow_symlinks = false }) catch |err| return skip(path, err, length)).kind;
     if (kind != .file) return length;

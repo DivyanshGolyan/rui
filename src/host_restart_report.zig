@@ -22,8 +22,6 @@ pub fn writeOutcome(writer: *std.Io.Writer, store: []const u8, outcome: activati
             if (version) |v| try writer.print("restarted on 0.{d}.{d}", .{ v.schema, v.patch }) else try writer.writeAll("restarted");
         },
         .client_incompatible => {
-            // The lifecycle verified a new instance and answering target
-            // release, but this client's protocol cannot read ordinary replies.
             if (version) |v| try writer.print("restarted on 0.{d}.{d}; different Host protocol; inspect with the selected Rui client", .{ v.schema, v.patch }) else try writer.writeAll("restarted with a different Host protocol; inspect with the selected Rui client");
         },
         .already_ready => {
@@ -97,14 +95,11 @@ fn writeTotals(totals: Totals, writer: *std.Io.Writer) !void {
     try writer.print("{d} Hosts: {d} restarted, {d} already current, {d} left unchanged, {d} failed.\n", .{ total, totals.restarted, totals.current, totals.skipped, totals.failed });
 }
 
-/// A failed entry's stage and cause live with the activation answer they become (`activation.Selected`).
 pub const Stage = activation.EntryStage;
 pub const Failure = activation.EntryFailure;
 pub const Entry = struct {
     socket: ?[]const u8 = null,
-    /// Persistent local routing selector; never replace it with wire Store identity.
     directory: ?[]const u8 = null,
-    /// Explains a positively identified Host whose sources could not be read.
     pid: ?c_int = null,
     store: ?[]const u8 = null,
     state: union(enum) {
@@ -120,9 +115,6 @@ pub const Entry = struct {
     }
 };
 
-/// One restart's result as it reads to the person: the per-Host entries, their
-/// totals and warnings. `host_restart_all` builds it; the coordinator, upgrade and
-/// the CLI render it.
 pub const Batch = struct {
     entries: []Entry = &.{},
     version: ?release.Version = null,
@@ -134,12 +126,10 @@ pub const Batch = struct {
         self.* = .{};
     }
 
-    /// The answer for the Store `store`: its entry's outcome, or the failure that ended its entry.
     pub fn selected(self: *const Batch, store: []const u8) activation.Selected {
         return self.summary(store).own;
     }
 
-    /// The aggregate exit retains uncertainty if any Host may have been stopped.
     pub fn result(self: *const Batch) !void {
         for (self.entries) |entry| switch (entry.state) {
             .outcome => |outcome| if (outcome == .unconfirmed or (outcome == .faulted and outcome.faulted.effect.stage() != null)) return error.HostRestartUnconfirmed,
@@ -160,8 +150,6 @@ pub const Batch = struct {
         return self.summary(null).counts;
     }
 
-    /// Every entry placed against `store` (none when null) and folded by
-    /// `host_activation`; an entry still only observed is unconfirmed there.
     pub fn summary(self: *const Batch, store: ?[]const u8) activation.Summary {
         var tally: activation.Tally = .{};
         for (self.entries) |entry| tally.add(.{
@@ -178,7 +166,6 @@ pub const Batch = struct {
         return tally.finish(if (self.failure) |err| if (err == error.Cancelled) .cancelled else .other else null);
     }
 
-    /// A restart batch has settled every Host it observed.
     fn assertSettled(self: *const Batch) void {
         for (self.entries) |entry| if (entry.state == .observed) unreachable;
     }
@@ -209,8 +196,6 @@ pub const Batch = struct {
     }
 };
 
-/// One Store's failed entry, as restart all and the Host launch both print it. An empty
-/// `store` is the unscoped handover line, as `writeOutcome` prints it.
 pub fn writeFailure(writer: *std.Io.Writer, store: []const u8, failure: Failure) !void {
     if (store.len == 0) {
         try writer.writeAll("Host handover: ");

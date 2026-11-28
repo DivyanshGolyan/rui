@@ -87,7 +87,6 @@ def covering_release(sha, releases, records):
 
 
 def plan(sha):
-    """Number admitted main commits, reusing an interrupted release's reservation."""
     sha, releases, records = release_state(sha)
     if tag := covering_release(sha, releases, records):
         print(f"{tag} at {releases[tag][2]} already includes {sha}; nothing to release", file=sys.stderr)
@@ -121,7 +120,6 @@ def plan(sha):
 
 
 def repair(sha):
-    """Repair only from verified public releases, never from an unshipped tag."""
     sha, releases, records = release_state(sha)
     tag = covering_release(sha, releases, records)
     if tag is None:
@@ -142,13 +140,6 @@ def publish(version, sha, directory, notes):
 
 
 def refuse_drifted_schema(sha, path, schema, releases):
-    """Refuse to ship schema S again with a different bootstrap than its last release.
-
-    Schema PRs share main's unreleased number and update its digest in place,
-    so a promotion between two such edits ships S with one digest while main
-    holds another. Releasing main as S again would publish a Store format that
-    refuses the Stores S already created.
-    """
     shipped = [tag for tag, (minor, _, _) in releases.items() if minor == schema]
     if not shipped:
         return
@@ -173,7 +164,6 @@ POLICY_FIELDS = ("CONNECT_TIMEOUT_SECONDS", "DOWNLOAD_TIMEOUT_SECONDS", "RETRY_E
 
 
 def download_policy(source):
-    """Read the single-line literal release policy declarations from pinned Zig source."""
     def declaration(name, value_pattern):
         lines = re.findall(r"^[ \t]*pub[ \t]+const[ \t]+" + name + r"\b[^\n]*$", source, re.MULTILINE)
         pattern = r"[ \t]*pub[ \t]+const[ \t]+" + name + value_pattern + r"[ \t]*;[ \t]*"
@@ -193,7 +183,6 @@ def download_policy(source):
 
 
 def installer(template, version, digests, publish, policy):
-    """Fill a release installer from its target version, digests, publisher and policy."""
     if re.search(r"@[A-Z0-9_]+@", publish):
         raise SystemExit("release/publish.sh must not contain placeholders")
     placeholders = [f"@{field}@" in template for field in POLICY_FIELDS]
