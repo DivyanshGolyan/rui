@@ -770,7 +770,7 @@ test "schema 88 creator migration names the Session that sent each Session's fir
     try sqlite.expectDone(meta);
     try sqlite.exec(raw, comptime format87FixtureSql("zeroblob(32)") ++ "");
     try sqlite.exec(raw, "CREATE TEMP TABLE before_creators AS SELECT session_ref,creator_ref FROM session WHERE session_ref NOT IN ('peer01','pers01','sefx01','empt01','kept01')");
-    try store_schema.openExisting(std.testing.io, raw, root, null, null);
+    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root);
     try std.testing.expectEqual(store_schema.schema_version, try sqlite.pragmaInt(raw, "PRAGMA user_version"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session WHERE session_ref='peer01' AND creator_ref='rhvzwc'"));
     try std.testing.expectEqual(@as(u32, 1), try sqlite.pragmaInt(raw, "SELECT count(*) FROM session WHERE session_ref='kept01' AND creator_ref='rhvzwc'"));
@@ -782,5 +782,5 @@ test "schema 88 creator migration names the Session that sent each Session's fir
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM pragma_table_info('message_admission') WHERE name='sender_position'"));
     try std.testing.expect(try sqlite.pragmaInt(raw, "SELECT count(*) FROM message_admission WHERE source_kind=2 AND sender_session_ref IS NOT NULL") > 0);
     try std.testing.expectEqual(@as(u32, 0), try sqlite.pragmaInt(raw, "SELECT count(*) FROM message_admission WHERE (source_kind=2)<>(sender_session_ref IS NOT NULL)"));
-    try store_schema.openExisting(std.testing.io, raw, root, null, null);
+    try store_schema.openExistingStrictForTesting(std.testing.io, raw, root);
 }
