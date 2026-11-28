@@ -2262,7 +2262,10 @@ fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch
     validateObjects(database, stored_form, false) catch |first| {
         if (first != error.WrongStoreSchema) return first;
         const other: Form = if (stored_form == .strict) .plain else .strict;
-        try validateObjects(database, other, true);
+        validateObjects(database, other, false) catch |second| {
+            if (second != error.WrongStoreSchema) return second;
+            return validateObjects(database, stored_form, true);
+        };
     };
     if (!try metaEquals(database, "format", format_text)) return error.WrongStoreVersion;
     {
