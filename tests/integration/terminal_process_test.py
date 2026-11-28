@@ -247,6 +247,22 @@ class TerminalProcessTest(unittest.TestCase):
         self.assertFalse(predicate(listed + "\n" + " " * 40 + "| > What shall we work on?", 43, 2))
         self.assertFalse(predicate(" › What shall we work on?\ngpt-6-luna", 3, 0))
 
+    def test_overview_title_refuses_a_frame_whose_settings_dialog_is_still_open(self):
+        from human_cli_fixture import overview_title
+
+        closed = "\n   + New chat\n     Chats  Archived\n   No chats yet.\n     Settings            26 MB"
+        self.assertTrue(overview_title(closed))
+        for gap_width in (5, 90):
+            with self.subTest(gap_width=gap_width):
+                gap = " " * gap_width
+                dialog = ("\n   + New chat" + " " * 30 + "┆  Rui" + gap + "┆"
+                          + "\n" + " " * 20 + "┆  Settings" + gap + "esc ┆"
+                          + "\n     Settings            26 MB")
+                self.assertFalse(overview_title(dialog))
+        for text in ("   Settings esc regression", " Settings esc extra", " Model esc"):
+            with self.subTest(chat=text):
+                self.assertTrue(overview_title(closed + "\n" + text))
+
     def test_app_settings_open_recognizes_only_the_settings_pane_footer(self):
         from human_cli_fixture import app_settings_open
 
