@@ -246,7 +246,6 @@ scattered-transition model_adapter.Preparation.MemoSpan.source
 scattered-transition model_adapter.Preparation.State.emission
 scattered-transition model_adapter.Preparation.State.stage
 scattered-transition model_choice.model_choice.focus
-scattered-transition overview_view.State.menu_read
 scattered-transition overview_view.State.presentation
 scattered-transition overview_view.State.selected
 scattered-transition server.Intake.Exchange.state
