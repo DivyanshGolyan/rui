@@ -60,7 +60,7 @@ pub const SessionControls = struct {
         rows.* = projected;
         self.row.present(.{
             .rows = .of(rows),
-            .selected = if (self.state.selected == .new_session) 0 else null,
+            .selected = if (self.state.cursor.selected == .new_session) 0 else null,
             .caps = self.caps,
             .on_press = .{ .userdata = self.userdata, .pressed = self.on_click },
             .on_pointer = self.on_pointer,
@@ -385,7 +385,7 @@ fn sui45TabsTint() !void {
     for ([_]u16{ 46, 140 }) |width| for ([_]overview_view.ArchiveFilter{ .active, .archived }) |filter| for ([_]overview_view.Selection{ .sessions, .archived }) |focus| for ([_]i16{ 4, 5, 9, 10, 11, 12, 19, 20, 30 }) |pointer| {
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 2 }, .cell_size = .{} };
         state.archive = filter;
-        state.selected = focus;
+        state.cursor.selected = focus;
         _ = try controls.widget().draw(draw);
         try controls.widget().handleEvent(&events, .{ .mouse = .{ .col = pointer, .row = 1, .button = .none, .type = .motion, .mods = .{} } });
         const shown = try controls.widget().draw(draw);
@@ -402,7 +402,7 @@ fn sui45TabsTint() !void {
         }
         try std.testing.expectEqual(filter == .active, screen.readCell(5, 1).?.style.bold);
         try std.testing.expectEqual(filter == .archived, screen.readCell(15, 1).?.style.bold);
-        try std.testing.expectEqual(focus, state.selected);
+        try std.testing.expectEqual(focus, state.cursor.selected);
         try std.testing.expectEqual(filter, state.archive);
     };
 }

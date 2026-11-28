@@ -608,7 +608,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery: @import("app_input.zig").Effects.Delivery) anyerror!void {
     const self: *Self = @ptrCast(@alignCast(raw));
     const semantic = listKey(input, delivery);
-    const before = self.state.selected;
+    const before = self.state.cursor.selected;
     try self.appNext(ctx, try self.event(.{ .input = .{
         .key = semantic,
         .under = delivery.under == .settings,
@@ -617,7 +617,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event, delivery:
         .list_origin = delivery.list_origin,
         .at_ms = self.realMs(),
     } }));
-    if (delivery.list_origin and !delivery.pasted and delivery.under == .main and !std.meta.eql(before, self.state.selected)) {
+    if (delivery.list_origin and !delivery.pasted and delivery.under == .main and !std.meta.eql(before, self.state.cursor.selected)) {
         self.app_sessions.followSelection();
     }
     ctx.consumeAndRedraw();
@@ -1166,7 +1166,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .on_pointer = .{ .userdata = self, .moved = appPointer },
     });
     self.app_settings_line.present(.{
-        .selected = self.root.input.area == .settings_row or (self.root.input.listFocused() and self.state.selected == .settings),
+        .selected = self.root.input.area == .settings_row or (self.root.input.listFocused() and self.state.cursor.selected == .settings),
         .memory = self.state.memory,
         .run = self.state.upgrade.run,
         .available = self.state.upgrade.available,
@@ -2543,7 +2543,7 @@ test "SUI-40 pinned Session separator is ground and inert" {
     const first: view.Selection = .{ .session = overview.state.rows.items[overview.state.order.items[0]].reference };
     for ([_]view.Selection{ .new_session, first }) |selection| for ([_]u16{ 46, 140 }) |width| {
         errdefer std.debug.print("selection={s}, width={d}\n", .{ @tagName(selection), width });
-        overview.state.selected = selection;
+        overview.state.cursor.selected = selection;
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
         errdefer for (0..30) |r| std.debug.print("{d}|{s}|\n", .{ r, shown.line(@intCast(r)) catch "" });
@@ -2564,7 +2564,7 @@ test "SUI-40 pinned Session separator is ground and inert" {
             const opens = Seen.now.conversations;
             const pins = Seen.now.pins;
             try std.testing.expect(try rig.click(4, row, width, 30) == null);
-            try std.testing.expectEqual(selection, overview.state.selected);
+            try std.testing.expectEqual(selection, overview.state.cursor.selected);
             try std.testing.expectEqual(opens, Seen.now.conversations);
             try std.testing.expectEqual(pins, Seen.now.pins);
         }
@@ -4449,7 +4449,7 @@ fn openListed() !*Rig {
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(listed_references.len, view.Lines.count(&rig.overview.state));
     try std.testing.expect(try rig.press("\x1b[H\x1b[B\x1b[B\x1b[B\x1b[B") == null);
-    try std.testing.expectEqual(shownRow(rig, 2), rig.overview.state.selected.session);
+    try std.testing.expectEqual(shownRow(rig, 2), rig.overview.state.cursor.selected.session);
     return rig;
 }
 
@@ -4477,9 +4477,9 @@ test "Shift-Up and Shift-Down select the row above and below after ignored input
         }) |case| {
             errdefer std.debug.print("draft={s} key={s}\n", .{ draft, case.bytes[1..] });
             try std.testing.expect(try rig.press(draft) == null);
-            rig.overview.state.selected = .{ .session = shownRow(rig, 2) };
+            rig.overview.state.cursor.selected = .{ .session = shownRow(rig, 2) };
             try std.testing.expect(try rig.press(case.bytes) == null);
-            try std.testing.expectEqualStrings(&shownRow(rig, case.row), &(if (rig.overview.state.selected == .session) rig.overview.state.selected.session else return error.TestExpectedSelection));
+            try std.testing.expectEqualStrings(&shownRow(rig, case.row), &(if (rig.overview.state.cursor.selected == .session) rig.overview.state.cursor.selected.session else return error.TestExpectedSelection));
         }
     }
 }
@@ -4549,7 +4549,7 @@ test "Footer notices fit or truncate on the right without adding rows; persisten
             rig.overview.state.notice = .{ .colour = .normal, .len = text.len };
             @memcpy(rig.overview.state.notice.?.bytes[0..text.len], text);
         } else {
-            const reference = rig.overview.state.selected.session;
+            const reference = rig.overview.state.cursor.selected.session;
             _ = try view.step(&rig.overview.state, .{ .unconfirmed = .{ .reference = reference, .recovery = .{ .saved = .{ .original = .{ .kind = .message, .key = key }, .rejected = false } } } });
         }
         for ([_]u16{ 46, 80, 140 }) |width| {
@@ -4579,7 +4579,7 @@ fn sui4NestedKeys() !void {
         const rig = try openListed();
         defer rig.close();
         const overview = rig.overview;
-        const selected = overview.state.selected;
+        const selected = overview.state.cursor.selected;
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         try overview.root.openSettings(&ctx);
@@ -4599,7 +4599,7 @@ fn sui4NestedKeys() !void {
         try std.testing.expect(overview.root.session == null);
         try std.testing.expect(try rig.press("\x1b") == null);
         try std.testing.expect(!overview.root.input.layer.settingsOpen());
-        try std.testing.expectEqual(selected, overview.state.selected);
+        try std.testing.expectEqual(selected, overview.state.cursor.selected);
     }
 }
 
@@ -4726,7 +4726,7 @@ test "overview archive effects preserve server filter, pending visibility, and r
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(protocol.SessionArchiveFilter.active, Seen.now.archive_filter);
-    overview.state.selected = .{ .session = "k7m2qx".* };
+    overview.state.cursor.selected = .{ .session = "k7m2qx".* };
     try std.testing.expect(try rig.press("\x1ba") == null);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
@@ -4767,7 +4767,7 @@ test "Alt-A overview archives the selected row in every encoding" {
     for ([_][]const u8{ "\x1ba", "\x1b[97;3u", "\x1b[27;3;97~" }) |chord| {
         const rig = try openListed();
         defer rig.close();
-        const target = rig.overview.state.selected.session;
+        const target = rig.overview.state.cursor.selected.session;
         try std.testing.expect(try rig.press(chord) == null);
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
@@ -4802,7 +4802,7 @@ test "conversation archive and restore use the exact unlisted opened reference t
     const rig = try openListed();
     defer rig.close();
     rig.overview.opened = "x9y8z7".*;
-    const selected = rig.overview.state.selected.session;
+    const selected = rig.overview.state.cursor.selected.session;
     _ = try conversed(rig.overview, .idle, .{ .archive = .active });
     try rig.lend();
     try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
@@ -4813,7 +4813,7 @@ test "conversation archive and restore use the exact unlisted opened reference t
     try std.testing.expectEqual(@as(usize, 2), Seen.now.archives);
     try std.testing.expect(!Seen.now.archive_requested);
     try std.testing.expectEqualStrings("x9y8z7", &Seen.now.archive_session);
-    try std.testing.expectEqualStrings(&selected, &rig.overview.state.selected.session);
+    try std.testing.expectEqualStrings(&selected, &rig.overview.state.cursor.selected.session);
     try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
 }
 
@@ -5077,7 +5077,7 @@ test "SUI-29 overview top space and drawn controls accept clicks" {
             } else return error.TestExpectedRow;
             try std.testing.expect(try rig.click(column, row, width, 30) == null);
             if (control == .new_session) {
-                try std.testing.expectEqual(view.Selection.new_session, rig.overview.state.selected);
+                try std.testing.expectEqual(view.Selection.new_session, rig.overview.state.cursor.selected);
                 try std.testing.expect(rig.overview.state.creating());
                 try std.testing.expect(try rig.settle() == null);
                 try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
@@ -5094,7 +5094,7 @@ test "SUI-30 clicking a scrolled Session opens the drawn row" {
     for ([_]u16{ 46, 60, 140 }) |width| {
         const rig = try openListed();
         defer rig.close();
-        rig.overview.state.selected = .{ .session = shownRow(rig, 4) };
+        rig.overview.state.cursor.selected = .{ .session = shownRow(rig, 4) };
         const target = shownRow(rig, 3);
         for (rig.overview.state.rows.items) |*listed| {
             if (std.mem.eql(u8, &listed.reference, &target)) listed.label = try @import("bounded.zig").Bounded(view.max_label_bytes).from("Click this Session");
@@ -5312,7 +5312,7 @@ fn keyboardSelectionCase() !void {
             overview.root.session = chat.widget();
             overview.root.input.area = .list;
         }
-        overview.state.selected = .{ .session = shownRow(rig, 0) };
+        overview.state.cursor.selected = .{ .session = shownRow(rig, 0) };
         var initial = try rig.shown(if (sidebar) 140 else 46, 7);
         defer initial.deinit();
         const span = overview.app_sessions.shown_at[0];
@@ -5332,7 +5332,7 @@ fn keyboardOriginCase() !void {
     const rig = try openListed();
     defer rig.close();
     const overview = rig.overview;
-    overview.state.selected = .{ .session = shownRow(rig, 0) };
+    overview.state.cursor.selected = .{ .session = shownRow(rig, 0) };
     var initial = try rig.shown(46, 7);
     defer initial.deinit();
     const span = overview.app_sessions.shown_at[0];
@@ -5345,7 +5345,7 @@ fn keyboardOriginCase() !void {
     try appKey(overview, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.down, .mods = .{ .shift = true } } }, .{ .under = .main, .pasted = false, .list_origin = false });
     try std.testing.expectEqualDeep(anchor, overview.app_sessions.anchor.?);
     try appKey(overview, &ctx, .{ .key_press = .{ .codepoint = vaxis.Key.end } }, .{ .under = .main, .pasted = false });
-    try std.testing.expect(overview.state.selected == .settings);
+    try std.testing.expect(overview.state.cursor.selected == .settings);
     var after = try rig.shown(46, 7);
     defer after.deinit();
     try std.testing.expect(overview.app_sessions.pointer_row != null);
@@ -5380,7 +5380,7 @@ test "SUI-41 sidebar stays live and wheels route to their pane" {
     overview.root.session = peer.widget();
     overview.root.input.area = .main;
     _ = try overview.event(.{ .conversation = "k7m2qx".* });
-    overview.state.selected = .{ .session = "b4n8wd".* };
+    overview.state.cursor.selected = .{ .session = "b4n8wd".* };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 8 }, .cell_size = .{} };
@@ -5388,7 +5388,7 @@ test "SUI-41 sidebar stays live and wheels route to their pane" {
     const selected = overview.app_sessions.props.selected.?;
     const target = (try view.Lines.at(arena.allocator(), &overview.state, selected, 40, overview.caps, 0)).?.target.?;
     try std.testing.expectEqualStrings("k7m2qx", &target.open);
-    try std.testing.expectEqualStrings("b4n8wd", &overview.state.selected.session);
+    try std.testing.expectEqualStrings("b4n8wd", &overview.state.cursor.selected.session);
     const before = overview.app_sessions.list.scroll;
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     try app_events.mouse(&ctx, frame, .{ .col = 4, .row = 4, .button = .wheel_down, .type = .press, .mods = .{} });
@@ -5706,7 +5706,7 @@ test "App list clicks validate present and removed targets with open and closed 
                 try std.testing.expect(overview.state.find("b4n8wd".*) == null);
             }
             const previous = overview.root.session;
-            const selected = overview.state.selected;
+            const selected = overview.state.cursor.selected;
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
             try app_events.mouse(&ctx, frame, .{ .col = 4, .row = @intCast(at.row + row), .button = .left, .type = .press, .mods = .{} });
             try std.testing.expectEqual(@as(usize, @intFromBool(present)), Seen.now.conversations);
@@ -5714,10 +5714,10 @@ test "App list clicks validate present and removed targets with open and closed 
             try std.testing.expect(!ctx.quit);
             if (present) {
                 try std.testing.expectEqualStrings("b4n8wd", &Seen.now.conversed);
-                try std.testing.expectEqualStrings("b4n8wd", &overview.state.selected.session);
+                try std.testing.expectEqualStrings("b4n8wd", &overview.state.cursor.selected.session);
                 try std.testing.expectEqual(@as(usize, @intFromBool(open)), overview.retired.items.len);
             } else {
-                try std.testing.expectEqual(selected, overview.state.selected);
+                try std.testing.expectEqual(selected, overview.state.cursor.selected);
                 try std.testing.expectEqual(@as(usize, 0), overview.retired.items.len);
                 if (previous) |widget_| try std.testing.expect(overview.root.session.?.eql(widget_)) else try std.testing.expect(overview.root.session == null);
             }
@@ -5934,7 +5934,7 @@ fn sui4SettingsEntry() !void {
                 _ = overview.app_session.?.frontend.?.input.append("retained draft");
             }
             const previous = overview.root.session;
-            const previous_selection = overview.state.selected;
+            const previous_selection = overview.state.cursor.selected;
             const frontend = if (overview.app_session) |left| left.frontend else null;
             var ctx = rig.context();
             defer ctx.cmds.deinit(std.testing.allocator);
@@ -5946,15 +5946,15 @@ fn sui4SettingsEntry() !void {
                 try appClick(overview, &ctx, .settings);
             } else {
                 try app_events.send(&ctx, "\x1b[F", overview.root.widget(), overview.widget());
-                try std.testing.expect(overview.state.selected == .settings);
+                try std.testing.expect(overview.state.cursor.selected == .settings);
                 try std.testing.expect(!overview.root.input.layer.settingsOpen());
                 try app_events.send(&ctx, "\r", overview.root.widget(), overview.widget());
             }
             try std.testing.expect(overview.root.input.layer.settingsOpen());
             if (retained) {
-                try std.testing.expectEqual(previous_selection, overview.state.selected);
+                try std.testing.expectEqual(previous_selection, overview.state.cursor.selected);
             } else {
-                try std.testing.expect(overview.state.selected == .settings);
+                try std.testing.expect(overview.state.cursor.selected == .settings);
             }
             try std.testing.expect(!ctx.quit);
             try std.testing.expect(ctx.redraw);
@@ -6111,9 +6111,9 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try std.testing.expect(overview.upgrade_job.cancelling);
     try std.testing.expect(overview.root.input.layer.settingsOpen());
     const page = overview.root.settings_page.widget();
-    const selected = overview.state.selected;
+    const selected = overview.state.cursor.selected;
     try app_events.send(&ctx, "x\x1b[H\x18", overview.root.widget(), page);
-    try std.testing.expectEqual(selected, overview.state.selected);
+    try std.testing.expectEqual(selected, overview.state.cursor.selected);
     try std.testing.expect(!ctx.quit and overview.root.input.layer.settingsOpen());
     try app_events.send(&ctx, "\x03", overview.root.widget(), page);
     try std.testing.expect(ctx.quit);
@@ -6152,7 +6152,7 @@ fn controlsAboveScroll() !void {
         const rig = try openListed();
         defer rig.close();
         _ = try rig.press("\x1b[F\x1b[A");
-        const selected = rig.overview.state.selected.session;
+        const selected = rig.overview.state.cursor.selected.session;
         for (0..2) |_| {
             var shown = try rig.shown(width, 9);
             defer shown.deinit();
@@ -6198,7 +6198,7 @@ fn sidebarControls() !void {
     var before = try rig.shown(140, 11);
     defer before.deinit();
     try std.testing.expect(std.mem.indexOf(u8, try before.text(), "+ New chat") != null);
-    const selected = rig.overview.state.selected.session;
+    const selected = rig.overview.state.cursor.selected.session;
     _ = try rig.press("\r");
     for ([_]u16{ 140, 46, 140, 46 }) |width| {
         var shown = try rig.shown(width, 20);
@@ -6575,14 +6575,14 @@ test "bare CSI and SS3 arrows move between view tabs through the existing key ta
     for ([_][]const u8{ "\x1b[C", "\x1bOC" }) |right| for ([_][]const u8{ "\x1b[D", "\x1bOD" }) |left| {
         const rig = try openOverview();
         defer rig.close();
-        rig.overview.state.selected = .sessions;
+        rig.overview.state.cursor.selected = .sessions;
         _ = try rig.press(right);
-        try std.testing.expectEqual(view.Selection.archived, rig.overview.state.selected);
+        try std.testing.expectEqual(view.Selection.archived, rig.overview.state.cursor.selected);
         _ = try rig.press(left);
-        try std.testing.expectEqual(view.Selection.sessions, rig.overview.state.selected);
+        try std.testing.expectEqual(view.Selection.sessions, rig.overview.state.cursor.selected);
         _ = try rig.press("\x1b[1;5C");
         _ = try rig.press("\x1b[1;3C");
-        try std.testing.expectEqual(view.Selection.sessions, rig.overview.state.selected);
+        try std.testing.expectEqual(view.Selection.sessions, rig.overview.state.cursor.selected);
     };
 }
 
@@ -6599,11 +6599,11 @@ fn sui4ModelKeys() !void {
         const page = &overview.root.settings_page;
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(page.hasChoice());
-        const selected = overview.state.selected;
+        const selected = overview.state.cursor.selected;
         try app_events.send(&ctx, bytes, overview.root.widget(), page.widget());
         const action = view.keys.get(key);
         try std.testing.expectEqual(action == .exit, ctx.quit);
-        try std.testing.expectEqual(selected, overview.state.selected);
+        try std.testing.expectEqual(selected, overview.state.cursor.selected);
         try std.testing.expect(overview.root.input.layer.settingsOpen());
         try std.testing.expectEqual(action != .exit and key != .escape and key != .ctrl_g, page.hasChoice());
     };
@@ -6819,7 +6819,7 @@ fn sui4Hover() !void {
     const row: u16 = for (0..24) |y| {
         if (std.mem.startsWith(u8, try plain.line(@intCast(y)), "     Settings")) break @intCast(y);
     } else return error.TestExpectedSettingsRow;
-    const selection = rig.overview.state.selected;
+    const selection = rig.overview.state.cursor.selected;
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try rig.overview.app_settings_line.widget().handleEvent(&ctx, .mouse_enter);
@@ -6828,7 +6828,7 @@ fn sui4Hover() !void {
     defer hovered.deinit();
     try std.testing.expectEqual(@import("widget_style.zig").of(rig.overview.caps, .{ .background = .hover }).bg, hovered.screen.readCell(5, row).?.style.bg);
     try std.testing.expectEqual(@import("widget_style.zig").of(rig.overview.caps, .{ .background = .hover }).reverse, hovered.screen.readCell(5, row).?.style.reverse);
-    try std.testing.expectEqual(selection, rig.overview.state.selected);
+    try std.testing.expectEqual(selection, rig.overview.state.cursor.selected);
     for (ctx.cmds.items) |cmd| try std.testing.expect(cmd != .request_focus);
     try rig.overview.app_settings_line.widget().handleEvent(&ctx, .mouse_leave);
     var left = try rig.shown(80, 24);
@@ -6862,7 +6862,7 @@ test "Overview mouse Host start and retry hover preserve foreground selection an
         defer arena.deinit();
         const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 1 }, .cell_size = .{} };
         const plain = try host_widget.draw(draw_ctx);
-        const selected = overview.state.selected;
+        const selected = overview.state.cursor.selected;
         var events = rig.context();
         defer events.cmds.deinit(std.testing.allocator);
         try host_widget.handleEvent(&events, .mouse_enter);
@@ -6875,7 +6875,7 @@ test "Overview mouse Host start and retry hover preserve foreground selection an
             try std.testing.expectEqual(before.style.fg, cell.style.fg);
         }
         try std.testing.expect(overview.app_host_hover.pointing);
-        try std.testing.expectEqual(selected, overview.state.selected);
+        try std.testing.expectEqual(selected, overview.state.cursor.selected);
         try std.testing.expectEqual(starts, HostRecovery.starts);
         for (events.cmds.items) |cmd| try std.testing.expect(cmd != .request_focus);
         try host_widget.handleEvent(&events, .mouse_leave);
@@ -6948,7 +6948,7 @@ test "Overview pinned New Session hover survives unchanged frames without select
         const rig = try openListed();
         defer rig.close();
         _ = try rig.press("\x1b[B");
-        const selected = rig.overview.state.selected;
+        const selected = rig.overview.state.cursor.selected;
         try std.testing.expect(selected == .session);
         var plain = try rig.shown(width, 30);
         defer plain.deinit();
@@ -6968,7 +6968,7 @@ test "Overview pinned New Session hover survives unchanged frames without select
             try std.testing.expectEqual(style.bg, hovered.screen.readCell(4, new_row).?.style.bg);
             try std.testing.expectEqual(style.reverse, hovered.screen.readCell(4, new_row).?.style.reverse);
             try std.testing.expect(rig.overview.app_new_session.row.inner.hover.pointing);
-            try std.testing.expectEqual(selected, rig.overview.state.selected);
+            try std.testing.expectEqual(selected, rig.overview.state.cursor.selected);
             for (ctx.cmds.items) |cmd| try std.testing.expect(cmd != .request_focus);
             ctx.cmds.clearRetainingCapacity();
             ctx.redraw = false;
@@ -7212,7 +7212,7 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
         defer rig.close();
         var before = try rig.shown(width, 24);
         defer before.deinit();
-        const selected = rig.overview.state.selected;
+        const selected = rig.overview.state.cursor.selected;
         const count = rig.overview.state.order.items.len;
         const jobs = rig.overview.job_count;
         for ([_][]const u8{
@@ -7225,7 +7225,7 @@ test "overview ignores printable ASCII Unicode unknown keys x r and bracketed pa
             "\x1b[200~hello\r\n/configure --model other\r\x18\x1ba\x1b[A\x1b[201~",
         }) |bytes| {
             try std.testing.expect(try rig.press(bytes) == null);
-            try std.testing.expectEqualDeep(selected, rig.overview.state.selected);
+            try std.testing.expectEqualDeep(selected, rig.overview.state.cursor.selected);
             try std.testing.expectEqual(count, rig.overview.state.order.items.len);
             try std.testing.expectEqual(jobs, rig.overview.job_count);
             try std.testing.expect(!rig.overview.state.creating());
@@ -8282,16 +8282,16 @@ fn sui4Pointer() !void {
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
         const row = view.layout(&rig.overview.state).settings.start + 1;
-        const selection = rig.overview.state.selected;
+        const selection = rig.overview.state.cursor.selected;
         for ([_]u16{ 0, 4, 13, 20, width - 1 }) |col| {
             try std.testing.expect(try rig.click(col, row, width, 30) == null);
             try std.testing.expect(rig.overview.root.input.listFocused());
-            try std.testing.expectEqual(selection, rig.overview.state.selected);
+            try std.testing.expectEqual(selection, rig.overview.state.cursor.selected);
             try std.testing.expect(!rig.overview.root.input.layer.settingsOpen());
         }
         try std.testing.expect(try rig.click(5, row, width, 30) == null);
         try std.testing.expect(rig.overview.root.input.layer.settingsOpen());
-        try std.testing.expectEqual(selection, rig.overview.state.selected);
+        try std.testing.expectEqual(selection, rig.overview.state.cursor.selected);
     }
 }
 
@@ -8333,12 +8333,12 @@ test "App overview browse coalesces a rapid batch to one feed-open boundary and 
         defer rig.close();
         const overview = rig.overview;
         overview.ops.open = Read.open;
-        overview.state.selected = .{ .session = overview.state.rows.items[overview.state.order.items[0]].reference };
+        overview.state.cursor.selected = .{ .session = overview.state.rows.items[overview.state.order.items[0]].reference };
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
         Seen.now.conversations = 0;
         try std.testing.expect(try rig.press("\x1b[B\x1b[B\x1b[B") == null);
-        const last = overview.state.selected.session;
+        const last = overview.state.cursor.selected.session;
         try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = shown.arena.allocator(), .cmds = .empty };
         try overview.root.widget().handleEvent(&events, .tick);
@@ -8530,7 +8530,7 @@ test "Session pin worker retains captured target and settles organization withou
     const rig = try openListed();
     defer rig.close();
     const overview = rig.overview;
-    const selected = overview.state.selected;
+    const selected = overview.state.cursor.selected;
     const opens = Seen.now.conversations;
     for ([_]bool{ true, false }) |pinned| {
         const request: view.PinRequest = .{ .reference = "b4n8wd".*, .pinned = pinned };
@@ -8540,7 +8540,7 @@ test "Session pin worker retains captured target and settles organization withou
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqualStrings(&request.reference, &Seen.now.pin_session);
         try std.testing.expectEqual(pinned, Seen.now.pin_requested);
-        try std.testing.expectEqual(selected, overview.state.selected);
+        try std.testing.expectEqual(selected, overview.state.cursor.selected);
         try std.testing.expectEqual(opens, Seen.now.conversations);
         try std.testing.expect(overview.state.find(request.reference).?.pin_order == null);
     }
@@ -8571,7 +8571,7 @@ test "Session pin drawn Root gestures preserve composer focus draft and caret ac
         const cursor = frontend.input.composition().cursor;
         const composer = frontend.app_input.composer.widget();
         try std.testing.expect(rig.last_focus.?.eql(composer));
-        const selection = overview.state.selected;
+        const selection = overview.state.cursor.selected;
         const conversations = Seen.now.conversations;
         const creations = Seen.now.creates;
         const Target = enum { settings, session };
@@ -8609,7 +8609,7 @@ test "Session pin drawn Root gestures preserve composer focus draft and caret ac
             try std.testing.expect(!overview.root.input.listFocused());
             try std.testing.expect(!overview.root.input.layer.settingsOpen());
             try std.testing.expect(overview.root.session.?.eql(frontend.widget()));
-            try std.testing.expectEqual(selection, overview.state.selected);
+            try std.testing.expectEqual(selection, overview.state.cursor.selected);
             try std.testing.expectEqualStrings("Unsent café", frontend.input.composition().bytes);
             try std.testing.expectEqual(cursor, frontend.input.composition().cursor);
             try std.testing.expect(frontend.submission.intent == null);
@@ -8633,7 +8633,7 @@ test "Session pin drawn Root gestures preserve composer focus draft and caret ac
         const rig = try openListed();
         defer rig.close();
         const overview = rig.overview;
-        const selection = overview.state.selected;
+        const selection = overview.state.cursor.selected;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const frame = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 40 }, .cell_size = .{} });
@@ -8649,7 +8649,7 @@ test "Session pin drawn Root gestures preserve composer focus draft and caret ac
             else => return error.TestUnexpectedCommand,
         };
         try std.testing.expect(try rig.settle() == null);
-        try std.testing.expectEqual(selection, overview.state.selected);
+        try std.testing.expectEqual(selection, overview.state.cursor.selected);
         try std.testing.expect(overview.root.session == null);
         try std.testing.expect(!overview.root.input.layer.settingsOpen());
         try std.testing.expectEqual(@as(usize, 0), Seen.now.pins);
@@ -8683,7 +8683,7 @@ test "overview redraw deadline includes quota header with failed row off screen"
     try std.testing.expect(try rig.settle() == null);
     const reference = listed_references[listed_references.len - 1][0..6].*;
     overview.caps.unicode = false;
-    overview.state.selected = .{ .session = listed_references[0][0..6].* };
+    overview.state.cursor.selected = .{ .session = listed_references[0][0..6].* };
     const before = overview.animationMs();
     var shown = try rig.shown(140, 8);
     defer shown.deinit();
@@ -9397,7 +9397,7 @@ fn archivedLaterWindowCase() !void {
     try std.testing.expectEqual(@as(usize, 1), overview.state.order.items.len);
     try std.testing.expect(!overview.state.archived.reanchor);
     try std.testing.expectEqual(@as(usize, 0), view.edgeAttention(&overview.state, .below, 0, 0));
-    overview.state.selected = .{ .session = Script.target };
+    overview.state.cursor.selected = .{ .session = Script.target };
     const stopped = try view.step(&overview.state, .{ .input = .{ .key = .{ .action = .stop } } });
     for (stopped.slice()) |effect| try std.testing.expect(effect != .stop);
     const question = try view.step(&overview.state, .{ .input = .{ .key = .{ .action = .next_question } } });
