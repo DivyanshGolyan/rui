@@ -342,7 +342,7 @@ test "Feed resize preserves logical line within a long entry; replace clamps eac
     try std.testing.expectEqualDeep(F.Visible{ .first = 0, .line = 3, .row = 12 }, feed.visible(&.{narrow}, 8));
 }
 
-test "Feed anchor apply: follow clears the pin and banked rows, a pin keeps them" {
+test "SUI-203 Feed anchor apply: follow clears the pin and banked rows, a pin keeps them" {
     const F = Feed(u64);
     const Case = struct { name: []const u8, start: F.Anchor, event: F.Event, expected: F.Anchor, following: bool, banked: i64 };
     const pinned: F.Anchor = .{ .at = .{ .key = 20, .line = 1, .row = 2 } };

@@ -18,11 +18,13 @@ pub const Input = union(enum) {
     other,
 };
 
-pub const RowKey = enum { printable, paste, escape, enter, arrows, screen, other };
+/// `reset` is a new request or a withdrawal: the row returns to the selector whatever it held.
+pub const RowKey = enum { printable, paste, escape, enter, arrows, screen, other, reset };
 pub const Route = enum { selector, draft, screen, blocked };
 pub const RowStep = struct { row: policy.Row, route: Route };
 
 pub fn rowStep(row: policy.Row, key: RowKey) RowStep {
+    if (key == .reset) return .{ .row = .selector, .route = .selector };
     if (row == .draft) return switch (key) {
         .escape => .{ .row = .selector, .route = .blocked },
         .enter => .{ .row = .draft, .route = .blocked },
@@ -32,12 +34,14 @@ pub fn rowStep(row: policy.Row, key: RowKey) RowStep {
         .printable, .paste => .{ .row = .draft, .route = .draft },
         .escape, .screen => .{ .row = .selector, .route = .screen },
         .enter, .arrows, .other => .{ .row = .selector, .route = .selector },
+        .reset => unreachable,
     };
 }
 
+/// The one writer of the row: it applies `rowStep` and drops a press the move leaves behind.
 pub fn route(self: *Self, key: RowKey) Route {
     const step = rowStep(self.row, key);
-    if (step.row != self.row) self.pressed = null;
+    if (step.row != self.row or key == .reset) self.pressed = null;
     self.row = step.row;
     return step.route;
 }
@@ -55,8 +59,7 @@ pub fn apply(self: *Self, event: Event) void {
     }
     self.drawn = null;
     self.highlight = .allow_once;
-    self.pressed = null;
-    self.row = .selector;
+    _ = self.route(.reset);
 }
 
 pub fn adopt(self: *Self, action: u64) void {
@@ -152,7 +155,7 @@ test "Action consent marked paste never chooses even across request replacement"
     try std.testing.expectEqual(policy.Decision{ .action = 29, .choice = .allow_once }, consent.handle(.enter, false).?);
 }
 
-test "Action consent row policy covers every key and kept draft state" {
+test "SUI-202 the consent row moves by one table over every key, kept draft and reset" {
     const Case = struct { key: RowKey, choice: RowStep, draft: RowStep };
     const cases = [_]Case{
         .{ .key = .printable, .choice = .{ .row = .draft, .route = .draft }, .draft = .{ .row = .draft, .route = .draft } },
@@ -162,6 +165,7 @@ test "Action consent row policy covers every key and kept draft state" {
         .{ .key = .arrows, .choice = .{ .row = .selector, .route = .selector }, .draft = .{ .row = .draft, .route = .draft } },
         .{ .key = .screen, .choice = .{ .row = .selector, .route = .screen }, .draft = .{ .row = .draft, .route = .draft } },
         .{ .key = .other, .choice = .{ .row = .selector, .route = .selector }, .draft = .{ .row = .draft, .route = .draft } },
+        .{ .key = .reset, .choice = .{ .row = .selector, .route = .selector }, .draft = .{ .row = .selector, .route = .selector } },
     };
     for ([_][]const u8{ "", "kept draft", "first line\nsecond line" }) |draft| {
         for ([_]policy.Row{ .selector, .draft }) |row| for (cases) |case| {
@@ -181,7 +185,7 @@ test "Action consent row policy covers every key and kept draft state" {
     }
 }
 
-test "ActionConsent adopt and withdraw reset the card through one table" {
+test "SUI-202 adopt and withdraw reset the card through one table" {
     const Start = enum { plain, pressed, moved_right, draft };
     const Step = enum { adopt_new, adopt_same, withdraw };
     for ([_]Start{ .plain, .pressed, .moved_right, .draft }) |start| {
