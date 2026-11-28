@@ -9,7 +9,7 @@ const sqlite = @import("sqlite.zig");
 const c = sqlite.c;
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 100;
+pub const schema_version: u32 = 101;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -72,6 +72,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 98, .digest = 0x33aaf4fc84c93236 },
     .{ .schema_version = 99, .digest = 0x4fa780a816aec326 },
     .{ .schema_version = 100, .digest = 0x32472df44c110cb6 },
+    .{ .schema_version = 101, .digest = 0xeec149791a5faa17 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1382,6 +1383,22 @@ pub const migrations = [_]Migration{
             "CREATE INDEX turn_outcome_position ON turn(session_ref,outcome_position)",
         },
         .mysql = &.{"DO 0"},
+    },
+    // A refused effort change keeps the provider's report as a code and a message with cut flags in a side table, as a failed Turn
+    // does since 99. The table has no CHECK or FOREIGN KEY, so it reads the same in the strict and the plain form of a SQLite Store.
+    // `session_change.provider_text` stays for a later format to drop (a drop ships a release after its replacement): new refusals
+    // write '' there, and the line saved before 101 becomes the message with no code, where a "…" at its end becomes the cut flag
+    // instead (#2282 W7).
+    .{
+        .from = 100,
+        .sqlite = &.{
+            "CREATE TABLE session_change_report(\n session_ref TEXT NOT NULL,\n position INTEGER NOT NULL,\n ordinal INTEGER NOT NULL,\n report_code TEXT,\n report_message TEXT,\n report_code_cut INTEGER NOT NULL DEFAULT 0,\n report_message_cut INTEGER NOT NULL DEFAULT 0,\n PRIMARY KEY(session_ref,position,ordinal)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO session_change_report(session_ref,position,ordinal,report_message,report_message_cut) SELECT session_ref,position,ordinal,CASE WHEN length(CAST(provider_text AS BLOB))>3 AND substr(CAST(provider_text AS BLOB),-3)=x'e280a6' THEN CAST(substr(CAST(provider_text AS BLOB),1,length(CAST(provider_text AS BLOB))-3) AS TEXT) ELSE provider_text END,length(CAST(provider_text AS BLOB))>3 AND substr(CAST(provider_text AS BLOB),-3)=x'e280a6' FROM session_change WHERE provider_text IS NOT NULL AND length(CAST(provider_text AS BLOB))>0",
+        },
+        .mysql = &.{
+            "CREATE TABLE session_change_report(\n session_ref VARCHAR(6) NOT NULL,\n position BIGINT NOT NULL,\n ordinal BIGINT NOT NULL,\n report_code LONGTEXT,\n report_message LONGTEXT,\n report_code_cut BIGINT NOT NULL DEFAULT 0,\n report_message_cut BIGINT NOT NULL DEFAULT 0,\n PRIMARY KEY(session_ref,position,ordinal)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+            "INSERT INTO session_change_report(session_ref,position,ordinal,report_message,report_message_cut) SELECT session_ref,position,ordinal,CONVERT(CASE WHEN OCTET_LENGTH(provider_text)>3 AND RIGHT(CAST(provider_text AS BINARY),3)=0xE280A6 THEN SUBSTRING(CAST(provider_text AS BINARY),1,OCTET_LENGTH(provider_text)-3) ELSE CAST(provider_text AS BINARY) END USING utf8mb4),OCTET_LENGTH(provider_text)>3 AND RIGHT(CAST(provider_text AS BINARY),3)=0xE280A6 FROM session_change WHERE provider_text IS NOT NULL AND OCTET_LENGTH(provider_text)>0",
+        },
     },
 };
 

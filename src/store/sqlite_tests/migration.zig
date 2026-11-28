@@ -299,7 +299,7 @@ test "schema 66 migration freezes actual effort emission and prior admitted fall
     };
 }
 
-test "the previous Store format preserves change rows and admits bounded effort refusal text after migration" {
+test "the previous Store format preserves change rows and keeps bounding the retained effort refusal line after migration" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -354,7 +354,7 @@ test "the previous Store format preserves change rows and admits bounded effort 
     const page = try store_core.activityPageForTesting(&storage, request);
     try std.testing.expectEqual(@as(usize, 2), page.count);
     try std.testing.expectEqual(protocol.SessionField.reasoning_effort_refused, page.items[1].value.session_changed.field);
-    try std.testing.expectEqualStrings("unsupported_value: high is not supported", page.items[1].value.session_changed.provider_text.?.slice());
+    try std.testing.expect(page.items[1].value.session_changed.report.isEmpty());
 }
 
 test "schema 57 refusal rows migrate to wire 10 without changing command identity" {

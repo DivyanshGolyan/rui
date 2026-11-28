@@ -12,6 +12,7 @@ const configuration_domain = @import("../domain/configuration.zig");
 const operation_effort = @import("../domain/operation_effort.zig");
 const historical_domain = @import("../domain/historical.zig");
 const store_testing = @import("../testing.zig");
+const history = @import("../history.zig");
 const AttemptBinding = store_core.AttemptBinding;
 const CurrentConfiguration = configuration_domain.CurrentConfiguration;
 const HistoricalSettings = historical_domain.HistoricalSettings;
@@ -575,6 +576,45 @@ test "sparse creation and default reset replay keep admitted catalog defaults" {
                 try std.testing.expectEqual(@as(?protocol.ReasoningEffort, .high), fresh.reasoning_effort);
                 try std.testing.expectEqual(@as(?u64, 3600), fresh.compaction_trigger);
             };
+        }
+    }.run);
+}
+
+fn savedRefusal100() history.Start {
+    @setEvalBranchQuota(100_000);
+    return .{ .format = 100, .sql = history.FormatSql.neutral(
+        "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) SELECT 'refusal-config',1,'d8mv7p',input_digest,1,'',2,0,100 FROM core_command WHERE command_key='fixture-answer-config';" ++
+            "INSERT INTO session_revision(session_ref,revision,command_key,workspace,provider,codec,codec_options,model,instructions_content_id,instructions_updated,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,reasoning_effort,label) " ++
+            "SELECT session_ref,2,'refusal-config',workspace,provider,codec,codec_options,model,instructions_content_id,0,tool_set_id,permission_mode,output_schema_content_id,compaction_trigger,output_reservation,'high',label FROM session_revision WHERE session_ref='d8mv7p' AND revision=1;" ++
+            "UPDATE session SET revision=2,reasoning_effort='high',next_position=101 WHERE session_ref='d8mv7p';" ++
+            "UPDATE model_operation SET settings_revision=2,effort_source_revision=2 WHERE operation_id=1;" ++
+            "INSERT INTO session_change(session_ref,position,ordinal,revision,field,changed_at,provider_text,refused_operation_id) " ++
+            "VALUES('d8mv7p',100,0,2,'reasoning_effort_refused',1793781801,'unsupported_value: high is not supported\xe2\x80\xa6',1)",
+    ) };
+}
+
+test "the step to format 101 carries a saved effort refusal line into its report" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            const start = comptime savedRefusal100();
+            try history.openAt(case, &storage, &tmp, std.testing.io, &start);
+            defer storage.close() catch unreachable;
+            var request: protocol.ActivityPage = .{ .kinds = .initOne(.session_changed) };
+            try request.session.set("d8mv7p");
+            const page = try store_core.activityPageForTesting(&storage, request);
+            var refusals: usize = 0;
+            for (page.items[0..page.count]) |item| {
+                const change = item.value.session_changed;
+                if (change.field != .reasoning_effort_refused) continue;
+                refusals += 1;
+                try std.testing.expectEqualStrings("", change.report.code.text.slice());
+                try std.testing.expectEqualStrings("unsupported_value: high is not supported", change.report.message.text.slice());
+                try std.testing.expect(change.report.message.cut and !change.report.code.cut);
+            }
+            try std.testing.expectEqual(@as(usize, 1), refusals);
         }
     }.run);
 }

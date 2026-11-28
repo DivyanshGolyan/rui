@@ -78,9 +78,9 @@ function narrowed(entry: FeedEntry): void {
 		}
 		case "session_changed": {
 			const field: "provider" | "model" | "instructions" | "tools" | "loaded_tools" | "permission_mode" | "output_schema" | "compaction_trigger" | "output_reservation" | "reasoning_effort" | "reasoning_effort_refused" | "label" | "app_tools" = entry.field;
-			const providerText: string | null = entry.providerText;
+			const report: { code: string | null; message: string | null; code_cut: boolean; message_cut: boolean } | null = entry.report;
 			const provider: string | null = entry.provider;
-			void [field, providerText, provider];
+			void [field, report, provider];
 			break;
 		}
 		case "compacted": {
@@ -207,8 +207,8 @@ for (const follow of [false, true]) {
 }
 
 
-test("a refused effort change retains its revision and inline provider text", async () => {
-    const row = { position: "4", ordinal: "0", at: "9", value: { session_changed: { revision: "2", field: "reasoning_effort_refused", provider_text: "unsupported_value: high is not supported", provider: null } } };
+test("a refused effort change retains its revision and the provider's report", async () => {
+    const row = { position: "4", ordinal: "0", at: "9", value: { session_changed: { revision: "2", field: "reasoning_effort_refused", report: { code: "unsupported_value", message: "high is not supported", code_cut: false, message_cut: false }, provider: null } } };
     const link: Link = { exchange: async (path) => {
         assert.equal(path, "/v1/activity-page");
         return Buffer.from(JSON.stringify({ work: { actions: { stop: false, interrupt: null, decide: null } }, delta: "full", since: null, items: [row], more: false, end: "4" }));
@@ -220,7 +220,7 @@ test("a refused effort change retains its revision and inline provider text", as
     if (entries[0]?.kind === "session_changed") {
         assert.equal(entries[0].field, "reasoning_effort_refused");
         assert.equal(entries[0].revision, "2");
-        assert.equal(entries[0].providerText, "unsupported_value: high is not supported");
+        assert.deepEqual(entries[0].report, { code: "unsupported_value", message: "high is not supported", code_cut: false, message_cut: false });
     }
 });
 

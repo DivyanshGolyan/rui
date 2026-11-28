@@ -62,7 +62,7 @@ pub const ActivityPage = struct {
         const Call = struct { operation: JsonString(20), turn: JsonString(20), call_ordinal: JsonString(20), action: ?JsonString(20), rejection: ?JsonEnum(protocol.ProposalRejection), fields: [3]Ref, description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
         const TurnEnded = struct { session: JsonString(protocol.session_id_bytes), turn: JsonString(20), operation: JsonString(20), ending: JsonEnum(protocol.TurnEnding), code: JsonString(protocol.max_code_bytes), content: ?Ref, report: ?JsonFailureReport };
         const ApprovalRequested = struct { session: JsonString(protocol.session_id_bytes), action: JsonString(20), operation: JsonString(20), call_ordinal: JsonString(20), description: ?JsonString(protocol.max_tool_description_bytes), tool: ?JsonString(protocol.max_tool_name_bytes), server: ?JsonString(protocol.max_tool_name_bytes) };
-        const SessionChanged = struct { revision: JsonString(20), field: protocol.SessionField, provider_text: ?JsonString(protocol.max_report_bytes) = null, provider: ?JsonString(@import("connection.zig").max_name_bytes) = null };
+        const SessionChanged = struct { revision: JsonString(20), field: protocol.SessionField, report: ?JsonFailureReport = null, provider: ?JsonString(@import("connection.zig").max_name_bytes) = null };
         const Compacted = struct { operation: JsonString(20), dropped: JsonString(20) };
         const HostedAction = struct { kind: JsonEnum(hosted_action.HostedAction), targets: JsonArray(Ref, protocol.HostedActionJson.max_served), targets_total: JsonString(20), pattern: ?Ref };
         const Instruction = struct { turn: ?JsonString(20), revision: ?JsonString(20), content: Ref };
@@ -122,9 +122,10 @@ pub const ActivityPage = struct {
                 },
                 .session_changed => |change| {
                     const revision = try id(change.revision, false);
-                    if (revision <= 1 or (change.field == .reasoning_effort_refused) != (change.provider_text != null) or (change.field == .provider) != (change.provider != null)) return error.InvalidActivityPage;
+                    if (revision <= 1 or (change.field != .reasoning_effort_refused and change.report != null) or (change.field == .provider) != (change.provider != null)) return error.InvalidActivityPage;
+                    const report = try reportOf(change.report);
                     const provider = if (change.provider) |text| @import("connection.zig").Name.parse(text.slice()) orelse return error.InvalidActivityPage else null;
-                    fact.value = .{ .session_changed = .{ .revision = revision, .field = change.field, .provider_text = if (change.provider_text) |text| text.value else null, .provider = provider } };
+                    fact.value = .{ .session_changed = .{ .revision = revision, .field = change.field, .report = report, .provider = provider } };
                 },
                 .instruction => |instruction| {
                     if ((instruction.turn == null) != (instruction.revision == null)) return error.InvalidActivityPage;
@@ -181,13 +182,7 @@ pub const ActivityPage = struct {
                     const cancelled = ending.sign() == .stopped;
                     if (ended.code.slice().len == 0 or done != ended.code.eql("completed") or cancelled != ended.code.eql("cancelled") or
                         (done != (ended.content != null)) or ((done or cancelled) and ended.report != null)) return error.InvalidActivityPage;
-                    const report: failure_report.Report = if (ended.report) |*saved| failure_report.Report.restore(
-                        if (saved.code) |*text| text.slice() else null,
-                        saved.code_cut,
-                        if (saved.message) |*text| text.slice() else null,
-                        saved.message_cut,
-                    ) catch return error.InvalidActivityPage else .empty;
-                    if (ended.report != null and report.isEmpty()) return error.InvalidActivityPage;
+                    const report = try reportOf(ended.report);
                     fact.value = .{ .turn_ended = .{ .session = ended.session.value, .turn = try id(ended.turn, false), .operation = try id(ended.operation, false), .ending = ending, .code = ended.code.value, .content = if (ended.content) |reference| try textOf(reference) else null, .report = report } };
                 },
                 .stop => |stop| {
@@ -2011,6 +2006,18 @@ const JsonFailureReport = struct {
     code_cut: bool,
     message_cut: bool,
 };
+
+fn reportOf(wire: ?JsonFailureReport) error{InvalidActivityPage}!failure_report.Report {
+    const saved = wire orelse return .empty;
+    const report = failure_report.Report.restore(
+        if (saved.code) |*text| text.slice() else null,
+        saved.code_cut,
+        if (saved.message) |*text| text.slice() else null,
+        saved.message_cut,
+    ) catch return error.InvalidActivityPage;
+    if (report.isEmpty()) return error.InvalidActivityPage;
+    return report;
+}
 
 pub const JsonContentValue = struct {
     value: content_value.Value,
@@ -4183,7 +4190,7 @@ test "a hosted call's action names nothing under none and serves as many targets
     }
 }
 
-test "INS-21 a session_changed row decodes only with refusal text exactly for a refused later revision and a connection exactly for a provider change" {
+test "INS-21 a session_changed row decodes with a report only for a refused later revision and a connection exactly for a provider change" {
     for (std.enums.values(protocol.SessionField)) |field| {
         for ([_]u64{ 1, 2 }) |revision| {
             for ([_]bool{ false, true }) |has_text| {
@@ -4192,13 +4199,12 @@ test "INS-21 a session_changed row decodes only with refusal text exactly for a 
                     try facts.work.workspace.set("/w");
                     facts.items[0] = .{ .position = 1, .at = 1, .value = .{ .session_changed = .{ .revision = revision, .field = field, .provider = if (has_provider) @import("connection.zig").Name.parse("work") else null } } };
                     if (has_text) {
-                        facts.items[0].value.session_changed.provider_text = .{};
-                        try facts.items[0].value.session_changed.provider_text.?.set("unsupported_value: high \"effort\" is not supported");
+                        facts.items[0].value.session_changed.report = failure_report.Report.ofMessage("unsupported_value: high \"effort\" is not supported");
                     }
                     var buffer: [activity_reply.max_page_bytes]u8 = undefined;
                     var writer = std.Io.Writer.fixed(&buffer);
                     try activity_reply.writePage(&writer, &facts);
-                    if (revision > 1 and (field == .reasoning_effort_refused) == has_text and (field == .provider) == has_provider) {
+                    if (revision > 1 and (field == .reasoning_effort_refused or !has_text) and (field == .provider) == has_provider) {
                         const page = try ActivityPage.parse(writer.buffered(), .{});
                         try std.testing.expectEqualDeep(facts.items[0].value.session_changed, page.facts.items[0].value.session_changed);
                     } else {
