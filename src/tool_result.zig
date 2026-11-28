@@ -38,14 +38,11 @@ comptime {
         @compileError("result prefix cannot hold seekable samples");
 }
 
-/// The owner of result creation: the allocator, the I/O context and the
-/// retention queue that a tool result needs. Callers pass it by value.
 pub const Results = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
     retention: *retention.Queue,
 
-    /// Refuses an oversized profile before allocating.
     pub noinline fn create(self: Results, action: u64, profile: Profile) !*Result {
         if (profile.excerpt_bytes > max_excerpt) return error.InvalidResultProfile;
         const result = try self.allocator.create(Result);
@@ -54,8 +51,6 @@ pub const Results = struct {
     }
 };
 
-/// One composition for text, images, bounded excerpt and optional retained output.
-/// The object, its capture, and any in-flight Source context must stay at stable addresses.
 pub const Result = struct {
     results: Results,
     action: u64,
@@ -98,12 +93,10 @@ pub const Result = struct {
         for (&self.file_spills) |*spill| if (spill.*) |*value| value.release();
     }
 
-    /// Transfer advertised spills only when the Store kept the supplied value.
     pub fn settleRetention(self: *Result, kept: bool) void {
         if (kept) self.keep() else self.releaseSpills();
     }
 
-    /// Framing is outside the shared content allowance.
     pub fn frame(self: *Result, bytes: []const u8) !void {
         std.debug.assert(!self.done and !self.attached and self.capture == null);
         if (self.files_started) return error.ResultFilesComplete;
@@ -118,8 +111,6 @@ pub const Result = struct {
         self.frame_len += bytes.len;
     }
 
-    /// Compose up to two seekable streams. Only cut streams are offered for
-    /// adoption, after all reads succeed. A failed adoption suppresses all paths.
     pub noinline fn files(self: *Result, streams: []const SeekableStream) !void {
         std.debug.assert(!self.done and !self.attached and self.capture == null);
         if (self.files_started) return error.ResultFilesComplete;
@@ -196,8 +187,6 @@ pub const Result = struct {
         return &self.writer;
     }
 
-    /// Accept one complete image source. `last` means no later content item.
-    /// Replayable sources scan before any capture is opened or changed.
     pub noinline fn beginImage(self: *Result, source: intake.Source, last: bool) ImageProgress {
         std.debug.assert(!self.done and !self.attached);
         if (self.files_started) return .{ .failed = .{ .source = error.ResultFilesComplete } };
@@ -206,8 +195,6 @@ pub const Result = struct {
         return self.advance(self.image.begin(source, media.Limits{}));
     }
 
-    /// Advances at most one intake window. If scanning reaches ready, attach
-    /// in this tick but do not perform an additional intake step.
     pub noinline fn stepImage(self: *Result) ImageProgress {
         return self.advance(self.image.step());
     }
@@ -293,8 +280,6 @@ pub const Result = struct {
 
     fn append(self: *Result, bytes: []const u8) void {
         if (self.profile.retain) {
-            // Detect crossing before feeding: the prefix still contains every
-            // preceding source byte, including Window's delayed tail.
             if (!self.spill_attempted and bytes.len > self.window.run_limit -| self.window.run_total) self.openSpill();
             if (self.spill_attempted) {
                 if (self.spill) |*spill| spill.write(bytes);
@@ -336,8 +321,6 @@ pub const Result = struct {
         return self.results.retention.sharedBudget().narrowed(limit).allocate(amount);
     }
 
-    /// Complete the value before settlement; it remains borrowed until destroy.
-    /// Call keep() only after successful terminal delivery.
     pub noinline fn finish(self: *Result) Finished {
         std.debug.assert(!self.done and !self.attached);
         self.done = true;
@@ -352,8 +335,6 @@ pub const Result = struct {
                 if (self.spill) |*spill| _ = spill.yield();
             }
             if (self.capture != null) {
-                // Reserve only this final text part. A successful reclaim may
-                // yield the spill, so choose the footer after reserving.
                 const path_footer = excerpt.footer(&.{.{ .label = "output", .path = path }}, true, &self.footer_buffer) catch |err| return .{ .failed = .{ .failure = .{ .capture = err }, .seal = false } };
                 const path_len = path_footer.len;
                 const footer_len = @max(path_len, excerpt.not_retained.len);
@@ -585,14 +566,10 @@ test "required image capture reclaims optional spill" {
     const long: [20_000]u8 = @splat('x');
     try result.text().writeAll(&long);
     try std.testing.expect(used.load(.acquire) >= long.len);
-    // Tighten before capture is initialized to simulate other owners using the
-    // remaining scratch while the optional spill holds the available bytes.
     queue.budget.limit = 1_000;
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     try std.testing.expect(testImage(result, png, true) == .kept);
     const finished = result.finish();
-    // Three index records and the image alone exceed this deliberately tight
-    // quota; reclaiming optional output does not make that required cost fit.
     try std.testing.expect(finished == .failed);
     try std.testing.expect(!finished.failed.seal);
     try std.testing.expect(finished.failed.failure == .capture);
@@ -1083,7 +1060,6 @@ test "file results match base Bash formatter for generated stream pairs" {
     for ([_]usize{ 0, 1, 9_999, 10_000, 10_001, 24_000 }) |stdout_len| {
         for ([_]usize{ 0, 3, 9_999, 10_001, 24_000 }) |stderr_len| {
             for (0..4) |pattern| {
-                // Paths available, retention disabled, and reservation failure.
                 for (0..3) |mode| {
                     var tmp = std.testing.tmpDir(.{});
                     defer tmp.cleanup();

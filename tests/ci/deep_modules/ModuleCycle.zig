@@ -1,8 +1,3 @@
-//! `module-cycle` (deep-modules U12, deslop's cycles.rs): sibling modules that use each
-//! other in a circle, so there is no order to read them in. A module uses a sibling when
-//! code written in it or inside it names an item written in the sibling or inside it. What
-//! a module and the modules inside it use of each other makes no circle.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Circle = @import("Circle.zig");
@@ -13,17 +8,15 @@ const References = @import("References.zig");
 const Sources = @import("Sources.zig");
 const NodeId = Sources.NodeId;
 
-/// The sibling pair under `parent`: the child that holds the user and the child that holds the used item.
 const Key = struct { parent: NodeId, user: NodeId, used: NodeId };
 
 const Entry = struct { key: Key, tie: *const Circle.Tie };
 
-/// The module-cycle diagnostics of `refs`, limited to `scope` when it is set.
 pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
     var ties: std.AutoArrayHashMapUnmanaged(Key, Circle.Tie) = .empty;
     for (refs) |reference| {
         const item = items.get(reference.item);
-        if (item.parent == null) continue; // a file: it is a module, not an item a module uses
+        if (item.parent == null) continue;
         const split = sources.commonParent(reference.from, item.home) orelse continue;
         const key: Key = .{ .parent = split.parent, .user = split.a, .used = split.b };
         const found = try ties.getOrPut(arena, key);
@@ -46,7 +39,6 @@ pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Item
     return found.items;
 }
 
-/// The circles among the children of one parent, given the ties between them, sorted by key.
 fn checkChildren(arena: Allocator, sources: *const Sources, items: *const Items.Items, group: []const Entry, scope: ?NodeId, found: *std.ArrayList(Diagnostic.Diagnostic)) Allocator.Error!void {
     var children: std.ArrayList(NodeId) = .empty;
     for (group) |entry| {

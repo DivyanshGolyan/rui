@@ -1,9 +1,3 @@
-//! The uses of items in production code (deep-modules U9): each name, path, field and
-//! literal in a non-test declaration that resolves to an item gives one Reference. A field
-//! reached through a value is classified by the expression that uses the place (`classify`).
-//! A receiver of unknown type records nothing, so no reference is a guess. `TestCode` then
-//! drops the references held by helpers that only tests run.
-
 const References = @This();
 
 const std = @import("std");
@@ -31,27 +25,19 @@ pub const placeStep = Places.placeStep;
 const isStructInit = Places.isStructInit;
 
 pub const Reference = struct {
-    /// The module of the code that holds the name.
     from: Sources.NodeId,
-    /// The innermost item whose code holds the name.
     holder: ItemId,
     item: ItemId,
     file: FileId,
     token: Ast.TokenIndex,
     access: Access,
-    /// A field called through (`access == .call`): the method called on it, when it resolves.
     callee: ?ItemId = null,
-    /// How a field is assigned a value that does not depend on what it held.
     sets: Sets = .none,
-    /// The field is the subject of a `switch` or one side of `==` or `!=`: code that branches on it.
     branches: bool = false,
 };
 
-/// A fixed assignment: `fixed` is `x.f = true` or `x.f |= bits`, `state` is `x.f = .name` or `x.f = .{ .name = ... }`.
 pub const Sets = enum { none, fixed, state };
 
-/// What `collectWithStats` met: production receivers (values whose field or method is
-/// named), how many had a known type, and how many of those named a field or method.
 pub const Stats = struct { receivers: u32 = 0, typed: u32 = 0, found: u32 = 0 };
 
 pub fn collect(arena: Allocator, sources: *const Sources, items: *const Items.Items) Allocator.Error![]Reference {
@@ -80,15 +66,10 @@ pub fn collectWithStats(arena: Allocator, sources: *const Sources, items: *const
     return refs.items;
 }
 
-/// The names each function item declares, by item: its own parameters and declarations, then
-/// those of the functions nested in its body. `bodies` must be Bodies.collect of the same items.
 pub fn bindLocals(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies) Allocator.Error![]Infer.Locals {
     const none = try arena.alloc([]const ?Types.TypeRef, items.list.len);
     @memset(none, &.{});
     const locals = try bindWith(arena, sources, items, bodies, none);
-    // Only the functions whose anytype parameters now have a type bind again. Re-binding the
-    // nested functions is idempotent where their holder is unchanged: a name bound twice keeps
-    // its type when both bindings agree.
     const param_types = try anytypeTypes(arena, sources, items, bodies, locals);
     const rebound = try arena.alloc(bool, sources.files.len);
     @memset(rebound, false);
@@ -109,7 +90,6 @@ fn hasTyped(types: []const ?Types.TypeRef) bool {
     return false;
 }
 
-/// The locals of each function item with its anytype parameters given by `param_types` (by item, then index).
 fn bindWith(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies, param_types: []const []const ?Types.TypeRef) Allocator.Error![]Infer.Locals {
     const locals = try arena.alloc(Infer.Locals, items.list.len);
     for (locals) |*slot| slot.* = .{};
@@ -121,10 +101,6 @@ fn bindWith(arena: Allocator, sources: *const Sources, items: *const Items.Items
     return locals;
 }
 
-/// The one type that a function's anytype parameter takes, when every production call passes
-/// that type. It is derived only when the function is never used except as a called callee,
-/// no production call the walk cannot resolve has its name, and every production call's argument
-/// has the same known type. Otherwise the parameter stays unknown.
 fn anytypeTypes(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies, locals: []const Infer.Locals) Allocator.Error![]const []const ?Types.TypeRef {
     const Agreed = struct {
         is_any: bool,
@@ -144,7 +120,6 @@ fn anytypeTypes(arena: Allocator, sources: *const Sources, items: *const Items.I
         slot.* = list.items;
     }
 
-    // Only the names of functions with an anytype parameter matter; the walk checks calls by name first.
     var names: std.StringHashMapUnmanaged(void) = .empty;
     for (slots, items.list) |slot, item| {
         for (slot) |agreed| if (agreed.is_any) {
@@ -153,7 +128,6 @@ fn anytypeTypes(arena: Allocator, sources: *const Sources, items: *const Items.I
         };
     }
 
-    // The production calls of those functions, and the names of calls the walk cannot resolve.
     const Site = struct { file: FileId, holder: ItemId, call: Ast.Node.Index, callee: ItemId };
     var sites: std.ArrayList(Site) = .empty;
     var unresolved: std.StringHashMapUnmanaged(void) = .empty;
@@ -181,7 +155,6 @@ fn anytypeTypes(arena: Allocator, sources: *const Sources, items: *const Items.I
         }
     }
 
-    // A function named anywhere but as a callee (a value, a field, an alias) may be called from code the walk cannot see.
     const escaped = try arena.alloc(bool, items.list.len);
     @memset(escaped, false);
     for (sources.files, 0..) |*file, fi| {
@@ -199,7 +172,6 @@ fn anytypeTypes(arena: Allocator, sources: *const Sources, items: *const Items.I
         }
     }
 
-    // The argument types of each production call to an unescaped function with anytype parameters.
     for (sites.items) |site| {
         const index = @backingInt(site.callee);
         if (escaped[index] or unresolved.contains(items.get(site.callee).name)) continue;
@@ -237,7 +209,6 @@ fn anytypeTypes(arena: Allocator, sources: *const Sources, items: *const Items.I
     return out;
 }
 
-/// The name a callee expression is known by: an identifier, or the last name of a field access.
 fn calleeName(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
     return switch (tree.nodeTag(node)) {
         .identifier => tree.tokenSlice(tree.nodeMainToken(node)),
@@ -246,7 +217,6 @@ fn calleeName(tree: *const Ast, node: Ast.Node.Index) ?[]const u8 {
     };
 }
 
-/// 1 when `callee` is a method called on a value (its `self` is the value), else 0. Mirrors `receiverOffset`.
 fn receiverShift(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, fn_expr: Ast.Node.Index, callee: ItemId) usize {
     const ast = &sources.files[@backingInt(file)].ast;
     if (ast.nodeTag(fn_expr) != .field_access or !items.get(callee).takesSelf()) return 0;
@@ -254,8 +224,6 @@ fn receiverShift(items: *const Items.Items, sources: *const Sources, scope: Item
     return if (Names.resolvePath(items, sources, scope, file, base) == null) 1 else 0;
 }
 
-/// Binds the functions nested in a function's body into the locals of the function that holds
-/// them. Bodies gives a nested function's code to its holder, and the nested function has no item.
 fn bindNestedFns(arena: Allocator, sources: *const Sources, items: *const Items.Items, bodies: *const Bodies, locals: []Infer.Locals, file: FileId) Allocator.Error!void {
     const tree = &sources.files[@backingInt(file)].ast;
     var decls: std.ArrayList(Ast.Node.Index) = .empty;
@@ -276,7 +244,6 @@ fn bindNestedFns(arena: Allocator, sources: *const Sources, items: *const Items.
         if (bodies.function(file, node) != null) continue;
         const holder = bodies.holder(file, tree.firstToken(node)) orelse continue;
         if (items.get(holder).kind != .function) continue;
-        // The innermost nested declaration that holds the node is the one whose code it is.
         var inner: ?usize = null;
         for (decls.items, 0..) |decl, k| {
             if (tree.firstToken(decl) > tree.firstToken(node) or tree.lastToken(decl) < tree.lastToken(node)) continue;
@@ -289,7 +256,6 @@ fn bindNestedFns(arena: Allocator, sources: *const Sources, items: *const Items.
     }
 }
 
-/// The fixed-point rounds for expected types: one round per level of literal nesting.
 const max_rounds = 8;
 
 fn nodeAt(i: usize) Ast.Node.Index {
@@ -300,12 +266,8 @@ fn nodeItem(i: usize) ItemId {
     return @fromBackingInt(@intCast(i));
 }
 
-/// Where a name is used: the item holding it, the scope its names resolve in, and its locals.
 const Here = struct { holder: ItemId, scope: ItemId, locals: *const Infer.Locals };
 
-/// One file: how its context nodes use places and expect types, then which items each
-/// name reaches. The context pass runs to a fixed point, so an expected type can flow
-/// through nested literals in any node order.
 const Pass = struct {
     arena: Allocator,
     items: *const Items.Items,
@@ -317,11 +279,8 @@ const Pass = struct {
     ast: *const Ast,
     stats: *Stats,
     access: std.AutoHashMapUnmanaged(Ast.Node.Index, Access) = .empty,
-    /// The call that a field of a place is called through, at any depth of the place.
     called: std.AutoHashMapUnmanaged(Ast.Node.Index, Ast.Node.Index) = .empty,
-    /// The fields that a context sets to a fixed value: the whole place of `x.f = true`, `x.f |= bits` or `x.f = .name`.
     sets: std.AutoHashMapUnmanaged(Ast.Node.Index, Sets) = .empty,
-    /// The fields that code branches on: the subject of a `switch`, or a side of `==` or `!=`.
     branches: std.AutoHashMapUnmanaged(Ast.Node.Index, void) = .empty,
     expected: std.AutoHashMapUnmanaged(Ast.Node.Index, TypeRef) = .empty,
 
@@ -337,7 +296,6 @@ const Pass = struct {
         try self.emit(refs);
     }
 
-    /// Records the access of every field in a context's place.
     fn markAccess(self: *Pass) Allocator.Error!void {
         for (0..self.ast.nodes.len) |i| {
             var buffer: [1]Ast.Node.Index = undefined;
@@ -358,7 +316,6 @@ const Pass = struct {
         }
     }
 
-    /// Records the field that `node` branches on, when it is a `switch` or a comparison.
     fn markBranch(self: *Pass, node: Ast.Node.Index) Allocator.Error!void {
         switch (self.ast.nodeTag(node)) {
             .@"switch", .switch_comma => try self.markSubject(self.ast.fullSwitch(node).?.ast.condition),
@@ -388,7 +345,6 @@ const Pass = struct {
         return self.expected.get(node) orelse Types.unknown;
     }
 
-    /// Gives `node` the expected type `t`; true when that changed the map.
     fn setExpected(self: *Pass, node: Ast.Node.Index, t: TypeRef) Allocator.Error!bool {
         if (t.container == null) return false;
         if (self.expected.get(node)) |old| {
@@ -398,7 +354,6 @@ const Pass = struct {
         return true;
     }
 
-    /// Gives the operands of a context node their expected types.
     fn expect(self: *Pass, node: Ast.Node.Index) Allocator.Error!bool {
         const at = self.here(node) orelse return false;
         switch (self.ast.nodeTag(node)) {
@@ -443,7 +398,6 @@ const Pass = struct {
         return changed;
     }
 
-    /// 1 when a method is called on a value (its `self` is the value), else 0.
     fn receiverOffset(self: *const Pass, at: Here, fn_expr: Ast.Node.Index, callee: ItemId) usize {
         if (self.ast.nodeTag(fn_expr) != .field_access or !self.items.get(callee).takesSelf()) return 0;
         const base = self.ast.nodeData(fn_expr).node_and_token[0];
@@ -462,12 +416,10 @@ const Pass = struct {
         return changed;
     }
 
-    /// The container that a literal's fields belong to, from its type or its expected type.
     fn literalOwner(self: *const Pass, at: Here, node: Ast.Node.Index) ?ItemId {
         return Values.literalOwner(Infer.typeOf(at.locals, self.items, self.sources, at.scope, self.file, node, self.resultOf(node)));
     }
 
-    /// The field that `.name = value` in a struct literal names, by the token before `=`.
     fn fieldNamed(self: *const Pass, owner: ItemId, value: Ast.Node.Index) ?ItemId {
         const name = self.ast.firstToken(value) - 2;
         const field = Items.lookup(self.items, owner, self.ast.tokenSlice(name)) orelse return null;
@@ -504,7 +456,6 @@ const Pass = struct {
         }
     }
 
-    /// `base.name`: a path to a declaration, or a field or method of a value of known type.
     fn fieldUse(self: *Pass, refs: *std.ArrayList(Reference), at: Here, node: Ast.Node.Index) Allocator.Error!void {
         const base, const name = self.ast.nodeData(node).node_and_token;
         if (Names.resolvePath(self.items, self.sources, at.scope, self.file, node)) |item| {
@@ -537,7 +488,6 @@ const Pass = struct {
         try refs.append(self.arena, .{ .from = self.from, .holder = at.holder, .item = item, .file = self.file, .token = token, .access = access, .callee = callee, .sets = sets, .branches = branches });
     }
 
-    /// The method called on the value `receiver` names, when that call resolves.
     fn calleeAt(self: *const Pass, at: Here, receiver: Ast.Node.Index) ?ItemId {
         const call_node = self.called.get(receiver) orelse return null;
         var buffer: [1]Ast.Node.Index = undefined;
@@ -546,8 +496,6 @@ const Pass = struct {
     }
 };
 
-/// What the assignment `node` gives its place, whatever the place held: `fixed` for `= true` or
-/// `|=` of anything, `state` for an enum literal or a tagged union literal, `none` otherwise.
 fn setsKind(ast: *const Ast, node: Ast.Node.Index) Sets {
     return switch (ast.nodeTag(node)) {
         .assign_bit_or => .fixed,
@@ -563,8 +511,6 @@ fn setsKind(ast: *const Ast, node: Ast.Node.Index) Sets {
     };
 }
 
-/// The type of parameter `index` of `function`, in the function's container scope; null
-/// when the parameter has no type expression (anytype) or `function` is not a function.
 fn paramType(items: *const Items.Items, sources: *const Sources, function: ItemId, index: usize) ?TypeRef {
     const item = items.get(function);
     if (item.kind != .function) return null;

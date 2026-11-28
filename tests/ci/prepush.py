@@ -174,8 +174,6 @@ def red_record(name, command):
     return {"name": name, "command": command}
 
 
-# Rui fixtures refuse root (tests/integration/host_process.py), and cloud machines push as root, so a
-# replayed fixture runs at HEAD as the non-root lane user .agents/as-fixture-user creates.
 FIXTURE_LANE = "prepush"
 
 
@@ -200,7 +198,6 @@ def local_red_checks(planned, mysql, euid=None):
 
 
 def unit_target(targets, cause, graph, registry=None):
-    # Logic cores are directly imported by the logic root, even when another binary reported them.
     if any(path in graph.cores for path in cause.paths):
         return "test-logic-only"
     registry = build_files.unit_roots() if registry is None else registry
@@ -221,7 +218,6 @@ def unit_target(targets, cause, graph, registry=None):
     return next(iter(mapped)) if len(mapped) == 1 else None
 
 
-# check.yml's single ready-PR job and its compile and execution steps.
 PR_JOB = "linux pr"
 PR_COMPILE_STEP = "Compile only the binaries the selected targets need"
 PR_RUN_STEP = "Run selected targets on SQLite, stopping at the first failure"
@@ -239,8 +235,6 @@ def red_command(job, cause, available, *, compile_targets=(), graph=None):
     if name == "linux_build_unit":
         return unit_compile()
     if name == PR_JOB:
-        # The single PR job logs its compile targets, then (when compile passes) its execution
-        # targets; compile_targets holds those of the phase that failed.
         failed = {step["name"] for step in job.get("steps", ()) if step.get("conclusion") in ("failure", "cancelled")}
         if PR_COMPILE_STEP in failed:
             name = "linux_build"
@@ -625,14 +619,6 @@ HOOK_REPOSITORY = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIR
 
 
 def other_checkout(pushed, head):
-    """Why local feedback cannot speak for the pushed commits, or None.
-
-    Every check runs on this checkout's HEAD, so a push of a commit that is not
-    HEAD (another branch, or another worktree's commit), and that no passing
-    receipt covers, would be judged by the wrong commit. Pushed shas arrive
-    peeled to commits, so an annotated tag of HEAD is HEAD. Uncommitted edits
-    are outside this check; commands read the working tree by design.
-    """
     others = sorted(set(pushed) - {head})
     if not others:
         return None
@@ -681,7 +667,6 @@ def main():
                 if "skipped" in result:
                     print(f"== {result['name']}: skipped: {result['skipped']}")
             raise SystemExit(0)
-        # No receipt speaks for the pushed commits, so the checks below must, and they judge HEAD's tree.
         if refusal := other_checkout([git("rev-parse", sha + "^{commit}") for sha in pushed], git("rev-parse", "HEAD")):
             raise SystemExit(refusal)
     base = git("merge-base", "HEAD", args.base)

@@ -248,8 +248,6 @@ class PrepushTest(unittest.TestCase):
             command.reset_mock()
             local = prepush.unit_compile()
             command.assert_called_once_with(["test"], "unit", jobs=1)
-        # The graph and backend are shared; local feedback has an explicit
-        # one-job resource budget while hosted producers use their own limit.
         without_jobs = lambda args: [arg for arg in args if not arg.startswith("-j")]
         self.assertEqual(without_jobs(local[:-2]), without_jobs(ci[:ci.index("--prefix")]))
         self.assertEqual([arg for arg in local if arg.startswith("-j")], ["-j1"])

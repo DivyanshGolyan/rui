@@ -22,9 +22,6 @@ cleanup() {
 trap cleanup EXIT
 cp "$repo/build.zig" "$scratch/build.zig"
 
-# Anonymous github.com downloads time out when GitHub sheds anonymous load; the
-# API serves the same release asset or archive to a token. CI sets GH_TOKEN;
-# failed API requests fall back to anonymous downloads. The pinned hash checks all sources.
 download() {
     local url=$1 archive=$2 path owner name rest tag
     if [[ -n ${GH_TOKEN:-} && $url == https://github.com/* ]]; then
@@ -50,8 +47,6 @@ download() {
 # Stock Zig 0.17 no-save fetch caches the archive's outer directory and ignores
 # --pkg-dir. Save into a disposable manifest to install correctly rooted trees.
 # Prepare transitive packages too: Zig's resolver cannot parse some orb DNS configs.
-# Download a manifest's archives before importing any of them: the first zig fetch
-# compiles Zig's build runner, and orb setup overlaps that compile with these downloads.
 prepared=' '
 prepare_dependencies() {
     local manifest=$1 name url expected archive actual revision remote index git_remote git_revision

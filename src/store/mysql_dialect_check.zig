@@ -11,8 +11,6 @@ const mysql = mysql_connection.mysql;
 const database_sql = "{[database]s}";
 const oracle_database_sql = "{[oracle]s}";
 
-// The launcher namespaces every process, including native shadow PREPARE checks.
-// SQL generators keep named placeholders until their owning call formats them.
 const DatabaseNames = struct {
     database: []const u8 = "rui_dialect_check",
     oracle: []const u8 = "rui_dialect_check_oracle",
@@ -21,10 +19,8 @@ const DatabaseNames = struct {
     offer: []const u8 = "rui_offer_migration",
     effort: []const u8 = "rui_effort_migration",
     projection: []const u8 = "rui_obligation_projection_parity",
-    // Short: the history Store's name keeps a namespace of 31 characters under the 40-byte testing database name.
     history: []const u8 = "rh",
     history_fresh: []const u8 = "rh_fresh",
-    // A template is "rht_<namespace>_<format><b|n>": 39 bytes at the longest namespace, under the 40-byte limit.
     history_template: []const u8 = "rht",
 };
 
@@ -33,7 +29,6 @@ var name_buffers: [@typeInfo(DatabaseNames).@"struct".field_names.len][64]u8 = u
 
 fn qualifiedDatabase(buffer: []u8, base: []const u8, namespace: ?[]const u8) ![]const u8 {
     const suffix = namespace orelse return base;
-    // Leave room for every base and the migration fixture's derived _oracle.
     if (suffix.len == 0 or suffix.len > 31) return error.InvalidMysqlTestNamespace;
     for (suffix) |c| if (!std.ascii.isAlphanumeric(c) and c != '_') return error.InvalidMysqlTestNamespace;
     return std.fmt.bufPrint(buffer, "{s}_{s}", .{ base, suffix });
@@ -46,8 +41,6 @@ fn configureNames(namespace: ?[]const u8) !void {
     }
 }
 
-// configured() validates the namespace before deriving either schema or user names.
-// A hash fits the account's stricter 32-character limit with the existing prefix.
 fn conformanceUser(buffer: []u8, namespace: ?[]const u8) ![]const u8 {
     const suffix = namespace orelse return "rui_conformance";
     return std.fmt.bufPrint(buffer, "rui_conformance_{x:0>16}", .{std.hash.Wyhash.hash(0, suffix)});
@@ -116,7 +109,6 @@ test "the history Store's database name keeps the longest namespace under the 40
     var buffer: [64]u8 = undefined;
     const name = try qualifiedDatabase(&buffer, (DatabaseNames{}).history, "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn");
     try std.testing.expect(name.len < 40);
-    // A template adds "_<format><b|n>" (at most 4 bytes for a two-digit format) to the qualified base.
     const template = try qualifiedDatabase(&buffer, (DatabaseNames{}).history_template, "nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn");
     try std.testing.expect(template.len + "_99b".len < 40);
 }
@@ -388,7 +380,6 @@ fn once(comptime text: []const u8) void {
     prepareOnce(text);
 }
 
-// Quote only after the live connection is known to exist.
 fn prepareOnce(text: []const u8) void {
     const allocator = std.heap.page_allocator;
     const buffer = allocator.alloc(u8, prepareLength(text)) catch |err| {
@@ -502,7 +493,6 @@ test "SH-91 a PREPARE quotes the statement's text whole, doubling each quote" {
     try std.testing.expectEqualStrings("DELETE FROM turn", pieces[0]);
     try std.testing.expectEqualStrings("INSERT INTO t VALUES('a;b','it''s;')", pieces[1]);
 
-    // Exercise dispatch and deduplication when the live dialect checker is configured.
     const io = std.testing.io;
     mutex.lockUncancelable(io);
     const connected = connection() != null;
@@ -651,18 +641,13 @@ fn expectSameResults(comptime migrated: []const []const u8, comptime fresh: []co
     }
 }
 
-/// The history owner's databases (src/store/history.zig): the Store it builds and upgrades, and the fresh twin
-/// it is compared with. Reset for every build, so one pair serves every format in turn.
 pub const history_sql = "{[history]s}";
 pub const history_fresh_sql = "{[history_fresh]s}";
 
-/// The history Store's database name at run time, which history.zig opens as the test Store on MySQL.
 pub fn historyDatabase() []const u8 {
     return names.history;
 }
 
-/// Runs `text` in the history Store's database. `unchecked` turns foreign key checks off for the statement,
-/// as the baseline rows and the shipped steps need (SQLite's build turns them off the same way).
 pub fn historyLoad(text: []const u8, unchecked: bool) !void {
     const io = std.testing.io;
     mutex.lockUncancelable(io);
@@ -671,7 +656,6 @@ pub fn historyLoad(text: []const u8, unchecked: bool) !void {
     try load(history_sql, text, unchecked);
 }
 
-/// Where a builder's statements run: one database, through the root login. Caller holds the mutex.
 pub const Loader = struct {
     database: []const u8,
 
@@ -680,15 +664,11 @@ pub const Loader = struct {
     }
 };
 
-/// A history Store's shape: its frozen format and whether it holds the baseline rows.
 pub const Shape = struct { format: u32, seeded: bool };
 
-/// Fills a shape's template through `loader`, with `selector` as its store_selector.
 pub const Fill = *const fn (loader: Loader, shape: Shape, selector: []const u8) anyerror!void;
 
-/// The store_selector a template holds. Every clone rewrites it to its own selector.
 const template_selector = "/rui-history-template";
-/// The shapes whose template is built in this process. A shape is added after its fill returns.
 var templates_built: [2 * schema.schema_version]Shape = undefined;
 var templates_built_len: usize = 0;
 
@@ -697,8 +677,6 @@ fn templateBuilt(shape: Shape) bool {
     return false;
 }
 
-/// Runs `text` in `database`, a run-time name; the one SQL loader every history and migration check uses. `unchecked`
-/// turns foreign key checks off for the statement and restores them. Caller holds the mutex.
 fn loadIn(database: []const u8, text: []const u8, unchecked: bool) !void {
     var use_buffer: [128]u8 = undefined;
     try setup(try std.fmt.bufPrint(&use_buffer, "USE {s}", .{database}));
@@ -710,10 +688,6 @@ fn loadIn(database: []const u8, text: []const u8, unchecked: bool) !void {
     }
 }
 
-/// Makes the history database hold the Store `fill` builds for `shape`, with `selector`. The first request for a shape
-/// in this process builds its template database through `fill`; every request then clones that template into the
-/// history database. Foreign keys survive the clone because each table is created from its SHOW CREATE TABLE text
-/// (CREATE TABLE ... LIKE drops them).
 pub fn historyFrom(shape: Shape, selector: []const u8, fill: Fill) !void {
     const io = std.testing.io;
     mutex.lockUncancelable(io);
@@ -732,14 +706,12 @@ pub fn historyFrom(shape: Shape, selector: []const u8, fill: Fill) !void {
     try cloneInto(template, names.history, selector);
 }
 
-/// Replaces `target` with a copy of `template`, then sets its store_selector. Caller holds the mutex.
 fn cloneInto(template: []const u8, target: []const u8, selector: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     try setup(try std.fmt.allocPrint(arena, "DROP DATABASE IF EXISTS {s};CREATE DATABASE {s}", .{ target, target }));
     const tables = try queryValues(arena, try std.fmt.allocPrint(arena, "SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA='{s}' AND TABLE_TYPE='BASE TABLE' ORDER BY TABLE_NAME", .{template}));
-    // Generated columns cannot be inserted, so each table copies its other columns by name, in position order.
     const columns = try queryValues(arena, try std.fmt.allocPrint(arena, "SELECT TABLE_NAME,COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA='{s}' AND EXTRA NOT LIKE '%GENERATED%' ORDER BY TABLE_NAME,ORDINAL_POSITION", .{template}));
     for (tables) |table| {
         const shown = try queryValues(arena, try std.fmt.allocPrint(arena, "SHOW CREATE TABLE `{s}`.`{s}`", .{ template, table }));
@@ -758,7 +730,6 @@ fn cloneInto(template: []const u8, target: []const u8, selector: []const u8) !vo
     try loadIn(target, try std.fmt.allocPrint(arena, "UPDATE store_meta SET meta_value='{s}' WHERE meta_key='store_selector'", .{selector}), false);
 }
 
-/// Runs a query and returns its values in row order, one per column, allocated in `arena`. Caller holds the mutex.
 fn queryValues(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
     try driver.query(text);
     var values: std.ArrayList([]const u8) = .empty;
@@ -785,7 +756,6 @@ fn queryValues(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
     return values.items;
 }
 
-/// The history Store's stored format (store_meta 'format').
 pub fn historyFormat() !u32 {
     const io = std.testing.io;
     mutex.lockUncancelable(io);
@@ -794,15 +764,11 @@ pub fn historyFormat() !u32 {
     var out: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer out.deinit();
     try writeResultNamed("SELECT meta_value FROM " ++ history_sql ++ ".store_meta WHERE meta_key='format'", &out.writer);
-    // writeResult prints each value as " <length>:<bytes>", so the value follows the last colon.
     const text = out.written();
     const colon = std.mem.lastIndexOfScalar(u8, text, ':') orelse return error.MysqlFormatUnreadable;
     return std.fmt.parseInt(u32, text[colon + 1 ..], 10);
 }
 
-/// The history Store, upgraded by the operator's DDL, must match a fresh schema.ddl(.mysql) Store with the
-/// fresh rows and the same selector: the same shape and a catalog that is current. The rows match only when the
-/// Store holds the baseline rows and nothing a Start added: a fresh twin holds the expected rows alone.
 pub fn historyExpectUpgraded(selector: []const u8, compare_rows: bool) !void {
     const io = std.testing.io;
     mutex.lockUncancelable(io);
@@ -1433,8 +1399,6 @@ test "schema 66 MySQL migration freezes actual effort emission and prior admitte
     };
 }
 
-// The DDL a format-74 build created for core_command and its target-order index. Its kind
-// CHECK is format 74's (1 AND 6) and it has no missing_settings (format 89). It never changes.
 const fresh_74_core_command_mysql =
     \\CREATE TABLE core_command(
     \\ command_key VARCHAR(128) NOT NULL,
@@ -1478,8 +1442,6 @@ test "schema 75 MySQL pin migration handles fresh and historically upgraded kind
         restoreNamed("USE " ++ database_sql);
     }
     inline for (.{ false, true }) |historical| {
-        // history.build builds format 74 from the baseline with its rows and takes the mutex for its own statements,
-        // so this arm locks only after the build returns.
         const start: @import("history.zig").Start = .{ .format = 74, .baseline_rows = true };
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
@@ -1488,7 +1450,6 @@ test "schema 75 MySQL pin migration handles fresh and historically upgraded kind
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
         if (!historical) {
-            // Swap in the frozen format-74 shape, keeping the baseline-upgraded rows.
             try load(history_sql, "CREATE TEMPORARY TABLE fresh_74_commands AS SELECT * FROM core_command", false);
             defer restoreNamed("DROP TEMPORARY TABLE " ++ history_sql ++ ".fresh_74_commands");
             try load(history_sql, "DROP TABLE core_command", true);
@@ -1514,7 +1475,6 @@ test "schema 75 MySQL pin migration handles fresh and historically upgraded kind
             "SELECT 0",
             "SELECT 0",
         });
-        // Format 89 adds missing_settings after this step; no pre-89 command has one.
         try expectSameResults(&.{ "SELECT count(*) FROM session_stop WHERE action_cutoff<>0", "SELECT count(*) FROM core_command WHERE missing_settings IS NOT NULL" }, &.{ "SELECT 0", "SELECT 0" });
         try load(history_sql, "INSERT INTO core_command(command_key,kind,target,input_digest,accepted,code,revision,created,command_seq) VALUES('pin-upgrade',7,'d8mv7p',UNHEX(REPEAT('00',32)),1,'',0,0,100);INSERT INTO session_pin_command(command_key,pinned) VALUES('pin-upgrade',1);INSERT INTO session_pin(session_ref,command_key) VALUES('d8mv7p','pin-upgrade');UPDATE session_pin SET command_key=NULL WHERE session_ref='d8mv7p'", false);
         try expectSameResults(&.{
@@ -1554,8 +1514,6 @@ test "schema 75 MySQL pin migration refuses absent and ambiguous kind checks bef
 }
 
 test "obligation projection MySQL row counts match SQLite for null changed unchanged missing and refused values" {
-    // The cases below format their expected text at comptime, and a statement served from the table spends none
-    // of this function's branches, so the test sets what its own formatting needs.
     @setEvalBranchQuota(100_000);
     const Projection = rsql.ObligationProjection(.{
         .sql = "SELECT session_ref,obligation_since AS saved_since,?2 AS owed_since FROM session WHERE session_ref=?1 UNION ALL " ++

@@ -102,11 +102,9 @@ pub const AllowanceWindow = struct {
 pub const AllowanceObservation = struct {
     binding: attempt.AttemptBinding,
     provider: connection.Name,
-    /// The routing table's owner epoch when the request started: the one authority that says whose account this reading answers.
     epoch: u64 = 0,
     status: u16,
     observed_at: i64,
-    /// The monotonic clock when the final head arrived; it orders readings of one connection, which `observed_at` (Unix seconds) cannot.
     seen: i64 = 0,
     primary: AllowanceWindow = .{},
     secondary: AllowanceWindow = .{},
@@ -145,10 +143,8 @@ pub const AllowanceObservation = struct {
     }
 };
 
-/// What a reply's allowance reading is attributed to: the connection, and the owner epoch of its routing table (`TurnStates`) when the request started.
 pub const AllowanceSource = struct { binding: attempt.AttemptBinding, provider: connection.Name, epoch: u64 = 0 };
 
-/// The Reactor-wide observation. Header names belong to each Transfer's codec (its manifest).
 pub const HeaderObservation = struct {
     turn_state: ?TurnStateSink = null,
 };
@@ -292,7 +288,6 @@ pub const Reactor = struct {
         return self.initWithProxy(allocator, io, options, h2.proxyFromEnvironment());
     }
 
-    /// Loopback request counters must never inherit a caller's external proxy.
     pub fn initForTesting(self: *Reactor, allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
         if (!@import("builtin").is_test) @compileError("test-only direct Reactor initialization");
         return self.initWithProxy(allocator, io, options, null);
@@ -594,8 +589,6 @@ pub const ResponseCapture = struct {
             self.file.close(io);
             self.file = self.readonly.?;
         } else {
-            // A reserved capture becomes its settlement workspace after parsing.
-            // Keep the existing writable alias; no extra handle survives.
             self.readonly.?.close(io);
         }
         self.readonly = null;
@@ -729,8 +722,6 @@ pub const Transfer = struct {
     timing: ?*AttemptTiming = null,
     stream: h2.Stream,
     reactor: *Reactor,
-    /// The observed header names of the codec this Transfer was prepared with: a pointer
-    /// into the codec's static manifest, not a copy.
     observe: *const codec_abi.ObservedHeaders,
     request: RetainedRequest,
     request_open: bool = true,
@@ -1037,7 +1028,6 @@ test "EXR-102 Reactor holds an endpoint for every name of a full served set" {
     try std.testing.expectEqual(@as(?h2.Endpoint, null), reactor.endpoints.get(connection.Name.parse("absent").?));
 }
 
-/// The endpoint table a test names by built-in provider; a null field serves nothing.
 pub fn builtInEndpoints(fields: anytype) connection_names.NameArray([]const u8) {
     if (!@import("builtin").is_test) @compileError("test-only endpoint table");
     var endpoints: connection_names.NameArray([]const u8) = .{};
@@ -1459,8 +1449,6 @@ test "response continuation reservation fails before launch and cancellation ret
     try std.testing.expectError(error.InjectedResponseUnlinkFailure, ResponseCapture.init(std.testing.io, path, enough, binding, false, true, &retained, 128));
     try std.testing.expect(retained != null);
     try std.testing.expectEqual(@as(u64, 17), used.load(.acquire));
-    // The failed unlink predates reservation; the existing owner keeps both
-    // aliases and the name until an explicit successful reclamation.
     retained.?.resources.?.removal = .native;
     _ = try retained.?.reclaim(path);
     try std.testing.expectEqual(@as(u64, 17), used.load(.acquire));
@@ -1606,8 +1594,6 @@ test "CM-52 allowance Transfer start freezes native attempt and defaults off" {
         .budget = budget,
     });
     defer reactor.deinit();
-    // The caller decides whether a Transfer observes allowance (a sign-in credential); the
-    // Reactor observes exactly when it is asked, whatever the connection's name.
     const cases = [_]struct { served: connection.Name, enabled: bool, expected: bool }{
         .{ .served = provider_route.nameOf(.codex), .enabled = true, .expected = true },
         .{ .served = provider_route.nameOf(.chatgpt), .enabled = true, .expected = true },

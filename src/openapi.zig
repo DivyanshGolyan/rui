@@ -38,9 +38,7 @@ const Variant = struct {
     example: *const fn (*std.Io.Writer, bool) anyerror!void,
 };
 
-/// The Archived window cursor: `head`, `tail`, `below:<key>` or `above:<key>`, keys canonical and nonzero.
 const archived_cursor_pattern = "^(head|tail|(below|above):[1-9][0-9]{0,18})$";
-/// The Archived window page size: a canonical decimal from 1 to `session_list.max_window_rows`.
 const archived_limit_pattern = "^([1-9]|[1-3][0-9]|40)$";
 comptime {
     std.debug.assert(session_list.max_window_rows == 40);
@@ -65,7 +63,6 @@ fn windowVariant(comptime shape: anytype, comptime examples: anytype) Variant {
     return .{ .schema = S.schema, .example = S.example };
 }
 
-/// A list reply union whose `delta` admits, per shape, only the listed values.
 fn deltaReply(comptime shapes: anytype, comptime deltas: anytype) Reply {
     const S = struct {
         fn schema(d: *Document) anyerror!Value {
@@ -114,7 +111,6 @@ fn jsonReply(comptime shapes: anytype) Reply {
     return .{ .json = S.schema };
 }
 
-// Schema vocabulary stays with the OpenAPI writer; the spec owns its composition.
 const CommandSchema = struct {
     pub const Wire = protocol;
     pub const Configuration = configurationShape("Configuration");
@@ -234,11 +230,9 @@ pub const routes = [_]Route{
                 Optional(protocol.list_sessions_request.through),
                 Optional(protocol.list_sessions_request.after_reference),
             } ++ protocol.list_sessions_request.tail, .{ .{ 3, "0" }, .{ 4, "0" }, .{ 5, since_example }, .{ 7, "\"aaaaaa\"" } }),
-            // The Archived window: archive is the constant archived; no since or through; window matches its grammar.
             windowVariant(protocol.list_sessions_request.head ++ protocol.list_sessions_request.archived_archive ++
                 protocol.list_sessions_request.cursor ++ protocol.list_sessions_request.window ++ protocol.list_sessions_request.tail, .{ .{ 2, "0" }, .{ 3, "0" }, .{ 4, "below:12" }, .{ 5, "12" } }),
         },
-        // Live replies never carry the window delta; the window reply carries only it.
         .reply = deltaReply(.{
             protocol.session_list_reply.head ++ .{ListOf(protocol.SessionRow)} ++ protocol.session_list_reply.full_tail,
             protocol.session_list_reply.head ++ .{ListOf(protocol.SessionRow)} ++ protocol.session_list_reply.changed_tail,
@@ -347,7 +341,6 @@ fn actionValuesShape() @TypeOf(.{protocol.action_read_reply.values_head} ++ .{Bo
     return .{protocol.action_read_reply.values_head} ++ .{BoundedListOf(protocol.action_read_reply.item, @import("action_read.zig").page_items, false)} ++ protocol.action_read_reply.values_tail;
 }
 
-/// One certified part in a `public_parts` reply: Text or Image metadata and its Store content identity.
 const PublicPart = struct {
     pub const openapi_name = "PublicPart";
     pub const openapi_shapes = .{ protocol.public_parts_reply.text, protocol.public_parts_reply.image };
@@ -441,7 +434,6 @@ const Tool = protocol.BuiltInTool;
 
 const ToolNameList = ToolNameListOf(false);
 
-/// The names of the app tools a lane root declared: the report's `app_tools`, not the offer.
 const AppToolNameList = struct {
     pub fn openapi_inline(d: *Document) !Value {
         return d.object(.{
@@ -512,7 +504,6 @@ fn configurationMembers(comptime index: usize) type {
     };
 }
 
-/// One declared app tool, as tool_record.app_tools reads it; the bounds are the owners' constants.
 const app_tool_record_schema = std.fmt.comptimePrint(
     "{{\"type\":\"object\",\"properties\":{{" ++
         "\"name\":{{\"type\":\"string\",\"pattern\":\"^[A-Za-z0-9_-]{{1,{d}}}$\"}}," ++
@@ -531,7 +522,6 @@ const app_tool_record_schema = std.fmt.comptimePrint(
     },
 );
 
-/// The `appTools` member of a lane root's create or configure: the records, at most `app_tools.max_records`.
 const AppToolList = struct {
     pub fn openapi_inline(d: *Document) !Value {
         const item = try std.json.parseFromSliceLeaky(Value, d.arena, app_tool_record_schema, .{});
@@ -1364,9 +1354,6 @@ pub fn render(gpa: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// The TypeScript client's table of each saved rejection code's plain sentence from the caller catalog,
-/// so a client explains a rejection in the CLI's words without its own copy. It is generated beside
-/// openapi.json, not inside it: rewording a sentence changes no wire contract.
 pub fn renderRejections(gpa: std.mem.Allocator) ![]u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
@@ -1384,9 +1371,6 @@ pub fn renderRejections(gpa: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// The TypeScript client's table of what each Turn ending means to a person, so a client decides from
-/// the ending's sign, not from its own list of ending names. It is generated beside openapi.json, not
-/// inside it: the wire already names every ending, and this adds only the sign.
 pub fn renderTurnEndings(gpa: std.mem.Allocator) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
@@ -1400,7 +1384,6 @@ pub fn renderTurnEndings(gpa: std.mem.Allocator) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// The transport's environment variables, which a TS client passes to the Host it starts.
 pub fn renderHostEnvironment(gpa: std.mem.Allocator) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(gpa);
     errdefer out.deinit();
@@ -1498,8 +1481,6 @@ fn publishedRequestSchemas() !void {
         const schema = document.schemas.get(name).?.object;
         switch (route.kind) {
             .inspect_session, .skill_suggestions, .message => try std.testing.expect(schema.contains("anyOf")),
-            // Live and since reads, or an Archived window; a plain or a draining
-            // stop; every MCP server or one named server: a one-of over the two request forms.
             .list_sessions, .host_stop, .tools_reload => {
                 try std.testing.expectEqual(@as(usize, 2), route.variants.len);
                 try std.testing.expect(schema.contains("anyOf"));
@@ -1889,7 +1870,6 @@ test "the Archived window limit pattern admits exactly 1 to the page bound" {
 }
 
 test "action read replies conform to the published schema" {
-    // ARD-5
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -2067,7 +2047,6 @@ fn publishedReplyExamples() !void {
     try protocol.writeShape(&out.writer, protocol.session_list_reply.last_tail, .{ protocol.ListDelta.full, "x" });
     try Case.check(schemas, "ListSessionsReply", out.written(), a);
 
-    // A parts list for each owner: text and image parts, an image with and without a name.
     const parts_reply = protocol.public_parts_reply;
     for ([_]protocol.content_value.Owner{ .{ .message = 1 }, .{ .action = std.math.maxInt(i64) } }) |owner| {
         out.clearRetainingCapacity();
@@ -2080,7 +2059,6 @@ fn publishedReplyExamples() !void {
         try protocol.writeShape(&out.writer, parts_reply.tail, .{});
         try Case.check(schemas, "PublicPartsReply", out.written(), a);
     }
-    // The schema refuses a list that names an unknown part type.
     const unknown = try std.mem.replaceOwned(u8, a, out.written(), "\"type\":\"text\"", "\"type\":\"audio\"");
     try std.testing.expect(!conforms(schemas, schemas.get("PublicPartsReply").?, try std.json.parseFromSliceLeaky(Value, a, unknown, .{})));
 
@@ -2133,7 +2111,6 @@ test "Host information has one schema with an omittable bounded diagnostic" {
             try std.testing.expect(!conforms(document.schemas, schema, json));
         }
     }
-    // A detached Host's settings digest is optional, and bounded as the frame's SHA-256 hex.
     var digested: protocol.ResponseBuffer = .{};
     try digested.render(host_reply.renderHostInfo, .{host_reply.HostInfo{
         .store = "/sqlite",

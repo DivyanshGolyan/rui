@@ -31,11 +31,9 @@ pub const Candidate = struct { target: app_input.Target, widget: vxfw.Widget, ac
 pub const Projection = struct { len: usize, modal: bool = false };
 pub const FocusOwner = struct {
     context: *anyopaque,
-    /// Non-focus side effects of app navigation (pending choice, notices).
     changed: *const fn (*anyopaque) void,
     cancel_pointer: ?*const fn (*anyopaque) void = null,
     accepts_tab: ?*const fn (*anyopaque) bool = null,
-    /// Live event custody; unlike the candidate order this is not draw state.
     modal: ?*const fn (*anyopaque) bool = null,
     candidates: *const fn (*anyopaque, *[std.enums.values(app_input.Target).len]Candidate) Projection,
     clipboard: ?struct {
@@ -46,7 +44,6 @@ pub const FocusOwner = struct {
 
 pub const ClipboardData = union(enum) { text: []const u8, image: []u8, local_image, failure: clipboard_paste.Failure };
 
-/// The composed main screen ends its presentation when Root changes panes.
 pub const MainPresentation = struct {
     context: *anyopaque,
     close: *const fn (*anyopaque) void,
@@ -60,8 +57,6 @@ clipboard_deadline: ?i96 = null,
 
 main_presentation: ?MainPresentation = null,
 presentation_hold: ?struct { context: *anyopaque, held: *const fn (*anyopaque, u16) bool } = null,
-/// Told of every press, every move with no button held and every release no widget took. vxfw has no pointer
-/// grab, so only the root sees the pointer wherever it is; a held-pointer gesture ends here.
 pointer_free: ?struct { context: *anyopaque, free: *const fn (*anyopaque, *vxfw.EventContext) anyerror!void } = null,
 
 overview: vxfw.Widget,
@@ -113,7 +108,6 @@ fn clipboardFrame(self: *Self, ctx: *vxfw.EventContext, payload: []const u8) !vo
     if (received) |effect| try self.clipboardEffect(ctx, effect);
 }
 
-/// A paste answer applies only while paste is on and its target is the one the read was opened for.
 fn clipboardCurrent(self: *const Self, epoch: u64) bool {
     return self.clipboard_enabled and self.tickets.admit(.{ .slot = .clipboard_paste, .epoch = epoch }, .read) == .apply;
 }
@@ -201,7 +195,6 @@ pub fn focusChat(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .focus_chat);
 }
 
-/// A completed pointer action returns to the composer through the app owner.
 pub fn focusInput(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.navigate(ctx, .focus_input);
 }
@@ -259,7 +252,6 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
             self.settings_page.reference_open = false;
         },
     }
-    // Retire UI holds owned by a Session when focus or a footer field moves.
     if (effects.field != null or effects.focus != null) if (self.session_focus) |owner| {
         if (owner.cancel_pointer) |cancel| cancel(owner.context);
         if (effects.field != null or routed != null) owner.changed(owner.context);
@@ -336,7 +328,6 @@ fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const key = if (routed == .key_press) routed.key_press else null;
     var input_facts = self.facts(key);
     if (routed == .mouse and routed.mouse.button == .left and routed.mouse.type == .press and !routed.mouse.mods.alt) {
-        // Later candidates are deeper controls inside a pane-sized target.
         for (self.focus_frame.slice(), 0..) |target, i| if (self.focus_rects[i]) |rect| {
             if (routed.mouse.row >= rect.row and routed.mouse.row < rect.row + rect.height and routed.mouse.col >= rect.col and routed.mouse.col < rect.col + rect.width) {
                 if (target == .settings_row) {
@@ -396,10 +387,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             if (self.session) |session| try session.handleEvent(ctx, .tick);
             if (ctx.quit) return;
             if (self.input.layer != .main or !self.input.mainFocused()) {
-                // Hidden screens still settle their workers and consent state,
-                // but their presentation targets aren't in this focus tree.
-                // Retain every other command; a real openSession transition
-                // reveals the Session and keeps its own focus request.
                 var kept = first_command;
                 for (ctx.cmds.items[first_command..]) |command| {
                     if (command == .request_focus) continue;
@@ -428,8 +415,6 @@ fn focusOwner(self: *const Self) ?FocusOwner {
     return if (self.chooseLayout().pane == .session) self.session_focus else null;
 }
 
-/// One projection from the cells just drawn. Candidates supply semantic
-/// identities, never width/visibility decisions or an independent focus.
 fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
     self.focus_frame = .{};
     self.focus_rects = @splat(null);
@@ -442,8 +427,6 @@ fn projectFocus(self: *Self, surface: vxfw.Surface, layout: Layout) void {
         var candidates: [std.enums.values(app_input.Target).len]Candidate = undefined;
         const projection = owner.candidates(owner.context, &candidates);
         self.focus_frame.modal = projection.modal;
-        // Pane-major order: sidebar first, then main controls in the actual
-        // row/column order. Omitted/clipped widgets never enter the cycle.
         const Placed = struct { candidate: Candidate, row: i32, col: i32 };
         var placed: [std.enums.values(app_input.Target).len]Placed = undefined;
         var count: usize = 0;
@@ -572,8 +555,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (self.presentation_hold) |hold| if (hold.held(hold.context, size.width)) {
         return try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     };
-    // Sign-in and Settings open as dialogs above the main screen, which fades behind them.
-    // Sign-in opened from Settings takes Settings' place rather than stacking a second card.
     const signing = self.input.layer.signInOpen();
     const covering = signing or self.input.layer.settingsOpen();
     const inset = height < size.height;
@@ -585,7 +566,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const pane = switch (layout.pane) {
         .overview => self.overview,
         .session => self.session.?,
-        // Sign-in and Settings are dialogs over the main pane, never panes of their own.
         .sign_in, .settings => unreachable,
     };
     const child = if (layout.split) split: {
@@ -623,11 +603,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = children };
 }
 
-/// The covered screen as one flat layer in the `backdrop` style: what it showed stays in
-/// place, quiet behind the dialog, with no colour, cursor, link, image or highlight of its own.
-/// vxfw's own render composes it, so the faded screen holds exactly what would have shown.
-/// `outside` is a widget with no cursor in `screen`, so rendering shows none, and with no
-/// handlers: the faded layer is its own, so no click or wheel on it reaches the screen it shows.
 fn faded(ctx: vxfw.DrawContext, screen: vxfw.Surface, backdrop: vaxis.Style, outside: vxfw.Widget) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
     var scratch = try vaxis.Screen.init(ctx.cell_arena, .{ .cols = size.width, .rows = size.height, .x_pixel = 0, .y_pixel = 0 });
@@ -638,7 +613,6 @@ fn faded(ctx: vxfw.DrawContext, screen: vxfw.Surface, backdrop: vaxis.Style, out
     return flat;
 }
 
-/// Settings as a dialog: its rows, then its footer, laid on the card.
 fn settingsDialog(self: *Self, ctx: vxfw.DrawContext, size: vxfw.Size) std.mem.Allocator.Error!vxfw.Surface {
     const look: Dialog.Look = .of(self.appCaps());
     const fit = Dialog.bound(size);
@@ -653,20 +627,14 @@ fn settingsDialog(self: *Self, ctx: vxfw.DrawContext, size: vxfw.Size) std.mem.A
     return Dialog.lay(ctx, self.backgroundWidget(), look, content, size);
 }
 
-/// Root's drawing with no handlers, owning the bottom inset, faded screen and dialog surfaces: a
-/// click or wheel the dialog does not use reaches nothing behind it, and Root's capture sits
-/// in each event's path once.
 fn backgroundWidget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = draw };
 }
 
-/// The capabilities the app draws with, as app settings reads them.
 fn appCaps(self: *const Self) @import("overview_view.zig").Caps {
     return if (self.settings_page.backend) |backend| backend.caps(backend.context) else .{};
 }
 
-/// A surface of the dialog or the faded screen takes no event itself: Root's own capture is
-/// the only handler in each event's path.
 fn inert(owner: vxfw.Widget) bool {
     return owner.eventHandler == null and owner.captureHandler == null;
 }
@@ -854,7 +822,6 @@ test "App root opens settings in both layouts and Escape closes the choice, then
         try std.testing.expect(ctx.cmds.items[0].request_focus.eql(root.settings_page.widget()));
         try std.testing.expectEqual(width >= split_at, root.listVisible());
         const opened = try root.widget().draw(draw_context);
-        // Settings is a dialog above the main screen, which stays in place but faded.
         try std.testing.expectEqual(@as(usize, 2), opened.children.len);
         try std.testing.expectEqual(@as(usize, 0), opened.children[0].surface.children.len);
         try std.testing.expect(inert(opened.children[1].surface.widget));
@@ -1249,14 +1216,12 @@ test "Settings opens as a dialog over the faded screen, and Sign-in from it take
         root.input.layer = if (signing) .{ .sign_in = .{ .over = .settings } } else .settings;
         const drawn = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = size.width, .height = size.height }, .cell_size = .{} });
         try std.testing.expectEqual(@as(usize, 2), drawn.children.len);
-        // The main screen stays in place, faded onto the scrim, with nothing of its own above.
         const screen = drawn.children[0].surface;
         try std.testing.expectEqual(@as(usize, 0), screen.children.len);
         for (screen.buffer) |cell| try std.testing.expect(cell.style.eql(@import("widget_style.zig").backdrop(.{})));
         if (size.width >= 14) for ("Retained draft", 0..) |byte, col| try std.testing.expectEqual(byte, screen.buffer[col].char.grapheme[0]);
         const layer = drawn.children[1].surface;
         try std.testing.expectEqual(size, layer.size);
-        // One dialog at a time: Sign-in replaces Settings rather than stacking a second card.
         try std.testing.expectEqual(!signing, containsWidget(layer, root.settings_page.widget()));
         try std.testing.expectEqual(signing, layer.widget.eql(page.widget()));
         if (signing) continue;
@@ -1273,7 +1238,6 @@ test "Settings opens as a dialog over the faded screen, and Sign-in from it take
 test "Sign-in is centered above the covered screen across every small bound" {
     const background: vxfw.Text = .{ .text = "Retained draft" };
     var page: @import("SignIn.zig") = .{};
-    // Unframed, the dialog fills the screen with its own raised ground.
     const raised = @import("widget_style.zig").of(page.caps.*, .{ .background = .raised });
     var root: Self = .{ .overview = background.widget(), .list = background.widget(), .sign_in = page.widget(), .input = .{ .layer = .{ .sign_in = .{ .over = .main } } } };
     for ([_]bool{ false, true }) |unicode| {
@@ -1286,15 +1250,11 @@ test "Sign-in is centered above the covered screen across every small bound" {
             try std.testing.expect(inert(surface.children[0].surface.widget));
             const cover = surface.children[1].surface;
             if (width == 0 or height == 0) continue;
-            // The covered screen stays in place but faded; the layer above paints nothing of
-            // its own outside the card, so only the faded screen shows around it.
             const screen = surface.children[0].surface;
             try std.testing.expectEqual(@as(usize, screen.size.width) * screen.size.height, screen.buffer.len);
             try std.testing.expectEqual(@as(usize, 0), screen.children.len);
             for (screen.buffer) |cell| try std.testing.expect(cell.style.eql(@import("widget_style.zig").backdrop(.{})));
             if (width >= 14) for ("Retained draft", 0..) |byte, col| try std.testing.expectEqual(byte, screen.buffer[col].char.grapheme[0]);
-            // Framed, the layer paints nothing, so the faded screen shows around the card;
-            // unframed, it fills the screen with the ground so nothing covered sits beside it.
             try std.testing.expectEqual(@as(usize, if (width >= 40 and height >= 10) 0 else width * height), cover.buffer.len);
             for (cover.buffer) |cell| {
                 try std.testing.expect(cell.style.eql(raised));
@@ -1302,11 +1262,9 @@ test "Sign-in is centered above the covered screen across every small bound" {
             }
             try std.testing.expectEqual(vxfw.Size{ .width = @intCast(width), .height = @intCast(height) }, cover.size);
             const dialog = cover.children[0];
-            // With room the dialog is a card with a stitched edge; below that it fills its bound.
             const framed = width >= 40 and height >= 10;
             try std.testing.expectEqual(@as(usize, if (framed) 2 else 1), cover.children.len);
             if (framed) {
-                // A margin of ground, the stitch, then (at the sides) a column of ground.
                 const edge = cover.children[1];
                 const across = if (unicode) "┄" else "-";
                 const upright = if (unicode) "┆" else "|";
@@ -1365,7 +1323,6 @@ test "Sign-in fades the covered screen onto the scrim of the caps app settings d
     defer arena.deinit();
     const surface = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
     const day = @import("widget_style.zig").backdrop(Backend.caps(&context));
-    // Day cloth: unlike the night default, so a Root that ignored app settings' caps fails.
     try std.testing.expect(!day.eql(@import("widget_style.zig").backdrop(.{})));
     try std.testing.expectEqual(@import("widget_style.zig").line(Backend.caps(&context), .horizontal).style.fg, day.fg);
     try std.testing.expect(surface.children[0].surface.buffer.len > 0);
@@ -1407,7 +1364,6 @@ test "A faded screen holds what rendering shows: children above their parents in
         text[i] = cell.char.grapheme[0];
         try std.testing.expect(cell.style.eql(backdrop));
     }
-    // "n" sits partly off screen; "z" lies under "b" by z order; "c" is clipped to "b"'s 2x2.
     try std.testing.expectEqualStrings("nabb" ++ "aabc", &text);
 }
 
@@ -1666,9 +1622,7 @@ test "Root focus projection excludes nested clipped controls and clips negative 
     };
     const leaf_size: vxfw.Size = .{ .width = 4, .height = 2 };
     var controls = [_]vxfw.SubSurface{
-        // In the outer viewport, but entirely beyond its immediate parent.
         .{ .origin = .{ .row = 1, .col = 4 }, .surface = .{ .widget = fixtures[2].widget(), .size = leaf_size, .buffer = &.{}, .children = &.{} } },
-        // Entirely above the parent's clipped top edge.
         .{ .origin = .{ .row = -3, .col = 1 }, .surface = .{ .widget = fixtures[3].widget(), .size = leaf_size, .buffer = &.{}, .children = &.{} } },
         .{ .origin = .{ .row = 1, .col = 1 }, .surface = .{ .widget = fixtures[4].widget(), .size = leaf_size, .buffer = &.{}, .children = &.{} } },
     };
@@ -1682,7 +1636,6 @@ test "Root focus projection excludes nested clipped controls and clips negative 
     root.projectFocus(surface, .{ .split = false, .pane = .session });
     try std.testing.expectEqualSlices(app_input.Target, &.{.effort}, root.focus_frame.slice());
     try std.testing.expectEqual(FocusRect{ .row = 0, .col = 0, .width = 3, .height = 1 }, root.focus_rects[0].?);
-    // Sidebar and settings candidates use the same clipped admission.
     root.list = fixtures[2].widget();
     root.settings_control = fixtures[3].widget();
     root.session_focus = null;

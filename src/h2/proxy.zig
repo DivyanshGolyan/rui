@@ -141,7 +141,6 @@ pub const Address = struct {
                 return true;
             }
             if (part.len == 0 or part.len > 4 or len.* + 2 > 16) return false;
-            // parseInt would also take a sign or an underscore.
             for (part) |digit| if (!std.ascii.isHex(digit)) return false;
             const group = std.fmt.parseInt(u16, part, 16) catch return false;
             out[len.*] = @intCast(group >> 8);
@@ -195,10 +194,6 @@ pub fn connectRequest(buffer: *[max_request_bytes]u8, host: []const u8, port: u1
     return writer.buffered();
 }
 
-/// The proxy's answer to CONNECT, read as it arrives: a status line and
-/// header fields, at most `max_bytes` in all, after any interim (1xx)
-/// answers, which a client reads past (RFC 9110 section 15.2). Only the
-/// final status is kept.
 pub const Answer = struct {
     consumed: u16 = 0,
     status: u16 = 0,

@@ -32,20 +32,15 @@ from promotion_lines import BISECT_PREFIX, EXCERPT_PREFIX, SUSPECT_PREFIX
 import select_tests
 import steps
 
-# Manual bisect replays stop starting after this much time, shared by the step's replays.
-# The Promote 38-45 window's slowest find landed at 80 minutes (its last replay started at 66), so 90 leaves room for a slower runner.
 BISECT_CAP_SECONDS = 90 * 60
 TOP_SUSPECTS = 5
-# A commit the selector could not read: it stays listed, ranked after every attributed commit.
 UNATTRIBUTED = "unattributed"
-# What a batch commit can touch that the selector reads: the sources, tests and build the target graph is made of.
 SNAPSHOT = ("src", "tests", "build", "build.zig", "build.zig.zon")
 TIER_LABELS = {select_tests.DIRECT: "tier a (own source)", select_tests.GRAPH: "tier b (import or rule)",
                select_tests.BROAD: "tier c (fallback)", UNATTRIBUTED: "unattributed (the selector could not read this commit)"}
 
 
 def targets_of(step_name):
-    """A step's build targets: a run_selected batch names them space-separated, flags excluded."""
     return [word for word in step_name.split() if not word.startswith("-")]
 
 
@@ -64,7 +59,6 @@ def batch(base, head):
     return listed.split() if listed else []
 
 
-# Words a log or a diff shares by accident: they say nothing about which commit broke a step.
 GENERIC_TOKENS = frozenset({
     "error", "errors", "failed", "failure", "failures", "fails", "fail", "test", "tests", "testing", "expected",
     "actual", "output", "stdout", "stderr", "assert", "assertion", "exit", "process", "command", "replay",
@@ -73,7 +67,6 @@ GENERIC_TOKENS = frozenset({
     "there", "their", "which", "where", "while", "never", "always", "build", "python", "unittest", "files",
     "file", "lines", "line", "error:", "ERROR", "FAIL", "PASS", "result", "results", "status", "failing",
 })
-# Tokens a log excerpt or a diff line names: a source file, a path, a quoted string or an identifier.
 FILE_TOKEN = re.compile(r"[A-Za-z_][\w-]*\.(?:go|zig|py|sh|ts|c|h|cjs|json|md|yml|txt)\b")
 PATH_TOKEN = re.compile(r"[\w.-]+(?:/[\w.-]+)+\.\w+")
 QUOTED_TOKEN = re.compile(r'"([^"\n]{5,80})"')
@@ -81,25 +74,17 @@ WORD_TOKEN = re.compile(r"[A-Za-z_]\w{4,}")
 LOG_TOKENS_SHOWN = 4
 
 
-# A log line that says what failed: a failing test or assertion, a panic, an error, or a file:line reference.
 FAILURE_LINE = re.compile(r"FAIL|panic|[Ee]rror|assert|[Ee]xpected|Traceback|\b[\w/.-]+\.(?:go|zig|py|sh|cjs|ts):\d+")
-# A name a log shares with the code that produced it: snake_case, CamelCase or a dotted or qualified name.
 IDENTIFIER_TOKEN = re.compile(r"[a-z]+_\w+|[A-Z][a-z]+[A-Z]\w*|[a-z]+[A-Z]\w*|[A-Za-z_]\w*\.\w+")
 
 
 def tokens_of(text):
-    """The identifying tokens of a diff line, with the generic ones dropped."""
     found = set(PATH_TOKEN.findall(text)) | set(FILE_TOKEN.findall(text)) | set(QUOTED_TOKEN.findall(text))
     found |= set(WORD_TOKEN.findall(text))
     return {token for token in found if token not in GENERIC_TOKENS}
 
 
 def log_tokens_of(excerpt):
-    """The tokens of a failed step's excerpt that name what failed: failure lines, and identifier-shaped names.
-
-    Plain words (a session, a build, a path segment) match nearly every commit, so only snake_case, CamelCase,
-    qualified and quoted names and file names count; the excerpt's other lines are its passing output.
-    """
     failing = "\n".join(line for line in excerpt if FAILURE_LINE.search(line))
     found = set(PATH_TOKEN.findall(failing)) | set(FILE_TOKEN.findall(failing)) | set(QUOTED_TOKEN.findall(failing))
     found |= set(IDENTIFIER_TOKEN.findall(failing))
@@ -107,7 +92,6 @@ def log_tokens_of(excerpt):
 
 
 def change_tokens(patch):
-    """{path: tokens} for a `git diff -U0` text: the added and removed lines of each file, and its path."""
     tokens, path = {}, None
     for line in patch.splitlines():
         if line.startswith("diff --git a/"):
@@ -119,7 +103,6 @@ def change_tokens(patch):
 
 
 def common_tokens(entries):
-    """Tokens most of the batch shares: they match every commit, so a match on one says nothing."""
     if len(entries) < 4:
         return frozenset()
     seen = {}
@@ -130,16 +113,6 @@ def common_tokens(entries):
 
 
 def rank(targets, entries, limit=TOP_SUSPECTS, log=frozenset()):
-    """The batch's commits that a failed step points at, the most likely first.
-
-    `entries` run oldest first; each is {"sha", "subject", "paths": {path: {target: tier}}, "tokens": {path:
-    tokens}}. A path's map holds the tier at which the selector reaches each target it changes
-    (select_tests.attribute); its tokens are the identifiers its added and removed lines name. `log` holds the
-    identifiers of the failed step's output. A commit whose changed lines name log tokens ranks first, most
-    shared tokens first; a tie falls back to the selector's tier (own source, import or rule, fallback) and
-    then to newer commits. Returns dicts with the commit's tier (None when only the log points at it), the
-    tokens it shares with the log, and the touched paths that the selector reaches or the log names.
-    """
     shared_away = common_tokens(entries)
     log = frozenset(log) - shared_away
     ranked = []
@@ -169,7 +142,6 @@ def rank(targets, entries, limit=TOP_SUSPECTS, log=frozenset()):
 
 
 def rank_tier(tier):
-    """Where a tier sorts: the selector's tiers first, a commit with no selector tier after them."""
     return 3 if tier is None or tier == UNATTRIBUTED else tier
 
 
@@ -179,7 +151,6 @@ def pull_request(subject):
 
 
 def reason(suspect):
-    """Why a suspect ranks: the log tokens it shares, the selector tier it reaches, or both."""
     parts = []
     if suspect["log"]:
         shown = ", ".join(suspect["log"][:LOG_TOKENS_SHOWN])
@@ -190,7 +161,6 @@ def reason(suspect):
 
 
 def suspect_lines(name, targets, ranked, size):
-    """The `Promotion suspects:` lines for one failed step; the issue filer copies each one."""
     if size == 0:
         return [f"{SUSPECT_PREFIX}{name}: no commits between the base and head, so nothing to rank"]
     if not ranked and not targets:
@@ -204,7 +174,6 @@ def suspect_lines(name, targets, ranked, size):
 
 
 def snapshot_attribution(sha):
-    """One batch commit's entry for rank(): the selector's reach of each path the commit changes, at its tree."""
     paths, parent = select_tests.changed_paths(f"{sha}^1", sha)
     subject = git("log", "-1", "--format=%s", sha)
     patch = subprocess.run(["git", "diff", "--no-renames", "-U0", parent, sha], cwd=select_tests.ROOT, check=True,
@@ -230,7 +199,6 @@ def snapshot_attribution(sha):
 
 
 def attribute_paths(paths, root, names, read, contents):
-    """{path: {target: tier}} for one commit's changed paths, read from its snapshot at `root`."""
     graph = select_tests.Graph(names, read)
     available = set(build_files.steps(root))
     literals = select_tests.fixture_literals_of(graph, read)
@@ -239,7 +207,6 @@ def attribute_paths(paths, root, names, read, contents):
 
 
 def attributed(shas, attribute=snapshot_attribution):
-    """One entry per batch commit. A commit whose attribution raises is kept as unattributed; the report still lists the rest."""
     entries = []
     for sha in shas:
         try:
@@ -251,7 +218,6 @@ def attributed(shas, attribute=snapshot_attribution):
 
 
 def excerpt_lines(name, failed):
-    """The failed step's output tail, each line prefixed so the issue filer's parsers skip it."""
     excerpt = failed.get("excerpt") or []
     if not excerpt:
         return []
@@ -261,10 +227,6 @@ def excerpt_lines(name, failed):
 
 
 def suspect_report(failed, entries, known=None):
-    """Every line the suspects report prints for the recorded failed steps, given the batch's entries (oldest first).
-
-    `known` holds the build targets at HEAD; a step name that is not one of them has no target to rank by.
-    """
     if not failed:
         return [f"{SUSPECT_PREFIX}no recorded step failed, so there is nothing to rank; read the job's failed step"]
     lines = []
@@ -287,17 +249,11 @@ def suspects(base, head, failed_path):
 
 
 def capped(good, bad, commits, replays):
-    # `good` is -1 until a batch commit passes; then the failing commit lies in commits[good+1..bad].
     return dict(verdict="capped", first=commits[good + 1], last=commits[bad], narrowed=bad - good,
                 batch_passed=good >= 0, replays=replays)
 
 
 def bisect(commits, base, passes, deadline=None, clock=time.monotonic):
-    """Return the batch's first failing commit, or the narrowed range when the deadline stops it.
-
-    No new replay starts once `clock()` reaches `deadline`; the caller shares one deadline across
-    a job's failed steps.
-    """
     if not commits:
         return dict(verdict="empty-batch", replays=[])
     replays = []
@@ -332,7 +288,6 @@ def bisect(commits, base, passes, deadline=None, clock=time.monotonic):
 
 
 def capped_line(result):
-    """The verdict for a bisect that the cap stopped; the issue filer copies it, so each case must hold."""
     minutes = BISECT_CAP_SECONDS // 60
     replays = result["replays"]
     if not replays:
@@ -340,7 +295,6 @@ def capped_line(result):
     count = f"{len(replays)} replay{'s' if len(replays) != 1 else ''}"
     first, last = result["first"], result["last"]
     if not result["batch_passed"]:
-        # Nothing in the batch has passed yet, and stable is never replayed when the cap stops the search.
         found = f"is {first}" if first == last else f"is one of {first} to {last}"
         return (f"stopped at the {minutes}-minute cap after {count}; the first failing commit {found} "
                 f"or before this batch (stable not checked)")
@@ -363,11 +317,6 @@ def describe(result, base, head):
 
 
 def bisect_steps(failed, commits, base, head, replay, deadline, clock=time.monotonic, saved=None):
-    """Bisect each failed step in turn; all of them share one deadline.
-
-    `replay(index, step, sha)` runs the step's command at `sha` and returns whether it passed. `saved(results)`
-    runs after each step finishes, with every result so far. Returns the per-step results and their verdict lines.
-    """
     results, lines = [], []
     for index, step in enumerate(failed):
         result = bisect(commits, base, lambda sha: replay(index, step, sha), deadline=deadline, clock=clock)
@@ -414,10 +363,6 @@ def run_bisect(base, head, failed, logs):
 
 
 def bisect_targets(step_name):
-    """The build targets a manual bisect replays, refused unless each one is a target at HEAD.
-
-    A step name that is not a build target (a script's step such as pty) has no `zig build` command to replay.
-    """
     targets = targets_of(step_name)
     known = set(build_files.steps(select_tests.ROOT))
     unknown = [target for target in targets if target not in known]
@@ -429,8 +374,7 @@ def bisect_targets(step_name):
 
 
 def manual_steps(step_name):
-    """The failed step a manual bisect replays: its command as run_selected.py would run it."""
-    from run_selected import command  # run_selected imports the issue filer, which imports this module
+    from run_selected import command
     return [dict(name=step_name, argv=command(bisect_targets(step_name)))]
 
 

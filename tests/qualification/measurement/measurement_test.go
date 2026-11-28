@@ -21,7 +21,6 @@ import (
 )
 
 func TestCI78QualificationPromptEncoding(t *testing.T) {
-	// CI-78
 	fixtures, err := filepath.Abs("../../integration")
 	if err != nil {
 		t.Fatal(err)
@@ -164,8 +163,6 @@ func exitedTestHost(t *testing.T, stdout io.ReadCloser) *Host {
 	return host
 }
 
-// TestUnixPathLimitRefusesDarwinSunPathOnEveryPlatform checks the whole domain of the
-// AF_UNIX path rule (#1948): 103 bytes is bindable on Darwin, 104 and up are not.
 func TestUnixPathLimitRefusesDarwinSunPathOnEveryPlatform(t *testing.T) {
 	for _, row := range []struct {
 		length   int
@@ -180,8 +177,6 @@ func TestUnixPathLimitRefusesDarwinSunPathOnEveryPlatform(t *testing.T) {
 			t.Fatalf("test path is %d bytes, want %d", len(path), row.length)
 		}
 		if row.accepted {
-			// A real bind under a short directory, so the accepted row is bindable, not only
-			// under the check.
 			directory, err := os.MkdirTemp("", "ul")
 			if err != nil {
 				t.Fatal(err)

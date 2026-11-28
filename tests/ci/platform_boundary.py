@@ -26,8 +26,6 @@ MAC_PATHS = (
     "src/os/*", "src/cli.zig", "src/client.zig", "src/platform.zig", "src/runtime_directory.zig", "src/HostLifecycle.zig",
     "src/host_coordinator.zig", "src/host_endpoint.zig", "src/host_restart_all.zig", "src/host_start.zig", "src/host_identity.zig",
     "src/upgrade.zig", "src/upgrade_process.zig", "src/self_executable.zig",
-    # The Python fixtures' platform owner. Fixtures ask it for platform facts
-    # and stay off this list.
     "tests/integration/os_semantics.py",
     # The PTY launcher exists for Darwin's rules: a session leader's exit
     # revokes the terminal, and hangup and EOF differ. The restoration cases
@@ -177,8 +175,6 @@ UNIX_SERVERS = ("UnixStreamServer", "start_unix_server", "open_unix_connection")
 
 
 def unix_socket_sites(tokens):
-    """Raw AF_UNIX socket constructions, and server or asyncio Unix calls, that are not qualified by
-    os_semantics. The owner's checked class and wrappers carry the 104-byte path rule (#1948)."""
     sites = sum(tokens[i:i + 7] == ["socket", ".", "socket", "(", "socket", ".", "AF_UNIX"]
                 for i in range(len(tokens)))
     return sites + sum(1 for i in range(len(tokens) - 1)
@@ -238,7 +234,6 @@ def unlistened_binds(source):
 # ~/.local/bin/rui symlink an upgrade repoints, on every call; Linux reads the
 # running file. Every self-launch reads src/self_executable.zig's startup pin.
 SELF_EXECUTABLE_OWNER = "src/self_executable.zig"
-# A standalone probe binary with its own main, launched by its absolute path.
 SELF_EXECUTABLE_EXEMPT = ("src/signal_stack_probe.zig",)
 
 
@@ -255,8 +250,6 @@ def self_executable_violations(root=ROOT):
     return found
 
 
-# Only the holder of a Host's interface directory lock may remove its socket or
-# the previous release's rui.lock. src/host_endpoint.zig proves the lock and owns every such unlink.
 HOST_ENDPOINT_OWNER = "src/host_endpoint.zig"
 UNLINK_CALLS = ("deleteFile", "deleteFileAbsolute", "unlink", "unlinkat")
 ENDPOINT_NAMES = ('"rui.sock"', '"rui.lock"', "socket_name")

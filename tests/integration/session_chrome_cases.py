@@ -656,7 +656,6 @@ def info_natural_height_case():
 
 
 def approval_glyph_domain():
-    # APPROVAL-3: the terminal carries locale selection into the Action read.
     with Chrome("rui-chrome-approval-glyph.", []) as chrome:
         session = chrome.session(permission="ask")
         chrome.endpoint.responses.append(fixture.sse_tool_calls("glyph", [
@@ -747,7 +746,6 @@ def verify_private_chrome(chrome):
 
 
 def configure_refresh_case():
-    # SUI-136: a delayed Current never leaves stale settings on an actionable footer.
     for field in ("effort", "model"):
         release = threading.Event()
         captured = threading.Event()
@@ -789,7 +787,6 @@ def configure_refresh_case():
 
 
 def configure_receipt_case():
-    # SUI-135/136/137: A may be admitted only after later B and a chat switch.
     def draft_visible(frame):
         return any(composer_line(frame, index).rstrip() == " › next draft" for index in range(len(rows(frame))))
     for b_unknown in (False, True):

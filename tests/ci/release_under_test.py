@@ -15,13 +15,10 @@ import subprocess
 import sys
 import time
 
-# Child output joins the diagnostics on file descriptor 2; stdout carries only the path.
 STDERR = 2
 PLATFORMS = {("Linux", "x86_64"): "linux-x86_64", ("Darwin", "arm64"): "darwin-arm64"}
 
 
-# Transient artifact-service errors only: Release build has finished before
-# any job that calls this starts, so the artifact already exists.
 RETRY_DELAYS = (10, 30)
 
 
@@ -38,7 +35,6 @@ def download(run_id, repository, name, destination, sleep=time.sleep):
 
 
 def fetch(run_id, repository, target, version, sha, destination, sleep=time.sleep):
-    """Download, extract and identify one platform's release executable; return its path."""
     name = f"rui-{version}-{target}"
     destination.mkdir(parents=True, exist_ok=True)
     download(run_id, repository, f"rui-{target}", destination, sleep)
@@ -63,7 +59,6 @@ def main():
     target = PLATFORMS.get((platform.system(), platform.machine()))
     if target is None:
         raise SystemExit(f"no release archive for {platform.system()} {platform.machine()}")
-    # Stdout carries only the path; callers capture it, so diagnostics go to stderr.
     print(fetch(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REPOSITORY"], target, args.version, args.sha,
                 args.destination))
     return 0

@@ -1,4 +1,3 @@
-//! Shared content bounds for list rows. Tint and hit targets retain the full row.
 const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -24,7 +23,6 @@ pub fn contentWidth(width: u16) u16 {
     return bounds(width).width();
 }
 
-/// Paint an unwrapped rich line into an already-filled full-width row.
 pub fn draw(ctx: vxfw.DrawContext, surface: vxfw.Surface, y: u16, line: []const vaxis.Segment, base: vaxis.Style) std.mem.Allocator.Error!void {
     const b = bounds(surface.size.width);
     if (b.width() == 0) return;
@@ -33,7 +31,6 @@ pub fn draw(ctx: vxfw.DrawContext, surface: vxfw.Surface, y: u16, line: []const 
     if (drawn.size.height == 0) return;
     const row = surface.buffer[@as(usize, y) * surface.size.width ..][0..surface.size.width];
     @memcpy(row[b.start..b.end], drawn.buffer[0..b.width()]);
-    // Carry the line's edge styles into padding, including quiet-row dimming.
     for (row[0..b.start]) |*cell| cell.style = row[b.start].style;
     for (row[b.end..]) |*cell| cell.style = row[b.end - 1].style;
 }

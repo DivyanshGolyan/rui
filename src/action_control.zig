@@ -8,7 +8,6 @@ pub const Rejection = enum {
     target_mismatch,
     source_stopped,
     action_not_backgroundable,
-    /// Read-only replay of a refusal committed before capacity ceased to govern promotion.
     background_unavailable,
 };
 
@@ -68,7 +67,6 @@ pub const StopChoice = union(enum) {
     select,
 };
 
-/// Select the already committed Resolution before considering another stop.
 pub fn chooseStop(facts: StopFacts) StopChoice {
     if (facts.final_position) |position| return .{ .final = position };
     if (facts.stop_selected) return .pending;

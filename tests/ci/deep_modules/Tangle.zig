@@ -1,8 +1,3 @@
-//! `tangle` (deep-modules U13, deslop's tangles.rs): things that know each other in a
-//! circle, written in more than one module, or more of them than a reader holds in mind.
-//! Where a tangle is written is its members' homes and the modules of the references that
-//! tie it, so an item moved to another file with its references is still the same tangle.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Circle = @import("Circle.zig");
@@ -14,7 +9,6 @@ const Sources = @import("Sources.zig");
 const NodeId = Sources.NodeId;
 const ThingId = Graph.ThingId;
 
-/// The ties of one tangle, by the two things they tie, and the modules that write them.
 const Written = struct {
     modules: std.AutoArrayHashMapUnmanaged(NodeId, void) = .empty,
     ties: std.AutoArrayHashMapUnmanaged(Pair, Circle.Tie) = .empty,
@@ -22,7 +16,6 @@ const Written = struct {
 
 const Pair = struct { user: ThingId, used: ThingId };
 
-/// The tangle diagnostics of `graph`, limited to `scope` when it is set.
 pub fn check(arena: Allocator, sources: *const Sources, items: *const Items.Items, refs: []const References.Reference, graph: *const Graph.Graph, scope: ?NodeId) Allocator.Error![]const Diagnostic.Diagnostic {
     const written = try arena.alloc(Written, graph.tangles.len);
     for (written, graph.tangles) |*slot, members| {
@@ -102,7 +95,6 @@ fn diagnostic(arena: Allocator, sources: *const Sources, items: *const Items.Ite
     };
 }
 
-/// `Thing.Holder`: a thing's module, then its name there.
 fn fullName(arena: Allocator, sources: *const Sources, items: *const Items.Items, graph: *const Graph.Graph, thing: ThingId) Allocator.Error![]const u8 {
     const found = graph.things[@backingInt(thing)];
     const name = try Circle.itemName(arena, items, found.item);
@@ -165,8 +157,6 @@ test "eight things in a circle in one file are a tangle, too many to hold in min
 test "a wrapper's own references are no ties, so a forwarder does not close a circle" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    // `peek` only forwards to `B.value` through `combine`; its parameter names `B`. Without
-    // the wrapper rule, `A` would know `B` and `B` knows `A`: a tangle written in two files.
     const got = try checked(arena.allocator(), &.{
         .{ .path = "src/main.zig", .text = "const a = @import(\"a.zig\");\nconst b = @import(\"b.zig\");\n" },
         .{ .path = "src/a.zig", .text = "const b = @import(\"b.zig\");\npub const Inner = struct {\n    n: u8,\n    pub fn combine(self: *Inner, other: anytype) u8 { _ = other; return self.n; }\n};\npub const A = struct {\n    inner: Inner,\n    pub fn peek(self: *A, other: *b.B) u8 { return self.inner.combine(other); }\n};\n" },

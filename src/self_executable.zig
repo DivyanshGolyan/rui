@@ -16,8 +16,6 @@ const builtin = @import("builtin");
 var buffer: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
 var pinned: ?[:0]const u8 = null;
 
-/// Resolves the running executable to its real file. `cli.main` calls it
-/// first, before any thread starts or any upgrade can publish a build.
 pub fn pin(io: std.Io) !void {
     if (pinned != null) return;
     const length = try std.process.executablePath(io, buffer[0 .. buffer.len - 1]);
@@ -25,10 +23,8 @@ pub fn pin(io: std.Io) !void {
     pinned = buffer[0..length :0];
 }
 
-/// The file this process was started from, as resolved at `pin`.
 pub fn path(io: std.Io) ![:0]const u8 {
     if (pinned) |value| return value;
-    // Test binaries have no `cli.main`; production always pinned at start.
     if (!builtin.is_test) unreachable;
     try pin(io);
     return pinned.?;
@@ -41,14 +37,10 @@ test "the pinned path names the running file, not a later resolution" {
     var now: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const length = try std.process.executablePath(io, &now);
     try std.testing.expectEqualStrings(now[0..length], first);
-    // Repeated reads return the same pinned bytes without resolving again.
     try std.testing.expectEqual(first.ptr, (try path(io)).ptr);
 }
 
 test "a build launched through a symlink keeps naming itself after the symlink moves" {
-    // The child is this test binary running only this test. It pins as cli.main
-    // does, then reports the pin after the parent repointed the link it was
-    // launched through, the way an upgrade repoints ~/.local/bin/rui.
     if (std.c.getenv("RUI_SELF_EXECUTABLE_FIXTURE")) |marker| {
         if (std.mem.eql(u8, std.mem.span(marker), "pin")) {
             const own = path(std.testing.io) catch std.c._exit(1);

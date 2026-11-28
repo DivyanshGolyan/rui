@@ -120,7 +120,6 @@ def mixed_effect_drain(provider_first):
         thread.start()
         host = None
         diagnostics = None
-        # SH-52
         signalled = PauseGate("host.shutdown_signalled", occurrence=1)
         try:
             host = fixture.start_host(
@@ -162,7 +161,7 @@ def mixed_effect_drain(provider_first):
             if provider_first:
                 signalled.release()
             else:
-                signalled.close()  # EOF must also release shutdown.
+                signalled.close()
             diagnostics.wait("cleanup_completed", action=action["action"], timeout=3)
             assert host.wait(timeout=10) == 1, host.returncode
             assert events.read_text().count("TERM\n") == 1, "Bash was not signalled exactly once"
@@ -229,9 +228,6 @@ def signal_stop():
 
 
 def drain_stop():
-    """`host pause --drain` lets a running model call finish, stops at its bound
-    when the call never ends, stops an idle Host or one parked on an approval
-    after one quiet second, and yields to a plain pause."""
     with tempfile.TemporaryDirectory(prefix="rui-host-drain-") as root:
         state = canonical_fixture_root(root)
         released = threading.Event()
@@ -277,7 +273,6 @@ def drain_stop():
                 pause = drain(store, seconds)
                 pauses.append(pause)
                 if name == "finish":
-                    # Release the call only once the drain is in force, so an early stop would cut it.
                     fixture.wait_for(lambda: (store / "host.stopped").exists() and (store / "host.stopped").read_text() == "draining", "drain in force")
                     assert pause.poll() is None and host.poll() is None, "a drain stopped the Host while its model call ran"
                     released.set()

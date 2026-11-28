@@ -10,7 +10,7 @@ Git history keeps earlier test specifications and dated results.
 
 ## Canonical gates
 
-- For what a test must be, invariant catalogs, and moving tests onto those rules, read [Test requirements](docs/verification/testing.md).
+- For what a test must be and moving tests onto those rules, read [Test requirements](docs/verification/testing.md).
 - For test selection, fixture rules, composed gates, or caches, read [Canonical verification gates](docs/verification/gates.md).
 - For candidate admission, landing cadence, promotion, or release publication, read [Landing and release evidence](docs/verification/release.md).
 - For native platforms, resource campaigns, or release demonstrations, read [Native qualification and demonstrations](docs/verification/qualification.md).
@@ -41,8 +41,6 @@ Run native owners `SUI-4`, `SUI-17`, `SUI-19` and `SUI-30`, plus the overview an
 
 ## Contract index
 
-The [Session UI invariant catalog](docs/invariants/session-ui.md) names the screen-seam owners for the welcome and chat tabs.
-
 ARCHITECTURE owns behavior; tests own cases.
 Quoted names are Zig filters: `zig build test -Dtest-filter='model revisions'`.
 Other identifiers name targets, `tests/integration/` fixtures, modes or functions.
@@ -62,7 +60,7 @@ The subsystem references keep accepted behavior and required evidence together. 
 - [CLI operations and configuration](docs/contracts/cli.md#required-evidence).
 - [Session UI and terminal lifetime](docs/contracts/session-ui.md#required-evidence), including footer-domain and SessionChrome tests crossing visible/hidden list with context below, at and above half used at 46 and 140 columns. Require a footer with no chat name, thresholded `N% context left`, no permanent info hint, retained clickable chat info and Alt-I in Keys; `human_cli_integration.py session-chrome` checks the native path, and frame recipes include context below half. The same contract requires shared full-list/sidebar row marks, state-age boundaries, alignment, 200 ms spinner frames and the earliest visible row-age/quota-countdown deadline, including header-only countdowns and minute-scale quota wording. Native empty-chat Escape and spinner repaint tests preserve all four row states at narrow width; frame resize tests reject old-viewport spinner commits until the resize reset and repaint commit. Input and User-message appearance evidence includes both widths and themes, preserved input/rule positions, the shared timestamp domain and indexed before/after frames; see the owning evidence table. `widget_style.zig` `line stitches use thread in every capability` checks horizontal and vertical stitch glyphs and thread foreground across Unicode/ASCII and direct, indexed and no-colour depths.
 - [Reports, Activity, and local protocol](docs/contracts/inspection.md#required-evidence).
-- [Host ownership and lifetime](docs/contracts/host.md#required-evidence), including settings admission, frozen detached consumption, later-source upgrade admission and private-target capability refusal; [SH-47](docs/invariants/store-host.md) and [CLI-26/CLI-18](docs/invariants/cli-inspection.md) own saved-path and refusal cases.
+- [Host ownership and lifetime](docs/contracts/host.md#required-evidence), including settings admission, frozen detached consumption, later-source upgrade admission and private-target capability refusal; tests `SH-47`, `CLI-26` and `CLI-18` own saved-path and refusal cases.
 - [Resources and selection progress](docs/contracts/resources.md#required-evidence), including fitting output, optional spill yielding, live scratch charges and retained-queue handoff.
 - [Diagnostic records and stderr](docs/contracts/diagnostics.md#required-evidence).
 

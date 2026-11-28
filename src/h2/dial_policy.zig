@@ -3,8 +3,6 @@ const policy = @import("policy.zig");
 
 const Cause = policy.Cause;
 
-/// How a proxy's answer to CONNECT ends the setup, or null when the tunnel
-/// is open: any 2xx (RFC 9110 section 9.3.6).
 pub fn tunnelRefusal(status: u16) ?Cause {
     return switch (status) {
         200...299 => null,
@@ -16,8 +14,6 @@ pub fn tunnelRefusal(status: u16) ?Cause {
 
 pub const max_attempts = 2;
 
-/// How long an attempt runs before the next address's starts (RFC 8305
-/// section 5).
 pub const attempt_delay_ns = 250_000_000;
 
 pub const AttemptFacts = struct {

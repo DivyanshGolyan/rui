@@ -19,7 +19,6 @@ import os_semantics
 
 ORDINARY_EXCHANGE_DESCRIPTORS = os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS
 DEFAULT_CLIENT_DESCRIPTORS = 100 * ORDINARY_EXCHANGE_DESCRIPTORS + 3
-# Open lines: src/line.zig capacity, outside intake's exchange population.
 LINE_DESCRIPTORS = 16
 
 
@@ -304,8 +303,6 @@ def openai_base_url_run(*, catalog_available=False):
 
 
 def named_sign_in_connections_run():
-    """Two signed-in accounts under their own names keep their own record files: signing one out
-    leaves the other serving, and a restart does not move either."""
     root = pathlib.Path(tempfile.mkdtemp(prefix="rui-named-sign-in.")).resolve()
     private = root / "private"
     private.mkdir(mode=0o700)
@@ -372,7 +369,6 @@ def named_sign_in_connections_run():
             assert observation["result"]["status"] == "completed" and answer == f"answer-first-{name}".encode(), (observation, answer)
         assert sorted(paths_posted()) == [b"/personal/v1/responses", b"/work/v1/responses"], paths_posted()
 
-        # Signing one account out removes its own record only; the other keeps answering.
         records["personal"].unlink()
         fixture.stop_host(host)
         host = start()

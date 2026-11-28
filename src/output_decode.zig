@@ -149,7 +149,6 @@ pub const EventData = struct {
         self.* = .{ .io = io, .file = file, .budget = budget };
     }
 
-    /// Writes at `length`, not at the file's offset, so a truncation leaves the next append in place.
     pub fn append(self: *EventData, newline: bool, bytes: []const u8) !void {
         const separator: []const u8 = if (newline) "\n" else "";
         const total = separator.len + bytes.len;
@@ -164,8 +163,6 @@ pub const EventData = struct {
         self.length += total;
     }
 
-    /// Drops the bytes from `start` on. The file, its charge and `length` shrink together, and
-    /// the map of the file stays valid below `start`, which is all a reader names afterwards.
     pub fn truncate(self: *EventData, start: u64) !void {
         std.debug.assert(start <= self.length);
         self.file.setLength(self.io, start) catch return error.EventDataWriteFailed;
@@ -175,9 +172,6 @@ pub const EventData = struct {
         self.length = start;
     }
 
-    /// Moves the bytes from `from` on down to `start`, then drops what the move leaves after
-    /// them, so `start` begins the same bytes. Chunks run forward: each write ends before the
-    /// next read starts, because `start` is not past `from`.
     pub fn shiftDown(self: *EventData, start: u64, from: u64) !void {
         std.debug.assert(start <= from and from <= self.length);
         const count = self.length - from;
@@ -245,7 +239,6 @@ pub const AnswerSelection = struct {
 pub const Interpret = struct {
     scratch: codecs.InterpretScratch,
     grammar: Grammar,
-    /// The pinned codec's stream state lives at its owner's address, not in `read`'s frame.
     stream: codecs.Stream,
 };
 
@@ -348,12 +341,10 @@ fn read(
         .compaction => .compaction,
     });
     var position: usize = if (std.mem.startsWith(u8, capture, "\xef\xbb\xbf")) 3 else 0;
-    // The current SSE event: 0 lines, 1 line (kept in the capture), or 2+ lines staged in event_data.
     var lines: u8 = 0;
     var first_line: []const u8 = "";
     var staged_start: u64 = 0;
     var raw_start: u64 = 0;
-    // Where the normalized event being accumulated began in event_data.
     var whole_start: u64 = 0;
     const limit = events.len;
     while (position < capture.len) {
@@ -372,15 +363,12 @@ fn read(
             if (lines == 1) {
                 if (first_line.len == 0) return error.EmptySseData;
                 codecs.normalize(stream, first_line, &normalized);
-                // The copies read the capture, which a discard leaves alone.
                 if (normalized.discard) try event_data.truncate(whole_start);
                 try appendFragments(event_data, limit, first_line, &normalized);
             } else {
                 const staged = events[@intCast(staged_start)..@intCast(event_data.length)];
                 codecs.normalize(stream, staged, &normalized);
                 if (normalized.discard) {
-                    // The open event's bytes go, and the staged data goes with them unless it is
-                    // the whole event, which then moves to the event's start.
                     if (wholeVerbatim(&normalized, staged.len)) {
                         try event_data.shiftDown(whole_start, staged_start);
                     } else {
@@ -389,8 +377,6 @@ fn read(
                         try appendFragments(event_data, limit, staged, &normalized);
                     }
                 } else if (!wholeVerbatim(&normalized, staged.len)) {
-                    // Verbatim whole data is already in place. Otherwise the staged bytes stay behind
-                    // and the event starts after them, so only that layout can be read contiguously.
                     if (whole_start != staged_start) return error.UnsupportedNormalizedLayout;
                     whole_start = event_data.length;
                     try appendFragments(event_data, limit, staged, &normalized);
@@ -419,8 +405,6 @@ fn read(
             lines = @min(lines + 1, 2);
         }
     }
-    // An open raw event is an unterminated SSE line group. Otherwise the codec decides what an
-    // open normalized event means at the end of the stream.
     if (lines != 0) return error.IncompleteSseEvent;
     if (codecs.finish(stream)) |reason| return reasonError(reason);
     if (whole_start != event_data.length) return error.IncompleteSseEvent;
@@ -433,8 +417,6 @@ fn read(
     validated.answer_digest = grammar.answer.digest;
 }
 
-/// Appends what a normalized SSE event adds. Copies are read from `source`, the data the
-/// codec normalized. The map of event data is `limit` bytes long, so growth past it fails.
 fn appendFragments(event_data: *EventData, limit: u64, source: []const u8, normalized: *const codec_abi.Normalized) !void {
     for (normalized.slice()) |fragment| {
         const bytes = switch (fragment) {
@@ -446,7 +428,6 @@ fn appendFragments(event_data: *EventData, limit: u64, source: []const u8, norma
     }
 }
 
-/// True when the codec copies any of its source. A copy names bytes that a discard may drop.
 fn copiesStaged(normalized: *const codec_abi.Normalized) bool {
     for (normalized.slice()) |fragment| switch (fragment) {
         .copy => return true,
@@ -455,7 +436,6 @@ fn copiesStaged(normalized: *const codec_abi.Normalized) bool {
     return false;
 }
 
-/// True when the codec answered exactly the whole of `length` source bytes, verbatim.
 fn wholeVerbatim(normalized: *const codec_abi.Normalized, length: usize) bool {
     if (normalized.len != 1) return false;
     return switch (normalized.items[0]) {
@@ -1208,7 +1188,6 @@ const TestingValidation = struct {
     records: [24]output_format.OutputMetadataRecord,
     record_count: usize,
     usage: ?output_format.Usage,
-    /// One line per item, `item <kind> <whole item bytes>`, in stream order.
     item_text: [4096]u8,
     item_text_len: usize,
 
@@ -1267,7 +1246,6 @@ fn validateTestingWire(tmp: *std.testing.TmpDir, codec: protocol.Codec, bytes: [
     while (try reader.next()) |record| {
         if (record.tag == .usage) result.usage = record.usage;
     }
-    // Items past the buffer's room are left out; the tests that read the text stay small.
     result.item_text_len = 0;
     var items = try output_format.OutputMetadataReader.init(std.testing.io, metadata.file);
     while (try items.next()) |record| {
@@ -1475,14 +1453,11 @@ test "SSE staging gives the grammar the same whole events under every line frami
     defer tmp.cleanup();
     const reference = try validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata: " ++ completed ++ "\n\n", 4096);
     const framings = [_][]const u8{
-        // single line, CRLF, CR
         "data: " ++ done ++ "\r\n\r\ndata: " ++ completed ++ "\r\n\r\n",
         "data: " ++ done ++ "\r\rdata: " ++ completed ++ "\r\r",
-        // two and three lines, joined by LF and CRLF
         "data: " ++ done_a ++ "\ndata: " ++ done_b ++ "\n\ndata: " ++ completed ++ "\n\n",
         "data: " ++ done_a ++ "\r\ndata: " ++ done_b ++ "\r\n\r\ndata: " ++ completed_a ++ "\r\ndata: " ++ completed_b ++ "\r\ndata: " ++ completed_c ++ "\r\n\r\n",
         "data: " ++ done ++ "\n\ndata: " ++ completed_a ++ "\rdata: " ++ completed_b ++ "\rdata: " ++ completed_c ++ "\r\r",
-        // an empty first data line joins as a leading newline
         "data: " ++ done ++ "\n\ndata:\ndata: " ++ completed ++ "\n\n",
     };
     for (framings) |framing| {
@@ -1492,7 +1467,6 @@ test "SSE staging gives the grammar the same whole events under every line frami
         try std.testing.expectEqual(reference.output.answer_digest, result.output.answer_digest);
         try std.testing.expectEqual(reference.first_item.content_digest, result.first_item.content_digest);
     }
-    // A trailing open event, single or staged, is incomplete; so is an empty single-line event.
     try std.testing.expectError(error.IncompleteSseEvent, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata: " ++ completed_a ++ "\ndata: " ++ completed_b ++ "\n", 4096));
     try std.testing.expectError(error.IncompleteSseEvent, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata: " ++ completed ++ "\n", 4096));
     try std.testing.expectError(error.EmptySseData, validateTestingSse(&tmp, "data: " ++ done ++ "\n\ndata:\n\n", 4096));
@@ -1904,7 +1878,6 @@ const messages_recorded = messagesData("{\"type\":\"message_start\",\"message\":
     messagesData("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":42}}") ++
     messagesData(messages_stop);
 
-// Ends after the text block's content_block_delta: a closed connection inside an open block.
 const messages_cut_in_block = messagesData("{\"type\":\"message_start\",\"message\":{\"id\":\"msg_01\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-x\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}") ++
     messagesData("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}") ++
     messagesData("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}");
@@ -1913,7 +1886,6 @@ const messages_start = "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\
 const messages_text_start = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}";
 const messages_text_stop = "{\"type\":\"content_block_stop\",\"index\":0}";
 
-/// The SSE bytes of raw Messages events, one data event each.
 fn messagesStream(comptime events: []const []const u8) []const u8 {
     return comptime blk: {
         var stream: []const u8 = "";
@@ -2069,19 +2041,16 @@ test "MSG-6 ping and an unknown event type add nothing, and a block delta withou
 test "MSG-7 an order violation, an unknown block and a citation each keep their reason, inside a block or not" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // An out-of-order block index inside an open block discards the block and names its reason.
     try std.testing.expectError(error.InvalidProviderIndex, validateTestingWire(&tmp, messages_codec, messagesStream(&.{
         messages_start,
         messages_text_start,
         "{\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}",
         messages_text_stop,
     }), 64 * 1024, .assistant_response));
-    // An unknown block type between blocks is a standalone failure.
     try std.testing.expectError(error.UnsupportedContentBlock, validateTestingWire(&tmp, messages_codec, messagesStream(&.{
         messages_start,
         "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"s\",\"name\":\"web_search\"}}",
     }), 64 * 1024, .assistant_response));
-    // A citations delta inside a text block is an unsupported annotation, and it keeps that reason.
     try std.testing.expectError(error.UnsupportedAnnotation, validateTestingWire(&tmp, messages_codec, messagesStream(&.{
         messages_start,
         messages_text_start,
@@ -2136,7 +2105,6 @@ test "anthropic-messages/1 overloaded_error is a temporary provider failure" {
 test "anthropic-messages/1 an error inside an open block is classified as between blocks, and its data moves whole" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // Single-line and multi-line data: the multi-line error is staged, then moved to the event's start.
     const open_block = comptime messagesData(messages_start) ++ messagesData(messages_text_start) ++ messagesData("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}");
     const single = comptime open_block ++ messagesData("{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}");
     try std.testing.expectError(error.TemporaryProviderFailure, validateTestingWire(&tmp, messages_codec, single, 64 * 1024, .assistant_response));
@@ -2144,7 +2112,6 @@ test "anthropic-messages/1 an error inside an open block is classified as betwee
     const multi = comptime open_block ++ "data: {\"type\":\"error\",\n" ++ "data: \"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n";
     try std.testing.expectError(error.TemporaryProviderFailure, validateTestingWire(&tmp, messages_codec, multi, 64 * 1024, .assistant_response));
     try expectReport("overloaded_error: Overloaded", &testingProviderFailure().report);
-    // A multi-line order violation inside the block drops the staged data with the block, and keeps its reason.
     const staged_violation = comptime open_block ++ "data: {\"type\":\"content_block_delta\",\"index\":1,\n" ++ "data: \"delta\":{\"type\":\"text_delta\",\"text\":\"x\"}}\n\n";
     try std.testing.expectError(error.InvalidProviderIndex, validateTestingWire(&tmp, messages_codec, staged_violation, 64 * 1024, .assistant_response));
 }
@@ -2156,7 +2123,6 @@ test "a stream that ends or fails inside an open event names its outcome on each
     const completed = "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"response\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n";
     const added = "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m\",\"role\":\"assistant\",\"content\":[]}}\n\n";
     const error_event = "data: {\"type\":\"error\",\"code\":null,\"message\":\"Something failed.\"}\n\n";
-    // Responses never holds an event open: its open state is an output item not yet done.
     const cases = [_]struct { name: []const u8, codec: protocol.Codec, stream: []const u8, outcome: ?anyerror }{
         .{ .name = "responses ends cleanly", .codec = pinned, .stream = done ++ completed, .outcome = null },
         .{ .name = "responses ends with a raw partial line", .codec = pinned, .stream = done ++ completed[0 .. completed.len - 3], .outcome = error.IncompleteSseEvent },

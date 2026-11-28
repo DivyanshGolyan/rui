@@ -13,8 +13,6 @@ pub const database_suffix = store_path.database_suffix;
 pub const scratch_suffix = "/scratch";
 pub const max_database_path_bytes = store_path.max_database_path_bytes;
 pub const max_scratch_path_bytes = protocol.max_store_bytes + scratch_suffix.len;
-/// A derived interface directory: a child of the runtime directory named for
-/// the canonical Host directory (`interfaceFor`).
 pub const max_interface_directory_bytes = runtime_directory.max_runtime_directory_bytes + "/".len + 32;
 pub const max_socket_path_bytes = max_interface_directory_bytes + "/".len + hs.socket_name.len;
 pub const max_launch_socket_path_bytes = @import("host_settings.zig").max_launch_socket_path_bytes;
@@ -34,8 +32,6 @@ pub const Paths = struct {
     }
 
     pub noinline fn retainReachableDirectory(self: *Paths, io: std.Io, dir: []const u8) void {
-        // A foreground unsaved placement need not be reachable through DIR.
-        // Keep its legacy route rather than inventing a discoverable selector.
         const saved = resolveClientPaths(io, dir) catch return;
         if (self.kind != saved.kind or !std.mem.eql(u8, self.socket.slice(), saved.socket.slice())) return;
         if (self.kind == .sqlite and !self.store_identity.eql(saved.store_identity.slice())) return;
@@ -60,8 +56,6 @@ pub const StoreLease = struct {
     io: std.Io,
     paths: Paths,
     store_dir: std.Io.Dir,
-    /// `host.lock` on SQLite. A MySQL Store has none: GET_LOCK and the
-    /// `store_owner` fence own it, and `host_endpoint` reserves its directory.
     lock_file: ?std.Io.File,
 
     pub const Observation = union(enum) { owned: Paths, unowned, access_failure };
@@ -72,8 +66,6 @@ pub const StoreLease = struct {
             error.FileNotFound => .unowned,
             else => .access_failure,
         };
-        // A MySQL Store is owned by the Host that holds its interface directory;
-        // host_endpoint owns that lock, so observation asks it rather than reading the lock.
         if (paths.kind == .mysql) return switch (host_endpoint.occupancy(io, paths.runtimeHint().?)) {
             .held => .{ .owned = paths },
             .free, .absent => .unowned,
@@ -85,8 +77,6 @@ pub const StoreLease = struct {
         };
         defer store_dir.close(io);
         validatePrivateDirectory(store_dir, io) catch return .access_failure;
-        // A hostile FIFO must not wait for a writer; never follow or create
-        // a replacement lock node during observation.
         const fd = std.posix.openat(store_dir.handle, "host.lock", .{
             .ACCMODE = .RDONLY,
             .NONBLOCK = true,
@@ -136,8 +126,6 @@ pub const StoreLease = struct {
         };
     }
 
-    /// Opens a MySQL Host's runtime directory, which its claimed endpoint
-    /// already reserves (`host_endpoint.claim`).
     pub noinline fn acquireMysql(self: *StoreLease, io: std.Io, runtime_path: []const u8, socket_path: []const u8) !void {
         self.acquireMysqlDirectory(io, runtime_path, socket_path) catch return error.RuntimeDirectoryUnusable;
     }
@@ -170,9 +158,6 @@ pub const StoreLease = struct {
         };
     }
 
-    /// Writes the Host's stop record. An empty record is a plain stop, as
-    /// every earlier Host wrote; a draining pause writes its state, then its
-    /// outcome (`host_drain.Record`).
     pub fn recordStop(self: *StoreLease, text: []const u8) !void {
         const record = try self.store_dir.createFile(self.io, stop_record_name, .{ .permissions = .fromMode(0o600), .truncate = true });
         defer record.close(self.io);
@@ -186,8 +171,6 @@ pub const StoreLease = struct {
         return if (asked) .asked else .unasked;
     }
 
-    /// What the last Host's stop record says; read after the lease is free.
-    /// The one reader of the record: a record that is not a plain file is unreadable.
     pub fn stopRecord(io: std.Io, supplied_path: []const u8) @import("host_drain.zig").Record {
         const selected = resolveClientSelection(supplied_path);
         const paths = selected.paths(io) catch return .unreadable;
@@ -219,13 +202,9 @@ pub const ClientSelection = union(enum) {
         switch (self) {
             .mysql => |value| return mysqlClientPaths(io, value.store_identity, value.runtime),
             .directory => |path| {
-                // Preserve the directory's admission before reading its saved placement.
                 var canonical: [protocol.max_store_bytes]u8 = undefined;
                 const host = try existingStoreDestination(io, path, &canonical);
                 return savedPlacement(io, host) catch |err| switch (err) {
-                    // A ready default Host remains attachable if its saved
-                    // startup document was edited to an invalid value. Only a
-                    // new start admits that document; never guess moved paths.
                     error.SettingsInvalid => return pathsForCanonicalStore(host),
                     else => return err,
                 };
@@ -257,15 +236,11 @@ pub fn mysqlRuntimeDirectory(store: []const u8) ?[]const u8 {
     };
 }
 
-/// A routing hint, not Store authority: the Host checks `store` on every call.
 pub noinline fn mysqlClientPaths(io: std.Io, store: []const u8, runtime: []const u8) !Paths {
     if (!validStoreId(store) or !std.fs.path.isAbsolute(runtime)) return error.InvalidStorePath;
     return privateInterfacePaths(io, .mysql, store, runtime, .refuse);
 }
 
-/// Every explicit-interface lookup admits an existing directory before any
-/// connection. Saved placement may name a directory the starter has yet to
-/// create; the legacy opaque-id lookup still requires an existing runtime.
 const MissingInterface = enum { allow, refuse };
 
 fn validateInterfaceDirectory(io: std.Io, runtime: []const u8, missing: MissingInterface) !void {
@@ -309,8 +284,6 @@ pub fn anchorPlacement(io: std.Io, settings: *hs.Settings, dir: []const u8, fail
     }
 }
 
-/// Read saved placement without a login or a running Host. A MySQL result has
-/// no identity yet; the client learns it through the existing host-info door.
 pub noinline fn savedPlacement(io: std.Io, dir: []const u8) !Paths {
     var wiping: @import("secret_value.zig").WipingAllocator = .{ .backing = std.heap.c_allocator };
     var arena: std.heap.ArenaAllocator = .init(wiping.allocator());
@@ -346,10 +319,6 @@ pub noinline fn sqliteClientPaths(io: std.Io, supplied_path: []const u8) !Paths 
     return pathsFromOpenStore(store_dir, io);
 }
 
-/// Read-only destination check before authentication repair. Existing Stores
-/// retain their private-directory checks; absent explicit/HOME destinations
-/// must fit after canonicalizing their nearest existing parent. Serving still
-/// checks the actual created directory and acquires its lease against races.
 pub fn validateStoreDestination(io: std.Io, supplied_path: []const u8) !void {
     var buffer: [protocol.max_store_bytes]u8 = undefined;
     _ = try canonicalStoreDestination(io, supplied_path, &buffer);
@@ -440,7 +409,6 @@ fn pathsFromOpenStore(store_dir: std.Io.Dir, io: std.Io) !Paths {
     return pathsForCanonicalStore(canonical_buffer[0..canonical_length]);
 }
 
-// Construction scratch does not belong to a caller retaining other Paths.
 noinline fn pathsForCanonicalStore(canonical: []const u8) !Paths {
     try validateCanonicalPath(canonical);
     var paths: Paths = .{};
@@ -462,9 +430,6 @@ fn validateCanonicalPath(canonical: []const u8) !void {
     if (!std.unicode.utf8ValidateSlice(canonical)) return error.InvalidStorePath;
 }
 
-/// The interface directory Rui derives for a canonical Host directory, the
-/// same for SQLite and MySQL: `<runtime>/<first 16 SHA-256 bytes in hex>`.
-/// `host_endpoint` owns what lives in it.
 pub fn interfaceFor(canonical: []const u8, buffer: []u8) ![]const u8 {
     var digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(canonical, &digest, .{});
@@ -474,7 +439,6 @@ pub fn interfaceFor(canonical: []const u8, buffer: []u8) ![]const u8 {
     return std.fmt.bufPrint(buffer, "{s}/{s}", .{ runtime, hash_text });
 }
 
-/// Read-only address used by releases before per-Host interface directories.
 pub fn legacySocketForCanonical(canonical: []const u8, buffer: []u8) ![]const u8 {
     var interface: [max_interface_directory_bytes]u8 = undefined;
     return std.fmt.bufPrint(buffer, "{s}.sock", .{try interfaceFor(canonical, &interface)});

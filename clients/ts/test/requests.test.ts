@@ -396,7 +396,6 @@ test("create parent is a create-only relation in the shared wire spec", async ()
 
 
 test("Action reads preserve identity and byte cursor without mutation", async () => {
-	// ARD-4
 	const action = "9007199254740993";
 	for (const [offset, after, more] of [["0", "0", false], ["16383", "9007199254740995", true]] as const) {
 		const values = { items: [{ ordinal: "9007199254740996", key: "k", text: "雪" }], next: "9007199254740996", more };

@@ -1,8 +1,5 @@
 const std = @import("std");
 
-/// The Chat panel rows that take focus, valued by their row index in the panel.
-/// Folder (3) and Context (6) are read-only; `account` appears only while the
-/// chat has another account to move to.
 pub const Focus = enum(usize) { effort = 0, permissions = 1, tools = 2, model = 4, account = 5, rename = 7, archive = 8, copy = 9 };
 pub const Move = enum { up, down, left, right };
 pub const Layout = enum { horizontal, stacked };
@@ -90,6 +87,5 @@ test "Chat info focus passes through the Account row only while it is shown" {
     for (with_account, stacked) |focus, row| {
         for (std.enums.values(Move), row) |move, want| try std.testing.expectEqual(want, step(.stacked, true, focus, move));
     }
-    // A selection left on a hidden Account row falls back to the Model row.
     for (std.enums.values(Move)) |move| try std.testing.expectEqual(Focus.model, step(.horizontal, false, .account, move));
 }

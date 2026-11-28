@@ -31,8 +31,6 @@ RUI = "src/cli.zig"
 HOST = "src/server.zig"
 CALLER = "src/client.zig"
 FUNCTIONAL_CORES = "src/logic_tests.zig"
-# Host modules the server.zig import closure does not reach (wired by cli.zig, or dependency packages).
-# graph.host = closure(server.zig + these).
 HOST_MODULES = ('HostDiagnostics', 'TerminalText', 'TestObservation', 'bash', 'bounded', 'call_classification', 'change_ring',
                 'codex_auth', 'codex_credential_policy', 'codex_credentials', 'codex_token_wire', 'execution',
                 'execution_turn', 'failed_responses', 'history_memo', 'message_agent_arguments', 'model_adapter',
@@ -41,8 +39,6 @@ HOST_MODULES = ('HostDiagnostics', 'TerminalText', 'TestObservation', 'bash', 'b
                 'server', 'server_execution', 'server_host', 'cli_grammar', 'session_work', 'signal_stack',
                 'stderr', 'store', 'transport_policy', 'h2', 'Connection', 'Engine', 'Resolver',
                 'Stream', 'proxy', 'tls', 'job', 'tls_client')
-# build/link_table.json: the dependency packages each build target links, walked from the build graph
-# (build/link_table.zig). A changed build.zig.zon package selects the targets it links.
 LINK_TABLE = "build/link_table.json"
 DEPENDENCY_MANIFEST = "build.zig.zon"
 
@@ -220,7 +216,6 @@ class Graph:
                             | set(SOURCE_READ.findall(strings))
                             | {"src/" + joined for joined in SOURCE_JOIN.findall(source)})
                 self.python[name] = imported & names - {name}
-                # An import of a deleted helper has no edge; kept apart so a stale importer still selects its fixtures.
                 for module in imported - names:
                     if module.startswith(I) and module.endswith(".py"):
                         self.missing.setdefault(module, set()).add(name)
@@ -326,7 +321,6 @@ def source_strings(source):
 
 
 def fixture_literals_of(graph, read):
-    """Each fixture's assertion text, read through `read(name)` for the scripts the graph reaches."""
     return {target: {text for script in graph.scripts(scripts)
                      if Path(script).suffix in {".py", ".sh"} and read(script) is not None
                      for literal in script_literals(read(script), Path(script).suffix)
@@ -375,7 +369,6 @@ INSTALLER_PATHS = ("tests/integration/installer_integration.py", "tests/ci/fake_
 
 UPGRADE_CHECK_PATHS = (UPGRADE, "src/Installation.zig", "src/installation_path.zig", "src/release_candidate.zig",
                        "src/HostLifecycle.zig", "src/host_activation.zig", "src/host_identity.*", "src/host_launch.c",
-                       # Where a running Host listens and how a census finds it: an upgrade crosses both (#2120, #1878).
                        "src/host_endpoint.zig", "src/host_restart_all.zig",
                        "src/store/migration_*", "install.sh", "release/*", "build.zig", "build.zig.zon",
                        "tests/integration/previous_release_upgrade.py", ".github/workflows/previous-release-upgrade.yml")
@@ -444,8 +437,6 @@ CONTENT_RULES = {
 
 RENDERER_HARNESSES = ("tests/integration/input_equivalence.py",)
 
-# What the build itself reads beyond the import graph: the build scripts, dependency pins and
-# fetch, the compiler and cache setup, and the CI producer that writes the zig command.
 BOOTSTRAP_INPUTS = ("build.zig", "build.zig.zon", "install.sh", "src/fetch_dependencies.sh", "src/build_*",
                     "src/*.patch", "src/fetch_screen_dependencies.sh", "tests/integration/requirements.txt",
                     ".agents/setup", ".github/actions/setup/action.yml", "screen-emulator/*",
@@ -616,7 +607,6 @@ BUILD_MODULES = {
 RULES += tuple(((module,), targets, tuple(target for target in targets if target not in LINUX_ONLY),
                 "Build module: the targets it defines or builds for")
                for module, targets in BUILD_MODULES.items() if targets != BUILD_HUB)
-# The generated unit test runner and the shard launcher run every sharded unit root.
 UNIT_HARNESS = ("tests/ci/unit_test_runner.py", "tests/ci/store_shards.py", "tests/ci/unit_test_metadata.py",
                 "tests/ci/unit_test_names.py")
 RULES += ((UNIT_HARNESS, ("test-native", "test-store"), ("test-native", "test-store"),
@@ -626,12 +616,9 @@ RULES += ((("tests/ci/vaxis_test_owners.json", "tests/ci/verify_vaxis_test_owner
            "Pinned Vaxis invariant owners: verify the external source and reader tests"),)
 
 
-# The module lint reads every production src/ file (from src/cli.zig) and its allow file; build/deep_modules.zig
-# wires both of its steps, so an edit to it runs the tool's own tests as well.
 DEEP_MODULES = ("src/*", "build.zig", "build.zig.zon", "build/deep_modules.zig", "tests/ci/deep_modules/*",
                 "tests/ci/deep_modules.allow")
 DEEP_MODULES_TEST = ("build/deep_modules.zig", "tests/ci/deep_modules/*")
-# The growth ratchet (tests/ci/deep_modules_allowance.py) reads the allow file against trusted main; its own tests run with it.
 DEEP_MODULES_ALLOWANCE_INPUTS = ("tests/ci/deep_modules.allow", "tests/ci/deep_modules_allowance.py",
                                  "tests/ci/test_deep_modules_allowance.py")
 
@@ -658,16 +645,8 @@ CLIENT_LOCALITY_INPUTS = ("src/*.zig", "clients/ts/src/*", "tests/ci/client_loca
                           "tests/ci/select_tests.py", "tests/ci/import_architecture.py")
 
 
-# The CI-code inputs every module declared with the table reads: a change to CI code or to a workflow reruns it.
 CI_CODE_INPUTS = ("tests/ci/*", ".github/*")
 
-# Each module's inputs. Rule: a module is declared only if every repo file it reads is named by a path literal or
-# glob in its own test file. A module that reads through a helper (a tests/ci or tests/integration module that
-# scans the tree, git over the tree, a fixture the module or the script it runs imports, or the build graph) is
-# not declared, so it always runs. test_store_engine_boundary and test_promotion meet the rule: their reads are
-# src/store and their own tests/ci helpers, which CI_CODE_INPUTS covers. test_docs_only is not declared: its path
-# literals are fixture names in temporary repositories, which the literal guard in test_selection.py would require
-# to be repo inputs.
 POLICY_SELF_CHECKS = (
     ("test_selection.FullCheckPartitionTest",
      ("tests/ci/*", "build.zig", "tests/integration/check.sh", "tests/integration/host_process.py",
@@ -676,11 +655,8 @@ POLICY_SELF_CHECKS = (
     ("test_release_publication", ("tests/ci/*",)),
     ("test_build_artifact", ("tests/ci/*",)),
     ("test_client_locality", CLIENT_LOCALITY_INPUTS),
-    # TLC runs only when a model, its runner or its CI wrapper changes.
     ("test_formal_models", ("tests/formal/*", "tests/ci/test_formal_models.py")),
-    # Runs only in-process fake repositories and fake steps; reads no repo file outside tests/ci.
     ("test_promotion", CI_CODE_INPUTS),
-    # Reads src/store/** only.
     ("test_store_engine_boundary", (*CI_CODE_INPUTS, "src/store*")),
 )
 
@@ -722,7 +698,6 @@ def matches(path, patterns):
 
 
 def mysql_provisioning(targets, part, platform, mysql_suites):
-    """Which live engine servers a Linux shard starts."""
     targets = set(targets)
     linux = platform == "linux"
     dialect = linux and bool(
@@ -742,11 +717,6 @@ def live_mysql_suites(targets, mysql_suites):
 
 
 def covers(target, targets) -> bool:
-    """Whether a selected target executes target's checks.
-
-    check-full deliberately excludes rsql-table, and promotion no longer adds it: the scheduled
-    statement-table workflow regenerates the table instead.
-    """
     broader = {"test": {"test-native", "test-store"},
                "check": CHECK_COVERS | {"rsql-table", "deep-modules"},
                "check-full": CHECK_COVERS | {"check"}, **FIXTURE_COVERS}
@@ -754,7 +724,6 @@ def covers(target, targets) -> bool:
 
 
 def normalize(targets: set) -> set:
-    """Return a fresh selection with checks covered by broader targets removed."""
     checks = set(targets)
     if {"test-native", "test-store"} <= checks:
         checks.add("test")
@@ -766,54 +735,29 @@ def normalize(targets: set) -> set:
     return {target for target in checks if not covers(target, checks - {target})}
 
 
-# The PR tier runs unit roots and the fixtures whose own sources changed; everything else,
-# including every whole-suite gate and live-server suite, runs on main and in promotion.
 WHOLE_SUITE_GATES = frozenset({"check", "check-full", "test", "test-full"})
 PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-h2", "test-pg"})
 
-# A changed dependency adds PR unit roots, whole-suite targets, and the Vaxis clipboard owner tests.
-# Links to other targets (measurement, cross, typecheck, upgrade ...) are not added.
 CI_RUNNABLE = frozenset(PR_UNIT_ROOTS | CHECK_COVERS | {covered for cases in FIXTURE_COVERS.values() for covered in cases}
                         | set(FIXTURE_COVERS) | {"test-vaxis-clipboard"})
-# Store unit tests run on a PR only for a change to the Store itself or to the unit harness that runs it.
 STORE_PATHS = ("src/store.zig", "src/store/*", *UNIT_HARNESS)
 
 
-# Targets the PR tier runs only when the diff touches their own files, never through an import:
-# the live-MySQL wire client (its MySQL 8.4 runs in its own Docker container, not the job's) and the
-# Go measurement packages.
 PR_OWN_FILE_TARGETS = frozenset({"mysql-wire-integration", "measurement-check"})
-# Targets the PR tier runs whenever the selector picks them. deep-modules (DEEP_MODULES) and its tool's tests
-# (DEEP_MODULES_TEST) are cheap Debug builds of the host tool and run beside the policy checks, so they are
-# selected the same way.
 PR_SELECTED_TARGETS = frozenset({"deep-modules", "deep-modules-test", "test-vaxis-clipboard"})
-# Promotion's own targets: the PR tier never runs these whatever the diff touches. ci_plan.py adds
-# them to every promotion, and the issue filer names a red's target as promotion-only with them.
 PROMOTION_CORE_TARGETS = frozenset({"check-full", "test-logic", "admission-debug-integration"})
 PROMOTION_EXTRA_TARGETS = frozenset({"deep-modules", "mysql-wire-integration"})
-# The targets the PR tier never runs, whatever the diff touches: the escape classifier's promotion-only set.
-# Own-file and selected targets are checked first in the classifier, so this is what remains of the extras.
 PR_NEVER_TARGETS = PROMOTION_EXTRA_TARGETS - PR_OWN_FILE_TARGETS - PR_SELECTED_TARGETS
 
 
 def touches_own_files(target, paths):
-    """Whether the diff touches the target's own script, executable, declared owner, unit root or extra input (own_patterns)."""
     return any(matches(path, own_patterns(target)) for path in paths)
 
 
-# The PR tier's cap on helper fan-out, over every changed shared helper together: when the fixtures that import
-# any of them reach this many, the PR adds none of their importers. A broad helper's importers would need one broad
-# execution target that runs them all in one job, which does not exist (docs/verification/gates.md#two-tiers).
 BROAD_HELPER_IMPORTERS = 30
 
 
 def shared_helper_importers(paths, graph):
-    """The fixtures that import the changed shared Python helpers, directly or transitively (CI-89).
-
-    A deleted helper keeps the fixtures that still import it (graph.missing). The union over all changed helpers
-    decides: at BROAD_HELPER_IMPORTERS or more, none is added. The import graph names every importer, so no second
-    list is kept here.
-    """
     helpers = []
     for path in paths:
         if path.startswith(I) and path.endswith(".py"):
@@ -824,29 +768,13 @@ def shared_helper_importers(paths, graph):
     union = set().union(*helpers)
     if not union or len(union) >= BROAD_HELPER_IMPORTERS:
         return set()
-    # An import never selects a PR_OWN_FILE_TARGETS target: those run on the PR only for their own files.
     return union - PR_OWN_FILE_TARGETS
 
 
 def fast_tier(targets, paths, bootstrap_only=False, linked=frozenset(), unclassified=False, importers=frozenset()):
-    """The PR tier of a raw (unnormalized) selection.
-
-    It keeps the unit roots the diff reaches (a whole-suite gate becomes
-    `test-native` and `test-logic`, or only `test-logic` when bootstrap inputs
-    alone selected it; `test-store` only for Store paths and UNIT_HARNESS) and the targets whose
-    own files the diff touches (fixtures, PR_OWN_FILE_TARGETS), and PR_SELECTED_TARGETS
-    whenever the selection has them. `importers` are
-    the fixtures that import a changed shared helper (`shared_helper_importers`);
-    they run on the PR too. A fixture the diff reaches only through a broad
-    helper's import runs on main and in promotion, never on the PR.
-    `linked` are the unit roots a changed dependency links, kept whatever the
-    paths are. An unclassified path selects every PR unit root.
-    """
     targets = set(targets)
     fast = targets & PR_UNIT_ROOTS
     if targets & WHOLE_SUITE_GATES:
-        # A bootstrap-only change still compiles and runs one Store-free root through the
-        # changed setup and producer; the other Store-reaching binaries run on main.
         fast |= {"test-logic"} if bootstrap_only else {"test-native", "test-logic"}
     if not any(matches(path, STORE_PATHS) for path in paths):
         fast.discard("test-store")
@@ -868,7 +796,6 @@ ZON_FIELD = re.compile(r'\.(\w+)\s*=\s*("(?:[^"\\]|\\.)*"|\w+)')
 
 
 def dependency_entries(text):
-    """build.zig.zon's dependency entries by name, each as its fields; None when the manifest cannot be read."""
     if text is None:
         return None
     start = text.find(".dependencies")
@@ -895,14 +822,12 @@ def dependency_entries(text):
         if name in entries or not fields:
             return None
         entries[name] = fields
-    # Every entry is one brace-free block inside the dependencies block; any other shape is unreadable.
     if block.count(".{") != len(entries):
         return None
     return entries
 
 
 def changed_dependencies(before, after):
-    """Names of build.zig.zon dependencies whose entries (url, hash and the rest) differ; None when unreadable."""
     old, new = dependency_entries(before), dependency_entries(after)
     if old is None or new is None:
         return None
@@ -910,7 +835,6 @@ def changed_dependencies(before, after):
 
 
 def package_targets(packages, graph, available):
-    """The build targets that link each package, or None when some package links no target (an unknown package)."""
     targets = set()
     for package in packages:
         linked = {target for target, names in graph.links.items() if package in names}
@@ -921,30 +845,21 @@ def package_targets(packages, graph, available):
 
 
 def documentation(path):
-    """Documentation and research: references and whitespace, never runtime acceptance."""
     return path.endswith(".md") or path.startswith(("docs/", "research/"))
 
 
-# Agent and repository tooling: hooks, settings, skills and their scripts, and the ignore and attribute files.
-# No unit root or fixture runs them; the policy self-checks that read them keep their own selection
-# (POLICY_SELF_CHECKS, and the verify-rui map test, which is never skipped).
 TOOLING_PATHS = (".agents/*", ".claude/*", ".gitignore", ".gitattributes")
 
 
 def tooling(path):
-    # .agents/setup is a bootstrap input the build reads, so it keeps the bootstrap selection.
     return matches(path, TOOLING_PATHS) and not matches(path, BOOTSTRAP_INPUTS)
 
 
 def ci_policy(path):
-    """CI code and workflows: the policy job runs their checks, and no unit root or fixture is reached through them."""
     return (path.startswith((".github/", "tests/ci/", "tests/formal/")) and path != ".github/actions/setup/action.yml"
             or path == "tests/integration/previous_release_upgrade.py")
 
 
-# Integration scripts that no fixture owns and no name in the tree reaches. They are diagnostics a document or
-# a helper runs by hand; a change to one keeps the check selection it has always had. test_selection checks
-# that each still exists and that the graph reaches none of them.
 DIAGNOSTIC_INTEGRATIONS = (
     "tests/integration/background_action_integration.py", "tests/integration/codex_live.py",
     "tests/integration/host_serve_dialect.py", "tests/integration/message_observation_resources.py",
@@ -953,7 +868,6 @@ DIAGNOSTIC_INTEGRATIONS = (
 )
 
 
-# The qualification tree whose Go packages measurement-check runs, and the files in it that make a package.
 QUALIFICATION_ROOT = "tests/qualification/"
 QUALIFICATION_GO = (".go", "go.mod", "go.sum")
 
@@ -962,7 +876,6 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
     graph = graph or tree_graph()
     changed = list(paths)
     build_paths = [BUILD_HUB if BUILD_MODULES.get(path) == BUILD_HUB else path for path in paths]
-    # A core imported by the build still needs its own boundary tests.
     paths = list(dict.fromkeys([*build_paths, *(path for path in paths if path in graph.cores)]))
     contents = contents or {}
     rows = fixture_rows(*contents[FIXTURE_TABLE]) if FIXTURE_TABLE in paths and FIXTURE_TABLE in contents else None
@@ -1043,7 +956,6 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
             reasons.add("Maintained integration target named after its file")
             matched = True
         if not matched:
-            # Fail safe: a path no owner classifies may hide a dependency of any suite, so it selects the full PR set.
             unclassified = True
             targets.add("check")
             native_targets.add("check")
@@ -1077,7 +989,6 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
         packages = changed_dependencies(*contents[DEPENDENCY_MANIFEST]) if DEPENDENCY_MANIFEST in contents else None
         linked = package_targets(packages, graph, available) if packages is not None else None
         if linked is not None:
-            # A bump adds the targets CI runs on a PR or in the check gates, never every linking target.
             linked &= CI_RUNNABLE
         if linked is None:
             unclassified = True
@@ -1103,7 +1014,6 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
                    if targets else set())
         native_targets = set()
     whole_suite_gates = sorted(targets & WHOLE_SUITE_GATES)
-    # A build module that build.zig imports (BUILD_MODULES' hub) is build input like build.zig.
     bootstrap = [path for path in changed
                  if matches(BUILD_HUB if BUILD_MODULES.get(path) == BUILD_HUB else path, BOOTSTRAP_INPUTS)]
     product = [path for path in changed if path not in bootstrap]
@@ -1111,9 +1021,6 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
         product and select(product, phase, available, graph, contents, fixture_literals)["whole_suite_gates"])
     fast_targets = fast_tier(targets, paths, bootstrap_only, linked or set(), unclassified,
                              shared_helper_importers(paths, graph))
-    # A Store migration step or migration input runs the live MySQL migration check on the PR (ci_plan's
-    # pr_mysql_migration), which lives in test-store. So does Zig code with a MySQL leg: the PR is otherwise
-    # SQLite-only, and #2179 (history.zig) first met MySQL in Promote.
     mysql_legs = mysql_leg_tests(changed, contents)
     mysql_migration = touches_mysql_migration(changed, contents) or bool(mysql_legs)
     if mysql_migration:
@@ -1173,13 +1080,9 @@ def revision_text(commit, path):
     return shown.stdout if shown.returncode == 0 else None
 
 
-# What marks Zig code as running a MySQL leg: a call of the engine loop (a test file or a production file's inline
-# tests, as read_transcript.zig has), or an import of the live MySQL fixture owner itself.
 MYSQL_LEG = re.compile(r"\bforEachEngine\(|@import\(\"(?:[./]*store/)?mysql_testing\.zig\"\)")
 
 
-# Always part of a PR's MySQL leg: the migration and dialect check that drives MySQL 8.4 through the wire
-# client, and one quick forEachEngine suite, so the acceptance record counts a passed conformance test.
 MYSQL_ALWAYS = ("store.mysql_dialect_check.", "store.tests.session.")
 STORE_TESTS = "src/store/tests/"
 
@@ -1189,11 +1092,6 @@ def store_module(path):
 
 
 def mysql_test_modules(paths, root=ROOT):
-    """The Store test name prefixes a PR runs on live MySQL: MYSQL_ALWAYS, each changed Store source, and each
-    Store test file that imports a changed Store source by name.
-
-    Every other Store test runs on SQLite on the PR and on MySQL in Promote (store_shards.py's split).
-    """
     changed = [path for path in paths if path.startswith("src/store/") and path.endswith(".zig")]
     names = {'/' + Path(path).name + '"' for path in changed} | {'"' + Path(path).name + '"' for path in changed}
     importers = [str(test.relative_to(root)) for test in sorted((root / STORE_TESTS).glob("*.zig"))
@@ -1202,48 +1100,33 @@ def mysql_test_modules(paths, root=ROOT):
 
 
 def mysql_leg_tests(paths, contents):
-    """The changed Zig sources whose new text runs a MySQL leg; contents maps a path to its (base, head) text."""
     return sorted(path for path in paths
                   if path.startswith("src/") and path.endswith(".zig")
                   and MYSQL_LEG.search((contents or {}).get(path, ("", ""))[1] or ""))
 
 
 def revision_contents(paths, base, head):
-    """Each path select() reads before and after the change: the source, the fixture table and the manifest."""
     return {path: (revision_text(base, path), revision_text(head, path))
             for path in paths
             if path.startswith("src/") or path in (FIXTURE_TABLE, DEPENDENCY_MANIFEST)
             or any(matches(path, patterns) for patterns, _ in CONTENT_RULES.values())}
 
 
-# How directly a selected target reaches a changed path, strongest first: the target's own source or
-# script; an import, link or path rule the selector follows; or a fallback or coverage expansion only.
 DIRECT, GRAPH, BROAD = 0, 1, 2
 EXTRA_OWN_FILES = {"deep-modules": ("tests/ci/deep_modules.allow", "tests/ci/deep_modules/*", "build/deep_modules.zig"),
                    "deep-modules-test": ("tests/ci/deep_modules/*", "build/deep_modules.zig"),
-                   # Attribution only: host-memory is in no selection rule, so only Promote's memory job runs it.
                    "host-memory": ("tests/ci/host_memory.py",),
-                   # The Go packages select() maps to measurement-check by its path rule (QUALIFICATION_GO).
                    "measurement-check": tuple(f"{QUALIFICATION_ROOT}*{suffix}" for suffix in QUALIFICATION_GO)}
-# The targets whose binaries the statement table's collect build compiles: every statement and fixture text they
-# reach is a table input. tests/ci/rsql_table.py runs these.
 STATEMENT_TABLE_TARGETS = ("test-native", "test-store", "session-list-integration")
 
 
 def own_patterns(target):
-    """The files that are a target's own sources, scripts or declared inputs, as the build and selector name them."""
     scripts, executables, owners = FIXTURES.get(target, ((), (), ()))
     own = [*scripts, *executables, *owners, *UNIT_ROOTS.get(target, ()), *EXTRA_OWN_FILES.get(target, ())]
     return tuple(own)
 
 
 def attribute(path, graph, available, contents=None, fixture_literals=None):
-    """How each target the selector reaches for one changed path reaches it: {target: DIRECT | GRAPH | BROAD}.
-
-    The selector's own mapping (select()) names the selected targets; a selected target covers each target
-    `covers()` says it runs, and the covered one takes the same tier. A target whose own source or script
-    the path is takes DIRECT whether or not the selector selected it.
-    """
     attributes = {}
 
     def record(target, tier):
@@ -1257,10 +1140,8 @@ def attribute(path, graph, available, contents=None, fixture_literals=None):
     reached = graph.targets(path) or set()
     rule_named = {target for patterns, checks, *_ in RULES if matches(path, patterns) for target in checks}
     if path in graph.host:
-        # Host graph paths reach the memory gate through the Host's closure, which no selection rule names.
         record("host-memory", GRAPH)
     if path == DEPENDENCY_MANIFEST and contents and DEPENDENCY_MANIFEST in contents:
-        # The link edges the changed packages reach, before the PR tier's CI_RUNNABLE filter drops some of them.
         packages = changed_dependencies(*contents[DEPENDENCY_MANIFEST])
         linked = package_targets(packages, graph, available) if packages is not None else None
         for target in linked or ():

@@ -180,13 +180,11 @@ test "earlier Action settlement remains authoritative after Session stop" {
     }.run);
 }
 
-// EXR-68: every runner SQL fragment derived from a tool row agrees with a pinned runner table and with Runner.of.
 test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name" {
     try store_testing.forEachEngine(struct {
         const records = @import("../../tool_record.zig");
         const Runner = records.Runner;
         const Case = struct { owner: records.Owner, name: []const u8 };
-        // Every owner against every built-in name and one unknown name, built at comptime.
         const cases = blk: {
             var names: []const []const u8 = &.{};
             for (std.enums.values(records.Tool)) |tool| names = names ++ .{@tagName(tool)};
@@ -198,7 +196,6 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
             break :blk out;
         };
 
-        // The oracle, written out by hand rather than read from the table under test.
         fn pinned(comptime entry: Case) Runner {
             return switch (entry.owner) {
                 .mcp => .mcp,
@@ -227,7 +224,6 @@ test "EXR-68 runner SQL agrees with Runner.of over every owner and built-in name
                 const name = "'" ++ entry.name ++ "'";
                 try expectSql(&storage, "(" ++ records.sql.runnerOf(owner, name) ++ ")='" ++ @tagName(expected) ++ "'", 1);
                 try expectSql(&storage, "CASE WHEN " ++ records.sql.notDefaultTest(owner, name) ++ " THEN 1 ELSE 0 END", @intFromBool(expected != records.default_runner));
-                // Uncertain-action recovery keeps exactly the attempts whose runner is not app (`uncertain_actions`).
                 try expectSql(&storage, "CASE WHEN (" ++ records.sql.runnerOf(owner, name) ++ ")<>'" ++ @tagName(Runner.app) ++ "' THEN 1 ELSE 0 END", @intFromBool(expected != .app));
                 inline for (comptime std.enums.values(Runner)) |runner| {
                     try expectSql(&storage, "CASE WHEN " ++ records.sql.runnerTest(owner, name, runner) ++ " THEN 1 ELSE 0 END", @intFromBool(expected == runner));
@@ -694,8 +690,6 @@ test "PRW-60 a settled watch call is selected only as a watch and reads its raw 
                     .{ .item_id = "watch-item", .name = "watch_github_pr", .encoded_call_id = "watch-call", .decoded_call_id = "watch-call", .encoded_arguments = "{\\\"url\\\":\\\"https://github.com/org/repo/pull/42\\\",\\\"account\\\":\\\"octocat\\\"}", .decoded_arguments = arguments },
                 });
                 const capacity: action_domain.Capacity = .{ .free_credit = .one, .mcp_open = true };
-                // Neither another runner's selection nor the Bash lane returns the watch; the core lane offers it
-                // only as a watch, and only with a free credit, like `read_image`.
                 try std.testing.expect((try storage.nextAction(.bash, capacity)) == null);
                 try std.testing.expect((try storage.nextAction(.mcp, capacity)) == null);
                 try std.testing.expect((try storage.nextAction(.read_image, capacity)) == null);
@@ -1310,7 +1304,6 @@ test "background final input joins the next Turn boundary without changing an in
                 const text = "Final result \u{96ea}\nwith original bytes";
                 _ = try storage.settleActionAttempt(effect, .succeeded, text, .{});
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_admission m JOIN action_operation a ON a.action_id=m.source_action_id WHERE a.action_id=?1 AND m.content_id=a.resolution_content_id AND m.turn_id IS NULL", .{action}));
-                // The current request remains frozen. No final can interrupt it.
                 try std.testing.expectEqual(cutoff, try store_testing.queryU64(&storage, "SELECT input_cutoff FROM model_operation WHERE operation_id=?1", .{current.operation_id}));
                 if (timing == .running) {
                     try std.testing.expect((try storage.admitNextModelAttempt(.{})) == null);
@@ -1328,7 +1321,6 @@ test "background final input joins the next Turn boundary without changing an in
                     const sibling = (try storage.admitNextActionAttempt(.fromFree(1, true), 30_000, .{})).?.permit.binding;
                     _ = try storage.settleActionAttempt(sibling, .succeeded, "Continued", .{});
                 }
-                // Replay and a restart see the same one immutable admission.
 
                 var replay = try NativePromotion.command(session.slice(), "fresh-control-after-final", action);
                 try std.testing.expect(storage.backgroundAction(.{ .command = &replay }, .{}) == .accepted);
@@ -1953,8 +1945,6 @@ test "interrupt regression: Message promotion watches running calls and ignores 
 }
 
 test "EXR-10 an Action read projects a compound Resolution as its owned parts value without walking it" {
-    // The read does no manifest work: damage behind the manifest identity is the parts list's
-    // to certify (INS-9), so every case projects the same value and the Store stays serving.
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Damage = enum { none, missing_last, extra_part, wrong_identity, nested_value, private_part, manifest_bytes };
@@ -1976,7 +1966,6 @@ test "EXR-10 an Action read projects a compound Resolution as its owned parts va
                     try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "first", "starting")) == .accepted);
                     try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "second", "雪")) == .accepted);
                 }
-                // The final row is beyond the Cursor's first relational page.
                 var text: [17][24]u8 = undefined;
                 var parts: [17]store_testing.MessagePart = undefined;
                 for (&parts, &text, 0..) |*part, *buffer, ordinal|
@@ -2279,7 +2268,6 @@ test "APV-9 resolved Actions reject fresh publications" {
             try std.testing.expect((try storage.publishActionValue(handle, "saved", "value")) == .accepted);
             _ = try storage.settleActionAttempt(binding, .succeeded, "done", .{});
             try std.testing.expect((try storage.publishActionValue(handle, "fresh", "value")).refused == .unknown_handle);
-            // Exercise a resolved row with a still-present handle separately from normal retirement.
             try store_testing.exec(&storage, "UPDATE action_operation SET sender_handle=?1 WHERE action_id=?2", .{ handle, action_id });
             const resolved_counts = try ValueRowCounts.read(&storage);
             try std.testing.expect((try storage.publishActionValue(handle, "fresh", "resolved payload")).refused == .resolved);
@@ -2290,7 +2278,6 @@ test "APV-9 resolved Actions reject fresh publications" {
 }
 
 test "action value pages preserve delivery state" {
-    // ARD-1
     const action_read = @import("../../action_read.zig");
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

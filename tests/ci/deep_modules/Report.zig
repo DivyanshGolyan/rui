@@ -1,5 +1,3 @@
-//! Text for a reader: a diagnostic as rustc-style lines with its picture, and the summary line.
-
 const std = @import("std");
 const dg = @import("Diagnostic.zig");
 
@@ -8,12 +6,9 @@ const Diagnostic = dg.Diagnostic;
 const Step = dg.Step;
 const Tally = dg.Tally;
 
-/// The longest bar, in cells: a list's name and length then fit in 80 columns.
 const bar_width = 40;
-/// The column of the line a bar is measured against.
 const line_at = dg.held_in_mind;
 
-/// Writes `d` as `error[lint]: message`, its location, its notes and its picture.
 pub fn render(writer: *Writer, d: Diagnostic) Writer.Error!void {
     try writer.print("error[{s}]: {s}\n", .{ d.lint.name(), d.message });
     if (d.location) |at| try writer.print("  --> {s}:{d}:{d}\n", .{ at.file, at.line, at.column });
@@ -25,14 +20,12 @@ pub fn render(writer: *Writer, d: Diagnostic) Writer.Error!void {
     }
 }
 
-/// Writes the last line of a run: the new errors, the allowed ones and the stale allowances.
 pub fn summary(writer: *Writer, errors: usize, allowed: usize, stale: usize) Writer.Error!void {
     try writer.writeAll("deep-modules: ");
     try dg.counted(writer, errors, "error");
     try writer.print(" ({d} allowed, {d} stale)\n", .{ allowed, stale });
 }
 
-/// Writes one picture line, indented to sit under the notes.
 fn line(writer: *Writer, comptime fmt: []const u8, args: anytype) Writer.Error!void {
     try writer.writeAll("    ");
     try writer.print(fmt ++ "\n", args);
@@ -49,8 +42,6 @@ fn digits(number: usize) usize {
     return count;
 }
 
-/// Each member under the last, the tie to the next between them, and the last tie back to the first.
-/// The cheapest tie is heavy.
 fn drawCircle(writer: *Writer, steps: []const Step, rest: ?[]const u8) Writer.Error!void {
     const common = commonDir(steps);
     const skip = if (common.len == 0) 0 else common.len + 1;
@@ -70,7 +61,6 @@ fn drawCircle(writer: *Writer, steps: []const Step, rest: ?[]const u8) Writer.Er
     if (rest) |text| try line(writer, "{s}", .{text});
 }
 
-/// The directory all steps' files are in, cut from each site: `kinds.zig:10` for `src/kinds.zig:10`.
 fn commonDir(steps: []const Step) []const u8 {
     if (steps.len == 0) return "";
     var common = dirOf(steps[0].site.file);
@@ -82,7 +72,6 @@ fn dirOf(file: []const u8) []const u8 {
     return if (std.mem.lastIndexOfScalar(u8, file, '/')) |slash| file[0..slash] else "";
 }
 
-/// The longest prefix of two directories that ends on a `/` boundary in both.
 fn sharedDir(a: []const u8, b: []const u8) []const u8 {
     var n: usize = 0;
     while (n < a.len and n < b.len and a[n] == b[n]) n += 1;
@@ -98,8 +87,6 @@ fn siteLen(site: dg.Location, skip: usize) usize {
     return site.file.len - skip + 1 + digits(site.line);
 }
 
-/// The owner, then the field with an arm from each module that works on it, then its other facts.
-/// Arms are aligned under the field's name.
 fn drawSpread(writer: *Writer, owner: []const u8, field: []const u8, modules: []const Tally, others: []const []const u8) Writer.Error!void {
     try line(writer, "{s}", .{owner});
     var width: usize = 1;
@@ -117,7 +104,6 @@ fn drawSpread(writer: *Writer, owner: []const u8, field: []const u8, modules: []
     for (others) |other| try line(writer, "  {s}", .{other});
 }
 
-/// The functions a module shows and hides, as bars against a line at `held_in_mind`, then each list's length.
 fn drawLists(writer: *Writer, shown: usize, hidden: usize, lists: []const Tally) Writer.Error!void {
     var width: usize = @max("shows".len, "hides".len);
     for (lists) |list| width = @max(width, list.name.len);
@@ -129,7 +115,6 @@ fn drawLists(writer: *Writer, shown: usize, hidden: usize, lists: []const Tally)
     for (lists) |list| try drawBar(writer, list.name, width, list.count);
 }
 
-/// One bar: filled to the line, then past it, cut short with `⋯` at the end of the bar.
 fn drawBar(writer: *Writer, name: []const u8, width: usize, length: usize) Writer.Error!void {
     const room = bar_width - line_at;
     const inside = @min(length, line_at);

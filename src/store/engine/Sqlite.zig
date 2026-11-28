@@ -15,11 +15,8 @@ const Statement = engine.Statement;
 
 const Sqlite = @This();
 
-/// At least the widest Row cachedTyped accepts. cachedTyped checks every statement's Row against the column limit, so a
-/// wider statement fails to compile instead of failing to prepare.
 const max_result_columns = 50;
 
-/// SQLITE_LIMIT_COLUMN: the widest SQLite table or the widest statement row, whichever is wider.
 const column_limit = blk: {
     var widest: usize = max_result_columns;
     for (store_schema.tables) |table| {
@@ -109,7 +106,6 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     try sqlite.setLimit(database.?, c.SQLITE_LIMIT_WORKER_THREADS, 0);
     try sqlite.dbConfig(database.?, c.SQLITE_DBCONFIG_DEFENSIVE, 1);
     try sqlite.dbConfig(database.?, c.SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0);
-    // Plans never depend on bound values, so a cached statement stays valid across binds; sqlite.resetCached asserts it.
     try sqlite.dbConfig(database.?, c.SQLITE_DBCONFIG_ENABLE_QPSG, 1);
     try sqlite.exec(database.?, "PRAGMA locking_mode=EXCLUSIVE");
     if (existing) {
@@ -124,9 +120,6 @@ pub noinline fn open(io: std.Io, database_path: []const u8, selector: []const u8
     const cache_size = try std.fmt.bufPrintSentinel(&cache_size_buffer, "PRAGMA cache_size=-{d}", .{options.cache_kib}, 0);
     try sqlite.exec(database.?, cache_size);
     try sqlite.exec(database.?, if (options.cache_spill) "PRAGMA cache_spill=ON" else "PRAGMA cache_spill=OFF");
-    // Commits leave the WAL unsynced; Store.settle syncs it before anyone
-    // outside the execution loop can observe them. NORMAL still syncs the
-    // WAL before every checkpoint, so the database file never runs ahead.
     try sqlite.exec(database.?, "PRAGMA synchronous=NORMAL");
     if (@import("os").full_fsync) try sqlite.exec(database.?, "PRAGMA fullfsync=ON");
     const journal_mode = sqlite.diagnosticTextPragma(database.?, "PRAGMA journal_mode=WAL") orelse return error.StoreJournalModeFailed;
@@ -169,8 +162,6 @@ pub fn releaseEntry(self: *Sqlite) void {
     if (@import("builtin").is_test) self.statements.assertIdle();
 }
 
-/// Finalizes every cached statement. A test that changes a table's columns (DDL on the open
-/// connection) calls this first, so no statement prepared before the change is reused.
 pub fn forgetStatements(self: *Sqlite) void {
     self.statements.deinit();
     self.statements = .{};
@@ -300,9 +291,6 @@ pub fn openSink(self: *Sqlite, content_id: u64, length: u64) Failure!ContentSink
     return .{ .blob = blob.? };
 }
 
-/// Syncs the WAL when a commit changed the database since `synced`, the
-/// pager's data version at the last sync. One sync covers every commit before
-/// it: the WAL is append-only.
 pub fn settle(self: *Sqlite, synced: *u32) Failure!void {
     var version: u32 = 0;
     if (c.sqlite3_file_control(self.database, "main", c.SQLITE_FCNTL_DATA_VERSION, &version) != c.SQLITE_OK) return error.StatementFailed;

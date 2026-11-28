@@ -24,10 +24,7 @@ def artifacts(expires="2026-11-20T12:00:00Z", drop=(), expired=()):
 
 
 class RecordTest(unittest.TestCase):
-    """CI-68: the main-qualified record reads its newest Actions status, and its verdict and description."""
-
     def test_whole_domain(self):
-        # The record each commit's statuses hold, newest status first.
         records = {
             "green": ([GREEN], mq.Record("success", "41", "0.80.0")),
             "green without a release": ([status("success", "Qualified; no new release")], mq.Record("success", "41", "")),
@@ -62,12 +59,9 @@ class RecordTest(unittest.TestCase):
 
 
 class PromotionChoiceTest(unittest.TestCase):
-    """CI-13: Promote publishes a green record's archives of the same SHA, qualifies only main HEAD, refuses red."""
-
     def test_whole_domain(self):
         green = mq.Record("success", "41", "0.80.0")
         run = {"head_sha": A, "path": QUALIFIER}
-        # (record, run, artifacts, planned version) -> reason, or None when publishable
         reusable = {
             "live green qualification": (green, run, artifacts(), "0.80.0", None),
             "green Promote run": (green, {"head_sha": A, "path": ".github/workflows/promote.yml@refs/heads/main"},
@@ -99,7 +93,6 @@ class PromotionChoiceTest(unittest.TestCase):
             with self.subTest(reusable=case):
                 self.assertEqual(mq.reusable(record, found, held, planned, A, NOW), expected)
 
-        # The run lookup: a run GitHub no longer has is no evidence, so Promote qualifies HEAD instead.
         def found(path):
             self.assertEqual(path, "repos/o/r/actions/runs/41")
             return {"head_sha": A, "path": QUALIFIER}
@@ -117,8 +110,6 @@ class PromotionChoiceTest(unittest.TestCase):
             with self.subTest(run_of=case), self.assertRaises(subprocess.CalledProcessError):
                 mq.run_of("o/r", "41", failing(stderr))
 
-        # Main HEAD is A; commits after stable are A, B, C. (sha input, records, publishable reason)
-        # -> (chosen, reused, reason) or the refusal's text.
         published = mq.Record("success", "41", "0.80.0")
         choices = {
             "green HEAD publishes": ("", {A: "success"}, None, (A, published, None)),
@@ -149,7 +140,6 @@ class PromotionChoiceTest(unittest.TestCase):
         with self.subTest(choose="stable holds HEAD"):
             self.assertEqual(mq.choose(A, "", [], lambda commit: None, lambda own, commit: None),
                              (A, None, "stable already holds it"))
-        # A scheduled run never refuses: a red HEAD promotes nothing, and an unrecorded or green HEAD proceeds.
         scheduled = {
             "red HEAD skips": ({A: "failure"}, None, (None, mq.Record("failure", "41", "0.80.0"),
                                                        f"{A} failed qualification in run 41; "
@@ -164,8 +154,6 @@ class PromotionChoiceTest(unittest.TestCase):
                 self.assertEqual(mq.choose(A, "", [A, B, C], record, lambda own, commit: reason, scheduled=True),
                                  expected)
 
-        # CI-13: a scheduled red HEAD publishes nothing and its outputs name the red record's run (red_run), so
-        # Promote's batch fails; a red record with no run cannot be named, so choose refuses it.
         red = mq.Record("failure", "41", "0.80.0")
         skip_outputs = {"head": "", "base": "S", "size": "0", "reuse": "false", "run": "", "version": "",
                         "red_run": "41"}
@@ -175,7 +163,6 @@ class PromotionChoiceTest(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "names no run"):
                 mq.choose(A, "", [A], lambda commit: mq.Record("failure", None, ""), lambda own, commit: None,
                           scheduled=True)
-        # A head that is not red emits no red_run: the outputs below carry none, and so does an up-to-date head.
         with self.subTest(outputs="up to date"):
             self.assertEqual(mq.promoted("S", A, 0, None),
                              {"head": A, "base": "S", "size": "0", "reuse": "false", "run": "", "version": ""})

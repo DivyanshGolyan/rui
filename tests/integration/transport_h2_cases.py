@@ -548,7 +548,6 @@ def refused_stream(root, endpoint, phase):
 
 
 def flow_while_execution_held(root, endpoint):
-    # PAU-17
     store = root / "flow-store"
     gate = PauseGate("model.result_ready", occurrence=1)
     host = dispatch.start_host(

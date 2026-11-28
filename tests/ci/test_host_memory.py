@@ -12,15 +12,12 @@ from host_memory import (COMPARABLE, FIXTURE_DESCRIPTORS, MIN_RAMP_RUNS, PER_AGE
                          Ramp, Readings, SCENARIOS, raise_descriptor_limit, ramp_runs, summary, verdict)
 
 MACHINE = {"image": "ubuntu24 20261101.1", "cpu": "Example CPU @ 2.10GHz", "kernel": "6.8.0", "glibc": "glibc 2.39"}
-BUDGET_KIB = (RAMP_TO - RAMP_FROM) * PER_AGENT_BUDGET // 1024   # 3600 KiB of slope is exactly the budget
+BUDGET_KIB = (RAMP_TO - RAMP_FROM) * PER_AGENT_BUDGET // 1024
 BASE = 100_000
 
-# The Host's own refusal, as start_ready_process reports it when the Host exits before ready (server.zig prints this line).
 HOST_REFUSAL = ("rui: Host cannot start: descriptor soft limit 64 is below the minimum intake requirement 4,311 "
                 "(10 ordinary clients). Rui already tried raising it.")
 
-# What a scripted ramp raises. "before" and "held" fail before the reading (held is held_exactly's own message);
-# "teardown" fails after the reading, while the Host stops.
 FAILURES = {
     "before": "the model listing never held",
     "held": "3 model requests held, expected exactly 5",
@@ -37,7 +34,6 @@ def runs(*deltas):
 
 
 def scripted_ramp(outcomes):
-    """A stand-in for host_memory.ramp. Each run takes the next outcome: "ok", or one of FAILURES."""
     remaining = iter(outcomes)
     started = []
 
@@ -65,7 +61,6 @@ def run_main(binary, environment=None):
 
 
 def raise_once(soft, hard, refuse=False):
-    """Run raise_descriptor_limit over a fake limit; return the soft limit it reports and the setrlimit calls."""
     limits = {"now": (soft, hard)}
     calls = []
 
@@ -83,7 +78,6 @@ class PerAgentVerdictTest(unittest.TestCase):
     def test_ci_90_per_agent_verdict_over_its_whole_domain(self):
         over_by_one = BUDGET_KIB + 1
         cases = (
-            # name, ramps or reason, passes, per_agent, fragment of the gate sentence
             ("median well within budget", runs(3000, 3000, 3000, 3000, 3000), True, 3000 * 1024 // 900, "median of 5"),
             ("median exactly at budget", runs(*[BUDGET_KIB] * 5), True, PER_AGENT_BUDGET, "within"),
             ("median 1 KiB of slope over budget", runs(*[over_by_one] * 5), False, 4097, "4,096-byte budget"),
@@ -114,7 +108,6 @@ class PerAgentVerdictTest(unittest.TestCase):
 
 class CleanRampTest(unittest.TestCase):
     def test_ci_91_only_a_clean_ramp_counts_toward_the_verdict(self):
-        # (name, outcome of each run, runs that count)
         outcome_cases = (
             ("every run clean", ["ok"] * RAMP_RUNS, RAMP_RUNS),
             ("failure before the reading, every run", ["before"] * RAMP_RUNS, 0),
@@ -148,7 +141,6 @@ class CleanRampTest(unittest.TestCase):
                 else:
                     self.assertTrue(verdict(result, budget=10**9).within)
 
-        # The fixture's own descriptor headroom: a shortfall is not measured and starts no Host.
         shortfall_cases = (
             (FIXTURE_DESCRIPTORS, None),
             (FIXTURE_DESCRIPTORS + 1, None),
@@ -169,7 +161,6 @@ class CleanRampTest(unittest.TestCase):
                     self.assertIn(f"{FIXTURE_DESCRIPTORS:,}", result)
                     self.assertEqual(started, [])
 
-        # The Host's own refusal to start is reported with its own reason and never counted.
         @contextlib.contextmanager
         def refused(binary, root, store):
             raise RuntimeError(f"Host exited before ready; stdout=b''; stderr_tail=b'{HOST_REFUSAL}'")
@@ -183,7 +174,6 @@ class CleanRampTest(unittest.TestCase):
         self.assertIsNone(judged.per_agent)
         self.assertIn("Host cannot start", judged.line)
 
-        # Raising the soft descriptor limit to the hard limit, and what is kept when the raise is refused.
         raise_cases = (
             ("soft below hard is raised to hard", 1024, 4096, False, 4096, [(resource.RLIMIT_NOFILE, (4096, 4096))]),
             ("a refused raise keeps the soft limit", 1024, 4096, True, 1024, [(resource.RLIMIT_NOFILE, (4096, 4096))]),

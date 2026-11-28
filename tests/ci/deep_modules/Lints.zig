@@ -1,6 +1,3 @@
-//! The deep-modules lints. Each lint is a pure function over the loaded sources, their
-//! declarations and their references; `run` gathers them.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Sources = @import("Sources.zig");
@@ -16,7 +13,6 @@ const Tangle = @import("Tangle.zig");
 const TestCode = @import("TestCode.zig");
 const Wrappers = @import("Wrappers.zig");
 
-/// Every lint's findings over `sources`, limited to `scope` when it is set, sorted by lint and then by key.
 pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items, scope: ?Sources.NodeId) Allocator.Error![]Diagnostic.Diagnostic {
     const refs = try TestCode.production(arena, sources, items, try References.collect(arena, sources, items));
     var wrappers = try Wrappers.find(arena, items, sources, refs);
@@ -31,7 +27,6 @@ pub fn run(arena: Allocator, sources: *const Sources, items: *const Items.Items,
     return sorted(arena, found.items);
 }
 
-/// A copy of `found` in the order reports and the allow file use: by lint, then by key.
 pub fn sorted(arena: Allocator, found: []const Diagnostic.Diagnostic) Allocator.Error![]Diagnostic.Diagnostic {
     const copy = try arena.dupe(Diagnostic.Diagnostic, found);
     std.mem.sort(Diagnostic.Diagnostic, copy, {}, lessThan);

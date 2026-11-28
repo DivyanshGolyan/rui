@@ -124,7 +124,6 @@ fn reportCallerError(err: anyerror) void {
 
 fn run(init: std.process.Init) !void {
     try signal_stack.attachMain();
-    // Before any thread or upgrade: every self-launch reads this pin.
     try @import("self_executable.zig").pin(init.io);
     const allocator = std.heap.c_allocator;
     const raw_args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -387,7 +386,6 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     if (parsed.get("reasoning-effort")) |text| edit.reasoning_effort = try effortEdit(text);
     if (parsed.get("permission-mode")) |text| edit.permission_mode = .{ .set = std.meta.stringToEnum(cli_value.PermissionMode, text).? };
     const changed = edit.store != .keep or edit.provider != .keep or edit.model != .keep or edit.notifications != null or edit.reasoning_effort != .keep or edit.permission_mode != .keep;
-    // The prospective Store is known before the save, so one readiness serves the save and the report.
     const local = localReadiness(init);
     const saved_before: ?preferences.Values = if (edit.store == .set) null else preferences.load(home) catch null;
     var planned_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -407,7 +405,6 @@ fn setup(init: std.process.Init, parsed: *const cli_args.Parsed, reader: SetupRe
     var fallback_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const prospective_store: ?[]const u8 = if (values.store.len != 0) values.store.slice() else preferences.defaultStore(home, &fallback_buffer) catch null;
     const available_store: ?platform.Paths = if (prospective_store) |path| platform.resolveClientPaths(init.io, path) catch null else null;
-    // F3: take the Host and account snapshots before writing any report bytes.
     const report_host: defaults_report.Host = if (available_store) |*paths| switch (client.hostStatusAt(init.io, paths, null)) {
         .ready => |current| .{ .ready = current.capabilities },
         .unavailable => .unavailable,
@@ -460,7 +457,6 @@ fn accountDetails(init: std.process.Init, shown: *codex_auth.Shown) ?defaults_re
     return result;
 }
 
-/// The provider table's names and sign-in commands, handed to the report core.
 fn signInNames() defaults_report.Names {
     var names: defaults_report.Names = .{ .shown = undefined, .login = undefined, .choices = comptime joinedProviders("|") };
     for (std.enums.values(protocol.Provider)) |provider| {
@@ -857,7 +853,6 @@ noinline fn runUpgrade(init: std.process.Init, args: []const []const u8) !void {
             recordExit(.environment);
             return error.Reported;
         },
-        // A failed check or install returns its error before this point.
         .check_failed, .install_failed, .restart_failed => unreachable,
     };
     var cleanup: upgrade.CleanupReceipts = .{};
@@ -884,7 +879,6 @@ noinline fn runUpgrade(init: std.process.Init, args: []const []const u8) !void {
     switch (upgrade_run.exit(result.facts(&checked))) {
         .done => {},
         .restart_failed => return error.HostRestartFailed,
-        // A failed check or install returns its error before publication.
         .check_failed, .not_installable, .install_failed => unreachable,
     }
 }
@@ -895,7 +889,7 @@ noinline fn upgradeDownload(err: anyerror, download: *const @import("upgrade.zig
     stderr.diagnostic("{s} {s}\n", .{ facts.says, facts.next });
     var buffer: [32768]u8 = undefined;
     var writer = std.Io.Writer.fixed(&buffer);
-    download.write(&writer) catch return; // Optional guidance, like stderr.diagnostic.
+    download.write(&writer) catch return;
     stderr.diagnosticBytes(writer.buffered());
 }
 
@@ -950,7 +944,6 @@ fn selectedStore(init: std.process.Init, explicit: ?[]const u8, buffer: []u8) ![
     };
 }
 
-/// The saved default's Store, copied into `buffer` because the loaded defaults are local.
 fn savedStore(home: []const u8, buffer: []u8) store_target.SavedStore {
     const defaults = preferences.load(home) catch |err| return .{ .failed = err };
     if (defaults.store.len == 0) return .none;
@@ -967,10 +960,6 @@ fn rememberStore(init: std.process.Init, path: []const u8, require_existing: boo
         .directory => platform.sqliteClientPaths(init.io, path),
         .mysql => selection.paths(init.io),
     }) catch |err| {
-        // Selector admission checks directories, not a running Host or its
-        // saved startup settings. Those belong to the operation that needs them.
-        // Explicit/HOME Host administration may name an absent destination.
-        // Saved and inherited Stores must still exist; never recreate them.
         if (err != error.FileNotFound or require_existing or !std.mem.eql(u8, failure_held.resource orelse "", "host")) return storeFailure(err);
     };
     return path;
@@ -1146,8 +1135,6 @@ fn writeHostStatus(io: std.Io, status: protocol_reply.HostStatus, diagnostics_di
     try output.finish();
 }
 
-/// Asks the running Host to list again, then waits for each asked list to land.
-/// Prints one JSON line with each asked server's latest outcome and tool count.
 fn reloadTools(io: std.Io, gpa: std.mem.Allocator, selected: []const u8, name: ?[]const u8) !void {
     const sender: client.Requests = .{ .io = io };
     const asked = try sender.reloadTools(gpa, selected, name);
@@ -1166,14 +1153,11 @@ fn reloadTools(io: std.Io, gpa: std.mem.Allocator, selected: []const u8, name: ?
     try output.finish();
 }
 
-/// Waits until every asked list has landed, polling tools_status every 250 ms. An empty ask lands at once with no
-/// poll. A wait longer than 60 seconds reports wait_timed_out and names each server still listing.
 fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []const u8, asked: *const client.ToolsAsked, outcomes: *client.ToolsOutcomes) !void {
     const io = sender.io;
     const deadline = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + 60 * std.time.ns_per_s;
     var status: ?client.ToolsStatus = null;
     while (true) {
-        // A busy Host is still listing; ask again until the deadline, as other waits do.
         if (asked.len != 0) {
             if (sender.toolsStatus(gpa, selected)) |read| status = read else |err| switch (err) {
                 error.HostBusy => {},
@@ -1195,8 +1179,6 @@ fn awaitToolLists(sender: client.Requests, gpa: std.mem.Allocator, selected: []c
 
 const tools_notice_bytes = 64 + @import("host_settings.zig").max_mcp_servers * (@import("tool_record.zig").max_server_bytes + 24);
 
-/// The conversation's /reload-tools: asks the Host for every configured server, waits for the lists, and prints one
-/// notice line such as `Tools reloaded: docs 12, notes failed`.
 fn reloadToolsNotice(init: std.process.Init, sender: client.Requests, store: []const u8) !void {
     const asked = try sender.reloadTools(init.gpa, store, null);
     var outcomes: client.ToolsOutcomes = .{};
@@ -1251,10 +1233,8 @@ fn pauseHost(io: std.Io, selected: []const u8, explicit_instance: ?protocol.Inst
         return err;
     };
     switch (outcome) {
-        // A drain retry that finds the Host already stopping still reports its drain.
         .acknowledged => try reportPause(io, selected, paths.store_identity.slice(), &hex, product_defaults.host_shutdown_seconds * std.time.ns_per_s, drain_seconds != null),
         .draining => |until_unix_ms| {
-            // The Host stops by its deadline; then cleanup gets the usual shutdown bound.
             const now_ms: u64 = @intCast(@max(0, std.Io.Clock.real.now(io).toMilliseconds()));
             const left_ns = (until_unix_ms -| now_ms) *| std.time.ns_per_ms;
             try reportPause(io, selected, paths.store_identity.slice(), &hex, left_ns +| product_defaults.host_shutdown_seconds * std.time.ns_per_s, true);
@@ -1270,8 +1250,6 @@ fn pauseHost(io: std.Io, selected: []const u8, explicit_instance: ?protocol.Inst
     }
 }
 
-/// Waits for the paused Host to leave this Store and prints the one pause result.
-/// A draining pause also reports how its drain ended, read from the Host's stop record.
 fn reportPause(io: std.Io, selected: []const u8, store_identity: []const u8, hex: []const u8, within_ns: u64, drained: bool) !void {
     var output: JsonOutput = undefined;
     const writer = output.init(io, .stdout);
@@ -1316,7 +1294,7 @@ fn startHostForTerminal(init: std.process.Init, selected: []const u8, quiet: boo
 }
 
 fn startHostForTerminalUsing(init: std.process.Init, selected: []const u8, quiet: bool, settings_file: ?[]const u8, assignments: []const []const u8, readiness: ?*const provider_selection.Readinesses, ops: host_start.Ops) !void {
-    _ = readiness; // Credential defaults belong to the child intake owner.
+    _ = readiness;
     return startHostRequest(init, .{ .dir = selected, .settings_file = settings_file, .assignments = assignments }, quiet, ops);
 }
 
@@ -1330,20 +1308,15 @@ fn startHostRequest(init: std.process.Init, request: host_start.Spawn, quiet: bo
 const launchFailure = host_start.launchFailure;
 
 fn startHost(init: std.process.Init, selected: []const u8, assignments: []const []const u8, readiness: ?*const provider_selection.Readinesses, ops: host_start.Ops, progress: ?HostLaunchProgress, result: *HostLaunchResult) void {
-    _ = readiness; // Credential defaults belong to the child intake owner.
+    _ = readiness;
     launchHost(init, .{ .dir = selected, .assignments = assignments }, ops, progress, result);
 }
 
-/// The one launch entry for the terminal and the Overview. An ordinary start that finds an
-/// incompatible Host submits the coordinator scoped to its Store: a detached worker that
-/// reports typed events. The start then attaches, keeps the original report, or reports the
-/// Store's outcome. The Overview's stderr is ignored, because it draws the terminal itself.
 fn launchHost(init: std.process.Init, request: host_start.Spawn, ops: host_start.Ops, progress: ?HostLaunchProgress, result: *HostLaunchResult) void {
     const activation = @import("host_activation.zig");
     host_start.spawn(init, request, ops, progress, result);
     const incompatible = result.outcome == .failed and result.outcome.failed.cause.kind == .incompatible;
     if (!activation.startHandoverWanted(incompatible, request.frozen != null)) return;
-    // Without HOME no coordinator can run, so the incompatible report stands as the answer.
     const home = init.environ_map.get("HOME") orelse return;
     var batch = @import("host_coordinator.zig").restart(init, init.gpa, .{
         .home = home,
@@ -1384,15 +1357,8 @@ fn reportStartedHost(io: std.Io, ready: *const HostLaunchResult.Ready, quiet: bo
     if (!quiet) try writeHostStatus(io, .{ .ready = ready.facts }, ready.diagnostics_directory.slice());
 }
 
-/// What a running Host did not take: `--set` on a start that adopted it, or settings saved while it serves.
-/// `saved_kept` is a saved edit a restart would not apply: one that reaches
-/// `execution.activeCapacity` (restart pins it so the replacement can be told from a
-/// concurrent starter), or any edit while the Host reports no settings digest (a
-/// foreground `host serve`, which a same-build restart leaves as it is).
 const Retained = enum { assignments, saved, saved_kept };
 
-/// Which notice a `host set`/`host unset` of this settings path gets; `restartable` is
-/// whether the running Host reports a settings digest.
 fn savedRetention(path: []const u8, restartable: bool) Retained {
     return if (!restartable or host_start.restartKeeps(path)) .saved_kept else .saved;
 }
@@ -1415,19 +1381,13 @@ test "a saved edit restart would not apply gets the pause-then-start notice" {
 }
 
 fn diagnoseRetainedHost(selector: []const u8, retained: Retained) void {
-    // Each selector byte escapes to at most 4 bytes, and the notice names it twice.
     var bytes: [8 * protocol.max_store_bytes + 512]u8 = undefined;
     var notice = std.Io.Writer.fixed(&bytes);
     notice.writeByte('\n') catch return;
     writeRetainedHostNotice(&notice, selector, retained) catch return;
-    // Not `diagnostic`: its fixed buffer would drop a notice with a long Store path.
     stderr.diagnosticBytes(notice.buffered());
 }
 
-/// The one notice that a running Host keeps its settings, and the command that applies them.
-/// A saved change is applied by `rui host restart --all`, which restarts a Host whose saved
-/// settings changed even on the same build, except a key the Host's own `--set` or
-/// `--settings` gives. `saved_kept` and `--set` assignments still need pause then start.
 fn writeRetainedHostNotice(writer: *std.Io.Writer, selector: []const u8, retained: Retained) !void {
     try writer.writeAll(switch (retained) {
         .saved => return writer.writeAll("rui: saved; the running Host keeps its old settings until it restarts. Apply them with rui host restart --all (saved work resumes); a setting the Host was started with through --set or --settings stays as given.\n"),
@@ -1932,7 +1892,6 @@ fn newSession(init: std.process.Init, args: []const []const u8) !void {
     if (entry.launch) |*launch| try reportHostLaunch(init.io, launch, true, false, 0);
     const selectors: new_session_selection.Intent = .{ .store = options.store, .provider = options.provider, .model = options.model };
     const sign_in = entry.binding == null;
-    // A named launch with no binding waits for sign-in to save one, so it must open sign-in.
     std.debug.assert(!selectors.namesBinding() or entry.binding != null or sign_in);
     return openOverview(init, .{
         .store = entry.store.slice(),
@@ -2157,7 +2116,6 @@ fn prepareOverviewUsing(init: std.process.Init, options: NewSessionOptions, entr
         defer memory.deinit();
         const assignments: []const []const u8 = if (connection) |value| &.{try host_start.connectionAssignment(init, memory.allocator(), destination.path, value)} else &.{};
         startSelectedOverviewHost(init, destination.path, binding, &readiness, assignments, ops, &entry.launch.?);
-        // Keep the Host directory selector: Store identity alone loses saved placement.
         if (entry.launch.?.outcome == .ready) {
             var canonical: [protocol.max_store_bytes]u8 = undefined;
             const selection = platform.resolveClientSelection(destination.path);
@@ -2181,21 +2139,17 @@ fn activateOverviewConnectionUsing(init: std.process.Init, intent: new_session_s
     return .{ .pending = connection != null and entry.launch != null and entry.launch.?.outcome == .ready and entry.launch.?.outcome.ready.adopted, .binding = entry.binding orelse return error.HostModelUnavailable, .store = entry.store, .launch = entry.launch };
 }
 
-/// The Store's readiness as its Host reads the OpenAI key, over the local readiness of every other provider.
-/// A failed inspect, or a Store whose Host names no key source, leaves the local readiness standing.
 fn storeReadiness(init: std.process.Init, store: []const u8, local: provider_selection.Readinesses) defaults_report.Overlay {
     const info = host_start.inspectConnection(init, store) catch return overlayConnections(init, store, defaults_report.overlayStore(local, null));
     return overlayConnections(init, store, defaults_report.overlayStore(local, .{ .readiness = info.readiness, .key_source = copiedKeySource(init, info.servedKey()) }));
 }
 
-/// Adds the readiness of each key connection the Store names to the overlay's readiness, by name.
 fn overlayConnections(init: std.process.Init, store: []const u8, overlay: defaults_report.Overlay) defaults_report.Overlay {
     var result = overlay;
     host_start.inspectConnections(init, store, &result.readiness) catch {};
     return result;
 }
 
-/// The key source copied into the arena, so it outlives the inspect result; null when none or when the copy fails.
 fn copiedKeySource(init: std.process.Init, source: @FieldType(host_start.ConnectionInfo, "key_source")) ?defaults_report.KeySource {
     const key = source orelse return null;
     const arena = init.arena.allocator();
@@ -2206,7 +2160,6 @@ fn copiedKeySource(init: std.process.Init, source: @FieldType(host_start.Connect
     };
 }
 
-/// The served names an unprompted door may select: the Store's local readiness, every served name usable.
 fn selectableReadiness(init: std.process.Init, store: []const u8) provider_selection.Readinesses {
     var usable = storeReadiness(init, store, localReadiness(init)).readiness;
     for (usable.names()) |name| usable.set(name, .configured);
@@ -2229,8 +2182,6 @@ fn startSelectedOverviewHost(init: std.process.Init, store: []const u8, binding:
 fn preflightNewSession(io: std.Io, destination: []const u8, saved: bool) !void {
     holdStore(destination);
     if (saved) {
-        // Admission proves saved placement, not that a MySQL Host is already
-        // running. The starter owns the first connection and automatic start.
         _ = platform.resolveClientPaths(io, destination) catch |err| return storeFailure(err);
     } else platform.validateStoreDestination(io, destination) catch |err| return storeFailure(err);
 }
@@ -2302,8 +2253,6 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure));
 }
 
-/// Shared by serve and settings --check: intake, then the proxy precondition,
-/// then Store selection and preparation. Refusals are reported here.
 const HostAdmissionSource = union(enum) { layered: *const cli_args.Parsed, frozen: []const u8 };
 
 fn admitHost(init: std.process.Init, source: HostAdmissionSource, selected: []const u8, settings: *host_settings.Settings, failure: *start_report.Failure, admission: host_start.Admission, attempt: host_start.Attempt) !host_settings.Prepared {
@@ -2744,7 +2693,6 @@ fn captureTarget(init: std.process.Init, parsed: *const cli_args.Parsed, directo
     return .{ .generated = try requestDirectory(init, directory_buffer) };
 }
 
-/// The Overview's check that a followed Session link still names a Session; the same rule `rui session resume` applies before opening.
 fn sessionConfirm(init: std.process.Init, read: client.ReadContext, store: []const u8, session: []const u8) !void {
     return confirmSessionConfigured(init, read.requests(), store, session);
 }
@@ -3193,7 +3141,7 @@ fn liveConfigure(init: std.process.Init, requests_context: client.Requests, live
         return false;
     };
     return configure(init, requests_context, &parsed, live, false, observed) catch |err| {
-        if (err == error.InvalidModel or err == error.InvalidLabel) return false; // The pre-capture diagnostic already gives the repair.
+        if (err == error.InvalidModel or err == error.InvalidLabel) return false;
         stderr.diagnostic("rui: configure: {s}; check saved requests before retrying\n", .{@tagName(caller_error.of(err))});
         if (err == error.CanonicalStoreFailure) return err;
         return false;
@@ -3693,9 +3641,6 @@ fn inspect(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
     }
 }
 
-/// `list-parts` prints the owner's certified part list once it decodes whole;
-/// `read-part` streams one part's exact bytes, checked against that list.
-/// Either writes nothing to stdout when it fails.
 fn readPublicParts(init: std.process.Init, parsed: *const cli_args.Parsed, kind: protocol.content_value.Owner.Kind, read_part: bool) !void {
     const io = init.io;
     const session = parsed.get("session").?;
@@ -3729,7 +3674,6 @@ fn readPublicParts(init: std.process.Init, parsed: *const cli_args.Parsed, kind:
     }
     const ordinal = (try parsed.number(u32, "part")).?;
     if (ordinal >= list.count) {
-        // The certified list has no such part: report it as the Host's part read would.
         var missing: protocol_reply.ReadFailure = .{ .status = 409, .diagnostic = .{ .type = .{}, .code = .{} } };
         try missing.diagnostic.type.set(@tagName(protocol.ErrorType.parts_unavailable));
         try missing.diagnostic.code.set("ContentNotFound");
@@ -4331,7 +4275,6 @@ test "ADM-30 Message mutation JSON renders accepted parts with their owner and r
     const queue = ",\"queue\":{\"status\":\"queued\",\"admission\":\"7\"}";
     const target: protocol_reply.MutationTarget = .{ .message = .{ .bytes = 12, .digest = @splat(0xaa), .form = .parts } };
     const context = "{\"context\":{\"store\":\"/store\",\"session\":\"k7m2qx\",\"key\":\"receipt\",\"kind\":\"message\"}";
-    // The wire always carries `missing` on a rejection; the CLI JSON names it only when set.
     const rejected_wire = rejected[0 .. rejected.len - 1] ++ ",\"missing\":null}";
     for ([_][2][]const u8{
         .{ accepted ++ input ++ ",\"owner\":{\"message\":\"7\"}}" ++ queue, accepted ++ input ++ ",\"owner\":{\"message\":\"7\"}}" ++ queue },
@@ -4442,7 +4385,6 @@ test "unconfirmed guidance names the generated handle or the quoted explicit rec
     var explicit = std.Io.Writer.fixed(&buffer);
     try writeUnconfirmed(&explicit, context, .{ .explicit = .{ .record = "stop\x1b.json" } }, error.TruncatedResponse);
     try std.testing.expectEqualStrings(prefix ++ "--store $'/it\\'s \\\\store' --record $'stop\\033.json' --kind session-stop" ++ suffix, explicit.buffered());
-    // The immutable request identity is not a round-trip command selector.
     var replay: client.Replay = .{ .explicit = .{ .record = "stop.json" } };
     try replay.explicit.host_directory.set("/selected-host");
     explicit = std.Io.Writer.fixed(&buffer);
@@ -4680,7 +4622,6 @@ fn inspectWorkTo(init: std.process.Init, requester: client.Requests, store: []co
     }
 }
 
-/// `rui store check`: the one line per broken rule goes to stdout, the reason a check could not run to stderr.
 fn checkStore(init: std.process.Init, store: ?[]const u8) !void {
     var selected_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const selected = try selectedStore(init, store, &selected_buffer);
@@ -4696,8 +4637,6 @@ fn checkStore(init: std.process.Init, store: ?[]const u8) !void {
     return error.Reported;
 }
 
-/// The command without its process: which Store file the selected Host directory's saved placement names, what the
-/// check printed, and how it ended (`done` only when no rule or reference is broken).
 fn runStoreCheck(io: std.Io, selected: []const u8, out: *std.Io.Writer, refusal: *std.Io.Writer) !caller_exit.Status {
     const paths = try platform.resolveClientPaths(io, selected);
     if (paths.kind == .mysql) {
@@ -4750,7 +4689,6 @@ test "SH-186 store check reads the Store its saved placement names, reports a br
         if (moved) try host_start.savedEdit(init, dir, "store.sqlite.dir", data, &failure);
         if (std.mem.eql(u8, kind, "mysql")) try host_start.savedEdit(init, dir, "store.mysql.url", "env:PR5B_NEVER_RESOLVE_LOGIN", &failure);
         if (moved) (try std.Io.Dir.cwd().createDirPathOpen(io, data, .{ .permissions = .fromMode(0o700) })).close(io);
-        // The Host directory always holds a broken decoy, so a check that ignored placement would report it.
         const decoy = try std.fs.path.join(arena, &.{ dir, "rui.sqlite3" });
         if (!std.mem.eql(u8, kind, "mysql")) try std.Io.Dir.copyFileAbsolute(broken_file, decoy, io, .{});
         if (moved) try std.Io.Dir.copyFileAbsolute(clean_file, try std.fs.path.join(arena, &.{ data, "rui.sqlite3" }), io, .{});
@@ -5046,7 +4984,7 @@ const LaunchFixture = struct {
             },
             else => {},
         }
-        if (self.scenario == .timeout or self.scenario == .interrupted) return -@as(isize, @backingInt(std.posix.E.AGAIN)); // EAGAIN, not EOF.
+        if (self.scenario == .timeout or self.scenario == .interrupted) return -@as(isize, @backingInt(std.posix.E.AGAIN));
         if (self.scenario == .closed) return 0;
         if (self.scenario == .full and self.reads == 1) {
             @memset(bytes, 'x');
@@ -5752,7 +5690,7 @@ test "Sign-in activation does not borrow the terminal diagnostic channel" {
     try std.testing.expect(stderr.tryAcquire());
     defer stderr.release();
     try std.testing.expectError(error.HostModelUnavailable, activateOverview(init, .{ .store = store, .provider = "codex", .model = product_defaults.recommended_model }, null));
-    try std.testing.expect(!stderr.tryAcquire()); // The caller still owns it.
+    try std.testing.expect(!stderr.tryAcquire());
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "store", .{}));
 }
 

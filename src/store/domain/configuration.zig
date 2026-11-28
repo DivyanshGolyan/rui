@@ -55,7 +55,6 @@ fn toolsRejection(host_tool_set: *const tool_defs.HostToolSet, served: *const pr
     while (names.next()) |name| {
         switch (host_tool_set.resolve(name)) {
             .found => |index| if (host_tool_set.records[index].owner == .provider and !served.runsTool(provider.slice(), name)) return .provider_tool_missing,
-            // An app tool is served by the lane's app, not by a provider.
             .app => {},
             .unknown_tool => return .unknown_tool,
             .mcp_server_unavailable => return .mcp_server_unavailable,
@@ -94,7 +93,6 @@ pub fn permissionMode(code: u8) error{CorruptStore}!cli_value.PermissionMode {
 pub const CurrentConfiguration = struct {
     workspace: Bounded(workspace_path.max_bytes) = .{},
     provider: connection.Name = undefined,
-    /// The codec of the current revision's bags; a Session never changes codec, so every revision carries the same one.
     codec: provider_name.Codec = undefined,
     model: Bounded(model_capability.max_model_bytes) = .{},
     instructions_id: ?i64 = null,
@@ -111,9 +109,7 @@ pub const CurrentConfiguration = struct {
     created_at: u64 = 0,
     workspace_key: u64 = 0,
     parent_ref: ?Bounded(session_id.bytes) = null,
-    /// The app tool set this Session declares (its lane root declares it); null: none. Column order follows saved_session.
     app_tool_set_id: ?u64 = null,
-    /// The lane root this Session runs on; a root is its own lane.
     app_lane: ?Bounded(session_id.bytes) = null,
     previous_reasoning_effort: ?model_capability.ReasoningEffort = null,
 };
@@ -167,9 +163,6 @@ fn tokenCount(text: []const u8, allow_zero: bool) !u64 {
     return value;
 }
 
-/// The one rule for moving a Session to another connection: the target must be one a Session may be
-/// created on and speak the Session's own codec, so only the account changes. Replay keys opaque state on
-/// the connection, so the history stays valid; a signed-out target fails at its first request by name.
 pub fn switchRejection(existing: *const CurrentConfiguration, requested: connection.Name, served: *const provider_route.Served) ?configuration_admission.Rejection {
     if (requested.eql(existing.provider)) return null;
     const codec = served.codecOf(requested.slice()) orelse return .connection_unserved;
@@ -302,8 +295,6 @@ pub const Applied = struct {
     session: Bounded(session_id.max_reference_bytes),
     head: rsql.SessionHead,
     revision: u64,
-    /// The codec a Session's first revision pins (its provider's). Null for a later revision, which carries
-    /// the codec of the revision before it in the insert.
     codec: ?provider_name.Codec = null,
     instructions_id: ?u64,
     output_schema_id: ?u64,
@@ -421,17 +412,11 @@ fn preferences(configuration: *const content_custody.Configuration) configuratio
     };
 }
 
-/// The early parent boundary that start_agent checks before its lane round: the workspace and provider a child may
-/// not set. Tool and permission authority are not checked here: they need the lane's app records, so the lane round
-/// (validateModel's parent resolution) decides both for configure and start_agent alike.
 pub fn inheritParent(configuration: *const content_custody.Configuration, reads: *ConfigurationReads) !?configuration_admission.Rejection {
     if (!reads.inherits_parent) return null;
     if (!reads.parent_found.get()) return .unknown_session;
     if (reads.parent_checked) return if (reads.parent_failure) |failure| failure.code else null;
-    // start_agent checks parent authority before the ordinary validation round.
-    // Do not cache authority against an image profile for an absent or invalid model.
     if (modelRejection(&configuration.model)) |code| return code;
-    // A missing model is named with every other missing setting once validation reaches the check.
     if (configuration.model.state != .value) return null;
     const failure: ?ParentFailure = refusal: {
         if (configuration.workspace.state != .omitted) break :refusal .{ .code = .parent_workspace_forbidden };
@@ -447,7 +432,6 @@ pub fn inheritParent(configuration: *const content_custody.Configuration, reads:
     return null;
 }
 
-/// A borrowed admission view keeps content custody and tool lists at their owners.
 const ConfigurationView = struct {
     workspace: *const @FieldType(content_custody.Configuration, "workspace"),
     provider: *const @FieldType(content_custody.Configuration, "provider"),
@@ -490,26 +474,20 @@ pub const ConfigurationReads = struct {
     tools: ?tool_set.Selection = null,
     loaded_tools: ?tool_set.Selection = null,
     saved_tools: command_input.ToolsField = undefined,
-    /// Whether this update moves the Session to another connection, so its saved tools are judged against the new one.
     switching: bool = false,
     saved_loaded: command_input.ToolsField = undefined,
     creator: ?[session_id.bytes]u8 = null,
     inherits_parent: bool = false,
     attach_parent: bool = true,
     inherited: parent_settings.Row = undefined,
-    /// The parent's lane, read with `inherited`: the lane of any child, attached or detached. A root has no parent and is its own lane.
     parent_lane: Bounded(session_id.bytes) = .{},
     parent_found: store_access.Found = .missing,
     parent_checked: bool = false,
     parent_failure: ?ParentFailure = null,
-    /// Set with a `missing_settings` rejection: the settings the new Session lacks.
     missing: ?required_settings.Missing = null,
-    /// The validated app declaration and the app tool set it saves as.
     apps: tool_set.AppSet = .{},
-    /// The lane's declared app records, read by the `lane` round; `lane_tools` is the Host set plus them.
     lane: tool_set.LaneApps = .{},
     lane_tools: tool_defs.HostToolSet = .{ .records = &.{}, .digests = &.{} },
-    /// The app names the parent offers, comma-separated: what a child may name beyond the parent's own tools.
     parent_apps: Bounded(tool_set.max_app_names_bytes) = .{},
 
     fn instructionsValue(reads: *ConfigurationReads, configuration: *const content_custody.Configuration) *content_domain.Import {
@@ -557,7 +535,6 @@ const insert_session = rsql.Write(.{
         parent: ?Bounded(session_id.bytes),
         loaded_tool_set_id: ?u64,
         creator: ?Bounded(session_id.bytes),
-        /// The parent's lane for a child; null makes the new Session its own lane root.
         lane: ?Bounded(session_id.bytes),
         app_tool_set_id: ?u64,
     },
@@ -703,7 +680,6 @@ fn loadedToolsRejection(tools: *const command_input.ToolsField, loaded: *const c
 fn loadedTools(a: anytype, request: *const Request, reads: *ConfigurationReads) !Validation {
     const requested = &reads.configuration;
     const creating = request.session.len == 0;
-    // A switch judges the saved tools against the new connection, so it reads them even when nothing else asks.
     const switching = reads.switching and requested.tools.state != .value;
     if (!creating and requested.tools.state != .value and requested.loaded_tools.state != .value and !switching) return finishValidation(request, reads);
     if (requested.loaded_tools.state != .value and (creating or reads.next.loaded_tool_set_id == null) and !switching) return finishValidation(request, reads);
@@ -741,7 +717,6 @@ fn selectLoaded(a: anytype, request: *const Request, reads: *ConfigurationReads)
             reads.configuration.tools.state == .value and
             reads.configuration.loaded_tools.state == .omitted)
         {
-            // An unreachable implicit intersection falls back to all allowed tools.
             return finishValidation(request, reads);
         }
         return .{ .rejected = rejection };
@@ -782,7 +757,6 @@ pub const Request = struct {
     configuration: *const content_custody.Configuration,
     initial_skills: ?*const skills_domain.Initial,
     saved: *tool_set.SavedSelection,
-    /// Where a validated declaration keeps its parsed records for this transaction; reset by the Store per transaction.
     declarations: std.mem.Allocator,
 };
 
@@ -811,7 +785,6 @@ pub fn validateStep(a: anytype, request: *const Request, reads: *ConfigurationRe
         .saved_tools => {
             try savedNames(reads);
             if (reads.switching) if (toolsRejection(&reads.lane_tools, request.served, connection.Name.parse(reads.configuration.provider.value.slice()).?, &reads.saved_tools)) |rejection| return .{ .rejected = rejection };
-            // Nothing but the switch asked for the saved tools: the rest of the update leaves loaded tools as they are.
             if (reads.configuration.loaded_tools.state != .value) return finishValidation(request, reads);
             reads.step.validating.tools = &reads.saved_tools;
             return loadedNames(a, request, reads);
@@ -857,14 +830,11 @@ const CreationCheck = union(enum) {
     complete: struct { provider: connection.Name },
 };
 
-/// The one creation check: every path that creates a Session (configure, a creating Message,
-/// start_agent) reaches it after the parent is read, so the reply names every missing setting.
 fn creationCheck(configuration: *const ConfigurationView, reads: *const ConfigurationReads, served: *const provider_route.Served) CreationCheck {
     const explicit: ?connection.Name = if (configuration.provider.state == .value)
         connection.Name.parse(configuration.provider.value.slice()) orelse return .unknown_connection
     else
         null;
-    // Naming a connection the Host does not serve is refused; a default or inherited provider is not.
     if (explicit) |name| if (served.codecOf(name.slice()) == null) return .unserved_connection;
     const named: ?connection.Name = if (reads.inherits_parent) reads.inherited.provider else explicit;
     return switch (required_settings.check(.{
@@ -879,9 +849,6 @@ fn creationCheck(configuration: *const ConfigurationView, reads: *const Configur
     };
 }
 
-/// Validates the declared app tools once: the child check, then the document's bytes and app_tools.parse. A child (a
-/// Session whose lane is another Session) may not declare a list, empty or not; a lane root's declaration is kept for
-/// the apply rounds.
 fn declareAppTools(request: *const Request, reads: *ConfigurationReads) !?configuration_admission.Rejection {
     if (isChild(request, reads)) return .app_tools_on_child;
     const field = &request.configuration.app_tools;
@@ -893,7 +860,6 @@ fn declareAppTools(request: *const Request, reads: *ConfigurationReads) !?config
         },
         .declared => |declared| declared,
     };
-    // A Host tool, built-in or from an MCP server, never shares its name with an app tool: the offer keeps the Host's.
     for (declaration.records) |*record| if (request.tools.host_tool_set.find(record.name) != null) return .app_tool_host_clash;
     reads.apps.declaration = declaration;
     return null;
@@ -905,7 +871,6 @@ fn isChild(request: *const Request, reads: *const ConfigurationReads) bool {
     return !std.mem.eql(u8, lane.slice(), request.session);
 }
 
-/// The declaration's whole bytes: borrowed from the request, or read from its file into the declaration arena.
 fn declarationBytes(io: std.Io, field: *const content_custody.ContentField, arena: std.mem.Allocator) ![]const u8 {
     if (field.borrowedBytes()) |bytes| return bytes;
     const file = field.file orelse return error.MissingContentCustody;
@@ -942,8 +907,6 @@ fn validateRequest(a: anytype, request: *const Request, reads: *ConfigurationRea
     }
     if (reads.found.get()) try checkSaved(next);
     if (!creating and configuration.parent.state != .omitted) return .{ .rejected = .parent_on_update };
-    // Only a request that names a tool the Host set lacks reads the lane's app records (a round): every other request
-    // resolves in the Host set alone, as it did before app tools.
     reads.lane = .{};
     if (!namesLaneTool(request.tools.host_tool_set, configuration.tools)) return validateLane(a, request, reads);
     const lane = if (creating) (if (reads.parent_lane.len != 0) reads.parent_lane.slice() else null) else if (next.app_lane) |*ref| ref.slice() else null;
@@ -974,7 +937,6 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
         .complete => |complete| complete.provider,
     } else null;
     if (request.configuration.app_tools.state == .value) if (try declareAppTools(request, reads)) |code| return .{ .rejected = code };
-    // The one lane resolver for this request: the declaration it carries (create, replace or clear), else the saved lane.
     reads.lane_tools = if (reads.apps.declaration) |*declaration| declaredLaneTools(request.tools.host_tool_set, declaration) else reads.lane.view(request.tools.host_tool_set);
     parentApps(reads);
     if (creating or configuration.tools.state == .value) {
@@ -989,7 +951,6 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     return .{ .round = .model };
 }
 
-/// The Host set plus a declaration this request carries: its records replace the saved lane's for this request.
 fn declaredLaneTools(host: *const tool_defs.HostToolSet, declaration: *const app_tools.Declaration) tool_defs.HostToolSet {
     return .{
         .records = host.records,
@@ -1000,7 +961,6 @@ fn declaredLaneTools(host: *const tool_defs.HostToolSet, declaration: *const app
     };
 }
 
-/// The app names a child's parent offers, as the lane's resolved tools narrow them to the parent's names.
 fn parentApps(reads: *ConfigurationReads) void {
     reads.parent_apps = .{};
     if (!reads.inherits_parent) return;
@@ -1020,8 +980,6 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         connection.Name.parse(configuration.provider.value.slice()) orelse return .{ .rejected = .unknown_connection }
     else if (current_configuration) |existing| existing.provider else v.creation_provider.?;
     const model = if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice();
-    // Named tools resolve through the lane before their parent authority is judged, so an unknown or unavailable name
-    // is refused by name, as the Host-only path did.
     if (current_configuration) |existing| {
         if (switchRejection(existing, provider, request.served)) |rejection| return .{ .rejected = rejection };
         reads.switching = !provider.eql(existing.provider);
@@ -1055,8 +1013,6 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
 
     if (v.creation_provider) |provider_value| {
         next.provider = provider_value;
-        // A Host serving no provider still creates a Session on the product default. Its codec is that
-        // provider's built-in codec, which the Session keeps until a served connection of its name runs it.
         next.codec = request.served.codecOf(provider_value.slice()) orelse return .{ .rejected = .connection_unserved };
     }
     v.workspace_matches = if (creating and reads.inherits_parent) inherited: {
@@ -1142,7 +1098,6 @@ pub fn applyStep(a: anytype, request: *const Request, faults: Faults, reads: *Co
     }
 }
 
-/// Writes the declared app tool set once its records are interned, then carries on with the other settings.
 fn appInsert(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads) !Applying {
     const apps = &reads.apps;
     apps.set_id = try tool_set.insertAppToolSet(a, &apps.saving, &apps.declaration.?, &apps.digest);
@@ -1188,7 +1143,6 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         },
         .clear => next.output_schema_id = null,
     }
-    // A declaration this request applied is the lane's set now, so the selections record it as their app set.
     if (reads.apps.declaration != null) {
         if (reads.tools) |*tools| tools.app_set = reads.apps.set_id orelse 0;
         if (reads.loaded_tools) |*loaded| loaded.app_set = reads.apps.set_id orelse 0;
@@ -1202,7 +1156,6 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
     } else if (creating or configuration.loaded_tools.state == .value or configuration.tools.state == .value) {
         next.loaded_tool_set_id = null;
     }
-    // An omitted appTools keeps the saved declaration; a list (empty or not) or null replaces it.
     if (request.configuration.app_tools.state != .omitted) next.app_tool_set_id = reads.apps.set_id;
     if (created) {
         std.debug.assert(next.revision == 1);
@@ -1244,7 +1197,6 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
         .next_position = .of(1),
     };
     const creator = if (reads.creator) |*reference| reference else null;
-    // A child, attached or detached, runs on its creator's lane; a Session without a parent is its own lane root.
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
     insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (reads.attach_parent) creator else null, creator, lane);
     try accept(reads, head, &reads.reference);
@@ -1263,8 +1215,6 @@ fn accept(reads: *ConfigurationReads, head: rsql.SessionHead, target: []const u8
     try applied.session.set(target);
     applied.head = head;
     applied.revision = reads.next.revision;
-    // Interim: a Session pins the codec of its first revision (its provider then). A later revision
-    // carries the codec of the revision before it, so a switch of codec is a later unit.
     applied.codec = if (created) reads.next.codec else null;
     applied.instructions_updated = created or reads.configuration.instructions.state == .value;
     applied.changes = if (reads.validated.before) |*saved| saved.changed(&reads.next) else .empty;

@@ -1,4 +1,3 @@
-"""Actual CLI attached creation, shared by real SQLite and MySQL fixtures."""
 import http.server
 import json
 import pathlib
@@ -66,12 +65,6 @@ class AttachedHandler(http.server.BaseHTTPRequestHandler):
 
 
 def attached_creation(binary, directory, root, env, *, scalar=None):
-    """Run against a fresh Host directory, optionally configured for MySQL.
-
-    scalar reads one integer from the same real database the Host owns. SQLite
-    audits through a read-only connection only after each Host stops; MySQL's
-    caller supplies its existing SQL actor and also audits while the Host lives.
-    """
     root, directory = pathlib.Path(root), pathlib.Path(directory)
     home, workspace, elsewhere = (root / name for name in ("attached-home", "attached-workspace", "attached-cwd"))
     for path in (home, workspace, elsewhere):
@@ -113,9 +106,6 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
     sql_expectations = {}
 
     def expect_count(statement, expected):
-        # SQLite owns an exclusive connection while its Host lives. Keep exact
-        # independent row expectations for each stopped-Host boundary instead
-        # of asking SQLite to violate that ownership for a fixture read.
         sql_expectations[statement] = expected
         if scalar is not None:
             assert scalar(statement) == expected, (statement, expected)
@@ -140,8 +130,6 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
     try:
         host, _ = host_process.start_ready_process(args, env=dict(clean, ATTACHED_MARK="host"),
                                                   required_fields={"execution": "enabled"})
-        # These ordinary defaults and cwd would violate the attached contract if
-        # the CLI inserted them before forwarding the parent-bearing spec.
         invoke("defaults", "configure", "--store", directory, "--connection", "openai", "--model", "gpt-6.1-sol")
         parent = value("session", "configure", "--store", directory, "--workspace", workspace,
                        "--connection", "codex", *spec)["context"]["session"]
@@ -153,8 +141,6 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         saved_parent = configuration(parent)
         assert saved_parent["tools"] == ["bash", "find_tools"], saved_parent
         assert saved_parent["loaded_tools"] == ["find_tools"], saved_parent
-        # Saved client bindings must not choose an attached child's compaction
-        # policy. Both creating routes resolve against the inherited provider.
         for saved_provider in ("openai", "codex"):
             invoke("defaults", "configure", "--connection", saved_provider, "--model", "gpt-6.1-sol")
             for door in ("configure", "start"):
@@ -255,8 +241,6 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
             assert session_refs() == before
             expect_count(f"SELECT count(*) FROM message_admission WHERE session_ref='{child}'", messages)
 
-        # Narrowing permission and allowing a configured but unloaded parent tool
-        # are separate facts. Neither may widen the parent's saved restrictions.
         direct = value("session", "start", "--store", directory, "--parent", parent,
                        *spec, input="attached start receipt evidence")
         assert direct["configuration"]["connection"] is None and direct["configuration"]["parent"] == parent, direct
@@ -286,8 +270,6 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         ]
         for door in ("configure", "start"):
             for name, selected, extra, code in cases:
-                # Replace values in the base spec rather than repeating a CLI
-                # option: the shared parent owner must make each refusal.
                 options = list(asking_spec)
                 for index in range(0, len(extra), 2):
                     flag, argument = extra[index:index + 2]
@@ -315,8 +297,6 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         assert parent_after_refusals["tools"] == saved_parent["tools"]
         assert parent_after_refusals["loaded_tools"] == saved_parent["loaded_tools"]
 
-        # A complete attached spec has no ordinary binding/default dependency.
-        # Use explicit captures so HOME is not needed to choose a record path.
         preferences = home / ".config/rui/preferences"
         saved_preferences = preferences.read_bytes()
         assert b"connection=openai\n" in saved_preferences, saved_preferences
@@ -347,8 +327,6 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
         finally:
             preferences.write_bytes(saved_preferences)
 
-        # Reopening in a new Host proves committed identity and request replay.
-        # Environment assertions above intentionally belong to the same Host.
         host_process.stop_process(host)
         host = None
         audit()

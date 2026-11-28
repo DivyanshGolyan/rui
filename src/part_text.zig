@@ -1,8 +1,3 @@
-//! How a parts value reads as text. Parts join with exactly one "\n"; a Text part
-//! is its exact bytes; an Image part is `[image N: FORMAT WxH, SIZE]`, where N counts
-//! images from 1. The saved name stays in list metadata only: it is user-supplied text.
-//! The display length follows from the certified list alone, so a reader can check
-//! the bytes it draws against it before reading any part.
 const std = @import("std");
 const content_value = @import("content_value.zig");
 const input_parts = @import("input_parts.zig");
@@ -31,11 +26,8 @@ pub fn displayPlaceholder(labels: Labels, number: u32, image: input_parts.Image,
     return std.fmt.bufPrint(out, "[image {d}: {s} {d}x{d}, {s}]", .{ number, format, image.media.width, image.media.height, byte_size.kilobytes(bytes, &size) }) catch unreachable;
 }
 
-/// A slice of the display bytes, in display offsets.
 pub const Range = struct { start: u64, length: u64 };
 
-/// Exact display length: the Text lengths, the placeholders and one separator between parts.
-/// `source.next() !?content_value.Part` yields the certified list in order.
 pub fn length(source: anytype) !u64 {
     return displayLength(source, .detailed);
 }
@@ -56,12 +48,6 @@ pub fn displayLength(source: anytype, labels: Labels) !u64 {
     return total;
 }
 
-/// Writes the display bytes, or only those inside `range`, into `sink.feed`.
-/// `source.next()` yields the certified list in order, and `source.text(part, start, count, sink)`
-/// feeds that slice of one Text part's bytes, returning a non-null `Source.Stop` to end the write.
-/// Without a range every Text part is delivered whole, empty ones included; with one, only
-/// Text parts that overlap it are read. A sink with an `image(part)` method receives each image
-/// the range reaches instead of its placeholder bytes.
 pub fn write(source: anytype, range: ?Range, sink: anytype) !?Stop(@TypeOf(source)) {
     return streamDisplay(source, .detailed, range, sink);
 }
@@ -174,8 +160,6 @@ const Collect = struct {
 };
 
 test "SUI-59 parts display layout" {
-    // Placeholders: PNG and JPEG, dimensions 1 and 2^32-1, size boundaries, and a saved
-    // name absent, 1 byte or 255 bytes of UTF-8, which never reaches the text.
     const long_name = comptime blk: {
         var name: []const u8 = "a";
         for (0..127) |_| name = name ++ "\u{e9}";
@@ -194,8 +178,6 @@ test "SUI-59 parts display layout" {
         try std.testing.expectEqualStrings(case[2], placeholder(case[0], case[1].kind.image, case[1].reference.length, &out));
     }
 
-    // Every adjacent kind pair, empty Text, a Text ending in "\n" before an image, and a
-    // 3-part value. Expected text is written out, not built by the code under test.
     const png = imagePart(0, .png, 2, 3, "shot.png", 1000);
     const jpeg = imagePart(0, .jpeg, 5, 7, null, 9950);
     const Case = struct { parts: []const content_value.Part, texts: []const []const u8, display: []const u8 };
@@ -213,7 +195,6 @@ test "SUI-59 parts display layout" {
     for (cases) |case| {
         var source: Fixture = .{ .parts = case.parts, .texts = case.texts };
         try std.testing.expectEqual(@as(u64, case.display.len), try length(&source));
-        // A whole write reads every Text part once, empty ones included.
         source.restart();
         var whole: Collect = .{};
         try std.testing.expectEqual(@as(?void, null), try write(&source, null, &whole));
@@ -221,7 +202,6 @@ test "SUI-59 parts display layout" {
         var text_parts: usize = 0;
         for (case.parts) |part| text_parts += @intFromBool(part.kind == .text);
         try std.testing.expectEqual(text_parts, source.reads);
-        // Every range gives exactly that slice of the display.
         for (0..case.display.len + 1) |start| for (0..case.display.len - start + 1) |count| {
             source.restart();
             var ranged: Collect = .{};
@@ -230,14 +210,12 @@ test "SUI-59 parts display layout" {
         };
     }
 
-    // A range inside a placeholder reads no Text part.
     var three: Fixture = .{ .parts = cases[cases.len - 1].parts, .texts = cases[cases.len - 1].texts };
     var inside: Collect = .{};
     _ = try write(&three, .{ .start = "Describe 雪\n".len + 1, .length = 5 }, &inside);
     try std.testing.expectEqualStrings("image", inside.slice());
     try std.testing.expectEqual(@as(usize, 0), three.reads);
 
-    // A sink that takes images receives each image the range reaches instead of its placeholder.
     const Pixels = struct {
         text: Collect = .{},
         images: [4]u32 = undefined,
@@ -262,7 +240,6 @@ test "SUI-59 parts display layout" {
     try std.testing.expectEqualStrings("ab\n", pixels.text.slice());
     try std.testing.expectEqualSlices(u32, &.{1}, pixels.images[0..pixels.count]);
 
-    // Lengths a list cannot add up to are refused, not wrapped.
     const huge = [_]content_value.Part{ .{ .ordinal = 0, .kind = .text, .reference = .{ .length = std.math.maxInt(u64), .digest = @splat(0) } }, textPart(1, "") };
     var overflowing: Fixture = .{ .parts = &huge, .texts = &.{ "", "" } };
     try std.testing.expectError(error.Overflow, length(&overflowing));

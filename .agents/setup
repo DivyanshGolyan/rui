@@ -108,9 +108,6 @@ install_zig() (
     filename="zig-$archive_arch-linux-$zig_version.tar.xz"
     extracted="$temporary/${filename%.tar.xz}"
     destination="$local_opt/zig-$zig_version"
-    # Community mirrors serve identical archives. Keep the independently pinned
-    # checksum as authority, and try the slow origin only after both mirrors fail.
-    # Three 90s transfers bound fallback to 270s, plus at most 5s kill grace each.
     for source in \
         'https://pkg.hexops.org/zig' \
         'https://zigmirror.hryx.net/zig' \
@@ -177,8 +174,6 @@ install_go() (
 
 install_python312() {
     local found
-    # tests/ci/fixture_user.py owns the question. .agents/as-fixture-user gives
-    # its users a copy of an interpreter they cannot reach, so root's may be private.
     if found=$(python3 "$repo_root/tests/ci/fixture_user.py" --python); then
         printf 'Python 3.12 already installed: %s\n' "$found"
         return
@@ -250,9 +245,6 @@ install_python312
 
 step 'Installing the pre-push checks'
 started=$SECONDS
-# The policy tests' packages and ruff for python3, the same pins in the Python 3.12
-# environment that prepush.py re-executes itself in, the client's generator, then
-# the hook that runs `prepush.py --quick` before each push.
 python3 -m pip install --user --quiet --disable-pip-version-check \
     -r "$repo_root/tests/integration/requirements.txt" -r "$repo_root/tests/ci/requirements.txt"
 python3 "$repo_root/tests/ci/fixture_user.py" --venv

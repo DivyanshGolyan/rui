@@ -131,7 +131,6 @@ class ScreensCleanupTest(unittest.TestCase):
         self.assertEqual(git(origin, 'rev-parse', 'refs/heads/pr-screens'), original)
 
     def test_cleanup_sweep_preserves_open_prs_scr_5(self):
-        # SCR-5: sweep only closed PR and legacy entries, including races and failures.
         cases = [
             (self._cleanup_keeps_open_and_removes_closed_and_legacy, ()),
             (self._cleanup_removes_late_publication_on_next_sweep, ()),

@@ -4,61 +4,38 @@ const activation = @import("host_activation.zig");
 
 pub const Version = status.Version;
 
-/// `rui upgrade --check`, or every run that may install.
 pub const Mode = enum { check, install };
 
-/// The selected installation as `Installation.inspect` classified it.
 pub const Selection = union(enum) { absent, ineligible, source, unknown_managed, released: Version };
 
-/// The class of error an effect returned, as `caller_error` names it.
 pub const Cause = enum { cancelled, download, release, preparation, other };
 
-/// The result of one effect: what it read, or why it could not.
 pub fn Seen(comptime T: type) type {
     return union(enum) { ok: T, failed: Cause };
 }
 
-/// What a publication left selected: whether it changed the selection, and
-/// the version its receipt names.
 pub const Published = struct { changed: bool, selected: Version };
 
-/// Everything one Upgrade run has read so far; `null` means not read yet.
 pub const Facts = struct {
-    /// Read only once the caller continues past the check.
     mode: Mode,
     selection: ?Seen(Selection) = null,
     release: ?Seen(Version) = null,
-    /// Hosts found before installing; a warning only.
     census: ?Seen(usize) = null,
-    /// The caller continued past the check.
     resumed: bool = false,
     prepared: ?Seen(void) = null,
     published: ?Seen(Published) = null,
-    /// The published build was re-inspected after publication and has the receipt's version.
     pinned: ?Seen(void) = null,
-    /// The restart batch, folded by `host_activation`.
     hosts: ?Seen(activation.Summary) = null,
 };
 
-/// The next thing the shell does. Only `checked` and `end` read no fact.
 pub const Effect = union(enum) {
-    /// Classify the selected installation.
     inspect_selection,
-    /// Read the newest published release. A run always reads it itself:
-    /// a release read earlier may since have been replaced.
     release,
-    /// Discover running Hosts and observe PATH.
     census,
-    /// The check is complete; the caller prints it or decides to continue.
     checked,
-    /// Download and verify the release beside the selection.
     prepare,
-    /// Publish the selected build again, or the prepared one.
     publish: enum { selected, prepared },
-    /// Re-read the published build and require the receipt's version.
     pin_target,
-    /// Restart every Host found now on the pinned build. It carries nothing
-    /// from `census`: restart discovers Hosts afresh.
     restart_hosts,
     end,
 };
@@ -83,21 +60,17 @@ pub fn next(f: Facts) Effect {
     return if (f.hosts == null) .restart_hosts else .end;
 }
 
-/// Only a selected managed release can be replaced.
 pub fn installable(f: Facts) bool {
     const selection = f.selection orelse return false;
     return selection == .ok and selection.ok == .released;
 }
 
-/// The selected managed release is not older than the release, so it is
-/// published again rather than replaced.
 pub fn holdsRelease(f: Facts) bool {
     if (!installable(f)) return false;
     const release = f.release orelse return false;
     return release == .ok and f.selection.?.ok.released.order(release.ok) != .lt;
 }
 
-/// `f` with the fact that the pending effect would fill set to failed.
 pub fn failing(f: Facts, cause: Cause) Facts {
     var result = f;
     switch (next(f)) {
@@ -113,8 +86,6 @@ pub fn failing(f: Facts, cause: Cause) Facts {
     return result;
 }
 
-/// The Host restart batch. A failure after publication fails the batch as a
-/// whole, beside the kept receipt.
 pub fn hostsOf(f: Facts) activation.Summary {
     const failure: ?Cause = if (f.hosts) |hosts| switch (hosts) {
         .ok => |summary| return summary,
@@ -127,7 +98,6 @@ pub fn hostsOf(f: Facts) activation.Summary {
     return empty.finish(if (failure) |cause| if (cause == .cancelled) .cancelled else .other else null);
 }
 
-/// How the CLI exits after the run.
 pub const Exit = enum { done, check_failed, not_installable, install_failed, restart_failed };
 
 pub fn exit(f: Facts) Exit {
@@ -144,14 +114,11 @@ fn failed(seen: anytype) bool {
     return value == .failed;
 }
 
-/// A world for the tests below: the facts the shell starts from and, for
-/// each effect, the cause it fails with or none.
 const world = struct {
     const Kind = enum { selection, release, census, prepare, publish, pin, hosts };
     const kinds = std.enums.values(Kind);
     const causes = std.enums.values(Cause);
     const release: Version = .{ .schema = 60, .patch = 5 };
-    /// Selected releases below, at and above `release`; schema orders before patch.
     const versions = [_]struct { Version, std.math.Order }{
         .{ .{ .schema = 59, .patch = 9 }, .lt },
         .{ .{ .schema = 60, .patch = 4 }, .lt },
@@ -164,9 +131,7 @@ const world = struct {
     const Script = struct {
         mode: Mode,
         selection: Selection,
-        /// The one effect that fails, and how.
         failure: ?struct { Kind, Cause } = null,
-        /// Hosts the restart reports as failed when it runs.
         restart_failures: usize = 0,
     };
 
@@ -216,7 +181,6 @@ const world = struct {
         return found;
     }
 
-    /// Applies each effect as the script says, resuming once after `checked`.
     fn run(script: Script) !Trace {
         var trace: Trace = .{ .facts = .{ .mode = script.mode } };
         while (true) {
@@ -255,9 +219,6 @@ const world = struct {
         }
     }
 
-    /// Every script: both modes, every selection (a release
-    /// at each version), and no failure or one failure at each effect with
-    /// each cause. One failure is enough: a run ends at its first.
     fn each(context: anytype, comptime visit: fn (@TypeOf(context), Script, ?std.math.Order) anyerror!void) !void {
         var worlds: usize = 0;
         for ([_]Mode{ .check, .install }) |mode| {
@@ -286,7 +247,6 @@ test "SH-72 a run observes the selection, then the release, then the Hosts" {
     try world.each({}, struct {
         fn visit(_: void, script: world.Script, _: ?std.math.Order) !void {
             const trace = try world.run(script);
-            // The check's effects, cut after the first that fails.
             const observations = [_]Effect{ .inspect_selection, .release, .census };
             var expected = observations.len;
             var stopped = false;
@@ -297,7 +257,6 @@ test "SH-72 a run observes the selection, then the release, then the Hosts" {
             };
             for (observations[0..expected], trace.effects[0..expected]) |want, got| try std.testing.expectEqual(want, got);
             if (stopped) {
-                // A failed observation ends the run at once.
                 try std.testing.expectEqual(expected + 1, trace.len);
                 try std.testing.expectEqual(Effect.end, trace.effects[expected]);
                 try std.testing.expectEqual(Exit.check_failed, exit(trace.facts));
@@ -305,7 +264,6 @@ test "SH-72 a run observes the selection, then the release, then the Hosts" {
                 try std.testing.expectEqual(Effect.checked, trace.effects[expected]);
                 try std.testing.expect(exit(trace.facts) != .check_failed);
             }
-            // The run reads the release itself, at most once.
             try std.testing.expect(world.count(&trace, .release) <= 1);
             try std.testing.expectEqual(@as(usize, 1), world.count(&trace, .inspect_selection));
         }
@@ -313,8 +271,6 @@ test "SH-72 a run observes the selection, then the release, then the Hosts" {
 }
 
 test "SH-73 a run prepares a release only to replace an older managed selection" {
-    // The first effect after the check, and what follows preparation, from
-    // `upgrade.install` before this core (`canInstall`, `holdsRelease`).
     const Row = struct { mode: Mode, selection: Selection, first: Effect, exit: Exit };
     const below: Version = .{ .schema = 60, .patch = 4 };
     const equal: Version = .{ .schema = 60, .patch = 5 };
@@ -364,8 +320,6 @@ test "SH-73 a run prepares a release only to replace an older managed selection"
         try std.testing.expectEqual(Effect.pin_target, next(facts));
     }
 
-    // Over every world: preparation happens exactly when the selection is an
-    // older managed release in an install run, and comes before the one publication.
     try world.each({}, struct {
         fn visit(_: void, script: world.Script, ordered: ?std.math.Order) !void {
             const trace = try world.run(script);
@@ -394,14 +348,12 @@ test "SH-74 nothing reaches a Host before publication, and nothing after it undo
             const published = trace.index(.publish);
             const pinned = trace.index(.pin_target);
             const restarted = trace.index(.restart_hosts);
-            // Restart follows a successful publication and pin, never the census alone.
             if (restarted) |at| {
                 try std.testing.expect(pinned.? < at and published.? < pinned.?);
                 try std.testing.expect(trace.facts.published.? == .ok and trace.facts.pinned.? == .ok);
             }
             if (pinned) |at| try std.testing.expect(published.? < at and trace.facts.published.? == .ok);
             if (published) |at| {
-                // Every observation and preparation succeeded before it.
                 for (trace.effects[0..at]) |effect| switch (effect) {
                     .checked => {},
                     else => try std.testing.expect(script.failure == null or script.failure.?[0] != world.kindOf(effect)),
@@ -428,15 +380,12 @@ test "SH-74 nothing reaches a Host before publication, and nothing after it undo
                     try std.testing.expect(!trace.has(.pin_target) and !trace.has(.restart_hosts));
                 },
                 .pin, .hosts => if (trace.has(world.kindEffect(kind))) {
-                    // The receipt stays; the whole batch failed once, with guidance,
-                    // and only a cancel leaves the client safe.
                     try std.testing.expect(trace.facts.published.? == .ok);
                     try std.testing.expectEqual(kind == .hosts, trace.has(.restart_hosts));
                     const hosts = hostsOf(trace.facts);
                     try std.testing.expectEqual(activation.Counts{ .failed = 1 }, hosts.counts);
                     try std.testing.expect(hosts.guidance);
                     try std.testing.expectEqual(cause == .cancelled, activation.selectedClientSafe(hosts.own));
-                    // The ending always names the kept publication receipt, even on restart failure.
                     const receipt = trace.facts.published.?.ok.selected;
                     const ended = ending(trace.facts, false);
                     const shown = switch (ended) {
@@ -466,7 +415,6 @@ test "SH-37 a check run asks for observations only" {
     }.visit);
 }
 
-/// The worker's progress, published through the job's existing atomic.
 pub const Phase = enum(u8) { checking, preparing, publishing, stopping, awaiting_retirement, starting, verifying, finished };
 
 fn checkComplete(f: Facts) bool {
@@ -523,8 +471,6 @@ pub fn installed(f: Facts) bool {
     return publication == .ok and publication.ok.changed;
 }
 
-/// A run step failed for a reason other than the person's own cancel;
-/// a cancel alone changed nothing and needs no failure guidance (#1792).
 pub fn failedBeyondCancel(f: Facts) bool {
     return if (failureCause(f)) |cause| cause != .cancelled else false;
 }
@@ -564,7 +510,6 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
     const failed_other = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = true, .own = .{ .outcome = .not_needed } };
     const unsafe_host = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = true, .own = .{ .outcome = .{ .unconfirmed = .verifying } } };
     const cancelled = activation.Summary{ .counts = .{ .failed = 1 }, .guidance = true, .own = .{ .outcome = .cancelled } };
-    // Literal expectations from UpgradeJob before moving these decisions.
     const rows = [_]Row{
         .{ .changed = true, .hosts = empty, .ended = .{ .upgraded = .{ .version = receipt, .restarted = false } }, .result = .compatible, .relaunch = true, .guidance = false, .exit_class = .done },
         .{ .changed = false, .hosts = empty, .ended = .{ .superseded = receipt }, .result = .compatible, .relaunch = false, .guidance = false, .exit_class = .done },
@@ -605,8 +550,6 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         try std.testing.expectEqual(status.Ended.cancelled, ending(f, true));
         try std.testing.expectEqual(Exit.not_installable, exit(f));
     }
-    // Absent and failed publications, crossed with the same selection,
-    // release, Host and stopping domains as the successful receipts above.
     for (rows) |row| for (releases) |release_row| for (selections) |selection| for ([_]bool{ false, true }) |stopping| {
         var f: Facts = .{ .mode = .install, .selection = .{ .ok = selection }, .release = .{ .ok = release_row[0] }, .census = .{ .ok = 0 }, .resumed = true, .hosts = .{ .ok = row.hosts } };
         if (selection != .released or stopping) {
@@ -654,7 +597,6 @@ test "SH-75 a run's ending outcome exit and relaunch follow its facts" {
         try std.testing.expectEqualDeep(status.Run{ .installing = .{ .found = .{ .host = .{ .running = 2 } }, .step = row[1] } }, run(f, false, false, row[0]));
         try std.testing.expectEqual(status.Run.cancelling, run(f, true, false, row[0]));
     }
-    // #1792: a cancellation before publication is not failure guidance.
     const cancelled_before_publication: Facts = .{ .mode = .install, .selection = .{ .ok = .{ .released = receipt } }, .release = .{ .ok = receipt }, .census = .{ .ok = 0 }, .resumed = true, .published = .{ .failed = .cancelled } };
     try std.testing.expectEqual(status.Ended.cancelled, ending(cancelled_before_publication, true));
     try std.testing.expect(!guidance(cancelled_before_publication, false, true));

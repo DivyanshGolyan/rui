@@ -60,7 +60,6 @@ test "frozen context window and output limit select the whole saved-or-shipped d
                     .zero => 0,
                     .maximum => std.math.maxInt(u32),
                 };
-                // The output limit follows the same domain; a saved row that lists the model states 4321 (window 321 is its own).
                 const expected_output: u32 = switch (variant) {
                     .shipped, .unknown => model_capability.outputLimit(@import("../../model_catalog.zig").shipped, model),
                     .saved, .only => 4321,

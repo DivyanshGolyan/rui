@@ -7,10 +7,6 @@ reclaim_context: ?*anyopaque = null,
 reclaim_fn: ?*const fn (*anyopaque, u64, u64) bool = null,
 credit: ?*Credit = null,
 
-/// Producer-owned reservation consumed by a capture's ordinary allocations.
-/// The owner serializes reserve, allocate and releaseUnused and keeps this
-/// object alive until the capture makes its last allocation. Release of a
-/// capture's consumed bytes does not access the credit.
 pub const Credit = struct {
     base: ScratchBudget,
     unused: u64 = 0,
@@ -56,8 +52,6 @@ fn consumeCredit(self: ScratchBudget, amount: u64, allow_reclaim: bool) bool {
     const base = credit.base.narrowed(self.limit);
     const covered = @min(amount, credit.unused);
     const remainder = amount - covered;
-    // Covered credit is already charged. Allocating zero still allows the
-    // reclaimer to bring shared usage under a narrowed ceiling.
     if (!(if (allow_reclaim) base.allocate(remainder) else base.charge(remainder))) return false;
     credit.unused -= covered;
     return true;

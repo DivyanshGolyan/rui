@@ -1,10 +1,5 @@
-//! A Store rule as a typed comptime value, and its one renderer to Rui SQL (the portable dialect statements are written in).
-//! `eval.zig` reads the same value over plain rows. This file imports only `std`, so a rule joins no circle; `rsql.zig`
-//! stays the only owner of how each engine spells the text this renders.
 const std = @import("std");
 
-/// One node of a rule. A column is named as `alias.name`; whether the name exists is the catalog's to check, not this file's.
-/// An unknown column in a subquery over an empty table is therefore found only by that check, not by `eval.zig`.
 pub const Expr = union(enum) {
     col: Col,
     int: i64,
@@ -14,23 +9,16 @@ pub const Expr = union(enum) {
     is_null: *const Expr,
     is_not_null: *const Expr,
     not: *const Expr,
-    /// AND, left to right; at least one member.
     all: []const Expr,
-    /// OR, left to right; at least one member.
     any: []const Expr,
-    /// `value` equals one of `set`, written as the portable `IN (...)` for up to two members and an OR chain beyond.
     one_of: OneOf,
     coalesce: []const Expr,
     exists: *const Select,
     not_exists: *const Select,
     count: *const Select,
-    /// `value BETWEEN low AND high`.
     between: Between,
-    /// `value IN (items)`: any number of members, written as the list, unlike `one_of`.
     in_list: InList,
-    /// An explicit parenthesis around `inner`, for a text that groups where precedence alone would not.
     group: *const Expr,
-    /// A function or rsql macro call: `length(x)`, `@octets(x)`, `@same(a,1)`, `@initial(x,'a-z')`.
     call: Call,
 
     pub const Between = struct { value: *const Expr, low: *const Expr, high: *const Expr };
@@ -39,8 +27,6 @@ pub const Expr = union(enum) {
         name: Name,
         args: []const Expr,
 
-        /// The functions and rsql macros a rule may call. The renderer spells each and the evaluator answers each, both by switching
-        /// on this enum, so a call one of them lacks does not compile.
         pub const Name = enum {
             length,
             octets,
@@ -60,7 +46,6 @@ pub const Expr = union(enum) {
                 };
             }
 
-            /// How many arguments the call takes; the evaluator and the renderer both refuse another count.
             pub fn arity(self: Name) usize {
                 return switch (self) {
                     .length, .octets => 1,
@@ -70,7 +55,6 @@ pub const Expr = union(enum) {
         };
     };
     pub const Col = struct { alias: []const u8, name: []const u8 };
-    /// `ne` and `bang_ne` mean the same; both exist so the DDL text a Store already carries renders unchanged (one goes at the v1 rebaseline).
     pub const Op = enum { eq, ne, bang_ne, lt, le, gt, ge };
     pub const Cmp = struct { op: Op, left: *const Expr, right: *const Expr };
     pub const OneOf = struct { value: *const Expr, set: []const []const u8 };
@@ -78,7 +62,6 @@ pub const Expr = union(enum) {
 
 pub const Join = struct { table: []const u8, alias: []const u8, on: Expr };
 
-/// `FROM table alias [LEFT JOIN ...] WHERE where`: the one query shape a rule can contain.
 pub const Select = struct {
     table: []const u8,
     alias: []const u8,
@@ -89,11 +72,9 @@ pub const Select = struct {
 pub fn col(comptime alias: []const u8, comptime name: []const u8) Expr {
     return .{ .col = .{ .alias = alias, .name = name } };
 }
-/// A column of the row a rule is checked against, named without an alias.
 pub fn field(comptime name: []const u8) Expr {
     return col("", name);
 }
-/// A constant: an integer (`literal(1)`) or a string (`literal("x")`).
 pub fn literal(comptime value: anytype) Expr {
     return switch (@typeInfo(@TypeOf(value))) {
         .comptime_int, .int => .{ .int = value },
@@ -102,11 +83,9 @@ pub fn literal(comptime value: anytype) Expr {
 }
 pub const null_value: Expr = .null_value;
 
-/// `left op right`: every comparison, with the operator named, so there is one constructor and one place that builds it.
 pub fn compare(comptime op: Expr.Op, comptime left: Expr, comptime right: Expr) Expr {
     return .{ .cmp = .{ .op = op, .left = &left, .right = &right } };
 }
-/// A node over one operand, which every single-operand constructor builds the same way.
 fn around(comptime tag: std.meta.Tag(Expr), comptime inner: Expr) Expr {
     return @unionInit(Expr, @tagName(tag), &inner);
 }
@@ -119,7 +98,6 @@ pub fn isNotNull(comptime value: Expr) Expr {
 pub fn not(comptime value: Expr) Expr {
     return around(.not, value);
 }
-/// A node over a list of operands, which every list constructor builds the same way.
 fn amongst(comptime tag: std.meta.Tag(Expr), comptime operands: []const Expr) Expr {
     return @unionInit(Expr, @tagName(tag), operands);
 }
@@ -170,8 +148,6 @@ fn symbol(op: Expr.Op) []const u8 {
     };
 }
 
-/// The Rui SQL of a rule, with one canonical spacing: single spaces around keywords, none around operators.
-/// A disjunction inside a conjunction is parenthesised, so the text reads back as the value does; AND binds tighter than OR.
 pub fn render(comptime expr: Expr) []const u8 {
     comptime {
         @setEvalBranchQuota(1_000_000);
@@ -202,8 +178,6 @@ pub fn render(comptime expr: Expr) []const u8 {
     }
 }
 
-/// An expression used as an operand of a comparison, a null test, `NOT`, `IN` or `BETWEEN`: everything that is not an
-/// atom is parenthesised, so the text reads back with the structure the value has. This is the only place that decides it.
 fn operand(comptime expr: Expr) []const u8 {
     return switch (expr) {
         .col, .int, .text, .null_value, .coalesce, .count, .exists, .call, .group => render(expr),
@@ -247,7 +221,6 @@ fn oneOfText(comptime s: Expr.OneOf) []const u8 {
     }
 }
 
-/// A text literal is spliced between quotes, so it holds none.
 fn literalOk(comptime value: []const u8) void {
     if (std.mem.indexOfScalar(u8, value, '\'') != null) @compileError("rule: a text literal holds no quote: " ++ value);
 }

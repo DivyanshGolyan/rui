@@ -1,14 +1,11 @@
 const std = @import("std");
 
-/// Owner and repository borrow from the input URL, which must outlive the key.
 pub const PrKey = struct {
     owner: []const u8,
     repo: []const u8,
     number: u64,
 };
 
-/// Accept only an unambiguous GitHub.com web URL. API routes are constructed
-/// from these validated components, never from the original URL.
 pub fn parseUrl(url: []const u8) error{InvalidUrl}!PrKey {
     const prefix = "https://github.com/";
     if (!std.mem.startsWith(u8, url, prefix)) return error.InvalidUrl;
@@ -20,8 +17,6 @@ pub fn parseUrl(url: []const u8) error{InvalidUrl}!PrKey {
     if (parts.next() != null or !std.mem.eql(u8, pull, "pull")) return error.InvalidUrl;
     if (!validOwner(owner) or !validRepo(repo) or number_text.len == 0 or number_text.len > 20) return error.InvalidUrl;
     for (number_text) |c| if (!std.ascii.isDigit(c)) return error.InvalidUrl;
-    // One numeric spelling per pull request number; owner and repository keep the
-    // caller's case, which GitHub treats as the same pull request.
     if (number_text[0] == '0') return error.InvalidUrl;
     const number = std.fmt.parseInt(u64, number_text, 10) catch return error.InvalidUrl;
     return .{ .owner = owner, .repo = repo, .number = number };
@@ -42,8 +37,6 @@ fn validRepo(s: []const u8) bool {
     return true;
 }
 
-/// Digests and identities are fixed-width binary values; no API text is
-/// retained in the observation or emitted in a snapshot.
 pub const Digest = [20]u8;
 pub const Identity = [32]u8;
 pub const Lifecycle = enum { open, draft, closed, merged };
@@ -53,9 +46,6 @@ pub const Coverage = enum { complete, partial };
 pub const CheckState = enum { pending, success, failure, neutral, skipped };
 pub const CheckSource = enum { check_run, commit_status };
 
-/// The identity must include the check's stable identity (or status context).
-/// Source keeps a check run and a legacy status with the same identity apart.
-/// updated_at and id form the deterministic ordering of reruns.
 pub const Check = struct {
     source: CheckSource,
     identity: Identity,
@@ -70,8 +60,6 @@ pub const Review = struct {
     submitted_at: i64,
     id: u64,
     decision: ReviewDecision,
-    /// Whether GitHub's observed review applies to the current head. The
-    /// transport must conservatively decide this; branch rules are not known.
     applicable: bool,
 };
 
@@ -106,9 +94,6 @@ pub const Reduction = struct {
     coverage: Coverage,
 };
 
-/// The dimensions of `current` that differ from `previous`; everything differs from no previous snapshot.
-/// Checks and reviews differ only between two complete values: a dimension a partial page left
-/// `incomplete` on either side says nothing about the pull request, so it is never a change.
 pub fn changesBetween(previous: ?Snapshot, current: Snapshot) Changes {
     const old = previous orelse return .{ .head = true, .lifecycle = true, .checks = true, .reviews = true };
     return .{
@@ -119,9 +104,6 @@ pub fn changesBetween(previous: ?Snapshot, current: Snapshot) Changes {
     };
 }
 
-/// The baseline a later poll compares against: `baseline`, except that a checks or reviews value it
-/// could not complete adopts the complete value `current` reports. Without this an `incomplete`
-/// baseline would never compare equal to anything and the dimension could never end the watch.
 pub fn rebase(baseline: Snapshot, current: Snapshot) Snapshot {
     var next = baseline;
     if (baseline.checks == .incomplete) next.checks = current.checks;
@@ -129,9 +111,6 @@ pub fn rebase(baseline: Snapshot, current: Snapshot) Snapshot {
     return next;
 }
 
-/// The transport must collect checks for head_before, re-read head_after,
-/// bound each input slice, and mark truncated or unavailable sources partial.
-/// A head race invalidates the entire observation; nothing stale is emitted.
 pub fn reduce(previous: ?Snapshot, observation: Observation) error{HeadChanged}!Reduction {
     if (!std.mem.eql(u8, &observation.head_before, &observation.head_after)) return error.HeadChanged;
     const snapshot: Snapshot = .{
@@ -202,9 +181,6 @@ fn reduceReviews(reviews: []const Review, coverage: Coverage, requested: bool) R
     return if (approved) .approved else .none;
 }
 
-/// How a watch ended; the tag is the Resolution's `outcome`. `changed`, `closed`,
-/// `merged` and `no_change` deliver the latest snapshot; the failures end a watch
-/// that could not keep observing; the rest refuse before any observation.
 pub const Outcome = enum {
     changed,
     closed,
@@ -218,8 +194,6 @@ pub const Outcome = enum {
     gh_unavailable,
     account_discovery_failed,
 
-    /// Whether the model asked for what it got: a delivered snapshot, even at the deadline. The rest are
-    /// failures it can act on: pick another account, fix access, or call again later.
     pub fn succeeds(self: Outcome) bool {
         return switch (self) {
             .changed, .closed, .merged, .no_change => true,
@@ -235,10 +209,6 @@ pub const Outcome = enum {
     }
 };
 
-/// Whether `current` ends a watch whose first observation was `baseline`. A closed or merged pull request
-/// always ends it. Otherwise a new head, a lifecycle change or a reviews change ends it, and a checks
-/// change ends it only into a settled state: pending moves alone do not. Changes are those of
-/// `changesBetween`, so a dimension that is `incomplete` on either side never ends a watch.
 pub fn endingOutcome(baseline: Snapshot, current: Snapshot) ?Outcome {
     switch (current.lifecycle) {
         .closed => return .closed,
@@ -251,56 +221,38 @@ pub fn endingOutcome(baseline: Snapshot, current: Snapshot) ?Outcome {
     return null;
 }
 
-/// The latest observation a Resolution reports, with what differs from the baseline.
 pub const Latest = struct { snapshot: Snapshot, changed: Changes, coverage: Coverage };
 
-/// The longest a rate-limit hint holds a watch, and so the longest the fetch layer reports.
 pub const max_retry_seconds: i64 = 3600;
-/// Consecutive failed polls that end a watch; one good poll resets the count.
 pub const max_failures = 5;
 
-/// How long a watch waits, in milliseconds. Production waits are the defaults; a loopback fixture scales
-/// every wait down so it sees a poll in milliseconds, never a different decision.
 pub const Pacing = struct {
     poll_ms: u64 = 60_000,
     poll_jitter_ms: u64 = 5000,
-    /// One second of failure backoff and rate-limit waiting.
     second_ms: u64 = 1000,
-    /// The wait when the Host-wide request budget is spent.
     budget_wait_ms: u64 = 40_000,
 
     pub const loopback: Pacing = .{ .poll_ms = 100, .poll_jitter_ms = 10, .second_ms = 10, .budget_wait_ms = 300 };
 };
 
-/// What one watch has decided so far, and the one place that decides what happens next. The worker only
-/// fetches, sleeps and applies the `Decision`; every outcome, count and wait is chosen here.
 pub const Watch = struct {
     pacing: Pacing,
-    /// Spreads the polls of watches that started together.
     seed: u64,
-    /// The first observation, completed by later ones where it was `incomplete`.
     baseline: ?Snapshot = null,
-    /// The latest observation, with what differs from the baseline.
     latest: ?Latest = null,
     failures: u8 = 0,
 
     pub const Fault = enum {
-        /// The token no longer authenticates, or no longer belongs to the bound account.
         revoked,
-        /// The pull request cannot be read under the bound account.
         inaccessible,
-        /// The Host-wide request budget is spent: pacing, not a failure of this watch.
         budget_exhausted,
         rate_limited,
-        /// Anything else that failed this poll: transport, a bad page, a head race.
         transient,
     };
 
     pub const Event = union(enum) {
-        /// The watch's deadline has passed.
         expired,
         observed: struct { snapshot: Snapshot, coverage: Coverage },
-        /// `seen_at` is when the failure was observed, in unix seconds, the clock `retry_at` is on.
         failed: struct { fault: Fault, retry_at: ?i64 = null, seen_at: i64, remaining_ms: u64 },
     };
 
@@ -326,7 +278,6 @@ pub const Watch = struct {
                     self.failures +|= 1;
                     const limited = failed.fault == .rate_limited;
                     const hold_ms = self.backoffMs(failed.retry_at, failed.seen_at);
-                    // A hold that would outlast the deadline is reported now: the model can call again then.
                     if (limited and failed.retry_at != null and hold_ms >= failed.remaining_ms) return self.ended(.rate_limited, failed.retry_at);
                     if (self.failures >= max_failures) return self.ended(if (limited) .rate_limited else .network_failure, failed.retry_at);
                     return .{ .wait_ms = hold_ms };
@@ -343,7 +294,6 @@ pub const Watch = struct {
         return if (modulus == 0) 0 else self.seed % modulus;
     }
 
-    /// A rate-limit time the response named (unix seconds, clamped by the fetch layer), else exponential seconds.
     fn backoffMs(self: *const Watch, retry_at: ?i64, seen_at: i64) u64 {
         const seconds: u64 = if (retry_at) |when|
             @intCast(@max(1, @min(max_retry_seconds, when - seen_at)))
@@ -355,8 +305,6 @@ pub const Watch = struct {
 
 pub const max_resolution_bytes = 8192;
 
-/// Builds the Resolution text of a finished watch from typed values only: no response body, title,
-/// review text or check output can reach it. `retry_at` is reported for `rate_limited` alone.
 pub fn encodeOutcome(buffer: []u8, outcome: Outcome, latest: ?Latest, retry_at: ?i64) error{NoSpaceLeft}![]const u8 {
     var out: std.Io.Writer = .fixed(buffer);
     out.print("{{\"outcome\":\"{s}\"", .{@tagName(outcome)}) catch return error.NoSpaceLeft;
@@ -391,8 +339,6 @@ pub fn encodeOutcome(buffer: []u8, outcome: Outcome, latest: ?Latest, retry_at: 
     return out.buffered();
 }
 
-/// The Resolution of a watch that started without an account: no authenticated account, or several to choose from.
-/// `names` are sorted logins that already passed `validLogin`, so they need no escaping.
 pub fn encodeAccountChoice(buffer: []u8, names: []const []const u8) error{NoSpaceLeft}![]const u8 {
     var out: std.Io.Writer = .fixed(buffer);
     if (names.len == 0) {
@@ -443,7 +389,6 @@ test "PRW-2 typed observations reject head races and report only semantic change
     const changed = try reduce(first.snapshot, obs);
     try std.testing.expect(changed.changed.head and changed.changed.lifecycle);
     try std.testing.expectEqual(Checks.pending, changed.snapshot.checks);
-    // An approval for the old head must be marked inapplicable by the fetcher.
     const old_approval = [_]Review{.{ .reviewer = @splat(1), .submitted_at = 1, .id = 1, .decision = .approved, .applicable = true }};
     obs.head_before = a;
     obs.head_after = a;
@@ -499,7 +444,6 @@ test "PRW-4 latest applicable reviewer decisions determine observed reviews" {
     reviews[1].decision = .dismissed;
     try std.testing.expectEqual(Reviews.none, testReviews(&reviews, .complete, false));
     try std.testing.expectEqual(Reviews.incomplete, testReviews(&reviews, .partial, false));
-    // On a force-push back to A, the newer decision on B is inapplicable.
     const force_push_back = [_]Review{
         .{ .reviewer = one, .submitted_at = 1, .id = 1, .decision = .approved, .applicable = true },
         .{ .reviewer = one, .submitted_at = 2, .id = 2, .decision = .changes_requested, .applicable = false },
@@ -531,11 +475,9 @@ fn testSnapshot(lifecycle: Lifecycle, checks: Checks, reviews: Reviews) Snapshot
 test "PRW-61 a watch ends on a new head, lifecycle, reviews, settled checks or a closed pull request" {
     const base = testSnapshot(.open, .pending, .none);
     try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(base, base));
-    // Checks moving among unsettled states, or out of a settled one, never end a watch alone.
     try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(base, testSnapshot(.open, .incomplete, .none)));
     try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(testSnapshot(.open, .passing, .none), testSnapshot(.open, .pending, .none)));
     try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(testSnapshot(.open, .passing, .none), testSnapshot(.open, .incomplete, .none)));
-    // A partial page is no change either way: PRW-73 owns the whole domain.
     try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(testSnapshot(.open, .incomplete, .none), testSnapshot(.open, .passing, .none)));
     try std.testing.expectEqual(@as(?Outcome, null), endingOutcome(base, testSnapshot(.open, .pending, .incomplete)));
     for ([_]Checks{ .passing, .failing }) |settled| {
@@ -551,7 +493,6 @@ test "PRW-61 a watch ends on a new head, lifecycle, reviews, settled checks or a
     try std.testing.expectEqual(@as(?Outcome, .changed), endingOutcome(base, moved));
     try std.testing.expectEqual(@as(?Outcome, .closed), endingOutcome(base, testSnapshot(.closed, .pending, .none)));
     try std.testing.expectEqual(@as(?Outcome, .merged), endingOutcome(base, testSnapshot(.merged, .pending, .none)));
-    // A pull request that is already closed ends its watch at the baseline.
     const closed = testSnapshot(.closed, .passing, .approved);
     try std.testing.expectEqual(@as(?Outcome, .closed), endingOutcome(closed, closed));
 }
@@ -569,7 +510,6 @@ test "PRW-73 checks and reviews change only between two complete values" {
         const old = testSnapshot(.open, before, .none);
         const new = testSnapshot(.open, after, .none);
         try std.testing.expectEqual(complete and before != after, changesBetween(old, new).checks);
-        // A settled state ends the watch only when the move into it is a real one.
         const ends = complete and before != after and (after == .passing or after == .failing);
         try std.testing.expectEqual(changedIf(ends), endingOutcome(old, new));
     };
@@ -580,9 +520,7 @@ test "PRW-73 checks and reviews change only between two complete values" {
         try std.testing.expectEqual(complete and before != after, changesBetween(old, new).reviews);
         try std.testing.expectEqual(changedIf(complete and before != after), endingOutcome(old, new));
     };
-    // The first observation still differs from nothing in every dimension.
     try std.testing.expectEqual(Changes{ .head = true, .lifecycle = true, .checks = true, .reviews = true }, changesBetween(null, testSnapshot(.open, .incomplete, .incomplete)));
-    // A head or lifecycle move ends the watch whatever the partial dimensions say.
     var moved = testSnapshot(.open, .incomplete, .incomplete);
     moved.head = @splat(0xcd);
     try std.testing.expectEqual(@as(?Outcome, .changed), endingOutcome(testSnapshot(.open, .incomplete, .incomplete), moved));
@@ -593,7 +531,6 @@ test "PRW-74 a baseline completes only the dimensions it could not read" {
     for (all_checks) |before| for (all_checks) |after| {
         const next = rebase(testSnapshot(.open, before, .approved), testSnapshot(.open, after, .none));
         try std.testing.expectEqual(if (before == .incomplete) after else before, next.checks);
-        // Reviews were complete in the baseline, so they never move.
         try std.testing.expectEqual(Reviews.approved, next.reviews);
     };
     for (all_reviews) |before| for (all_reviews) |after| {
@@ -601,7 +538,6 @@ test "PRW-74 a baseline completes only the dimensions it could not read" {
         try std.testing.expectEqual(if (before == .incomplete) after else before, next.reviews);
         try std.testing.expectEqual(Checks.pending, next.checks);
     };
-    // Everything else stays the baseline's: the head and lifecycle are compared, never adopted.
     var current = testSnapshot(.draft, .passing, .approved);
     current.head = @splat(0xcd);
     current.observed_at = 99;
@@ -631,16 +567,13 @@ fn expectEnd(outcome: Outcome, retry_at: ?i64, decision: Watch.Decision) !void {
 
 test "PRW-75 a watch polls until a real change, and a partial page neither ends it nor blinds it" {
     var state: Watch = .{ .pacing = .{ .poll_ms = 1000, .poll_jitter_ms = 100 }, .seed = 7 };
-    // Every poll waits the interval plus this watch's own jitter.
     try expectWait(1007, state.step(seen(testSnapshot(.open, .pending, .none), .complete)));
     try expectWait(1007, state.step(seen(testSnapshot(.open, .pending, .none), .complete)));
-    // One bad reviews page reads as incomplete reviews: no change, and the gap is reported as partial coverage.
     try expectWait(1007, state.step(seen(testSnapshot(.open, .pending, .incomplete), .partial)));
     try std.testing.expectEqual(Coverage.partial, state.latest.?.coverage);
     try std.testing.expectEqual(Changes{}, state.latest.?.changed);
     try expectWait(1007, state.step(seen(testSnapshot(.open, .pending, .none), .complete)));
     try std.testing.expectEqual(Reviews.none, state.baseline.?.reviews);
-    // A real change ends it with the latest snapshot and what differs from the baseline.
     var moved = testSnapshot(.open, .pending, .none);
     moved.head = @splat(0xcd);
     const ended = state.step(seen(moved, .complete));
@@ -648,15 +581,12 @@ test "PRW-75 a watch polls until a real change, and a partial page neither ends 
     try std.testing.expectEqual(Changes{ .head = true }, ended.end.latest.?.changed);
     try std.testing.expectEqualSlices(u8, &moved.head, &ended.end.latest.?.snapshot.head);
 
-    // A baseline whose checks were incomplete takes the first complete value, so settling later still ends it.
     var partial_first: Watch = .{ .pacing = .{}, .seed = 0 };
     _ = partial_first.step(seen(testSnapshot(.open, .incomplete, .none), .partial));
     try std.testing.expect(partial_first.step(seen(testSnapshot(.open, .passing, .none), .complete)) == .wait_ms);
-    // The poll that first completes the checks is the baseline, not a change; the next move ends the watch.
     try std.testing.expectEqual(Checks.passing, partial_first.baseline.?.checks);
     try expectEnd(.changed, null, partial_first.step(seen(testSnapshot(.open, .failing, .none), .complete)));
 
-    // Closed and merged end a watch at the first sight of them.
     var closed: Watch = .{ .pacing = .{}, .seed = 0 };
     try expectEnd(.closed, null, closed.step(seen(testSnapshot(.closed, .pending, .none), .complete)));
     var merged: Watch = .{ .pacing = .{}, .seed = 0 };
@@ -665,7 +595,6 @@ test "PRW-75 a watch polls until a real change, and a partial page neither ends 
 
 test "PRW-76 failures back off, recover, and end the watch only when they cannot be waited out" {
     const pacing: Pacing = .{ .second_ms = 1000, .budget_wait_ms = 400 };
-    // Five transient failures in a row end it as a network failure, each waiting twice as long as the last.
     var failing: Watch = .{ .pacing = pacing, .seed = 0 };
     _ = failing.step(seen(testSnapshot(.open, .pending, .none), .complete));
     for ([_]u64{ 2000, 4000, 8000, 16_000 }) |hold| try expectWait(hold, failing.step(failedPoll(.transient, null, 3_600_000)));
@@ -673,47 +602,39 @@ test "PRW-76 failures back off, recover, and end the watch only when they cannot
     try expectEnd(.network_failure, null, network);
     try std.testing.expect(network.end.latest != null);
 
-    // A good poll in between resets the count: four more failures are all waited out.
     var recovering: Watch = .{ .pacing = pacing, .seed = 0 };
     for (0..4) |_| try std.testing.expect(recovering.step(failedPoll(.transient, null, 3_600_000)) == .wait_ms);
     _ = recovering.step(seen(testSnapshot(.open, .pending, .none), .complete));
     for (0..4) |_| try std.testing.expect(recovering.step(failedPoll(.transient, null, 3_600_000)) == .wait_ms);
     try expectEnd(.network_failure, null, recovering.step(failedPoll(.transient, null, 3_600_000)));
 
-    // A rate limit whose named time lies past the deadline ends at once with that time; a shorter one waits it out.
     var limited: Watch = .{ .pacing = pacing, .seed = 0 };
     try expectEnd(.rate_limited, 1030, limited.step(failedPoll(.rate_limited, 1030, 20_000)));
     var waits: Watch = .{ .pacing = pacing, .seed = 0 };
     try expectWait(30_000, waits.step(failedPoll(.rate_limited, 1030, 60_000)));
     try std.testing.expect(waits.step(failedPoll(.rate_limited, 1030, 30_000)) == .end);
-    // Without a named time, repeated rate limits end as rate_limited after the same five tries.
     var unnamed: Watch = .{ .pacing = pacing, .seed = 0 };
     for (0..4) |_| try std.testing.expect(unnamed.step(failedPoll(.rate_limited, null, 3_600_000)) == .wait_ms);
     try expectEnd(.rate_limited, null, unnamed.step(failedPoll(.rate_limited, null, 3_600_000)));
-    // A rate limit that comes last names the failure even after transient ones.
     var mixed: Watch = .{ .pacing = pacing, .seed = 0 };
     for (0..4) |_| _ = mixed.step(failedPoll(.transient, null, 3_600_000));
     try expectEnd(.rate_limited, null, mixed.step(failedPoll(.rate_limited, null, 3_600_000)));
-    // A named time already in the past still waits one second, never zero.
     var past: Watch = .{ .pacing = pacing, .seed = 0 };
     try expectWait(1000, past.step(failedPoll(.rate_limited, 900, 3_600_000)));
 }
 
 test "PRW-77 pacing, revocation, inaccessibility and the deadline" {
     const pacing: Pacing = .{ .second_ms = 1000, .budget_wait_ms = 400 };
-    // A spent request budget paces the watch without counting as one of its failures.
     var paced: Watch = .{ .pacing = pacing, .seed = 5 };
     for (0..4) |_| _ = paced.step(failedPoll(.transient, null, 3_600_000));
     for (0..10) |_| try expectWait(405, paced.step(failedPoll(.budget_exhausted, null, 3_600_000)));
     try expectEnd(.network_failure, null, paced.step(failedPoll(.transient, null, 3_600_000)));
 
-    // A token that stopped authenticating, or a pull request that cannot be read, ends it at the first sight.
     var revoked: Watch = .{ .pacing = pacing, .seed = 0 };
     try expectEnd(.revoked, null, revoked.step(failedPoll(.revoked, null, 3_600_000)));
     var inaccessible: Watch = .{ .pacing = pacing, .seed = 0 };
     try expectEnd(.pr_inaccessible, null, inaccessible.step(failedPoll(.inaccessible, null, 3_600_000)));
 
-    // The deadline ends it as no_change with the latest snapshot, or with none when no poll ever succeeded.
     var never: Watch = .{ .pacing = pacing, .seed = 0 };
     const empty = never.step(.expired);
     try expectEnd(.no_change, null, empty);
@@ -724,7 +645,6 @@ test "PRW-77 pacing, revocation, inaccessibility and the deadline" {
     try expectEnd(.no_change, null, late);
     try std.testing.expect(late.end.latest != null);
 
-    // A model gets a success only for a delivered snapshot.
     for (std.enums.values(Outcome)) |outcome| {
         const delivered = outcome == .changed or outcome == .closed or outcome == .merged or outcome == .no_change;
         try std.testing.expectEqual(delivered, outcome.succeeds());
@@ -742,7 +662,6 @@ test "PRW-62 a Resolution holds only typed values" {
         "{\"outcome\":\"no_change\",\"snapshot\":{\"observed_at\":7,\"head_sha\":\"abababababababababababababababababababab\",\"lifecycle\":\"open\",\"checks\":\"pending\",\"reviews\":\"none\"},\"changed\":[],\"coverage\":\"complete\"}",
         try encodeOutcome(&buffer, .no_change, .{ .snapshot = testSnapshot(.open, .pending, .none), .changed = .{}, .coverage = .complete }, 99),
     );
-    // A watch that never saw the pull request says so, rather than reporting a snapshot it does not have.
     try std.testing.expectEqualStrings("{\"outcome\":\"no_change\",\"snapshot\":null}", try encodeOutcome(&buffer, .no_change, null, null));
     try std.testing.expectEqualStrings("{\"outcome\":\"rate_limited\",\"snapshot\":null,\"retry_at\":1234}", try encodeOutcome(&buffer, .rate_limited, null, 1234));
     try std.testing.expectEqualStrings("{\"outcome\":\"rate_limited\",\"snapshot\":null,\"retry_at\":null}", try encodeOutcome(&buffer, .rate_limited, null, null));

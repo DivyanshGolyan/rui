@@ -40,7 +40,6 @@ pub const Target = struct {
         allocator.free(self.build);
     }
 
-    /// Whether this build is the release `expected` names.
     pub fn isRelease(self: Target, expected: release.Version) bool {
         return self.version.order(expected) == .eq;
     }
@@ -59,7 +58,6 @@ test "SH-135 absent Store owner is not started by handover observation" {
     const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &environment, .preopens = .empty };
     var batch = try restart(init, std.testing.allocator, .{ .home = root, .scope = .{ .store = root } });
     defer batch.deinit(std.testing.allocator);
-    // The Store scope names exactly one Host, and the absent owner needs no lease.
     try std.testing.expectEqual(@as(usize, 1), batch.entries.len);
     try std.testing.expectEqualStrings(root, batch.entries[0].directory.?);
     try std.testing.expectEqualDeep(activation.Selected{ .outcome = .not_needed }, batch.selected(root));
@@ -81,7 +79,6 @@ test "SH-135 a Store scope names only its own directory, however many other Stor
     const init: std.process.Init = .{ .minimal = .{ .args = .{ .vector = &.{} }, .environ = .empty }, .arena = &arena, .gpa = std.testing.allocator, .io = io, .environ_map = &environment, .preopens = .empty };
     var batch = try restart(init, std.testing.allocator, .{ .home = root, .scope = .{ .store = root } });
     defer batch.deinit(std.testing.allocator);
-    // The Store scope names exactly one Host, and an absent owner needs no lease.
     try std.testing.expectEqual(@as(usize, 1), batch.entries.len);
     try std.testing.expectEqualStrings(root, batch.entries[0].directory.?);
     try std.testing.expectEqualDeep(activation.Selected{ .outcome = .not_needed }, batch.selected(root));
@@ -133,9 +130,6 @@ pub fn discover(init: std.process.Init, allocator: std.mem.Allocator, home: []co
     return .{ .entries = try entries.toOwnedSlice(allocator) };
 }
 
-/// Which Hosts a restart considers. `.store` is an ordinary start's handover:
-/// one Store's directory, uid-wide discovery skipped, and only a Host that
-/// `startHandoverEligible` admits is activated. Any other Host stays untouched.
 pub const Scope = union(enum) {
     all,
     store: []const u8,
@@ -191,7 +185,6 @@ pub fn restart(init: std.process.Init, allocator: std.mem.Allocator, options: Op
     return batch;
 }
 
-/// One Store's handover: the batch holds exactly one entry, placed by its directory.
 fn restartStore(init: std.process.Init, allocator: std.mem.Allocator, options: Options, directory: []const u8) !Batch {
     const entries = try allocator.alloc(Entry, 1);
     entries[0] = .{ .state = .{ .outcome = .not_needed } };
@@ -212,7 +205,6 @@ fn storeState(init: std.process.Init, allocator: std.mem.Allocator, options: Opt
         .unsupported => |reason| return .{ .outcome = .{ .unsupported = reason } },
         .managed => {},
     }
-    // An unusable installation keeps the Host as it is: the caller keeps its original report.
     var owned: ?Target = null;
     defer if (owned) |target| target.deinit(allocator);
     const target: *const Target = options.target orelse selected: {

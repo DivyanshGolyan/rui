@@ -118,7 +118,6 @@ test("status agrees with native and CLI inspection for configured and loaded too
 	const storeDirectory = join(root, "store");
 	const interfaceSettings = { dir: join(root, "interface") };
 	mkdirSync(storeDirectory, { mode: 0o700 });
-	// CLI readers resolve the saved interface placement; the child Host uses it too.
 	writeFileSync(join(storeDirectory, "host.json"), JSON.stringify({ interface: interfaceSettings }), { mode: 0o600 });
 	const rui = await connect({ store: { sqlite: { dir: storeDirectory } }, interface: interfaceSettings, execution: { paused: true } });
 	try {
@@ -285,7 +284,6 @@ test("create parent inherits binding and refuses widening as field-specific requ
 			[{ workspace: tmpdir() }, "parent_workspace_forbidden"],
 			[{ parent: "zzzzzz" }, "unknown_session"],
 		] as const) {
-			// Exercise Host validation for values a JavaScript caller can still send.
 			await assert.rejects(rui.sessions.create({ ...childSpec, ...overrides } as never, { idempotencyKey: `parent:${code}` }),
 				(error: unknown) => error instanceof RuiRequestError && error.code === code);
 		}

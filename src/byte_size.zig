@@ -1,7 +1,5 @@
-//! How a byte count reads on a screen: thousands of bytes, with one decimal below 9.95 KB.
 const std = @import("std");
 
-/// Total over u64: a size a Host reported for a part can be any decimal, so rounding saturates.
 pub fn kilobytes(bytes: u64, buffer: *[24]u8) []const u8 {
     const tenths = (bytes +| 50) / 100;
     if (tenths < 100) return std.fmt.bufPrint(buffer, "{d}.{d} KB", .{ tenths / 10, tenths % 10 }) catch unreachable;

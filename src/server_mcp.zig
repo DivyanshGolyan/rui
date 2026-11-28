@@ -25,7 +25,6 @@ const labels: action_attempt.Labels = .{
 
 pub const Active = struct {
     attempt: action_attempt.Attempt = undefined,
-    /// Taken from the admitted Parts, so later reads and settlement never reach through Host.
     store: *store.Store = undefined,
     arena: std.heap.ArenaAllocator,
     running: Running = undefined,
@@ -160,7 +159,6 @@ pub const Calls = struct {
     }
 };
 
-/// Owns the replay cursor while intake scans and copies the borrowed MCP data.
 const ImageDecoder = struct {
     encoded: []const u8 = "",
     decoder: @import("mcp/result_parts.zig").Decoder = undefined,
@@ -193,7 +191,6 @@ const ImageDecoder = struct {
 
 const Rendered = union(enum) { code: @import("mcp/result_text.zig").Code, failed: @import("result_fault.zig").Failure };
 
-/// The ending and decoder borrow Running's answer until this function returns.
 fn renderResult(result: *@import("tool_result.zig").Result, ended: @import("mcp/result_text.zig").Ended) Rendered {
     var sink: ResultSink = .{ .out = result.text(), .result = result };
     const code = @import("mcp/result_text.zig").render(&sink, ended) catch |err| return .{ .failed = sink.failure orelse .{ .capture = err } };
@@ -237,7 +234,6 @@ const ResultSink = struct {
     }
 };
 
-/// Complete while Running still owns the response and any borrowed bytes.
 noinline fn complete(results: tool_result.Results, active: *Active, ended: @import("mcp/result_text.zig").Ended) void {
     const result = results.create(active.attempt.binding.action_id, active.profile) catch |err| {
         _ = active.attempt.settle(.{ .fence = .{ .phase = "MCP result creation", .fault = .{ .capture = err } } });
@@ -661,7 +657,6 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         try execution_state.custody.releaseUnused(recycled);
     }
 }
-// Helpers for MCP adapter tests; keep the returned ending alive with Running.
 const adapter_test_text = @import("mcp/result_text.zig");
 const adapter_test_retention = @import("output_retention.zig");
 const adapter_test_script = @import("mcp/test_server.zig");
@@ -990,9 +985,6 @@ test "MCP image part limit accounts for empty text tails" {
     }
 }
 
-// Exercise the adapter after its response has arrived, with control changes
-// committed immediately before delivery. Calls.service normally checks control
-// before polling, so this is the narrow race between that check and complete.
 test "MCP retained response follows the actual delivery outcome" {
     const testing = store.testing;
     const tools = @import("tools.zig");

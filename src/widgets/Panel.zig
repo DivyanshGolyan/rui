@@ -9,7 +9,6 @@ const RowInset = @import("RowInset.zig");
 
 pub const value_column: u16 = 19;
 
-/// The right edge and width of a standard field value, after the row inset.
 pub fn valueEnd(width: u16) u16 {
     return RowInset.bounds(width).end;
 }
@@ -38,12 +37,10 @@ pub const Style = struct {
     rule: ?vaxis.Cell = null,
 };
 
-/// Caller-set inputs, replaced whole by `present`.
 pub const Props = struct {
     title: []const u8 = "",
     subtitle: ?[]const u8 = null,
     title_widget: ?vxfw.Widget = null,
-    /// A dialog centres its title and subtitle across the panel; settings pages keep them left.
     show_title: bool = true,
     centered_heading: bool = false,
     top_rule: bool = true,
@@ -70,7 +67,6 @@ scroll: usize = 0,
 targets: []const Target = &.{},
 hover: Hover = .{},
 
-/// Stores the caller's inputs for the next draw, keeping the selection and an open choice valid for them.
 pub fn present(self: *Self, props: Props) void {
     self.props = props;
     const count = props.fields.len + props.actions.len;
@@ -102,7 +98,6 @@ pub fn openChoice(self: *Self, labels: []const []const u8, current: ?usize) void
     self.choice = .{ .field = self.selected, .labels = labels, .current = checked, .selected = checked orelse 0 };
 }
 
-/// Moves the highlight of the open choice to `index`; nothing when no choice is open or it has no such label.
 pub fn selectChoice(self: *Self, index: usize) void {
     if (self.choice) |*choice| if (index < choice.labels.len) {
         choice.selected = index;
@@ -161,7 +156,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     try self.eventFor(ctx, input, null);
 }
 
-/// Applies a semantic traversal using the caller's sole order algorithm.
 pub fn traverse(self: *Self, ctx: *vxfw.EventContext, reverse: bool, comptime nextTarget: anytype) !void {
     const order = try ctx.alloc.alloc(usize, self.targets.len);
     defer ctx.alloc.free(order);
@@ -1304,9 +1298,7 @@ test "Panel centres a dialog's title and subtitle and keeps settings headings le
     for ([_]bool{ false, true }) |centered| for ([_]u16{ 0, 1, 2, 7, 8, 12, 13, 40 }) |width| {
         var panel: Self = .{ .props = .{ .title = "Welcome", .subtitle = "Sign in.", .centered_heading = centered, .top_rule = false, .natural_height = true, .actions = &.{"Close"} } };
         const surface = try panel.widget().draw(ctx.withConstraints(.{}, .{ .width = width, .height = 10 }));
-        // Below 12 columns the subtitle wraps; the heading still draws in bounds.
         if (width < 12) continue;
-        // "Welcome" is 7 wide: centred it starts at (width - 7) / 2, never left of column 1.
         const title_col: u16 = if (centered) @max(1, (width - 7) / 2) else 1;
         try std.testing.expectEqualStrings("W", surface.readCell(title_col, 0).char.grapheme);
         try std.testing.expect(surface.readCell(title_col, 0).style.bold);
@@ -1436,7 +1428,6 @@ test "SUI-184 a Panel keeps its selection and open choice fitted to its inputs, 
     };
     var panel: Self = .{};
 
-    // Select: a selectable field or an action, never a read-only or hidden field or a row past the end.
     panel.present(.{ .fields = &fields, .actions = &.{"Save"} });
     for ([_]struct { at: usize, want: usize }{
         .{ .at = 3, .want = 3 },
@@ -1450,7 +1441,6 @@ test "SUI-184 a Panel keeps its selection and open choice fitted to its inputs, 
         try std.testing.expectEqual(row.want, panel.selectedIndex());
     }
 
-    // Select choice: only an open choice's highlight moves, and only to one of its labels.
     panel.selectChoice(1);
     try std.testing.expect(panel.choice == null);
     panel.select(3);
@@ -1461,7 +1451,6 @@ test "SUI-184 a Panel keeps its selection and open choice fitted to its inputs, 
     try std.testing.expectEqual(@as(usize, 1), panel.choice.?.selected);
     panel.closeChoice();
 
-    // Present: the selection fits the new row count, to nothing for no inputs, and an open choice whose field is gone closes.
     panel.select(4);
     panel.choice = .{ .field = 3, .labels = &.{ "x", "y" }, .current = null, .selected = 0 };
     panel.present(.{ .fields = fields[0..4], .actions = &.{"Save"} });

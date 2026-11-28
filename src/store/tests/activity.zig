@@ -499,7 +499,6 @@ test "live tool activity survives completed Turns and split result pages" {
             try std.testing.expectEqual(@as(usize, 0), frozen.count);
             try std.testing.expectEqual(@as(u64, 2), frozen.aggregates.?.call_activity.total);
             try std.testing.expectEqual(next.operation_id, frozen.aggregates.?.call_activity.entries[0].operation);
-            // INS-7: a page of some kinds does not read the aggregates, so it reports them as not read, never as none waiting.
             for ([_]protocol.ActivityPage.Kinds{ .initOne(.admission), .initMany(&.{ .admission, .user }) }) |kinds| for ([_]@TypeOf(request.direction){ .forward, .backward }) |direction| {
                 var narrowed: protocol.ActivityPage = .{ .kinds = kinds, .direction = direction, .limit = 1 };
                 try narrowed.session.set(session.slice());
@@ -640,7 +639,6 @@ test "a web search call shows as its line, in the conversation and the activity,
             try std.testing.expectEqual(@as(usize, 2), older.count);
             try std.testing.expectEqualStrings(expected[2][0], older.items[0].value.hosted_call.presentation.line.?.words.slice());
 
-            // The facts each search saved, newest first: its action, every target in provider order, how many, and the pattern.
             const Facts = struct { kind: @import("../../hosted_action.zig").HostedAction, targets: []const []const u8, pattern: ?[]const u8 = null };
             const facts = [_]Facts{
                 .{ .kind = .find_in_page, .targets = &.{"ziglang.org"}, .pattern = "Io" },
@@ -659,7 +657,6 @@ test "a web search call shows as its line, in the conversation and the activity,
                 try std.testing.expectEqual(@as(u64, facts[calls].targets.len), hosted.action.targets_total);
                 try std.testing.expectEqual(facts[calls].targets.len, hosted.action.targets.served().len);
                 try std.testing.expectEqual(facts[calls].pattern != null, hosted.action.pattern != null);
-                // Each exact string opens by its field, targets first and then the pattern; the field after the last names nothing.
                 var strings: [3][]const u8 = undefined;
                 @memcpy(strings[0..facts[calls].targets.len], facts[calls].targets);
                 var held = facts[calls].targets.len;
@@ -684,7 +681,6 @@ test "a web search call shows as its line, in the conversation and the activity,
     }.run);
 }
 
-/// Settles `items` as one Operation's output and returns the Session.
 fn settleHostedItems(storage: *Store, tmp: *std.testing.TmpDir, items: []const []const u8) !protocol.Bounded(protocol.max_session_bytes) {
     const session = try configureTestSession(storage, "hosted-config");
     try submitTestMessage(storage, tmp, "hosted-input", "hosted-key", session.slice(), "search");
@@ -717,7 +713,6 @@ test "a web search that names many targets serves the first eight, keeps up to s
             var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer memory.deinit();
             const arena = memory.allocator();
-            // Nine and sixty-four queries are kept whole; seventy keep sixty-four, the most one item holds.
             const counts = [_]usize{ 9, 64, 70 };
             const kept = [_]u64{ 9, 64, 64 };
             var items: [counts.len][]const u8 = undefined;
@@ -729,7 +724,6 @@ test "a web search that names many targets serves the first eight, keeps up to s
             var seen: usize = 0;
             for (activity.items[0..activity.count]) |item| switch (item.value) {
                 .hosted_call => |hosted| {
-                    // The page is newest first, so the last item settled comes first.
                     const which = counts.len - 1 - seen;
                     try std.testing.expectEqual(kept[which], hosted.action.targets_total);
                     try std.testing.expectEqual(@as(usize, 8), hosted.action.targets.served().len);
@@ -744,12 +738,10 @@ test "a web search that names many targets serves the first eight, keeps up to s
                         const count = try reader.read(0, &bytes);
                         try std.testing.expectEqualStrings(text, bytes[0..count]);
                     }
-                    // The ninth target is held but not served, and a search has no pattern, so field 8 names nothing, as `body` says.
                     try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = session, .position = item.position, .field = 8 }));
                     seen += 1;
                 },
                 .assistant => {
-                    // Only a hosted row holds more than one exact text: a field past the first names nothing on any other row.
                     try std.testing.expectError(error.ContentNotFound, storage.openActivityContent(&.{ .session = session, .position = item.position, .ordinal = item.ordinal, .field = 1 }));
                     var reader: content_domain.ContentReader = undefined;
                     reader.open(try storage.openActivityContent(&.{ .session = session, .position = item.position, .ordinal = item.ordinal }));
@@ -768,7 +760,6 @@ test "a hosted search whose saved facts cannot have come from a settlement reads
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             const Corruption = struct { name: []const u8, sql: [:0]const u8, count: ?u64 = null };
-            // Item 0 is a search with two targets; item 1 is a find in a page, with one target and a pattern.
             const mutations = [_]Corruption{
                 .{ .name = "an action of none that holds targets", .sql = "UPDATE model_output_item SET hosted_action=0 WHERE item_ordinal=0 AND item_kind=5" },
                 .{ .name = "an action of none that holds a pattern", .sql = "UPDATE model_output_item SET hosted_action=0 WHERE item_ordinal=1 AND item_kind=5" },
@@ -793,7 +784,6 @@ test "a hosted search whose saved facts cannot have come from a settlement reads
                     "{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"queries\":[\"first-target\",\"second-target\"]}}",
                     "{\"type\":\"web_search_call\",\"id\":\"ws2\",\"action\":{\"type\":\"find_in_page\",\"url\":\"site.example\",\"pattern\":\"the-pattern\"}}",
                 });
-                // Whole before the damage: both searches read.
                 const whole = try store_core.activityPageForTesting(&storage, .{ .session = session, .direction = .backward });
                 try std.testing.expect(whole.count >= 3);
                 if (mutation.count) |count| {
@@ -817,7 +807,6 @@ test "a hosted action outside the four kinds cannot be saved" {
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             _ = try settleHostedItems(&storage, &tmp, &.{"{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"query\":\"zig\"}}"});
-            // The CHECK on the column refuses it on both engines, so the read's own refusal of such a value is a second line, not a reachable state.
             const refused = if (store_testing.exec(&storage, "UPDATE model_output_item SET hosted_action=4 WHERE item_kind=5", .{})) |_| false else |_| true;
             try std.testing.expect(refused);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT hosted_action FROM model_output_item WHERE item_kind=5", .{}));
@@ -851,7 +840,6 @@ test "the step to format 96 reads a search saved as a sentence as a search with 
             try request.session.set("d8mv7p");
             const page = try store_core.activityPageForTesting(&storage, .{ .session = request.session, .direction = .backward });
             try std.testing.expectEqual(@as(u64, 2), try store_testing.queryU64(&storage, "SELECT count(*) FROM model_output_item WHERE item_kind=5 AND hosted_action=0", .{}));
-            // The failed search stays failed through the step, and neither row has anything to open.
             var seen: usize = 0;
             for (page.items[0..page.count]) |item| if (item.value == .hosted_call) {
                 const hosted = item.value.hosted_call;
@@ -870,8 +858,6 @@ test "the step to format 96 reads a search saved as a sentence as a search with 
     }.run);
 }
 
-/// Format 97 rows for the step to 98: calls on one operation whose saved line the step must sort into a label, a subject or neither.
-/// Contents 100 to 103 are tool names and 104 to 110 call ids, each with its real digest.
 fn callLines97() old_format.Start {
     return .{ .format = 97, .sql = .{ .per_engine = .{
         .sqlite = "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(100,X'2d872b97bcf4ee4694ca276ffe13d096a379706db977b411cd9a8c0f1fa011c8',13,0,X'6d6573736167655f6167656e74'),(101,X'0d38ecfd3259949a32faa2b7729ae39148750e83cca4a0477d1499c5f439c5b5',15,0,X'726561645f7472616e736372697074'),(102,X'59bdea1dc6d57f7e3449c2e9e2d80fcc83236681969ac401ccec2e5adbb99c9e',10,0,X'66657463685f70616765'),(103,X'19def275b4f6517f179272b70ba3c7bc3fd56069c4f50b04c0b8811d1d9693dd',10,0,X'66696e645f746f6f6c73'),(104,X'504f3efb93f8334c0c667ca164d6be548cc14d583d8f04cd037eb5e8861310ab',6,0,X'63616c6c2d30'),(105,X'6eb3318760b251c70e4da6f829f65508c756e4932ac1fb77c884210f43d3274c',6,0,X'63616c6c2d31'),(106,X'9f183c02ba21bb6312bfb58c5372fc8784e96e4e3904abf11d80e7e05d0ab92b',6,0,X'63616c6c2d32'),(107,X'a65a971eb71791a3de3c80887dbbe37a100a8870d66ab594eab25acc90b2858a',6,0,X'63616c6c2d33'),(108,X'960fb5898e77f51790604f705eacbde5f1a1b90a7539515906d737b62085a751',6,0,X'63616c6c2d34'),(109,X'ae305eb6f9697fbb744602086e4ca27648b6e090cff0db9602922d9dfa20381e',6,0,X'63616c6c2d35');" ++
@@ -896,18 +882,14 @@ test "the step to format 98 keeps a Bash or MCP call's saved line as its label a
             defer storage.close() catch unreachable;
             const Row = struct { ordinal: u64, label: ?[]const u8, subject: ?[]const u8 };
             const rows = [_]Row{
-                // The baseline's Bash calls keep what they said.
                 .{ .ordinal = 0, .label = "Run first command", .subject = null },
                 .{ .ordinal = 1, .label = "Run second command", .subject = null },
-                // A core call keeps no label, and the Session its saved words named becomes its subject.
                 .{ .ordinal = 2, .label = null, .subject = "d8mv7p" },
                 .{ .ordinal = 3, .label = null, .subject = "d8mv7p" },
                 .{ .ordinal = 4, .label = null, .subject = null },
-                // An MCP call keeps its description, or the tool's name it read as when it gave none; a built-in with fixed words keeps neither.
                 .{ .ordinal = 5, .label = "Fetch the docs page", .subject = null },
                 .{ .ordinal = 6, .label = "fetch_page", .subject = null },
                 .{ .ordinal = 7, .label = null, .subject = null },
-                // A Bash call whose label is the tool's name keeps it.
                 .{ .ordinal = 8, .label = "bash", .subject = null },
             };
             for (rows) |row| {
@@ -928,7 +910,6 @@ test "the step to format 98 keeps a Bash or MCP call's saved line as its label a
     }.run);
 }
 
-/// Format 97 rows that turn the baseline's second call into a `message_agent` call saved as "Message d8mv7p".
 fn messageLine97() old_format.Start {
     return .{ .format = 97, .sql = .{ .per_engine = .{
         .sqlite = "INSERT INTO content(content_id,digest,byte_length,private,payload) VALUES(100,X'2d872b97bcf4ee4694ca276ffe13d096a379706db977b411cd9a8c0f1fa011c8',13,0,X'6d6573736167655f6167656e74'),(101,X'0d38ecfd3259949a32faa2b7729ae39148750e83cca4a0477d1499c5f439c5b5',15,0,X'726561645f7472616e736372697074'),(102,X'59bdea1dc6d57f7e3449c2e9e2d80fcc83236681969ac401ccec2e5adbb99c9e',10,0,X'66657463685f70616765'),(103,X'19def275b4f6517f179272b70ba3c7bc3fd56069c4f50b04c0b8811d1d9693dd',10,0,X'66696e645f746f6f6c73'),(104,X'504f3efb93f8334c0c667ca164d6be548cc14d583d8f04cd037eb5e8861310ab',6,0,X'63616c6c2d30'),(105,X'6eb3318760b251c70e4da6f829f65508c756e4932ac1fb77c884210f43d3274c',6,0,X'63616c6c2d31'),(106,X'9f183c02ba21bb6312bfb58c5372fc8784e96e4e3904abf11d80e7e05d0ab92b',6,0,X'63616c6c2d32'),(107,X'a65a971eb71791a3de3c80887dbbe37a100a8870d66ab594eab25acc90b2858a',6,0,X'63616c6c2d33'),(108,X'960fb5898e77f51790604f705eacbde5f1a1b90a7539515906d737b62085a751',6,0,X'63616c6c2d34'),(109,X'ae305eb6f9697fbb744602086e4ca27648b6e090cff0db9602922d9dfa20381e',6,0,X'63616c6c2d35');" ++
@@ -951,14 +932,12 @@ test "TPR-4 a call saved before format 98 reads its line from what the step kept
             var request: protocol.ActivityPage = .{};
             try request.session.set("brhkcj");
             try expectCallWords(&storage, request, "Message d8mv7p");
-            // The Store holds no copy of the words: renaming the peer changes the row saved before.
             try store_testing.exec(&storage, "UPDATE session SET label='Review the WAL' WHERE session_ref='d8mv7p'", .{});
             try expectCallWords(&storage, request, "Message Review the WAL");
         }
     }.run);
 }
 
-/// The Activity words of the baseline's two calls: the first is Bash, the second says `second`.
 fn expectCallWords(storage: *Store, request: protocol.ActivityPage, second: []const u8) !void {
     const page = try store_core.activityPageForTesting(storage, request);
     var seen: [2]bool = .{ false, false };
@@ -1213,7 +1192,6 @@ test "instruction rows serve each entry that gave the model its instructions, at
             .encoded = "{\"entries\":[{\"name\":\"audit\",\"description\":\"Audit a change\",\"path\":\"/skills/audit/SKILL.md\"}]}",
             .instruction = "Available skills: audit at /skills/audit/SKILL.md",
         } };
-        /// The entries in position order: the catalog's, then each update after the revision-one baseline, which a Turn was given. `revision` is null exactly for the catalog.
         const Expected = struct { text: []const u8, revision: ?u64 };
         const rows = blk: {
             var table: [17]Expected = undefined;
@@ -1252,7 +1230,6 @@ test "instruction rows serve each entry that gave the model its instructions, at
                 try answerTestTurn(&storage, &tmp, session.slice(), name, &answer);
             }
 
-            // Only instruction rows, across the 16-row page boundary.
             var request: protocol.ActivityPage = .{ .kinds = .initOne(.instruction) };
             try request.session.set(session.slice());
             var seen: usize = 0;
@@ -1281,7 +1258,6 @@ test "instruction rows serve each entry that gave the model its instructions, at
             try std.testing.expectEqual(rows.len, seen);
             try std.testing.expectEqual(@as(usize, 2), pages);
 
-            // Every kind, in position order: instruction rows sit among the user and assistant rows.
             var all: protocol.ActivityPage = .{};
             try all.session.set(session.slice());
             var previous: ?struct { position: u64, ordinal: u64 } = null;
@@ -1304,7 +1280,6 @@ test "instruction rows serve each entry that gave the model its instructions, at
             }
             try std.testing.expectEqualSlices(usize, &.{ rows.len, 17, 17 }, &counts);
 
-            // Backward paging serves the newest instruction first, and a filter that omits the kind serves none.
             var backward: protocol.ActivityPage = .{ .direction = .backward, .kinds = .initOne(.instruction), .limit = 1 };
             try backward.session.set(session.slice());
             const newest = try store_core.activityPageForTesting(&storage, backward);
@@ -1322,7 +1297,6 @@ test "instruction rows serve each entry that gave the model its instructions, at
                 others.ordinal = page.items[page.count - 1].ordinal;
             }
 
-            // A private instruction is refused, not served.
             const refused = try store_testing.queryU64(&storage, "SELECT session_position FROM conversation_entry WHERE session_ref=?1 AND entry_kind=2 ORDER BY session_position LIMIT 1 OFFSET 3", .{session.slice()});
             try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND session_position=?2)", .{ session.slice(), refused });
             try std.testing.expectError(error.CorruptStore, storage.openActivityContent(&.{ .session = session, .position = refused }));
@@ -1333,7 +1307,6 @@ test "instruction rows serve each entry that gave the model its instructions, at
 
 test "skill rows serve each skill a Message bound, at its own position" {
     try store_testing.forEachEngine(struct {
-        /// The text of each skill a Turn was given. The first skill of the first Message is the one over 16 KiB, so its content opens in windows.
         const big = blk: {
             @setEvalBranchQuota(100_000);
             var bytes: [40_000]u8 = undefined;
@@ -1382,7 +1355,6 @@ test "skill rows serve each skill a Message bound, at its own position" {
             }
             const rows = 2 * turns;
 
-            // Only skill rows, across the 16-row page boundary, forward and backward.
             for ([_]bool{ true, false }) |forward| {
                 var request: protocol.ActivityPage = .{ .direction = if (forward) .forward else .backward, .kinds = .initOne(.skill) };
                 try request.session.set(session.slice());
@@ -1427,7 +1399,6 @@ test "skill rows serve each skill a Message bound, at its own position" {
                 try std.testing.expectEqual(@as(usize, 2), pages);
             }
 
-            // A filter that omits the kind serves none, and every kind keeps position order with each skill after its Message's user row.
             var all: protocol.ActivityPage = .{};
             try all.session.set(session.slice());
             var others: protocol.ActivityPage = .{ .kinds = .full };
@@ -1450,7 +1421,6 @@ test "skill rows serve each skill a Message bound, at its own position" {
             }
             try std.testing.expectEqual(rows, counted);
 
-            // A private skill text is refused, not served.
             const refused = try store_testing.queryU64(&storage, "SELECT session_position FROM conversation_entry WHERE session_ref=?1 AND entry_kind=4 ORDER BY session_position LIMIT 1 OFFSET 4", .{session.slice()});
             try store_testing.exec(&storage, "UPDATE content SET private=1 WHERE content_id=(SELECT content_id FROM conversation_entry WHERE session_ref=?1 AND session_position=?2)", .{ session.slice(), refused });
             try std.testing.expectError(error.CorruptStore, storage.openActivityContent(&.{ .session = session, .position = refused }));
@@ -1461,7 +1431,6 @@ test "skill rows serve each skill a Message bound, at its own position" {
 
 test "every kind of Conversation entry a model is given has an Activity row at its position" {
     try store_testing.forEachEngine(struct {
-        /// The Activity row kinds that may serve a Historical entry. A kind added to `HistoricalEntryKind` fails to compile until it is mapped here.
         fn serving(kind: HistoricalEntryKind) []const protocol.ActivityItem.Kind {
             return switch (kind) {
                 .user => &.{.user},
@@ -1500,7 +1469,6 @@ test "every kind of Conversation entry a model is given has an Activity row at i
             try submitTestMessage(&storage, &tmp, "complete-next", "complete-next", session.slice(), "continue");
             const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
 
-            // Every Activity row, with its position.
             const Row = struct { position: u64, kind: protocol.ActivityItem.Kind };
             var rows: std.ArrayList(Row) = .empty;
             defer rows.deinit(std.testing.allocator);
@@ -1514,7 +1482,6 @@ test "every kind of Conversation entry a model is given has an Activity row at i
                 request.ordinal = page.items[page.count - 1].ordinal;
             }
 
-            // Every entry the model is given, and that this Session gave it one of each kind.
             var view: TestingPage = undefined;
             view.open(&storage, next);
             defer view.close();
@@ -1523,7 +1490,6 @@ test "every kind of Conversation entry a model is given has an Activity row at i
             while (try view.nextEntry(after)) |entry| {
                 after = entry.position;
                 given.insert(entry.kind);
-                // A request reads a group's results before the next entry.
                 if (entry.kind == .tool_results) while (try view.nextToolResult()) |_| {};
                 const kinds = serving(entry.kind);
                 const served = for (rows.items) |row| {

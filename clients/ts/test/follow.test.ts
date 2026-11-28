@@ -6,9 +6,6 @@ import { RuiUnavailableError } from "../src/errors.ts";
 import { Session } from "../src/sessions.ts";
 import { fakeFeed, nextKeys, scriptedLink, settle } from "./scripted-line.ts";
 
-// TS-14 (docs/invariants/cli-inspection.md): a followed Session yields each committed row once, in order, reading only
-// when the line nudges it. These cases drive `Follows` through a scripted line and a fake feed.
-
 test("TS-14 a commit to a watched Session gives exactly its new rows, in order and without duplicates", { timeout: 5000 }, async () => {
 	const feed = fakeFeed();
 	const line = scriptedLink(feed.exchange);

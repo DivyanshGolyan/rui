@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Refuse a thread's words to the person that the person cannot act on.
-
-Two rules, each learned from a message Divyansh answered with "didn't understand" or "what do you need from me?":
-- A message or checklist saying the work waits on the person needs a question open: a question mark, or a request_decision this turn that was not refused. A quoted claim or a negated one is not a claim. A checklist never lists what the person must do, so it never passes.
-- A decision card says what changes in everyday words: no backticks, quoted symbols, identifiers or flags.
-An unreadable transcript counts as asked: the hook catches a forgotten question, it does not police the person's inbox.
-"""
 import json
 import re
 import sys
@@ -27,16 +20,11 @@ REFUSAL = ("This says the work waits on the person, but no question is open. Pos
 
 
 def claims_to_wait(text):
-    """The first sentence saying the work waits on the person, or None."""
     text = QUOTED.sub(" ", text)
     return next((s.strip() for s in SENTENCE.split(text) if WAITS.search(s) and not NEGATED.search(s)), None)
 
 
 def decided_this_turn(transcript_path):
-    """Whether a request_decision that was not refused ran since the person's last message.
-
-    True when the transcript is unreadable or oddly shaped: the hook catches a forgotten question only.
-    """
     try:
         entries = [json.loads(line) for line in open(transcript_path, encoding="utf-8") if line.strip()]
         cards = set()

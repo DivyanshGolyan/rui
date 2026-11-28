@@ -1,6 +1,5 @@
 const std = @import("std");
 
-/// Test fixtures may receive credentials only at this literal loopback origin.
 pub fn validateLoopback(origin: []const u8) error{InvalidTestOrigin}!void {
     const prefix = "http://127.0.0.1:";
     if (!std.mem.startsWith(u8, origin, prefix)) return error.InvalidTestOrigin;

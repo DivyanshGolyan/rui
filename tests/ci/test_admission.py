@@ -161,12 +161,10 @@ class AdmissionTest(unittest.TestCase):
         release = RELEASE_BUILD.read_text()
         self.assertGreaterEqual(budget(job(text, 'linux_build')), budget(job(release, 'build')))
         self.assertGreaterEqual(budget(job(text, 'macos_build')), budget(job(release, 'build')))
-        # The qualification compile already builds every part in one job, so its budget is unchanged.
         qualify = job((ROOT / '.github/workflows/qualify-macos.yml').read_text(), 'compile')
         self.assertIn("    timeout-minutes: ${{ needs.plan.outputs.platform == 'linux' && 15 || 60 }}", qualify)
         self.assertIn('    timeout-minutes: ${{ inputs.promotion && 300 || 35 }}', job(text, 'linux_suites'))
         self.assertEqual(step_budget(job(text, 'linux_suites'), 'Run selected targets'), 35)
-        # One macOS job runs every native suite back to back (about 22 min measured).
         self.assertIn('    timeout-minutes: ${{ inputs.promotion && 300 || 60 }}', job(text, 'macos_suites'))
         self.assertEqual(step_budget(job(text, 'macos_suites'), 'Run required native targets'), 45)
         upgrade = job(UPGRADE.read_text(), 'upgrade')
@@ -338,9 +336,6 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn('      run: bash .github/actions/policy/checks.sh\n', POLICY.read_text())
 
     def test_policy_beside_the_compile_keeps_its_status_and_fails_the_job_through_its_final_gate(self):
-        # CI-77: policy {passes, fails, killed by a signal} x compile {passes, fails}, through the real
-        # PR job's compile step and final gate. The compile stub blocks on a fifo until the policy stub
-        # has written it, so the two run at once; the subprocess timeout is only a watchdog.
         workflow = job(CHECK.read_text(), 'pr_linux')
         compile_step = step_script(workflow, 'Compile only the binaries the selected targets need')
         gate = 'Fail for the policy or format checks that failed above'
@@ -396,7 +391,6 @@ class AdmissionTest(unittest.TestCase):
                     self.assertNotEqual(failed.returncode, 0)
 
     def test_every_policy_check_runs_after_another_fails_and_any_failure_fails_the_suite(self):
-        # CI-76: checks.sh over its fake tools, with no check, each check's last call, or every check failing.
         calls = ['python3 -B tests/ci/caller_errors.py', 'python3 -B tests/ci/flake_sources.py',
                  'python3 -B tests/ci/client_locality.py', 'python3 -B tests/ci/deep_modules_allowance.py',
                  'python3 -B tests/ci/policy_suite.py --skips ["test_unchanged"]',
@@ -479,7 +473,6 @@ class AdmissionTest(unittest.TestCase):
     def test_admission_runs_for_every_uncancelled_pr_and_waits_for_required_parts(self):
         text = job(CHECK.read_text(), 'admission')
         self.assertIn("if: ${{ !cancelled() && github.event_name == 'pull_request' }}", text)
-        # Admission checks every part the linux job checks off pull requests, so it needs their results too.
         required = ('plan', 'policy', 'macos', 'cache_execution', 'pr_linux', 'linux_build',
                     'linux_build_unit', 'linux_suites', 'macos_typecheck')
         needs = re.search(r'(?m)^    needs: \[(.*?)\]$', text)[1].split(', ')
@@ -511,7 +504,6 @@ class AdmissionTest(unittest.TestCase):
                     expected = '${{ github.sha }}' if name in ('plan', 'policy', 'mac_runner') else '${{ needs.plan.outputs.candidate_ref }}'
                     self.assertIn('ref: ' + expected, checkout)
         self.assertIn('candidate_ref: ${{ steps.select.outputs.candidate_ref }}', job(text, 'plan'))
-        # A PR checks GitHub's merge only once it is rebuilt on main's current head.
         self.assertIn('CANDIDATE_REF: ${{ steps.fresh.outputs.ref || github.sha }}', job(text, 'plan'))
         self.assertIn('python3 -B tests/ci/fresh_candidate.py', job(text, 'plan'))
         self.assertNotIn('refs/pull/', text)
@@ -622,20 +614,14 @@ class CandidatePlanTest(unittest.TestCase):
                     'linux_memory', 'cache_execution', 'typecheck_macos'):
             self.assertEqual(output[key], 'false', key)
 
-    # CI-1: written as literals, independent of select_tests' tier constants. measurement-check and
-    # mysql-wire-integration reach the PR tier only through their own files, and deep-modules runs for every
-    # src/ or build manifest path that is not documentation (the rows below name each case).
     PR_TIER_NEVER = {'check', 'check-full', 'test', 'test-full'}
-    # Unit roots the diff reaches, plus fixtures whose own script, executable or owner changed.
     PR_TIER_CASES = {
         'documentation': (['README.md'], set()),
         'tests/ci only': (['tests/ci/select_tests.py'], set()),
-        # A source file no owner reaches is unclassified, so it selects the full PR set.
         'unreached source': (['src/future_owner.zig'], {'deep-modules', 'test-logic', 'test-native', 'test-store', 'test-h2', 'test-pg'}),
         'build hub': (['build.zig'], {'deep-modules', 'test-logic'}),
         'compiler and cache setup': (['.github/actions/setup/action.yml'], {'test-logic'}),
         'CI artifact producer': (['tests/ci/build_artifact.py'], {'test-logic'}),
-        # The replayed SQLite pin: the PR roots that link sqlite, and the logic root the bootstrap always runs.
         'dependency pins': (['build.zig.zon', 'src/fetch_dependencies.sh'], {'deep-modules', 'test-logic', 'test-native', 'test-store'}),
         'vaxis repin': (['build.zig.zon'], {'deep-modules', 'test-logic', 'test-native', 'test-store', 'test-vaxis-clipboard'}),
         'vaxis owner manifest': (['tests/ci/vaxis_test_owners.json'], {'test-native', 'test-vaxis-clipboard'}),
@@ -648,20 +634,15 @@ class CandidatePlanTest(unittest.TestCase):
                                      {'deep-modules', 'test-logic', 'test-native'}),
         'Store': (['src/store.zig'], {'deep-modules', 'test-native', 'test-store'}),
         'fixture script': (['tests/integration/overview_integration.py'], {'overview-integration'}),
-        # A shared helper runs the fixtures that import it, directly (bash_fixture.py) or through another
-        # helper (tool_profile_fixture.py is imported by fresh_tool_profile_cases.py, which human-cli imports).
         'shared helper': (['tests/integration/bash_fixture.py'], {
             'bash-integration', 'bash-lifecycle-integration', 'bash-owner-integration', 'bash-recovery-integration',
             'chatgpt-plan-integration', 'codex-integration', 'descriptor-capacity-integration',
             'host-launch-integration', 'host-process-test', 'host-stop-integration', 'read-image-integration',
             'request-wait-integration'}),
         'shared helper imported through a helper': (['tests/integration/tool_profile_fixture.py'], {'human-cli-integration'}),
-        # mysql-wire-integration stays off the PR here because it is in PR_OWN_FILE_TARGETS: an import never selects it.
         'shared helper of a live-MySQL fixture': (['tests/integration/mysql_server.py'], {'settings-integration', 'test-logic'}),
         'shared helper no fixture imports': (['tests/integration/proc_sample.py'], set()),
-        # A broad helper (imported by 30 or more fixtures) adds none of its importers; ts-client is host_process.py's own script.
         'broad helper adds no importers': (['tests/integration/host_process.py'], {'ts-client'}),
-        # settings_fixture.py is the settings fixture's own script and the helper four other fixtures import.
         'fixture script that other fixtures import': (['tests/integration/settings_fixture.py'], {
             'host-launch-integration', 'host-status-integration', 'human-cli-integration', 'settings-integration',
             'upgrade-integration', 'test-logic', 'test-native'}),
@@ -692,7 +673,6 @@ class CandidatePlanTest(unittest.TestCase):
     }
 
     def test_ready_candidate_runs_its_pr_tier_and_promotion_the_full_selection(self):
-        """CI-1, CI-88 and CI-89: a ready candidate runs its PR tier, own-file and helper importers included; promotion runs all."""
         from ci_plan import plan
         from docs_only import ChangeKind
         available = set(build_files.steps())
@@ -718,9 +698,7 @@ class CandidatePlanTest(unittest.TestCase):
                 self.assertEqual([t for t in selected['targets'] if not covers(t, promoted)], [])
 
     def test_shared_helper_importers_follow_the_cap_and_deleted_helpers(self):
-        """CI-89: a changed shared helper's importers join the PR tier below the whole-PR cap, never through PR_OWN_FILE_TARGETS, and a deleted helper keeps the fixtures still importing it."""
         class StubGraph:
-            # The three answers shared_helper_importers reads, over fixed paths and fixture names.
             def __init__(self, targets=None, missing=None, reached=None):
                 self.table, self.missing, self.reached = targets or {}, missing or {}, reached or {}
 
@@ -923,7 +901,6 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
             self.assertNotEqual(self.aggregate(workflow, 'admission', admission, draft, results).returncode, 0)
 
     def test_a_branch_that_merged_main_gets_only_its_own_diffs_pr_tier(self):
-        # CI-4: a branch merge alone adds nothing to the PR tier.
         workflow = CHECK.read_text()
         linux = LINUX_PARTS.read_text()
         with PlanFixture() as fixture:
@@ -942,8 +919,6 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
             self.assertEqual(fixture.git('rev-parse', 'HEAD^1'), main)
             self.assertEqual(fixture.git('rev-parse', 'HEAD^2'), branch)
             output = fixture.plan(self, base=main, candidate=candidate)
-            # The PR tier no longer compiles every unit partition for a branch that merged
-            # main: the candidate gets only what its own diff selects (here, documentation).
             self.assertEqual(output['candidate_ref'], candidate)
             self.assertEqual(output['change_kind'], 'documentation')
             self.assertEqual(json.loads(output['targets']), [])
@@ -967,7 +942,6 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
             for required in (False, True):
                 source = dict(select([], 'review', set(build_files.steps())), targets=targets,
                               fast_targets=targets, unit_compile_required=required)
-                # Shards serve every non-PR run; a ready PR runs its single job instead.
                 ready = plan(source, event_name='pull_request', draft=False,
                              promotion=False, change_kind=ChangeKind.NORMAL).outputs
                 self.assertTrue(ready['pr_job'])
@@ -1036,7 +1010,6 @@ def job_needs(body):
 
 
 def translate(expression, root, outputs, results, variables):
-    """Rewrite one job-level `if` as Python over the root job's outputs, the workflow variables and the needs results."""
     expression = re.sub(rf"needs\.{root}\.outputs\.(\w+)", lambda match: repr(outputs.get(match[1], '')), expression)
     expression = re.sub(r"vars\.(\w+)", lambda match: repr(variables.get(match[1], '')), expression)
     expression = re.sub(r"needs\.(\w+)\.result", lambda match: repr(results[match[1]]), expression)
@@ -1049,12 +1022,6 @@ def translate(expression, root, outputs, results, variables):
 
 
 def jobs_running(workflow, outputs, event, root='plan', root_result='success', variables=None, names=None):
-    """The jobs of a workflow that run for one root job's outputs and result, the event and the workflow variables.
-
-    The root is check.yml's `plan` by default; promote.yml's `batch` is the other caller. Each job's `needs`
-    and `if` decide the rest, and an `if` without a status function keeps the implicit success() of its needs,
-    so a job behind a skipped need is skipped, as Actions does. `names` limits the jobs evaluated.
-    """
     results = {root: root_result}
     runs = {root} if root_result == 'success' else set()
     text = workflow.split('\njobs:', 1)[1]
@@ -1070,8 +1037,6 @@ def jobs_running(workflow, outputs, event, root='plan', root_result='success', v
                 ok = needs_ok
             else:
                 expression = condition[1].replace('github.event_name', repr(event))
-                # The expressions are this repository's own workflow conditions (check.yml, promote.yml), rewritten
-                # above, with builtins disabled; no input from outside the repository reaches this eval.
                 value = bool(eval(translate(expression, root, outputs, results, variables or {}),
                                   {'__builtins__': {}}, {}))
                 status = any(function in expression for function in ('always()', 'cancelled()', 'failure()', 'success()'))
@@ -1091,8 +1056,6 @@ PROMOTE_JOBS = ('qualify', 'release', 'dependency_lag', 'race_sweep')
 
 
 class PromoteJobGraphTest(unittest.TestCase):
-    """CI-13: which of Promote's jobs after batch run for each batch result and its outputs, on a schedule."""
-
     def runs(self, batch, outputs, event='schedule', variables=None):
         return jobs_running(PROMOTE.read_text(), outputs, event, root='batch', root_result=batch,
                             variables=variables, names=PROMOTE_JOBS)
@@ -1100,7 +1063,6 @@ class PromoteJobGraphTest(unittest.TestCase):
     def test_each_batch_result_runs_exactly_its_jobs(self):
         idle = {'size': '0', 'reuse': 'false', 'weekly': 'false', 'daily': 'false', 'scheduled': 'true'}
         cases = {
-            # A red HEAD: batch fails after choosing, and weekly or daily work still runs.
             'red HEAD, weekly and daily': ('failure', dict(idle, weekly='true', daily='true'), {'dependency_lag', 'race_sweep'}),
             'red HEAD, weekly only': ('failure', dict(idle, weekly='true'), {'dependency_lag'}),
             'red HEAD, daily only': ('failure', dict(idle, daily='true'), {'race_sweep'}),
@@ -1115,7 +1077,6 @@ class PromoteJobGraphTest(unittest.TestCase):
         }
         for case, (batch, outputs, expected) in cases.items():
             with self.subTest(case=case):
-                # batch itself runs only when it succeeds; the expected sets name the jobs after it.
                 self.assertEqual(self.runs(batch, outputs), expected | ({'batch'} if batch == 'success' else set()))
         with self.subTest(case='paused scheduled releases hold a reused green record'):
             self.assertEqual(self.runs('success', dict(idle, size='2', reuse='true', run='41', version='0.80.0'),
@@ -1133,7 +1094,6 @@ class JobGraphTest(unittest.TestCase):
         return jobs_running(CHECK.read_text(), output, event)
 
     def test_a_pull_request_push_runs_only_the_linux_part_and_admission(self):
-        # Ready, draft and documentation pushes; mac_runner, macOS and the linux summary never run.
         macos = {'mac_runner', 'macos_build', 'macos_suites', 'macos', 'linux'}
         with PlanFixture() as fixture:
             fixture.write('build.zig', plan_sources()['build.zig'] + '\n// fixture change\n')
@@ -1171,7 +1131,6 @@ class JobGraphTest(unittest.TestCase):
         linux, admission = job(text, 'linux'), job(text, 'admission')
         self.assertIn("github.event_name != 'pull_request'", linux)
         self.assertIn("if: ${{ !cancelled() && github.event_name == 'pull_request' }}", admission)
-        # Admission runs the same script over the same environment the linux job uses off pull requests.
         def linux_step(body):
             step = body.split('- name: Require every selected Linux part', 1)[1].split('\n      - ', 1)[0]
             return re.findall(r'(?m)^          ([A-Z_]+): (.*)$', step), step.rsplit('run: ', 1)[1]
@@ -1191,13 +1150,11 @@ class ReleaseFlowTest(unittest.TestCase):
                 self.assertNotRegex(path.read_text(), r'auto_land|auto-land\.yml|stable_hold|completed_run')
 
     def test_only_promote_publishes_main(self):
-        # One tier builds and judges the archives for Promote, scheduled or by hand; only Promote publishes them.
         for workflow, expected in ((RELEASE, ['promote.yml']), (RELEASE_BUILD, ['qualification-tier.yml']),
                                    (UPGRADE, ['qualification-tier.yml']), (RENDERER, ['qualification-tier.yml']),
                                    (TIER, ['promote.yml'])):
             release = workflow.read_text().split('\npermissions:', 1)[0]
             self.assertIn('  workflow_call:', release)
-            # The upgrade check and renderer contracts also run by hand for diagnosis.
             for trigger in ('push:', 'workflow_dispatch:', 'workflow_run:', 'schedule:'):
                 if workflow not in (UPGRADE, RENDERER) or trigger != 'workflow_dispatch:':
                     self.assertNotIn(trigger, release)
@@ -1223,7 +1180,6 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertRegex(text, r"(?m)^concurrency:\n  # .*\n  # .*\n  group: \$\{\{ inputs.bisect-step != '' && 'promote-bisect' \|\| 'promote' \}\}\n  cancel-in-progress: false$")
         batch = job(text, 'batch')
         self.assertIn("github.ref == 'refs/heads/main'", batch)
-        # One step owns whether a run is a scheduled slot; every scheduled-only rule reads its output.
         self.assertEqual(text.count('github.event_name'), 1)
         self.assertEqual(batch.count('SCHEDULED: ${{ steps.slot.outputs.scheduled }}'), 2)
         self.assertIn('scheduled: ${{ steps.slot.outputs.scheduled }}', batch)
@@ -1234,7 +1190,6 @@ class ReleaseFlowTest(unittest.TestCase):
         qualify = job(text, 'qualify')
         self.assertIn('uses: ./.github/workflows/qualification-tier.yml', qualify)
         self.assertIn("red-label: ${{ needs.batch.outputs.scheduled == 'true' && 'main-red' || 'promotion-red' }}", qualify)
-        # Promote's scheduled and manual runs on one SHA never cancel each other's tiers.
         self.assertIn('${{ github.workflow }}', UPGRADE.read_text().split('\nconcurrency:', 1)[1].split('\n\n', 1)[0])
         self.assertIn('github.workflow', RENDERER.read_text().split('\nconcurrency:', 1)[1].split('\n\n', 1)[0])
         self.assertIn('github.workflow', CHECK.read_text().split('\nconcurrency:', 1)[1].split('\n\n', 1)[0])
@@ -1243,7 +1198,6 @@ class ReleaseFlowTest(unittest.TestCase):
         # GitHub's scheduler drops most slots; a `slot` dispatch fills one and must take every scheduled rule.
         script = step_script(job(PROMOTE.read_text(), 'batch'), 'Name whether this run is a scheduled slot')
         rows = (
-            # event, slot input, sha input, scheduled output (None: the run fails)
             ('schedule', '', '', 'true'),
             ('workflow_dispatch', 'true', '', 'true'),
             ('workflow_dispatch', 'false', '', 'false'),
@@ -1265,7 +1219,6 @@ class ReleaseFlowTest(unittest.TestCase):
     def test_memory_gates_the_release_archive_and_never_skips(self):
         text = TIER.read_text()
         memory = job(text, 'memory')
-        # No job-level condition: a skipped tier is unfinished to verdict(), so the gate always runs.
         self.assertNotIn('\n    if:', memory)
         self.assertIn('needs: release_build', memory)
         self.assertIn('ref: ${{ inputs.head }}', memory)
@@ -1302,7 +1255,6 @@ class ReleaseFlowTest(unittest.TestCase):
             self.assertIn(f'uses: ./.github/workflows/{workflow}', body)
             self.assertIn('${{ inputs.head }}', body)
             self.assertIn('batch-base: ${{ inputs.base }}', body)
-            # The tiers test the bytes the release publishes.
             self.assertIn('needs: release_build', body)
             self.assertIn('release-version: ${{ needs.release_build.outputs.version }}', body)
         qualified = job(text, 'qualified')
@@ -1315,7 +1267,6 @@ class ReleaseFlowTest(unittest.TestCase):
                       script)
         for tier in ('release_build', 'selected', 'upgrade', 'renderer', 'memory'):
             self.assertIn(f'${{{{ needs.{tier}.result }}}}', qualified)
-        # The requirement is report_issue.py's aggregate step: it files nothing of its own.
         self.assertIn('      - name: Require every selected qualification tier\n', qualified)
         self.assertIn('run: test "$STATE" = success', qualified.split('Require every selected qualification tier', 1)[1])
         report = job(text, 'report')
@@ -1323,7 +1274,6 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertIn('WORKFLOW: ${{ github.workflow }}', report)
         self.assertIn('report_issue.py --workflow "$WORKFLOW" --run-id "$GITHUB_RUN_ID" --sha "$HEAD_SHA" --label "$RED_LABEL"',
                       report)
-        # No caller enumerates the tiers, collects their results or records a verdict itself.
         workflows = {path.name: path.read_text() for path in (ROOT / '.github/workflows').glob('*.yml')}
         authorities = {
             'calls the release build': r'uses: \./\.github/workflows/release-build\.yml',
@@ -1360,11 +1310,9 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertIn("version: ${{ needs.batch.outputs.reuse == 'true' && needs.batch.outputs.version"
                       " || needs.qualify.outputs.version }}", release)
         self.assertIn('value: ${{ jobs.release_build.outputs.version }}', TIER.read_text())
-        # A green qualification publishes that run's archives without qualifying again.
         self.assertIn('artifact-run: ${{ needs.batch.outputs.run }}', release)
         self.assertEqual(RELEASE.read_text().count('gh run download "$ARTIFACT_RUN"'), 2)
         self.assertNotIn('gh run download "$GITHUB_RUN_ID"', RELEASE.read_text())
-        # Publication never rebuilds: it checks the archives against the digests recorded at build time.
         publication = RELEASE.read_text()
         self.assertNotRegex(publication, r'zig build|\.github/actions/setup')
         self.assertIn('rui-digests/SHA256SUMS', publication)

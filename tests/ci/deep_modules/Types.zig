@@ -1,11 +1,3 @@
-//! Type expressions as layers around a container (deep-modules U6). A `TypeRef`
-//! names the container item a type denotes (null when unknown or outside the
-//! program) and the wrappers around it, outermost first: `?*Foo` is
-//! `[optional, pointer]` around Foo. `ofTypeExpr` reads a type expression;
-//! `returnType` and `fieldType` read a declaration's type. `deref`, `element`,
-//! `unwrap` and `payload` peel one layer and are unknown when the outermost
-//! layer is another kind. Field access on a TypeRef needs its layers peeled first.
-
 const std = @import("std");
 const Ast = std.zig.Ast;
 const Items = @import("Items.zig");
@@ -17,7 +9,6 @@ const FileId = Sources.FileId;
 
 pub const Layer = enum { pointer, optional, sequence, error_union };
 
-/// Types with more layers than this are unknown.
 pub const max_layers = 4;
 
 pub const Layers = struct {
@@ -33,7 +24,6 @@ pub const TypeRef = struct { container: ?ItemId, layers: Layers = .{} };
 
 pub const unknown: TypeRef = .{ .container = null };
 
-/// The type of a type expression `node`, written in container `scope` of `file`.
 pub fn ofTypeExpr(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) TypeRef {
     const ast = &sources.files[@backingInt(file)].ast;
     switch (ast.nodeTag(node)) {
@@ -56,7 +46,6 @@ pub fn ofTypeExpr(items: *const Items.Items, sources: *const Sources, scope: Ite
     }
 }
 
-/// The declared return type of `function`, with the layer of a bare `!` return type.
 pub fn returnType(items: *const Items.Items, sources: *const Sources, function: ItemId) TypeRef {
     const decl = items.get(function);
     if (decl.kind != .function) return unknown;
@@ -69,7 +58,6 @@ pub fn returnType(items: *const Items.Items, sources: *const Sources, function: 
     return inner;
 }
 
-/// The declared type of the struct field `field`.
 pub fn fieldType(items: *const Items.Items, sources: *const Sources, field: ItemId) TypeRef {
     const decl = items.get(field);
     if (decl.kind != .field) return unknown;
@@ -78,23 +66,19 @@ pub fn fieldType(items: *const Items.Items, sources: *const Sources, field: Item
     return ofTypeExpr(items, sources, scope, decl.file, node);
 }
 
-/// One pointer off, for `.field`. A value with no layers is its own access base.
 pub fn deref(t: TypeRef) TypeRef {
     if (t.layers.len == 0) return t;
     return peel(t, .pointer);
 }
 
-/// The element of a slice, array or many-item pointer.
 pub fn element(t: TypeRef) TypeRef {
     return peel(t, .sequence);
 }
 
-/// The child of an optional, as `.?`, `orelse` and an `if` capture give it.
 pub fn unwrap(t: TypeRef) TypeRef {
     return peel(t, .optional);
 }
 
-/// The success type of an error union.
 pub fn payload(t: TypeRef) TypeRef {
     return peel(t, .error_union);
 }
@@ -107,7 +91,6 @@ fn peel(t: TypeRef, layer: Layer) TypeRef {
     return out;
 }
 
-/// `inner` with `layer` added outermost. Unknown when the layers would overflow.
 pub fn wrap(layer: Layer, inner: TypeRef) TypeRef {
     if (inner.layers.len == max_layers) return unknown;
     var out = inner;
@@ -128,7 +111,6 @@ fn named(items: *const Items.Items, sources: *const Sources, scope: ItemId, file
     return .{ .container = target };
 }
 
-/// `Ring(u8)`: the container that a type-returning function `Ring` returns.
 fn generic(items: *const Items.Items, sources: *const Sources, scope: ItemId, file: FileId, node: Ast.Node.Index) TypeRef {
     const ast = &sources.files[@backingInt(file)].ast;
     var buffer: [1]Ast.Node.Index = undefined;

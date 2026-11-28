@@ -108,7 +108,6 @@ fn prepareMessageInput(allocator: std.mem.Allocator, scratch_allocator: std.mem.
         if (!any.found) return prepared;
     }
     if (command.configuration) |*configuration| {
-        // The workspace buffer is 4 KiB: it lives in the request arena, not this frame.
         const inherited = try allocator.create(protocol.Bounded(protocol.max_workspace_bytes));
         inherited.* = .{ .len = 0 };
         if (try creationReplay(store, command.key.slice(), configuration, inherited)) return prepared;
@@ -374,8 +373,6 @@ test "inline skills suggestions use shared rank and lexical order regardless of 
         .path = "/never-read",
     };
     var permuted: [entries.len]catalog.Entry = undefined;
-    // Below, at and above capacity, plus a full extra rank: every rotation
-    // and its reversal must select the same explicit names, not traversal ties.
     for ([_]usize{ suggestion.capacity - 1, suggestion.capacity, suggestion.capacity + 1, entries.len }) |total| {
         for (0..total) |rotation| for ([_]bool{ false, true }) |reverse| {
             for (permuted[0..total], 0..) |*entry, index| {
@@ -392,8 +389,6 @@ test "inline skills suggestions use shared rank and lexical order regardless of 
                 try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "metadata-{d:0>2}", .{index}), entry.name);
                 try std.testing.expectEqualStrings("REVIEW changes", entry.description);
             }
-            // Revision hashes catalog traversal independently of the query;
-            // it is intentionally not an order-equivalence oracle here.
         };
     }
 }

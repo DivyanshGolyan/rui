@@ -1,6 +1,3 @@
-//! The words of a tool call ("Message abc123", "Search “q”", "Read an image"): the one owner of call wording.
-//! Pure. `call_classification` decides which `Call` a set of facts is; this file decides what it says, and `of` derives a
-//! saved call's line at read from what the Store holds: the tool's name, the label the model gave, the Session the call named.
 const std = @import("std");
 const Bounded = @import("bounded.zig").Bounded;
 const HostedAction = @import("hosted_action.zig").HostedAction;
@@ -10,16 +7,12 @@ const tool_presentation = @import("tool_presentation.zig");
 const tool_proposal = @import("tool_proposal.zig");
 const utf8_validation = @import("utf8_validation.zig");
 
-/// The most bytes one call line may take: one line of words, whoever draws it.
 pub const max_bytes = tool_presentation.max_description_bytes;
 pub const Description = Bounded(max_bytes);
 
-/// One variant per built-in tool; `call_classification` checks at compile time that none is missing.
 pub const Call = union(enum) {
-    /// The label the model gave the command, as one tidy line.
     bash: []const u8,
     find_tools,
-    /// The id of the Session the message is for.
     message_agent: []const u8,
     read_image,
     read_transcript: ?Bounded(session_id.bytes),
@@ -38,24 +31,14 @@ pub const WebSearchCall = struct {
     pub const excerpt_bytes = 2 * max_bytes;
 };
 
-/// What the Store holds of one saved call: the facts its line is derived from, and nothing of the line itself.
 pub const Facts = struct {
-    /// The tool's saved name, at most `tool_name.max_bytes`, read inline.
     name: []const u8,
-    /// Set on a call no tool served; `served` says what words such a call keeps.
     rejection: ?tool_proposal.Rejection = null,
-    /// What the model said about the call (a Bash or MCP `description` argument), as saved.
     label: ?[]const u8 = null,
-    /// The Session a `message_agent` or `read_transcript` call named: its ID, `session_id.bytes` long.
     subject: ?[]const u8 = null,
-    /// That Session's label now, so a rename shows on every row that names it.
     subject_label: ?Bounded(saved_label.max_label_bytes) = null,
 };
 
-/// The line of a saved call, or null for a call that has no words, as it was before the line stopped being saved. A built-in tool says
-/// its own words; Bash says its label, or the fallback words when it has none; any other tool (an MCP or app tool) says its label,
-/// and an app call, which saves none, has no line. A call no tool served (`rejection`) keeps the words it could be given:
-/// `served` says which. Total over any saved text: a label is read through `saved_label`. A subject that is not a Session ID is an error.
 pub fn of(facts: Facts) tool_presentation.Line.Error!?tool_presentation.Line {
     const tool = std.meta.stringToEnum(std.meta.Tag(Call), facts.name);
     if (!served(tool, facts)) return null;
@@ -70,7 +53,6 @@ pub fn of(facts: Facts) tool_presentation.Line.Error!?tool_presentation.Line {
         .start_agent => .start_agent,
         .stop_action => .stop_action,
         .watch_github_pr => .watch_github_pr,
-        // Not a built-in tool's name (a hosted search is never a saved call): an MCP or app tool, served only with a label.
         .web_search => return tool_presentation.Line.ofSaved(facts.label.?),
     };
     var line = try lineOf(call);
@@ -78,9 +60,6 @@ pub fn of(facts: Facts) tool_presentation.Line.Error!?tool_presentation.Line {
     return line;
 }
 
-/// Whether a saved call has words. An accepted call does, except an app call (it saved no label). A rejected call (a tool name
-/// nothing served, or arguments no tool accepted) has the words its tool's name and what was saved give it: a label; a message to
-/// a Session it named; the tools that said the same whatever the arguments; the tools that name no argument, once the tool was known.
 fn served(tool: ?std.meta.Tag(Call), facts: Facts) bool {
     const rejected = facts.rejection != null;
     return switch (tool orelse .web_search) {
@@ -109,8 +88,6 @@ fn lineOf(call: Call) tool_presentation.Line.Error!tool_presentation.Line {
     };
 }
 
-/// A hosted web search's line from its stored action, read at display time. `target` and `pattern` are the leading bytes
-/// of the first target and of the pattern (at most `WebSearchCall.excerpt_bytes` of each is looked at), never the stored text.
 pub fn ofHosted(action: HostedAction, target: []const u8, pattern: []const u8) Description {
     return describeWebSearch(.{ .action = action, .target = target, .pattern = pattern });
 }
@@ -280,12 +257,10 @@ test "TPR-4 a saved call's line is derived from its tool, label and subject, and
         .{ .facts = .{ .name = "stop_action" }, .plain = "Stop an Action" },
         .{ .facts = .{ .name = "start_agent" }, .plain = "Start an agent" },
         .{ .facts = .{ .name = "watch_github_pr" }, .plain = "Watch a GitHub pull request" },
-        // Any other tool is an MCP or app tool: its label, and an app call saves none, so it has no line.
         .{ .facts = .{ .name = "find_docs", .label = "Find the install page" }, .plain = "Find the install page" },
         .{ .facts = .{ .name = "mcp__docs__find", .label = "mcp__docs__find" }, .plain = "mcp__docs__find" },
         .{ .facts = .{ .name = "mcp__docs__find", .label = "  " }, .plain = saved_label.fallback_words },
         .{ .facts = .{ .name = "app_tool" }, .plain = null },
-        // A call no tool served keeps the words its saved facts give it, as it did when the line was saved.
         .{ .facts = .{ .name = "bash", .label = "Run", .rejection = .unknown_tool }, .plain = "Run" },
         .{ .facts = .{ .name = "bash", .label = "Run", .rejection = .invalid_arguments }, .plain = "Run" },
         .{ .facts = .{ .name = "bash", .rejection = .invalid_arguments }, .plain = null },

@@ -7,10 +7,8 @@ const turn_ending = @import("turn_ending.zig");
 pub const Mark = enum { needs_you, active, queued, waiting, finished, sent, failed, stopped, newer, none };
 pub const Tone = enum { ink, normal, quiet, attention, failure };
 
-/// What an attention-toned notice starts with, so a terminal without colour still reads it as one.
 pub const attention_sign = "! ";
 
-/// A short line the footer shows: its words and whether it asks for attention. The sign is written where the line is drawn, so no words spell it.
 pub const Say = struct {
     words: []const u8,
     tone: enum { quiet, attention } = .quiet,
@@ -44,7 +42,6 @@ pub const marks = std.enums.EnumArray(Mark, struct { unicode: []const u8, ascii:
 pub const Cause = struct {
     words: []const u8,
     place: ?[]const u8 = null,
-    /// Another attempt would help; each surface names the key that makes it.
     retry: bool = false,
 };
 

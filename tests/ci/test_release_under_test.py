@@ -15,15 +15,11 @@ VERSION, SHA = "0.80.0", "a" * 40
 
 
 class FetchTest(unittest.TestCase):
-    """CI-67: a promotion tier tests its own run's release executable, or fails without a path."""
-
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(subprocess.run, ["rm", "-rf", str(self.root)], check=True)
 
     def fixture(self, case, failures, reports, corrupt):
-        """A gh that fails its first FAILURES downloads, printing on stdout as the real one may,
-        then delivers the archive Release build uploads for linux-x86_64."""
         root = self.root / case
         built, bin_dir = root / "artifact", root / "bin"
         executable = built / "rui-0.80.0-linux-x86_64/bin/rui"
@@ -52,8 +48,6 @@ class FetchTest(unittest.TestCase):
 
     def test_whole_domain(self):
         good = f"rui {VERSION} ({SHA})"
-        # case: (download failures, what the executable reports, corrupt archive,
-        #        expected waits, expected download calls, expected failure or None)
         cases = {
             "immediate success": (0, good, False, [], 1, None),
             "retry success": (2, good, False, [10, 30], 3, None),
@@ -88,7 +82,6 @@ class FetchTest(unittest.TestCase):
                     self.assertIsNone(path)
                     self.assertIn(failure, outcome)
 
-                # The command the workflows capture: stdout is the path alone, or empty with a non-zero exit.
                 calls.unlink()
                 script = (f"import sys; sys.argv[1:] = {[VERSION, SHA, str(root / 'command')]!r}; "
                           f"sys.path.insert(0, {str(SCRIPT.parent)!r}); import release_under_test as r; "

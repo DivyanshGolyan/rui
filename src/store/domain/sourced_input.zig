@@ -59,17 +59,12 @@ const admit_sent_message = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// The source is the sole Resolution; content_id references its existing bytes.
 const admit_action_final = rsql.Write(.{
     .sql = "INSERT INTO message_admission(admission_id,session_ref,command_key,content_id,admission_position,admitted_at,source_action_id,source_kind) VALUES(?1,@session(?2),?3,?4,?5,@now,?6,?7)",
     .Args = struct { admission_id: u64, session: rsql.SessionHead, key: []const u8, content_id: u64, position: u64, action_id: u64, source_kind: u8 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// Storage for the internal command key until its settlement round commits.
-/// Like attached child endings, these inputs use the reserved core key domain.
-/// The caller's Resolution transaction is the only admission authority: no
-/// Resolution can commit without its input, and replay cannot resolve it again.
 pub const Final = struct {
     pub const State = struct { background: bool, stopped: bool };
     key_buffer: [idempotency_key.max_bytes]u8 = undefined,

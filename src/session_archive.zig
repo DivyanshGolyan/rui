@@ -5,7 +5,6 @@ pub const State = enum {
     archiving,
     archived,
 
-    /// The words that name this state to a person; null while the Session is active.
     pub fn badge(self: State) ?[]const u8 {
         return switch (self) {
             .active => null,

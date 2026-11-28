@@ -146,8 +146,6 @@ test('build restores keep each part apart and seed parts without snapshots from 
     }
   }
   for (const part of ['compiled', 'compiled-unit', 'baseline']) assert.ok(parts.has(part), part);
-  // The single PR job restores the snapshot main's Linux producer publishes, never an
-  // `all` namespace nobody writes.
   const check = readFileSync(`${workflows}/check.yml`, 'utf8');
   const job = name => check.match(new RegExp(`^  ${name}:\\n([\\s\\S]*?)(?=^  [a-z_]+:\\n|$(?![\\s\\S]))`, 'm'))[1];
   const setupOf = body => body.match(/- uses: \.\/\.github\/actions\/setup\n(?: {8,}.*\n)+/)[0];
@@ -167,7 +165,6 @@ test('build restores keep each part apart and seed parts without snapshots from 
   const setupAction = readFileSync(`${root}/.github/actions/setup/action.yml`, 'utf8');
   assert.match(setupAction, /- uses: \.\/\.github\/actions\/setup\/caches\n +id: caches\n +with:\n +check-part: \$\{\{ inputs\.cache-part \|\| inputs\.check-part \}\}\n/,
                'setup restores cache-part when a job names one');
-  // CI-32: exercise the actual setup guard across cache and setup states.
   const cacheAction = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
   assert.match(cacheAction, /packages-hit:\n +description: [^\n]+\n +value: \$\{\{ steps\.packages-cache\.outputs\.cache-hit \}\}/);
   assert.match(cacheAction, /id: packages-cache\n[\s\S]*?path: zig-pkg\n +key: rui-packages-v1-\$\{\{ hashFiles\('build\.zig\.zon'\) \}\}\n +restore-keys: rui-packages-v1-/);
@@ -226,10 +223,6 @@ test('build restores keep each part apart and seed parts without snapshots from 
       }
     }
   }
-  // Every key above starts with setup's native tool identity. Linux runner
-  // images that differ only in Ubuntu package revisions (glibc 2.39-0ubuntu8.9
-  // and 8.12 split the fleet on 18 Nov 2026) name one identity, so they share
-  // snapshots; a different perl or glibc version is a different identity.
   if (!existsSync('/etc/os-release')) return;
   const action = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
   const tools = action.match(/- name: Identify the actual native build tools\n[\s\S]*?^      run: \|\n((?: {8}.*\n|\n)+)/m)[1].replace(/^ {8}/gm, '');
@@ -293,7 +286,6 @@ test('compiled restores its v4 snapshot, then seeds from the v2 baseline', () =>
     for (const part of ['all', 'compiled', 'compiled-unit', 'compiled-other', 'codegen', 'baseline']) {
       if (platform === 'Linux-X64' && part === 'compiled') continue;
       const ordinary = keys(part, deps, sources, platform);
-      // macOS compiled publishes under v3 so its combined build never exact-hits the rest-only v2 snapshot.
       const version = platform === 'macOS-ARM64' && part === 'compiled' ? 'v3' : 'v2';
       const prefix = `rui-build-${version}-${platform}-0.17.1-${'a'.repeat(64)}-`;
       assert.equal(ordinary.key, `${prefix}${part}.${deps}-${sources}`);
@@ -318,9 +310,6 @@ test('newest complete and partial v4 snapshots survive older ones of each kind',
 });
 
 test('compiled retention keeps the newest complete and partial snapshot per tool identity', async () => {
-  // Each kind has two snapshots so the oracle also checks newest wins; when the
-  // two come from different native tool identities (two runner images during a
-  // rollout), each is the newest of its own identity.
   for (let state = 0; state < 4; state++) {
     for (const [older, newer] of [['a', 'a'], ['a', 'c']]) {
       const entries = [], kept = [];
@@ -341,9 +330,6 @@ test('compiled retention keeps the newest complete and partial snapshot per tool
 });
 
 test('mixed runner-image fleet keeps the newest snapshot of each identity', async () => {
-  // A mixed runner-image fleet (18 Nov 2026: glibc package 8.9 and 8.12 named
-  // two identities): every group keeps the newest snapshot of each identity,
-  // and an identity's older snapshot still goes.
   const main = 'refs/heads/main';
   const tools = c => c.repeat(64), seq = n => n.toString(16).padStart(64, '0');
   const fleet = [
@@ -364,8 +350,6 @@ test('mixed runner-image fleet keeps the newest snapshot of each identity', asyn
   ].map(({id, key}) => ({...cache(id, main), key}));
   const mixed = await run(fleet);
   assert.ifError(mixed.error);
-  // 10 is the leftover v2 macOS compiled snapshot, pruned by the v3 snapshot 11 of its identity.
-  // 13 is a v3 partial in its own partial group; 14 is a v3 compiled-unit look-alike in its own group.
   assert.deepEqual(mixed.ids, [2, 3, 5, 6, 7, 8, 9, 11, 12, 13, 14]);
 });
 
@@ -459,7 +443,6 @@ test('cleanup follows every cache producer, including failed workflows with succ
     const producer = readFileSync(`${directory}/${file}`, 'utf8');
     if (!/uses: (?:\.\/\.github\/actions\/setup|actions\/cache(?:\/save)?@)/.test(producer)) continue;
     if (/^cache-mode: read$/m.test(producer) && producer.match(/^\s*cache-mode:/gm).length === 1) continue;
-    // A producer whose every setup restores only (publish-caches: 'false') saves nothing for cleanup to prune.
     const setups = producer.match(/uses: \.\/\.github\/actions\/setup$/gm)?.length ?? 0;
     if (setups > 0 && producer.match(/publish-caches: 'false'/g)?.length === setups
         && !/uses: actions\/cache(?:\/save)?@/.test(producer)) continue;
@@ -516,7 +499,6 @@ test('maintenance warms both producer parts on both platforms using the consumer
   assert.match(consumers.linux_build_unit, /check-part: compiled-unit\s/);
   assert.match(consumers.linux_build, /^    timeout-minutes: 60$/m);
   assert.match(consumers.linux_build_unit, /^    timeout-minutes: 15$/m);
-  // macOS has one producer for every part: no unit job, and it compiles all of them.
   assert.match(consumers.macos_build, /build "\$TARGETS" --part all/);
   assert.match(consumers.macos_build, /check-part: compiled\s/);
   assert.match(consumers.macos_build, /^    timeout-minutes: 90$/m);
@@ -818,9 +800,7 @@ test('prune retains newest partial per build or CPU prefix independently of comp
 
 test('existing job timeout budgets rise only in a job that absorbs the budgets it replaces', () => {
   const directory = `${__dirname}/../../.github/workflows`;
-  // A job that absorbs others may take the sum of the budgets it replaces (CI-33); nothing else may rise.
   const absorbed = {
-    // macos_build replaces macos_build (60) and macos_build_unit (60).
     'check.yml': {macos_build: 120, macos_suites: 105 /* the three former suite rows at 35 each */},
   };
   for (const [file, expected] of [
@@ -853,7 +833,6 @@ test('new work deadlines derive a save window and cover recorded green durations
       linux_build: [851, '43732653500'],
       linux_build_unit: [480, '43819213128'],
       macos_typecheck: [449, '43819213128'],
-      // PROVISIONAL: the sum of the separate rest (1117 s) and unit (760 s) green runs, until a combined run is recorded.
       macos_build: [1877, '43720387127'],
       cache_execution: [351, '42755585733'],
     },

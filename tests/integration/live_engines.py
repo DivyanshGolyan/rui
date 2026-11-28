@@ -35,9 +35,6 @@ def parse_record(text):
 
 
 def accepted(record):
-    """Where store_shards.py joins its Store shards' records. Only that join writes it: any other test binary
-    that inherits MYSQL_RECORD writes the record path itself, and the last such writer would otherwise decide
-    the gate (#2306's first two attempts: a later test-logic run left prepares=57, conformance=0)."""
     return record + ".accepted"
 
 
@@ -84,10 +81,7 @@ def mysql_lease(environ, *, exclusive=False, timeout=1200, stop=None):
             wait_for(acquire, description, deadline=deadline, interval=.01)
             return descriptor
         if exclusive:
-            # Portable EX-to-SH conversion can briefly drop the main lock. Keep
-            # other writers out until the entire downgraded cohort has finished.
             open_lock(path.with_suffix(".writer.lock"), False, "MySQL fixture writer turn")
         descriptor = open_lock(path, not exclusive,
                                "exclusive MySQL fixture phase" if exclusive else "shared MySQL fixture phase")
         yield descriptor
-        # ExitStack closes the main lock before releasing the writer turn.

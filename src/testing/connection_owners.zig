@@ -1,9 +1,3 @@
-//! Connection tests that need the owners a functional core cannot import: the
-//! host's header owner (`provider.hostField`), the provider facts, and the
-//! ChatGPT wire facts. The presets are data read by the core's parser; these
-//! tests compare them to those owners, so the owner, not a restated literal,
-//! decides what a preset says. The core's own tests are in src/connection.zig.
-
 const std = @import("std");
 const connection = @import("../connection.zig");
 const provider = @import("../provider.zig");
@@ -72,8 +66,6 @@ test "a connection may not set a header the host owns, or the key's own placemen
     defer arena.deinit();
     var value = try testOk(arena.allocator(), base_document);
 
-    // The key's placement header is x-api-key here, so a literal of that name is refused.
-    // content-type and te are host-owned (provider.hostField) and refused too.
     for ([_][]const u8{ "x-api-key", "content-type", "te", "authorization", "host" }) |name| {
         value.headers = &.{.{ .name = name, .from = .{ .literal = "a" } }};
         const found = connection.validate(&value, provider.hostField) orelse return error.TestExpectedRefusal;
@@ -142,11 +134,9 @@ test "the ChatGPT device preset holds the owners' client and endpoint, and no ho
     try std.testing.expectEqualStrings(provider_name.managed_endpoint, resolved.url);
     try std.testing.expectEqual(facts.codec, resolved.codec);
     try std.testing.expectEqualStrings(codex_token_wire.client_id, deviceOf(value).client_id);
-    // The owner's managed endpoint is the base plus the Responses path, and the audience is that base.
     var base_buffer: [256]u8 = undefined;
     try std.testing.expectEqualStrings(provider_name.managed_endpoint, try std.fmt.bufPrint(&base_buffer, "{s}/responses", .{value.base_url}));
     try std.testing.expectEqualStrings(value.base_url, deviceOf(value).audience);
-    // The ChatGPT account and FedRAMP headers stay host-owned (provider.host_request_fields) until the wiring PR.
     try std.testing.expectEqual(@as(usize, 0), value.headers.len);
 }
 
@@ -163,7 +153,6 @@ test "the bundled key presets hold the owners' endpoint and label, and name thei
     try std.testing.expectEqualStrings(provider_name.api_endpoint, openai_resolved.url);
     try std.testing.expectEqual(provider_name.Provider.openai.codec(), openai_resolved.codec);
 
-    // No owner holds the Anthropic endpoint yet; its literal is the only statement of it.
     const anthropic = try testOk(allocator, presets[3][1]);
     try std.testing.expectEqual(connection.Key.Placement.@"x-api-key", keyOf(anthropic).placement);
     const anthropic_resolved = try connection.resolve(&anthropic, .{ .id = "claude-sonnet-4.5", .native_family = .messages }, &buffer);

@@ -1,11 +1,3 @@
-//! A connection: one server, one credential, the wire formats that server
-//! speaks, and which models use which format. The settings document's
-//! `connections` entries parse here, and the bundled presets are documents in
-//! the same format, read by the same parser. Pure: text in, a checked value or
-//! a refusal out. This file owns the rules a connection must satisfy
-//! (`validate`) and the one choice of format and request URL per model
-//! (`resolve`).
-
 const std = @import("std");
 const provider_name = @import("provider_name.zig");
 const endpoint_value = @import("endpoint_value.zig");
@@ -16,11 +8,6 @@ pub const max_label_bytes = 40;
 pub const max_identifier_bytes = 64;
 pub const max_refusal_body_bytes = 200;
 
-// ---------------------------------------------------------------- names and formats
-
-/// A connection's identity: the chat binding, the CLI spelling, the custody
-/// file. Same grammar as the Store's provider column, so a Session binds to
-/// it without a format change. Never renamed.
 pub const Name = struct {
     bytes: [max_name_bytes]u8,
     len: u8,
@@ -44,7 +31,6 @@ pub const Name = struct {
         return std.mem.eql(u8, self.slice(), other.slice());
     }
 
-    /// Two optional names are the same when both are absent or both are present and equal.
     pub fn eqlOptional(a: ?Name, b: ?Name) bool {
         const left = a orelse return b == null;
         const right = b orelse return false;
@@ -52,8 +38,6 @@ pub const Name = struct {
     }
 };
 
-/// A wire-format family: the shape of request and response bytes, without a
-/// version. A person chooses a family; the dialect is part of the format.
 pub const Family = enum {
     responses,
     messages,
@@ -66,7 +50,6 @@ pub const Family = enum {
     }
 };
 
-/// The exact dialect a Session pins: the provider's codec owner, not a copy.
 pub const Codec = provider_name.Codec;
 
 pub fn codecFamily(codec: Codec) Family {
@@ -76,8 +59,6 @@ pub fn codecFamily(codec: Codec) Family {
     };
 }
 
-/// One wire format this server speaks. `path` is appended to the base URL;
-/// null means the family's default path.
 pub const Endpoint = struct {
     family: Family,
     dialect: Codec,
@@ -85,8 +66,6 @@ pub const Endpoint = struct {
     web_search: bool,
 };
 
-/// Which models an assignment covers. `native` is the catalog's maker-native
-/// family matching the assignment's family.
 pub const Match = union(enum) {
     all,
     native,
@@ -98,20 +77,11 @@ pub const Assignment = struct {
     family: Family,
 };
 
-// ---------------------------------------------------------------- credentials
-
-/// Exactly one credential per connection; its fields belong to its kind.
 pub const Credential = union(enum) {
-    /// A sign-in through the issuer's authorization-code flow. `audience` is
-    /// the only address the token may be sent to.
     oauth: OAuth,
-    /// OpenAI's device-code protocol, a named method. `audience` is the only
-    /// address the token may be sent to.
     @"openai-device": Device,
-    /// An API key the host reads from one source and places in one header.
     key: Key,
 
-    /// The address a sign-in's token may be sent to, or null for a key.
     pub fn audience(self: Credential) ?[]const u8 {
         return switch (self) {
             .oauth => |oauth| oauth.audience,
@@ -132,8 +102,6 @@ pub const OAuth = struct {
 
     pub const ClientId = union(enum) {
         fixed: []const u8,
-        /// The client the issuer names for a first sign-in; the issued id is
-        /// saved with the sign-in and used from then on.
         issued_at_sign_in: []const u8,
     };
 
@@ -158,12 +126,9 @@ pub const Key = struct {
     placement: Placement,
 
     pub const Source = union(enum) {
-        /// Owner-only file written by `connect`; the key bytes are never in
-        /// the settings document.
         saved,
         file: []const u8,
         env: []const u8,
-        /// Run by the host; its stdout is the key.
         command: []const u8,
     };
 
@@ -173,8 +138,6 @@ pub const Key = struct {
     };
 };
 
-/// A header the connection sends on every request, from a token claim or a
-/// literal.
 pub const Header = struct {
     name: []const u8,
     from: Source,
@@ -185,7 +148,6 @@ pub const Header = struct {
     };
 };
 
-/// A status and body that the issuer or server uses to mean something.
 pub const RefusalRule = struct {
     status: u16,
     body_contains: []const u8,
@@ -198,11 +160,8 @@ pub const RefusalRule = struct {
     };
 };
 
-// ---------------------------------------------------------------- models and connection
-
 pub const Models = struct {
     list: List,
-    /// Glob patterns (`*` matches any run of bytes). Null: the whole list.
     allow: ?[]const []const u8,
 
     pub const List = enum {
@@ -213,8 +172,6 @@ pub const Models = struct {
     };
 };
 
-/// A connection as the settings document describes it. Values from `parse`
-/// are validated; a hand-built value must pass `validate` before `resolve`.
 pub const Connection = struct {
     name: Name,
     label: []const u8,
@@ -234,8 +191,6 @@ pub const Connection = struct {
     }
 };
 
-/// The first reason a document or a connection is refused, and the field
-/// that carries it.
 pub const Refusal = struct {
     reason: Reason,
     field: []const u8,
@@ -268,15 +223,8 @@ pub const Refusal = struct {
     };
 };
 
-/// Whether the host itself sets a header of this name. The owner is the
-/// shell's `provider.hostField`, which a functional core cannot import, so the
-/// caller passes it in; a connection may not set any header it names.
 pub const HostField = *const fn (name: []const u8) bool;
 
-/// Checks what no single field can: the audience of a sign-in, the formats
-/// (one per family, each with its dialect), the request path that would
-/// double `/v1`, assignments that name a family the connection does not speak,
-/// and the headers. Null means valid.
 pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
     if (!validUrl(c.base_url)) return refusal(.invalid_url, "base_url");
     const base = std.mem.trimEnd(u8, c.base_url, "/");
@@ -323,7 +271,6 @@ pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
     return null;
 }
 
-/// Whether `required` is one of the space-separated scopes, as a whole word.
 fn scopeListed(scopes: []const u8, required: []const u8) bool {
     var words = std.mem.tokenizeScalar(u8, scopes, ' ');
     while (words.next()) |word| {
@@ -332,8 +279,6 @@ fn scopeListed(scopes: []const u8, required: []const u8) bool {
     return false;
 }
 
-/// The header a key credential places its secret in, which a connection may
-/// not also set. A sign-in's bearer header is host-owned (`host_field`).
 fn credentialHeader(credential: Credential) ?[]const u8 {
     return switch (credential) {
         .key => |key| switch (key.placement) {
@@ -348,8 +293,6 @@ fn refusal(reason: Refusal.Reason, field: []const u8) Refusal {
     return .{ .reason = reason, .field = field };
 }
 
-/// The one URL rule for every URL field a connection names (base, sign-in
-/// URLs): the endpoint owner's rule, and no query.
 fn validUrl(text: []const u8) bool {
     if (std.mem.indexOfScalar(u8, text, '?') != null) return false;
     endpoint_value.validateEndpointUrl(text) catch return false;
@@ -364,10 +307,6 @@ fn validPath(text: []const u8) bool {
     return true;
 }
 
-// ---------------------------------------------------------------- resolution
-
-/// What the catalog knows about a model: its id, and the family its maker's
-/// own API speaks (null when the catalog does not know).
 pub const ModelFacts = struct {
     id: []const u8,
     native_family: ?Family,
@@ -379,10 +318,6 @@ pub const Resolved = struct {
     url: []const u8,
 };
 
-/// The format and URL that serve `model` on `c`, for a new binding. The first
-/// assignment that covers the model wins; else the model's native family
-/// when this connection speaks it; else the only family spoken; else the
-/// person must add a rule. `buffer` holds the returned URL.
 pub fn resolve(c: *const Connection, model: ModelFacts, buffer: []u8) error{ AmbiguousFormat, NoSpaceLeft, InvalidBaseUrl }!Resolved {
     const endpoint = choose(c, model) orelse return error.AmbiguousFormat;
     return .{
@@ -413,8 +348,6 @@ fn covers(models: Match, model: ModelFacts, family: Family) bool {
     };
 }
 
-/// The request URL at `path` under `base`, through the endpoint owner's join
-/// and its rules; the URL is written into `buffer`.
 fn joinUnder(buffer: []u8, base: []const u8, path: []const u8) error{ NoSpaceLeft, InvalidBaseUrl }![]const u8 {
     var fixed: std.heap.FixedBufferAllocator = .init(buffer);
     return endpoint_value.endpointUnder(fixed.allocator(), base, path) catch |err| switch (err) {
@@ -423,8 +356,6 @@ fn joinUnder(buffer: []u8, base: []const u8, path: []const u8) error{ NoSpaceLef
     };
 }
 
-/// Whether the models list allows `id`; a connection without an allow list
-/// allows every model.
 pub fn allows(c: *const Connection, id: []const u8) bool {
     const patterns = c.models.allow orelse return true;
     for (patterns) |pattern| {
@@ -433,7 +364,6 @@ pub fn allows(c: *const Connection, id: []const u8) bool {
     return false;
 }
 
-/// Glob match where `*` matches any run of bytes, including none.
 pub fn globMatch(pattern: []const u8, text: []const u8) bool {
     var p: usize = 0;
     var t: usize = 0;
@@ -457,17 +387,11 @@ pub fn globMatch(pattern: []const u8, text: []const u8) bool {
     return p == pattern.len;
 }
 
-// ---------------------------------------------------------------- parsing
-
 pub const Outcome = union(enum) {
     ok: Connection,
     refused: Refusal,
 };
 
-/// Parses one connection document. Strings and lists are allocated in
-/// `arena`, and the returned value borrows from it. Every field is required
-/// except a path and an allow list: a document is the whole truth, with
-/// nothing defaulted.
 pub fn parse(arena: std.mem.Allocator, text: []const u8, host_field: HostField) error{OutOfMemory}!Outcome {
     var parser: Parser = .{ .arena = arena, .refusal = undefined };
     const connection = parser.connection(text) catch |err| switch (err) {
@@ -491,7 +415,6 @@ const Parser = struct {
 
     fn connection(self: *Parser, text: []const u8) Error!Connection {
         if (text.len > max_document_bytes) return self.refuse(.too_large, "");
-        // The JSON owner refuses a repeated key, the same rule host_settings applies.
         const root = std.json.parseFromSliceLeaky(std.json.Value, self.arena, text, .{ .duplicate_field_behavior = .@"error" }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.DuplicateField => return self.refuse(.duplicate_key, ""),
@@ -538,7 +461,6 @@ const Parser = struct {
         };
     }
 
-    /// Printable ASCII, not empty.
     fn plain(self: *Parser, value: std.json.Value, field: []const u8) Error![]const u8 {
         const string = try self.stringOf(value, field);
         if (string.len == 0) return self.refuse(.invalid_text, field);
@@ -548,7 +470,6 @@ const Parser = struct {
         return string;
     }
 
-    /// A non-empty identifier built only from `accept`.
     fn identifier(self: *Parser, value: std.json.Value, field: []const u8, comptime accept: []const u8) Error![]const u8 {
         const string = try self.stringOf(value, field);
         if (string.len == 0 or string.len > max_identifier_bytes) return self.refuse(.invalid_text, field);
@@ -770,10 +691,6 @@ const Parser = struct {
 
 const CredentialKind = enum { oauth, @"openai-device", key };
 
-// ---------------------------------------------------------------- tests
-
-/// The core's own tests name no host-owned header; the owner's probes, which
-/// use `provider.hostField`, live in src/testing/connection_owners.zig.
 fn noHostFields(name: []const u8) bool {
     _ = name;
     return false;
@@ -1064,13 +981,11 @@ test "validate refuses a claim header on a credential with no token, and a requi
                 .literal => .{ .literal = "a" },
             },
         }};
-        // A key has no token to read a claim from; a sign-in's token is the claim's source.
         const expected: ?Refusal.Reason = if (kind == .key and source == .claim) .claim_without_sign_in else null;
         const found = validate(&connection, noHostFields);
         try std.testing.expectEqual(expected, if (found) |refused| refused.reason else null);
     };
 
-    // Scope membership is by whole word: present, absent, and a prefix or extension of the required scope.
     const scope_cases = [_]struct { scopes: []const u8, required: []const u8, refused: bool }{
         .{ .scopes = "openid chatgpt.tokens.use.direct", .required = "chatgpt.tokens.use.direct", .refused = false },
         .{ .scopes = "chatgpt.tokens.use.direct openid", .required = "chatgpt.tokens.use.direct", .refused = false },
@@ -1169,13 +1084,10 @@ test "resolve takes the first assignment that covers the model" {
     };
     var buffer: [256]u8 = undefined;
 
-    // A rule beats the model's own family: gpt-5.1 is Responses by catalog but Messages here.
     const gpt = try resolve(&connection, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
     try std.testing.expectEqual(Family.messages, gpt.family);
-    // A rule matches by pattern, whatever the catalog says.
     const claude = try resolve(&connection, .{ .id = "claude-x", .native_family = null }, &buffer);
     try std.testing.expectEqual(Family.messages, claude.family);
-    // The catch-all comes later, so it only takes what no earlier rule covers.
     const other = try resolve(&connection, .{ .id = "other", .native_family = .messages }, &buffer);
     try std.testing.expectEqual(Family.responses, other.family);
     try std.testing.expectEqual(Codec.@"openai-responses/3", other.codec);
@@ -1279,22 +1191,10 @@ test "allows reads the allow list, and a connection without one allows every mod
     try std.testing.expect(!allows(&connection, "mistral-large"));
 }
 
-// ---------------------------------------------------------------- the connections list
-
-/// The most names one Host serves: every listed connection plus every
-/// built-in. A listed connection under a built-in name replaces it.
 pub const max_served = 16;
-/// The most built-in names a Host serves beside the listed connections;
-/// provider_route checks the built-in list against it.
 pub const max_built_in = 3;
-/// The most connections one document may list: what the served set holds
-/// beside every built-in.
 pub const max_list = max_served - max_built_in;
 
-/// The connections a settings document lists, in order. Each entry keeps the
-/// connection the parser read and the JSON it came from, which `write` emits
-/// again; the strings borrow from `memory`. This is the one owner of what a
-/// list may hold: its names, its count and what this Rui version serves.
 pub const Connections = struct {
     entries: []const Entry = &.{},
     memory: ?std.heap.ArenaAllocator = null,
@@ -1304,9 +1204,6 @@ pub const Connections = struct {
         document: std.json.ObjectMap,
     };
 
-    /// The first problem with a list or one of its entries. `index` is the
-    /// entry, null for the list itself; `field` is the Connection field the
-    /// parser named, or empty; `reason` is the reason as text.
     pub const Failure = struct {
         index: ?usize,
         field: []const u8,
@@ -1318,9 +1215,6 @@ pub const Connections = struct {
         self.* = .{};
     }
 
-    /// Parses a document's array of connection objects. An empty array leaves
-    /// the list empty. Scratch goes in `scratch`; the kept values in a new
-    /// arena that replaces this list only when every entry is valid.
     pub fn parseItems(self: *Connections, gpa: std.mem.Allocator, scratch: std.mem.Allocator, items: []const std.json.Value, host_field: HostField) error{OutOfMemory}!?Failure {
         if (items.len > max_list) return .{ .index = null, .field = "", .reason = "too many connections" };
         if (items.len == 0) {
@@ -1336,7 +1230,6 @@ pub const Connections = struct {
             const encoded = try std.json.Stringify.valueAlloc(scratch, item, .{});
             switch (try parse(memory.allocator(), encoded, host_field)) {
                 .ok => |value| slot.* = .{ .value = value, .document = undefined },
-                // The field may live in `memory`, which is freed on return; the caller owns `scratch`.
                 .refused => |found| return .{ .index = index, .field = try scratch.dupe(u8, found.field), .reason = @tagName(found.reason) },
             }
             const document = std.json.parseFromSliceLeaky(std.json.Value, memory.allocator(), encoded, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
@@ -1352,9 +1245,6 @@ pub const Connections = struct {
         return null;
     }
 
-    /// The name and count rules: a name is unique and not one a sign-in owns.
-    /// Checked on each entry as it arrives, so an earlier entry is the
-    /// duplicate's owner.
     pub fn checkNames(entries: []const Entry) ?Failure {
         if (entries.len > max_list) return .{ .index = null, .field = "", .reason = "too many connections" };
         for (entries, 0..) |entry, index| {
@@ -1366,12 +1256,6 @@ pub const Connections = struct {
         return null;
     }
 
-    /// The first connection this Rui version does not serve, and the field
-    /// that makes it so. It serves one Responses format, no extra headers or
-    /// refusal rules, and one of: a bearer key, a ChatGPT browser sign-in
-    /// (`oauth` speaking `openai-responses/3`) or a ChatGPT device sign-in
-    /// (`openai-device` speaking `openai-responses/2`). A sign-in's record is
-    /// its own file per name, so two names never share one.
     pub fn unserved(self: *const Connections) ?struct { name: []const u8, field: []const u8 } {
         for (self.entries) |*entry| {
             const name = entry.value.name.slice();
@@ -1390,7 +1274,6 @@ pub const Connections = struct {
         return null;
     }
 
-    /// The document form: the entries' JSON, in order, as one array.
     pub fn write(self: *const Connections, out: *std.Io.Writer) std.Io.Writer.Error!void {
         try out.writeByte('[');
         for (self.entries, 0..) |entry, i| {
@@ -1401,13 +1284,10 @@ pub const Connections = struct {
     }
 };
 
-/// Whether `text` may name a connection that holds a sign-in: a valid name (a lowercase letter
-/// first, then lowercase letters, digits and `-`) that no built-in sign-in owns.
 pub fn signInName(text: []const u8) bool {
     return Name.parse(text) != null and !reservedName(text);
 }
 
-/// Whether a built-in sign-in owns the name (`codex`, `chatgpt`): a connection may not take it.
 pub fn reservedName(name: []const u8) bool {
     inline for (std.enums.values(provider_name.Provider)) |provider| {
         if (provider.facts().credential == .sign_in and std.mem.eql(u8, name, @tagName(provider))) return true;

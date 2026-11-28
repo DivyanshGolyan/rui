@@ -176,7 +176,6 @@ fn ConfigurationOf(comptime Custody: type) type {
         output_reservation: OptionalBounded(20) = .{},
         reasoning_effort: OptionalBounded(16) = .{},
         label: OptionalBounded(max_label_bytes) = .{},
-        // The declared app records as one JSON document in file custody, validated when the declaration is parsed.
         app_tools: ContentField = .{},
         parent: OptionalBounded(6) = .{},
         preferences: ?Preferences = null,

@@ -1,14 +1,9 @@
 const ResponseTiming = @This();
 
-/// One inactivity rule for every exchange: 60 seconds without positive byte
-/// progress ends it. A request kind chooses only whether that rule also bounds
-/// the silent wait before the first response byte.
 inactivity_ms: i32 = 60_000,
 wait_for_first_byte: bool = true,
 
 pub const transfer: ResponseTiming = .{};
-/// A mutation's admission answer is due after upload, so its silent first-byte
-/// phase is bounded by the same inactivity as every transfer.
 pub const mutation: ResponseTiming = .{ .wait_for_first_byte = false };
 
 pub fn deadline(self: ResponseTiming, now: i128, absolute: ?i128, progressed: bool) ?i128 {

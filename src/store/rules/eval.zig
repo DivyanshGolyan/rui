@@ -1,6 +1,3 @@
-//! The evaluator of a rule value (`rule.zig`) over rows given as plain values, with SQL's three-valued logic. It is the
-//! rule's reading for tests and for the Host's checks of a row it holds; the engine reads the rendered text. A rule
-//! has no per-rule code here: both this file and the renderer switch on the node kind.
 const std = @import("std");
 const rule = @import("rule.zig");
 const char_set = @import("char_set.zig");
@@ -8,7 +5,6 @@ const char_set = @import("char_set.zig");
 const Expr = rule.Expr;
 const Select = rule.Select;
 
-/// A cell. A comparison or connective yields `.int` 1 or 0, and `.null` when SQL's answer is unknown.
 pub const Value = union(enum) {
     null,
     int: i64,
@@ -29,7 +25,6 @@ pub const Table = struct {
     rows: []const []const Value,
 };
 
-/// Rows a rule's subqueries read, as a test states them.
 pub const World = struct { tables: []const Table = &.{} };
 
 /// `TypeMismatch`: an integer compared with a text. SQLite and MySQL answer that differently (a number against a string coerces on MySQL),
@@ -38,20 +33,17 @@ pub const Error = error{ UnknownColumn, UnknownTable, ScopeTooDeep, MismatchedRo
 
 const max_frames = 16;
 
-/// One alias in scope: the table it ranges over and its current row, or none for the all-NULL row of a LEFT JOIN miss.
 pub const Frame = struct {
     alias: []const u8,
     columns: []const []const u8,
     row: ?[]const Value,
 };
 
-/// What a rule reads: the aliases bound so far (a row being checked, then each subquery's rows) and the world.
 pub const Scope = struct {
     world: World = .{},
     frames: [max_frames]Frame = undefined,
     len: usize = 0,
 
-    /// A scope that holds the one row a rule is checked against, under `alias`.
     pub fn ofRow(world: World, alias: []const u8, columns: []const []const u8, row: []const Value) Scope {
         var scope: Scope = .{ .world = world };
         scope.frames[0] = .{ .alias = alias, .columns = columns, .row = row };
@@ -85,7 +77,6 @@ pub const Scope = struct {
     }
 };
 
-/// The value of `expr` in `scope`. A truth value is `.int` 1 or 0, or `.null` for unknown.
 pub fn eval(expr: *const Expr, scope: Scope) Error!Value {
     switch (expr.*) {
         .col => |c| return scope.lookup(c.alias, c.name),
@@ -157,9 +148,6 @@ fn conjunction(a: Value, b: Value) Value {
     return if (a == .null or b == .null) .null else Value.flag(true);
 }
 
-/// A call answers as its rsql macro or function does. `same` and `distinct` never answer unknown; the rest are unknown for NULL.
-/// The arity and the argument kinds are checked before any argument is read, so a wrong call is an error whatever the row holds.
-/// `length` and `octets` count the bytes of the value, which is what the Store's byte columns and `@octets` mean.
 fn callValue(c: Expr.Call, scope: Scope) Error!Value {
     if (c.args.len != c.name.arity()) return error.BadCall;
     switch (c.name) {
@@ -205,7 +193,6 @@ fn compare(op: Expr.Op, left: Value, right: Value) Error!Value {
     });
 }
 
-/// How many rows of `query` satisfy its WHERE, stopping at the first when `first_only`.
 fn matches(query: *const Select, scope: Scope, first_only: bool) Error!usize {
     const table = try find(scope.world, query.table);
     var found: usize = 0;
@@ -217,7 +204,6 @@ fn matches(query: *const Select, scope: Scope, first_only: bool) Error!usize {
     return found;
 }
 
-/// Each way the joins from `at` on bind a row (or the all-NULL row on a miss), counted when the WHERE holds.
 fn joined(query: *const Select, scope: Scope, at: usize, first_only: bool) Error!usize {
     if (at == query.joins.len) return if ((try eval(&query.where, scope)).isTrue()) 1 else 0;
     const join = query.joins[at];
@@ -261,10 +247,8 @@ test "SH-180 a comparison with NULL is unknown, and unknown joins AND and OR as 
     const b_is_2 = comptime rule.compare(.eq, col("t", "b"), int(2));
     const both = comptime rule.all(&.{ a_is_1, b_is_2 });
     const either = comptime rule.any(&.{ a_is_1, b_is_2 });
-    // a=1, b=NULL: true AND unknown = unknown; true OR unknown = true.
     try std.testing.expectEqual(n, try checks(both, &cols, &.{ i(1), n }));
     try std.testing.expectEqual(i(1), try checks(either, &cols, &.{ i(1), n }));
-    // a=0, b=NULL: false AND unknown = false; false OR unknown = unknown.
     try std.testing.expectEqual(i(0), try checks(both, &cols, &.{ i(0), n }));
     try std.testing.expectEqual(n, try checks(either, &cols, &.{ i(0), n }));
     try std.testing.expectEqual(n, try checks(comptime rule.not(a_is_1), &cols, &.{ n, n }));
@@ -324,7 +308,6 @@ test "SH-180 between, in-list, length and the rsql macros follow SQL's answers f
     try std.testing.expectEqual(i(0), try evalRow(in_range, &cols, &.{ i(4), n }));
     try std.testing.expectEqual(n, try evalRow(in_range, &cols, &.{ n, n }));
     try std.testing.expectEqual(i(1), try evalRow(listed, &cols, &.{ i(2), n }));
-    // 5 is in no member, and a NULL member makes that unknown rather than false.
     try std.testing.expectEqual(n, try evalRow(listed, &cols, &.{ i(5), n }));
     const same = comptime rule.call(.same, &.{ rule.field("n"), rule.null_value });
     const distinct = comptime rule.call(.distinct, &.{ rule.field("s"), rule.literal("x") });
@@ -347,7 +330,6 @@ test "SH-180 an integer against a text is refused, never answered one engine's w
     const cols = [_][]const u8{ "a", "s" };
     try std.testing.expectError(error.TypeMismatch, checks(comptime rule.compare(.eq, col("t", "a"), rule.literal("x")), &cols, &.{ i(1), n }));
     try std.testing.expectError(error.TypeMismatch, checks(comptime rule.oneOf(col("t", "a"), &.{"x"}), &cols, &.{ i(1), n }));
-    // NULL against anything is still unknown, whatever the other side's type.
     try std.testing.expectEqual(n, try checks(comptime rule.compare(.eq, col("t", "a"), rule.literal("x")), &cols, &.{ n, n }));
 }
 
@@ -358,11 +340,9 @@ test "SH-180 an inner alias shadows an outer one, a later join reads an earlier 
         .{ .name = "owner", .columns = &owner_cols, .rows = &.{ &.{i(1)}, &.{i(2)} } },
         .{ .name = "part", .columns = &part_cols, .rows = &.{ &.{ i(1), i(7) }, &.{ i(1), i(7) }, &.{ i(1), i(8) } } },
     } };
-    // `o` is bound by the checked row and again by the subquery: the inner `o` wins inside it.
     const inner = comptime rule.Select{ .table = "owner", .alias = "o", .where = rule.compare(.eq, col("o", "id"), int(2)) };
     const outer_row = Scope.ofRow(world, "o", &owner_cols, &.{i(1)});
     try std.testing.expectEqual(i(1), try eval(&comptime rule.exists(inner), outer_row));
-    // owner 2 has no part: the first join misses and binds NULLs, the second join's ON reading it never matches, so it misses too.
     const chain = comptime rule.Select{
         .table = "owner",
         .alias = "w",
@@ -373,7 +353,6 @@ test "SH-180 an inner alias shadows an outer one, a later join reads an earlier 
         .where = rule.all(&.{ rule.compare(.eq, col("w", "id"), int(2)), rule.isNull(col("p", "kind")), rule.isNull(col("q", "kind")) }),
     };
     try std.testing.expectEqual(i(1), try eval(&comptime rule.count(chain), outer_row));
-    // owner 1: three parts, each joined to the three parts of the same owner: nine rows.
     const fan = comptime rule.Select{
         .table = "owner",
         .alias = "w",

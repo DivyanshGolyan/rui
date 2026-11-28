@@ -49,7 +49,6 @@ pub const Route = struct {
     }
 };
 
-/// A DNS lookup shared by the connections of one origin, reference counted by users.
 pub const SharedLookup = struct {
     job: ?*Resolver.Job = null,
     users: u32 = 0,

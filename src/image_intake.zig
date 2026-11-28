@@ -1,14 +1,8 @@
-//! Bounded image validation and copying into an ordered input capture.
 const std = @import("std");
 const InputCapture = @import("InputCapture.zig");
 const media = @import("input_media.zig");
 const Failure = @import("result_fault.zig").Failure;
 
-/// The context and its bytes remain alive and at stable addresses until intake
-/// finishes. A replayable source promises identical bytes on both passes.
-/// `next` fills at most window.len bytes; zero means EOF, never a transient
-/// lack of progress. The window is nonempty and is borrowed only for the call.
-/// A null rewind denotes a streamed source; rewind resets to the beginning.
 pub const Source = struct {
     length: u64,
     format: ?media.Format = null,
@@ -17,26 +11,21 @@ pub const Source = struct {
     rewind: ?*const fn (*anyopaque) anyerror!void = null,
 };
 
-/// Render an unavailable image in the surrounding text stream.
 pub fn writeInPlace(out: *std.Io.Writer, reason: []const u8) std.Io.Writer.Error!void {
     try out.print("[Image unavailable: {s}]", .{reason});
 }
 
-/// Validate declared size and format without allocating or reading a source.
 pub fn preflight(length: u64, format: ?media.Format, limits: media.Limits) media.Error!media.Scanner {
     return media.Scanner.init(length, format, limits);
 }
 
 pub const Progress = union(enum) {
     pending,
-    /// Validation is complete for replayable sources, or size preflight is
-    /// complete for streams. The caller may now open and prepare the capture.
     ready,
     kept,
     failed: Failure,
 };
 
-/// The phases of one intake and the one table that moves between them.
 pub const Phase = enum {
     idle,
     scan,
@@ -45,25 +34,16 @@ pub const Phase = enum {
     done,
 
     pub const Event = enum {
-        /// A streamed source needs no validation pass: it is ready at once.
         begin_streamed,
-        /// A replayable source is validated in a first pass before capture.
         begin_replayable,
-        /// Size preflight refused the source before any read.
         begin_refused,
-        /// The caller discards a ready source because layout cannot admit it.
         cancel_ready,
-        /// The image part starts in the capture.
         attach,
-        /// The validation pass ends and the source is rewound for copying.
         scanned,
-        /// The copy ends and the capture holds the image.
         copied,
-        /// A source or capture error ends the intake from scan or copy.
         fail,
     };
 
-    /// The phase an event leaves `from`, or null when the event is not legal there.
     pub fn next(from: Phase, event: Event) ?Phase {
         return switch (event) {
             .begin_streamed => if (from == .idle or from == .done) .ready else null,
@@ -86,7 +66,6 @@ pub const Intake = struct {
     capture: ?*InputCapture = null,
     phase: Phase = .idle,
 
-    /// Does no I/O or capture allocation; call before opening scratch files.
     pub fn begin(self: *Intake, source: Source, limits: media.Limits) Progress {
         self.source = source;
         self.offset = 0;
@@ -103,13 +82,10 @@ pub const Intake = struct {
         return .pending;
     }
 
-    /// Discard a preflighted source when layout cannot admit another image.
     pub fn cancelReady(self: *Intake) void {
         self.phase = Phase.next(self.phase, .cancel_ready).?;
     }
 
-    /// Starts the image part after the caller has written any preceding parts.
-    /// A failure makes the capture unusable, as with InputCapture.begin.
     pub fn attach(self: *Intake, capture: *InputCapture) Progress {
         self.phase = Phase.next(self.phase, .attach).?;
         capture.begin(.{ .image = .{ .assertion = self.source.format } }, self.source.length) catch |err| return self.fail(.{ .capture = err });
@@ -117,8 +93,6 @@ pub const Intake = struct {
         return .pending;
     }
 
-    /// Advances at most one 2 KiB payload window plus a one-byte EOF probe.
-    /// The attached capture must remain alive at a stable address until done.
     pub fn step(self: *Intake) Progress {
         std.debug.assert(self.phase == .scan or self.phase == .copy);
         const remaining = self.source.length - self.offset;
@@ -301,7 +275,6 @@ test "ADM-36 image intake phases move only by the table's events, through its pu
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    // A replayable image is validated, rewound, then copied into the capture.
     {
         var source: TestSource = .{ .bytes = png };
         var intake: Intake = .{};
@@ -320,7 +293,6 @@ test "ADM-36 image intake phases move only by the table's events, through its pu
         try std.testing.expectEqual(Phase.done, intake.phase);
         _ = try capture.seal();
     }
-    // A replayable source that is not an image fails in its validation pass and ends done.
     {
         var source: TestSource = .{ .bytes = "not an image" };
         var intake: Intake = .{};
@@ -330,7 +302,6 @@ test "ADM-36 image intake phases move only by the table's events, through its pu
         try std.testing.expectEqual(error.UnsupportedImage, invalid.failed.source);
         try std.testing.expectEqual(Phase.done, intake.phase);
     }
-    // A declared size over the limit is refused before any read, and ends done.
     {
         var source: TestSource = .{ .bytes = "not an image" };
         var too_large = source.source(false);
@@ -340,7 +311,6 @@ test "ADM-36 image intake phases move only by the table's events, through its pu
         try std.testing.expectEqual(Phase.done, intake.phase);
         try std.testing.expectEqual(@as(usize, 0), source.calls);
     }
-    // A streamed source is ready at once; layout may cancel it, and a later begin starts again.
     {
         var source: TestSource = .{ .bytes = png };
         var intake: Intake = .{};
@@ -351,7 +321,6 @@ test "ADM-36 image intake phases move only by the table's events, through its pu
         try std.testing.expect(intake.begin(source.source(true), .{}) == .pending);
         try std.testing.expectEqual(Phase.scan, intake.phase);
     }
-    // A streamed source that fails while it is copied ends done from the copy phase.
     {
         var source: TestSource = .{ .bytes = png };
         var intake: Intake = .{};
@@ -367,8 +336,6 @@ test "ADM-36 image intake phases move only by the table's events, through its pu
         try std.testing.expectEqual(error.NoSpaceLeft, failed.failed.source);
         try std.testing.expectEqual(Phase.done, intake.phase);
     }
-    // Supporting check: the table's legal pairs. The illegal pairs are table-only, because the
-    // public calls assert that an event is legal from the phase they are made in.
     const Event = Phase.Event;
     const cases = [_]struct { from: Phase, event: Event, to: ?Phase }{
         .{ .from = .idle, .event = .begin_streamed, .to = .ready },
@@ -412,7 +379,6 @@ test "ADM-36 image intake phases move only by the table's events, through its pu
         .{ .from = .done, .event = .copied, .to = null },
         .{ .from = .done, .event = .fail, .to = null },
     };
-    // Each of the 5 phases crossed with each of the 8 events is written out exactly once.
     for (std.enums.values(Phase)) |from| for (std.enums.values(Event)) |event| {
         var matches: usize = 0;
         for (cases) |case| {

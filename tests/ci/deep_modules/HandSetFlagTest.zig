@@ -1,5 +1,3 @@
-//! Tests for `hand-set-flag`, the owner of catalog invariant CI-102: one fixture per case, expected values written by hand.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Diagnostic = @import("Diagnostic.zig");
@@ -20,8 +18,6 @@ fn checked(arena: Allocator, entries: []const Sources.Memory.Entry) ![]const Dia
     return Setters.check(arena, &loaded.sources, &loaded.items, refs, null, .flag);
 }
 
-/// Each function ends in a second statement, so that none is itself a one-line setter.
-/// `q.zig` with `Q` (`members` inside its braces) and `in_q` free functions that run `stmt` on a `Q`, and `user.zig` with `in_user` of them plus `extra`.
 fn fixture(arena: Allocator, members: []const u8, stmt: []const u8, in_q: usize, in_user: usize, extra: []const u8) ![]const Sources.Memory.Entry {
     var q: std.ArrayList(u8) = .empty;
     try q.print(arena, "pub const Q = struct {{\n{s}}};\n", .{members});
@@ -97,18 +93,13 @@ test "a function that only sets the flag is no writer: its callers are" {
     defer arena.deinit();
     const a = arena.allocator();
     const members = flag ++ "    pub fn mark(self: *Q) void {\n        self.dirty = true;\n    }\n";
-    // One caller of the setter is one decision.
     try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, members, "x.mark();", 0, 1, "")));
-    // Two callers are two copies of the rule, and the note says through what.
     const got = try checked(a, try fixture(a, members, "x.mark();", 0, 2, ""));
     try testing.expectEqual(@as(usize, 1), got.len);
     try testing.expectEqualStrings("src/user.zig:4:7: `user.u0` sets `dirty`, through `Q.mark`", got[0].notes[0]);
-    // A function that only names the setter as a value does not call it.
     try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, members, "const f = q.Q.mark;", 0, 2, "")));
     try testing.expectEqual(@as(usize, 1), try count(a, try fixture(a, members, "q.Q.mark(x);", 0, 2, "")));
-    // A caller and a direct writer are two.
     try testing.expectEqual(@as(usize, 1), try count(a, try fixture(a, members, "x.mark();", 0, 1, "pub fn direct(x: *q.Q) void {\n    x.dirty = true;\n    _ = x;\n}\n")));
-    // A setter that does more is a function like any other: it counts itself, and its callers do not.
     const busy = flag ++ bits ++ "    pub fn mark(self: *Q) void {\n        self.dirty = true;\n        self.bits = 0;\n    }\n";
     try testing.expectEqual(@as(usize, 0), try count(a, try fixture(a, busy, "x.mark();", 0, 2, "")));
     try testing.expectEqual(@as(usize, 1), try count(a, try fixture(a, busy, "x.mark();", 0, 1, "pub fn direct(x: *q.Q) void {\n    x.dirty = true;\n    _ = x;\n}\n")));

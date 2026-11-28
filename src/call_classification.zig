@@ -30,9 +30,6 @@ comptime {
 
 pub const BashArguments = struct {
     timeout_ms: ?u64 = null,
-    /// The model's activity label as it reads on a screen: its `description` repaired to one tidy line of at most
-    /// `max_bash_description_bytes` (`saved_label.readWords`). Empty when the model gave none or only blanks; the label
-    /// is advice, so no value of it refuses a call.
     description: Bounded(max_bash_description_bytes) = .{},
     stdin_present: bool = false,
 };
@@ -66,15 +63,12 @@ pub const CallFacts = struct {
         };
     }
 
-    /// What the model said about the call, kept as it said it: a Bash call's `description`. (An MCP call's is read from its
-    /// arguments where they are settled.) Nothing else is saved; the line a reader shows is `tool_line.of`.
     pub fn label(self: *const CallFacts) ?[]const u8 {
         const arguments = self.bashArguments() orelse return null;
         if (arguments.description.len == 0) return null;
         return arguments.description.slice();
     }
 
-    /// The Session the call named: a `message_agent` call's `id`, or a `read_transcript` call's.
     pub fn subject(self: *const CallFacts) ?[]const u8 {
         if (self.messageAgentArguments()) |arguments| return arguments.id.slice();
         if (self.read_transcript) if (self.transcript_id) |*id| return id.slice();
@@ -369,7 +363,6 @@ pub const BashParser = struct {
     value_target: ValueTarget = .none,
     key: Bounded(16) = .{},
     result: BashArguments = .{},
-    /// The `description` as the model wrote it, up to `saved_label.max_bytes`; the rest is dropped. `finishDescription` repairs it.
     description_text: [saved_label.max_bytes]u8 = undefined,
     description_len: usize = 0,
     description_cut: bool = false,
@@ -383,7 +376,6 @@ pub const BashParser = struct {
     unicode_digits: u3 = 0,
     high_surrogate: u21 = 0,
     stdin_utf8: utf8_validation.State = .{},
-    /// A `description` that is not a string is skipped, whatever JSON it is: how deep it nests, and whether a string or an escape is open.
     skip: Skip = .{},
 
     pub fn advance(self: *BashParser, source: anytype, writer: anytype, input: anytype, maximum_bytes: usize) !BashParseProgress {
@@ -399,7 +391,6 @@ pub const BashParser = struct {
                 continue;
             }
             if (self.string_target == .description) switch (self.phase) {
-                // A high surrogate the next byte does not continue is repaired, and that byte is read again as it would have been.
                 .surrogate_backslash => if (next != '\\') {
                     self.emitString(writer, input, replacement) catch |err| return self.emitFailure(err);
                     self.phase = .string;
@@ -512,7 +503,6 @@ pub const BashParser = struct {
                     if (self.unicode_digits == 4) {
                         if (self.unicode_value < 0xdc00 or self.unicode_value > 0xdfff) {
                             if (self.string_target != .description) return .{ .invalid = self.stringProblem() };
-                            // The high surrogate had no partner; the escape that followed it is read as a fresh one.
                             self.emitString(writer, input, replacement) catch |err| return self.emitFailure(err);
                             if (self.unicodeEscapeDone(writer, input) catch |err| return self.emitFailure(err)) |problem| return .{ .invalid = problem };
                             continue;
@@ -547,7 +537,6 @@ pub const BashParser = struct {
                                 self.null_index = 1;
                                 self.phase = .timeout_null;
                             } else {
-                                // A label is advice: a value that is not a string is no label, and the call still runs.
                                 self.skip = .{};
                                 self.phase = .skip_value;
                                 if (try self.skipValue(next)) |problem| return .{ .invalid = problem };
@@ -615,8 +604,6 @@ pub const BashParser = struct {
         return .pending;
     }
 
-    /// Reads one byte of a description that is not a string. The value ends at the `,` or `}` that closes it at depth 0.
-    /// It is skipped, not validated: the arguments are the provider's JSON, and a label is never worth a refusal.
     fn skipValue(self: *BashParser, next: u8) !?BashProblem {
         const skip = &self.skip;
         if (skip.in_string) {
@@ -672,7 +659,7 @@ pub const BashParser = struct {
         return switch (self.string_target) {
             .key => .unknown_field,
             .command => .cmd_invalid,
-            .description => unreachable, // the description buffers and repairs; it has no failing bytes
+            .description => unreachable,
             .stdin => .stdin_invalid,
         };
     }
@@ -689,8 +676,6 @@ pub const BashParser = struct {
                 var rest = bytes;
                 while (rest.len != 0) {
                     if (self.description_len == self.description_text.len) {
-                        // Full. Text with no words yet is only blanks ahead of the words, which never matter: empty the buffer,
-                        // keeping a half-read character. Otherwise the rest is cut.
                         const held = self.description_text[0..self.description_len];
                         const tail = incompleteTail(held);
                         if (saved_label.readWords(max_bash_description_bytes, held[0 .. held.len - tail]) != null) {
@@ -712,16 +697,12 @@ pub const BashParser = struct {
         }
     }
 
-    /// The label the model wrote, repaired. A cut that fell inside a character drops that character's bytes first, so a long
-    /// label never ends in a replacement mark; a label with no words left is no label.
     fn finishDescription(self: *BashParser) void {
         var text: []const u8 = self.description_text[0..self.description_len];
         if (self.description_cut) text = text[0 .. text.len - incompleteTail(text)];
         self.result.description = saved_label.readWords(max_bash_description_bytes, text) orelse .{};
     }
 
-    /// A finished `\uXXXX` in `unicode_value`. A high surrogate waits for its partner; a lone low surrogate is invalid, except
-    /// in a `description`, where it is repaired to U+FFFD like every other lone surrogate (the label is advice).
     fn unicodeEscapeDone(self: *BashParser, writer: anytype, input: anytype) !?BashProblem {
         const value = self.unicode_value;
         if (value >= 0xd800 and value <= 0xdbff) {
@@ -766,7 +747,6 @@ fn emit(destination: ?*Bounded(16), writer: anytype, bytes: []const u8) !void {
 
 const replacement = "\u{fffd}";
 
-/// How many bytes at the end of `text` begin a character that its end cuts short (0 to 3).
 fn incompleteTail(text: []const u8) usize {
     var continuation: usize = 0;
     var end = text.len;

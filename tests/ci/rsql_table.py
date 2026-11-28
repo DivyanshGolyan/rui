@@ -34,7 +34,6 @@ REGENERATE = "python3 tests/ci/rsql_table.py generate"
 
 
 def fingerprint(root):
-    """build/product.zig's fingerprint of the files rsql_table_inputs names, which that file owns."""
     names = re.search(r"pub const rsql_table_inputs = \[_\]\[\]const u8\{([^}]*)\}", (root / "build/product.zig").read_text())
     if names is None:
         raise ValueError("build/product.zig declares no rsql_table_inputs")
@@ -58,7 +57,6 @@ def fingerprint_error(root=ROOT):
 
 
 def elf_records(data):
-    """Bytes of every defined rsqlstmt_* symbol of a 64-bit little-endian ELF image."""
     if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
         return []
     shoff, = struct.unpack_from("<Q", data, 0x28)
@@ -100,7 +98,6 @@ def mysql_template(parts, slots):
 
 
 def bound_literal(text):
-    """A write's bound columns, `arg:table:column` each, as a Zig value."""
     if not text:
         return "&.{}"
     parts = []
@@ -111,7 +108,6 @@ def bound_literal(text):
 
 
 def statement(record, statements):
-    """kind (read or write), text, signature, SQLite text, MySQL parts, slots, uses_now, shape, bound columns, inputs."""
     _, sql, signature, sqlite, parts, slots, uses_now, shape, bound, inputs = record
     entry = statements.setdefault(sql, dict(parts=parts, slots=slots, uses_now=uses_now, shape=shape, bound=bound, variants={}))
     if (entry["parts"], entry["slots"], entry["uses_now"], entry["shape"], entry["bound"]) != (parts, slots, uses_now, shape, bound):
@@ -122,7 +118,6 @@ def statement(record, statements):
 
 
 def fixture(record, fixtures):
-    """fixture, text, MySQL parts, slots, inputs."""
     _, text, parts, slots, inputs = record
     if fixtures.setdefault(text, (parts, slots)) != (parts, slots):
         raise ValueError(f"one fixture text rendered two ways: {text[:120]!r}")
@@ -130,7 +125,6 @@ def fixture(record, fixtures):
 
 
 def schema_value(record, schema):
-    """schema, value name, payload, inputs; migration texts are exported separately."""
     _, name, payload, inputs = record
     name = name.decode()
     if schema.setdefault(name, payload) != payload:
@@ -149,7 +143,6 @@ def block(name, lines):
 
 
 def render(records):
-    """The table's source text for a set of records, and its count of statements; one line per text, sorted."""
     found = {name: {} for name, _ in HANDLERS.values()}
     fingerprints = set()
     for raw in records:
@@ -200,8 +193,6 @@ def render(records):
         joined = b"\x1d".join(migrations[index] for index in range(len(migrations)))
         if schema.setdefault("mysql_migrations", joined) != joined:
             raise ValueError("MySQL migration texts rendered two ways")
-    # mysqlMigrationTexts ends with the empty current-version text. Every earlier suffix
-    # contains the final metadata update, so the terminator also detects a missing tail.
     if "mysql_migrations" in schema:
         texts = schema["mysql_migrations"].split(b"\x1d")
         if texts[-1] != b"" or any(not text for text in texts[:-1]):
@@ -211,7 +202,6 @@ def render(records):
 
 
 def table_error(checked_in: str, rendered: str) -> tuple[str | None, int, int]:
-    """Compare the table outside fixtures exactly, and fixtures by declaration name."""
     error = f"src/store/rsql_table.zig differs from what the comptime path renders; run `{REGENERATE}` and commit it"
     block_pattern = re.compile(r"^pub const fixtures = struct (?:\{\};|\{\n(?:    .*\n)*\};)$", re.M)
     line_pattern = re.compile(r'^    pub const @("(?:[^"\\]|\\.)*"): rsql\.Template = .*;$')
@@ -253,7 +243,6 @@ SCHEMA_VALUES = (
 
 
 def schema_lines(schema):
-    """schema.zig's generated values, which it serves under the same `inputs` as the statements."""
     if set(schema) != set(SCHEMA_VALUES):
         raise ValueError(f"the collect build exported schema values {sorted(schema)}, not {sorted(SCHEMA_VALUES)}")
 
@@ -284,7 +273,6 @@ def schema_lines(schema):
 
 
 def record_set_digest(records):
-    """Fingerprint a set of complete records independently of discovery order."""
     digest = hashlib.sha256()
     for record in sorted(set(records)):
         digest.update(len(record).to_bytes(8, "big"))
