@@ -699,6 +699,108 @@ const Models = struct {
     }
 };
 
+const WalkEvent = union(enum) {
+    /// The clock reached this time.
+    due: u64,
+    /// Something changed that the next listing should show.
+    soon,
+    /// A page named a Host instance this Overview does not read, or rows from one.
+    page_rejected: struct { answered: bool },
+    failed,
+    /// The walk's last page was read; `since` is the token it answered with.
+    answered: Token,
+    /// A full answer came to a walk that asked for changes only.
+    restart,
+    host_changed,
+};
+
+const WalkEffect = struct {
+    start: ?ListRequest = null,
+    became_stale: bool = false,
+};
+
+/// The roster walk: which listing is under way, whether the last one can still be trusted, and when the next starts. Every change goes through `apply`.
+const Walk = struct {
+    phase: union(enum) {
+        idle,
+        /// `since`: the walk asked for changes since a token and may be asked to start over. `wanted`: false once its answer must be dropped.
+        walking: struct { since: bool, wanted: bool },
+    } = .idle,
+    /// A listing was committed at least once.
+    listed: bool = false,
+    /// The last walk failed or was refused after the Host stopped being trusted, so what the rows show may be out of date.
+    stale: bool = false,
+    next_ms: u64 = 0,
+    token: ?Token = null,
+    /// Rows of the walk under way, staged until its answer commits them.
+    pending: Vec(Row) = .{},
+
+    fn apply(self: *Walk, event: WalkEvent) WalkEffect {
+        switch (event) {
+            .due => |now_ms| {
+                if (self.phase == .walking or now_ms < self.next_ms) return .{};
+                self.phase = .{ .walking = .{ .since = self.token != null, .wanted = true } };
+                self.next_ms = now_ms + list_interval_ms;
+                return .{ .start = .{ .since = self.token, .archive = .active } };
+            },
+            .soon => self.next_ms = 0,
+            .page_rejected => |page| {
+                self.pending.items.len = 0;
+                self.token = null;
+                if (page.answered) self.phase = .idle else self.phase.walking.wanted = false;
+                return self.goStale();
+            },
+            .failed => {
+                std.debug.assert(self.phase == .walking);
+                self.phase = .idle;
+                self.pending.items.len = 0;
+                return self.goStale();
+            },
+            .answered => |since| {
+                const wanted = self.phase.walking.wanted;
+                self.phase = .idle;
+                if (!wanted) {
+                    self.next_ms = 0;
+                    return .{};
+                }
+                self.pending.items.len = 0;
+                self.token = since;
+                self.listed = true;
+                self.stale = false;
+            },
+            .restart => {
+                self.pending.items.len = 0;
+                self.phase.walking.since = false;
+                return .{ .start = .{ .since = null, .archive = .active } };
+            },
+            .host_changed => {
+                self.pending.items.len = 0;
+                self.token = null;
+                if (self.phase == .walking) self.phase.walking.wanted = false;
+            },
+        }
+        return .{};
+    }
+
+    fn goStale(self: *Walk) WalkEffect {
+        defer self.stale = true;
+        return .{ .became_stale = !self.stale };
+    }
+
+    /// The time the next walk is due, or null while one is under way.
+    fn wakeAt(self: *const Walk) ?u64 {
+        return if (self.phase == .walking) null else self.next_ms;
+    }
+
+    fn discarding(self: *const Walk) bool {
+        return self.phase == .walking and !self.phase.walking.wanted;
+    }
+
+    fn asksChangesOnly(self: *const Walk) bool {
+        return self.phase == .walking and self.phase.walking.since;
+    }
+};
+
 pub const ModelsRead = union(enum) {
     menu: model_picker.Menu,
 
@@ -1022,7 +1124,6 @@ pub const State = struct {
 
     archive: ArchiveFilter = .active,
 
-    listing_wanted: bool = false,
     rows: Vec(Row) = .{},
     archived: ArchivedWindow = .{},
     viewport: ?ViewRows = null,
@@ -1069,8 +1170,7 @@ pub const State = struct {
 
     models: Models = .{},
 
-    token: ?Token = null,
-    walk_since: bool = false,
+    walk: Walk = .{},
     full_restarts: u32 = 0,
 
     seen: Vec(Seen) = .{},
@@ -1083,14 +1183,6 @@ pub const State = struct {
     tree_presentation: ?u64 = null,
 
     arrivals: Vec(Seen) = .{},
-
-    listing: bool = false,
-
-    pending: Vec(Row) = .{},
-    next_list_ms: u64 = 0,
-    listed_at_ms: ?u64 = null,
-
-    list_stale: bool = false,
 
     sort_keys: Vec(SortKey) = .{},
     nodes: Vec(Node) = .{},
@@ -1174,7 +1266,7 @@ pub const State = struct {
     pub fn deinit(self: *State) void {
         self.models.menu.deinit(self.gpa);
         for (self.workspaces.items) |bytes| self.gpa.free(bytes);
-        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.workspaces, &self.workspace_order, &self.lines, &self.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
+        inline for (.{ &self.rows, &self.by_reference, &self.order, &self.workspaces, &self.workspace_order, &self.lines, &self.walk.pending, &self.sort_keys, &self.nodes, &self.scratch, &self.folded, &self.ordered_refs, &self.full_order, &self.seen, &self.arrivals }) |vec| vec.deinit(self.gpa);
     }
 
     pub fn find(self: *const State, ref: Reference) ?*const Row {
@@ -1190,8 +1282,23 @@ pub const State = struct {
         return if (row.line == .read) self.lines.items[row.line.read].slice() else null;
     }
 
+    /// Whether any listing has been committed, so an empty roster means no Sessions rather than not yet read.
+    pub fn listedOnce(self: *const State) bool {
+        return self.walk.listed;
+    }
+
+    fn walked(self: *State, event: WalkEvent) WalkEffect {
+        const effect = self.walk.apply(event);
+        if (effect.became_stale) self.presentation_revision +%= 1;
+        return effect;
+    }
+
+    fn listSoon(self: *State) void {
+        _ = self.walked(.soon);
+    }
+
     pub fn wakeAt(self: *const State) ?u64 {
-        var at: ?u64 = if (self.listing) null else self.next_list_ms;
+        var at: ?u64 = self.walk.wakeAt();
         if (self.key_until_ms > self.now_ms) at = @min(at orelse self.key_until_ms, self.key_until_ms);
         for (self.rows.items) |*row| {
             if (!row.listed) continue;
@@ -1711,16 +1818,10 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .list => |reply| {
             switch (reply) {
                 .page => |page| try listPage(state, page, &effects),
-                .failed => {
-                    std.debug.assert(state.listing);
-                    state.listing = false;
-                    state.pending.items.len = 0;
-                    if (!state.list_stale) state.presentation_revision +%= 1;
-                    state.list_stale = true;
-                },
+                .failed => _ = state.walked(.failed),
             }
-            if (state.listed_at_ms == null and state.list_stale and (state.launch == .sizing or state.launch == .waiting)) state.launch = .done;
-            if (state.listed_at_ms != null or state.list_stale) releaseInitialPresentation(state);
+            if (!state.walk.listed and state.walk.stale and (state.launch == .sizing or state.launch == .waiting)) state.launch = .done;
+            if (state.walk.listed or state.walk.stale) releaseInitialPresentation(state);
         },
         .first_line => |result| try firstLine(state, result),
         .archived => |answer| try archivedAnswer(state, answer, &effects),
@@ -1821,7 +1922,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                     state.say(.attention, "{s} pin unsure; recover {s}.", .{ &ref, handle });
                 },
             }
-            state.next_list_ms = 0;
+            state.listSoon();
         },
         .archive => |result| {
             const kind: @FieldType(Request, "kind") = if (result.request.archived) .archive else .unarchive;
@@ -1838,7 +1939,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                     state.say(.attention, "{s} {s} unsure; recover {s}.", .{ &ref, if (result.request.archived) "archive" else "restore", handle });
                 },
             }
-            state.next_list_ms = 0;
+            state.listSoon();
         },
         .stop => |result| {
             const at = state.pendingAt(.stop, result.reference).?;
@@ -1853,7 +1954,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                     state.say(.attention, "{s} stop unsure; details on exit", .{&result.reference});
                 },
             }
-            state.next_list_ms = 0;
+            state.listSoon();
         },
         .created => |result| {
             if (state.launch == .creating) state.launch = .done;
@@ -1864,7 +1965,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                     state.answer(at, .done, created.handle);
                     if (state.left) return effects;
                     state.selected = .{ .session = created.reference };
-                    state.next_list_ms = 0;
+                    state.listSoon();
                     effects.add(.{ .open = created.reference });
                 },
                 .failed => |code| {
@@ -1880,7 +1981,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 },
                 .unconfirmed => |handle| {
                     state.answer(at, .unknown, handle);
-                    state.next_list_ms = 0;
+                    state.listSoon();
                     state.say(.attention, "Creation unsure; details on exit", .{});
                 },
             }
@@ -1917,7 +2018,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             if (state.launch == .sizing and frame.size.width != 0) state.launch = if (frame.wide) .waiting else .done;
         },
         .launch_poll => {
-            if (state.launch == .waiting and state.listed_at_ms != null and !state.list_stale) {
+            if (state.launch == .waiting and state.walk.listed and !state.walk.stale) {
                 switch (chooseLaunch(state.launch_intent, state.default, state.rows.items)) {
                     .wait => {},
                     .reopen => |reference| {
@@ -1960,9 +2061,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.host = facts;
             if (facts) |host| {
                 if (state.read_instance) |known| if (!std.mem.eql(u8, &known, &host.instance)) {
-                    state.pending.items.len = 0;
-                    state.token = null;
-                    if (state.listing) state.listing_wanted = false;
+                    _ = state.walked(.host_changed);
                 };
                 state.read_instance = host.instance;
             }
@@ -1973,9 +2072,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         },
         .upgrade => |run| {
             state.upgrade.stand(run);
-            if (run == .ended) {
-                state.next_list_ms = 0;
-            }
+            if (run == .ended) state.listSoon();
         },
         .models => |read| _ = state.models.apply(state.gpa, .{ .answered = .{ .read = read, .left = state.left } }),
         .defaults_saved => |saved| {
@@ -1984,7 +2081,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .signed_in => |signed| {
             if (signed.binding) |binding| state.default = binding;
             state.login_at = signed.at_s;
-            state.next_list_ms = 0;
+            state.listSoon();
             if (signed.default_failed) state.say(.failure, "Sign-in saved; couldn't save default", .{});
         },
         .available_upgrade => |available| state.upgrade.available = available,
@@ -2075,12 +2172,8 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
     if (changed and !released) try arrange(state);
     if (redraw or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
     if (state.archived.failed and now_ms >= state.archived.retry_ms) state.archived.failed = false;
-    if (!state.listing and now_ms >= state.next_list_ms) {
-        state.listing = true;
-        state.listing_wanted = true;
-        state.next_list_ms = now_ms + list_interval_ms;
-        state.walk_since = state.token != null;
-        effects.add(.{ .list = .{ .since = state.token, .archive = .active } });
+    if (state.walked(.{ .due = now_ms }).start) |request| {
+        effects.add(.{ .list = request });
         askModels(state, effects, .refresh);
     }
 }
@@ -2095,11 +2188,10 @@ pub fn admitsDefaultsEdit(state: *const State) bool {
 }
 
 fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!void {
-    std.debug.assert(state.listing);
-    if (!state.listing_wanted) {
-        if (page.answer != null) {
-            state.listing = false;
-            state.next_list_ms = 0;
+    std.debug.assert(state.walk.phase == .walking);
+    if (state.walk.discarding()) {
+        if (page.answer) |answer| {
+            _ = state.walked(.{ .answered = answer.since });
             try tick(state, state.now_ms, effects);
         }
         return;
@@ -2108,27 +2200,26 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
         rejectPage(state, page);
         return;
     };
-    if (page.restarts) state.pending.items.len = 0;
-    try state.pending.ensure(state.gpa, state.pending.items.len + page.rows.len);
+    if (page.restarts) state.walk.pending.items.len = 0;
+    try state.walk.pending.ensure(state.gpa, state.walk.pending.items.len + page.rows.len);
     for (page.rows) |listed| {
         if (!state.accepts(listed.read_version)) {
             rejectPage(state, page);
             return;
         }
-        state.pending.appendAssumeCapacity(try pendingRow(state, listed));
+        state.walk.pending.appendAssumeCapacity(try pendingRow(state, listed));
     }
     const answer = page.answer orelse return;
-    if (answer.delta == .full and state.walk_since) {
-        state.pending.items.len = 0;
-        state.walk_since = false;
+    if (answer.delta == .full and state.walk.asksChangesOnly()) {
+        const restart = state.walked(.restart);
         state.full_restarts +%= 1;
         restartArchivedAtHead(state);
-        effects.add(.{ .list = .{ .since = null, .archive = .active } });
+        effects.add(.{ .list = restart.start.? });
         return;
     }
     try readListing(state);
     try commit(state, answer);
-    state.listing = false;
+    _ = state.walked(.{ .answered = answer.since });
     const held = state.holdsHost();
     state.upgrade.reobserved();
     if (held != state.holdsHost()) state.presentation_revision +%= 1;
@@ -2137,17 +2228,13 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
 }
 
 fn rejectPage(state: *State, page: Page) void {
-    state.pending.items.len = 0;
-    if (!state.list_stale) state.presentation_revision +%= 1;
-    state.list_stale = true;
-    state.token = null;
-    if (page.answer != null) state.listing = false else state.listing_wanted = false;
+    _ = state.walked(.{ .page_rejected = .{ .answered = page.answer != null } });
 }
 
 fn readListing(state: *State) error{OutOfMemory}!void {
-    const opening = state.token == null;
+    const opening = state.walk.token == null;
     state.arrivals.items.len = 0;
-    for (state.pending.items) |*incoming| {
+    for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership() or incoming.archive_state == .archived) continue;
         try state.readListed(incoming.reference, incoming.work(), opening);
     }
@@ -2163,16 +2250,16 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
     const trouble = band(state);
     const summary = state.summary;
     const count = state.order.items.len;
-    const stale = state.list_stale;
+    const stale = state.walk.stale;
     const selected_at = if (state.selected == .session) position(state, state.selected.session) else null;
     const selected_ref = if (state.selected == .session) state.selected.session else null;
-    const opening = state.token == null;
+    const opening = state.walk.token == null;
     if (answer.delta == .full) for (state.rows.items) |*row| {
         if (row.archive_state != .archived) row.listed = false;
     };
     if (answer.delta != .not_modified) {
         const before = state.rows.items.len;
-        for (state.pending.items) |incoming| if (incoming.hasMembership() and incoming.archive_state != .archived and lookup(state.by_reference.items, incoming.reference) == null) {
+        for (state.walk.pending.items) |incoming| if (incoming.hasMembership() and incoming.archive_state != .archived and lookup(state.by_reference.items, incoming.reference) == null) {
             var row = incoming;
             row.read_version = null;
             row.born_held = holding(state);
@@ -2181,10 +2268,10 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         };
         if (before != state.rows.items.len) try reindex(state);
     }
-    if (answer.delta != .not_modified) for (state.pending.items) |*incoming| {
+    if (answer.delta != .not_modified) for (state.walk.pending.items) |*incoming| {
         if (incoming.hasMembership() and incoming.archive_state == .archived) try routeArchived(state, incoming);
     };
-    if (answer.delta != .not_modified) for (state.pending.items) |*incoming| {
+    if (answer.delta != .not_modified) for (state.walk.pending.items) |*incoming| {
         if (!incoming.hasMembership()) {
             if (lookup(state.by_reference.items, incoming.reference)) |at| {
                 const row = &state.rows.items[at];
@@ -2234,10 +2321,6 @@ fn commit(state: *State, answer: Answer) error{OutOfMemory}!void {
         }
     };
     try retainRows(state);
-    state.pending.items.len = 0;
-    state.token = answer.since;
-    state.listed_at_ms = state.now_ms;
-    state.list_stale = false;
     try arrange(state);
     reconcileSelection(state, selected_at, opening);
     if (selected_ref) |reference| {
@@ -2341,7 +2424,7 @@ fn placeArchived(state: *State, read: ArchivedRead, page: ArchivedPage) error{Ou
         row.listed = false;
     }
     for (page.rows) |listed| {
-        for (state.pending.items) |*staged| staged.supersedeMembership(listed.reference, page.since);
+        for (state.walk.pending.items) |*staged| staged.supersedeMembership(listed.reference, page.since);
         var incoming = try pendingRow(state, listed);
         incoming.read_version = null;
         if (lookup(state.by_reference.items, listed.reference)) |index| {
@@ -3572,7 +3655,7 @@ fn decode(bytes: []const u8) struct { codepoint: u21, len: usize } {
 
 fn emptyLine(built: *Spans, state: *const State) error{OutOfMemory}![]const Span {
     built.begin();
-    const text = if (state.listed_at_ms == null)
+    const text = if (!state.walk.listed)
         try std.fmt.allocPrint(built.arena, "Loading{s}", .{built.glyphs.ellipsis})
     else if (state.archive == .archived)
         "No archived chats."
@@ -3819,7 +3902,7 @@ fn rowActivity(state: *const State, at: usize, caps: Caps) Activity {
     const row = &state.rows.items[state.order.items[at]];
     const rule = markRule(state, row);
     if (rowMark(state, row) != .active) return .none;
-    if (rule.spins and !state.list_stale and caps.unicode and caps.depth != .none) return .spin;
+    if (rule.spins and !state.walk.stale and caps.unicode and caps.depth != .none) return .spin;
     return .{ .held = rule.held.? };
 }
 
@@ -4193,6 +4276,15 @@ fn answerWalk(state: *State, delta: Delta, since: Token, rows: []const Listed) !
         try std.testing.expectEqual(@as(usize, 0), effects.len);
         at = end;
     }
+}
+
+/// Leaves the roster stale or trusted the way a Host does: a walk that fails, or one that answers with nothing changed.
+/// The walk starts at the current time, because moving the clock settles rows and changes what the test draws.
+fn walkTo(state: *State, stale: bool) !void {
+    if (state.walk.stale == stale) return;
+    state.walk.next_ms = 0;
+    _ = try step(state, .{ .tick = state.now_ms });
+    if (stale) _ = try step(state, .{ .list = .failed }) else _ = try respond(state, .not_modified, state.walk.token.?, &.{});
 }
 
 fn refresh(state: *State, delta: Delta, since: Token, rows: []const Listed) !Effects {
@@ -4970,7 +5062,7 @@ test "App header preserves provider recovery without a counts or Host-stopped ba
     defer arena.deinit();
     var state = try opened(&.{failedRow("aaaaaa", 60, "provider_http_401", null)});
     defer state.deinit();
-    state.list_stale = true;
+    try walkTo(&state, true);
     const segments = try headerSegments(arena.allocator(), &state, 100, .{});
     try std.testing.expectEqual(Background.band, (try styleOf(segments, "Sign-in expired. Run ")).background);
     const text = try segmentText(arena.allocator(), segments);
@@ -5035,7 +5127,7 @@ test "OVM-5 a working row spins while live, and every other active row holds its
     for (kind_cases) |case| for ([_]bool{ false, true }) |is_yours| for ([_]bool{ false, true }) |stale| for (caps_domain) |caps| {
         var state = try opened(&.{session("aaaaaa", case.state, .{ .label = "Write the notes", .yours = is_yours })});
         defer state.deinit();
-        state.list_stale = stale;
+        try walkTo(&state, stale);
         const kind = classOf(&state, &state.rows.items[0]).kind;
         const held_word: ?[]const u8 = switch (kind) {
             .working, .bash => "working",
@@ -5114,7 +5206,7 @@ test "OVM-4 stop gestures follow the work state" {
         try expectEffects(&.{}, try press(&state, .stop));
         try expectNotice(&state, "k7m2qx: Stopping");
         try expectEffects(&.{}, try step(&state, .{ .stop = .{ .reference = "k7m2qx".*, .outcome = .stopped } }));
-        try std.testing.expectEqual(@as(u64, 0), state.next_list_ms);
+        try std.testing.expectEqual(@as(u64, 0), state.walk.next_ms);
     };
 }
 
@@ -5392,16 +5484,16 @@ test "only a Host handshake rebases read revisions and rejects old traversals an
     _ = try step(&state, .{ .host = .{ .instance = next.instance, .started_at = test_now_s + 1, .slots = 2, .slots_in_use = 0 } });
     _ = try respond(&state, .full, testToken(101), &.{});
     try std.testing.expectEqualDeep(stopped, state.workOf(state.find(ref).?));
-    try std.testing.expect(state.token == null);
+    try std.testing.expect(state.walk.token == null);
     const finished: session_work.Work = fixtureWork(.{ .state = .{ .finished = ago(0) } });
     _ = try step(&state, .{ .observed = .{ .read_version = next, .reference = ref, .work = finished, .opening = false } });
     _ = try step(&state, .{ .observed = .{ .read_version = testToken(200), .reference = ref, .work = stopped, .opening = false } });
     _ = try respond(&state, .not_modified, testToken(200), &.{});
-    try std.testing.expect(state.token == null);
+    try std.testing.expect(state.walk.token == null);
     try std.testing.expectEqualDeep(finished, state.workOf(state.find(ref).?));
-    _ = try step(&state, .{ .tick = state.next_list_ms });
+    _ = try step(&state, .{ .tick = state.walk.next_ms });
     _ = try respond(&state, .full, next, &.{session(&ref, finished.state, .{})});
-    try std.testing.expectEqualDeep(next, state.token.?);
+    try std.testing.expectEqualDeep(next, state.walk.token.?);
     try std.testing.expectEqualDeep(finished, state.workOf(state.find(ref).?));
 }
 
@@ -5919,6 +6011,111 @@ test "SUI-130 Active roster walks commit one complete listing at a time" {
     try activeRosterFullFallback();
 }
 
+test "the roster walk owner decides every phase and freshness against every event" {
+    const Phase = enum { idle, walking, discarded };
+    const Freshness = enum { never, fresh, stale_never, stale_listed };
+    const Happening = enum { due_early, due, soon, rejected_page, rejected_answer, failed, answered_changed, answered_full, host_changed };
+    const other_host: [16]u8 = @splat(0xcd);
+    const foreign: Token = .{ .instance = @splat(0xee), .generation = 9 };
+    for (std.enums.values(Phase)) |phase| for (std.enums.values(Freshness)) |freshness| for (std.enums.values(Happening)) |happening| {
+        var state = try testState();
+        defer state.deinit();
+        if (freshness != .never) _ = try step(&state, .{ .tick = state.walk.next_ms });
+        switch (freshness) {
+            .never => {},
+            .fresh, .stale_listed => _ = try respond(&state, .full, testToken(1), &.{}),
+            .stale_never => _ = try step(&state, .{ .list = .failed }),
+        }
+        if (freshness == .stale_listed) {
+            _ = try step(&state, .{ .tick = state.walk.next_ms });
+            _ = try step(&state, .{ .list = .failed });
+        }
+        if (phase != .idle) _ = try step(&state, .{ .tick = state.walk.next_ms });
+        if (phase == .discarded) _ = try step(&state, .{ .host = .{ .instance = other_host, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } });
+        const idle = phase == .idle;
+        const lost = phase == .discarded;
+        const next_ms = state.walk.next_ms;
+        if (idle and (happening == .rejected_page or happening == .rejected_answer or happening == .failed or happening == .answered_changed or happening == .answered_full)) continue;
+        if (happening == .due_early and next_ms == 0) continue;
+        const was = state.walk;
+        const revision = state.presentation_revision;
+        const good: Token = .{ .instance = state.read_instance.?, .generation = 9 };
+        var rows: [1]Listed = .{session("zzzzzz", .{ .idle = ago(1) }, .{ .read_version = foreign })};
+        const effects = switch (happening) {
+            .due_early => try step(&state, .{ .tick = next_ms - 1 }),
+            .due => try step(&state, .{ .tick = next_ms }),
+            .soon => try step(&state, .{ .signed_in = .{ .at_s = test_now_s, .binding = null, .default_failed = false } }),
+            .rejected_page => try step(&state, .{ .list = .{ .page = .{ .rows = &rows, .answer = null } } }),
+            .rejected_answer => try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = foreign } } } }),
+            .failed => try step(&state, .{ .list = .failed }),
+            .answered_changed => try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = good } } } }),
+            .answered_full => try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .full, .since = good } } } }),
+            .host_changed => try step(&state, .{ .host = .{ .instance = other_host, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } }),
+        };
+
+        const since_walk = !idle and was.token != null;
+        var walking = !idle;
+        var stale = was.stale;
+        var listed = was.listed;
+        var token = was.token;
+        var started: ?ListRequest = null;
+        var went_stale = false;
+        switch (happening) {
+            .due_early, .soon => {},
+            .due => if (idle) {
+                walking = true;
+                started = .{ .since = was.token, .archive = .active };
+            },
+            .rejected_page, .rejected_answer => if (!lost) {
+                walking = happening == .rejected_page;
+                went_stale = !was.stale;
+                stale = true;
+                token = null;
+            } else if (happening == .rejected_answer) {
+                walking = true;
+                started = .{ .since = null, .archive = .active };
+            },
+            .failed => {
+                walking = false;
+                went_stale = !was.stale;
+                stale = true;
+            },
+            .answered_changed, .answered_full => if (lost) {
+                walking = true;
+                started = .{ .since = was.token, .archive = .active };
+            } else if (happening == .answered_full and since_walk) {
+                started = .{ .since = null, .archive = .active };
+            } else {
+                walking = false;
+                stale = false;
+                listed = true;
+                token = good;
+            },
+            .host_changed => token = null,
+        }
+
+        errdefer std.debug.print("phase={s} freshness={s} happening={s}\n", .{ @tagName(phase), @tagName(freshness), @tagName(happening) });
+        var asked: ?ListRequest = null;
+        for (effects.slice()) |effect| switch (effect) {
+            .list => |request| {
+                try std.testing.expect(asked == null);
+                asked = request;
+            },
+            else => {},
+        };
+        try std.testing.expectEqual(started, asked);
+        try std.testing.expectEqual(walking, state.wakeAt() == null);
+        try std.testing.expectEqual(stale, state.walk.stale);
+        try std.testing.expectEqual(listed, state.listedOnce());
+        try std.testing.expectEqualDeep(token, state.walk.token);
+        if (happening == .soon and idle) try std.testing.expectEqual(@as(?u64, 0), state.wakeAt());
+        switch (happening) {
+            .failed, .rejected_page, .rejected_answer => try std.testing.expectEqual(went_stale, state.presentation_revision != revision),
+            else => {},
+        }
+    };
+}
+
 fn expectEachOnce(state: *const State, expected: []const []const u8) !void {
     try std.testing.expectEqual(expected.len, Lines.count(state));
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -5941,12 +6138,12 @@ fn activeRosterPaging() !void {
     const c = session("cccccc", .{ .working = ago(30) }, .{ .label = "C" });
     var state = try opened(&.{ a, b, c });
     defer state.deinit();
-    try std.testing.expectEqual(testToken(1), state.token.?);
+    try std.testing.expectEqual(testToken(1), state.walk.token.?);
 
     _ = try refresh(&state, .changed, testToken(2), &.{ session("bbbbbb", .{ .finished = ago(0) }, .{ .label = "B" }), session("dddddd", .{ .pending = ago(0) }, .{ .label = "D" }) });
     try expectEachOnce(&state, &.{ "aaaaaa", "bbbbbb", "cccccc", "dddddd" });
     try std.testing.expect(state.find("bbbbbb".*).?.state == .finished);
-    try std.testing.expectEqual(testToken(2), state.token.?);
+    try std.testing.expectEqual(testToken(2), state.walk.token.?);
 
     var nine: [9]Listed = undefined;
     for (&nine, 0..) |*row, n| row.* = session(&[6]u8{ 'e', 'e', 'e', 'e', 'e', '0' + @as(u8, @intCast(n)) }, .{ .idle = ago(n) }, .{ .label = "E" });
@@ -5960,7 +6157,7 @@ fn activeRosterPaging() !void {
     try expectEffects(&.{.{ .list = .{ .since = null, .archive = .active } }}, restart);
     _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{ a, b, c, nine[0], nine[8] }, .answer = .{ .delta = .full, .since = testToken(6) } } } });
     try expectEachOnce(&state, &.{ "aaaaaa", "bbbbbb", "cccccc", "eeeee0", "eeeee8" });
-    try std.testing.expectEqual(testToken(6), state.token.?);
+    try std.testing.expectEqual(testToken(6), state.walk.token.?);
 
     asked = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     try expectEffects(&.{.{ .list = .{ .since = testToken(6), .archive = .active } }}, asked);
@@ -7344,8 +7541,8 @@ fn activeRosterFullFallback() !void {
     const walked = try answerWalk(&state, .full, testToken(2), &.{archived});
     try expectEffects(&.{.{ .list = .{ .since = null, .archive = .active } }}, walked);
     try std.testing.expect(state.find(archived.reference) == null);
-    try std.testing.expectEqual(@as(usize, 0), state.pending.items.len);
-    try std.testing.expectEqual(testToken(1), state.token.?);
+    try std.testing.expectEqual(@as(usize, 0), state.walk.pending.items.len);
+    try std.testing.expectEqual(testToken(1), state.walk.token.?);
     try std.testing.expect(state.find(live.reference) != null);
 }
 
@@ -7666,15 +7863,15 @@ test "archive tab switches keep the roster traversal and its pages" {
     defer state.deinit();
     _ = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
     _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..max_page_rows], .answer = null } } });
-    try std.testing.expectEqual(max_page_rows, state.pending.items.len);
+    try std.testing.expectEqual(max_page_rows, state.walk.pending.items.len);
     var effects: Effects = .{};
     try changeArchiveView(&state, .archived, &effects);
     try changeArchiveView(&state, .active, &effects);
     _ = try respond(&state, .full, testToken(2), &rows);
     try std.testing.expectEqual(rows.len, state.rows.items.len);
-    try std.testing.expectEqual(@as(usize, 0), state.pending.items.len);
+    try std.testing.expectEqual(@as(usize, 0), state.walk.pending.items.len);
     for (rows) |row| try std.testing.expect(state.find(row.reference) != null);
-    try std.testing.expectEqual(testToken(2), state.token.?);
+    try std.testing.expectEqual(testToken(2), state.walk.token.?);
 }
 
 test "archive tab switches keep an unanswered not_modified roster walk" {
@@ -7687,10 +7884,10 @@ test "archive tab switches keep an unanswered not_modified roster walk" {
     try changeArchiveView(&state, .active, &effects);
     _ = try respond(&state, .not_modified, testToken(1), &.{});
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
-    try std.testing.expectEqual(testToken(1), state.token.?);
+    try std.testing.expectEqual(testToken(1), state.walk.token.?);
     _ = try refresh(&state, .full, testToken(2), &.{row});
     try std.testing.expect(state.find(row.reference) != null);
-    try std.testing.expectEqual(testToken(2), state.token.?);
+    try std.testing.expectEqual(testToken(2), state.walk.token.?);
 }
 
 test "Alt-A conversation archive uses exact unlisted Session at once and shares guards and ledger" {
@@ -7776,10 +7973,10 @@ test "an Upgrade's end lists again at once, whatever it leaves Host intents" {
     try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
     defer state.deinit();
     for ([_]session_upgrade.Outcome{ .unchanged, .incompatible, .unchanged, .compatible }, [_]session_upgrade.After{ .reobserving, .blocked, .blocked, .reobserving }) |outcome, after| {
-        state.next_list_ms = 10_000;
+        state.walk.next_ms = 10_000;
         _ = try step(&state, .start_upgrade);
         _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = outcome } } });
-        try std.testing.expect(state.upgrade.after == after and state.next_list_ms == 0);
+        try std.testing.expect(state.upgrade.after == after and state.walk.next_ms == 0);
     }
 }
 
@@ -7964,7 +8161,7 @@ test "overview long name truncates while mark and state age remain visible" {
     defer arena.deinit();
     const first = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments;
     try std.testing.expectEqualStrings("   abcdefghijklmnopqrstuvwxyzABCDE… now ", try segmentText(arena.allocator(), first));
-    state.list_stale = true;
+    try walkTo(&state, true);
     const faded = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments;
     try std.testing.expectEqual(Colour.strong, (try styleOf(faded, "abcdefghijklmnopqrstuvwxyzABCDE…")).colour);
 }
@@ -8027,7 +8224,7 @@ test "shared model reads are admitted by core openings and deduplicated across f
         try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .pending }}) } }));
-        try expectEffects(&.{ .{ .list = .{ .since = testToken(1), .archive = .active } }, .list_models }, try step(&state, .{ .tick = state.next_list_ms }));
+        try expectEffects(&.{ .{ .list = .{ .since = testToken(1), .archive = .active } }, .list_models }, try step(&state, .{ .tick = state.walk.next_ms }));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } }));
         try std.testing.expect(models(&state).ready);
@@ -8059,7 +8256,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
         const wanted = hold == .active and answer != .complete;
         try expectEffects(if (wanted) &.{ .open_settings, .list_models } else &.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
         try expectEffects(&.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
-        const ticked = try step(&state, .{ .tick = state.next_list_ms });
+        const ticked = try step(&state, .{ .tick = state.walk.next_ms });
         try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, ticked);
         if (hold == .reobserving) {
             _ = try respond(&state, .full, testToken(2), &.{});
@@ -9453,7 +9650,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         defer std.testing.allocator.free(asked);
         try std.testing.expectEqualStrings(spinner[1], markOf(asked, "Mine, thinking"));
         for ([_]Caps{ .{ .unicode = false }, .{ .depth = .none }, .{ .unicode = false, .depth = .none }, .{} }, 0..) |caps, at| {
-            if (at == 3) state.list_stale = true;
+            if (at == 3) try walkTo(&state, true);
             const first = try screenText(&state, 80, 24, caps);
             defer std.testing.allocator.free(first);
             for (1..spinner.len + 1) |frame| {
@@ -9567,7 +9764,7 @@ test "OVM-2 overview redraw deadlines follow visible changing content" {
         });
         defer state.deinit();
         state.now_ms += 250;
-        state.list_stale = screen == .stale;
+        try walkTo(&state, screen == .stale);
         const caps: Caps = .{ .unicode = screen != .ascii, .depth = if (screen == .colourless) .none else if (screen == .indexed) .indexed else .direct };
         const row_age = position(&state, "age000".*).?;
         const row_work = position(&state, "work00".*).?;
@@ -9659,7 +9856,7 @@ test "initial presentation core releases for live answer deadline failure and Ho
                 const held_answer = state.presentation_revision;
                 _ = try respond(&state, .full, testToken(1), if (outcome == .empty) &.{} else &rows);
                 try std.testing.expect(state.presentation_revision != held_answer);
-                try std.testing.expect(state.listed_at_ms != null);
+                try std.testing.expect(state.listedOnce());
                 const text = try screenText(&state, width, 30, .{});
                 defer std.testing.allocator.free(text);
                 try std.testing.expect(std.mem.indexOf(u8, text, "Loading") == null);
@@ -9670,19 +9867,19 @@ test "initial presentation core releases for live answer deadline failure and Ho
                 _ = try step(&state, .{ .presentation_tick = .{ .now_ms = 1150, .list_visible = true, .host_unavailable = false } });
                 try std.testing.expect(state.presentation_revision != held_deadline);
                 try std.testing.expect(if (width >= 100) state.launch == .waiting else state.launch == .done);
-                try std.testing.expect(state.listed_at_ms == null);
+                try std.testing.expect(!state.listedOnce());
                 const fallback = try screenText(&state, width, 30, .{});
                 defer std.testing.allocator.free(fallback);
                 try std.testing.expect(std.mem.indexOf(u8, fallback, "Loading") != null);
                 const rows = [_]Listed{session("live01", .{ .idle = ago(1) }, .{ .label = "Live Session" })};
                 _ = try respond(&state, .full, testToken(1), &rows);
-                try std.testing.expect(state.listed_at_ms != null);
+                try std.testing.expect(state.listedOnce());
             },
             .failed => {
                 const held_failed = state.presentation_revision;
                 _ = try step(&state, .{ .list = .failed });
                 try std.testing.expect(state.presentation_revision != held_failed);
-                try std.testing.expect(state.list_stale);
+                try std.testing.expect(state.walk.stale);
                 try std.testing.expectEqual(.done, state.launch);
             },
             .host_lost => {
@@ -9959,7 +10156,7 @@ test "launch core exposes overview after an invalid first listing" {
     _ = try step(&state, .{ .tick = test_now_s * 1000 });
     const wrong: Token = .{ .instance = @splat(0xff), .generation = 1 };
     _ = try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .full, .since = wrong } } } });
-    try std.testing.expect(state.list_stale);
+    try std.testing.expect(state.walk.stale);
     try std.testing.expectEqual(.done, state.launch);
     try std.testing.expect(!state.hidesOverview());
 }
@@ -10420,9 +10617,9 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
             const same_ref = selected_ref orelse fixture[0].listed.reference;
             const other_ref = if (D.same(same_ref, fixture[0].listed.reference)) fixture[1].listed.reference else fixture[0].listed.reference;
             for ([_]?Reference{ null, same_ref, other_ref, D.absent }) |conversing| for ([_]bool{ false, true }) |focused| for (caps_domain) |caps| for ([_]bool{ false, true }) |stale| {
+                try walkTo(&state, stale);
                 state.selected = selected;
                 state.conversing = conversing;
-                state.list_stale = stale;
                 const bold_ref = conversing orelse selected_ref;
                 const expected_selected = D.lineOf(expected, &fixture, bold_ref);
                 const expected_highlight = D.lineOf(expected, &fixture, if (focused) selected_ref else bold_ref);

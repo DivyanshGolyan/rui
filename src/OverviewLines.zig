@@ -96,7 +96,8 @@ test "overview header draws no counts view name or Host-stopped band" {
     const plain = try header.widget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 0), plain.size.height);
     state.archive = .archived;
-    state.list_stale = true;
+    _ = try overview_view.step(&state, .{ .tick = state.walk.next_ms });
+    _ = try overview_view.step(&state, .{ .list = .failed });
     const stopped = try header.widget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 0), stopped.size.height);
 }
