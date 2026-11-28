@@ -6,8 +6,6 @@ const Target = GroupedList.Target;
 const RowInset = @import("widgets/RowInset.zig");
 const widget_style = @import("widget_style.zig");
 
-// Independent input values: every overview target tag, both pin intentions,
-// and update snapshots with absent, available, running and completed status.
 const targets = [_]Target{
     .{ .open = "k7m2qx".* },
     .{ .open = "rhvzwc".* },
@@ -70,7 +68,6 @@ fn expectColumns(pressed: *Pressed, list: *GroupedList, events: *vxfw.EventConte
 }
 
 test "GroupedList press domain preserves every target and region boundary across source changes and redraw" {
-    // A new target tag must be added to the independent fixture above.
     inline for (std.enums.values(std.meta.Tag(Target))) |tag| {
         var covered = false;
         for (targets) |target| if (std.meta.activeTag(target) == tag) {
@@ -120,7 +117,7 @@ test "GroupedList press domain preserves every target and region boundary across
 test "GroupedList press domain leaves gaps empty lines headings and outside cells inactive" {
     const rows = [_]GroupedList.Row{
         .{ .segments = &.{.{ .text = "Session", .style = .{} }}, .target = targets[0] },
-        .{ .segments = &.{} }, // Pinned/unpinned separator.
+        .{ .segments = &.{} },
         .{ .segments = &.{.{ .text = "No Sessions", .style = .{} }}, .heading = true },
         .{ .segments = &.{.{ .text = "    ", .style = .{} }} },
         .{ .segments = &.{.{ .text = "Sessions / Archived", .style = .{} }}, .regions = &.{
@@ -222,8 +219,6 @@ test "GroupedList press domain maps every target through scrolling past gaps and
         const surface = try draw(&list, arena.allocator(), 24, 5);
         if (selected > 1) try std.testing.expect(list.shown.first > 0);
         var saw_selected = false;
-        // Read the fixture's visible letter from terminal cells. This oracle
-        // does not use shown_at, the adapter's target table or scroll indices.
         for (surface.children) |child| {
             if (child.origin.row < 0 or child.origin.row >= 5 or child.surface.size.height == 0) continue;
             const glyph = child.surface.readCell(RowInset.left, 0).char.grapheme;

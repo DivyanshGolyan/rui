@@ -1,8 +1,6 @@
 const std = @import("std");
 const utf8 = @import("utf8_validation.zig");
 
-/// Preserve the original bytes up to a fixed byte budget, including partial UTF-8.
-/// Some existing transactional diagnostics promise this exact byte prefix.
 pub fn bytePrefix(bytes: []const u8, allowance: usize) []const u8 {
     return bytes[0..@min(bytes.len, allowance)];
 }
@@ -26,11 +24,6 @@ pub const max_label_bytes = "stderr".len;
 pub const max_path_bytes = std.posix.PATH_MAX;
 pub const footer_max = 1 + max_retained * ("Full ".len + max_label_bytes + ": ".len + max_path_bytes + 1);
 
-/// A shared byte allowance. Bytes are preserved, including malformed UTF-8: MCP
-/// can render raw HTTP bodies and truncated response prefixes. When cutting,
-/// the boundary is moved back over continuation bytes, just as the MCP prefix
-/// writer does. The caller retains source chunks separately for any spill.
-/// A run must be closed before beginning the next one.
 pub const Window = struct {
     remaining: usize,
     run_limit: usize,
@@ -45,9 +38,6 @@ pub const Window = struct {
         return .{ .remaining = allowance, .run_limit = allowance };
     }
 
-    /// Writes the safe prefix to out; at most five boundary bytes are delayed
-    /// until closeRun. The entire original chunk remains the caller's to retain.
-    /// out must have room for min(chunk.len, remaining).
     pub fn feed(self: *Window, chunk: []const u8, out: []u8) Fed {
         self.run_total += chunk.len;
         const direct_limit = self.run_limit -| 4;
@@ -60,8 +50,6 @@ pub const Window = struct {
         return .{ .written = direct };
     }
 
-    /// Flushes boundary bytes and a note, returning their length. out must have
-    /// at least boundary_capacity + head_note_max bytes. Repeated calls without a feed are empty.
     pub fn closeRun(self: *Window, out: []u8) []const u8 {
         if (self.run_total == 0) return out[0..0];
         var take = self.tail_len;
@@ -92,13 +80,10 @@ pub const Window = struct {
 };
 pub const Fed = struct { written: usize };
 
-/// Samples must be read with the same source-byte allotment used by the caller:
-/// head and tail include complete UTF-8 units at their outer boundaries.
 pub const Seekable = struct { head: []const u8, tail: []const u8, tail_starts_line: bool, source_length: u64 };
 pub const Cut = struct { head_end: usize, tail_start: usize, left_out: u64, truncated: bool };
 
 pub const Utf8Unit = struct { source: usize, encoded: usize, valid: bool };
-/// Decode one source unit, replacing each invalid byte independently.
 pub fn utf8Unit(bytes: []const u8, at: usize) Utf8Unit {
     const n = std.unicode.utf8ByteSequenceLength(bytes[at]) catch return .{ .source = 1, .encoded = 3, .valid = false };
     if (at + n > bytes.len) return .{ .source = 1, .encoded = 3, .valid = false };
@@ -106,7 +91,6 @@ pub fn utf8Unit(bytes: []const u8, at: usize) Utf8Unit {
     return .{ .source = n, .encoded = n, .valid = true };
 }
 
-/// Length after replacing each invalid byte with U+FFFD, as Bash renders it.
 pub fn encodedLength(bytes: []const u8) usize {
     var pos: usize = 0;
     var count: usize = 0;
@@ -148,8 +132,6 @@ pub fn cutSeekable(text: Seekable, allowance: usize) Cut {
     return .{ .head_end = end, .tail_start = start, .left_out = text.source_length - end - (tail.len - start), .truncated = true };
 }
 
-/// The last stream gets up to half first; earlier streams take the rest in
-/// order, then the last receives any remainder. Works for source or encoded lengths.
 pub fn allot(lengths: []const u64, total: usize, out: []usize) void {
     std.debug.assert(lengths.len == out.len);
     if (lengths.len == 0) return;
@@ -165,9 +147,6 @@ pub fn allot(lengths: []const u64, total: usize, out: []usize) void {
 
 pub const Retained = struct { label: []const u8, path: ?[]const u8 };
 
-/// Caller supplies only truncated streams. Bounds are checked even when
-/// retention is disabled or any path is absent. A missing path produces one
-/// shared refusal footer, matching the existing MCP and Bash renderers.
 pub fn footer(truncated: []const Retained, retain: bool, out: []u8) error{ TooManyRetained, InvalidRetainedLabel, RetainedPathTooLong, FooterBufferTooSmall }![]const u8 {
     if (truncated.len > max_retained) return error.TooManyRetained;
     var missing = false;
@@ -283,9 +262,6 @@ test "footer enforces its capacity domain" {
     try std.testing.expectEqualStrings("", try footer(&.{valid}, false, &out));
 }
 
-// This exercises the P1 text volume and ordering without asking the legacy
-// renderer to validate images: diagnostics are the text a shared result
-// receives after image rejection, followed by the large text block.
 test "window matches legacy excerpt for P1 diagnostic and text volume" {
     const result_text = @import("mcp/result_text_legacy_test.zig");
     const gpa = std.testing.allocator;

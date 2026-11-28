@@ -1,5 +1,3 @@
-//! A private, source-only detached admission. Public source argv is provenance;
-//! only this checked frame is authoritative for the child being launched.
 const std = @import("std");
 const hs = @import("host_settings.zig");
 const protocol = @import("protocol.zig");
@@ -22,18 +20,14 @@ pub const Owned = struct {
     }
 };
 
-/// A Host's `settings_digest`: the SHA-256 of the whole frozen frame. The wire spells it in lowercase hex.
 pub const Digest = [std.crypto.hash.sha2.Sha256.digest_length]u8;
 
-/// The digest a Host with these frozen bytes reports. Equal frames, which
-/// `freeze` makes deterministic, have equal digests.
 pub fn digest(bytes: []const u8) Digest {
     var hash: Digest = undefined;
     std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
     return hash;
 }
 
-/// Opaque custody admission for the coordinator; schema decoding stays target-local.
 pub fn accept(bytes: []const u8) error{SettingsInvalid}!void {
     _ = try inspect(bytes);
 }
@@ -50,8 +44,6 @@ pub fn inspect(bytes: []const u8) error{SettingsInvalid}!View {
     return .{ .directory = directory, .intent = intent, .document = bytes[prefix_bytes + directory_len ..] };
 }
 
-/// Count before allocating/launching. The schema owner proves this cannot
-/// export resolved credentials or a parsed MySQL value; write is NOT an export.
 pub fn freeze(gpa: std.mem.Allocator, directory: []const u8, settings: *const hs.Settings, intent: ProviderIntent, failure: *start_report.Failure) !Owned {
     if (!hs.unresolved(settings)) return invalid(failure, "private launch requires unresolved secret sources and no parsed MySQL value");
     if (directory.len == 0 or directory.len > protocol.max_store_bytes or !std.fs.path.isAbsolute(directory) or std.mem.indexOfScalar(u8, directory, 0) != null) return invalid(failure, "private launch requires a canonical Host directory");
@@ -111,8 +103,6 @@ test "frozen settings handoff preserves OS-byte selector intent and file-origin 
         try std.testing.expectEqual(intent, try decode(owned.bytes, "/host-\xff", b, gpa, no_checks, &failure));
         try std.testing.expectError(error.SettingsInvalid, decode(owned.bytes, "/other", b, gpa, no_checks, &failure));
         try std.testing.expectError(error.SettingsInvalid, inspect(owned.bytes[0 .. owned.bytes.len - 1]));
-        // Reject an over-bound declared composition without allocating or
-        // beginning any launch. This bound belongs to the frame, not a layer.
         const length_bytes = owned.bytes[magic.len + 5 ..][0..8];
         const length = std.mem.readInt(u64, length_bytes, .little);
         std.mem.writeInt(u64, length_bytes, hs.max_composed_document_bytes + 1, .little);

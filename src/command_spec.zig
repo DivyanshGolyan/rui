@@ -155,8 +155,6 @@ fn kindFor(comptime facts: Spec) CommandKind {
     unreachable;
 }
 
-// Permission observations use the same consequential WorkState validation as
-// every other message state, while the wire writer keeps its compact literal.
 fn decoderObservationPayload(comptime payload: anytype, comptime index: usize, comptime Wire: type) type {
     if (index == payload.len) return Shape(.{});
     if (@TypeOf(payload[index]) != Wire.Hole and @TypeOf(payload[index]) != std.meta.Tag(Wire.Hole) and
@@ -185,7 +183,6 @@ pub fn observationDecoderShapes(comptime Wire: type) type {
 }
 
 const ConfigureRequest = struct {
-    // Content is streamed and does not have a fixed request bound.
     pub fn maxBytes(comptime Wire: type) ?usize {
         _ = Wire;
         return null;
@@ -238,7 +235,6 @@ const ArchiveRequest = struct {
     }
 };
 
-/// Exhaustive and compile-time only: Store admission and request parsers remain typed per kind.
 pub fn spec(comptime kind: CommandKind) Spec {
     return switch (kind) {
         .configure => .{

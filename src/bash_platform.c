@@ -113,10 +113,6 @@ int rui_bash_group_absent(pid_t pgid) {
     return -errno;
 }
 
-/* Returns 1 when no process but `leader` belongs to `pgid`, 0 when another
-   member may exist and -errno when the group cannot be listed. A miss is safe:
-   it only ends the graceful TERM window early, and KILL plus the absence probe
-   still retire the group. */
 int rui_bash_group_holds_only(pid_t pgid, pid_t leader) {
 #ifdef __APPLE__
     pid_t members[64];

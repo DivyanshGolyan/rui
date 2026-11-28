@@ -1,5 +1,3 @@
-//! Upgrade owns the transition, not Host admission or child argv. Both the
-//! precondition and replacement execute the target's public settings/starter.
 const std = @import("std");
 const credential_location = @import("credential_location.zig");
 const settings_handoff = @import("host_settings_handoff.zig");
@@ -30,8 +28,6 @@ pub const TargetStep = activation.TargetStep;
 
 pub const ActivationOutcome = activation.Outcome;
 
-// The arena's allocator context must not move when an Observation is returned.
-// Its normalized assignments can contain secrets and are wiped on EVERY exit.
 const Sources = struct {
     wiping: secret_value.WipingAllocator,
     arena: std.heap.ArenaAllocator,
@@ -87,8 +83,6 @@ fn installedVersion(allocator: std.mem.Allocator, io: std.Io, home: []const u8, 
     };
 }
 
-/// Reads what `host_activation.eligibility` asks for, in its order, and keeps
-/// the handles of a managed Host as its Plan.
 pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, directory: []const u8, cancellation: ?*const client.Cancellation) !Observation {
     try process.check(cancellation);
     var seen: activation.Seen = .{};
@@ -125,9 +119,6 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
                 break :reconstructed true;
             } else |err| if (err == error.OutOfMemory) return err else false,
             .directory => {
-                // The argv spelling can be an absolute alias of the selected Host DIR.
-                // Placement already canonicalizes selectors; compare the same fact here,
-                // without changing settings-file or assignment byte spellings.
                 var directory_buffer: [protocol.max_store_bytes]u8 = undefined;
                 const request = &sources.?.request;
                 const canonical = platform.canonicalStoreDestination(io, request.dir, &directory_buffer) catch {
@@ -155,8 +146,6 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
     };
 }
 
-/// Identity is the process, its Host instance and its Store. The wire a Host
-/// speaks is how it was read, not which Host it is.
 fn sameHost(a: client.HostControlObservation, b: client.HostControlObservation) bool {
     return a.pid == b.pid and std.mem.eql(u8, &a.facts.instance, &b.facts.instance) and std.mem.eql(u8, a.facts.store.slice(), b.facts.store.slice());
 }
@@ -191,8 +180,6 @@ fn nowNanos(io: std.Io) i96 {
     return std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
 }
 
-/// Sleeps toward `until` on the awake clock, at most 50 ms at a time, and
-/// answers false without sleeping once `until` has passed.
 fn sleepToward(io: std.Io, until: i96) !bool {
     const remaining = until - nowNanos(io);
     if (remaining <= 0) return false;
@@ -204,7 +191,6 @@ pub fn awaitRetirement(io: std.Io, store: []const u8) !bool {
     return awaitRetirementWithin(io, store, product_defaults.host_shutdown_seconds * std.time.ns_per_s);
 }
 
-/// Waits up to `within_ns` for the Host to release this Store.
 pub fn awaitRetirementWithin(io: std.Io, store: []const u8, within_ns: u64) !bool {
     const until = nowNanos(io) + within_ns;
     while (platform.StoreLease.observe(io, store) != .unowned) {
@@ -219,8 +205,6 @@ pub fn releaseVersion(reported: []const u8) ?candidate.Version {
     return candidate.Version.parse(reported[4..][0..end]) catch null;
 }
 
-// Only public command argv are composed here. Host-child argv belong solely to
-// host_start.spawn in the target process; values are never resolved into --set.
 fn arguments(allocator: std.mem.Allocator, binary: []const u8, request: host_start.Spawn, command: enum { check, start, status }) ![]const []const u8 {
     var argv: std.ArrayList([]const u8) = .empty;
     try argv.appendSlice(allocator, &.{ binary, "host", switch (command) {
@@ -239,8 +223,6 @@ fn arguments(allocator: std.mem.Allocator, binary: []const u8, request: host_sta
 }
 
 fn refusal(allocator: std.mem.Allocator, result: process.Result) !?start_report.Failure {
-    // Public starters write the typed envelope on stdout; permit stderr too,
-    // but never turn arbitrary server/child prose into a typed diagnostic.
     for ([_][]const u8{ result.stdout, result.stderr }) |bytes| {
         var start: usize = 0;
         while (std.mem.indexOfScalarPos(u8, bytes, start, '\n')) |end| {
@@ -265,15 +247,11 @@ fn stopObserved(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan, con
 }
 
 fn retired(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan) !bool {
-    // Runtime retirement is NOT proof of MySQL GET_LOCK release. Only the
-    // replacement starter's Store acquisition/readiness can establish that.
     const until = nowNanos(io) + product_defaults.host_shutdown_seconds * std.time.ns_per_s;
     while (true) {
         const process_retired = client.upgradeGenerationRetired(allocator, io, plan.snapshot.pid, plan.snapshot.started, until) catch false;
         if (process_retired) {
             if (platform.StoreLease.observe(io, plan.sources.request.dir) == .unowned) return true;
-            // A concurrent starter may have acquired the lease after the old
-            // generation retired. Never stop it: start adopts, proof decides.
             if (client.observeUpgradePeer(allocator, io, plan.sources.request.dir, until)) |value| {
                 var peer = value;
                 defer peer.deinit(allocator);
@@ -284,9 +262,6 @@ fn retired(io: std.Io, allocator: std.mem.Allocator, plan: *const Plan) !bool {
     }
 }
 
-/// Repeats `host_activation.verdict` passes until it decides or the readiness
-/// deadline passes. The shell owns the clock; each pass reads only what the
-/// verdict asks for.
 fn verify(init: std.process.Init, allocator: std.mem.Allocator, plan: *const Plan, executable: []const u8, version: candidate.Version, context: process.Context) !ActivationOutcome {
     const until = nowNanos(init.io) + @import("HostStartupWait.zig").readiness_ns;
     const argv = try arguments(allocator, executable, plan.sources.request, .status);
@@ -310,7 +285,6 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
     var after: ?identity.Snapshot = null;
     defer if (after) |*peer| peer.deinit(allocator);
     var facts: client.StatusFacts = undefined;
-    // The probe borrows Store bytes from both answers until the pass ends.
     var own: protocol_reply.HostStatus = undefined;
     while (true) switch (activation.verdict(probe)) {
         .read => |read| switch (read) {
@@ -358,9 +332,6 @@ fn verifyPass(init: std.process.Init, allocator: std.mem.Allocator, plan: *const
     };
 }
 
-/// Executes the activation policy with a single effect owner. An effect failure
-/// becomes `.faulted` at the exact effect that failed, so the outcome carries its
-/// certainty to every caller.
 pub fn runActivation(initial: activation.Facts, driver: anytype) activation.Outcome {
     var facts = initial;
     while (true) {
@@ -432,9 +403,6 @@ const ActivationDriver = struct {
                 facts.check = if (!result.term.success())
                     (if (try refusal(self.private, result)) |failure| .{ .refused = failure } else .untyped)
                 else if (settings_handoff.accept(result.stdout)) |_|
-                    // The frame owner validates version/framing/bounds. Lifecycle neither
-                    // decodes settings nor reconstructs the target's admitted input; it only
-                    // digests the frame a new Host would be started with.
                     .{ .ok = settings_handoff.digest(result.stdout) }
                 else |_|
                     .bad_frame;
@@ -449,8 +417,6 @@ const ActivationDriver = struct {
                 break :fresh if (sameSnapshot(&plan.snapshot, &taken)) .same else .changed;
             } else |err| if (err == error.OutOfMemory) return err else .unreadable,
             .stop => {
-                // EOF already transferred batch custody. After stop, caller cancellation
-                // cannot abandon this or later entries; start and verification are bounded.
                 Progress.send(self.progress, .stopping);
                 const stopped = try stopObserved(self.init.io, self.private, plan, self.context);
                 facts.stop = if (stopped == .instance_changed) .instance_changed else .done;
@@ -480,9 +446,6 @@ const ActivationDriver = struct {
     }
 };
 
-/// Reads and does what `host_activation.next` asks for, in its order. The
-/// captured environment and every secret it reaches stay in this wiping
-/// allocator; handles and child results stay here.
 pub fn activate(init: std.process.Init, allocator: std.mem.Allocator, observation: *const Observation, census: @FieldType(activation.Facts, "census"), target: []const u8, version: candidate.Version, cancellation: ?*const client.Cancellation, progress: ?Progress) ActivationOutcome {
     const facts: activation.Facts = .{
         .eligibility = switch (observation.*) {
@@ -607,10 +570,10 @@ test "upgrade public commands preserve semantic sources and Host directory routi
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     for ([_]host_start.Spawn{
-        .{ .dir = "/host" }, // bare or saved: saved placement stays with DIR
+        .{ .dir = "/host" },
         .{ .dir = "/host", .settings_file = "/private/settings\xff.json" },
         .{ .dir = "/host", .assignments = &.{ "providers={}", "execution.activeCapacity=3", "execution.activeCapacity=7" } },
-        .{ .dir = "/host", .settings_file = "-" }, // the target owns typed refusal
+        .{ .dir = "/host", .settings_file = "-" },
         .{ .dir = "/host", .settings_file = "relative.json" },
         .{ .dir = "/host", .assignments = &.{"store.sqlite.dir=/moved/data"} },
         .{ .dir = "/host", .assignments = &.{"interface.dir=/moved/interface"} },

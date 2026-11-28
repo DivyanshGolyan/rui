@@ -88,12 +88,10 @@ const SubjectTypes = struct {
     };
 };
 
-/// Concrete subject consumed by each mutation's typed reply renderer.
 pub fn MutationSubject(comptime kind: command_spec.CommandKind) type {
     return command_spec.spec(kind).Subject(SubjectTypes);
 }
 
-/// Canonical Store result type for each mutation's typed reply renderer.
 pub fn MutationResult(comptime kind: command_spec.CommandKind) type {
     return switch (kind) {
         .configure => command_reply.ConfigureReply,
@@ -108,7 +106,6 @@ pub fn MutationResult(comptime kind: command_spec.CommandKind) type {
     };
 }
 
-/// Keeps every mutation's subject and Store result concrete at the call boundary.
 pub fn renderMutationReply(comptime kind: command_spec.CommandKind) @TypeOf(switch (kind) {
     .configure => renderConfigureReply,
     .message => renderMessageReply,
@@ -258,10 +255,8 @@ pub const HostInfo = struct {
     custody_occupied: u64,
     paused: bool,
     connections: []const @import("provider_route.zig").Entry,
-    /// What each served connection last reported, in `connections` order; empty when the Host keeps no readings.
     usage: []const ?protocol.UsageReading = &.{},
     doublewrite: ?[]const u8,
-    /// SHA-256 of the frozen settings frame a detached Host started with; null for a foreground Host.
     settings_digest: ?@import("host_settings_handoff.zig").Digest,
 };
 
@@ -482,7 +477,6 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     try failure.render(renderStatic, .{ Worst.tag(protocol.ErrorType), &escaped_code });
     try std.testing.expectEqual(protocol.max_control_error_response_bytes, failure.len);
 
-    // Every served connection at its longest name and label: the worst case the bound covers.
     var connection_names: [provider_route.max_served][connection.max_name_bytes]u8 = undefined;
     var full: [provider_route.max_served]provider_route.Entry = undefined;
     for (&full, 0..) |*entry, index| {
@@ -490,7 +484,6 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
         entry.* = .{ .name = connection.Name.parse(name).?, .label = provider_route.Label.parse(&@as([connection.max_label_bytes]u8, @splat('L'))).?, .route = .chatgpt_device, .codec = .@"openai-responses/2", .web_search = true };
     }
     var host_info: protocol.ResponseBuffer = .{};
-    // Escaped text reaches the bound exactly; a connection name cannot be escaped, so the full list is checked against the bound below.
     const worst_info: HostInfo = .{ .store = &escaped_store, .instance = @splat(0xff), .active_capacity = max, .intake_capacity = max, .descriptor_soft_limit = max, .started_at = max, .custody_occupied = max, .paused = false, .connections = &.{}, .doublewrite = null, .settings_digest = null };
     try host_info.render(renderHostInfo, .{worst_info});
     host_info.len = 0;
@@ -504,7 +497,6 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     with_connections.connections = &full;
     try host_info.render(renderHostInfo, .{with_connections});
     try std.testing.expect(host_info.len <= protocol.max_host_info_response_bytes);
-    // Every connection also reports two windows at their largest values.
     const widest: protocol.UsageWindow = .{ .used_percent = protocol.max_usage_percent * 2, .minutes = max, .reset_at = max };
     const worst_reading: ?protocol.UsageReading = .{ .observed_at = max, .primary = widest, .secondary = widest };
     const worst_readings: [provider_route.max_served]?protocol.UsageReading = @splat(worst_reading);
@@ -663,7 +655,6 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
 }
 
 test "Action read JSON reaches its exact bound with an escaped final window" {
-    // ARD-3
     const Read = @import("action_read.zig").Read;
     const value = try std.testing.allocator.create(Read);
     defer std.testing.allocator.destroy(value);

@@ -11,9 +11,7 @@ io: std.Io = undefined,
 allocator: std.mem.Allocator = undefined,
 providers: *const providers_module.Providers = &providers_module.none,
 mutex: std.Io.Mutex = .init,
-/// One list per served connection that has been given one; a served name without an entry shows the catalog.
 live: connection_names.NameArray(model_list.List) = .{},
-/// Set by the intake side when a client asks for the lists; taken once by the execution thread.
 asked: std.atomic.Value(bool) = .init(false),
 
 pub fn init(io: std.Io, allocator: std.mem.Allocator, providers: *const providers_module.Providers) Self {

@@ -132,7 +132,6 @@ fn resumed(checked: *const upgrade.Check) upgrade_run.Facts {
     return value;
 }
 
-// Only joined results are read here; progress is the existing atomic.
 fn facts(self: *const Self) upgrade_run.Facts {
     var value: upgrade_run.Facts = .{ .mode = .install };
     if (self.operation == .install or self.task.thread == null) {
@@ -175,14 +174,12 @@ pub fn relaunchBuild(self: *const Self) ?[]const u8 {
     const result = &(self.result orelse return null);
     const selected = result.installation.receipt().selected_after;
     if (upgrade_run.installed(self.facts())) return selected;
-    // A build another terminal or an earlier run already published still replaces this window.
     const published = self.facts().published orelse return null;
     if (published != .ok) return null;
     const checked = self.checked orelse return null;
     return if (runsFrom(checked.running_executable, selected)) null else selected;
 }
 
-/// Whether the executable lives inside the build directory.
 fn runsFrom(executable: []const u8, build: []const u8) bool {
     return executable.len > build.len and std.mem.startsWith(u8, executable, build) and executable[build.len] == '/';
 }
@@ -563,7 +560,6 @@ test "#1792 Esc while preparing ends cancelled without failure guidance" {
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "Upgrade cancelled; nothing changed.") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "failed") == null);
     try std.testing.expect(!job.hasGuidance());
-    // A failure that races the cancel is still reported, as its guidance says.
     const raced: Self = .{ .started = true, .finished = true, .operation = .install, .failure = error.ReleaseChecksumMismatch, .cancelling = true };
     writer = std.Io.Writer.fixed(&buffer);
     try raced.writeReport(&writer);
@@ -601,7 +597,7 @@ test "Upgrade publication version survives cancellation and restart discovery or
 
 test "SH-76 Upgrade job adapts joined errors and receipts through the shared owner" {
     const cases = [_]struct { anyerror, upgrade_run.Cause }{
-        .{ error.Cancelled, .cancelled }, // #1792: a worker cancellation is the run's cancelled cause.
+        .{ error.Cancelled, .cancelled },
         .{ error.ReleaseDownloadFailed, .download },
         .{ error.InvalidReleaseVersion, .release },
         .{ error.ReleaseChecksumMismatch, .preparation },

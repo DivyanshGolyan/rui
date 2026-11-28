@@ -63,8 +63,6 @@ pub const Phase = enum(u8) { unphased = 0, commentary = 1, final_answer = 2 };
 pub const PartKind = enum(u8) { opaque_block = 0, output_text = 1, refusal = 2, summary_text = 3, reasoning_text = 4 };
 pub const PartArray = enum(u8) { none = 0, content = 1, summary = 2 };
 
-/// Which wire grammar wrote a stored bag. Each codec module names its own (`pub const dialect`),
-/// and codecs.zig derives the one value per codec. Two codec versions of one grammar share one dialect.
 pub const Dialect = enum(u8) { openai_responses, anthropic_messages };
 
 pub const Item = union(ItemKind) {
@@ -108,8 +106,6 @@ pub const Settings = struct {
     effort: ?Effort,
     starting_effort: ?Effort = null,
     session_affinity: [16]u8,
-    /// The most output tokens a response may take: the Messages wire's `max_tokens`, which
-    /// it requires. Responses ignores it. Zero is unset, and a codec that writes it declines.
     output_limit: u32 = 0,
     model_length: u16,
     model: [max_model_bytes]u8 = undefined,
@@ -193,12 +189,10 @@ pub const Headers = struct {
         self.count += 1;
     }
 
-    /// Empties the list so a codec can rebuild its request headers into the same storage.
     pub fn clear(self: *Headers) void {
         self.count = 0;
     }
 
-    /// The wire name token of the header at `index`, as `add` recorded it.
     pub fn name(self: *const Headers, index: usize) u8 {
         std.debug.assert(index < self.count);
         return self.names[index];
@@ -302,32 +296,17 @@ pub const Usage = struct { uncached: u64, cache_read: u64, cache_write: u64, out
 
 pub const Range = struct { start: u64, length: u64 };
 
-/// One piece of what a raw SSE event's data adds to event data.
 pub const Fragment = union(enum) {
-    /// Bytes owned by the codec (static) or its Stream (valid until the next normalize call).
     literal: []const u8,
-    /// Verbatim bytes of the data passed to normalize, at this Range.
     copy: Range,
 };
 
 pub const max_fragments = 6;
 
-/// What one raw SSE event's data adds to event data.
-///
-/// Invariant (over a whole stream): a codec's normalized bytes are never longer than the
-/// stream's SSE data bytes, so event data stays within today's scratch budget and map
-/// length (`source_length`).
 pub const Normalized = struct {
     len: u8 = 0,
     items: [max_fragments]Fragment = undefined,
-    /// The bytes appended since the last whole event, these included, now form one whole
-    /// event for interpretEvent. False: keep accumulating (or nothing was appended).
     whole: bool = false,
-    /// Drop the bytes appended since the last whole event before appending these fragments, so
-    /// they replace the open event: a whole event that arrives inside an open block. Dropping
-    /// bytes only shrinks event data, so the invariant above still holds. The data is dropped
-    /// too, so with `discard` a copy must be the whole normalized data verbatim (the shell moves
-    /// it to the event's start), and any other copy is refused.
     discard: bool = false,
 
     pub fn literal(self: *Normalized, bytes: []const u8) void {
@@ -372,12 +351,8 @@ pub const OutputItem = struct {
 };
 
 pub const HostedAction = @import("hosted_action.zig").HostedAction;
-/// The most targets one hosted call keeps as public facts; `hosted_action` owns the number.
 pub const max_hosted_targets = @import("hosted_action.zig").max_targets;
 
-/// What a hosted call says it did. A search's targets are its `query` and then each string of `queries` (a first one
-/// equal to `query` is the same search and is not repeated); an open or find names its url. `target` is the single
-/// string, `queries` the offset of the array, and `HostedCursor` walks both through the codec's `nextHostedTarget`.
 pub const HostedCall = struct {
     action: HostedAction = .none,
     target: ?Range = null,

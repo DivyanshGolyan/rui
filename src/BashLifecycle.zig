@@ -129,8 +129,6 @@ pub fn expireGrace(self: *Self, now: Timestamp) ?Signal {
     return self.endGrace();
 }
 
-/// The grace exists so group members can act on TERM. Once the leader is
-/// observed and nothing else is in its group, there is no one to wait for.
 pub fn awaitsGroup(self: *const Self) bool {
     return self.process == .grace and self.process.grace.observed != null;
 }

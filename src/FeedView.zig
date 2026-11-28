@@ -204,7 +204,6 @@ fn retireForNewPress(self: *Self) bool {
     return true;
 }
 
-/// Applies lifecycle effects before hit-target dispatch; the caller keeps no gesture state.
 pub fn capturePointerLifecycle(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) bool {
     switch (value.type) {
         .press => {

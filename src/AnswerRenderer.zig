@@ -69,13 +69,11 @@ literal_line: bool = false,
 terminal_text: TerminalText = .{ .mode = .multiline },
 citations: citation_marker.Filter = .{},
 
-/// Draws answer bytes. The transcript keeps the provider's citation markers; the view leaves them out.
 pub fn feed(self: *Renderer, bytes: []const u8) !void {
     var drawn: Drawn = .{ .renderer = self };
     for (bytes) |byte| try self.citations.feed(byte, &drawn);
 }
 
-/// What the citation filter lets through, drawn one byte at a time.
 const Drawn = struct {
     renderer: *Renderer,
 
@@ -210,7 +208,6 @@ fn flushPrefix(self: *Renderer) !void {
         if (end == indent or end >= prefix.len or prefix[end] != '.') end = indent else end += 1;
     }
     if (end > indent and end < prefix.len and prefix[end] == ' ') {
-        // A bullet leads its row, so a wrapped line hangs under the item's text; a number does not (a separate decision).
         const bullet = self.destination == .viewport and end - indent == 1 and std.mem.indexOfScalar(u8, "-*+", prefix[indent]) != null;
         try self.safeSlice(prefix[0..indent]);
         if (bullet) try self.out.writeAll(TerminalText.leader_on);
@@ -1738,7 +1735,6 @@ fn visible(output: []const u8, shown: *std.Io.Writer) !void {
 
 test "SUI-167 an answer is drawn without the provider's citation markers" {
     const marker = "\u{e200}cite\u{e202}turn0search0\u{e202}turn0search1\u{e201}";
-    // Whatever the surrounding Markdown, the marker draws as nothing: prose, emphasis, links, code and tables.
     const surrounds = [_][]const u8{
         "Zig is fast.{} Rust too.",
         "**Bold{}** and [a link{}](https://example.test/a)",
@@ -1758,7 +1754,6 @@ test "SUI-167 an answer is drawn without the provider's citation markers" {
         try plain.finish();
         try expectRendered(marked, expected.written());
     }
-    // Anything short of a complete marker is drawn as it came.
     try expectRendered("a\u{e200}cite and \u{e200}cite\u{e202}turn0", "a\u{e200}cite and \u{e200}cite\u{e202}turn0");
 }
 

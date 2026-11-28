@@ -200,7 +200,6 @@ const binding = settingOptions(.binding, false);
 const plan_fixture = &[_]Option{hiddenValue("test-chatgpt-fixture-endpoint")};
 const notifications = choice("notifications", cli_value.Notification);
 const action = &[_]Option{value("action", "ID")};
-/// A parts owner's Message admission and one zero-based part of its value.
 const admission = numeric("admission", "ID", 1, std.math.maxInt(i64), .id_malformed);
 const part = numeric("part", "N", 0, @import("input_parts.zig").max_parts - 1, .count_malformed);
 const need_session = &[_][]const []const u8{&.{"session"}};
@@ -410,7 +409,6 @@ fn expectCoherent(definition: Definition) !void {
     for (definition.options) |option| if (option.hex_of) |named| {
         try std.testing.expect(definition.indexOf(named) != null and option.hex_limit != 0);
     };
-    // A requirement names an option of this grammar, or a positional ("" or "#N").
     for (definition.requires) |group| for (group) |name| {
         const positional = name.len == 0 or name[0] == '#';
         try std.testing.expect(positional or definition.indexOf(name) != null);
@@ -632,7 +630,6 @@ test "typed choices share enum names with help and refuse unknown values" {
 }
 
 test "Action read accepts a bounded value ordinal cursor" {
-    // ARD-6
     for ([_][]const u8{ "0", "1", "9223372036854775807" }) |valid| {
         var storage: [1024]u8 = undefined;
         const parsed = try testParse(Command.action_read.definition(), &.{ "--after", valid }, &storage);

@@ -32,8 +32,6 @@ pub const Error = error{ SettingsInvalid, OutOfMemory };
 pub const Origin = enum { pipe, file };
 pub const PresetCheck = *const fn (std.mem.Allocator, std.json.ObjectMap) error{OutOfMemory}!?[]const u8;
 
-/// The two owners a document needs from its shell: the preset checker, and
-/// the Host-owned header names a connection may not set (`provider.hostField`).
 pub const Checks = struct {
     preset: PresetCheck,
     host_field: connection.HostField,
@@ -170,7 +168,6 @@ pub fn Secret(comptime initial: SecretDefault) type {
         pub fn value(self: *const @This()) []const u8 {
             return self.bytes.slice();
         }
-        /// Takes the key from the file at `file_path`, replacing whatever source it had.
         pub fn useFile(self: *@This(), file_path: []const u8) error{SettingsInvalid}!void {
             self.source = .{ .file = .{} };
             try self.source.file.text.set(file_path);
@@ -310,7 +307,6 @@ pub const Presets = struct {
         resetVacant(Presets, self, .{});
     }
 };
-/// Whether T is the connections list, whose parse, names and writing belong to the connection owner.
 fn isList(comptime T: type) bool {
     return T == connection.Connections;
 }
@@ -321,13 +317,6 @@ fn pathDefault(comptime text: []const u8) OsBytes(max_path_bytes) {
     return result;
 }
 
-// Public layers are individually bounded; assigning a preset replaces that
-// entire entry, so each of 64 retained specs may come from a separate 1 MiB
-// layer. JSON normalization costs at most six bytes per original byte (\uXXXX).
-// The typed remainder is bounded recursively, including names, punctuation,
-// optional/union alternatives and the larger of escaped or hex OS-byte forms.
-// This is a document bound only; the private frame owner adds its own framing
-// and ProviderIntent budget instead of borrowing the public input limit.
 pub const max_composed_document_bytes: usize = blk: {
     @setEvalBranchQuota(100_000);
     break :blk composedBound(Settings);
@@ -373,9 +362,6 @@ fn composedBound(comptime T: type) usize {
     };
 }
 
-/// Prove the typed tree contains source descriptions, not owned credentials.
-/// Named vacant slots count too: omission by write must not hide live owners.
-/// References are deliberately not opened or resolved by this proof.
 pub fn unresolved(settings: *const Settings) bool {
     return unresolvedValue(Settings, settings);
 }
@@ -810,10 +796,7 @@ fn parseJson(read: *const Read, document: []const u8, at: []const u8) Error!std.
 pub fn apply(settings: *Settings, gpa: std.mem.Allocator, document: []const u8, origin: Origin, checks: Checks, failure: *start_report.Failure) Error!void {
     return applyBounded(settings, gpa, document, origin, checks, failure, max_document_bytes, protocol.max_json_depth);
 }
-/// Decode only the private composed document. Public apply and assign keep
-/// their original per-layer limits and file/pipe admission policy.
 pub fn applyComposed(settings: *Settings, gpa: std.mem.Allocator, document: []const u8, checks: Checks, failure: *start_report.Failure) Error!void {
-    // A root preset assignment gains Settings and presets containers.
     return applyBounded(settings, gpa, document, .file, checks, failure, max_composed_document_bytes, protocol.max_json_depth + 2);
 }
 fn applyBounded(settings: *Settings, gpa: std.mem.Allocator, document: []const u8, origin: Origin, checks: Checks, failure: *start_report.Failure, max_bytes: usize, max_depth: usize) Error!void {
@@ -1016,8 +999,6 @@ pub fn validName(text: []const u8) bool {
     for (text) |byte| if (!(std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-')) return false;
     return true;
 }
-/// The connections array, parsed and named by the connection owner. A refusal
-/// names the entry and the field the parser named.
 fn readList(dest: *connection.Connections, value: std.json.Value, at: []const u8, read: *const Read) Error!void {
     if (value != .array) return refuse(read.failure, at, "must be an array of connections");
     const found = try dest.parseItems(read.gpa, read.arena, value.array.items, read.checks.host_field) orelse return;
@@ -1308,15 +1289,10 @@ pub const Prepared = struct {
     }
 };
 
-/// Fixture identity is derived from the endpoint and the Host's transport trust.
 pub fn fixtureEndpoint(settings: *const Settings, endpoint: []const u8) bool {
     return endpoint_value.fixtureEndpoint(endpoint, if (settings.network.ca_file) |*ca| ca.slice() else null);
 }
 
-/// The field that makes a sign-in connection unservable, or null. The Host signs in to the ChatGPT
-/// issuer and sends the token to the Adapter's own endpoint only, so a sign-in connection is served
-/// at that endpoint (a device sign-in also at a loopback fixture), speaks the listing its sign-in
-/// has, and names the ChatGPT issuer as its token URL. Key connections have no such rule.
 fn signInRefusal(settings: *const Settings, served: *const connection.Connection) ?[]const u8 {
     var url_buffer: [2048]u8 = undefined;
     const resolved = connection.resolve(served, .{ .id = "", .native_family = .responses }, &url_buffer) catch return "base_url";
@@ -1379,9 +1355,6 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
             }
         }
     }
-    // This Rui version serves one shape of connection: a key, one Responses
-    // format, and no extra headers or refusal rules. Each other shape is
-    // parsed and kept in the document, and refused here by name.
     if (settings.connections.unserved()) |found| return unservedConnection(failure, found.name, found.field);
     for (settings.connections.entries) |*entry| {
         if (signInRefusal(settings, &entry.value)) |field| return unservedConnection(failure, entry.value.name.slice(), field);
@@ -1667,7 +1640,6 @@ test "Host settings every derived leaf refuses duplicates wrong kinds and litera
         try std.testing.expectError(error.SettingsInvalid, apply(settings, gpa, duplicate, .pipe, checkSample, &failure));
         try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), at) != null);
         try std.testing.expectEqual(start_report.StartError.settings_invalid, failure.code);
-        // An array-valued leaf takes an object as its wrong kind; the others take an array.
         const wrong = try sampleDocument(gpa, at, if (std.mem.eql(u8, leaf.pattern, "connections")) "{}" else "[]", false);
         defer gpa.free(wrong);
         try std.testing.expectError(error.SettingsInvalid, apply(settings, gpa, wrong, .pipe, checkSample, &failure));
@@ -1924,7 +1896,7 @@ test "Host settings every derived provider credential respects resolution redact
         }
         try assign(settings, gpa, "providers." ++ name ++ ".endpoint", "https://other.example/responses", checkSample, &failure);
         if (comptime provider.facts().credential == .api_key) {
-            _ = try seal(settings, &failure); // HTTPS API-key endpoints remain configurable.
+            _ = try seal(settings, &failure);
         } else {
             try std.testing.expectError(error.SettingsInvalid, seal(settings, &failure));
         }
@@ -2048,7 +2020,6 @@ test "Host settings schema derives container constraints and every leaf parent" 
         }
         pub fn leaf(self: *@This(), row: Leaf) !void {
             self.leaf_count += 1;
-            // A top-level leaf's parent is the root group, whose pattern is empty.
             const parent_pattern = if (std.mem.lastIndexOfScalar(u8, row.pattern, '.')) |dot| row.pattern[0..dot] else "";
             for (groups) |parent| if (std.mem.eql(u8, parent_pattern, parent.pattern)) return;
             return error.MissingParent;
@@ -2218,9 +2189,7 @@ const VacancyWitness = struct {
     fn markTails(comptime T: type, value: *T) void {
         if (@typeInfo(T) == .optional) {
             if (value.*) |*present| markTails(@typeInfo(T).optional.child, present);
-        } else if (comptime isList(T)) {
-            // A connection list holds source descriptions, never secret bytes.
-        } else if (comptime isKind(T)) {
+        } else if (comptime isList(T)) {} else if (comptime isKind(T)) {
             switch (T.kind) {
                 .secret => if (T.default_source == .mysql) {
                     if (value.bytes.parsed) |parsed| @memcpy(parsed.password.bytes[parsed.password.bytes.len - marker.len ..], marker);
@@ -2587,7 +2556,6 @@ test "Host settings composed decoder covers normalized tokens and root preset ne
     var spec: std.Io.Writer.Allocating = .init(gpa);
     defer spec.deinit();
     try spec.writer.writeAll("{\"number\":");
-    // Legal JSON number text is retained, not converted to a floating value.
     try spec.writer.splatByteAll('1', max_document_bytes - 12);
     try spec.writer.writeByte('}');
     try assign(a, gpa, "presets.number", spec.written(), checkSample, &failure);
@@ -2648,7 +2616,6 @@ const UnresolvedWitness = struct {
                 },
                 .named => {
                     var count: usize = 0;
-                    // Deliberately visit all vacant slots, not just len.
                     for (&value.values) |*entry| count += try visit(T.Child, entry, root, gpa);
                     return count;
                 },

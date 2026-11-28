@@ -286,8 +286,6 @@ pub fn checkStartAgentWithPresets(arena: std.mem.Allocator, bytes: []const u8, p
     return .accepted;
 }
 
-/// A name the model gives a new agent is advice for the screen: it is saved as one tidy line, or null when the model clears it, and never refuses the start.
-/// Anything that is not words (blank text, a number, an object) is dropped, so it leaves a preset's own label in place.
 fn tidyLabel(arena: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}!?std.json.Value {
     switch (value) {
         .null => return .null,
@@ -1055,7 +1053,6 @@ test "start_agent spec schema covers every noninherited Session setting" {
     const properties = schema.object.get("properties").?.object.get("spec").?.object.get("properties").?.object;
     try std.testing.expect(!properties.contains("workspace") and !properties.contains("provider"));
     try std.testing.expect(properties.contains("loadedTools") and properties.contains("outputReservation"));
-    // A child cannot declare app tools (its lane root does), so start_agent's spec leaves appTools out.
     inline for (@import("session_settings.zig").entries) |entry| {
         if (comptime !std.mem.eql(u8, entry.field, "workspace") and !std.mem.eql(u8, entry.field, "provider") and !std.mem.eql(u8, entry.field, "app_tools"))
             try std.testing.expect(properties.contains(entry.spec));
