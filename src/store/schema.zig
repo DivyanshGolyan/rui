@@ -2119,10 +2119,16 @@ fn eqlList(comptime a: []const []const u8, comptime b: []const []const u8) bool 
     return true;
 }
 
+pub const stored_form: Form = .strict;
+
 pub fn bootstrap(database: *c.sqlite3, selector: []const u8) !void {
+    try bootstrapIn(database, selector, stored_form);
+}
+
+pub fn bootstrapIn(database: *c.sqlite3, selector: []const u8, comptime form: Form) !void {
     try sqlite.exec(database, "BEGIN EXCLUSIVE");
     errdefer sqlite.rollback(database);
-    try sqlite.exec(database, ddl(.sqlite));
+    try sqlite.exec(database, ddlIn(.sqlite, form));
     try sqlite.exec(database, identity_sql);
     try sqlite.exec(database, version_sql);
     const statement = try sqlite.prepare(database, store_meta_sql);
@@ -2218,40 +2224,46 @@ fn writeMigrationBackup(io: std.Io, database: *c.sqlite3) !void {
     if (std.c.fsync(directory.handle) != 0) return error.MigrationBackupFailed;
 }
 
-fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch) !void {
-    {
-        const expected = comptime objects(.sqlite);
-        const statement = try sqlite.prepare(database, "SELECT type,name,tbl_name,sql FROM sqlite_schema");
-        defer _ = c.sqlite3_finalize(statement);
-        var matched: usize = 0;
-        rows: while (true) {
-            switch (c.sqlite3_step(statement)) {
-                c.SQLITE_DONE => break,
-                c.SQLITE_ROW => {},
-                else => return error.StatementFailed,
-            }
-            const kind = try columnText(statement, 0);
-            if (c.sqlite3_column_type(statement, 3) == c.SQLITE_NULL) {
-                if (!std.mem.eql(u8, kind, "index")) return error.WrongStoreSchema;
-                for (expected) |object| {
-                    if (object.kind == .table and std.mem.eql(u8, object.name, try columnText(statement, 2))) continue :rows;
-                }
-                return error.WrongStoreSchema;
-            }
-            const name = try columnText(statement, 1);
+fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !void {
+    const expected = comptime objectsIn(.sqlite, form);
+    const statement = try sqlite.prepare(database, "SELECT type,name,tbl_name,sql FROM sqlite_schema");
+    defer _ = c.sqlite3_finalize(statement);
+    var matched: usize = 0;
+    rows: while (true) {
+        switch (c.sqlite3_step(statement)) {
+            c.SQLITE_DONE => break,
+            c.SQLITE_ROW => {},
+            else => return error.StatementFailed,
+        }
+        const kind = try columnText(statement, 0);
+        if (c.sqlite3_column_type(statement, 3) == c.SQLITE_NULL) {
+            if (!std.mem.eql(u8, kind, "index")) return error.WrongStoreSchema;
             for (expected) |object| {
-                if (!std.mem.eql(u8, object.name, name)) continue;
-                if (!std.mem.eql(u8, @tagName(object.kind), kind) or !std.mem.eql(u8, object.sql, try columnText(statement, 3))) {
-                    if (@import("builtin").is_test) std.debug.print("SQLite canonical object mismatch {s}\nexpected: {s}\nfound: {s}\n", .{ name, object.sql, try columnText(statement, 3) });
-                    return error.WrongStoreSchema;
-                }
-                matched += 1;
-                continue :rows;
+                if (object.kind == .table and std.mem.eql(u8, object.name, try columnText(statement, 2))) continue :rows;
             }
             return error.WrongStoreSchema;
         }
-        if (matched != expected.len) return error.WrongStoreSchema;
+        const name = try columnText(statement, 1);
+        for (expected) |object| {
+            if (!std.mem.eql(u8, object.name, name)) continue;
+            if (!std.mem.eql(u8, @tagName(object.kind), kind) or !std.mem.eql(u8, object.sql, try columnText(statement, 3))) {
+                if (report and @import("builtin").is_test) std.debug.print("SQLite canonical object mismatch {s}\nexpected: {s}\nfound: {s}\n", .{ name, object.sql, try columnText(statement, 3) });
+                return error.WrongStoreSchema;
+            }
+            matched += 1;
+            continue :rows;
+        }
+        return error.WrongStoreSchema;
     }
+    if (matched != expected.len) return error.WrongStoreSchema;
+}
+
+fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch) !void {
+    validateObjects(database, stored_form, false) catch |first| {
+        if (first != error.WrongStoreSchema) return first;
+        const other: Form = if (stored_form == .strict) .plain else .strict;
+        try validateObjects(database, other, true);
+    };
     if (!try metaEquals(database, "format", format_text)) return error.WrongStoreVersion;
     {
         const statement = try sqlite.prepare(database, "SELECT meta_value FROM store_meta WHERE meta_key='store_id'");
@@ -3159,6 +3171,25 @@ test "schema 82 backfills input sources and preserves admissions" {
         var found = false;
         for (migrations[81 - migration_baseline].sqlite) |statement| found = found or std.mem.eql(u8, object.sql, statement);
         try std.testing.expect(found);
+    }
+}
+
+test "open admits a Store of either form and refuses a Store with another object" {
+    inline for (.{ Form.strict, Form.plain }) |form| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root_buffer: [store_path.max_bytes]u8 = undefined;
+        const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+        var path_buffer: [store_path.max_bytes + 32]u8 = undefined;
+        const path = try std.fmt.bufPrintSentinel(&path_buffer, "{s}/form.sqlite3", .{root}, 0);
+        var raw: ?*c.sqlite3 = null;
+        defer _ = c.sqlite3_close(raw);
+        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path, &raw));
+        const database = raw.?;
+        try bootstrapIn(database, root, form);
+        try openExisting(std.testing.io, database, root, null, null);
+        try sqlite.exec(database, "CREATE TABLE stray(a INTEGER)");
+        try std.testing.expectError(error.WrongStoreSchema, openExisting(std.testing.io, database, root, null, null));
     }
 }
 
