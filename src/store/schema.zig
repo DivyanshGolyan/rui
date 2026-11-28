@@ -3065,7 +3065,6 @@ test "schema 61 migration preserves saved call rows and accepts 200 UTF-8 bytes"
         for (0..100) |index| bytes[index * 2 ..][0..2].* = "é".*;
         break :line bytes;
     };
-    const utf8_overlong = utf8_line ++ "a";
     {
         const statement = try sqlite.prepare(database, "UPDATE model_tool_call SET description=?1 WHERE operation_id=2 AND call_ordinal=0");
         defer _ = c.sqlite3_finalize(statement);
