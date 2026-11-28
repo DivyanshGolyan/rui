@@ -14,7 +14,7 @@ length: u64 = 0,
 count: u32 = 0,
 raw_image_bytes: u64 = 0,
 digest: parts.Digest = .init(),
-state: enum { building, sealed, failed } = .building,
+state: State = .building,
 pending: ?Pending = null,
 
 pub const window_bytes = 2048;
@@ -33,6 +33,27 @@ const Pending = struct {
     kind: union(enum) { text: Utf8, image: struct { scanner: media.Scanner, name: ?parts.Name } },
 };
 
+/// Where the capture stands. Operations run only while it is `building`: a
+/// refused operation fails it, and a successful `seal` settles it.
+const State = enum { building, sealed, failed };
+
+const Event = enum { refused, sealed };
+
+/// The one decision table for `state`. A settled capture stays settled.
+fn next(state: State, event: Event) State {
+    return switch (state) {
+        .building => switch (event) {
+            .refused => .failed,
+            .sealed => .sealed,
+        },
+        .sealed, .failed => state,
+    };
+}
+
+fn apply(self: *InputCapture, event: Event) void {
+    self.state = next(self.state, event);
+}
+
 pub fn init(self: *InputCapture, io: std.Io, spool: std.Io.File, index: std.Io.File, budget: ScratchBudget) void {
     self.* = .{ .io = io, .resources = .{ .spool = spool, .index = index, .budget = budget } };
 }
@@ -46,8 +67,24 @@ pub fn close(self: *InputCapture) void {
 }
 
 pub fn begin(self: *InputCapture, kind: Incoming, length: u64) !void {
+    return self.open(kind, length, false);
+}
+
+/// Begin a part whose length is not known until EOF. Text uses the same
+/// bounded spool and UTF-8 validation as a known-length part. An image's
+/// length is bounded by what remains of the image budget, and the caller must
+/// validate its declared format with endImage before sealing.
+pub fn beginUnknown(self: *InputCapture, kind: Incoming) !void {
+    const length = switch (kind) {
+        .text => content_string.max_bytes,
+        .image => @min(self.limits.max_bytes -| self.raw_image_bytes, content_string.max_bytes),
+    };
+    return self.open(kind, length, true);
+}
+
+fn open(self: *InputCapture, kind: Incoming, length: u64, unknown_length: bool) !void {
     std.debug.assert(self.resources != null and self.state == .building and self.pending == null);
-    errdefer self.state = .failed;
+    errdefer self.apply(.refused);
     if (length > content_string.max_bytes) return error.ContentTooLarge;
     if (self.count >= parts.max_parts) return error.TooManyInputParts;
     _ = std.math.add(u64, self.length, length) catch return error.ContentTooLarge;
@@ -59,23 +96,12 @@ pub fn begin(self: *InputCapture, kind: Incoming, length: u64) !void {
             break :image .{ .image = .{ .scanner = try .init(length, image.assertion, self.limits), .name = image.name } };
         },
     };
-    self.pending = .{ .offset = self.length, .length = length, .kind = validator };
-}
-
-pub fn beginUnknownText(self: *InputCapture) !void {
-    try self.begin(.text, content_string.max_bytes);
-    self.pending.?.unknown_length = true;
-}
-
-pub fn beginUnknownImage(self: *InputCapture) !void {
-    const available = self.limits.max_bytes -| self.raw_image_bytes;
-    try self.begin(.{ .image = .{} }, @min(available, content_string.max_bytes));
-    self.pending.?.unknown_length = true;
+    self.pending = .{ .offset = self.length, .length = length, .unknown_length = unknown_length, .kind = validator };
 }
 
 pub fn append(self: *InputCapture, bytes: []const u8, allowance: *usize, cancelled: bool) !usize {
     std.debug.assert(self.resources != null and self.state == .building);
-    errdefer self.state = .failed;
+    errdefer self.apply(.refused);
     if (cancelled) return error.Canceled;
     try self.io.checkCancel();
     const pending = if (self.pending) |*pending| pending else return error.NoInputPart;
@@ -110,7 +136,7 @@ pub fn end(self: *InputCapture) !void {
 }
 
 pub fn endImage(self: *InputCapture, assertion: media.Format) !void {
-    errdefer self.state = .failed;
+    errdefer self.apply(.refused);
     const pending = self.pending orelse return error.NoInputPart;
     if (pending.kind != .image) return error.InvalidInputPart;
     return self.finishPart(assertion);
@@ -118,7 +144,7 @@ pub fn endImage(self: *InputCapture, assertion: media.Format) !void {
 
 fn finishPart(self: *InputCapture, assertion: ?media.Format) !void {
     std.debug.assert(self.resources != null and self.state == .building);
-    errdefer self.state = .failed;
+    errdefer self.apply(.refused);
     const pending = if (self.pending) |*pending| pending else return error.NoInputPart;
     if (pending.unknown_length and pending.kind == .image and assertion == null) return error.InvalidInputPart;
     if (pending.unknown_length) {
@@ -148,7 +174,7 @@ fn finishPart(self: *InputCapture, assertion: ?media.Format) !void {
 
 pub fn seal(self: *InputCapture) !Loan {
     std.debug.assert(self.resources != null and self.state == .building);
-    errdefer self.state = .failed;
+    errdefer self.apply(.refused);
     if (self.pending != null) return error.IncompleteInput;
     if (self.count == 0) return error.EmptyInput;
     if (try self.resources.?.spool.length(self.io) != self.length or
@@ -164,7 +190,7 @@ pub fn seal(self: *InputCapture) !Loan {
         if (!std.mem.eql(u8, &try identity.finish(), &digest)) return error.ContentChanged;
         if (record.identity.kind == .text) single_text = .{ .length = record.identity.length, .digest = record.identity.digest };
     }
-    self.state = .sealed;
+    self.apply(.sealed);
     return .{ .capture = self, .digest = digest, .count = self.count, .single_text = single_text };
 }
 
@@ -513,6 +539,116 @@ test "input capture refuses a part beyond the maximum at begin" {
     try std.testing.expectEqual(@as(u32, parts.max_parts), capture.count);
 }
 
+fn appendAll(capture: *InputCapture, bytes: []const u8) !void {
+    var at: usize = 0;
+    while (at < bytes.len) {
+        var allowance: usize = 7;
+        at += try capture.append(bytes[at..], &allowance, false);
+    }
+}
+
+fn runBeginKnown(capture: *InputCapture) anyerror!void {
+    try capture.begin(.text, 0);
+}
+
+fn runBeginUnknownText(capture: *InputCapture) anyerror!void {
+    try capture.beginUnknown(.text);
+}
+
+fn runBeginTooLarge(capture: *InputCapture) anyerror!void {
+    try capture.begin(.text, content_string.max_bytes + 1);
+}
+
+fn runAppendCanceled(capture: *InputCapture) anyerror!void {
+    try capture.begin(.text, 1);
+    var allowance: usize = 1;
+    _ = try capture.append("x", &allowance, true);
+}
+
+fn runEndInvalidUtf8(capture: *InputCapture) anyerror!void {
+    try capture.begin(.text, 1);
+    var allowance: usize = 1;
+    _ = try capture.append("\xc3", &allowance, false);
+    try capture.end();
+}
+
+fn runEndKnownEmptyText(capture: *InputCapture) anyerror!void {
+    try capture.begin(.text, 0);
+    try capture.end();
+    _ = try capture.seal();
+}
+
+fn runEndUnknownImageNoMime(capture: *InputCapture) anyerror!void {
+    try capture.beginUnknown(.{ .image = .{} });
+    try appendAll(capture, @embedFile("testing/fixtures/input-baseline.jpg"));
+    try capture.end();
+}
+
+fn runEndImageWrongMime(capture: *InputCapture) anyerror!void {
+    try capture.beginUnknown(.{ .image = .{} });
+    try appendAll(capture, @embedFile("testing/fixtures/input-baseline.jpg"));
+    try capture.endImage(.png);
+}
+
+fn runEndImageAccepted(capture: *InputCapture) anyerror!void {
+    try capture.beginUnknown(.{ .image = .{} });
+    try appendAll(capture, @embedFile("testing/fixtures/input-baseline.jpg"));
+    try capture.endImage(.jpeg);
+    _ = try capture.seal();
+}
+
+fn runSealEmpty(capture: *InputCapture) anyerror!void {
+    _ = try capture.seal();
+}
+
+fn runSealIncomplete(capture: *InputCapture) anyerror!void {
+    try capture.begin(.text, 0);
+    _ = try capture.seal();
+}
+
+test "ADM-37 capture state settles on the first refused operation or seal" {
+    const Case = struct {
+        name: []const u8,
+        run: *const fn (*InputCapture) anyerror!void,
+        refusal: ?anyerror,
+        state: State,
+    };
+    const cases = [_]Case{
+        .{ .name = "known begin", .run = runBeginKnown, .refusal = null, .state = .building },
+        .{ .name = "unknown text begin", .run = runBeginUnknownText, .refusal = null, .state = .building },
+        .{ .name = "known empty text sealed", .run = runEndKnownEmptyText, .refusal = null, .state = .sealed },
+        .{ .name = "unknown image with MIME sealed", .run = runEndImageAccepted, .refusal = null, .state = .sealed },
+        .{ .name = "oversized begin", .run = runBeginTooLarge, .refusal = error.ContentTooLarge, .state = .failed },
+        .{ .name = "canceled append", .run = runAppendCanceled, .refusal = error.Canceled, .state = .failed },
+        .{ .name = "invalid UTF-8 end", .run = runEndInvalidUtf8, .refusal = error.InvalidUtf8, .state = .failed },
+        .{ .name = "unknown image without MIME", .run = runEndUnknownImageNoMime, .refusal = error.InvalidInputPart, .state = .failed },
+        .{ .name = "unknown image wrong MIME", .run = runEndImageWrongMime, .refusal = error.ImageMimeMismatch, .state = .failed },
+        .{ .name = "seal empty", .run = runSealEmpty, .refusal = error.EmptyInput, .state = .failed },
+        .{ .name = "seal incomplete", .run = runSealIncomplete, .refusal = error.IncompleteInput, .state = .failed },
+    };
+    for (cases) |case| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var used: std.atomic.Value(u64) = .init(0);
+        var capture: InputCapture = undefined;
+        try testCapture(&capture, tmp.dir, .{ .used = &used, .limit = 100000 });
+        defer capture.close();
+        if (case.refusal) |expected| {
+            std.testing.expectError(expected, case.run(&capture)) catch |err| {
+                std.debug.print("case {s}\n", .{case.name});
+                return err;
+            };
+        } else case.run(&capture) catch |err| {
+            std.debug.print("case {s}\n", .{case.name});
+            return err;
+        };
+        std.testing.expectEqual(case.state, capture.state) catch |err| {
+            std.debug.print("case {s}\n", .{case.name});
+            return err;
+        };
+    }
+}
+
 test "ADM-22 streamed text capture matches known-length capture" {
     const large: [window_bytes + 1]u8 = @splat('a');
     for ([_][]const u8{ "", "text\x00雪\n", &large }) |value| {
@@ -533,7 +669,7 @@ test "ADM-22 streamed text capture matches known-length capture" {
         var streamed: InputCapture = undefined;
         try testCapture(&streamed, tmp.dir, .{ .used = &used, .limit = 16384 });
         defer streamed.close();
-        try streamed.beginUnknownText();
+        try streamed.beginUnknown(.text);
         at = 0;
         while (at < value.len) {
             var allowance: usize = 1;
@@ -558,7 +694,7 @@ test "SH-62 streamed image capture validates actual bytes and late MIME" {
         var capture: InputCapture = undefined;
         try testCapture(&capture, tmp.dir, .{ .used = &used, .limit = 100000 });
         defer capture.close();
-        try capture.beginUnknownImage();
+        try capture.beginUnknown(.{ .image = .{} });
         const bytes = if (scenario == .truncated) jpeg[0 .. jpeg.len - 1] else jpeg;
         var at: usize = 0;
         while (at < bytes.len) {
@@ -590,7 +726,7 @@ test "SH-62 streamed image capture validates actual bytes and late MIME" {
         try testCapture(&capture, tmp.dir, .{ .used = &used, .limit = 100000 });
         defer capture.close();
         capture.limits.max_bytes = limit;
-        try capture.beginUnknownImage();
+        try capture.beginUnknown(.{ .image = .{} });
         var at: usize = 0;
         while (at < limit) {
             var allowance: usize = @min(window_bytes, limit - at);

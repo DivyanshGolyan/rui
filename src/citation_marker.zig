@@ -216,7 +216,7 @@ test "SUI-167 the stream filter agrees with the whole-text definition over gener
     }
 }
 
-test "SUI-201 the marker filter removes complete markers, byte by byte, and passes every other byte" {
+test "SUI-204 the marker filter removes complete markers, byte by byte, and passes every other byte" {
     const cases = [_]struct { input: []const u8, expected: []const u8 }{
         .{ .input = "plain text", .expected = "plain text" },
         .{ .input = "a\u{e200}cite\u{e202}t1\u{e201}b", .expected = "ab" },
