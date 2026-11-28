@@ -8,7 +8,6 @@ import { WIRE_VERSION, type ReplyLimits } from "./transport.ts";
 import type { components } from "./wire.ts";
 
 export interface Link {
-	/** The client's one way to follow a Session. A link without it cannot `watch`. */
 	readonly follows?: Follows;
 	exchange(path: string, build: (store: string) => string, environment?: Buffer, limits?: ReplyLimits): Promise<Buffer>;
 }
@@ -512,7 +511,6 @@ export class Sessions {
 		for (;;) {
 			const wireAfter = after;
 			const wireCeiling = ceiling;
-			// The live roster: the Archived window reply (the one with `next.more_above`) is read by its own client.
 			const page = parse<Exclude<Schemas["ListSessionsReply"], { next: { more_above: boolean } }>>(
 				await this.#link.exchange(
 					"/v1/list-sessions",
@@ -576,14 +574,6 @@ export interface ToolReloadOutcome {
 type ToolsAsk = Schemas["ToolsReloadReply"]["asked"][number];
 type ToolsStatusRow = Schemas["ToolsStatusReply"]["servers"][number];
 
-/**
- * Asks the Host to list one MCP server, or every configured server, again, then polls `tools_status` until each asked
- * generation has landed. An empty ask resolves at once with no poll. Rejects with RuiWaitTimeoutError after 60 s.
- *
- * Landing follows the CLI's owner (`toolsProgress` in client.zig): a server has landed in the Host that asked once
- * its finished generation reaches the ask's; a Host with another instance has restarted its generations, so a
- * server has landed there once any list has finished. A missing row, or `never` once landed, is an invalid reply.
- */
 export async function reloadTools(link: Link, server?: string): Promise<ToolReloadOutcome[]> {
 	const reply = parse<Schemas["ToolsReloadReply"]>(
 		await link.exchange("/v1/control/tools-reload", (store) => JSON.stringify({
@@ -613,7 +603,6 @@ export async function reloadTools(link: Link, server?: string): Promise<ToolRelo
 	}
 }
 
-/** Reads `tools_status`; undefined while the Host is busy. Exported for the tests that read each row. */
 export async function readToolsStatus(link: Link): Promise<Schemas["ToolsStatusReply"] | undefined> {
 	try {
 		return parse<Schemas["ToolsStatusReply"]>(

@@ -19,7 +19,7 @@ INHERITED = (
     "RUI_UPGRADE_FAILURES", "RUI_RENDERER_RETAIN_COMPARISON", "RUI_ACTIVITY_MEASURE", "RUI_ACTIVITY_ITEM_BYTES",
     "RUI_MEASURE_GLIBC_TUNABLES",
     "ZIG_GLOBAL_CACHE_DIR", "ZIG_LOCAL_CACHE_DIR", "ZIG_LOCAL_PKG_DIR",
-    "RUI_UNIT_TEST_TIMEOUT",  # run_selected preserves Zig's per-test budget in concurrent roots.
+    "RUI_UNIT_TEST_TIMEOUT",
     *live_engines.VARIABLES,
 )
 NETWORK = network_variables.NETWORK
@@ -99,7 +99,6 @@ BUILT_IN_CONNECTIONS = ("codex", "openai", "chatgpt")
 
 
 def capability_routes(capabilities):
-    """The route of each built-in connection in host_info's capabilities; `unserved` where the Host does not serve it."""
     served = {entry["name"]: entry["route"] for entry in capabilities["connections"]}
     return {name: served.get(name, "unserved") for name in BUILT_IN_CONNECTIONS}
 STDERR_TAIL_LIMIT = 16 * 1024
@@ -485,31 +484,18 @@ def canonical_fixture_root(path):
 
 
 def store_endpoint(store):
-    """The socket a SQLite Store's default Host serves: `rui.sock` in its interface directory.
-
-    Mirrors platform.zig `interfaceFor`: the directory is the first 32 hex digits of the SHA-256 of
-    the canonical Store path, under the uid's runtime directory. Its parent is the directory to lock.
-    """
     digest = hashlib.sha256(str(pathlib.Path(store).resolve()).encode()).hexdigest()[:32]
     return pathlib.Path(f"/tmp/rui-{os.geteuid()}") / digest / "rui.sock"
 
 
 @contextmanager
 def claimed_endpoint(path, deadline):
-    """Hold the interface directory's flock while the caller serves the socket at path.
-
-    A Host serves from D/rui.sock while it holds an exclusive flock on D itself, and a
-    starting Host may remove a derived D whose lock is free. So a fake endpoint binds
-    inside this scope, never before it. On exit the socket is unlinked, D is removed if
-    this scope created it and it is empty, and the lock is released.
-    """
     path = pathlib.Path(path)
     directory = path.parent
     made = False
     acquired = None
 
     def claim():
-        # One attempt: the held D descriptor, or None after closing every fd it opened.
         nonlocal made, acquired
         try:
             fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -537,7 +523,6 @@ def claimed_endpoint(path, deadline):
         lock_fd = wait_for(claim, "interface directory lock", deadline=deadline,
                            drain=False, ready=lambda fd: fd is not None)
     except WaitTimeout as error:
-        # wait_for can time out just after claim() succeeded; that fd is not returned, so close it here.
         if acquired is not None:
             os.close(acquired)
         raise TimeoutError("interface directory is in use") from error
@@ -557,11 +542,6 @@ def _remove_empty_directory(directory):
 
 @contextmanager
 def short_interface_directory():
-    """Own a private explicit-interface directory, independent of long TMPDIR.
-
-    Canonicalize /tmp first: on macOS it is an alias of /private/tmp. The
-    selected Host and all client/peer cleanup must retire before this scope ends.
-    """
     with tempfile.TemporaryDirectory(prefix="rui-if-", dir=canonical_fixture_root("/tmp")) as directory:
         yield canonical_fixture_root(directory)
 
@@ -589,8 +569,6 @@ WAIT_HOOKS = []
 
 def wait_for(observe, description, timeout=8, interval=0.025, *, deadline=None, ready=bool, drain=True,
              clock=None):
-    """Poll observe until ready. clock is any object with monotonic() and sleep(); a clock that is not
-    the time module sleeps instead of waiting on descriptors, because its timeouts are not real."""
     if clock is None:
         clock = time
     if deadline is None:
@@ -882,8 +860,6 @@ class _H2StreamWriter:
 
 
 class PauseGate:
-    """Own one private child endpoint and its armed Action selection."""
-
     def __init__(self, point, occurrence=None):
         from pause_client import PauseClient
         parent, self.child = socket.socketpair()
@@ -1284,8 +1260,6 @@ def close_stdin(process):
 
 
 def stop_process(process, timeout=10, *, seal_observations=True):
-    """Reap a Host and dispose its fixture state. Its socket is left to the census, which removes
-    any endpoint whose lock is free (src/host_endpoint.zig)."""
     deadline = time.monotonic() + timeout
     errors = []
     incoming_error = sys.exc_info()[1]
@@ -1335,7 +1309,6 @@ def stop_process(process, timeout=10, *, seal_observations=True):
 
 
 def host_store(argv):
-    """The resolved Store a `host serve` argv (possibly behind a wrapper) names, else None."""
     args = [str(argument) for argument in argv]
     serve = next((index + 2 for index in range(len(args) - 1) if args[index:index + 2] == ["host", "serve"]), None)
     if serve is None:
@@ -1361,13 +1334,10 @@ def _start_error(reason, process, stdout, stderr_tail):
     )
 
 
-# A catalog URL that refuses every connection. A fixture Host never fetches the live models.dev catalog: its answer
-# commits model facts whenever it arrives, so a check that a step committed nothing would depend on a remote server.
 UNREACHABLE_CATALOG = "http://127.0.0.1:1/api.json"
 
 
 def isolated_host_arguments(args):
-    """A fixture Host serves no provider and reads no live catalog unless its arguments or saved settings choose them."""
     args = list(map(str, args))
     if "--settings" in args:
         return args

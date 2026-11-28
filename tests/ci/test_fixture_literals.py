@@ -7,7 +7,6 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = (("tests/integration", (".py", ".sh")),)
 TOOL_LIST_SCANNED = (("src", (".zig",)), ("tests", (".py", ".sh", ".zig", ".go")))
 TOOL_OWNER = "src/built_in_tool.zig"
-# Generated from the statements' own text, which reads the list from TOOL_OWNER at compile time.
 STATEMENT_TABLE = "src/store/rsql_table.zig"
 PROSE_WORDS = 5
 SMALLEST_NUMBER = 1000

@@ -1,4 +1,3 @@
-# CI-66: test flake source counts and trusted allowances only shrink.
 import json
 import contextlib
 import io
@@ -166,7 +165,6 @@ class FlakeSourcesTest(unittest.TestCase):
                     (root / name).write_text(changed)
                     self.assertEqual(run(), 1)
                     (root / name).write_text(files[name])
-            # Keeping the file total unchanged cannot transfer one test's budget to another.
             zig = root / 'src/store/creator_tests.zig'
             zig.write_text('fn helper() void {}\ntest "one" { io.sleep(1); }\ntest "two" {}\n')
             (root / flake.ALLOWANCE).write_text(json.dumps({
@@ -223,7 +221,6 @@ class FlakeSourcesTest(unittest.TestCase):
                 flake.trusted_allowance(root)
 
 
-# CI-35: sleep ordering retains its reasoned trusted allowance.
 class SleepOrderingTest(unittest.TestCase):
 
     def test_tree_matches_the_shrink_only_allowlist(self):

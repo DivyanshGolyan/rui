@@ -26,7 +26,6 @@ def selection(documentation=False):
 
 class PlanTest(unittest.TestCase):
     def test_only_a_pull_request_may_skip_policy_self_checks(self):
-        # Every event check.yml can start: pull_request (ready and draft), schedule, workflow_dispatch and promotion.
         for event_name, draft, promotion, skips in (('pull_request', False, False, ['test_unchanged']),
                                                     ('pull_request', True, False, ['test_unchanged']),
                                                     ('schedule', False, False, []),
@@ -71,7 +70,6 @@ class PlanTest(unittest.TestCase):
             ('promotion', 'workflow_dispatch', False, True),
         )
         normal_linux = ['check', 'test-native', 'transport-h2-integration']
-        # CI-69: promotion, scheduled or by hand, runs every check the PR tier skips, whatever the batch touched.
         promoted_linux = ['admission-debug-integration', 'check-full', 'deep-modules', 'host-status-integration',
                           'mysql-wire-integration', 'test-logic', 'transport-h2-integration']
         promoted_mac = ['admission-debug-integration', 'check-full', 'test-logic', 'transport-h2-integration']
@@ -208,7 +206,6 @@ class PlanTest(unittest.TestCase):
                     self.assertEqual(source['targets'], targets)
 
     def test_only_a_store_schema_edit_compiles_every_unit_partition_on_the_pr_tier(self):
-        # CI-4: of these diffs only the Store schema edit widens the ready compile; promotion compiles all.
         import build_files
         from select_tests import select
         available = set(build_files.steps())
@@ -282,8 +279,6 @@ class PlanTest(unittest.TestCase):
 
 
 class PrMySqlMigrationTest(unittest.TestCase):
-    """pr_mysql_migration: only a ready normal PR whose diff touches a Store migration starts MySQL 8.4."""
-
     def test_only_a_ready_normal_pull_request_with_a_migration_change_starts_mysql(self):
         cases = (
             ('ready', 'pull_request', False, False, ChangeKind.NORMAL, True, True),
@@ -296,7 +291,6 @@ class PrMySqlMigrationTest(unittest.TestCase):
         )
         for name, event, draft, promotion, kind, migration, expected in cases:
             with self.subTest(case=name):
-                # A documentation-only diff selects nothing, so it is documentation whatever the selection says.
                 base = selection(kind is ChangeKind.DOCUMENTATION)
                 source = dict(base, fast_targets=['test-logic', 'test-store'], mysql_migration=migration,
                               mysql_tests=['store.mysql_dialect_check.', 'store.tests.tool_set.'])
@@ -305,7 +299,6 @@ class PrMySqlMigrationTest(unittest.TestCase):
                 self.assertIs(output['pr_mysql_migration'], expected)
                 self.assertEqual(output['pr_mysql_tests'],
                                  'store.mysql_dialect_check. store.tests.tool_set.' if expected else '')
-        # A selection from before the owner existed has no key: no MySQL.
         output = plan(selection(), event_name='pull_request', draft=False, promotion=False,
                       change_kind=ChangeKind.NORMAL).outputs
         self.assertIs(output['pr_mysql_migration'], False)
@@ -338,11 +331,9 @@ pub const migrations = [_]Migration{
             (['src/store/migration_expected_rows.sql'], {}, True),
             (['src/store/migration_expected_rows.sql', 'README.md'], {}, True),
             (['README.md'], {}, False),
-            # Test code with a MySQL leg starts MySQL too (#2179 changed only history.zig, a MySQL user).
             (['src/store/history.zig'], {'src/store/history.zig': ('', 'const mysql_testing = @import("mysql_testing.zig");')}, True),
             (['src/store/tests/agent.zig'], {'src/store/tests/agent.zig': ('', 'try store_testing.forEachEngine(run);')}, True),
             (['src/store/tests/agent.zig'], {'src/store/tests/agent.zig': ('', 'test "sqlite only" {}')}, False),
-            # A production file's inline engine test is a MySQL leg; a comment naming the loop is not.
             (['src/read_transcript.zig'], {'src/read_transcript.zig': ('', 'try storage.testing.forEachEngine(run);')}, True),
             (['src/store/Store.zig'], {'src/store/Store.zig': ('', '// forEachEngine runs both')}, False),
         )
@@ -361,8 +352,6 @@ pub const migrations = [_]Migration{
 
 
 class PrLinuxMySqlWorkflowTest(unittest.TestCase):
-    """check.yml's pr_linux starts, waits for and verifies MySQL only behind the migration output."""
-
     def test_the_mysql_steps_are_guarded_and_the_run_step_names_its_engines(self):
         import re
         from pathlib import Path
@@ -388,13 +377,11 @@ class PrLinuxMySqlWorkflowTest(unittest.TestCase):
         self.assertIn("if: ${{ !cancelled() && needs.plan.outputs.pr_mysql_migration == 'true' }}", verify)
         self.assertIn('tests/integration/mysql_server.py', start)
         self.assertIn('tests/ci/live_engine_step.py export mysql', start)
-        # The MySQL steps come before the compile, and the wait before the run.
         order = [name for name in by_name]
         self.assertLess(order.index('Start MySQL 8.4 for the live migration check'),
                         order.index('Compile only the binaries the selected targets need'))
         self.assertLess(order.index('Wait for MySQL 8.4'), order.index(run[0]))
         self.assertLess(order.index(run[0]), order.index('Require that the live MySQL migration check ran'))
-        # Every other PR keeps its steps: only the three new ones and the renamed run step carry the output.
         self.assertEqual(job.count('needs.plan.outputs.pr_mysql_migration'), 3)
 
 

@@ -49,7 +49,6 @@ def copy(path, destination):
 
 
 def output_link(path, directory):
-    """Validate a relative cached-file alias without copying through it."""
     target = os.readlink(path)
     lexical = Path(os.path.normpath(path.parent / target))
     if Path(target).is_absolute() or not lexical.is_relative_to(directory):
@@ -64,7 +63,6 @@ def output_link(path, directory):
 
 
 def metadata(directory):
-    """Read metadata, never the multi-GB output bytes; atime is immaterial."""
     found = {}
     for parent, dirs, files in os.walk(directory, followlinks=False):
         for name in sorted(dirs + files):
@@ -72,7 +70,6 @@ def metadata(directory):
             info = path.lstat()
             if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)):
                 raise ProofError(f"unsupported output entry: {path}")
-            # Directory ctime/mtime changes on quarantine rename; file identity must not.
             value = (info.st_dev, info.st_ino, info.st_mode)
             if stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
                 value += (info.st_size, info.st_mtime_ns, info.st_ctime_ns)
@@ -95,7 +92,6 @@ def tree_bytes(path, directory=None):
 
 
 def contains_elf_output(directory, inventory):
-    """Conservatively retain ELF ET_EXEC/ET_DYN trees without copying their GBs."""
     for relative, info in inventory.items():
         if stat.S_ISREG(info[2]):
             with (directory / relative).open("rb") as stream:
@@ -110,13 +106,6 @@ def contains_elf_output(directory, inventory):
 
 
 class Checkpoint:
-    """Copy non-o, all global o and local o trees without ELF executables.
-
-    Generated ve.zig and hwy headers can mutate their old output directories.
-    Copying the non-executable trees covers these and newly generated options;
-    executable trees retain their original inodes and must stay unchanged.
-    """
-
     def __init__(self, roots, destination, *, budget_bytes=4 * 1024**3, reserve_bytes=8 * 1024**3):
         self.roots = [Path(root).absolute() for root in roots]
         self.destination = Path(destination).absolute()
@@ -215,7 +204,6 @@ class Checkpoint:
             self.moved[path.name] = destination
 
     def restore(self):
-        # Each root, namespace and saved directory gets its own cleanup attempt.
         failures = []
 
         def attempt(label, action):
@@ -277,9 +265,6 @@ class Checkpoint:
                 entries = []
                 attempt(str(root), lambda: entries.extend(root.iterdir()))
                 for path in entries:
-                    # A substituted o can leave its original tree at another
-                    # root entry. Preserve unknown entries in this failure
-                    # state, while still restoring independent saved h/b/etc.
                     if path.name != "o" and (outputs[index] or path.name in saved_names):
                         attempt(str(path), lambda path=path: remove(path))
                 for path in saved_entries:
@@ -321,7 +306,6 @@ DIGEST = re.compile(r"(?<=/)[0-9a-f]{32}(?=/)")
 
 
 def parse_output(text):
-    """Compare named compile/run nodes and unordered compiler/linker argv traces."""
     text = ANSI.sub("", text)
     summaries = SUMMARY.findall(text)
     nodes = defaultdict(Counter)
@@ -338,7 +322,6 @@ def parse_output(text):
             if match:
                 name, status = match.groups()
                 nodes[DIGEST.sub("<digest>", name)][status] += 1
-                # screen's child suppresses its own summary; a miss has no inner-node proof.
                 if body.startswith("run ") and status == "success" and re.search(r"(?:^|[/ ])zig(?:\.exe)?(?:\s|$)", name):
                     problems.append("nested build ran without per-node cache evidence: " + name)
             elif not re.search(r"\((?:reused|\+\d+ more reused dependencies)\)$", body):
@@ -357,7 +340,6 @@ def parse_output(text):
         compiler |= executable in {"zig", "zig.exe"} and len(argv) > 1 and argv[1] in {
             "cc", "c++", "clang", "build-exe", "build-lib", "build-obj", "test", "ar", "ld.lld"}
         if compiler:
-            # Keep source, flags and output identities; only transient cache hashes vary.
             key = json.dumps([DIGEST.sub("<digest>", arg) for arg in argv])
             traces[key] += 1
     if not summaries or any(a != b for a, b in summaries):
@@ -417,7 +399,6 @@ def archive_command(roots, listing):
 
 
 def measure_archive(roots, destination, *, workspace, env):
-    """Count streamed compressed bytes; retain only stderr and timing metadata."""
     destination.mkdir(parents=True, exist_ok=False)
     argv = archive_command(roots, destination / "files.txt")
     record = dict(command=argv, roots=list(map(str, roots)), started_ns=time.time_ns(),
@@ -448,7 +429,7 @@ def measure_archive(roots, destination, *, workspace, env):
 
 
 def run(args):
-    import cache_snapshot  # The parent's audit helper, deliberately not duplicated here.
+    import cache_snapshot
 
     workspace = Path.cwd().resolve()
     runner_temp = Path(os.environ["RUNNER_TEMP"]).resolve()
@@ -498,7 +479,6 @@ def run(args):
             for profile in args.profiles:
                 for edited in (False, True):
                     scenario = "edit" if edited else "unchanged"
-                    # Apply once per pair: the two arms see identical source bytes and mtime.
                     source.apply(edited)
                     pair = dict(profile=profile, scenario=scenario, arms={})
                     result["pairs"].append(pair)
@@ -522,7 +502,6 @@ def run(args):
     except BaseException as error:
         result["errors"].append("".join(traceback.format_exception(error)))
     finally:
-        # Attempt every cleanup, retaining both primary and cleanup failures.
         for cleanup in (lambda: checkpoint.restore() if checkpoint is not None else None,
                         lambda: stage(restat_command, output / "final-restat", workspace=workspace, env=env)
                         if checkpoint is not None else None):

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Disposable Rui #263 topology measurement; not a production qualification gate."""
 import hashlib
 import http.server
 import json

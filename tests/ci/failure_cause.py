@@ -24,12 +24,10 @@ from report_issue import annotations, gh, job_log
 
 AGGREGATES = frozenset({"linux", "macos", "admission"})
 PROMOTE = "Promote"
-# Promote runs on a dispatch and on its schedule; both are promotions.
 PROMOTE_EVENTS = frozenset({"workflow_dispatch", "schedule"})
 # The qualification tier's verdict fails whenever a tier did. GitHub names a
 # called workflow's jobs after each caller job ("qualify / selected / linux").
 PROMOTE_AGGREGATES = frozenset({"qualified"})
-# The rui-mac job-started hook rejects the bot that triggers an automatic rerun.
 SELF_HOSTED_LABEL = "rui-mac"
 PINNED = f"; it was routed to {SELF_HOSTED_LABEL}, whose job-started hook rejects an automatic rerun"
 def causes(jobs, annotations_of, log_of, finished=True):
@@ -51,11 +49,6 @@ def promotion(run):
 
 
 def retry_refusal(run, found, current):
-    """Say why a completed run must not rerun, or None to rerun its failed jobs.
-
-    `current` is what the run must still be: the open PR's head SHA for a PR
-    run, the newest Promote run's ID for a promotion, or None when neither exists.
-    """
     if run["conclusion"] != "failure":
         return f"the run concluded {run['conclusion']}"
     if run["event"] != "pull_request" and not promotion(run):
@@ -106,7 +99,6 @@ def explain(repository, run_id, attempt, event, workflow):
 
 def current(repository, run):
     if promotion(run):
-        # Runs list newest first, so the first is the latest dispatch.
         runs = json.loads(gh("api", f"repos/{repository}/actions/workflows/{run['workflow_id']}/runs?per_page=1"))
         return runs["workflow_runs"][0]["id"] if runs["workflow_runs"] else None
     pulls = run.get("pull_requests") or ()

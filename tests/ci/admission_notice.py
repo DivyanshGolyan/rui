@@ -1,11 +1,4 @@
 #!/usr/bin/env python3
-"""Tell a PR why its admission failed, and rerun a failed admission after a PR body edit.
-
-comment: after a Selected checks run on a pull request fails, post the admission job's errors
-on the PR once per run attempt, so the author sees the reason without opening the run.
-rerun: after an edit changes a PR's body, rerun the head's newest run when only plan and admission
-failed. Both read the live body (pr_shape.py), so a body fix needs no push.
-"""
 import os
 import subprocess
 import sys
@@ -27,7 +20,6 @@ def reasons(annotations):
     for item in annotations:
         message = (item.get("message") or "").strip()
         if item.get("annotation_level") == "failure" and message and not message.startswith(NOISE):
-            # Annotations come from the PR's own code; keep them from mentioning anyone.
             message = message.replace("@", "@\u200b")[:500]
             if message not in found:
                 found.append(message)
@@ -77,7 +69,6 @@ def rerun(api, repo, head_sha):
         return None
     failed = {job["name"] for job in api("GET", f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
               if job["conclusion"] == "failure"}
-    # Only plan's PR shape and admission read the body; a failed build or test needs a push, not this rerun.
     if "admission" not in failed or not failed <= BODY_JOBS:
         return None
     api("POST", f"repos/{repo}/actions/runs/{run['id']}/rerun-failed-jobs")

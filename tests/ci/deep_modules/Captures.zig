@@ -1,9 +1,3 @@
-//! The binding sites of one function body (deep-modules U8): the variable
-//! declarations and the captures of `if`, `while`, `for` and `switch`, in source
-//! order. The nodes are the function's own (Bodies.zig), so a nested function's
-//! names are left out.
-//! Infer.zig gives each site its type; `variantType` reads a union's payload.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
@@ -12,13 +6,8 @@ const Sources = @import("Sources.zig");
 const Types = @import("Types.zig");
 const ItemId = Items.ItemId;
 
-/// `error_capture` is any name bound to an error or to nothing typed: `else |e|` and `catch |e|`.
 pub const Role = enum { var_decl, optional_capture, error_capture, for_captures, switch_capture };
 
-/// `order` is the token that sorts the site: the `const`/`var` of a declaration,
-/// or the first token after the `|` of a capture. `node` is the declaration, the
-/// loop, or the switch prong. `subject` is the expression the captures are read
-/// from: the condition of `if`/`while`, or the switched value.
 pub const Site = struct {
     order: Ast.TokenIndex,
     node: Ast.Node.Index,
@@ -30,7 +19,6 @@ fn before(_: void, a: Site, b: Site) bool {
     return a.order < b.order;
 }
 
-/// The sites among `nodes`, the function's own nodes from Bodies, in source order.
 pub fn collect(arena: Allocator, ast: *const Ast, nodes: []const Ast.Node.Index) Allocator.Error![]const Site {
     var sites: std.ArrayList(Site) = .empty;
     for (nodes) |node| {
@@ -54,7 +42,6 @@ pub fn collect(arena: Allocator, ast: *const Ast, nodes: []const Ast.Node.Index)
                 try sites.append(arena, .{ .order = info.payload_token, .node = node, .subject = null, .role = .for_captures });
             },
             .@"catch" => {
-                // `catch |e|`: the error is unknown, but the name is still a local.
                 const bar = ast.nodeMainToken(node) + 1;
                 if (ast.tokenTag(bar) == .pipe) try sites.append(arena, .{ .order = bar + 1, .node = node, .subject = null, .role = .error_capture });
             },
@@ -72,8 +59,6 @@ pub fn collect(arena: Allocator, ast: *const Ast, nodes: []const Ast.Node.Index)
     return sites.toOwnedSlice(arena);
 }
 
-/// The payload type of the variant `tag` of the union container `owner`, or unknown
-/// when `owner` is not a union or the variant has no payload.
 pub fn variantType(items: *const Items.Items, sources: *const Sources, owner: ItemId, tag: []const u8) Types.TypeRef {
     const container = items.get(owner);
     const node = container.type_expr orelse return Types.unknown;

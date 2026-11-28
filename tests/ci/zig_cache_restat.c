@@ -75,8 +75,6 @@ static int hash_file(const char *path, struct stat *st, uint8_t out[16]) {
     return 0;
 }
 
-// Each record is size, inode, mtime, digest and flags, then a NUL-terminated
-// path; records are packed with no padding.
 enum { HEADER = 41 };
 
 static const char *bases[8];
@@ -99,7 +97,6 @@ static void restat_manifest(const char *path) {
         size_t name_len = strnlen(name, size - off - HEADER);
         if (name_len == 0 || off + HEADER + name_len >= size) break;
         size_t end = off + HEADER + name_len;
-        // Directories and metadata-only inputs record no content digest.
         if (!(flags & 3)) {
             int done = 0;
             for (int i = 0; i < base_count && !done; i++) {

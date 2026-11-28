@@ -18,15 +18,15 @@ import host_process
 import settings_fixture
 import os_semantics
 
-RUNS = 7                          # publish-only scenarios, each run one fresh Host
-RAMP_RUNS = 5                     # gated ramp; each run is one fresh Host
-RAMP_FROM, RAMP_TO = 100, 1_000   # 10 -> 100 is one-time warm-up (glibc arena, statements); the slope starts at 100
+RUNS = 7
+RAMP_RUNS = 5
+RAMP_FROM, RAMP_TO = 100, 1_000
 SLOPE_AGENTS = RAMP_TO - RAMP_FROM
-PER_AGENT_BUDGET = 4_096          # bytes of Private_Dirty per agent waiting on the model; a product number, not a ratchet
-MIN_RAMP_RUNS = 3                 # fewer completed runs is "not measured", never a pass
-PUBLISH_AGENTS = 100              # activeCapacity the publish-only rows have always run at, so they stay comparable
+PER_AGENT_BUDGET = 4_096
+MIN_RAMP_RUNS = 3
+PUBLISH_AGENTS = 100
 STEADY_READS = 3
-FIXTURE_DESCRIPTORS = RAMP_TO + 64          # this process's own sockets: one per held RAMP_TO stream, plus the listener and margin
+FIXTURE_DESCRIPTORS = RAMP_TO + 64
 COMPARABLE = ("Numbers are comparable only release to release on the same runner type; "
               "another machine, kernel or glibc reads other values.")
 
@@ -38,39 +38,32 @@ class Scenario(NamedTuple):
 
 
 class Ramp(NamedTuple):
-    """One Host's steady Private_Dirty (KiB, from smaps_rollup) at RAMP_FROM and then RAMP_TO waiting agents."""
     at_from: int
     at_to: int
 
     @property
     def delta(self) -> int:
-        """KiB that the agents past RAMP_FROM added. Fixed costs and a bimodal second-arena step
-        cancel inside one process instead of landing in one reading."""
         return self.at_to - self.at_from
 
 
 class Verdict(NamedTuple):
-    per_agent: int | None   # median bytes per agent, floored; None when not measured
+    per_agent: int | None
     within: bool
-    line: str               # the gate sentence: the pass note, or on failure the gate message
+    line: str
 
 
 class Readings(NamedTuple):
-    rows: dict              # publish-only scenario name -> KiB per run, or why it was not measured
-    ramps: list | str       # gated ramp runs, or why the ramp did not run
+    rows: dict
+    ramps: list | str
 
 
 def verdict(ramps, budget=PER_AGENT_BUDGET):
-    """Pure. A str is the reason the ramp did not run. Fewer than MIN_RAMP_RUNS ramps is not measured
-    and not within. Otherwise the median per-run delta, in integers, is compared with the budget,
-    inclusive: median KiB * 1024 <= SLOPE_AGENTS * budget bytes."""
     if isinstance(ramps, str):
         return Verdict(None, False, f"Host memory gate failed: per-agent cost not measured: {ramps}")
     if len(ramps) < MIN_RAMP_RUNS:
         return Verdict(None, False, "Host memory gate failed: per-agent cost not measured: "
                                     f"{len(ramps)} of {RAMP_RUNS} ramp runs completed, "
                                     f"fewer than the {MIN_RAMP_RUNS} needed")
-    # The upper middle of an even count, so a half-KiB median never rounds toward passing.
     median = statistics.median_high([ramp.delta for ramp in ramps])
     per_agent = median * 1024 // SLOPE_AGENTS
     if median * 1024 <= SLOPE_AGENTS * budget:
@@ -80,7 +73,7 @@ def verdict(ramps, budget=PER_AGENT_BUDGET):
                                      f"{per_agent:,} bytes (median of {len(ramps)}), past the {budget:,}-byte budget.")
 
 
-SCENARIOS = (                             # publish-only rows; failures become "not measured" rows
+SCENARIOS = (
     Scenario("Empty Host", "Private_Dirty", lambda binary, root, store: empty(binary, root, store)),
     Scenario("Model listing held at start", "Anonymous", lambda binary, root, store: model_listing(binary, root, store)),
     Scenario("MCP tool listing held at start", "Anonymous", lambda binary, root, store: mcp_listing(binary, root, store)),
@@ -111,7 +104,6 @@ def h2_endpoint(root, requests=0):
     tls.set_alpn_protocols(["h2"])
     endpoint = h2_fixture.Endpoint(tls, requests + 1, sse=True)
     if requests:
-        # The server advertises MAX_CONCURRENT_STREAMS=100 unless told otherwise, so hold one stream per request.
         endpoint.max_streams = requests + 1
     threading.Thread(target=endpoint.serve_forever, daemon=True).start()
     return endpoint
@@ -167,9 +159,6 @@ def held_exactly(endpoint, count):
 
 @contextlib.contextmanager
 def ramp(binary, root, store) -> Iterator[Ramp]:
-    """One Host with execution.activeCapacity=RAMP_TO and an h2 endpoint holding RAMP_TO streams.
-    Admit RAMP_FROM agents, wait until exactly RAMP_FROM streams are held, read steady(Private_Dirty);
-    admit the rest, wait for exactly RAMP_TO streams, read again."""
     import h2_fixture
     endpoint = h2_endpoint(root, RAMP_TO)
     with served(endpoint, codex_args(binary, root, store, endpoint, RAMP_TO),
@@ -228,8 +217,6 @@ def mcp_listing(binary, root, store):
 
 
 def raise_descriptor_limit(getrlimit=resource.getrlimit, setrlimit=resource.setrlimit):
-    """Raise the soft descriptor limit to the hard limit, so the Host inherits it, and return the soft limit now in force.
-    Whether the Host has enough is the Host's to say: it refuses to start with its own reason, which a ramp run reports."""
     soft, hard = getrlimit(resource.RLIMIT_NOFILE)
     if soft != hard:
         try:
@@ -241,15 +228,12 @@ def raise_descriptor_limit(getrlimit=resource.getrlimit, setrlimit=resource.setr
 
 
 def fixture_shortfall(soft, needed=FIXTURE_DESCRIPTORS):
-    """Only this process's own headroom is checked here. None when the soft limit covers it."""
     if soft != resource.RLIM_INFINITY and soft < needed:
         return f"the fixture's descriptor limit is {soft:,}, below the {needed:,} its {RAMP_TO:,} held streams need"
     return None
 
 
 def completed_ramp(open_ramp, binary, root, store) -> Ramp:
-    """The reading is returned only after ramp() has exited cleanly, so a failure at teardown raises
-    and the run is never counted."""
     with open_ramp(binary, root, store) as measured:
         pass
     return measured

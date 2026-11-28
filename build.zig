@@ -23,10 +23,6 @@ pub fn build(b: *std.Build) void {
         @panic("The fast PR artifact is qualified only for x86_64 Linux");
     if (ci_mode and (!target.query.eql(ci_query) or optimize != .debug))
         @panic("CI artifacts require the native platform, baseline CPU and default optimization");
-    // Host tools (generators, translate-c) run on the build host. CI builds them for the same baseline CPU as
-    // the products so their cache snapshots are reusable across runners; local builds keep the host's native
-    // CPU. The check above makes CI's target the native platform with the baseline CPU. Dependencies share
-    // graph.host, so this must come before any b.dependency call.
     if (ci_mode) b.graph.host = target;
     const ci_cpu = std.json.Stringify.valueAlloc(b.allocator, .{
         .policy = "baseline",
@@ -126,7 +122,6 @@ pub fn build(b: *std.Build) void {
 
     const production_safe = product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport);
     const release_safe_compile = if (pr_ci) product.addIntegrationRui(b, target, "rui-pr-check", pinned_transport, pr_ci, product.buildIdentity(b)) else production_safe;
-    // Promotion tests the release archive's own executable instead of compiling a second ReleaseSafe rui.
     const rui_under_test = b.option([]const u8, "rui-under-test", "Run ReleaseSafe integrations against this prebuilt rui instead of compiling one");
     const release_safe: std.Build.LazyPath = if (rui_under_test) |path| .{ .cwd_relative = path } else ci.path(release_safe_compile);
     const debug = product.addRui(b, target, .Debug, "rui-debug-check", pinned_transport);
@@ -376,7 +371,6 @@ pub fn build(b: *std.Build) void {
         .version = b.fmt("0.{d}.10000", .{product.schemaVersion(b)}),
         .revision = product.buildIdentity(b).revision,
     });
-    // Keep PR archive work representative of stripped Linux release payloads.
     if (pr_ci) upgrade_release.root_module.strip = true;
     const upgrade_fixture_step = b.step("upgrade-fixture", "Build the same-source native actor with synthetic release identity for upgrade evidence");
     upgrade_fixture_step.dependOn(&b.addInstallArtifact(upgrade_release, .{}).step);
@@ -495,7 +489,6 @@ pub fn build(b: *std.Build) void {
     fast_integrations.step.dependOn(&units.signal_stack_probe.step);
     fast_integrations.step.dependOn(&units.run_os_tests.step);
     check_step.dependOn(&fast_integrations.step);
-    // Not a dependency of `check`: Promote measures the release archive once, in its own job.
     const host_memory_step = b.step(
         "host-memory",
         "Fail when an agent waiting on the model costs the Host more than its per-agent memory budget (Linux only; -Drui-under-test=<rui> measures that executable)",

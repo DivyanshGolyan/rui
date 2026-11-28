@@ -1,4 +1,3 @@
-"""Host launch fixtures preserve exact provider selection after flag removal."""
 from pathlib import Path
 import sys
 import tempfile
@@ -17,7 +16,6 @@ class HostFixtureSettingsTest(unittest.TestCase):
     def test_a_fixture_host_serves_no_provider_and_reads_no_live_catalog_unless_chosen(self):
         none, catalog = ["--set", "providers={}"], ["--set", "models.catalogUrl=" + host_process.UNREACHABLE_CATALOG]
         cases = (
-            # (options, saved host.json or None, added arguments)
             ([], None, none + catalog),
             (["--settings", "document.json"], None, []),
             (["--settings", "-"], '{"providers":{}}', []),

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Choose the Mac runner; unavailable or untrusted inputs always use hosted CI."""
 
 import json
 import os
@@ -9,7 +8,6 @@ from pathlib import Path
 ALLOWLIST = ("DivyanshGolyan",)
 HOSTED = "macos-15"
 SELF_HOSTED = ["self-hosted", "macOS", "ARM64", "rui-mac"]
-# The dedicated macOS account the runner service uses (tests/ci/mac-runner/install.sh).
 RUNNER_USER = "ruici"
 
 
@@ -22,7 +20,6 @@ def _enabled(value):
 
 
 def admission(event_name, event, actor, triggering_actor, repository, allowlist=ALLOWLIST):
-    """Apply the shared trusted-run policy to routing and the protected Mac hook."""
     if actor not in allowlist or triggering_actor not in allowlist:
         return False, "Both actors must be allowlisted to use the personal Mac."
     if event_name == "pull_request":
@@ -38,21 +35,15 @@ def admission(event_name, event, actor, triggering_actor, repository, allowlist=
 
 
 def readable(runners):
-    """Whether a runner status snapshot can say if rui-mac is online: a list of rows, each with a status and labels."""
     return isinstance(runners, list) and all(
         isinstance(row, dict) and isinstance(row.get("status"), str) and isinstance(row.get("labels"), list)
         for row in runners)
 
 
 def decide(event_name, event, actor, triggering_actor, repository, inputs, switch, runners, queue=None):
-    """Return runs-on, one sentence explaining the scheduling snapshot, and whether rui-mac is offline.
-
-    The offline flag is true only for an admitted run whose runner status is readable and has no online rui-mac runner.
-    """
     if switch == "off":
         return HOSTED, "Hosted macOS is selected because RUI_MAC_RUNNER is off.", False
     inputs = _object(inputs)
-    # Promotion routes like any trusted dispatch; compile-only main builds publish hosted caches.
     if _enabled(inputs.get("compile_only")):
         return HOSTED, "Hosted macOS is required for compile-only runs.", False
     admitted, reason = admission(event_name, event, actor, triggering_actor, repository)
@@ -83,14 +74,12 @@ def decide(event_name, event, actor, triggering_actor, repository, inputs, switc
 
 
 def registration_record(name, runner_id=None):
-    """Name one installation before config, then bind its confirmed remote ID."""
     record = {"version": 1, "repository": "DivyanshGolyan/rui", "name": name, "id": runner_id}
     registration_identity(record)
     return record
 
 
 def registration_identity(record):
-    """Validate the protected identity shared by setup, repair and removal."""
     if (not isinstance(record, dict) or type(record.get("version")) is not int or record.get("version") != 1
             or record.get("repository") != "DivyanshGolyan/rui" or "id" not in record):
         raise ValueError("Missing or invalid installed runner identity")
@@ -103,7 +92,6 @@ def registration_identity(record):
 
 
 def registration_candidate(registration, runners, local_id=None):
-    """Match the installed identity without discarding evidence of a renamed runner."""
     name, runner_id = registration_identity(registration)
     if not isinstance(runners, list) or any(
             not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] <= 0
@@ -120,7 +108,6 @@ def registration_candidate(registration, runners, local_id=None):
 
 
 def removal_action(registration, runners, local, credentials):
-    """Require registration-scoped proof before discarding local recovery state."""
     try:
         name, runner_id = registration_identity(registration)
     except ValueError:
@@ -168,11 +155,9 @@ def main():
             os.environ.get("RUI_MAC_RUNNER"), runners, queue,
         )
     except (OSError, ValueError, KeyError, TypeError):
-        # Status fetch/JSON failures and malformed events must never block CI.
         pass
     output = f"runs_on={json.dumps(runs_on)}\nself_hosted={str(isinstance(runs_on, list)).lower()}\n"
     print(output, end="")
-    # The step summary is easy to miss; keep the reason in the job log too.
     print(f"reason: {reason}")
     # Unlike the job log and step summary, an annotation shows on the workflow run's summary page.
     if offline:

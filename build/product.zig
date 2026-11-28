@@ -11,9 +11,6 @@ pub fn configurePauses(b: *std.Build, compile: *std.Build.Step.Compile, enabled:
     compile.root_module.addOptions("build_options", options);
 }
 
-/// The files the comptime statement checks and schema rendering read: rsql.zig, schema.zig and their
-/// direct imports. Their contents fingerprint the generated table (src/store/rsql_table.zig): an edit
-/// to any of them makes every statement and schema value miss until tests/ci/rsql_table.py regenerates it.
 pub const rsql_table_inputs = [_][]const u8{
     "src/store/rsql.zig",       "src/store/schema.zig",                 "src/provider_name.zig", "src/change_ring.zig",
     "src/session_settings.zig", "src/store_path.zig",                   "src/store_id.zig",      "src/tool_name.zig",
@@ -22,8 +19,6 @@ pub const rsql_table_inputs = [_][]const u8{
     "src/outcome_code.zig",
 };
 
-/// The Store format number declared in src/store/schema.zig, read as text: importing schema.zig
-/// into the build script would compile its whole comptime schema there.
 pub fn schemaVersion(b: *std.Build) u32 {
     const source = b.root.root_dir.handle.readFileAlloc(b.graph.io, b.pathJoin(&.{ b.root.sub_path, "src/store/schema.zig" }), b.allocator, .limited(64 * 1024 * 1024)) catch
         std.debug.panic("cannot read src/store/schema.zig", .{});
@@ -59,7 +54,6 @@ fn rsqlTable(b: *std.Build) RsqlTable {
     return rsql_table.?;
 }
 
-/// Whether this is a collect build (-Drsql-collect=true), which exports every Store statement.
 pub fn rsqlCollect(b: *std.Build) bool {
     return rsqlTable(b).collect;
 }
@@ -96,7 +90,6 @@ pub fn addPauseRui(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
     return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true);
 }
 
-/// Integration products share the qualified PR backend; production builds keep Zig's default.
 pub fn addIntegrationRui(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
@@ -108,7 +101,6 @@ pub fn addIntegrationRui(
     return withPrBackend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false), pr_ci);
 }
 
-/// The pause-enabled integration product, on the same PR backend as the other integration products.
 pub fn addPauseIntegrationRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, pinned_transport: ?PinnedTransport, pr_ci: bool) *std.Build.Step.Compile {
     return withPrBackend(addPauseRui(b, target, .ReleaseSafe, name, pinned_transport), pr_ci);
 }
@@ -236,8 +228,6 @@ pub fn addTestPoll(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/testing/poll.zig") });
 }
 
-/// The environment variables the transport reads (`src/tls_client/environment.zig`). A compile that
-/// links the transport shares tls_client's instance, since a file belongs to a single module.
 pub fn addTransportEnvironment(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/tls_client/environment.zig") });
 }
@@ -246,13 +236,10 @@ pub fn addUrl(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/url.zig") });
 }
 
-/// The platform owner (`src/os/os.zig`). A file belongs to a single module,
-/// so every module of one compile shares one instance.
 pub fn addOs(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/os/os.zig") });
 }
 
-/// `module`'s "os" import, added on first use.
 pub fn useOs(b: *std.Build, module: *std.Build.Module) *std.Build.Module {
     if (module.import_table.get("os")) |os| return os;
     const os = addOs(b);
@@ -260,7 +247,6 @@ pub fn useOs(b: *std.Build, module: *std.Build.Module) *std.Build.Module {
     return os;
 }
 
-/// The platform owner as the root of its own test binary.
 pub fn addOsRoot(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
     const module = addOs(b);
     module.resolved_target = target;

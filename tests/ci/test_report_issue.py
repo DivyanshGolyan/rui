@@ -395,7 +395,6 @@ class EscapeClassTest(unittest.TestCase):
         failed, cancelled = 'failure', 'cancelled'
         selected = 'Run selected targets'
         rows = [
-            # job name, job conclusion, steps (name, conclusion), cause, expected class
             (MYSQL_BUNDLE, 'failure', [(selected, failed)], Cause('signature', zig_binary='test-full'), 'unknown'),
             (MYSQL_BUNDLE, 'failure', [(selected, failed)], Cause('signature', ['tests/integration/mysql_wire_integration.py']),
              'own-files:mysql-wire-integration'),
@@ -467,7 +466,6 @@ class ReportTest(unittest.TestCase):
             self.run_main(fake)
             return fake
 
-        # Two new causes of one class in one run: each sees only the issues from before the run's jobs.
         same_run = run_against(jobs=[dict(id=1, name='macos / full-execution', conclusion='failure'),
                                      dict(id=2, name='macos / full-callers', conclusion='failure')])
         self.assertEqual(len(same_run.made('create')), 2)
@@ -497,7 +495,6 @@ class ReportTest(unittest.TestCase):
         [comment] = recurrence.made('comment')
         self.assertEqual(comment[2], '5')
         self.assertNotIn('Second', comment[comment.index('--body') + 1])
-        # A recurrence renders its body's class from the issue's own label, so a hand-relabel sticks.
         [edit] = recurrence.made('edit')
         self.assertIn('Escape class: macos: the ready PR tier runs no macOS job', edit[edit.index('--body') + 1])
 
@@ -525,7 +522,6 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn('--add-label', edit)
 
     def test_a_refused_gh_call_skips_only_its_own_cause_and_fails_after_filing_the_rest(self):
-        # Run 77: a comment on a just-created issue failed and the filer stopped there.
         class Refusing(FakeGitHub):
             def __call__(self, *args):
                 if args[:2] == ('issue', 'create') and not self.made('create'):
@@ -683,7 +679,6 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn('repos/o/r/actions/jobs/2/logs', [call[-1] for call in fake.calls])
         steps = re.findall(r'^      - name: (Require every selected .+)$', Path('.github/workflows/check.yml').read_text(),
                            re.M)
-        # The Linux part check runs in linux (off pull requests) and in admission (on them), plus the Mac check.
         self.assertEqual(len(steps), 3)
         promotion = {name: re.findall(r'^      - name: (Require every selected .+)$',
                                       Path(f'.github/workflows/{name}').read_text(), re.M)

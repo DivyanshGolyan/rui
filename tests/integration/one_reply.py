@@ -24,8 +24,6 @@ def one_reply(path, response, *, timeout=10):
     sockets = []
     worker = None
     errors = []
-    # The mock claims D the way a Host does: it holds an exclusive flock on
-    # D itself while it serves, so no census proves D dead under it.
     with claimed_endpoint(path, deadline):
         try:
             listener = os_semantics.unix_stream()

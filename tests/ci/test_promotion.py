@@ -65,7 +65,6 @@ class BatchRepository:
         return self.steps(*(f"{name}=grep -qx good {name}" for name in self.FILES))
 
     def bisect(self):
-        """The manual bisect of the failed steps this job recorded, across the batch."""
         logs = self.root / "logs"
         code = ("import sys; from pathlib import Path; import promotion, steps; "
                 "promotion.run_bisect(sys.argv[1], sys.argv[2], steps.failures(steps.record_path()), Path(sys.argv[3]))")
@@ -196,10 +195,8 @@ class ManualBisectTest(unittest.TestCase):
         self.assertEqual(found["culprit"], "c3")
 
     def test_the_cap_verdict_is_true_at_every_check_point(self):
-        # 22 commits c0..c21; each replay takes 10 seconds on the injected clock.
         commits = [f"c{i}" for i in range(22)]
         cases = [
-            # (name, passes, deadline, replayed, verdict fields, describe text)
             ("before HEAD", lambda sha: False, 0, [],
              dict(batch_passed=False), "the 90-minute cap left this step unreplayed; read its log"),
             ("in the loop with no batch commit passed", lambda sha: False, 15, ["c21", "c10"],
@@ -297,7 +294,6 @@ class ManualBisectTest(unittest.TestCase):
 
 
 def entry(sha, subject, **paths):
-    """A batch commit for rank(): `paths` maps each changed path to its {target: tier} reach."""
     return dict(sha=sha, subject=subject, paths=paths)
 
 
@@ -351,7 +347,6 @@ class SuspectRankingTest(unittest.TestCase):
 
 
 def logged_entry(sha, subject, tokens, reach=None):
-    """A batch commit whose changed file names `tokens`, reaching the selector's targets as `reach` says."""
     return dict(sha=sha, subject=subject, paths={"changed.zig": reach or {}},
                 tokens={"changed.zig": set(tokens)})
 
@@ -504,7 +499,6 @@ class RecordedExcerptTest(unittest.TestCase):
         self.assertEqual(entry_["excerpt"][0], "line 11")
 
     def test_the_record_leads_with_the_failing_tests_named_above_the_tail(self):
-        # Run 77's full-execution log: the failed Store tests, then 200 lines of build tree and other output.
         failing = ["error: 'store.history.test.a Store built at every format' failed (MysqlRefusedMigration)",
                    "failed command: .zig-cache/o/ci-compiled/unit-store-tests"]
         output = "\n".join(["passing line"] * 5 + failing * 2 + ["build tree line"] * 200)
@@ -525,7 +519,6 @@ class RecordedExcerptTest(unittest.TestCase):
 
 class BisectTargetTest(unittest.TestCase):
     def test_host_memory_bisects_as_its_own_target(self):
-        """CI-94: a manual bisect of the memory step replays host-memory alone, through the function and the subcommand."""
         self.assertEqual(promotion.bisect_targets("host-memory"), ["host-memory"])
         result = subprocess.run([sys.executable, "-B", str(PROMOTION), "bisect-targets", "--step", "host-memory"],
                                 capture_output=True, text=True, cwd=select_tests.ROOT)

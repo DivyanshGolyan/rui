@@ -350,7 +350,6 @@ class ShotsTest(unittest.TestCase):
                         raise SystemExit(1)
                 def process(command, **_kwargs):
                     if command[-1] != '--check':
-                        # Rendering can fail after producing a usable capture.
                         (Path(command[-1]).parent / 'screen@80x24.png').write_bytes(b'png')
                         return types.SimpleNamespace(returncode=1, stderr='render failed')
                     return types.SimpleNamespace(returncode=0, stderr='')
@@ -419,7 +418,6 @@ class ShotsTest(unittest.TestCase):
                     calls.append(('settle', self.settles))
                     selected = self.frame
                     if self.settles > 1:
-                        # Model a new commit immediately after the lock is released.
                         self.frame = types.SimpleNamespace(columns=selected.columns, lines=selected.lines,
                                                            marker='later commit')
                     return selected

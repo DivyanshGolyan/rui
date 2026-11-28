@@ -1,8 +1,3 @@
-//! The report that module-cycle and tangle share (deep-modules U12 and U13, deslop's
-//! `circle_report`, `shortest_circle` and `grouped`). A tie is the references by which one
-//! member of a circle knows another. A circle is reported from its cheapest tie: a note per
-//! tie, and a picture of the shortest circle through the cheapest one.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Diagnostic = @import("Diagnostic.zig");
@@ -15,20 +10,14 @@ const Location = Diagnostic.Location;
 const ItemId = Items.ItemId;
 const held_in_mind = Diagnostic.held_in_mind;
 
-/// The references by which one member of a circle knows another.
 pub const Tie = struct {
-    /// The items the references name.
     items: std.AutoArrayHashMapUnmanaged(ItemId, void) = .empty,
-    /// The items whose code holds them.
     holders: std.AutoArrayHashMapUnmanaged(ItemId, void) = .empty,
-    /// The earliest site of any reference.
     first: ?Location = null,
-    /// By each module the references are written in: its earliest site there.
     written: std.ArrayList(Written) = .empty,
 
     pub const Written = struct { module: Sources.NodeId, site: Location };
 
-    /// Adds a reference to `item`, held by `holder`, written at `site` in `module`.
     pub fn add(self: *Tie, arena: Allocator, item: ItemId, holder: ItemId, at: Location, module: Sources.NodeId) Allocator.Error!void {
         try self.items.put(arena, item, {});
         try self.holders.put(arena, holder, {});
@@ -41,29 +30,23 @@ pub const Tie = struct {
         try self.written.append(arena, .{ .module = module, .site = at });
     }
 
-    /// How many items the tie ties by: what cutting it takes.
     pub fn cost(self: *const Tie) usize {
         return self.items.count();
     }
 
-    /// The earliest site of the tie. A tie has at least one reference.
     pub fn site(self: *const Tie) Location {
         return self.first.?;
     }
 };
 
-/// One tie of a circle, by the names of the two members it ties.
 pub const Named = struct { user: []const u8, used: []const u8, tie: *const Tie };
 
-/// A tie by the names of its two members, for `shortestCircle`.
 pub const Report = struct {
     location: ?Location,
     notes: []const []const u8,
     picture: Diagnostic.Picture,
 };
 
-/// The report of a circle of `members` `noun`s, given its ties. The ties are sorted in
-/// place: the cheapest first. `verb` is what a note says a member does with the next.
 pub fn report(arena: Allocator, items: *const Items.Items, verb: []const u8, noun: []const u8, members: usize, ties: []Named) Allocator.Error!Report {
     std.debug.assert(ties.len > 0);
     std.mem.sort(Named, ties, {}, lessNamed);
@@ -102,8 +85,6 @@ fn lessNamed(_: void, a: Named, b: Named) bool {
     return std.mem.order(u8, a.used, b.used) == .lt;
 }
 
-/// `src/kinds.zig:2:1: `kinds` uses `socket` by 1 item: LIMIT`, and the first site in each
-/// other module the tie is written in.
 fn note(arena: Allocator, items: *const Items.Items, verb: []const u8, named: Named) Allocator.Error![]const u8 {
     const tie = named.tie;
     const at = tie.site();
@@ -130,8 +111,6 @@ fn note(arena: Allocator, items: *const Items.Items, verb: []const u8, named: Na
     });
 }
 
-/// The step of a circle from `member`, whose code the tie is in: what it uses of the next,
-/// and the item whose code does, when that is one.
 fn step(arena: Allocator, items: *const Items.Items, tie: *const Tie, member: []const u8) Allocator.Error!Diagnostic.Step {
     const shown = try grouped(arena, try itemNames(arena, items, tie.items.keys()));
     const holders = try itemNames(arena, items, tie.holders.keys());
@@ -142,8 +121,6 @@ fn step(arena: Allocator, items: *const Items.Items, tie: *const Tie, member: []
     return .{ .member = member, .site = tie.site(), .uses = uses };
 }
 
-/// `Stream.{self, new, Kind.Ready}, LIMIT`: names under one head written once, as a `use`
-/// declaration writes them.
 pub fn grouped(arena: Allocator, names: []const []const u8) Allocator.Error![]const u8 {
     const Group = struct { head: []const u8, tails: std.ArrayList([]const u8) };
     var groups: std.ArrayList(Group) = .empty;
@@ -174,7 +151,6 @@ pub fn grouped(arena: Allocator, names: []const []const u8) Allocator.Error![]co
     return listed(arena, written);
 }
 
-/// `Holder.make`: an item's name, qualified by the types it is written in, without its file.
 pub fn itemName(arena: Allocator, items: *const Items.Items, id: ItemId) Allocator.Error![]const u8 {
     var parts: std.ArrayList([]const u8) = .empty;
     var current = id;
@@ -187,7 +163,6 @@ pub fn itemName(arena: Allocator, items: *const Items.Items, id: ItemId) Allocat
     return std.mem.join(arena, ".", parts.items);
 }
 
-/// The names of `ids`, in the order of their ItemIds.
 pub fn itemNames(arena: Allocator, items: *const Items.Items, ids: []const ItemId) Allocator.Error![]const []const u8 {
     const sorted = try arena.dupe(ItemId, ids);
     std.mem.sort(ItemId, sorted, {}, lessItem);
@@ -196,31 +171,26 @@ pub fn itemNames(arena: Allocator, items: *const Items.Items, ids: []const ItemI
     return names;
 }
 
-/// A module's name in a report: its path under the root, or the root's own name.
 pub fn moduleLabel(sources: *const Sources, node: Sources.NodeId) []const u8 {
     const path = sources.display(node);
     return if (path.len == 0) sources.nodes[@backingInt(node)].name else path;
 }
 
-/// The site of a reference, as an editor links it.
 pub fn siteOf(sources: *const Sources, reference: References.Reference) Location {
     const at = sources.locate(reference.file, reference.token);
     return .{ .file = sources.files[@backingInt(reference.file)].path, .line = at.line, .column = at.column };
 }
 
-/// `a, b, c, +2 more`: at most seven of `names`, as `Diagnostic.listed` writes them.
 pub fn listed(arena: Allocator, names: []const []const u8) Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     Diagnostic.listed(&out.writer, names) catch return error.OutOfMemory;
     return out.written();
 }
 
-/// `1 module`, `2 modules`.
 pub fn counted(arena: Allocator, count: usize, noun: []const u8) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "{d} {s}{s}", .{ count, noun, if (count == 1) "" else "s" });
 }
 
-/// `file:line:column`, the shape an editor links.
 pub fn clickable(arena: Allocator, at: Location) Allocator.Error![]const u8 {
     return std.fmt.allocPrint(arena, "{s}:{d}:{d}", .{ at.file, at.line, at.column });
 }

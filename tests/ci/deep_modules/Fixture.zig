@@ -1,6 +1,3 @@
-//! Test fixtures for the deep-modules units: in-memory source files loaded through the
-//! real pipeline (Sources, Items), so a test names a declaration by its file and dotted path.
-
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Items = @import("Items.zig");
@@ -16,7 +13,6 @@ pub const Loaded = struct {
         return self.sources.findFile(path).?;
     }
 
-    /// The item at `dotted` (for example `Holder.Inner`) in the file at `file_path`; the file's own item for "".
     pub fn item(self: *const Loaded, file_path: []const u8, dotted: []const u8) ItemId {
         var current = self.items.files[@backingInt(self.file(file_path))];
         if (dotted.len == 0) return current;

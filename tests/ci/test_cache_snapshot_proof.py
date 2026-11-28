@@ -1,4 +1,3 @@
-"""Pure Python filesystem/parser tests: never launch a compiler or native mock."""
 from contextlib import chdir, redirect_stdout
 import hashlib
 import io
@@ -112,7 +111,6 @@ class CheckpointTests(unittest.TestCase):
             for attempt in range(2):
                 checkpoint.quarantine_candidates(fixture.report)
                 self.assertFalse(fixture.candidate.exists())
-                # Recreated candidate digest and new output must not warm the next arm.
                 fixture.candidate.mkdir()
                 (fixture.candidate / "replacement").write_bytes(b"candidate result")
                 for root in checkpoint.roots:
@@ -165,7 +163,7 @@ class CheckpointTests(unittest.TestCase):
                 path.write_bytes(b"in-place generated header write")
                 extra = path.parent / "new-header.h"
                 extra.write_bytes(b"atomic generated header")
-            fixture.checkpoint.validate()  # These classes are backed up, not immutable.
+            fixture.checkpoint.validate()
             fixture.checkpoint.restore()
             for root in (fixture.local, fixture.global_cache):
                 path = root / "o" / ("b" * 32) / "object.o"
@@ -342,7 +340,6 @@ class ParserTests(unittest.TestCase):
         result = proof.compare(proof.parse_output(miss), proof.parse_output(WARM))
         self.assertFalse(result["parity"])
         self.assertIn("rui-release-safe-check", result["differences"][0]["node"])
-        # Equal total misses in different nodes must still fail.
         other = WARM.replace("Debug native cached", "Debug native success")
         self.assertFalse(proof.compare(proof.parse_output(miss), proof.parse_output(other))["parity"])
 
@@ -403,7 +400,6 @@ class RunOwnerTests(unittest.TestCase):
         fixture.source = workspace / "src" / "cli.zig"
         original_source = fixture.source.read_bytes()
         original_mtime = fixture.source.stat().st_mtime_ns
-        # Enough real ELF structure for the real invalidation owner's eligibility check.
         executable = fixture.candidate / "rui-release-safe-check"
         executable.write_bytes(snapshot.ELF.pack(
             b"\x7fELF\x02\x01\x01" + b"\0" * 9, 2, 62, 1, 0x400078,
@@ -514,7 +510,7 @@ class RunOwnerTests(unittest.TestCase):
             status, summary, events, builds, _ = self.run_fixture(Path(scratch))
             self.assertEqual(status, 0, summary["errors"])
             self.assertTrue(summary["parity"])
-            self.assertEqual(len(builds), 8)  # No PR priming build.
+            self.assertEqual(len(builds), 8)
             self.assertEqual([(p["profile"], p["scenario"]) for p in summary["pairs"]],
                              [("llvm", "unchanged"), ("llvm", "edit"), ("pr", "unchanged"), ("pr", "edit")])
             self.assertEqual(events, ["build-control", "invalidate", "quarantine", "build-candidate"] * 4)

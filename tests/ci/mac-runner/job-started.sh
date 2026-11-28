@@ -1,5 +1,4 @@
 #!/bin/bash
-# Installed with its allowlist in a root-owned directory below a root-owned home.
 set -euo pipefail
 # Runner-only entrypoint: a rejected manual invocation kills its calling process.
 # actions/runner v2.338.2 ScriptHandler -> DefaultStepHost -> ProcessInvoker

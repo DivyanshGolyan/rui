@@ -1,8 +1,5 @@
-# Requires every Linux part the plan selected. Shared by check.yml's `linux` job
-# (non-pull-request events) and `admission` (pull requests); both pass the same env.
 set -e
 test "$PLAN_RESULT" = success
-# A compile-only build runs neither policy nor suites.
 case "$COMPILE_ONLY" in
   true) RAN=skipped ;;
   false) RAN=success ;;
@@ -26,7 +23,6 @@ case "$DRAFT_RUN:${CHANGE_KIND-normal}" in
 esac
 case "$PR_JOB" in
   true)
-    # The single PR job holds policy, compile and suites; nothing else runs.
     test "$COMPILE_ONLY" = false
     test "$PR_RESULT" = success
     test "$SPLIT" = false

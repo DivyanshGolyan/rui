@@ -1,6 +1,3 @@
-//! The tests for Wrappers.zig (deep-modules U10): each wrapper form as a positive, and the
-//! near misses as negatives. Expected values are written by hand from the source below.
-
 const std = @import("std");
 const Fixture = @import("Fixture.zig");
 const Items = @import("Items.zig");

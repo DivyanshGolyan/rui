@@ -213,8 +213,6 @@ def share(path, gid):
 
 
 def seed_packages(caller_cache, target, gid):
-    """Copy the caller's fetched Zig packages that target lacks, readable by the lane's group.
-    Zig names each package by its hash, so an entry already present is the same package."""
     source = Path(caller_cache) / "p"
     if not source.is_dir():
         return 0

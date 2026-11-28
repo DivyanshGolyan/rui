@@ -114,7 +114,6 @@ class CauseTest(unittest.TestCase):
                          ["macos suites (native)", "linux_build_unit"])
 
     def test_promotion_aggregates_under_their_caller_job_are_not_causes(self):
-        # The shared tier nests under Promote's qualify job: "qualify / selected / linux".
         verdicts = [job(f"qualify / selected / {name}", step("Require every selected Linux part", "failure"))
                     for name in AGGREGATES]
         verdicts += [job(f"qualify / {name}", step("Require every selected qualification tier", "failure"))
@@ -153,7 +152,6 @@ class WiringTest(unittest.TestCase):
             self.assertIn("needs: [release_build, selected, upgrade, renderer, memory]", body)
         text = (ROOT / ".github/workflows/promote.yml").read_text()
         release = re.search(r"(?ms)^  release:\n(.*?)(?=^  [a-z_]+:|\Z)", text)[1]
-        # A rerun reruns the failed tier jobs, its verdict and Release, which waits for the rerun verdict.
         self.assertIn("needs: [batch, qualify]", release, "a rerun's Release waits for the rerun verdict")
         self.assertIn("if: ${{ !cancelled() && needs.batch.result == 'success' && needs.batch.outputs.size != '0' && "
                       "(needs.batch.outputs.reuse == 'true' || needs.qualify.result == 'success') && "
@@ -161,7 +159,6 @@ class WiringTest(unittest.TestCase):
                       "Release runs only on a reused green record or a successful tier")
 
     def test_a_red_scheduled_head_fails_as_a_check_so_no_retry_reruns_it(self):
-        # main_qualified's red HEAD: Promote's batch fails at the step after the choice, which must classify as a check.
         text = (ROOT / ".github/workflows/promote.yml").read_text()
         step = re.search(r"(?ms)^      - name: (Fail a scheduled run whose main HEAD is red)\n(.*?)(?=^      - name: |^  \w|\Z)",
                          text)
@@ -174,7 +171,6 @@ class WiringTest(unittest.TestCase):
         self.assertEqual([kind for _, kind, _ in found], ["check"])
         run = dict(id=7, name="Promote", event="schedule", conclusion="failure", run_attempt=1, head_sha="a" * 40)
         self.assertEqual(retry_refusal(run, found, 7), "checks failed: batch")
-        # qualify has no status function, so a failed batch skips it; Release needs batch's result to be success.
         qualify = re.search(r"(?ms)^  qualify:\n(.*?)(?=^  \w)", text)[1]
         self.assertIn("if: ${{ needs.batch.outputs.size != '0' && needs.batch.outputs.reuse != 'true' }}", qualify)
         self.assertNotIn("always()", qualify)
@@ -208,7 +204,6 @@ class RetryTest(unittest.TestCase):
         self.assertIsNone(retry_refusal(self.PROMOTION, unacquired, 7))
 
     def test_each_kind_of_run_retries_exactly_as_its_row_says(self):
-        # Rows: run kind, the run's head or the newest run of its workflow, and whether one rerun is allowed.
         scheduled = dict(self.PROMOTION, event="schedule")
         other_schedule = dict(self.RUN, name="Renderer contracts", event="schedule")
         table = (

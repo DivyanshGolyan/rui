@@ -5,7 +5,6 @@ import { RuiRequestError, RuiWaitTimeoutError } from "../src/errors.ts";
 import { readToolsStatus, reloadTools, type Link } from "../src/sessions.ts";
 import { WIRE_VERSION } from "../src/transport.ts";
 
-/** Advances mocked time one step at a time, letting each poll's replies settle before the next timer is due. */
 async function advance(t: { mock: { timers: { tick(ms: number): void } } }, ms: number, step = 250): Promise<void> {
 	for (let elapsed = 0; elapsed < ms; elapsed += step) {
 		await new Promise((resolve) => setImmediate(resolve));
@@ -19,7 +18,6 @@ const RESTARTED_HOST = "22".repeat(16);
 
 type Row = { server: string; state: "idle" | "listing" | "waiting"; last: "never" | "listed" | "failed"; finished: string; tools: string; left_out: string; listen: "off" | "opening" | "open" | "unsupported" };
 
-/** A Link whose tools-reload reply comes from `reloadInstance` and whose status replies come from `statusInstance`. */
 function fakeLink(asked: { server: string; generation: string }[], statuses: (Row[] | "busy")[], reloadInstance = HOST, statusInstance = HOST) {
 	const bodies: { path: string; body: unknown }[] = [];
 	let polls = 0;
@@ -51,7 +49,6 @@ test("tools_status rows carry each stream's listen state, and reloadTools reads 
 	const result = reloadTools(link);
 	await advance(t, 500);
 	assert.deepEqual(await result, [{ server: "docs", outcome: "listed", tools: 3, leftOut: 0 }]);
-	// Each row's listen state is parsed from its wire value, not passed through as text.
 	const status = await readToolsStatus(link);
 	assert.deepEqual(status?.servers.map((row) => [row.server, row.listen]), [["docs", "open"], ["notes", "unsupported"], ["wiki", "off"]]);
 });

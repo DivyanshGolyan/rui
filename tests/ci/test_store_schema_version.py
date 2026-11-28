@@ -16,7 +16,6 @@ TAG = re.compile(r"v0\.(\d+)\.\d+")
 STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 LITERALS = r'(?:"(?:,")*,?)?'
 LITERAL_STEP = re.compile(r"\{\.from=\d+,\.sqlite=&\.\{" + LITERALS + r"\},\.mysql=&\.\{" + LITERALS + r"\},?\}")
-# Format 94's MySQL step as main carries it (from 93), and as this revision repairs it.
 MAIN_94_FIELD_DDL = """SET @rui_field_ddl=(SELECT CONCAT('ALTER TABLE session_change DROP CHECK `',REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`, ADD CHECK((field=''provider'' OR field=''model'' OR field=''instructions'' OR field=''tools'' OR field=''loaded_tools'' OR field=''permission_mode'' OR field=''output_schema'' OR field=''compaction_trigger'' OR field=''output_reservation'' OR field=''reasoning_effort'' OR field=''label'' OR field=''reasoning_effort_refused'' OR field=''app_tools''))') FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_change' AND tc.CONSTRAINT_TYPE='CHECK' AND LOCATE('''provider''',cc.CHECK_CLAUSE)>0 AND LOCATE('provider_text',cc.CHECK_CLAUSE)=0)"""
 REPAIRED_94_FIELD_DDL = """SET @rui_field_ddl=(SELECT CONCAT('ALTER TABLE session_change DROP CHECK `',REPLACE(tc.CONSTRAINT_NAME,'`','``'),'`, ADD CHECK((field=''provider'' OR field=''model'' OR field=''instructions'' OR field=''tools'' OR field=''loaded_tools'' OR field=''permission_mode'' OR field=''output_schema'' OR field=''compaction_trigger'' OR field=''output_reservation'' OR field=''reasoning_effort'' OR field=''label'' OR field=''reasoning_effort_refused'' OR field=''app_tools''))') FROM information_schema.TABLE_CONSTRAINTS tc JOIN information_schema.CHECK_CONSTRAINTS cc ON cc.CONSTRAINT_SCHEMA=tc.CONSTRAINT_SCHEMA AND cc.CONSTRAINT_NAME=tc.CONSTRAINT_NAME WHERE tc.TABLE_SCHEMA=DATABASE() AND tc.TABLE_NAME='session_change' AND tc.CONSTRAINT_TYPE='CHECK' AND LOCATE('loaded_tools',cc.CHECK_CLAUSE)>0)"""
 
@@ -42,9 +41,6 @@ def edited_shipped_steps(candidate, shipped, released):
 
 
 def locked_main_steps(edited, released):
-    """The edited main steps a PR may not change: each one a release shipped (its start is below the newest
-    release's format). A step no release carries may be repaired in place without asking (owner, 2026-11-25), as
-    format 92's and 94's MySQL steps were. With no release tag to tell them apart, every main step stays locked."""
     return list(edited) if released is None else [start for start in edited if start < released]
 
 
@@ -198,8 +194,6 @@ class StoreSchemaVersionTest(unittest.TestCase):
 
 
 class MySqlMigrationOwnerTest(unittest.TestCase):
-    """touches_mysql_migration: the rule that makes a ready PR start MySQL 8.4 for the migration check."""
-
     STEPS = textwrap.dedent("""\
         pub const schema_version: u32 = 92;
         pub const migrations = [_]Migration{
@@ -228,7 +222,6 @@ class MySqlMigrationOwnerTest(unittest.TestCase):
         for name, paths, after, expected in cases:
             with self.subTest(case=name):
                 self.assertEqual(touches_mysql_migration(paths, {SCHEMA: (base, after)}), expected)
-        # The catalog states the tables the DDL spells: a code edit there starts MySQL 8.4, a comment edit does not.
         catalog = 'src/store/catalog.zig'
         column = 'pub const tables = [_]Table{\n    .{ .name = "a", .columns = &.{.{ .name = "x", .type = .int }} },\n};\n'
         retyped = column.replace('.type = .int', '.type = .flag')
@@ -238,7 +231,6 @@ class MySqlMigrationOwnerTest(unittest.TestCase):
             self.assertFalse(touches_mysql_migration([catalog], {catalog: (column, column + '// a note\n')}))
         with self.subTest(case='catalog.zig new'):
             self.assertTrue(touches_mysql_migration([catalog], {catalog: (None, column)}))
-        # Each migration input, and a glob match of a new one, is a MySQL migration change whatever schema.zig did.
         for path in ('src/store/migration_baseline.mysql.sql', 'src/store/migration_baseline.sqlite.sql',
                      'src/store/migration_baseline_rows.sql', 'src/store/migration_expected_content.mysql.sql',
                      'src/store/migration_expected_rows.sql', 'src/store/migration_window_rows.sql',
@@ -248,14 +240,12 @@ class MySqlMigrationOwnerTest(unittest.TestCase):
         for paths in (['README.md'], ['src/store/store_helpers.zig'], []):
             with self.subTest(paths=paths):
                 self.assertFalse(touches_mysql_migration(paths, {}))
-        # The live check's own sources trigger whatever schema.zig did.
         for path in ('src/store/mysql_dialect_check.zig', 'src/store/testing.zig'):
             with self.subTest(path=path):
                 self.assertTrue(touches_mysql_migration([path], {}))
                 self.assertTrue(touches_mysql_migration([path, SCHEMA], {SCHEMA: (self.STEPS, self.STEPS)}))
 
     def test_a_multiline_string_line_is_code_not_a_comment(self):
-        # A line of a Zig multiline string (\\) holds its text, so a change to a "comment" inside one still counts.
         before = self.STEPS + '\\\\// a\n'
         self.assertTrue(touches_mysql_migration([SCHEMA], {SCHEMA: (before, self.STEPS + '\\\\// b\n')}))
         self.assertFalse(touches_mysql_migration([SCHEMA], {SCHEMA: (before, before)}))

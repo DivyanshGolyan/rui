@@ -1,11 +1,6 @@
-//! Syntax-only facts about declarations (deep-modules U4): how a field's type is
-//! plain, whether an initializer is an alias, and which functions return a
-//! container. Pure over the AST; Items.zig decides what to record.
-
 const std = @import("std");
 const Ast = std.zig.Ast;
 
-/// What a field holds: a scalar, plain data (bytes, slices, arrays and optionals of those), nothing, or anything else.
 pub const Plain = enum { scalar, data, nothing, no };
 
 pub const Container = struct { members: []const Ast.Node.Index, is_struct: bool };
@@ -30,7 +25,6 @@ pub fn isBuiltinNamed(ast: *const Ast, node: Ast.Node.Index, name: []const u8) b
     };
 }
 
-/// An identifier other than a literal value, `@import(..)`, or a field chain on one of them.
 fn purePath(ast: *const Ast, node: Ast.Node.Index) bool {
     return switch (ast.nodeTag(node)) {
         .identifier => {
@@ -50,7 +44,6 @@ pub fn protoNode(ast: *const Ast, decl: Ast.Node.Index) Ast.Node.Index {
     return if (ast.nodeTag(decl) == .fn_decl) ast.nodeData(decl).node_and_node[0] else decl;
 }
 
-/// A `fn F(...) type` whose body returns a container: that container is the type.
 pub fn typeReturningContainer(ast: *const Ast, proto: Ast.full.FnProto, body: ?Ast.Node.Index) ?Ast.Node.Index {
     const return_type = proto.ast.return_type.unwrap() orelse return null;
     if (ast.nodeTag(return_type) != .identifier or !std.mem.eql(u8, ast.tokenSlice(ast.nodeMainToken(return_type)), "type")) return null;
@@ -80,7 +73,6 @@ fn scalarName(name: []const u8) Plain {
     return if (std.mem.eql(u8, name, "u0") or std.mem.eql(u8, name, "i0")) .nothing else .scalar;
 }
 
-/// Plainness of a field's type expression, from its syntax alone.
 pub fn plainOf(ast: *const Ast, node: Ast.Node.Index) Plain {
     switch (ast.nodeTag(node)) {
         .identifier => return scalarName(ast.tokenSlice(ast.nodeMainToken(node))),

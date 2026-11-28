@@ -39,8 +39,6 @@ TERMINAL_COLUMNS = max(COLUMNS, 140)
 
 
 class CurlAttempts:
-    """Inject transport failures; real curl still owns every successful HTTP transfer."""
-
     def __init__(self, c, failures):
         actual = shutil.which("curl")
         assert actual, "Upgrade integration requires curl"
@@ -142,12 +140,8 @@ class Case:
         return self.run("upgrade", "--store", self.store, *args, expect=expect)
 
     def build(self, name, version=None, *, managed=True, native=None):
-        # Cases can share HOME to exercise a whole-Host batch. Retained
-        # artifacts still belong to each Case, not to that shared installation
-        # selector. Keep one managed leaf (the production ownership shape).
         owner = hashlib.sha256(os.fsencode(self.root)).hexdigest()[:16]
         build = self.home / ".local/lib/rui" / f"{owner}-{name}" if managed else self.root / name
-        # Never reuse an installation or overwrite an executable of a live Host.
         (build / "bin").mkdir(parents=True)
         executable = build / "bin/rui"
         if version is None:
@@ -231,9 +225,6 @@ def case(root, binary, releases, name):
             releases.latest_location = None
             releases.sums_name = None
         dispose_all(value.close, reset_publication)
-        # Bound disk lifetime to the case, like process lifetime. Keep the
-        # failed case (including cleanup failures) for diagnosis, not every
-        # successfully retired installation from the preceding matrices.
         if complete:
             shutil.rmtree(value.root)
 
@@ -321,9 +312,6 @@ def discovery_cases(root, binary, releases):
 
 
 def read_until(stream, text, what, timeout=10):
-    """Read a live child's pipe until `text` arrives; return what was read.
-
-    Reads the raw descriptor, so a later communicate() continues after it."""
     deadline = time.monotonic() + timeout
     seen = b""
     while text.encode() not in seen:
@@ -339,21 +327,17 @@ def read_until(stream, text, what, timeout=10):
 
 def install_cases(root, binary, releases):
     with case(root, binary, releases, "install-pinned-no-host") as c:
-        # The release is resolved once: a later change of latest cannot
-        # change what is installed. A second run downloads nothing.
         c.old_selection()
         gate = releases.gate_archive()
         start = len(releases.requests)
         child = c.spawn_upgrade()
         wait_for(gate.entered.is_set, "pinned archive after release resolution")
-        # #1854: the installing line reaches the reader while the download is still held.
         early = read_until(child.stdout, f"Installing Rui {releases.version}...", "installing line during the download")
         releases.latest_location = releases.origin + "/releases/tag/v0.999.0"
         gate.release.set()
         output = early + c.finish_upgrade(child)
         releases.latest_location = None
         assert "Upgraded to Rui" in output and "No running Hosts." in output, output
-        # #1854: the check report, then what is happening, then the verdict.
         check_end = output.index("The running client and bundled/custom application binaries are not replaced.")
         installing = output.index(f"Installing Rui {releases.version}...")
         verdict = output.index(f"Upgraded to Rui {releases.version}. Complete build: ")
@@ -384,11 +368,6 @@ def install_cases(root, binary, releases):
 
 
 def frozen_upgrade_cases(root, binary, releases):
-    """Later admission reads B; after retirement only checked B reaches start.
-
-    The restart is `host restart --all` onto a selected real build: the same
-    coordinator and activation path Upgrade takes after publication, without
-    installing a release."""
     none = {"codex": "unserved", "openai": "unserved", "chatgpt": "unserved"}
     exact = {"openai": {"endpoint": "http://127.0.0.1:9/v1/responses", "unauthenticated": True}}
 
@@ -419,8 +398,6 @@ def frozen_upgrade_cases(root, binary, releases):
                 admitted_a = {"paused": False, "activeCapacity": 2}
                 arguments = ["--set", f"execution=@{source}"]
             save(source, admitted_a)
-            # Exercise the existing public detached starter, not foreground
-            # serve: the observed child carries consumed private-fd provenance.
             started = c.json("host", "start", "--store", c.store, *arguments)
             previous = c.status()
             old_pid = peer_pid(c.ready["socket"])
@@ -434,7 +411,6 @@ def frozen_upgrade_cases(root, binary, releases):
             if source_kind != "assignment-file":
                 admitted_b["providers"] = exact
             save(source, admitted_b)
-            # Editing a source changes next admission, never the live A Host.
             assert c.status()["instance"] == previous["instance"] and c.status()["paused"] is False
             expected_providers = none if source_kind == "assignment-file" else {**none, "openai": "endpoint"}
             c.select(c.build("frozen-restart-target"))
@@ -469,9 +445,6 @@ def frozen_upgrade_cases(root, binary, releases):
                 gate.unlink(missing_ok=True)
             output = c.finish_upgrade(restart)
             assert f"{c.store}: restarted on " in output and "1 restarted" in output, output
-            # C remains in place through full verification. Malformed/deleted
-            # C is an explicit source, not the saved DIR locator; no locator
-            # restoration or alternate verification route hides a failure.
             direct = settings_fixture.host_info(runtime / "rui.sock", str(c.store))
             current = c.status()
             for facts in (direct, current):
@@ -487,8 +460,6 @@ def frozen_upgrade_cases(root, binary, releases):
                 assert not source.exists()
             else:
                 assert json.loads(source.read_text()) == admitted_c
-                # A subsequent deliberate restart rereads C as NEW intent;
-                # neither the original A nor consumed checked B is a registry.
                 next_target = c.build("next-intent-target")
                 (next_target / "revision").write_text("frozen-next-admission-source\n")
                 c.select(next_target, source=True)
@@ -501,7 +472,6 @@ def frozen_upgrade_cases(root, binary, releases):
 
 
 def frozen_credential_refusal_case(root, binary, releases):
-    """Reference selection freezes; later credential contents still resolve."""
     with contextlib.ExitStack() as interfaces, case(root, binary, releases, "frozen-child-credential-refusal") as c:
         runtime = interfaces.enter_context(host_process.short_interface_directory())
         c.store.mkdir(mode=0o700)
@@ -510,8 +480,6 @@ def frozen_credential_refusal_case(root, binary, releases):
         key_file.write_text(test_key + "\n")
         key_file.chmod(0o600)
         saved = c.store / "host.json"
-        # HTTPS loopback satisfies normal credential endpoint admission; no
-        # unauthenticated/fixture bypass can skip resolving this selected file.
         saved.write_text(json.dumps({"interface": {"dir": str(runtime)},
                                      "execution": {"activeCapacity": 2},
                                      "providers": {"openai": {"endpoint": "https://127.0.0.1:9/v1/responses",
@@ -539,8 +507,6 @@ def frozen_credential_refusal_case(root, binary, releases):
             assert gate.exists() and restart.poll() is None
             assert key_file.read_text() == test_key + "\n", "referenced key changed before the post-check interposition"
             assert old.poll() is not None and c.status()["status"] == "unavailable"
-            # Only reference contents change. The checked source document and
-            # its immutable private frame never contain the resolved test key.
             key_file.unlink()
             assert test_key not in saved.read_text()
         finally:
@@ -560,7 +526,6 @@ def frozen_credential_refusal_case(root, binary, releases):
 
 
 def pre_freeze_target_case(root, binary, releases, pre_freeze_binary):
-    """An actual earlier native target's public check is not frame capability."""
     with contextlib.ExitStack() as interfaces, case(root, binary, releases, "actual-pre-freeze-target") as c:
         runtime = interfaces.enter_context(host_process.short_interface_directory())
         c.store.mkdir(mode=0o700)
@@ -568,9 +533,6 @@ def pre_freeze_target_case(root, binary, releases, pre_freeze_binary):
         saved.write_text(json.dumps({"interface": {"dir": str(runtime)}, "providers": {},
                                      "execution": {"activeCapacity": 2}}))
         saved.chmod(0o600)
-        # Both running Host and selected target use the actual old artifact.
-        # Otherwise a newer coordinator version can trigger no-downgrade before
-        # the capability precondition this witness is intended to exercise.
         old, previous = c.start_host(sources_only=True, native=pre_freeze_binary)
         target = c.build("actual-pre-freeze-build")
         shutil.copy2(pre_freeze_binary, target / "bin/rui")
@@ -578,7 +540,6 @@ def pre_freeze_target_case(root, binary, releases, pre_freeze_binary):
                                       env=c.env, capture_output=True, text=True, timeout=30)
         assert public_check.returncode == 0, (public_check.returncode, public_check.stdout, public_check.stderr)
         c.select(target)
-        # Keep the CURRENT coordinator; the selected target is deliberately old.
         gate = c.root / "must-not-stop.gate"
         gate.touch(mode=0o600)
         c.env["RUI_TEST_UPGRADE_BEFORE_START_GATE"] = str(gate)
@@ -594,8 +555,6 @@ def pre_freeze_target_case(root, binary, releases, pre_freeze_binary):
 
 
 class BusyEndpoint:
-    """A derived interface directory a live Host holds: its flock on D, and a listener at rui.sock that never accepts."""
-
     def __init__(self, directory):
         self.directory = directory
         self.socket = directory / "rui.sock"
@@ -607,11 +566,9 @@ class BusyEndpoint:
         assert os_semantics.try_lock(self._lock), "a fresh interface directory is already locked"
         self._listener = os_semantics.unix_stream()
         self._listener.bind(str(self.socket))
-        # Connections queue behind a listener nothing accepts, so the holder never answers.
         self._listener.listen(16)
 
     def release(self):
-        """The holder exits: its lock and listener go, and the socket node it leaves is for the next census."""
         if self._lock is not None:
             os.close(self._lock)
             self._lock = None
@@ -622,12 +579,6 @@ class BusyEndpoint:
 
 @contextlib.contextmanager
 def busy_endpoint(runtime_socket, label):
-    """Plant a live-looking endpoint in a derived interface directory and yield its BusyEndpoint.
-
-    While it is held, a census finds D busy and restart cannot prove the socket dead, so it fails
-    with the socket's path. After `release()`, D is free and the next census reclaims it. The
-    directory is removed on exit if nothing reclaimed it first.
-    """
     directory = pathlib.Path(runtime_socket).parent.parent / hashlib.sha256(label.encode()).hexdigest()[:32]
     directory.mkdir(mode=0o700)
     endpoint = BusyEndpoint(directory)
@@ -643,12 +594,6 @@ def busy_endpoint(runtime_socket, label):
 
 @contextlib.contextmanager
 def unprovable_socket(runtime_socket, label):
-    """Plant a regular file at `rui.sock` in a derived interface directory.
-
-    A node Rui did not make is the unprovable case: restart fails with its path and never removes
-    it, whether or not anything holds D. `runtime_socket` is any Host socket of the same runtime.
-    Yields (path, handle); the path and its directory are removed on exit.
-    """
     directory = pathlib.Path(runtime_socket).parent.parent / hashlib.sha256(label.encode()).hexdigest()[:32]
     unreadable = directory / "rui.sock"
     directory.mkdir(mode=0o700)
@@ -661,10 +606,6 @@ def unprovable_socket(runtime_socket, label):
 
 
 def upgrade_journey(root, binary, releases):
-    """One install proves SH-23: every eligible Host, found afresh after
-    publication, restarts on the selected build; others are left with a
-    reason; every Host is counted; a failed one exits 6 without undoing the
-    install; and a second run finds them current."""
     with case(root, binary, releases, "journey-a") as a, \
             case(root, binary, releases, "journey-b") as b, \
             case(root, binary, releases, "journey-foreign") as foreign:
@@ -687,7 +628,6 @@ def upgrade_journey(root, binary, releases):
             wait_for(gate.entered.is_set, "download while the old Host still serves")
             assert old_a.poll() is None and a.status()["instance"] == previous_a["instance"], "Host touched before publication"
             assert a.link.resolve() == a.original, "selection changed before the archive was verified"
-            # A Host started after the census is found afresh after publication.
             old_b, previous_b = b.start_host("journey-b", store_hex=True)
             gate.release.set()
             output = a.finish_upgrade(child, success=False)
@@ -732,7 +672,6 @@ def lifecycle_cases(root, binary, releases):
         output = c.upgrade()
         assert "already on " in output, output
         assert c.status()["instance"] == ready["instance"]
-        # A saved setting changed since the Host started restarts it even on the same build.
         c.run("host", "set", "--store", c.store, "execution.backgroundAfterMs", "45000")
         output = c.upgrade()
         assert "restarted on " in output, output
@@ -885,7 +824,6 @@ class TerminalScreen:
             raise AssertionError(frame)
         self.contains("Notifications")
         frame = self.contains("Version")
-        # Settings is a card over the overview, so its Version row is found by its label, not by a screen column.
         for row, line in enumerate(frame.splitlines()):
             if "Version" in line:
                 column = line.index("Version")
@@ -938,8 +876,6 @@ def refused_source_cases(root, binary, releases):
                     old.stdin.write(settings_fixture.frame(document))
                     old.stdin.flush()
                 settings_fixture.wait_for_host(runtime / "rui.sock", c.store, old)
-                # Framed foreground serve owns a text startup line, not a
-                # public-status JSON envelope. Control already proved ready.
                 c.ready = {"socket": str(runtime / "rui.sock")}
                 previous = c.status()
             c.select(c.build("selected-target"))
@@ -983,10 +919,6 @@ def mysql_restart_cases(root, binary, releases):
                 old, previous = c.start_host(sources_only=True)
                 runtime = pathlib.Path(c.ready["socket"]).parent
                 if placement == "frozen":
-                    # A real baseline owns DB A. Freeze another admission of
-                    # A, then change the selected URL SOURCE (not its contents)
-                    # at the same interface. Reopening B would fail because its
-                    # credential variable is absent; positive readyA is proof.
                     stop_process(old)
                     starter = c.build("frozen-mysql-starter") / "bin/rui"
                     gate = c.root / "mysql-after-freeze.gate"
@@ -1003,9 +935,6 @@ def mysql_restart_cases(root, binary, releases):
                                                       output, diagnostic))
                             return gate.with_name(gate.name + ".entered").exists()
                         wait_for(frozen, "real MySQL A source frozen before child launch", timeout=30)
-                        # A missing MySQL endpoint is deliberately not proof
-                        # that its DB lock is free. The known old child is gone;
-                        # only the new child's readyA below proves acquisition.
                         assert old.poll() is not None, "old MySQL Host is still living"
                         stopped = c.status()
                         assert stopped["status"] == "owned_unavailable", stopped
@@ -1028,8 +957,6 @@ def mysql_restart_cases(root, binary, releases):
                     assert json.loads(saved.read_text()) == changed, "B must remain installed through A readiness"
                     print("MySQL detached freeze passed: admitted source A, changed saved source B at same private interface, consumed A", flush=True)
                     continue
-                # Only the captured Host has this credential variable. Both
-                # target check and start must use its environment, not caller's.
                 c.env = dict(c.env)
                 del c.env["PR6_PRIVATE_DATABASE_URL"]
                 if placement == "contended":
@@ -1043,8 +970,6 @@ def mysql_restart_cases(root, binary, releases):
                     waiter = subprocess.Popen([admin], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
                     waiter.stdin.write(f"SELECT GET_LOCK('{database}',30); SELECT SLEEP(15)")
                     host_process.close_stdin(waiter)
-                    # Queue before old stop. MySQL grants the waiting session
-                    # the lock when old retires; the new Host must NOT bypass it.
                     wait_for(lambda: sql(f"SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE STATE='User lock' AND INFO LIKE '%{database}%' AND ID<>CONNECTION_ID()") != "0", "queued competing Store lock", timeout=10)
                 c.select(c.build("selected-target"))
                 c.binary = c.link
@@ -1060,8 +985,6 @@ def mysql_restart_cases(root, binary, releases):
                     assert current["store"] == previous["store"] and current["store"] != str(c.store), current
         finally:
             if waiter is not None:
-                # Let its bounded SQL finish and close its OWN connection;
-                # coordinator never polls or manipulates the database lock.
                 waiter.communicate(timeout=40)
             sql(f"DROP DATABASE IF EXISTS {database}")
             if runtime is not None and runtime.exists():
@@ -1070,7 +993,6 @@ def mysql_restart_cases(root, binary, releases):
 
 
 def adopted_replacement_case(root, binary, releases):
-    """Retire, hold our starter, install an external owner, then adopt it."""
     with case(root, binary, releases, "adopted-replacement") as c:
         old, previous = c.start_host()
         alternate = c.build("concurrent-same-version")
@@ -1107,7 +1029,6 @@ def adopted_replacement_case(root, binary, releases):
 
 
 def unchecked_target_case(root, binary, releases, baseline):
-    """Downloaded real releases, verified by the caller, never stand-in Hosts."""
     with case(root, binary, releases, "old-target-precondition") as c:
         retained = c.build("running-baseline")
         shutil.copy2(baseline, retained / "bin/rui")
@@ -1130,12 +1051,10 @@ def unchecked_target_case(root, binary, releases, baseline):
             assert old.poll() is None and old_status()["instance"] == previous["instance"], output
             print("upgrade native: a pre-check release target is refused before stop; old PID/instance unchanged", flush=True)
         finally:
-            # Its owning historical client retains cleanup authority.
             c.binary = old_binary
 
 
 def future_target_case(root, binary, releases):
-    """Two real native builds: target has a deliberately different wire owner."""
     with case(root, binary, releases, "future-wire-target") as c:
         c.old_selection()
         old, previous = c.start_host()
@@ -1204,10 +1123,6 @@ def restart_all_cases(root, binary, releases):
             for field in ("active_capacity", "paused", "capabilities"):
                 assert current[field] == previous[field], (source, field, previous, current)
 
-    # This suite runs under an isolated non-root fixture user: --all intentionally
-    # discovers every Host of that uid, not just the defaults-selected Store.
-    # SH-11: a SIGKILLed Host whose Store is gone leaves an endpoint that one
-    # census proves dead and removes, socket and interface directory alike.
     with case(root, binary, releases, "restart-all-crashed") as c:
         from model_fixture import crash_host
         process, _ = c.start_host("restart-all-crashed")
@@ -1227,9 +1142,6 @@ def restart_all_cases(root, binary, releases):
         rejected = c.run("host", "restart", "--all", "--store", c.store, expect=2)
         assert "[option_unknown]" in rejected, rejected
 
-    # The selector is DIR, not the moved SQLite wire Store. Public starter
-    # admission reloads its saved document; census also finds saved interfaces
-    # outside the shallow uid socket directory, without a registry.
     for explicit in ("default", "uid", "external"):
         with contextlib.ExitStack() as interfaces, case(root, binary, releases, f"restart-all-moved-storage-{explicit}") as c:
             c.store.mkdir(mode=0o700)
@@ -1274,8 +1186,6 @@ def restart_all_cases(root, binary, releases):
         assert first.status()["instance"] == current_first["instance"]
         assert second.status()["instance"] == current_second["instance"]
 
-        # A held D whose listener never answers is busy, not dead: restart fails with its socket's path.
-        # Once the holder exits, the next restart reclaims the endpoint silently.
         with busy_endpoint(first.ready["socket"], "restart-busy") as busy:
             output = first.run("host", "restart", "--all", expect=6)
             assert str(busy.socket) in output and "failed at discovery:" in output, output
@@ -1284,8 +1194,6 @@ def restart_all_cases(root, binary, releases):
             output = first.run("host", "restart", "--all")
             assert "2 Hosts: 0 restarted, 2 already current" in output, output
             assert str(busy.socket) not in output and "failed at discovery" not in output, output
-        # A regular file at rui.sock in a derived interface directory is unprovable: it fails, and
-        # discovery never removes it. The probe is the rui.sock of another derived directory.
         with unprovable_socket(first.ready["socket"], "restart-unreadable") as (unreadable, _):
             output = first.run("host", "restart", "--all", expect=6)
             assert "Store unknown (socket " in output and "failed at discovery:" in output, output
@@ -1328,8 +1236,6 @@ def tool_custody_cases(root, binary, releases, operation):
     import codex_fixture
     import model_fixture as fixture
 
-    # The coordinator is one owner for both operations: restart crosses both
-    # Bash process shapes, Upgrade keeps the ordinary retained installer shell.
     rows = itertools.product((False, True), (False, True)) if operation == "restart" else ((False, False),)
     for leader, closed_stdout in rows:
         name = f"tool-{operation}-leader-{leader}-closed-{closed_stdout}"
@@ -1592,16 +1498,12 @@ def terminal_handoffs(root, binary, releases, artifacts):
 
 
 def terminal_download_recovery(root, binary, releases, artifacts):
-    """Settings > Version reads the release itself and recovers DNS failure through its own download owner."""
     with case(root, binary, releases, "terminal-download-recovery") as c:
         c.old_selection()
         old_host, previous = c.start_host()
         _, credential = terminal_setup(c)
-        # Retain the report rather than exec so this journey is independent
-        # of any other application-owned Hosts discovered for the fixture uid.
         shadow = c.build("recovery-shadowing-path", "0.1.0", managed=False) / "bin/rui"
         c.env["PATH"] = f"{shadow.parent}:{c.env['PATH']}"
-        # The TUI's background read (first attempt) succeeds; the request's own lookup then fails once.
         curl = CurlAttempts(c, {"/releases/latest": [0, 6]})
         gate = releases.gate_archive()
         with terminal_process(overview_args(binary, c), env=c.env, cwd=c.root, columns=TERMINAL_COLUMNS) as (process, master):
@@ -1831,7 +1733,6 @@ def cancel_selected_version_check(root, binary, releases, artifacts):
 
 
 def first_click_watch_cases(root, binary, releases):
-    """SH-177: an explicit Settings check reads the release after the version-only offer."""
     from codex_fixture import credentials
 
     global TERMINAL_COLUMNS
