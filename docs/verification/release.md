@@ -30,6 +30,7 @@ Promotion selects them over its whole batch: native Mac runs its core targets pl
 Scheduled promotion applies that selection to each batch since `stable`, so every merge that touches compile inputs is type-checked for macOS within hours.
 Darwin-only linking and settings live in `build/darwin.zig`, a Mac path.
 The [previous installed-release upgrade](../../.github/workflows/previous-release-upgrade.yml) runs on both systems in every promotion.
+The startup check restores the verified baseline screen observer on hosted runners and builds the observer locally on a cache miss.
 In the same job and suite, `--running-host` starts the pinned v0.88.0 release on a private Store, saves a completed provider answer and Session configuration, and leaves the Host running while the candidate's rendered `release/install.sh` runs.
 In a promotion the candidate is that promotion's own release executable; elsewhere it is the existing `upgrade-fixture` production actor with a synthetic numeric release identity (ordinary untagged source builds report `unreleased`). Archive transport is local, but checksum verification, extraction, publication and restart use the real release installer.
 The installer must exit 0 and name that Store's restart; without any subsequent start/restart command, status must report a new instance and the socket peer's executable must be the selected candidate and report its release version.

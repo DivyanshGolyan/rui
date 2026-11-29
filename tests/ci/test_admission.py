@@ -1408,6 +1408,18 @@ class ReleaseFlowTest(unittest.TestCase):
                 if '--output' in command:
                     self.assertIn('--output "$STEP_OUTPUT"', command)
 
+    def test_standalone_upgrade_uses_the_verified_screen_observer_when_available(self):
+        setup = (ROOT / '.github/actions/setup/action.yml').read_text()
+        upgrade = UPGRADE.read_text()
+        restore = setup.split('- uses: ./.github/actions/setup/screen-cache', 1)[1].split('    - name:', 1)[0]
+        self.assertIn("inputs.reuse-screen-observer == 'true'", restore)
+        self.assertIn("inputs.cold != 'true'", restore)
+        self.assertIn("(inputs.cache-part || inputs.check-part) == 'compiled' && inputs.publish-caches", restore)
+        self.assertIn("reuse-screen-observer: 'true'", upgrade)
+        startup = next(line for line in upgrade.splitlines() if "'startup=" in line)
+        self.assertIn('${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration '
+                      '"-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}', startup)
+
     def test_upgrade_prepares_the_previous_release_before_any_check(self):
         body = job(UPGRADE.read_text(), 'upgrade')
         checks = body.index('tests/ci/steps.py')
