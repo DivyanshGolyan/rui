@@ -97,7 +97,7 @@ pub fn addRui(
     name: []const u8,
     pinned_transport: ?PinnedTransport,
 ) *std.Build.Step.Compile {
-    return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), false);
+    return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), false, optimize);
 }
 
 pub fn addRuiBuildCheck(
@@ -111,11 +111,11 @@ pub fn addRuiBuildCheck(
     return addRuiWithIdentity(b, target, optimize, name, pinned_transport, .{
         .version = "unreleased",
         .revision = "compile-check",
-    }, false);
+    }, false, optimize);
 }
 
 pub fn addPauseRui(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, name: []const u8, pinned_transport: ?PinnedTransport) *std.Build.Step.Compile {
-    return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true);
+    return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true, optimize);
 }
 
 /// Integration products share the qualified PR backend; production builds keep Zig's default.
@@ -127,12 +127,14 @@ pub fn addIntegrationRui(
     pr_ci: bool,
     identity: BuildIdentity,
 ) *std.Build.Step.Compile {
-    return withPrBackend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false), pr_ci);
+    return withPrBackend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false, .ReleaseSafe), pr_ci);
 }
 
-/// The pause-enabled integration product, on the same PR backend as the other integration products.
-pub fn addPauseIntegrationRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, pinned_transport: ?PinnedTransport, pr_ci: bool) *std.Build.Step.Compile {
-    return withPrBackend(addPauseRui(b, target, .ReleaseSafe, name, pinned_transport), pr_ci);
+/// The pause-enabled fixture exercises named test cuts. Native Mac CI can
+/// compile it in Debug and still use the same optimized SQLite library.
+pub fn addPauseIntegrationRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, pinned_transport: ?PinnedTransport, pr_ci: bool, ci_mode: bool) *std.Build.Step.Compile {
+    const optimize = darwin.pauseIntegrationOptimize(ci_mode, target);
+    return withPrBackend(addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true, .ReleaseSafe), pr_ci);
 }
 
 fn withPrBackend(executable: *std.Build.Step.Compile, pr_ci: bool) *std.Build.Step.Compile {
@@ -157,7 +159,7 @@ pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?
             .optimize = .ReleaseSafe,
         }),
     });
-    configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linked = true }, false);
+    configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linked = true }, false, .ReleaseSafe);
     return withPrBackend(core, true);
 }
 
@@ -218,6 +220,7 @@ fn addRuiWithIdentity(
     pinned_transport: ?PinnedTransport,
     identity: BuildIdentity,
     test_pauses: bool,
+    sqlite_optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
     const executable = b.addExecutable(.{
         .name = name,
@@ -227,7 +230,7 @@ fn addRuiWithIdentity(
             .optimize = optimize,
         }),
     });
-    configureRui(b, executable, target, pinned_transport, identity, test_pauses);
+    configureRui(b, executable, target, pinned_transport, identity, test_pauses, sqlite_optimize);
     return executable;
 }
 
@@ -238,10 +241,11 @@ fn configureRui(
     pinned_transport: ?PinnedTransport,
     identity: BuildIdentity,
     test_pauses: bool,
+    sqlite_optimize: std.builtin.OptimizeMode,
 ) void {
     configurePauses(b, executable, test_pauses);
     executable.root_module.link_libc = true;
-    configureSqlite(b, executable, executable.root_module.optimize.?);
+    configureSqlite(b, executable, sqlite_optimize);
     configureYaml(b, executable);
     configureBashPlatform(b, executable);
     configureHostLaunch(b, executable);

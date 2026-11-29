@@ -13,6 +13,10 @@ pub fn useDebugUnitRoots(ci_mode: bool, filter_count: usize, target: std.Build.R
     return ci_mode and filter_count == 0 and target.result.os.tag == .macos;
 }
 
+pub fn pauseIntegrationOptimize(ci_mode: bool, target: std.Build.ResolvedTarget) std.builtin.OptimizeMode {
+    return if (ci_mode and target.result.os.tag == .macos) .Debug else .ReleaseSafe;
+}
+
 pub fn unitStrip(filter_count: usize, target: std.Build.ResolvedTarget) ?bool {
     return if (filter_count == 0 and target.result.os.tag == .macos) true else null;
 }

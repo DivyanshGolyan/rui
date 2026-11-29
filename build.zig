@@ -61,7 +61,15 @@ pub fn build(b: *std.Build) void {
     const model_queue_output = b.option([]const u8, "model-queue-output", "Write model-queue qualification JSON to this path");
     const units = unit_module.add(b, ci, target, pinned_transport, test_filters, pr_ci, ci_mode);
     const ci_names = ci_module.nameTests(b, ci, target, optimize);
-    if (test_filters.len == 0) b.top_level_steps.get("test-logic").?.step.dependOn(ci_names);
+    if (test_filters.len == 0) {
+        const logic = &b.top_level_steps.get("test-logic").?.step;
+        logic.dependOn(ci_names);
+        const modes = b.addSystemCommand(&.{ "python3", "-B" });
+        modes.addFileArg(b.path("tests/ci/product_build_modes.py"));
+        modes.addArg(b.graph.zig_exe);
+        modes.has_side_effects = true;
+        logic.dependOn(&modes.step);
+    }
     @import("build/vaxis_clipboard.zig").add(b, ci, target, optimize, ci_names);
     var unit_runs = units.runs;
 
@@ -152,7 +160,7 @@ pub fn build(b: *std.Build) void {
     const rui_under_test = b.option([]const u8, "rui-under-test", "Run ReleaseSafe integrations against this prebuilt rui instead of compiling one");
     const release_safe: std.Build.LazyPath = if (rui_under_test) |path| .{ .cwd_relative = path } else ci.path(release_safe_compile);
     const debug = product.addRui(b, target, .Debug, "rui-debug-check", pinned_transport);
-    const pause_rui = product.addPauseIntegrationRui(b, target, "rui-pause-check", pinned_transport, pr_ci);
+    const pause_rui = product.addPauseIntegrationRui(b, target, "rui-pause-check", pinned_transport, pr_ci, ci_mode);
     const pause_fixture = b.addExecutable(.{
         .name = "pause-socket-fixture",
         .root_module = b.createModule(.{
