@@ -412,15 +412,22 @@ fn preferenceCases() !void {
     for (0..catalog.shipped.len + 1) |index| {
         const row = if (index < catalog.shipped.len) &catalog.shipped[index] else null;
         const model = if (row) |r| r.id else "unlisted-model";
+        try std.testing.expectEqual(row, catalog.find(catalog.shipped, model));
+        // A request looks up only this model. Verify the whole catalog above
+        // before exercising every preference combination with its matching row.
+        const facts: []const catalog.Entry = if (row != null) catalog.shipped[index..][0..1] else &.{};
         for ([_]connection.Name{ testName("codex"), testName("chatgpt"), testName("openai") }) |provider| for (parents) |parent| for (states) |mode_state| for (states) |effort_state| {
             const mode = choice(mode_state, "ask");
             const effort = choice(effort_state, "high");
             const base: Request = .{ .creating = true, .parent = parent, .provider = provider, .model = model, .can_read_images = false, .tools = &tools, .loaded_tools = &tools, .permission_mode = &mode, .reasoning_effort = &effort, .compaction_trigger = &compact };
-            const fallback = resolve(catalog.shipped, base);
+            const fallback = resolve(facts, base);
+            var update_base = base;
+            update_base.creating = false;
+            const update_without = resolve(facts, update_base);
             for (saved_modes) |saved_mode| for (saved_efforts) |saved_effort| {
                 var request = base;
                 request.preferences = .{ .permission_mode = saved_mode, .reasoning_effort = saved_effort };
-                const actual = resolve(catalog.shipped, request);
+                const actual = resolve(facts, request);
                 var expected_mode = fallback.permission_mode;
                 if (mode_state == .omitted) if (saved_mode) |saved| {
                     if (std.mem.eql(u8, saved, "ask") or (std.mem.eql(u8, saved, "bypass") and (parent == null or parent.?.permission_mode == .bypass))) expected_mode = choice(.value, saved);
@@ -438,9 +445,7 @@ fn preferenceCases() !void {
                 try std.testing.expectEqual(expected_effort.state, actual.reasoning_effort.state);
                 try std.testing.expectEqualStrings(expected_effort.value.slice(), actual.reasoning_effort.value.slice());
                 request.creating = false;
-                const update = resolve(catalog.shipped, request);
-                request.preferences = .{};
-                const update_without = resolve(catalog.shipped, request);
+                const update = resolve(facts, request);
                 try std.testing.expectEqual(update_without.permission_mode.state, update.permission_mode.state);
                 try std.testing.expectEqualStrings(update_without.permission_mode.value.slice(), update.permission_mode.value.slice());
                 try std.testing.expectEqual(update_without.reasoning_effort.state, update.reasoning_effort.state);
