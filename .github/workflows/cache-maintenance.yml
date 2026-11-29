@@ -12,7 +12,9 @@ on:
       - '.github/scripts/prune-caches.cjs'
       - '.github/scripts/install-actionlint.sh'
   workflow_run:
-    workflows: [Selected checks, On-demand macOS qualification, Renderer contracts]
+    # Pull request jobs and on-demand macOS qualification only restore caches.
+    workflows: [Selected checks, Promote, Renderer contracts]
+    branches: [main]
     types: [completed]
 
 permissions:
@@ -35,7 +37,7 @@ jobs:
     needs: [baseline, compiled, runner, previous_release]
     # Job completion includes explicit failure-safe saves. workflow_run
     # skips warming but still reconciles snapshots from failed producers.
-    if: ${{ always() && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    if: ${{ always() && !github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:

@@ -439,6 +439,9 @@ test('cleanup follows every cache producer, including failed workflows with succ
     assert.match(jobs[name], /github\.event_name != 'workflow_run'/, name);
   }
   assert.match(jobs.workflow_run, /types: \[completed\]/);
+  assert.match(jobs.workflow_run, /branches: \[main\]/);
+  assert.match(jobs.workflow_run, /workflows: \[Selected checks, Promote, Renderer contracts\]/);
+  assert.match(jobs.prune, /github\.event\.workflow_run\.event != 'pull_request'/);
   for (const file of readdirSync(directory).filter(file => file.endsWith('.yml') && file !== 'cache-maintenance.yml')) {
     const producer = readFileSync(`${directory}/${file}`, 'utf8');
     if (!/uses: (?:\.\/\.github\/actions\/setup|actions\/cache(?:\/save)?@)/.test(producer)) continue;
