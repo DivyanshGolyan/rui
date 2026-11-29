@@ -155,30 +155,38 @@ def unpack(archive, receipt, targets):
     if digest(archive) != receipt["archive"]:
         raise ValueError("Compiled archive digest mismatch")
     destinations = roots()
-    present = {str(PurePosixPath(label, path.relative_to(root)))
+    present = {PurePosixPath(label, path.relative_to(root))
                for label, root in destinations.items() for path in root.rglob("*") if path.is_file()}
-    seen = set()
-    with tarfile.open(archive, "r:gz") as source:
-        for member in source:
-            path = PurePosixPath(member.name)
-            if (path.is_absolute() or ".." in path.parts or len(path.parts) < 2
-                    or path.parts[0] not in destinations or member.name in seen or member.name in present):
-                raise ValueError("Unsafe compiled path")
-            seen.add(member.name)
-            if not member.isfile():
-                raise ValueError("Unsafe compiled file")
-        names = seen | present
-        for name in names:
-            if any(str(parent) in names for parent in PurePosixPath(name).parents):
-                raise ValueError("Compiled file used as parent")
-    with tarfile.open(archive, "r:gz") as source:
-        for member in source:
-            path = PurePosixPath(member.name)
+    directories = {parent for path in present for parent in path.parents}
+    # Stage while validating the stream. Failed archives leave the verified
+    # destination and any other split producer untouched.
+    with tempfile.TemporaryDirectory(prefix="rui-compiled-", dir=destinations["binaries"].parent) as scratch:
+        staged = []
+        with tarfile.open(archive, "r:gz") as source:
+            for member in source:
+                path = PurePosixPath(member.name)
+                if (path.is_absolute() or ".." in path.parts or len(path.parts) < 2
+                        or path.parts[0] not in destinations or path in present):
+                    raise ValueError("Unsafe compiled path")
+                if not member.isfile():
+                    raise ValueError("Unsafe compiled file")
+                if path in directories or any(parent in present for parent in path.parents):
+                    raise ValueError("Compiled file used as parent")
+                destination = destinations[path.parts[0]].joinpath(*path.parts[1:])
+                if destination.exists() or destination.is_symlink():
+                    raise ValueError("Unsafe compiled path")
+                present.add(path)
+                directories.update(path.parents)
+                output = Path(scratch).joinpath(*path.parts)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with source.extractfile(member) as incoming, output.open("wb") as outgoing:
+                    shutil.copyfileobj(incoming, outgoing)
+                output.chmod(member.mode & 0o777)
+                staged.append((path, output))
+        for path, output in staged:
             destination = destinations[path.parts[0]].joinpath(*path.parts[1:])
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with source.extractfile(member) as incoming, destination.open("wb") as outgoing:
-                shutil.copyfileobj(incoming, outgoing)
-            destination.chmod(member.mode & 0o777)
+            shutil.move(output, destination)
 
 
 def clear():
