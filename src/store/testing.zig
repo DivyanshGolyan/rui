@@ -403,6 +403,10 @@ pub fn unbuiltEngine(names: std.EnumSet(EngineName), elsewhere: std.EnumSet(Engi
 }
 
 pub fn forEachEngine(comptime run: anytype) !void {
+    return forEachEngineWith(.{}, run);
+}
+
+pub fn forEachEngineWith(arguments: anytype, comptime run: anytype) !void {
     if (unbuiltEngine(try requiredEngines(), checked_elsewhere)) |name| {
         std.debug.print("RUI_TEST_REQUIRE_ENGINES lists {s}, an engine not built into these tests\n", .{@tagName(name)});
         return error.RequiredEngineNotBuilt;
@@ -410,14 +414,14 @@ pub fn forEachEngine(comptime run: anytype) !void {
     inline for (comptime std.enums.values(Engine)) |engine| {
         if (engine != .mysql or try mysql_testing.available()) {
             var case: Case = .{ .engine = engine };
-            run(&case) catch |err| {
+            @call(.auto, run, arguments ++ .{&case}) catch |err| {
                 std.debug.print("conformance test failed on engine {s}\n", .{@tagName(engine)});
                 return err;
             };
             if (engine == .mysql) {
                 mysql_dialect_check.conformancePassed();
                 case.rerun = true;
-                run(&case) catch |err| {
+                @call(.auto, run, arguments ++ .{&case}) catch |err| {
                     std.debug.print("conformance test failed on engine mysql, every write run twice\n", .{});
                     return err;
                 };
@@ -450,6 +454,18 @@ pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.Tm
 /// same bindings and selector, but later writes cannot reach the prefix Store.
 pub const StoreFork = struct {
     mysql_name: Bounded(39) = .{},
+
+    pub fn openCurrent(case: *const Case, source: *Store, source_tmp: *std.testing.TmpDir, dest: *Store, tmp: *std.testing.TmpDir) !void {
+        switch (case.engine) {
+            .sqlite => _ = try open(case, source, source_tmp, dest, tmp),
+            .mysql => {
+                var root: [protocol.max_store_bytes]u8 = undefined;
+                const selector = root[0..try source_tmp.dir.realPath(std.testing.io, &root)];
+                try mysql_testing.forkCurrent(source, selector, dest, tmp, std.testing.io);
+                dest.engine.mysql.state.testing_drop_armed = case.rerun;
+            },
+        }
+    }
 
     pub fn open(case: *const Case, source: *Store, source_tmp: *std.testing.TmpDir, dest: *Store, tmp: *std.testing.TmpDir) !StoreFork {
         const io = std.testing.io;

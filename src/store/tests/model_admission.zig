@@ -971,14 +971,41 @@ test "model admission work excludes failed historical Operation population, in r
 }
 
 test "model admission work excludes accepted compaction base history, in rounds" {
-    try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            var history_tmp = std.testing.tmpDir(.{});
-            defer history_tmp.cleanup();
-            var history: Store = undefined;
-            try store_testing.testingStore(case, &history, &history_tmp, std.testing.io);
-            defer history.close() catch unreachable;
-            const prefix = try Measure.writeHistory(&history, &history_tmp, 128);
+    const Cases = struct {
+        const history_rounds = 128;
+        // Initial response, a compaction and resume per round, and all
+        // except the last round end with an additional tool continuation.
+        const history_operations = 3 * history_rounds;
+
+        const Seed = struct {
+            tmp: std.testing.TmpDir = undefined,
+            storage: Store = undefined,
+            history: ?Measure.History = null,
+
+            fn build(self: *Seed, case: *store_testing.Case) !void {
+                self.tmp = std.testing.tmpDir(.{});
+                errdefer self.tmp.cleanup();
+                try store_testing.testingStore(case, &self.storage, &self.tmp, std.testing.io);
+                errdefer self.storage.close() catch unreachable;
+                self.history = try Measure.writeHistory(&self.storage, &self.tmp, history_rounds);
+            }
+
+            fn deinit(self: *Seed) void {
+                if (self.history == null) return;
+                self.storage.close() catch unreachable;
+                self.tmp.cleanup();
+            }
+        };
+
+        fn run(shared_mysql_seed: *Seed, case: *store_testing.Case) !void {
+            var sqlite_seed: Seed = .{};
+            defer sqlite_seed.deinit();
+            const seed = if (case.engine == .mysql) shared_mysql_seed else &sqlite_seed;
+            if (seed.history == null) {
+                try std.testing.expect(!case.rerun);
+                try seed.build(case);
+            }
+            const prefix = seed.history.?;
             for ([_]Measure.Suffix{ .unchanged, .low, .high, .missing }) |suffix| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
@@ -986,15 +1013,15 @@ test "model admission work excludes accepted compaction base history, in rounds"
                 try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
                 const small = try Measure.measure(&storage, &tmp, try Measure.writeHistory(&storage, &tmp, 8), suffix);
-                const large = if (suffix == .missing)
-                    try Measure.measure(&history, &history_tmp, prefix, suffix)
+                const large = if (case.engine == .sqlite and suffix == .missing)
+                    try Measure.measure(&seed.storage, &seed.tmp, prefix, suffix)
                 else fork: {
                     var fork_tmp = std.testing.tmpDir(.{});
                     defer fork_tmp.cleanup();
                     var branch: Store = undefined;
-                    const fork = try store_testing.StoreFork.open(case, &history, &history_tmp, &branch, &fork_tmp);
-                    defer fork.remove();
+                    try store_testing.StoreFork.openCurrent(case, &seed.storage, &seed.tmp, &branch, &fork_tmp);
                     defer branch.close() catch unreachable;
+                    try std.testing.expectEqual(@as(u64, history_operations), try store_testing.queryU64(&branch, "SELECT count(*) FROM model_operation", .{}));
                     break :fork try Measure.measure(&branch, &fork_tmp, prefix, suffix);
                 };
                 try std.testing.expectEqual(small, large);
@@ -1054,7 +1081,10 @@ test "model admission work excludes accepted compaction base history, in rounds"
                 return taken;
             }
         };
-    }.run);
+    };
+    var shared_mysql_seed: Cases.Seed = .{};
+    defer shared_mysql_seed.deinit();
+    try store_testing.forEachEngineWith(.{&shared_mysql_seed}, Cases.run);
 }
 
 test "model admission work excludes usage-covered accepted tool and instruction history, in rounds" {
