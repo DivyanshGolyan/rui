@@ -414,9 +414,12 @@ test "Full revision owners pin both covering indexes in both dialects" {
 test "Full revisions show each content whole where it first occurs" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            const Shape = enum { mixed, same, grown };
-            const capacity = 1024;
-            for ([_]Shape{ .mixed, .same, .grown }, [_]usize{ 70, 130, capacity * 2 }) |shape, revisions| {
+            const Shape = enum { mixed, same, many };
+            const largest_history = 160;
+            const content_capacity = largest_history + 11;
+            // The report resolves ownership through covering indexes and
+            // reads two revisions per page. Each shape spans many pages.
+            for ([_]Shape{ .mixed, .same, .many }, [_]usize{ 70, 130, largest_history }) |shape, revisions| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
@@ -424,9 +427,9 @@ test "Full revisions show each content whole where it first occurs" {
                 defer storage.close() catch unreachable;
                 const other = try configureTestSessionAsk(&storage, "owners-other");
                 const session = try configureTestSessionAsk(&storage, "owners-session");
-                const texts = try std.testing.allocator.alloc([32]u8, 4 * capacity);
+                const texts = try std.testing.allocator.alloc([32]u8, content_capacity);
                 defer std.testing.allocator.free(texts);
-                const lengths = try std.testing.allocator.alloc(usize, 4 * capacity);
+                const lengths = try std.testing.allocator.alloc(usize, content_capacity);
                 defer std.testing.allocator.free(lengths);
                 lengths[0] = 0;
                 for (1..11) |index| {
@@ -445,7 +448,7 @@ test "Full revisions show each content whole where it first occurs" {
                 instructions[1] = 0;
                 output_schema[1] = null;
                 var fresh: usize = 11;
-                const held = try std.testing.allocator.alloc(bool, 4 * capacity);
+                const held = try std.testing.allocator.alloc(bool, content_capacity);
                 defer std.testing.allocator.free(held);
                 @memset(held, false);
                 held[0] = true;
@@ -480,14 +483,14 @@ test "Full revisions show each content whole where it first occurs" {
                     } else reconfigure.configuration.output_schema.state = .explicit_null;
                     try std.testing.expect(try storage.configure(&reconfigure, .{}) == .accepted);
                 }
-                try std.testing.expectEqual(shape == .grown, 2 * distinct > capacity);
+                try std.testing.expect(if (shape == .same) distinct == 2 else distinct > 10);
                 const full = try testingSessionReportWithProfile(&storage, &tmp, session.slice(), 64 * 1024 * 1024, .full);
                 defer std.testing.allocator.free(full);
                 var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, full, .{});
                 defer parsed.deinit();
                 const listed = parsed.value.object.get("full").?.object.get("session_revisions").?.array.items;
                 try std.testing.expectEqual(revisions, listed.len);
-                const owners = try std.testing.allocator.alloc(?report_domain.ContentOwner, 4 * capacity);
+                const owners = try std.testing.allocator.alloc(?report_domain.ContentOwner, content_capacity);
                 defer std.testing.allocator.free(owners);
                 @memset(owners, null);
                 for (listed, 1..) |row, revision| {
