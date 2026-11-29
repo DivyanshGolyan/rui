@@ -276,15 +276,47 @@ def split_mysql(environ):
     return sqlite, mysql
 
 
-def run(binary, arguments, timeout, mode, environ, output=None):
+def run_scoped_engines(binary, arguments, timeout, sqlite, mysql, output):
+    record = mysql.get(live_engines.MYSQL_RECORD)
+    if record:
+        Path(live_engines.accepted(record)).unlink(missing_ok=True)
+    stop = threading.Event()
+
+    def engine(env):
+        try:
+            code = run(binary, arguments, timeout, "run", env, output, stop=stop)
+        except BaseException:
+            stop.set()
+            raise
+        if code:
+            stop.set()
+        return code
+
+    print(f"Store root: every test on SQLite alongside MySQL selection {mysql['RUI_UNIT_ONLY']}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="rui-store-engines-", dir=Path(record).parent if record else None) as directory:
+        if record:
+            mysql[live_engines.MYSQL_RECORD] = str(Path(directory) / "mysql")
+        with cancellation(stop) as caught, ThreadPoolExecutor(max_workers=2) as pool:
+            running = [pool.submit(engine, env) for env in (sqlite, mysql)]
+            statuses = [worker.result() for worker in as_completed(running)]
+        if caught:
+            return 128 + caught[0]
+        if any(statuses):
+            return next((status for status in statuses if status not in (0, 130)), 130)
+        if record:
+            proof = Path(live_engines.accepted(mysql[live_engines.MYSQL_RECORD]))
+            proof.replace(live_engines.accepted(record))
+    return 0
+
+
+def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
     if mode == "run" and (split := split_mysql(environ)):
-        sqlite, mysql = split
-        print(f"Store root: every test on SQLite, then on MySQL only {mysql['RUI_UNIT_ONLY']}", flush=True)
-        return run(binary, arguments, timeout, mode, sqlite, output) or run(binary, arguments, timeout, mode, mysql, output)
+        return run_scoped_engines(binary, arguments, timeout, *split, output)
     started = time.monotonic()
     record = environ.get(live_engines.MYSQL_RECORD)
     count = 1 if environ.get("RUI_UNIT_ONLY") else SHARD_COUNT if mode in ("run", "native") else 1
-    stop = threading.Event()
+    if stop is None:
+        stop = threading.Event()
     test_timeout = duration(environ["RUI_UNIT_TEST_TIMEOUT"]) if environ.get("RUI_UNIT_TEST_TIMEOUT") else None
     with tempfile.TemporaryDirectory(prefix="rui-store-shards-") as directory:
         jobs = []
