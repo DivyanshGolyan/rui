@@ -27,6 +27,10 @@ on:
         description: Record Linux producer cache contents and filesystem reuse
         type: boolean
         default: false
+      isolated_mysql:
+        description: Run Store's exclusive MySQL fixture phase on a second server for timing comparisons
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -458,6 +462,7 @@ jobs:
           TARGETS: ${{ needs.plan.outputs.targets }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_STORE_MYSQL_ONLY: ${{ needs.plan.outputs.pr_mysql_tests }}
+          RUI_STORE_ISOLATE_MYSQL: ${{ github.event_name == 'workflow_dispatch' && inputs.isolated_mysql || false }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
         run: |
           set -euo pipefail

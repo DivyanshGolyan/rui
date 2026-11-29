@@ -49,14 +49,17 @@ fn unitTests() []const std.builtin.TestFn {
             }
             count = only_count;
         }
-        if (environ.get("RUI_UNIT_EXCLUSIVE")) |_| {
-            var exclusive_count: usize = 0;
+        const exclusive_only = environ.get("RUI_UNIT_EXCLUSIVE") != null;
+        const ordinary_only = environ.get("RUI_UNIT_ORDINARY") != null;
+        if (exclusive_only and ordinary_only) @panic("unit phases are mutually exclusive");
+        if (exclusive_only or ordinary_only) {
+            var phase_count: usize = 0;
             for (selected[0..count]) |test_fn| {
-                if (!partition.exclusive(test_fn.name)) continue;
-                selected[exclusive_count] = test_fn;
-                exclusive_count += 1;
+                if (partition.exclusive(test_fn.name) != exclusive_only) continue;
+                selected[phase_count] = test_fn;
+                phase_count += 1;
             }
-            count = exclusive_count;
+            count = phase_count;
         }
         if (environ.get("RUI_UNIT_SHARD")) |text| {
             const shard = partition.Shard.parse(text) catch @panic("invalid RUI_UNIT_SHARD; expected i/K with 0 <= i < K");
