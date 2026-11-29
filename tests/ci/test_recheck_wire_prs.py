@@ -194,12 +194,21 @@ class SelectionTest(unittest.TestCase):
         self.assertEqual(self.select(jobs=[job(), legacy(101, started_at=AFTER)]).job_id, 100)
 
     def test_a_failed_preflight_restarts_linux_when_a_release_could_clear_it(self):
-        for outcome, started_at, expected in (("failure", BEFORE, 101), ("failure", AFTER, None),
-                                              ("success", BEFORE, None), ("skipped", BEFORE, None)):
-            with self.subTest(outcome=outcome, started_at=started_at):
-                plan = job(101, name=owner.PLAN_JOB, started_at=started_at, conclusion="failure",
-                           steps=[{"name": owner.PREFLIGHT_STEP, "conclusion": outcome}])
-                selection = self.select(jobs=[plan, job(started_at=AFTER)])
+        def plan(job_id, attempt, started, outcome):
+            return job(job_id, name=owner.PLAN_JOB, run_attempt=attempt, started_at=started, conclusion=outcome,
+                       steps=[{"name": owner.PREFLIGHT_STEP, "conclusion": outcome}])
+
+        failed = plan(101, 1, BEFORE, "failure")
+        for plans, admission, attempt, expected in (
+                ([failed], job(started_at=AFTER), 1, 101),
+                ([plan(101, 1, AFTER, "failure")], job(started_at=BEFORE), 1, None),
+                ([failed], job(102, run_attempt=2, started_at=AFTER), 2, 101),
+                ([plan(101, 1, BEFORE, "success")], job(102, run_attempt=2), 2, 102),
+                ([failed, plan(103, 2, BEFORE, "success")], job(104, run_attempt=3), 3, 104),
+                ([failed, plan(103, 2, BEFORE, "failure")], job(104, run_attempt=3, started_at=AFTER), 3, 103),
+                ([failed, plan(103, 2, AFTER, "failure")], job(104, run_attempt=3), 3, None)):
+            with self.subTest(plans=plans, admission=admission):
+                selection = self.select(runs=[run(run_attempt=attempt)], jobs=[*plans, admission])
                 self.assertEqual(selection.job_id, expected)
 
     def test_legacy_run_reruns_its_policy_job_once_completed(self):
@@ -269,8 +278,8 @@ class GitHub:
             rows = self.next_runs if self.run_reads > 1 and self.next_runs is not None else self.runs
             key = "workflow_runs"
         elif re.fullmatch(r"actions/runs/\d+/jobs", path):
-            if query.get("filter") != ["latest"]:
-                raise AssertionError("must read only the latest execution's jobs")
+            if query.get("filter") != ["all"]:
+                raise AssertionError("must read jobs carried forward from earlier attempts")
             run_id = int(path.split("/")[2])
             rows, key = [item for item in self.jobs if item["run_id"] == run_id], "jobs"
         else:

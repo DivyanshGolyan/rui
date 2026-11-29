@@ -77,7 +77,15 @@ class WireGate:
 
 
 def wire_gate(run, jobs):
-    latest = [job for job in jobs if job["run_id"] == run["id"] and job["run_attempt"] == run["run_attempt"]]
+    # A job-only rerun carries forward the other gates from earlier attempts.
+    latest_attempt = {}
+    latest = []
+    for job in sorted(jobs, key=lambda job: job["run_attempt"], reverse=True):
+        name, attempt = job["name"], job["run_attempt"]
+        if job["run_id"] != run["id"] or attempt > run["run_attempt"]:
+            continue
+        if attempt == latest_attempt.setdefault(name, attempt):
+            latest.append(job)
     blocked = [job for job in latest if job["name"] == PLAN_JOB and job["conclusion"] == "failure"
                and any(step["name"] == PREFLIGHT_STEP and step.get("conclusion") == "failure"
                        for step in job.get("steps") or [])]
@@ -157,7 +165,7 @@ def recheck_one(api, repo, pr, files, published, now):
     selected_pr = current
     runs = check_runs(api, repo, current)
     run = latest_run(current, runs)
-    jobs = (list(pages(api, f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest", "jobs"))
+    jobs = (list(pages(api, f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all", "jobs"))
             if run is not None else [])
     selection = select_rerun(current, files, runs, jobs, published, now())
     if selection.job_id is None:
