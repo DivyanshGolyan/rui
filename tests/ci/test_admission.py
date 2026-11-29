@@ -1122,7 +1122,10 @@ class PromoteJobGraphTest(unittest.TestCase):
 class JobGraphTest(unittest.TestCase):
     def runs(self, fixture, event='pull_request', **kwargs):
         output = fixture.plan(self, event=event, **kwargs)
-        return jobs_running(CHECK.read_text(), output, event)
+        workflow = CHECK.read_text()
+        draft = event == 'pull_request' and kwargs.get('draft', False)
+        self.assertIn("github.event_name != 'pull_request' || !github.event.pull_request.draft", job(workflow, 'plan'))
+        return jobs_running(workflow, output, event, root_result='skipped' if draft else 'success')
 
     def test_a_pull_request_push_runs_only_the_linux_part_and_admission(self):
         macos = {'mac_runner', 'macos_build', 'macos_suites', 'macos', 'linux'}
@@ -1132,7 +1135,7 @@ class JobGraphTest(unittest.TestCase):
             ready = self.runs(fixture, candidate=candidate)
             self.assertEqual(ready, {'plan', 'pr_linux', 'admission'})
             draft = self.runs(fixture, candidate=candidate, draft=True)
-            self.assertEqual(draft, {'plan', 'admission'})
+            self.assertEqual(draft, {'admission'})
         with PlanFixture() as fixture:
             fixture.write('README.md', 'First sentence. Second sentence.\n')
             candidate = fixture.commit()

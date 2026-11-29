@@ -181,7 +181,7 @@ jobs:
         continue-on-error: true
         run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -210,7 +210,7 @@ jobs:
       compile_only: ${{ steps.select.outputs.compile_only }}
       main_red: ${{ steps.main_red.outputs.main_red }}
     steps:
-      - name: PR admission trigger ${{ github.event.pull_request.number }} ${{ github.event.pull_request.draft && 'draft' || 'ready' }}
+      - name: PR admission trigger ${{ github.event.pull_request.number }} ready
         if: ${{ github.event_name == 'pull_request' }}
         run: ':'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -984,7 +984,7 @@ jobs:
     # Keep the existing required status. A failed/cancelled matrix member must
     # fail this aggregate, even when its sibling completes successfully.
     needs: [plan, macos_build, macos_suites]
-    if: ${{ always() && (needs.plan.outputs.native == 'true' || needs.plan.result == 'failure') }}
+    if: ${{ always() && github.event_name != 'pull_request' && (needs.plan.outputs.native == 'true' || needs.plan.result == 'failure') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
