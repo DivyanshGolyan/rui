@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
-const {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
+const {existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
 const {test} = require('node:test');
@@ -825,21 +825,19 @@ test('partial compilation restores by existing prefixes without claiming an exac
   }
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
   const restore = setup.split("- name: Fetch the screen observer's pinned package graph\n")[1];
-  assert.match(restore, /steps\.screen-cache\.outputs\.restored != 'true'/);
-  const script = restore.match(/^      run: \|\n((?: {8}.*\n)+)/m)[1].replace(/^ {8}/gm, '');
-  const cwd = mkdtempSync(join(tmpdir(), 'rui-screen-restore-'));
-  try {
-    mkdirSync(join(cwd, 'src'));
-    writeFileSync(join(cwd, 'src/fetch_screen_dependencies.sh'), 'echo fetched\n');
-    const runFetch = (cold, hit) => execFileSync('bash', ['-c', script], {
-      cwd, env: {...process.env, COLD: cold, BUILD_HIT: hit}, encoding: 'utf8',
-    }).trim();
-    assert.equal(runFetch('false', 'true'), 'fetched', 'an observer-only snapshot can lack source packages');
-    mkdirSync(join(cwd, 'screen-emulator/zig-pkg'), {recursive: true});
-    assert.equal(runFetch('false', 'true'), '');
-    assert.equal(runFetch('false', 'false'), 'fetched', 'a partial snapshot may carry older pinned sources');
-    assert.equal(runFetch('true', 'true'), 'fetched');
-  } finally { rmSync(cwd, {recursive: true, force: true}); }
+  for (const screen of ['true', 'false']) {
+    for (const compiled of ['true', 'false']) {
+      for (const restored of ['true', 'false', '']) {
+        for (const build of ['true', 'false']) {
+          assert.equal(saveGuard(restore, {'steps.fixtures.outputs.screen': screen, 'inputs.compiled': compiled,
+            'steps.screen-cache.outputs.restored': restored, 'steps.caches.outputs.build-hit': build}, true),
+          screen === 'true' && compiled !== 'true' && restored !== 'true');
+        }
+      }
+    }
+  }
+  assert.match(restore, /^      run: bash src\/fetch_screen_dependencies\.sh$/m,
+    'the pin-aware package owner handles both stale and missing files');
 });
 
 test('prune retains newest partial per build or CPU prefix independently of complete snapshots', async () => {

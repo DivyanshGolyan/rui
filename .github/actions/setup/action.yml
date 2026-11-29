@@ -137,11 +137,6 @@ runs:
     - name: Fetch the screen observer's pinned package graph
       if: ${{ steps.fixtures.outputs.screen == 'true' && inputs.compiled != 'true' && steps.screen-cache.outputs.restored != 'true' }}
       shell: bash
-      env:
-        COLD: ${{ inputs.cold }}
-        BUILD_HIT: ${{ steps.caches.outputs.build-hit }}
-      run: |
-        # A general build cache saved with a prebuilt observer may lack its sources.
-        if [ "$COLD" = true ] || [ "$BUILD_HIT" != true ] || [ ! -d screen-emulator/zig-pkg ]; then
-          bash src/fetch_screen_dependencies.sh
-        fi
+      # A general build cache saved with a prebuilt observer can contain old
+      # package pins. The fetch owner downloads only the missing packages.
+      run: bash src/fetch_screen_dependencies.sh
