@@ -53,6 +53,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.candidate-ref || github.sha }}
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Verify checked-out candidate
         env:
@@ -148,21 +150,29 @@ jobs:
         # Each check's only copy; steps.py records the failed ones for a promotion to replay.
         timeout-minutes: 45
         env:
-          # A promotion tests its release executable instead of compiling rui twice more.
-          # Only this step sees it.
+          # A promotion tests its own release executable when the source installer need not run.
           RUI_UNDER_TEST: ${{ steps.release.outputs.rui }}
+          BATCH_BASE: ${{ inputs.batch-base }}
         run: |
           set -euo pipefail
           uname -sm
           git rev-parse HEAD
           zig version
-          # Repeat host-launch-integration on the shipped build, which costs a second LLVM compile.
+          # Use the exact release for stopped Stores unless this batch changes
+          # the source installer or the build inputs it reads.
+          export STOPPED_RELEASE=""
+          if [ -n "$RUI_UNDER_TEST" ] && [ -n "$BATCH_BASE" ] &&
+            git diff --quiet "$BATCH_BASE" HEAD -- install.sh release/publish.sh \
+              build.zig build.zig.zon build 'src/build_*' src/fetch_dependencies.sh \
+              src/Installation.zig src/installation_path.zig; then
+            STOPPED_RELEASE="$RUI_UNDER_TEST"
+          fi
           python3 -B tests/ci/steps.py --output-root "$RUNNER_TEMP/rui-upgrade-data" \
             'startup=RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts" zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"}' \
-            'current-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py . .' \
+            'current-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} . .' \
             'running-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
             'plain-start-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host --plain-start ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
-            'previous-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py "$RUNNER_TEMP/previous-release" .'
+            'previous-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} "$RUNNER_TEMP/previous-release" .'
       - name: Retain bounded failed-fixture diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

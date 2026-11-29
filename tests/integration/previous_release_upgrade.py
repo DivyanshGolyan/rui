@@ -25,7 +25,7 @@ from host_serve_dialect import HostServeDialect, help_text
 from host_process import canonical_fixture_root, dispose_all, start_ready_process, stop_process, wait_for, wait_for_execution_release
 
 
-def install(checkout, publisher=None, *, released=False):
+def install(checkout, publisher=None, *, released=False, source_artifact=None):
     if publisher is None:
         revision = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
@@ -35,9 +35,9 @@ def install(checkout, publisher=None, *, released=False):
         prefix = pathlib.Path(os.environ["HOME"], ".local/lib/rui")
         prefix.mkdir(parents=True, exist_ok=True)
         stage = pathlib.Path(tempfile.mkdtemp(prefix="install.", dir=prefix))
-        if released:
+        if released or source_artifact is not None:
             (stage / "bin").mkdir()
-            shutil.copy2(checkout / "bin/rui", stage / "bin/rui")
+            shutil.copy2(source_artifact if source_artifact is not None else checkout / "bin/rui", stage / "bin/rui")
             shutil.copy2(checkout / "THIRD_PARTY_NOTICES.md", stage / "THIRD_PARTY_NOTICES.md")
         else:
             subprocess.run(["zig", "build", "-Doptimize=ReleaseSafe", "--prefix", str(stage)],
@@ -305,12 +305,10 @@ def main():
     parser.add_argument("--plain-start", action="store_true",
                         help="with --running-host: install without the installer's restart, then start the candidate with rui host start in a process group that is killed when the previous Host stops")
     parser.add_argument("--candidate-release", type=pathlib.Path,
-                        help="with --running-host: install this release executable instead of building the upgrade fixture")
+                        help="install this release executable instead of building the candidate")
     parser.add_argument("previous", type=pathlib.Path)
     parser.add_argument("candidate", type=pathlib.Path)
     args = parser.parse_args()
-    if args.candidate_release and not args.running_host:
-        parser.error("--candidate-release requires --running-host")
     if args.plain_start and not args.running_host:
         parser.error("--plain-start requires --running-host")
     previous, candidate = args.previous.resolve(), args.candidate.resolve()
@@ -329,15 +327,18 @@ def main():
         os.environ["HOME"] = str(home)
         os.environ["RUI_CODEX_CREDENTIAL_FILE"] = str(root / "absent-credentials.json")
         fixture.ROOT = workspace
-        if not args.running_host:
-            publisher = install(candidate).resolve()
-        elif args.candidate_release:
+        if args.candidate_release:
             publisher = args.candidate_release.resolve()
-        else:
+        elif args.running_host:
             publisher = build_candidate_release(candidate, root)
+        else:
+            publisher = install(candidate).resolve()
         candidate_cli = Dialect(publisher)
         candidate_cli.assert_newest()
-        binary = install(previous, publisher, released=args.running_host)
+        # Use intentional source publication for the same-format reinstall. A release
+        # installer would leave an already-selected identical version in place.
+        source_artifact = publisher if args.candidate_release and not args.running_host and previous == candidate else None
+        binary = install(previous, publisher, released=args.running_host, source_artifact=source_artifact)
         previous_artifact = binary.resolve()
         previous_hash = hashlib.sha256(previous_artifact.read_bytes()).digest()
         fixture.RUI = binary
@@ -402,7 +403,15 @@ def main():
                 assert "rui.sqlite3" in before_hashes
                 print("Previous build saved the exact answer and released the Store", flush=True)
 
-                binary = install(candidate)
+                if args.candidate_release:
+                    if source_artifact is not None:
+                        binary = install(candidate, publisher, source_artifact=source_artifact)
+                    else:
+                        binary, _ = install_candidate_release(candidate, publisher, root, restart=False)
+                    assert hashlib.sha256(binary.read_bytes()).digest() == hashlib.sha256(publisher.read_bytes()).digest(), \
+                        "installed candidate differs from the release executable"
+                else:
+                    binary = install(candidate)
             assert binary.resolve() != previous_artifact, "installation did not publish a new build"
             assert hashlib.sha256(previous_artifact.read_bytes()).digest() == previous_hash, "old build changed"
             fixture.RUI = binary
