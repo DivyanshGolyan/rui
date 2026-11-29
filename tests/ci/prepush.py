@@ -223,7 +223,8 @@ def unit_target(targets, cause, graph, registry=None):
 PR_JOB = "linux pr"
 PR_COMPILE_STEP = "Compile only the binaries the selected targets need"
 PR_RUN_STEP = "Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)"
-PR_RUN_STEPS = {PR_RUN_STEP, "Run selected targets on SQLite, stopping at the first failure"}
+PR_FUSED_STEP = "Run selected targets and compile their prerequisites in one Zig graph"
+PR_RUN_STEPS = {PR_RUN_STEP, PR_FUSED_STEP, "Run selected targets on SQLite, stopping at the first failure"}
 
 
 def red_command(job, cause, available, *, compile_targets=(), graph=None):

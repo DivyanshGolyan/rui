@@ -14,7 +14,11 @@ pub fn build(b: *std.Build) void {
     const pr_ci = b.option(bool, "pr-ci", "Use the Linux x86_64 PR-only integration artifact") orelse false;
     const ci_targets = b.option([]const u8, "ci-targets", "Comma-separated CI targets to compile");
     const ci_part = b.option(ci_module.CiPart, "ci-part", "Which selected CI compiles this producer emits") orelse .all;
-    const ci: ci_module.CiArtifacts = .{ .b = b, .directory = b.option([]const u8, "ci-artifacts", "Verified native CI executables") };
+    const ci: ci_module.CiArtifacts = .{
+        .b = b,
+        .directory = b.option([]const u8, "ci-artifacts", "Verified native CI executables"),
+        .fresh_tests = b.option(bool, "ci-fresh-tests", "Run every Zig test in the in-place CI graph") orelse false,
+    };
     const ci_screen_observer = b.option([]const u8, "ci-screen-observer", "Verified baseline CI screen observer");
     const ci_mode = ci_targets != null or ci.directory != null;
     if (ci_screen_observer != null and ci_targets == null) @panic("A cached screen observer is only used by CI producers");

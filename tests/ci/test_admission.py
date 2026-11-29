@@ -364,12 +364,14 @@ class AdmissionTest(unittest.TestCase):
         gate_if = re.search(r'(?m)^        if: \$\{\{ (.*) \}\}$',
                             workflow.split(f'      - name: {gate}\n', 1)[1].split('\n      - ', 1)[0])[1]
 
-        def gate_runs(policy, compiled):
+        def gate_runs(policy, compiled, fused=False):
             expression = gate_if.replace('success()', repr(compiled)).replace('&&', ' and ')
             expression = expression.replace('steps.compile.outputs.policy', repr(policy))
+            expression = expression.replace('needs.plan.outputs.pr_fused', repr(str(fused).lower()))
             return eval(expression, {})
 
         self.assertTrue(gate_runs('', True))
+        self.assertFalse(gate_runs('', True, fused=True))
 
         plan = {'linux_compile_targets': '["test-logic"]', 'policy_skips': '["test_unchanged"]'}
         step_env = re.search(r'(?ms)^      - name: Compile only the binaries the selected targets need\n.*?^        run:',

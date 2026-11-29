@@ -203,6 +203,7 @@ jobs:
       macos_matrix: ${{ steps.select.outputs.macos_matrix }}
       policy_skips: ${{ steps.select.outputs.policy_skips }}
       pr_job: ${{ steps.select.outputs.pr_job }}
+      pr_fused: ${{ steps.select.outputs.pr_fused }}
       pr_mysql_migration: ${{ steps.select.outputs.pr_mysql_migration }}
       pr_mysql_tests: ${{ steps.select.outputs.pr_mysql_tests }}
       pr_setup_targets: ${{ steps.select.outputs.pr_setup_targets }}
@@ -432,6 +433,7 @@ jobs:
       # the compile exit so failed-phase replay can identify a compile failure.
       - name: Compile only the binaries the selected targets need
         id: compile
+        if: ${{ needs.plan.outputs.pr_fused != 'true' }}
         env:
           TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
           SKIPS: ${{ needs.plan.outputs.policy_skips }}
@@ -442,15 +444,39 @@ jobs:
               zig build --fetch=all
             fi'
       - name: Require successful policy checks before testing
-        if: ${{ success() && steps.compile.outputs.policy != 'success' }}
+        if: ${{ success() && needs.plan.outputs.pr_fused != 'true' && steps.compile.outputs.policy != 'success' }}
         env:
           POLICY: ${{ steps.compile.outputs.policy || 'not reported' }}
         run: |
           echo "::error::Policy checks: $POLICY. Selected targets did not run."
           exit 1
+      - name: Keep policy on the original temporary directory
+        if: ${{ needs.plan.outputs.pr_fused == 'true' }}
+        run: echo "RUI_POLICY_TMPDIR=${TMPDIR:-}" >> "$GITHUB_ENV"
       - name: Give tests macOS's temporary directory shape
         if: ${{ needs.plan.outputs.targets != '[]' }}
         uses: ./.github/actions/darwin-tmpdir
+      - name: Run selected targets and compile their prerequisites in one Zig graph
+        id: fused
+        if: ${{ needs.plan.outputs.pr_fused == 'true' }}
+        timeout-minutes: 35
+        env:
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          SKIPS: ${{ needs.plan.outputs.policy_skips }}
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
+        run: |
+          set -euo pipefail
+          echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
+          export RUI_ACCEPTANCE_TMPDIR="$TMPDIR"
+          unset TMPDIR
+          if [ -n "$RUI_POLICY_TMPDIR" ]; then export TMPDIR="$RUI_POLICY_TMPDIR"; fi
+          bash .github/actions/policy/beside.sh -- bash -euo pipefail -c '
+            TMPDIR="$RUI_ACCEPTANCE_TMPDIR" python3 -B tests/ci/run_selected.py "$TARGETS" --in-place
+            zig build --fetch=all'
+          if ! grep -qx 'policy=success' "$GITHUB_OUTPUT"; then
+            echo '::error::Policy checks did not pass for the combined build and acceptance.'
+            exit 1
+          fi
       - name: Wait for MySQL 8.4
         if: ${{ needs.plan.outputs.pr_mysql_migration == 'true' }}
         run: |
@@ -458,7 +484,7 @@ jobs:
             || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
       - name: Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)
         id: selected
-        if: ${{ needs.plan.outputs.targets != '[]' }}
+        if: ${{ needs.plan.outputs.targets != '[]' && needs.plan.outputs.pr_fused != 'true' }}
         timeout-minutes: 35
         env:
           TARGETS: ${{ needs.plan.outputs.targets }}
