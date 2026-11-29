@@ -31,6 +31,10 @@ on:
         description: Check native macOS restamping and startup on one actual Rui core
         type: boolean
         default: false
+      linked_identity_smoke:
+        description: Test native linker combinations on the real startup C files and a small Zig main
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -88,7 +92,65 @@ jobs:
           targets: '["host-launch-integration"]'
           cache-part: compiled
           publish-caches: 'false'
+      - name: Exercise native Apple and Zig linkers with the real launcher constructor
+        if: ${{ inputs.linked_identity_smoke }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          source="$PWD/src"
+          work="$RUNNER_TEMP/linker-smoke"
+          mkdir "$work"
+          cd "$work"
+          cat > main.zig <<'ZIG'
+          const std = @import("std");
+          extern const rui_probe_stamp: u8;
+          pub fn main(init: std.process.Init) !void {
+              if (init.minimal.args.vector.len != 2) return error.MissingVersionArgument;
+              std.debug.print("stamp={d}\n", .{rui_probe_stamp});
+          }
+          ZIG
+          echo 'const unsigned char rui_probe_stamp = 42;' > stamp.c
+          python3 -B - "$source" <<'PYTHON'
+          import pathlib
+          import subprocess
+          import sys
+
+          source = pathlib.Path(sys.argv[1])
+          launcher, identity = (str(source / file) for file in ("host_launch.c", "host_identity.c"))
+          zig = ["-target", "aarch64-macos", "-O", "ReleaseSafe", "-lc"]
+          apple = ["xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=15.0", "-O2"]
+
+          def build(*args):
+              print("Compiling", *args, flush=True)
+              return subprocess.run(args, timeout=70, check=False).returncode == 0
+
+          def probe(name):
+              try:
+                  result = subprocess.run([f"./{name}", "--version"], timeout=5, capture_output=True, text=True)
+              except subprocess.TimeoutExpired:
+                  print(name, "timed out", flush=True)
+                  return False
+              output = (result.stdout + result.stderr).strip()
+              print(name, result.returncode, output, flush=True)
+              return result.returncode == 0 and output == "stamp=42"
+
+          good = build("zig", "build-exe", "main.zig", launcher, identity, "stamp.c", *zig, "-femit-bin=monolithic") and probe("monolithic")
+          assert good, "ordinary native control failed"
+          for src, stem in ((launcher, "host-launch"), (identity, "host-identity"), ("stamp.c", "stamp")):
+              assert build(*apple, "-c", src, "-o", f"{stem}.o")
+          assert build("zig", "build-obj", "main.zig", *zig, "-femit-bin=zig-main.o")
+          builders = {
+              "zig-direct": ["zig", "build-exe", "zig-main.o", "host-launch.o", "host-identity.o", "stamp.o", *zig, "-femit-bin=zig-direct"],
+              "apple-direct": [*apple, "zig-main.o", "host-launch.o", "host-identity.o", "stamp.o", "-o", "apple-direct"],
+          }
+          if build("zig", "build-obj", "main.zig", launcher, identity, *zig, "-femit-bin=zig-composite.o"):
+              builders["zig-composite"] = ["zig", "build-exe", "zig-composite.o", "stamp.o", *zig, "-femit-bin=zig-composite"]
+          results = {name: build(*command) and probe(name) for name, command in builders.items()}
+          print("Linker results", results, flush=True)
+          assert results["apple-direct"], "Apple's direct link did not start"
+          PYTHON
       - name: Build native Rui and relink only a changed identity
+        if: ${{ !inputs.linked_identity_smoke }}
         shell: bash
         run: |
           set -euo pipefail
@@ -98,6 +160,7 @@ jobs:
           /usr/bin/time -p zig build "${options[@]}" -Dtrial-version=0.101.10001 "-Dtrial-revision=$source" --prefix "$RUNNER_TEMP/first"
           /usr/bin/time -p zig build "${options[@]}" -Dtrial-version=0.101.10002 "-Dtrial-revision=$source" --prefix "$RUNNER_TEMP/second"
       - name: Compare native Mach-O code sections
+        if: ${{ !inputs.linked_identity_smoke }}
         shell: bash
         run: |
           set -euo pipefail
@@ -132,6 +195,7 @@ jobs:
           print("Identical native code SHA-256", left)
           PYTHON
       - name: Verify native signatures, versions and help
+        if: ${{ !inputs.linked_identity_smoke }}
         shell: bash
         run: |
           set -euo pipefail
@@ -168,6 +232,7 @@ jobs:
           assert run([first, "--help"]) == run([second, "--help"])
           PYTHON
       - name: Run full native startup on the restamped executable
+        if: ${{ !inputs.linked_identity_smoke }}
         shell: bash
         run: |
           set -euo pipefail
@@ -175,6 +240,7 @@ jobs:
           if [ -n "${RUI_CI_SCREEN_OBSERVER:-}" ]; then options+=("-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"); fi
           zig build host-launch-integration "${options[@]}"
       - name: Verify the native debug companion
+        if: ${{ !inputs.linked_identity_smoke }}
         timeout-minutes: 3
         shell: bash
         run: |
