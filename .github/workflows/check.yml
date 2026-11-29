@@ -836,6 +836,7 @@ jobs:
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
+          CLOCK_WITNESSES: ${{ inputs.promotion && runner.environment == 'github-hosted' && '--parallel-clock-witnesses' || '' }}
           PACKED_GROUPS: ${{ toJSON(matrix.groups || fromJSON('[]')) }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
@@ -846,7 +847,7 @@ jobs:
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
           zig fmt --check --ast-check build.zig build src
           if [ "$PACKED_GROUPS" = "[]" ]; then
-            python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY
+            python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES
             exit
           fi
           groups=$(jq -ce '.[]' <<<"$PACKED_GROUPS")
@@ -856,7 +857,7 @@ jobs:
             targets=$(jq -ce '.targets' <<<"$group")
             part=$(jq -er '.part' <<<"$group")
             printf -v command '%q ' timeout --kill-after=15s 35m python3 -B tests/ci/run_selected.py "$targets" \
-              --check-part "$part" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY
+              --check-part "$part" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES
             diagnostics='${RUI_FAILURE_ARTIFACTS:-${RUNNER_TEMP:-/tmp}/rui-failure-artifacts}'
             steps+=("$name=RUI_FAILURE_ARTIFACTS=\"$diagnostics/$name\" $command")
           done <<<"$groups"
@@ -972,6 +973,7 @@ jobs:
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
+          CLOCK_WITNESSES: ${{ inputs.promotion && runner.environment == 'github-hosted' && '--parallel-clock-witnesses' || '' }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
@@ -980,7 +982,7 @@ jobs:
           test "$(uname -m)" = arm64
           echo "Native execution CPUs: $(sysctl -n hw.logicalcpu); memory bytes: $(sysctl -n hw.memsize)"
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY
+          python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES
       - name: Retain bounded failed-fixture diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
