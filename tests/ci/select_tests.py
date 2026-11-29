@@ -612,6 +612,9 @@ UNIT_HARNESS = ("tests/ci/unit_test_runner.py", "tests/ci/store_shards.py", "tes
                 "tests/ci/unit_test_names.py")
 RULES += ((UNIT_HARNESS, ("test-native", "test-store"), ("test-native", "test-store"),
            "Unit harness: the generated test runner and shard launcher of the sharded unit roots"),)
+STORE_MYSQL_TIMES = "tests/ci/unit_store_mysql_times.json"
+RULES += (((STORE_MYSQL_TIMES,), ("test-store",), (),
+           "Live MySQL Store shard timing profile"),)
 RULES += ((("tests/ci/vaxis_test_owners.json", "tests/ci/verify_vaxis_test_owners.py"),
            VAXIS_CLIPBOARD_TARGETS, VAXIS_CLIPBOARD_TARGETS,
            "Pinned Vaxis invariant owners: verify the external source and reader tests"),)
@@ -753,7 +756,7 @@ PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-h2",
 
 CI_RUNNABLE = frozenset(PR_UNIT_ROOTS | CHECK_COVERS | {covered for cases in FIXTURE_COVERS.values() for covered in cases}
                         | set(FIXTURE_COVERS) | {"test-vaxis-clipboard"})
-STORE_PATHS = ("src/store.zig", "src/store/*", *UNIT_HARNESS)
+STORE_PATHS = ("src/store.zig", "src/store/*", STORE_MYSQL_TIMES, *UNIT_HARNESS)
 
 
 PR_OWN_FILE_TARGETS = frozenset({"mysql-wire-integration", "measurement-check"})

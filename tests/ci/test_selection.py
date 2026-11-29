@@ -2853,6 +2853,11 @@ class MysqlTestModulesTest(unittest.TestCase):
 
 
 class UnitHarnessSelectionTest(unittest.TestCase):
+    def test_live_mysql_timings_select_only_store_on_the_pr(self):
+        result = select(["tests/ci/unit_store_mysql_times.json"], "review", AVAILABLE)
+        self.assertEqual(result["fast_targets"], ["test-store"])
+        self.assertEqual(result["native_targets"], [])
+
     def test_runner_and_launcher_changes_run_the_sharded_roots_on_the_pr(self):
         from select_tests import UNIT_HARNESS
         for path in UNIT_HARNESS:
