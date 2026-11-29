@@ -56,9 +56,9 @@ class HandoffTest(unittest.TestCase):
         zig.write_text('''#!/usr/bin/env python3
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
-import time
 if sys.argv[2] == 'ci-build':
     Path('compiled').write_text(' '.join(sys.argv[1:]))
     # A fresh fetch, or the package sources setup restored for a single job's own compile.
@@ -69,8 +69,11 @@ if sys.argv[2] == 'ci-build':
         sys.exit(int(os.environ['BUILD_EXIT']))
     if '-Dci-targets=check-full' in sys.argv and not any(arg.startswith('-Drui-under-test=') for arg in sys.argv):
         if os.environ.get('TEST_RELEASE_AFTER_FALLBACK'):
-            Path('fallback-started').touch()
-            time.sleep(30)
+            signal.alarm(90)
+            Path('fallback-started').write_text('started\\n')
+            # Only the producer's cancellation should release this fallback.
+            Path('fallback-finish').read_bytes()
+            sys.exit(91)
     destination = Path(sys.argv[sys.argv.index('--prefix') + 1]) / 'bin'
     destination.mkdir(parents=True, exist_ok=True)
     binary = destination / 'test-tests'
@@ -142,17 +145,16 @@ else:
         gh.write_text(f'''#!/bin/sh
 if [ "$1" = api ]; then
     test "$2" = 'repos/owner/repo/actions/runs/123/artifacts?name=rui-{target}&per_page=1' || exit 1
-    for attempt in $(seq 40); do
-        if [ -f fallback-started ]; then
-            echo '{{"artifacts": [{{"expired": false}}]}}'
-            exit 0
-        fi
-        sleep 0.05
-    done
-    echo '{{"artifacts": []}}'
+    if [ "$TEST_RELEASE_AFTER_FALLBACK" = yes ]; then
+        IFS= read -r event < fallback-started && test "$event" = started || exit 1
+        touch release-available
+        echo '{{"artifacts": [{{"expired": false}}]}}'
+    else
+        echo '{{"artifacts": []}}'
+    fi
     exit 0
 fi
-if [ "$TEST_RELEASE_AFTER_FALLBACK" = yes ] && [ ! -f fallback-started ]; then exit 1; fi
+if [ "$TEST_RELEASE_AFTER_FALLBACK" = yes ] && [ ! -f release-available ]; then exit 1; fi
 test "$5" = owner/repo && test "$7" = rui-{target} || exit 1
 while [ "$1" != --dir ]; do shift; done
 cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
@@ -166,6 +168,8 @@ fi
         debug = built / 'rui.debug'
         cases = [('source', False), ('unrelated', False)]
         if linux:
+            os.mkfifo(self.root / 'fallback-started')
+            os.mkfifo(self.root / 'fallback-finish')
             cases.append(('source', True))
         for revision, delayed in cases:
             os.environ['TEST_RELEASE_AFTER_FALLBACK'] = 'yes' if delayed else ''
@@ -190,7 +194,7 @@ fi
                     if linux:
                         self.assertEqual((binaries / 'rui.debug').read_bytes(), debug.read_bytes())
                     if delayed:
-                        self.assertTrue((self.root / 'fallback-started').is_file())
+                        self.assertTrue((self.root / 'release-available').is_file())
                     else:
                         self.assertIn('-Drui-under-test=', (self.root / 'compiled').read_text())
                     self.assertIn(f'-Drui-under-test={path}', command)
