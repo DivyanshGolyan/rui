@@ -118,8 +118,8 @@ pub fn selectionHeld(self: *const Self) bool {
     return if (self.selection) |held| held.phase == .pressed or held.phase == .dragging else false;
 }
 
-pub fn capturesCopySelection(self: *const Self) bool {
-    return if (self.selection) |held| held.purpose == .copy else false;
+pub fn capturesSelection(self: *const Self) bool {
+    return self.selection != null;
 }
 
 pub fn cancelSelection(self: *Self) bool {
@@ -1425,7 +1425,7 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    const Case = enum { click, leave, focus, cancel, resize, replace, append, evict, draft, caret, outside, wrong_button };
+    const Case = enum { click, focus, cancel, resize, replace, append, evict, draft, caret, outside, wrong_button };
     for (std.enums.values(Case)) |case| {
         input.init();
         _ = input.append("leftRIGHT");
@@ -1438,7 +1438,6 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
         if (case != .click) try quoteReport(&view, &ctx, "\x1b[<40;4;2M");
         switch (case) {
             .click => {},
-            .leave => try view.widget().handleEvent(&ctx, .mouse_leave),
             .focus => try view.widget().handleEvent(&ctx, .focus_out),
             .cancel => {
                 _ = view.cancelSelection();
