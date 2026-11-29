@@ -125,12 +125,12 @@ There is no separate compaction-attempt limit, aggregate Turn request allowance 
 The provider capability owns policy defaults; a Session stores only nullable overrides for `compaction_trigger` and `output_reservation` (heuristic headroom, not a provider output limit).
 An omitted update preserves an override and explicit `null` (CLI `default`) resets it.
 Policy resolves once before purpose selection and freezes on the admitted Operation, together with the model's effective context window, read in the same INSERT with no extra Store round.
-Only absence of a catalog source selects shipped facts; an authoritative saved generation with a missing model or null window uses the 128,000-token unlisted estimate, and a non-null window, zero included, is preserved.
+Only absence of a catalog source selects shipped facts; an authoritative saved generation with a missing model or null window uses the unlisted estimate, and a non-null window, zero included, is preserved.
 A retry keeps the original window; an overflowing compaction's settlement and successor admission derive escalation from that failed Operation's frozen window and reservation.
 Later settings or capability changes never change its purpose or retry policy.
 
 Default trigger: the connection's provider trigger, capped at 90% of the selected catalog window and at 90% of the model's listed price step (the input size above which the provider charges more).
-`codex` and `chatgpt` use 244,800 tokens (90% of 272K, where OpenAI doubles input price); an unlisted window gives at most 115,200, which is also the legacy null-threshold value.
+The provider triggers, known price steps and unlisted estimate live in [product defaults](../../src/product_defaults.zig).
 An explicit count above the exact model's known window is `compact_at_too_large`; an unlisted model has no known-window refusal (D166).
 Inspection's `context_estimate` is null unless the next call's purpose depends on it, so when shown it reaches the trigger exactly when a call admitted now compacts, which is what the footer's `0% context left` means.
 
