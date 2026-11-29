@@ -96,12 +96,13 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         p['typecheck_macos'] = False
         p['linux_memory_checks'] = False
     p['native_required'] = bool(p['native_targets'])
+    pr_job = ((ready_pr and kind == ChangeKind.NORMAL)
+              or (focused_diagnostic and linux_targets is _UNSET and native_targets is _UNSET and bool(p['targets'])))
     compile_targets = list(p['targets'])
-    if ready_pr and kind == ChangeKind.NORMAL and p.get('unit_compile_required', False):
+    if pr_job and p.get('unit_compile_required', False):
         if not {'test', 'check', 'check-full'} & set(compile_targets):
             compile_targets = sorted(set(compile_targets) | {'test'})
     p['linux_compile_targets'] = compile_targets
-    pr_job = ready_pr and kind == ChangeKind.NORMAL
     outputs = dict(
         pr_job=pr_job,
         pr_mysql_migration=pr_job and bool(p.get('mysql_migration', False)),

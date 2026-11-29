@@ -11,6 +11,7 @@ import argparse
 import os
 from pathlib import Path
 import platform
+import re
 import subprocess
 import sys
 import time
@@ -35,9 +36,17 @@ def download(run_id, repository, name, destination, sleep=time.sleep):
 
 
 def fetch(run_id, repository, target, version, sha, destination, sleep=time.sleep):
-    name = f"rui-{version}-{target}"
     destination.mkdir(parents=True, exist_ok=True)
     download(run_id, repository, f"rui-{target}", destination, sleep)
+    if version is None:
+        # Selected can compile its other actors beside Release build without
+        # waiting for the version output. The executable must still report HEAD.
+        versions = [match[1] for path in destination.iterdir()
+                    if (match := re.fullmatch(r"rui-(0\.\d+\.\d+)-" + re.escape(target) + r"\.tar\.gz", path.name))]
+        if len(versions) != 1:
+            raise SystemExit(f"expected one release archive for {target}")
+        version = versions[0]
+    name = f"rui-{version}-{target}"
     extracted = subprocess.run(["tar", "-xzf", str(destination / f"{name}.tar.gz"), "-C", str(destination)],
                                check=False, stdout=STDERR)
     if extracted.returncode != 0:

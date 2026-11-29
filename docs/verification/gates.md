@@ -54,7 +54,7 @@ The executable minimum is [select_tests.py](../../tests/ci/select_tests.py), usi
 
 The [selector](../../tests/ci/select_tests.py) owns target and path selection.
 [Check](../../.github/workflows/check.yml) owns PR job order and failure handling.
-A manual Selected checks run uses the PR target selection for its chosen diff. Set `full_selection=true` to run the broader Linux selection, or pass `linux_targets` and `native_targets` to name the cases to replay.
+A manual Selected checks run uses the PR target selection and single Linux job for its chosen diff. Set `full_selection=true` to run the broader Linux selection, or pass `linux_targets` and `native_targets` to name the cases to replay.
 [Promote](../../.github/workflows/promote.yml) runs broader qualification on main; see [landing cadence](release.md#landing-cadence) for what must pass before release.
 
 Read the affected subsystem’s [required evidence](../../VERIFICATION.md#contract-index) for behavior the selected checks must demonstrate.
@@ -152,7 +152,7 @@ Workers accept either one whole part or exactly the unit and rest parts, with di
 Extraction rejects traversal, special files, hardlinks and symlinks.
 On any mismatch or rejection the worker discards the artifact, fetches pinned packages and compiles its own checkout with `ci-build`, stating why; a failed local fetch or compile stops the worker with its exit status.
 The receipt records compilation, never a test result.
-Gates then execute through the existing driver with `-Dci-artifacts=.zig-cache/o/ci-compiled`.
+Gates then execute through the existing driver with `-Dci-artifacts=.zig-cache/o/ci-compiled`. On macOS Promote, the producer compiles the other actors while Release build creates its archive. The producer uses the archive's executable for the ReleaseSafe gates once it reports the planned release version and exact commit. If the archive cannot be verified, the producer compiles the original gate executables locally.
 Go tests, the string sanitizer and fixture C helpers compile fresh in their worker.
 Every selected gate executes on the run's own revision; no earlier result substitutes for execution.
 
@@ -169,7 +169,7 @@ Uploads expire after three days.
 Successful gates do not capture.
 Native observation failure metadata is copied after reap and before temporary-root deletion.
 
-[Cache maintenance](../../.github/workflows/cache-maintenance.yml) warms production compilation (`baseline`), the Linux split producer partitions (`compiled` and `compiled-unit`) and macOS's single producer (`compiled`, all parts) after trusted main pushes that change build, dependency or maintenance inputs.
+[Cache maintenance](../../.github/workflows/cache-maintenance.yml) warms production compilation (`baseline`), the Linux split producer partitions (`compiled` and `compiled-unit`) and macOS's single producer (`compiled`, all parts) after trusted main pushes that change dependency pins, native build scripts or cache setup. The workflow can also be run manually on `main` to fill caches after a build graph change.
 The producer warmers run the same `build_artifact.py build` command as Selected checks and Promote, using `rest` and `unit` respectively with the full promotion core (`check-full`, `test-logic`, `admission-debug-integration`).
 The warmers retain their 120-minute job budget and have a derived 92-minute compile step. Baseline stays at 30 minutes, runner maintenance at 15, previous release at 45, Linux unit/typecheck at 15, cache proof/codegen at 20, ordinary Linux shards at 35 and Renderer contracts at 45. A job that absorbs others may take a budget up to the sum of the budgets it replaces, and no other existing budget rises. The macOS producer absorbs `macos_build_unit`, so it rises from 60 to 90 minutes (120 is the sum), and its compile step from 32 to 62 minutes (the same 28-minute setup and save allowance). macOS suites absorb the three former suite rows, so the job rises from 35 to 60 minutes (105 is their sum) and its native step to 45 minutes. Only the measured, sufficiently long jobs receive derived work-step deadlines.
 A build partition restores its own newest snapshot, for the current dependencies first and then across a dependency repin; a partition with neither, such as one only pull requests run, starts from that baseline for the current dependencies, and no partition restores another's snapshot.

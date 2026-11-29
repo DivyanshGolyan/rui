@@ -193,6 +193,24 @@ class SelectionTest(unittest.TestCase):
         self.assertIsNone(self.select(jobs=[job(started_at=AFTER), legacy(101, started_at=BEFORE)]).job_id)
         self.assertEqual(self.select(jobs=[job(), legacy(101, started_at=AFTER)]).job_id, 100)
 
+    def test_a_failed_preflight_restarts_linux_when_a_release_could_clear_it(self):
+        def plan(job_id, attempt, started, outcome):
+            return job(job_id, name=owner.PLAN_JOB, run_attempt=attempt, started_at=started, conclusion=outcome,
+                       steps=[{"name": owner.PREFLIGHT_STEP, "conclusion": outcome}])
+
+        failed = plan(101, 1, BEFORE, "failure")
+        for plans, admission, attempt, expected in (
+                ([failed], job(started_at=AFTER), 1, 101),
+                ([plan(101, 1, AFTER, "failure")], job(started_at=BEFORE), 1, None),
+                ([failed], job(102, run_attempt=2, started_at=AFTER), 2, 101),
+                ([plan(101, 1, BEFORE, "success")], job(102, run_attempt=2), 2, 102),
+                ([failed, plan(103, 2, BEFORE, "success")], job(104, run_attempt=3), 3, 104),
+                ([failed, plan(103, 2, BEFORE, "failure")], job(104, run_attempt=3, started_at=AFTER), 3, 103),
+                ([failed, plan(103, 2, AFTER, "failure")], job(104, run_attempt=3), 3, None)):
+            with self.subTest(plans=plans, admission=admission):
+                selection = self.select(runs=[run(run_attempt=attempt)], jobs=[*plans, admission])
+                self.assertEqual(selection.job_id, expected)
+
     def test_legacy_run_reruns_its_policy_job_once_completed(self):
         selection = self.select(jobs=[legacy()])
         self.assertEqual(selection.job_id, 100)
@@ -260,8 +278,8 @@ class GitHub:
             rows = self.next_runs if self.run_reads > 1 and self.next_runs is not None else self.runs
             key = "workflow_runs"
         elif re.fullmatch(r"actions/runs/\d+/jobs", path):
-            if query.get("filter") != ["latest"]:
-                raise AssertionError("must read only the latest execution's jobs")
+            if query.get("filter") != ["all"]:
+                raise AssertionError("must read jobs carried forward from earlier attempts")
             run_id = int(path.split("/")[2])
             rows, key = [item for item in self.jobs if item["run_id"] == run_id], "jobs"
         else:
@@ -639,17 +657,22 @@ class AdapterTest(unittest.TestCase):
                       output.split("::error::")[-1])
 
     def test_actual_workflow_admission_reads_the_newest_release_and_fails_without_it(self):
-        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/check.yml").read_text()
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/check.yml").read_text()
+        guard = (root / "tests/ci/require_wire.sh").read_text()
         admission = workflow_job(workflow, "admission")
+        plan = workflow_job(workflow, "plan")
         self.assertIn("fetch-depth: 0", admission)
         self.assertIn("sparse-checkout-cone-mode: false", admission)
         for path in ("tests/ci", "openapi.json", "src/wire_version.zig", "src/protocol.zig"):
             self.assertIn(f"            {path}\n", admission)
-        self.assertIn("test_wire_version.WireVersionTest.test_wire_contract_changes_bump_wire_version", admission)
-        self.assertIn("test_wire_version.WireVersionTest.test_wire_version_moves_once_per_release", admission)
-        self.assertIn("git rev-parse --verify -q origin/main", admission)
-        self.assertIn("::error::", admission)
-        self.assertIn("grep -q skipped", admission)
+        for body in (plan.split(owner.PREFLIGHT_STEP, 1)[1], admission.split(owner.WIRE_STEP, 1)[1]):
+            self.assertIn("bash tests/ci/require_wire.sh", body)
+        self.assertIn("test_wire_version.WireVersionTest.test_wire_contract_changes_bump_wire_version", guard)
+        self.assertIn("test_wire_version.WireVersionTest.test_wire_version_moves_once_per_release", guard)
+        self.assertIn("git rev-parse --verify -q origin/main", guard)
+        self.assertIn("::error::", guard)
+        self.assertIn("grep -q skipped", guard)
 
     def test_actual_workflow_keeps_policy_gate_and_admission_dependency_and_fetches_tags(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/check.yml").read_text()

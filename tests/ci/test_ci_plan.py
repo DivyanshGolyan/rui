@@ -113,7 +113,7 @@ class PlanTest(unittest.TestCase):
                 original = selection(documentation)
                 before = deepcopy(original)
                 kind = ChangeKind.DOCUMENTATION if documentation else ChangeKind.NORMAL
-                pr_job = name == 'ready' and not documentation
+                pr_job = name in ('ready', 'manual') and not documentation
                 with patch('select_tests.tree_graph', side_effect=AssertionError('plan performed I/O')):
                     result = plan(original, event_name=event, draft=draft,
                                   promotion=promotion, change_kind=kind)
@@ -300,9 +300,12 @@ class PlanTest(unittest.TestCase):
                 manual = plan(source, event_name='workflow_dispatch',
                               draft=False, promotion=False, change_kind=ChangeKind.NORMAL).outputs
                 self.assertEqual(manual['targets'], fast)
+                self.assertEqual(manual['pr_job'], bool(fast))
+                self.assertEqual(manual['linux_matrix'], {'include': []})
                 full = plan(source, event_name='workflow_dispatch', full_selection=True,
                             draft=False, promotion=False, change_kind=ChangeKind.NORMAL).outputs
                 self.assertEqual(full['targets'], targets)
+                self.assertFalse(full['pr_job'])
                 for key in ('cache_execution', 'linux_memory', 'retry', 'typecheck_macos'):
                     self.assertTrue(full[key], key)
                 promoted = plan(source, event_name='workflow_dispatch',
@@ -312,13 +315,13 @@ class PlanTest(unittest.TestCase):
 
 
 class PrMySqlMigrationTest(unittest.TestCase):
-    def test_only_a_ready_normal_pull_request_with_a_migration_change_starts_mysql(self):
+    def test_ready_pr_and_default_diagnostics_start_mysql_for_migration_changes(self):
         cases = (
             ('ready', 'pull_request', False, False, ChangeKind.NORMAL, True, True),
             ('ready, no migration change', 'pull_request', False, False, ChangeKind.NORMAL, False, False),
             ('ready, documentation', 'pull_request', False, False, ChangeKind.DOCUMENTATION, True, False),
             ('draft', 'pull_request', True, False, ChangeKind.NORMAL, True, False),
-            ('manual', 'workflow_dispatch', False, False, ChangeKind.NORMAL, True, False),
+            ('manual', 'workflow_dispatch', False, False, ChangeKind.NORMAL, True, True),
             ('promotion', 'workflow_dispatch', False, True, ChangeKind.NORMAL, True, False),
             ('compile only', 'push', False, False, ChangeKind.NORMAL, True, False),
         )

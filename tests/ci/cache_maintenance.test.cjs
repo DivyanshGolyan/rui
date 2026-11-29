@@ -442,6 +442,11 @@ test('cleanup follows every cache producer, including failed workflows with succ
   assert.match(jobs.workflow_run, /branches: \[main\]/);
   assert.match(jobs.workflow_run, /workflows: \[Selected checks, Promote, Renderer contracts\]/);
   assert.match(jobs.prune, /github\.event\.workflow_run\.event != 'pull_request'/);
+  assert.match(workflow, /^  workflow_dispatch:$/m);
+  assert.doesNotMatch(jobs.push, /'build\.zig\*?'/);
+  for (const pin of ['build.zig.zon', 'screen-emulator/build.zig.zon', 'src/build_*']) {
+    assert.ok(jobs.push.includes(`'${pin}'`), `${pin} must trigger compilation warming`);
+  }
   for (const file of readdirSync(directory).filter(file => file.endsWith('.yml') && file !== 'cache-maintenance.yml')) {
     const producer = readFileSync(`${directory}/${file}`, 'utf8');
     if (!/uses: (?:\.\/\.github\/actions\/setup|actions\/cache(?:\/save)?@)/.test(producer)) continue;
