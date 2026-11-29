@@ -466,6 +466,7 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.targets }}
           SKIPS: ${{ needs.plan.outputs.policy_skips }}
+          QUARANTINE: ${{ needs.plan.outputs.quarantine }}
         run: |
           set -euo pipefail
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -473,7 +474,7 @@ jobs:
           unset TMPDIR
           if [ -n "$RUI_POLICY_TMPDIR" ]; then export TMPDIR="$RUI_POLICY_TMPDIR"; fi
           bash .github/actions/policy/beside.sh -- bash -euo pipefail -c '
-            TMPDIR="$RUI_ACCEPTANCE_TMPDIR" python3 -B tests/ci/run_selected.py "$TARGETS" --in-place
+            TMPDIR="$RUI_ACCEPTANCE_TMPDIR" python3 -B tests/ci/run_selected.py "$TARGETS" --in-place --quarantine "$QUARANTINE"
             zig build --fetch=all'
           if ! grep -qx 'policy=success' "$GITHUB_OUTPUT"; then
             echo '::error::Policy checks did not pass for the combined build and acceptance.'

@@ -507,6 +507,16 @@ class AdmissionTest(unittest.TestCase):
         self.assertNotIn('needs.linux.result', text)
         self.assertIn('${{ github.event.pull_request.draft }}', text)
 
+    def test_both_linux_pr_acceptance_paths_apply_the_quarantine_plan(self):
+        worker = job(CHECK.read_text(), 'pr_linux')
+        for name in (
+            'Run selected targets and compile their prerequisites in one Zig graph',
+            'Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)',
+        ):
+            self.assertIn('--quarantine "$QUARANTINE"', step_script(worker, name))
+            section = worker.split('- name: ' + name, 1)[1].split('      - name:', 1)[0]
+            self.assertIn('QUARANTINE: ${{ needs.plan.outputs.quarantine }}', section)
+
     def test_native_aggregate_requires_real_producers_and_every_suite(self):
         script = step_script(job(CHECK.read_text(), 'macos'), 'Require every selected Apple Silicon part')
         self.assertNotIn('UNIT', script)
