@@ -252,7 +252,7 @@ jobs:
           COMPILE_ONLY: ${{ inputs.compile_only || false }}
           LINUX_TARGETS: ${{ inputs.linux_targets || '' }}
           NATIVE_TARGETS: ${{ inputs.native_targets || '' }}
-          FULL_SELECTION: ${{ inputs.full_selection || false }}
+          FULL_SELECTION: ${{ inputs.full_selection || inputs.cache_profile || false }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
@@ -336,9 +336,8 @@ jobs:
         with:
           skips: ${{ needs.plan.outputs.policy_skips }}
   pr_linux:
-    # A ready PR's whole run: one runner sets up once, runs policy, compiles only what its
-    # PR-tier targets need and runs them, cheapest first. Formatting, compilation and
-    # policy must pass before the suites run. The first failed target stops the rest.
+    # Ready PRs and default diagnostics share one runner. Formatting,
+    # compilation and policy must pass before the suites run.
     name: linux pr
     needs: plan
     if: ${{ needs.plan.outputs.pr_job == 'true' }}
@@ -346,6 +345,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+    env:
+      RUI_FOCUSED_DIAGNOSTIC: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -360,7 +361,7 @@ jobs:
           # Restore the Linux producer's snapshot that main publishes (linux_build); its
           # C objects and build runner serve this job's one compile of every selected root.
           cache-part: compiled
-          # Only main saves caches; this job runs only for pull requests.
+          # The PR compiler profile restores main's cache without publishing.
           publish-caches: 'false'
       - name: Log the CI host and compiled cache match
         env:
@@ -642,9 +643,13 @@ jobs:
         timeout-minutes: 62
         env:
           TARGETS: ${{ needs.plan.outputs.native_targets }}
+          PROMOTION: ${{ inputs.promotion || false }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           sysctl hw.ncpu hw.memsize vm.swapusage
-          /usr/bin/time -l python3 -B tests/ci/build_artifact.py build "$TARGETS" --part all
+          options=()
+          if [ "$PROMOTION" = true ]; then options+=(--release-executable); fi
+          /usr/bin/time -l python3 -B tests/ci/build_artifact.py build "$TARGETS" --part all "${options[@]}"
           sysctl vm.swapusage
       - name: Save reusable caches even after failure
         if: ${{ always() }}

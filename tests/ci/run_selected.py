@@ -3,12 +3,13 @@
 import argparse
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
 
 from select_tests import execution_batches
-from build_artifact import pr_ci
+from build_artifact import RELEASE_EXECUTABLE, pr_ci
 import quarantine
 from report_issue import fixtures
 from steps import record_failure
@@ -82,6 +83,10 @@ def summarize(line):
 
 def command(batch, ci_artifacts=None):
     artifacts = ["-Dci-artifacts=" + ci_artifacts] if ci_artifacts else []
+    if ci_artifacts:
+        executable = Path(ci_artifacts) / RELEASE_EXECUTABLE
+        if executable.is_file():
+            artifacts.append(f"-Drui-under-test={executable}")
     mode = ["-Dpr-ci=true"] if pr_ci() else []
     return ["zig", "build", *batch, *mode, *artifacts, "--summary", "all", "--test-timeout", TEST_TIMEOUT]
 

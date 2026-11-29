@@ -54,7 +54,7 @@ The executable minimum is [select_tests.py](../../tests/ci/select_tests.py), usi
 
 The [selector](../../tests/ci/select_tests.py) owns target and path selection.
 [Check](../../.github/workflows/check.yml) owns PR job order and failure handling.
-A manual Selected checks run uses the PR target selection for its chosen diff. Set `full_selection=true` to run the broader Linux selection, or pass `linux_targets` and `native_targets` to name the cases to replay.
+A manual Selected checks run uses the PR target selection and single Linux job for its chosen diff. Set `full_selection=true` to run the broader Linux selection, or pass `linux_targets` and `native_targets` to name the cases to replay.
 [Promote](../../.github/workflows/promote.yml) runs broader qualification on main; see [landing cadence](release.md#landing-cadence) for what must pass before release.
 
 Read the affected subsystem’s [required evidence](../../VERIFICATION.md#contract-index) for behavior the selected checks must demonstrate.
@@ -152,7 +152,7 @@ Workers accept either one whole part or exactly the unit and rest parts, with di
 Extraction rejects traversal, special files, hardlinks and symlinks.
 On any mismatch or rejection the worker discards the artifact, fetches pinned packages and compiles its own checkout with `ci-build`, stating why; a failed local fetch or compile stops the worker with its exit status.
 The receipt records compilation, never a test result.
-Gates then execute through the existing driver with `-Dci-artifacts=.zig-cache/o/ci-compiled`.
+Gates then execute through the existing driver with `-Dci-artifacts=.zig-cache/o/ci-compiled`. On macOS Promote, the producer compiles the other actors while Release build creates its archive. The producer uses the archive's executable for the ReleaseSafe gates once it reports the planned release version and exact commit. If the archive cannot be verified, the producer compiles the original gate executables locally.
 Go tests, the string sanitizer and fixture C helpers compile fresh in their worker.
 Every selected gate executes on the run's own revision; no earlier result substitutes for execution.
 

@@ -101,6 +101,23 @@ class FetchTest(unittest.TestCase):
                     self.assertNotEqual(result.returncode, 0)
                     self.assertEqual(result.stdout, "")
 
+    def test_from_archive_name_still_requires_the_expected_commit(self):
+        for revision in (SHA, 'b' * 40):
+            with self.subTest(revision=revision):
+                root, _, bin_dir = self.fixture(revision, 0, f"rui {VERSION} ({revision})", False)
+                destination = root / "out"
+                search = os.environ["PATH"]
+                os.environ["PATH"] = f"{bin_dir}{os.pathsep}{search}"
+                try:
+                    if revision == SHA:
+                        path = release_under_test.fetch("7", "o/r", "linux-x86_64", None, SHA, destination)
+                        self.assertEqual(path, destination / f"rui-{VERSION}-linux-x86_64/bin/rui")
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "not release"):
+                            release_under_test.fetch("7", "o/r", "linux-x86_64", None, SHA, destination)
+                finally:
+                    os.environ["PATH"] = search
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -71,6 +71,8 @@ if sys.argv[2] == 'ci-build':
     binary = destination / 'test-tests'
     binary.write_text('#!/bin/sh\\necho consumer >> "$GATE_LOG"\\nexit "$GATE_EXIT"\\n')
     binary.chmod(0o755)
+    if '-Dci-targets=check-full' in sys.argv and not any(arg.startswith('-Drui-under-test=') for arg in sys.argv):
+        (destination / 'rui-release-safe-check').write_text('locally compiled')
 else:
     flaky = Path(os.environ['FLAKY'])
     if flaky.exists():
@@ -119,6 +121,41 @@ else:
         self.assertEqual((self.root / 'zig-pkg/pinned-source').read_text(), 'downloaded source')
         self.assertEqual(self.receipt['runner'], ['ubuntu24', '20261012.334.1'])
         self.assertIn('Using verified producer artifact 101', (self.root / 'summary').read_text())
+
+    def test_producer_uses_candidate_release_or_compiles_on_mismatch(self):
+        target = build_artifact.release_under_test.PLATFORMS.get((build_artifact.platform.system(), build_artifact.platform.machine()))
+        if target is None:
+            self.skipTest('release executable is available on Linux x86_64 and Darwin arm64')
+        name = f'rui-0.80.0-{target}'
+        built = self.root / 'release' / name / 'bin'
+        built.mkdir(parents=True)
+        release = built / 'rui'
+        gh = self.root / 'gh'
+        gh.write_text(f'''#!/bin/sh
+test "$5" = owner/repo && test "$7" = rui-{target} || exit 1
+while [ "$1" != --dir ]; do shift; done
+cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
+''')
+        gh.chmod(0o755)
+        (build_artifact.roots()['packages'] / 'pinned-source').write_text('restored by setup\n')
+        shutil.rmtree(build_artifact.roots()['binaries'])
+        for revision in ('source', 'unrelated'):
+            with self.subTest(revision=revision):
+                release.write_text(f'#!/bin/sh\necho "rui 0.80.0 ({revision})"\n')
+                release.chmod(0o755)
+                with tarfile.open(self.root / 'artifact.tar.gz', 'w:gz') as archived:
+                    archived.add(built.parent, arcname=name)
+                binaries = build_artifact.build(['check-full'], release_executable=True)
+                command = run_selected.command(['check-full', 'upgrade-integration'], str(binaries))
+                path = binaries / build_artifact.RELEASE_EXECUTABLE
+                if revision == 'source':
+                    self.assertEqual(path.read_text(), release.read_text())
+                    self.assertIn('-Drui-under-test=', (self.root / 'compiled').read_text())
+                    self.assertIn(f'-Drui-under-test={path}', command)
+                else:
+                    self.assertEqual((binaries / 'rui-release-safe-check').read_text(), 'locally compiled')
+                    self.assertNotIn('-Drui-under-test=', (self.root / 'compiled').read_text())
+                    self.assertNotIn(f'-Drui-under-test={path}', command)
 
     def test_a_rerun_of_failed_jobs_executes_the_earlier_attempts_producer_without_fetching(self):
         self.receipt['run_attempt'] = 1
@@ -523,13 +560,15 @@ class PrModeTest(unittest.TestCase):
             self.assertNotIn(".strip", constructor)
 
     def test_backend_and_job_limit_cover_each_event_and_platform(self):
-        for event, system, machine, fast in (
-                (event, system, machine,
-                 event == "pull_request" and system == "Linux" and machine == "x86_64")
+        for event, focused, system, machine, fast in (
+                (event, focused, system, machine,
+                 (event == "pull_request" or (event == "workflow_dispatch" and focused == "true"))
+                 and system == "Linux" and machine == "x86_64")
                 for event in ("pull_request", "workflow_dispatch", "workflow_call", "push")
+                for focused in ("true", "false")
                 for system, machine in (("Linux", "x86_64"), ("Linux", "aarch64"), ("Darwin", "arm64"))):
-            with self.subTest(event=event, system=system, machine=machine), \
-                    patch.dict(os.environ, GITHUB_EVENT_NAME=event), \
+            with self.subTest(event=event, focused=focused, system=system, machine=machine), \
+                    patch.dict(os.environ, GITHUB_EVENT_NAME=event, RUI_FOCUSED_DIAGNOSTIC=focused), \
                     patch.object(build_artifact.platform, "system", return_value=system), \
                     patch.object(build_artifact.platform, "machine", return_value=machine), \
                     patch.object(build_artifact, "git", return_value="tree"), \
