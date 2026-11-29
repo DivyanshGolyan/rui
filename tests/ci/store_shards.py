@@ -309,7 +309,7 @@ def run_scoped_engines(binary, arguments, timeout, sqlite, mysql, output):
     return 0
 
 
-def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
+def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None, profile=False):
     if mode == "run" and (split := split_mysql(environ)):
         return run_scoped_engines(binary, arguments, timeout, *split, output)
     started = time.monotonic()
@@ -397,6 +397,10 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
         status = (128 + caught[0]) if caught else next((result.status for result in results if result.status), 0)
         if status:
             return status
+        if profile and mode == "run":
+            for result in sorted(results, key=lambda item: item.label):
+                for name, seconds, state in result.tests:
+                    print("STORE_SHARD_TIMING " + json.dumps([result.label, name, seconds, state]), flush=True)
         if mode == "measure":
             results_by_name = {name: seconds for name, seconds, state in results[0].tests if state in ("OK", "SKIP")}
             if len(results_by_name) != len(results[0].tests):
@@ -421,7 +425,7 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
     return 0
 
 
-def main(argv=None, *, mysql_only=None):
+def main(argv=None, *, mysql_only=None, profile=False):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
     parser.add_argument("binary")
@@ -436,7 +440,7 @@ def main(argv=None, *, mysql_only=None):
     if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
         environ = dict(environ, **{MYSQL_ONLY: mysql_only})
     try:
-        return run(args.binary, arguments, args.timeout, args.mode, environ, args.output)
+        return run(args.binary, arguments, args.timeout, args.mode, environ, args.output, profile=profile)
     except (OSError, ValueError) as error:
         print(f"unit root gate failed: {Path(args.binary).name}: {error}", file=sys.stderr)
         return 1
@@ -446,5 +450,6 @@ if __name__ == "__main__":
     # Only this launcher needs the selection. Keep fixture sanitization at
     # the process boundary and pass the selection directly to its owner.
     mysql_only = os.environ.get(MYSQL_ONLY)
+    profile = os.environ.get("RUI_PROFILE_STORE_SHARDS") == "true"
     host_process.enter()
-    sys.exit(main(mysql_only=mysql_only))
+    sys.exit(main(mysql_only=mysql_only, profile=profile))
