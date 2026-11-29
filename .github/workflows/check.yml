@@ -27,6 +27,18 @@ on:
         description: Record Linux producer cache contents and filesystem reuse
         type: boolean
         default: false
+      native_pipeline_trial:
+        description: Compare serial and overlapping native acceptance against an exact published release
+        type: boolean
+        default: false
+      pilot_release_run:
+        description: Green Promote run holding the exact Darwin release archive
+        type: string
+        default: ''
+      pilot_release_version:
+        description: Exact published release version without v; base is its source SHA
+        type: string
+        default: ''
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -69,9 +81,59 @@ concurrency:
 # Leave setup uncapped: cold fetch outliers still have the original job budget.
 
 jobs:
+  native_pipeline_trial:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.native_pipeline_trial }}
+    name: native pipeline (${{ matrix.mode }})
+    runs-on: macos-15
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [serial, overlap]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.base }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          path: .native-pipeline-trial
+          sparse-checkout: tests/ci/native_pipeline_trial.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          targets: ${{ inputs.native_targets }}
+          check-part: all
+          cache-part: compiled
+      - name: Compile and run the same native pipeline in both modes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGETS: ${{ inputs.native_targets }}
+          MODE: ${{ matrix.mode }}
+          RELEASE_RUN: ${{ inputs.pilot_release_run }}
+          RELEASE_VERSION: ${{ inputs.pilot_release_version }}
+          SOURCE_SHA: ${{ inputs.base }}
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
+        run: |
+          set -euo pipefail
+          test "$(uname -s)/$(uname -m)" = Darwin/arm64
+          sysctl hw.logicalcpu hw.memsize vm.swapusage
+          python3 -B .native-pipeline-trial/tests/ci/native_pipeline_trial.py "$MODE" "$TARGETS" "$SOURCE_SHA" "$RELEASE_RUN" "$RELEASE_VERSION"
+          sysctl vm.swapusage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: native-pipeline-failure-${{ matrix.mode }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rui-failure-artifacts
+          retention-days: 3
+          if-no-files-found: ignore
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.native_pipeline_trial }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -181,7 +243,7 @@ jobs:
         continue-on-error: true
         run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && !inputs.native_pipeline_trial }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
