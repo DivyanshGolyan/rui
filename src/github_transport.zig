@@ -232,9 +232,9 @@ fn path(allocator: std.mem.Allocator, endpoint: Endpoint) ![]u8 {
     return switch (endpoint) {
         .identity => unreachable,
         .pr => std.fmt.allocPrint(allocator, "/repos/{s}/{s}/pulls/{d}", .{ pr.owner, pr.repo, pr.number }),
-        .reviews => |v| if (v.page == 0 or v.page > 10) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/pulls/{d}/reviews?per_page=100&page={d}", .{ pr.owner, pr.repo, pr.number, v.page }),
-        .check_runs => |v| if (v.page == 0 or v.page > 10) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/commits/{s}/check-runs?per_page=100&page={d}&filter=all", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), v.page }),
-        .status => |v| if (v.page == 0 or v.page > 10) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/commits/{s}/status?per_page=100&page={d}", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), v.page }),
+        .reviews => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/pulls/{d}/reviews?per_page={d}&page={d}", .{ pr.owner, pr.repo, pr.number, watch.observation_page_size, v.page }),
+        .check_runs => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/commits/{s}/check-runs?per_page={d}&page={d}&filter=all", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
+        .status => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/commits/{s}/status?per_page={d}&page={d}", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
     };
 }
 

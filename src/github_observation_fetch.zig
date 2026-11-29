@@ -123,9 +123,9 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     var first_json = try json(&wiping, &first_response);
     defer first_json.deinit();
     const first = try parse.pull(first_json.value);
-    const check_buffer = try allocator.alloc(watch.Check, 2000);
+    const check_buffer = try allocator.alloc(watch.Check, 2 * watch.observation_page_limit * watch.observation_page_size);
     errdefer allocator.free(check_buffer);
-    const review_buffer = try allocator.alloc(watch.Review, 1000);
+    const review_buffer = try allocator.alloc(watch.Review, watch.observation_page_limit * watch.observation_page_size);
     errdefer allocator.free(review_buffer);
     var checks: parse.Checks = .{ .items = check_buffer };
     var reviews: parse.Reviews = .{ .items = review_buffer };
@@ -158,7 +158,7 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
     var page: u8 = 1;
     var count: usize = 0;
     var expected: ?u64 = null;
-    while (page <= 10) : (page += 1) {
+    while (page <= watch.observation_page_limit) : (page += 1) {
         const endpoint: transport.Endpoint = switch (kind) {
             .runs => .{ .check_runs = .{ .pr = pr, .head = head, .page = page } },
             .statuses => .{ .status = .{ .pr = pr, .head = head, .page = page } },
@@ -203,7 +203,7 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
             expected = total;
             if (count > total) return false;
         }
-        if (result.count < 100) {
+        if (result.count < watch.observation_page_size) {
             const has_next = if (response.link) |link| std.mem.indexOf(u8, link, "; rel=\"next\"") != null else false;
             return !has_next and (if (expected) |total| count == total else true);
         }
@@ -232,7 +232,7 @@ fn validLinks(link: ?[]const u8, pr: watch.PrKey, head: watch.Digest, kind: Kind
         var page_number = false;
         var all_runs = false;
         while (parts.next()) |part| {
-            if (std.mem.eql(u8, part, "per_page=100") and !per_page) {
+            if (std.mem.eql(u8, part, std.fmt.comptimePrint("per_page={d}", .{watch.observation_page_size})) and !per_page) {
                 per_page = true;
             } else if (std.mem.startsWith(u8, part, "page=") and !page_number) {
                 const number = part[5..];
@@ -312,7 +312,7 @@ test "PRW-15 rate limits expose only bounded retry times" {
 }
 
 const Fixture = struct {
-    const Mode = enum { normal, stale, partial, pages, checks_limit, redirected, cancelled, rate_limited, unreachable_network };
+    const Mode = enum { normal, stale, partial, pages, checks_limit, oversized_page, redirected, cancelled, rate_limited, unreachable_network };
     const Response = struct {
         status: u16 = 200,
         body: []const u8,
@@ -343,6 +343,7 @@ const Fixture = struct {
                 if (self.mode == .unreachable_network) return error.RequestFailed;
                 if (self.mode == .rate_limited) break :blk .{ .status = 429, .body = "", .retry_after = "30" };
                 if (self.mode == .checks_limit) break :blk .{ .body = self.check_pages[request.page - 1] };
+                if (self.mode == .oversized_page) break :blk .{ .body = self.check_pages[self.check_pages.len - 1] };
                 break :blk .{ .body = "{\"total_count\":0,\"check_runs\":[]}" };
             },
             .status => .{ .body = if (self.mode == .partial) "{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"total_count\":1,\"statuses\":[]}" else "{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"total_count\":0,\"statuses\":[]}" },
@@ -366,14 +367,18 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
         try full.appendSlice(allocator, "{\"state\":\"PENDING\"}");
     }
     try full.appendSlice(allocator, "]");
-    var check_pages: [10][]const u8 = undefined;
+    var check_pages: [watch.observation_page_limit + 1][]const u8 = undefined;
     var initialized: usize = 0;
     defer for (check_pages[0..initialized]) |body| allocator.free(body);
     for (0..check_pages.len) |page| {
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(allocator);
-        try body.appendSlice(allocator, "{\"total_count\":1000,\"check_runs\":[");
-        for (0..100) |index| {
+        const oversized = page == watch.observation_page_limit;
+        const page_count: usize = if (oversized) watch.observation_page_size + 1 else watch.observation_page_size;
+        const header = try std.fmt.allocPrint(allocator, "{{\"total_count\":{d},\"check_runs\":[", .{if (oversized) page_count else watch.observation_page_limit * watch.observation_page_size});
+        defer allocator.free(header);
+        try body.appendSlice(allocator, header);
+        for (0..page_count) |index| {
             if (index > 0) try body.appendSlice(allocator, ",");
             const run = try std.fmt.allocPrint(allocator, "{{\"head_sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"id\":{d},\"app\":{{\"id\":7}},\"check_suite\":{{\"id\":1}},\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\"}}", .{page * 100 + index + 1});
             defer allocator.free(run);
@@ -387,7 +392,7 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
     const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = 1 };
     const deadline = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
     var cancelled: std.atomic.Value(bool) = .init(false);
-    inline for (.{ Fixture.Mode.normal, .partial, .pages, .checks_limit, .redirected }) |mode| {
+    inline for (.{ Fixture.Mode.normal, .partial, .pages, .checks_limit, .oversized_page, .redirected }) |mode| {
         var fixture: Fixture = .{ .mode = mode, .full_page = full.items, .check_pages = &check_pages };
         var retry: ?i64 = null;
         var result = try fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &retry);
@@ -397,10 +402,11 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
             try std.testing.expectEqual(watch.Coverage.complete, reduced.coverage);
         } else {
             try std.testing.expectEqual(watch.Coverage.partial, reduced.coverage);
-            if (mode == .partial or mode == .checks_limit) try std.testing.expectEqual(watch.Checks.incomplete, reduced.snapshot.checks) else try std.testing.expectEqual(watch.Reviews.incomplete, reduced.snapshot.reviews);
+            if (mode == .partial or mode == .checks_limit or mode == .oversized_page) try std.testing.expectEqual(watch.Checks.incomplete, reduced.snapshot.checks) else try std.testing.expectEqual(watch.Reviews.incomplete, reduced.snapshot.reviews);
         }
         if (mode == .pages) try std.testing.expectEqual(@as(usize, 10), fixture.review_calls);
-        if (mode == .checks_limit) try std.testing.expectEqual(@as(usize, 10), fixture.check_calls);
+        if (mode == .checks_limit) try std.testing.expectEqual(@as(usize, watch.observation_page_limit), fixture.check_calls);
+        if (mode == .oversized_page) try std.testing.expectEqual(@as(usize, 1), fixture.check_calls);
     }
     inline for (.{ Fixture.Mode.stale, .cancelled, .rate_limited, .unreachable_network }) |mode| {
         var fixture: Fixture = .{ .mode = mode, .full_page = full.items };
