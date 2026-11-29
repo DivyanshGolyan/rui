@@ -64,6 +64,7 @@ jobs:
         with:
           publish-caches: 'false'
           targets: '["host-launch-integration"]'
+          reuse-screen-observer: 'true'
       # Prepare the previous release before any check runs, so every check, and
       # every promotion replay of one, finds it whatever failed before.
       - name: Check out the previous known installed build
@@ -190,7 +191,7 @@ jobs:
             STOPPED_RELEASE="$RUI_UNDER_TEST"
           fi
           python3 -B tests/ci/steps.py --output-root "$RUNNER_TEMP/rui-upgrade-data" \
-            'startup=RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts" zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"}' \
+            'startup=RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts" zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"} ${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration "-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}' \
             'current-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} . .' \
             'running-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
             'plain-start-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host --plain-start ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
