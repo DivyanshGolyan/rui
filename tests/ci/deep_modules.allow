@@ -25,7 +25,6 @@ field-leak ClientTask.ClientTask.cancellation
 field-leak ClientTask.ClientTask.io
 field-leak ClientTask.ClientTask.mutex
 field-leak ClientTask.ClientTask.read_failure
-field-leak ClientTask.ClientTask.result
 field-leak Composer.Composer.caret
 field-leak Composer.Composer.editor
 field-leak Composer.Composer.known_word
@@ -83,7 +82,6 @@ field-leak SessionChrome.SessionChrome.facts
 field-leak SessionChrome.SessionChrome.info
 field-leak SessionChrome.SessionChrome.marker
 field-leak SessionChrome.SessionChrome.status
-field-leak SessionFrontend.SessionFrontend.reader
 field-leak SessionInput.SessionInput.editors
 field-leak SessionScreen.SessionScreen.anchor
 field-leak SessionScreen.SessionScreen.browsing

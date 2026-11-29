@@ -3569,13 +3569,6 @@ const HostRecovery = struct {
         files += 1;
         return dir.createFile(init.io, &.{'a' + files}, .{ .read = true });
     }
-    fn lost(_: *anyopaque, task: *ClientTask) !void {
-        task.result.failure_origin = .host_transport;
-        return error.ConnectionRefused;
-    }
-    fn completed(frontend: *SessionFrontend) !bool {
-        return frontend.reader.completed();
-    }
 };
 
 test "Host line appears once in overview and chat at wide and narrow widths, never from list failure" {
@@ -3780,14 +3773,11 @@ test "Host recovery keeps the open widget drafts and scroll and starts only on a
     const child = overview.root.session.?;
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
-    frontend.reading.opening = false;
-    frontend.poll_at = std.math.maxInt(i96);
     try app_events.send(&ctx, "chat draft", overview.root.widget(), child);
     rig.screen.anchor.anchor = .{ .at = .{ .key = .{ .position = 7 }, .line = 1 } };
     const anchor = rig.screen.anchor;
-    try frontend.reader.start(std.testing.io, frontend, HostRecovery.lost);
-    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), frontend, HostRecovery.completed);
     HostRecovery.availability = .stopped;
+    hostLost(overview);
     try child.handleEvent(&ctx, .tick);
     try rig.lend();
     try std.testing.expect(!ctx.quit);
