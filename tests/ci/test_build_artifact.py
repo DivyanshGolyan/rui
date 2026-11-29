@@ -585,7 +585,14 @@ class PrModeTest(unittest.TestCase):
         self.assertNotIn("use_llvm", identity)
         self.assertEqual(build.count("b.graph.host = "), 1)
         self.assertIn("if (ci_mode) b.graph.host = target;", build)
-        self.assertIn('const bindings: Translator = .init(b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast }), .{', build)
+        translator = build.split("fn addBindings(", 1)[1].split("\n}", 1)[0]
+        self.assertIn('const host = @import("builtin");', translator)
+        choice = translator.split("if (host.os.tag == .linux and host.cpu.arch == .x86_64)", 1)[1]
+        native, default = choice.split("else", 1)
+        self.assertIn('b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast, .llvm = false })', native)
+        self.assertIn('b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast });', default)
+        self.assertIn("const bindings: Translator = .init(dependency, .{", translator)
+        self.assertIn(".target = module.resolved_target.?", translator)
 
     def test_only_the_pr_upgrade_fixture_strips_its_debug_payload(self):
         build = build_files.source()

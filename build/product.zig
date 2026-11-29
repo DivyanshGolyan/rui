@@ -520,8 +520,8 @@ fn configureVaxis(b: *std.Build, module: *std.Build.Module) void {
 }
 
 fn addBindings(b: *std.Build, module: *std.Build.Module, name: []const u8, header: []const u8) Translator {
-    const host = b.graph.host.result;
     // This executable runs on the build host, even for cross-compiled bindings.
+    const host = @import("builtin");
     const dependency = if (host.os.tag == .linux and host.cpu.arch == .x86_64)
         b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast, .llvm = false })
     else
