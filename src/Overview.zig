@@ -133,7 +133,16 @@ pub const HostRead = struct {
     connections: ?AppSettings.ConnectionsSnapshot = null,
 };
 
-const ModelBody = struct { bytes: []u8, instance: ?protocol.InstanceId = null };
+const ModelWork = union(enum) {
+    list,
+    begin: ModelAttempt,
+    observe: struct { attempt: ModelAttempt, ticket: client.ModelRefreshTicket },
+};
+const ModelAttempt = struct { name: @import("connection.zig").Name, serial: u64, deadline: i128 };
+const ModelBody = union(enum) {
+    ready: struct { bytes: []u8, instance: ?protocol.InstanceId = null },
+    pending: struct { attempt: ModelAttempt, ticket: client.ModelRefreshTicket },
+};
 
 pub const Operations = struct {
     host: *const fn (*Self) HostRead,
@@ -145,7 +154,7 @@ pub const Operations = struct {
     stop: *const fn (*Self, client.Requests, client.SessionStopInput, *Reply) anyerror!void,
     archive: *const fn (*Self, client.Requests, client.SessionArchiveInput, *Reply) anyerror!void,
     pin: *const fn (*Self, client.Requests, client.SessionPinInput, *Reply) anyerror!void,
-    models: *const fn (*Self, client.Requests, std.mem.Allocator, ?@import("connection.zig").Name) anyerror!ModelBody,
+    models: *const fn (*Self, client.Requests, std.mem.Allocator, ModelWork) anyerror!ModelBody,
     confirm: *const fn (*Self) anyerror!void,
     open: *const fn (*Self, *vxfw.EventContext) anyerror!void,
 };
@@ -302,7 +311,7 @@ const Job = union(enum) {
     stop: view.Reference,
     archive: view.ArchiveRequest,
     pin: view.PinRequest,
-    models: ?@import("connection.zig").Name,
+    models: ModelWork,
     defaults: DefaultsEdit,
 
     const Quiescence = enum { cancel_read, settle_effect };
@@ -331,6 +340,7 @@ const Answer = union(enum) {
     lines: [view.max_first_line_reads]Line,
     reply: Reply,
     menu: struct { value: model_picker.Menu, instance: ?protocol.InstanceId },
+    model_pending: struct { attempt: ModelAttempt, ticket: client.ModelRefreshTicket },
 
     fn deinit(self: *Answer, gpa: std.mem.Allocator) void {
         switch (self.*) {
@@ -394,6 +404,7 @@ relaunch_line_len: usize = 0,
 title: session_chrome.Title = .{},
 jobs: [max_jobs]Job = undefined,
 job_count: usize = 0,
+model_wait: ?struct { attempt: ModelAttempt, ticket: client.ModelRefreshTicket, due: i128 } = null,
 job: Job = .list,
 answer: Answer = .none,
 traversal: protocol_reply.SessionTraversal = .init(null),
@@ -1417,7 +1428,10 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
         },
         .archive => |request| self.queue(.{ .archive = request }),
         .pin => |request| self.queue(.{ .pin = request }),
-        .list_models => self.queue(.{ .models = self.state.modelRefreshTarget() }),
+        .list_models => {
+            const model_job: ModelWork = if (self.state.modelRefreshTarget()) |name| .{ .begin = .{ .name = name, .serial = self.state.modelRefreshSerial(), .deadline = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds + 20 * std.time.ns_per_s } } else .list;
+            self.queue(.{ .models = model_job });
+        },
         .open => |reference| next = .{ .open = .{ .reference = reference, .browse = effects.browse_open } },
         .exit => return .{ .next = .leave, .intent_admission = effects.intent_admission },
     };
@@ -1455,6 +1469,19 @@ fn queue(self: *Self, job: Job) void {
 
 fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
     if (self.worker.thread != null) return;
+    if (self.model_wait) |waiting| {
+        const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
+        if (waiting.attempt.serial != self.state.modelRefreshSerial() or now >= waiting.attempt.deadline) {
+            self.model_wait = null;
+            const next = try self.event(.{ .models = .unanswered });
+            std.debug.assert(next == null);
+        } else if (self.job_count < max_jobs and (self.job_count == 0 or (jobs == .lent and for (self.jobs[0..self.job_count]) |queued_job| {
+            if (queued_job != .create) break false;
+        } else true)) and now >= waiting.due) {
+            self.model_wait = null;
+            self.queue(.{ .models = .{ .observe = .{ .attempt = waiting.attempt, .ticket = waiting.ticket } } });
+        }
+    }
     const queued = self.jobs[0..self.job_count];
     const at = switch (jobs) {
         .all => if (queued.len == 0) return else 0,
@@ -1465,6 +1492,19 @@ fn dispatch(self: *Self, jobs: enum { all, lent }) !void {
         } else return,
     };
     const next = self.take(at);
+    const stale = switch (next) {
+        .models => |model_job| switch (model_job) {
+            .list => false,
+            .begin => |attempt| attempt.serial != self.state.modelRefreshSerial(),
+            .observe => |observation| observation.attempt.serial != self.state.modelRefreshSerial(),
+        },
+        else => false,
+    };
+    if (stale) {
+        const result = try self.event(.{ .models = .unanswered });
+        std.debug.assert(result == null);
+        return self.dispatch(jobs);
+    }
     self.job.deinit(self.init.gpa);
     self.job = next;
     self.worker.start(self.init.io, self, work) catch |err| {
@@ -1530,9 +1570,13 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         },
         .models => |target| {
             const gpa = self.init.gpa;
-            const body = try self.ops.models(self, requests, gpa, target);
-            defer gpa.free(body.bytes);
-            self.answer = .{ .menu = .{ .value = try model_picker.read(gpa, try protocol_reply.modelListProviders(body.bytes)), .instance = body.instance } };
+            switch (try self.ops.models(self, requests, gpa, target)) {
+                .ready => |body| {
+                    defer gpa.free(body.bytes);
+                    self.answer = .{ .menu = .{ .value = try model_picker.read(gpa, try protocol_reply.modelListProviders(body.bytes)), .instance = body.instance } };
+                },
+                .pending => |pending| self.answer = .{ .model_pending = .{ .attempt = pending.attempt, .ticket = pending.ticket } },
+            }
         },
         .defaults => |edit| {
             const readiness: preferences.Readinesses = .initFill(.configured);
@@ -1620,6 +1664,14 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
 
         .models => {
             outcome catch |err| return self.event(.{ .models = .failed(err) });
+            if (answer.* == .model_pending) {
+                const pending = answer.model_pending;
+                if (pending.attempt.serial != self.state.modelRefreshSerial()) return self.event(.{ .models = .unanswered });
+                const now = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds;
+                if (now >= pending.attempt.deadline) return self.event(.{ .models = .unanswered });
+                self.model_wait = .{ .attempt = pending.attempt, .ticket = pending.ticket, .due = now + 100 * std.time.ns_per_ms };
+                return null;
+            }
             var menu = answer.menu;
             answer.* = .none;
             if (menu.instance) |instance| if (!self.state.matchesModelHost(instance)) {
@@ -1689,34 +1741,28 @@ fn creationInput(self: *const Self, snapshot: *const CreationSnapshot) !configur
     return configuration;
 }
 
-fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, target: ?@import("connection.zig").Name) !ModelBody {
-    const name = target orelse return .{ .bytes = try requests.modelList(self.options.store, gpa) };
-    const deadline = std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds + 20 * std.time.ns_per_s;
-    const first = try requests.modelRefresh(self.options.store, gpa, name, null, deadline);
-    gpa.free(first.body);
-    while (std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds < deadline) {
-        if (requests.cancellation) |token| if (token.stopped.load(.acquire)) return error.Cancelled;
-        const result = try requests.modelRefresh(self.options.store, gpa, name, first.ticket, deadline);
-        switch (result.status) {
-            .succeeded => {
-                defer gpa.free(result.body);
-                const head = protocol.model_refresh_reply.head;
-                if (!std.mem.startsWith(u8, result.body, head)) return error.InvalidResponse;
-                const end = std.mem.lastIndexOf(u8, result.body, ",\"instance\":") orelse return error.InvalidResponse;
-                if (end < head.len) return error.InvalidResponse;
-                return .{ .bytes = try std.mem.concat(gpa, u8, &.{ protocol.model_list_reply.head, result.body[head.len..end], protocol.model_list_reply.tail }), .instance = result.ticket.instance };
-            },
-            .pending => {
-                gpa.free(result.body);
-                try std.Io.sleep(requests.io, .fromMilliseconds(100), .awake);
-            },
-            else => {
-                gpa.free(result.body);
-                return error.ModelRefreshFailed;
-            },
-        }
+fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, model_job: ModelWork) !ModelBody {
+    const attempt, const ticket = switch (model_job) {
+        .list => return .{ .ready = .{ .bytes = try requests.modelList(self.options.store, gpa) } },
+        .begin => |value| .{ value, @as(?client.ModelRefreshTicket, null) },
+        .observe => |value| .{ value.attempt, @as(?client.ModelRefreshTicket, value.ticket) },
+    };
+    const now = std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds;
+    if (now >= attempt.deadline) return error.ModelRefreshTimedOut;
+    const deadline = @min(attempt.deadline, now + 2 * std.time.ns_per_s);
+    const result = try requests.modelRefresh(self.options.store, gpa, attempt.name, ticket, deadline);
+    defer gpa.free(result.body);
+    switch (result.status) {
+        .accepted, .pending => return .{ .pending = .{ .attempt = attempt, .ticket = result.ticket } },
+        .succeeded => {
+            const head = protocol.model_refresh_reply.head;
+            if (!std.mem.startsWith(u8, result.body, head)) return error.InvalidResponse;
+            const end = std.mem.lastIndexOf(u8, result.body, ",\"instance\":") orelse return error.InvalidResponse;
+            if (end < head.len) return error.InvalidResponse;
+            return .{ .ready = .{ .bytes = try std.mem.concat(gpa, u8, &.{ protocol.model_list_reply.head, result.body[head.len..end], protocol.model_list_reply.tail }), .instance = result.ticket.instance } };
+        },
+        else => return error.ModelRefreshFailed,
     }
-    return error.ModelRefreshTimedOut;
 }
 
 fn realMs(self: *const Self) u64 {
@@ -2298,7 +2344,7 @@ const fake_operations: Operations = .{
         }
     }.pin,
     .models = struct {
-        fn models(_: *Self, _: client.Requests, gpa: std.mem.Allocator, _: ?@import("connection.zig").Name) !ModelBody {
+        fn models(_: *Self, _: client.Requests, gpa: std.mem.Allocator, _: ModelWork) !ModelBody {
             Seen.now.model_lists += 1;
             var reply: std.Io.Writer.Allocating = .init(gpa);
             errdefer reply.deinit();
@@ -2308,7 +2354,7 @@ const fake_operations: Operations = .{
                 .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
             });
             try reply.writer.writeAll(protocol.model_list_reply.tail);
-            return .{ .bytes = try reply.toOwnedSlice() };
+            return .{ .ready = .{ .bytes = try reply.toOwnedSlice() } };
         }
     }.models,
     .confirm = struct {
@@ -5045,11 +5091,94 @@ test "a conversation's Upgrade waits for the conversation's running read, though
     try appSessionLeft(overview, &ctx, .returned);
 }
 
+test "pending model discovery yields to queued Session work and list reads" {
+    const Stub = struct {
+        var requests: usize = 0;
+        fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
+            requests += 1;
+            const attempt = switch (job) {
+                .begin => |value| value,
+                .observe => |value| value.attempt,
+                .list => return error.TestUnexpectedResult,
+            };
+            return .{ .pending = .{ .attempt = attempt, .ticket = .{ .instance = @splat(1), .generation = 1 } } };
+        }
+    };
+    var ops = fake_operations;
+    ops.models = Stub.models;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    Stub.requests = 0;
+    const overview = rig.overview;
+    const deadline = std.math.maxInt(i128);
+    overview.queue(.{ .models = .{ .begin = .{ .name = @import("connection.zig").Name.parse("work").?, .serial = overview.state.modelRefreshSerial(), .deadline = deadline } } });
+    try overview.dispatch(.all);
+    try rig.answered();
+    _ = try overview.complete();
+    try std.testing.expect(overview.worker.thread == null and overview.model_wait != null);
+    overview.model_wait.?.due = std.math.maxInt(i128);
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .working, .input = .{ .stop = true } } });
+    _ = try overview.event(.{ .conversed = .{ .reference = "b4n8wd".*, .work = .idle, .input = .{ .archive = .active } } });
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    _ = try rig.settle();
+    try std.testing.expectEqual(@as(usize, 1), Seen.now.stops);
+    try std.testing.expectEqual(@as(usize, 1), Seen.now.archives);
+    try std.testing.expect(Seen.now.lists > 0);
+    try std.testing.expectEqual(@as(usize, 1), Stub.requests);
+}
+
+test "new account moves supersede pending refreshes and expiry preserves the last menu" {
+    const Stub = struct {
+        var requests: usize = 0;
+        fn models(_: *Self, _: client.Requests, _: std.mem.Allocator, job: ModelWork) !ModelBody {
+            requests += 1;
+            const attempt = switch (job) {
+                .begin => |value| value,
+                else => return error.TestUnexpectedResult,
+            };
+            return .{ .pending = .{ .attempt = attempt, .ticket = .{ .instance = @splat(1), .generation = requests } } };
+        }
+    };
+    var ops = fake_operations;
+    ops.models = Stub.models;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    Stub.requests = 0;
+    const overview = rig.overview;
+    _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "last-good\n" } } }}) } });
+    const moved: view.Event = .{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = @import("connection.zig").Name.parse("work").? } } } } };
+    _ = try overview.event(moved);
+    try overview.dispatch(.all);
+    try rig.answered();
+    _ = try overview.complete();
+    try std.testing.expectEqual(@as(usize, 1), Stub.requests);
+    _ = try overview.event(moved);
+    try overview.dispatch(.all);
+    try rig.answered();
+    _ = try overview.complete();
+    try std.testing.expectEqual(@as(usize, 2), Stub.requests);
+    try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
+    overview.model_wait.?.attempt.deadline = 0;
+    try overview.dispatch(.all);
+    try std.testing.expect(overview.model_wait == null and overview.worker.thread == null);
+    try std.testing.expectEqual(@as(usize, 2), Stub.requests);
+    try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
+    _ = try overview.event(moved);
+    _ = try overview.event(moved);
+    try overview.dispatch(.all);
+    try rig.answered();
+    _ = try overview.complete();
+    try std.testing.expectEqual(@as(usize, 3), Stub.requests);
+    try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
+}
+
 test "upgrade quiescence cancels read jobs rather than granting them mutation custody" {
     const Read = struct {
         var cancelled: bool = false;
 
-        fn models(_: *Self, requests: client.Requests, _: std.mem.Allocator, _: ?@import("connection.zig").Name) !ModelBody {
+        fn models(_: *Self, requests: client.Requests, _: std.mem.Allocator, _: ModelWork) !ModelBody {
             try test_poll.waitUntil(requests.io, test_poll.after(requests.io, .fromSeconds(10)), &requests.cancellation.?.stopped, test_poll.isSet);
             cancelled = requests.cancellation.?.stopped.load(.acquire);
             return error.Cancelled;
@@ -5065,7 +5194,7 @@ test "upgrade quiescence cancels read jobs rather than granting them mutation cu
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     Read.cancelled = false;
-    rig.overview.queue(.{ .models = null });
+    rig.overview.queue(.{ .models = .list });
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), rig.overview, Read.settled);
     try std.testing.expect(Read.cancelled);
     try std.testing.expect(rig.overview.worker.thread == null);
