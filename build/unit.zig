@@ -159,8 +159,6 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     const native_step = b.step(root(.native).target, "Run non-Store unit tests");
     const store_step = b.step(root(.store).target, "Run Store unit tests");
     const compare_debug = b.option(bool, "trial-debug-mac-unit", "Compile the existing Mac native and Store units with Debug instead of ReleaseSafe") orelse false;
-    if (compare_debug and (test_filters.len != 0 or target.result.os.tag != .macos))
-        @panic("The trial requires unfiltered macOS unit roots");
     for (tests, identities) |*entry, identity| {
         const definition = root(identity);
         const partition = if (definition.filtered_only) unit_partition.roots[0] else std.meta.stringToEnum(unit_partition.Root, definition.partition.?) orelse @panic("Unknown unit registry partition");
