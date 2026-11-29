@@ -84,24 +84,29 @@ jobs:
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
       - uses: ./.github/actions/setup
         with:
           publish-caches: 'false'
           targets: '["test-native","test-store"]'
-          check-part: compiled
-      - name: Measure both compilations with a shared dependency cache
+      - name: Verify the exact previously compiled unit binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          sysctl hw.ncpu hw.memsize vm.swapusage
+          previous=8fca64552c35ca815ad62bd57defa909e815481a
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46313209421" --jq .head_sha)" = "$previous"
+          git diff --exit-code "$previous" HEAD -- build.zig build src tests .github/actions
+          archive="$RUNNER_TEMP/mac-unit-optimization.zip"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15330988829/zip" > "$archive"
+          printf '%s  %s\n' 087049bf61a44d8337ed16e4e8276f0594e5f2f1baf1427730bc9a052e5093ef "$archive" | shasum -a 256 -c -
+          unzip -q "$archive" -d "$RUNNER_TEMP"
           for mode in safe debug; do
-            trial_debug=false
-            if [ "$mode" = debug ]; then trial_debug=true; fi
-            echo "Compiling $mode"
-            /usr/bin/time -l zig build ci-build -Dci-targets=test-native,test-store \
-              --prefix "$RUNNER_TEMP/$mode" --summary all -j2 "-Dtrial-debug-mac-unit=$trial_debug"
             test -s "$RUNNER_TEMP/$mode/bin/ci-cpu.json"
-            du -h "$RUNNER_TEMP/$mode/bin/"*
+            chmod +x "$RUNNER_TEMP/$mode/bin/unit-native-tests" "$RUNNER_TEMP/$mode/bin/unit-store-store_tests"
           done
+          python3 -c 'import h2.config'
       - name: Run the same compiled cases and compare every result
         env:
           RUI_TRIAL_UNIT_STATUS: '1'
