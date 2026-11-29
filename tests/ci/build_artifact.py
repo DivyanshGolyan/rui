@@ -78,18 +78,25 @@ def build(targets, part="all", *, release_executable=False):
     binaries = prefix / "bin"
     if release_executable:
         target = release_under_test.PLATFORMS[(platform.system(), platform.machine())]
+        linux = target == "linux-x86_64"
         installed = binaries / RELEASE_EXECUTABLE
+        debug = binaries / release_under_test.LINUX_DEBUG_FILE
         subprocess.run([*command, f"-Drui-under-test={installed}"], check=True)
         try:
             with tempfile.TemporaryDirectory(prefix="rui-ci-release-") as directory:
                 executable = release_under_test.fetch(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REPOSITORY"],
-                                                      target, None, git("rev-parse", "HEAD"), Path(directory))
+                                                      target, None, git("rev-parse", "HEAD"), Path(directory),
+                                                      opportunistic=linux)
+                if linux:
+                    shutil.copy2(release_under_test.linux_debug_file(executable), debug)
                 staged = prefix / "staged-release"
                 shutil.copy2(executable, staged)
                 staged.replace(installed)
             print("Using the same-run release executable for ReleaseSafe checks", flush=True)
             return binaries
-        except (OSError, SystemExit, subprocess.SubprocessError) as error:
+        except (OSError, SystemExit, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
+            if linux:
+                debug.unlink(missing_ok=True)
             print(f"::warning::Release executable unavailable ({error}); compiling it locally", flush=True)
     subprocess.run(command, check=True)
     return binaries
@@ -316,10 +323,11 @@ def main():
     parser.add_argument("--artifact-id", action="append", default=[],
                         help="A producer artifact; an empty value (an unsplit build) is ignored")
     parser.add_argument("--release-executable", action="store_true",
-                        help="use this Promote run's production executable in the macOS producer")
+                        help="use this Promote run's production executable for ReleaseSafe integration actors")
     args = parser.parse_args()
-    if args.release_executable and (args.operation != "build" or args.part != "all" or platform.system() != "Darwin"):
-        parser.error("--release-executable requires the whole macOS producer")
+    if args.release_executable and (args.operation != "build" or args.part == "unit" or
+                                    (platform.system(), platform.machine()) not in release_under_test.PLATFORMS):
+        parser.error("--release-executable requires a native ReleaseSafe producer")
     targets = json.loads(args.targets)
     if args.operation != "restore":
         refuse_stale_table()
