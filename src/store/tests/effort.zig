@@ -264,6 +264,40 @@ test "effort refusal requires an emitted Operation update across configure cycle
 
 test "effort provenance excludes refused Operations across unrelated revisions" {
     try store_testing.forEachEngine(struct {
+        const Session = protocol.Bounded(protocol.max_session_bytes);
+
+        const Prefix = struct {
+            storage: Store = undefined,
+            tmp: std.testing.TmpDir = undefined,
+            session: ?Session = null,
+
+            fn build(prefix: *Prefix, case: *store_testing.Case, workspace: []const u8, effort: ?protocol.ReasoningEffort) !void {
+                prefix.tmp = std.testing.tmpDir(.{});
+                errdefer prefix.tmp.cleanup();
+                try store_testing.testingStore(case, &prefix.storage, &prefix.tmp, std.testing.io);
+                errdefer prefix.storage.close() catch unreachable;
+                prefix.session = try firstTurn(&prefix.storage, &prefix.tmp, workspace, effort);
+            }
+
+            fn deinit(prefix: *Prefix) void {
+                if (prefix.session == null) return;
+                prefix.storage.close() catch unreachable;
+                prefix.tmp.cleanup();
+            }
+        };
+
+        fn firstTurn(storage: *Store, tmp: *std.testing.TmpDir, workspace: []const u8, effort: ?protocol.ReasoningEffort) !Session {
+            var create = try completeConfiguration("provenance-create", "", workspace, "unlisted-effort-model");
+            if (effort) |value| {
+                create.configuration.reasoning_effort.state = .value;
+                try create.configuration.reasoning_effort.value.set(@tagName(value));
+            } else create.configuration.reasoning_effort.state = .explicit_null;
+            const session = (try storage.configure(&create, .{})).accepted.session;
+            if (effort == null) try store_testing.setLegacyNullEffortForTesting(storage, session.slice());
+            try answerTestTurn(storage, tmp, session.slice(), "provenance-first", &.{.{ .encoded = "ok", .decoded = "ok" }});
+            return session;
+        }
+
         fn expectEffort(storage: *Store, binding: AttemptBinding, effort: ?protocol.ReasoningEffort) !void {
             var view: TestingPage = undefined;
             view.open(storage, binding);
@@ -274,25 +308,31 @@ test "effort provenance excludes refused Operations across unrelated revisions" 
         }
 
         fn run(case: *store_testing.Case) !void {
+            const efforts = [_]?protocol.ReasoningEffort{ null, .none, .low, .medium, .high, .xhigh, .max };
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            for (efforts) |effort| {
+                var prefix: Prefix = .{};
+                defer prefix.deinit();
+                // Each MySQL pass exercises its own first Turn through the
+                // ordinary or injected-retry write path before forking cases.
+                if (case.engine == .mysql) try prefix.build(case, workspace, effort);
+                try runCases(case, &prefix, workspace, effort);
+            }
+        }
+
+        fn runCases(case: *store_testing.Case, prefix: *Prefix, workspace: []const u8, effort: ?protocol.ReasoningEffort) !void {
             const Before = enum { none, before_admission, after_admission };
             const After = enum { none, label, no_op };
-            const efforts = [_]?protocol.ReasoningEffort{ null, .none, .low, .medium, .high, .xhigh, .max };
-            for (efforts) |effort| for ([_]bool{ false, true }) |legacy| for (std.enums.values(Before)) |before| for (std.enums.values(After)) |after| {
+            for ([_]bool{ false, true }) |legacy| for (std.enums.values(Before)) |before| for (std.enums.values(After)) |after| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                if (prefix.session != null) {
+                    try store_testing.StoreFork.openCurrent(case, &prefix.storage, &prefix.tmp, &storage, &tmp);
+                } else try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
                 defer storage.close() catch unreachable;
-                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
-                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
-                var create = try completeConfiguration("provenance-create", "", workspace, "unlisted-effort-model");
-                if (effort) |value| {
-                    create.configuration.reasoning_effort.state = .value;
-                    try create.configuration.reasoning_effort.value.set(@tagName(value));
-                } else create.configuration.reasoning_effort.state = .explicit_null;
-                const session = (try storage.configure(&create, .{})).accepted.session;
-                if (effort == null) try store_testing.setLegacyNullEffortForTesting(&storage, session.slice());
-                try answerTestTurn(&storage, &tmp, session.slice(), "provenance-first", &.{.{ .encoded = "ok", .decoded = "ok" }});
+                const session = prefix.session orelse try firstTurn(&storage, &tmp, workspace, effort);
                 if (legacy) try store_testing.setLegacyNullEffortForTesting(&storage, session.slice());
                 const override = if (legacy) null else effort;
                 const rejected: protocol.ReasoningEffort = if (effort == .high) .max else .high;
