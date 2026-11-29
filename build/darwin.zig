@@ -21,6 +21,16 @@ pub fn addSdkPaths(b: *std.Build, module: *std.Build.Module, bindings: Translato
     bindings.addSystemIncludePath(output.path(b, "sdk/usr/include"));
 }
 
+pub fn copyCoreLinkPaths(target: std.Build.ResolvedTarget, core: *std.Build.Module, executable: *std.Build.Module) void {
+    if (target.result.os.tag != .macos) return;
+    for (core.include_dirs.items) |path| switch (path) {
+        .framework_path => |directory| executable.addFrameworkPath(directory),
+        .framework_path_system => |directory| executable.addSystemFrameworkPath(directory),
+        else => {},
+    };
+    for (core.lib_paths.items) |directory| executable.addLibraryPath(directory);
+}
+
 pub fn linkTrust(module: *std.Build.Module) void {
     module.linkFramework("Security", .{});
     module.linkFramework("CoreFoundation", .{});

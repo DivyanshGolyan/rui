@@ -192,6 +192,7 @@ pub fn linkStampedRui(
         .name = name,
         .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
     });
+    darwin.copyCoreLinkPaths(target, core.root_module, final.root_module);
     final.root_module.addObject(core);
     final.root_module.addObject(stamp);
     return withPrBackend(final, pr_ci);
