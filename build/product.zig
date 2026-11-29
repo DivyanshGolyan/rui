@@ -549,12 +549,12 @@ pub fn addTranslationContract(b: *std.Build) void {
     const contract = b.step("test-build-translator", "Verify the build host and binding target of the C translator");
     const artifacts = b.addWriteFiles();
     const actual_host = @import("builtin");
-    const hosts = [_]struct { name: []const u8, host: ?TranslationHost, backend: []const u8 }{
+    const hosts = [_]struct { name: []const u8, host: ?[]const u8, backend: []const u8 }{
         .{ .name = "actual", .host = null, .backend = if (actual_host.os.tag == .linux and actual_host.cpu.arch == .x86_64) "native" else "default" },
-        .{ .name = "linux-x86", .host = .{ .os = .linux, .arch = .x86_64 }, .backend = "native" },
-        .{ .name = "linux-arm", .host = .{ .os = .linux, .arch = .aarch64 }, .backend = "default" },
-        .{ .name = "macos-arm", .host = .{ .os = .macos, .arch = .aarch64 }, .backend = "default" },
-        .{ .name = "macos-x86", .host = .{ .os = .macos, .arch = .x86_64 }, .backend = "default" },
+        .{ .name = "linux-x86", .host = "x86_64-linux-gnu", .backend = "native" },
+        .{ .name = "linux-arm", .host = "aarch64-linux-gnu", .backend = "default" },
+        .{ .name = "macos-arm", .host = "aarch64-macos", .backend = "default" },
+        .{ .name = "macos-x86", .host = "x86_64-macos", .backend = "default" },
     };
     for ([_]std.Target.Query{
         .{ .os_tag = .macos, .cpu_arch = .aarch64 },
@@ -566,10 +566,10 @@ pub fn addTranslationContract(b: *std.Build) void {
         for (hosts) |case| {
             const name = b.fmt("translator-{s}-{s}", .{ case.name, triple });
             const module = b.createModule(.{ .target = target, .optimize = .ReleaseSafe });
-            const bindings = if (case.host) |host|
-                addBindingsForHost(b, module, name, "typedef int sample;", host)
-            else
-                addBindings(b, module, name, "typedef int sample;");
+            const bindings = if (case.host) |host_triple| simulated: {
+                const host = std.Target.Query.parse(.{ .arch_os_abi = host_triple }) catch @panic("Invalid translator contract host");
+                break :simulated addBindingsForHost(b, module, name, "typedef int sample;", .{ .os = host.os_tag.?, .arch = host.cpu_arch.? });
+            } else addBindings(b, module, name, "typedef int sample;");
             const executable = bindings.run.argv.items[0].artifact.artifact;
             const backend = if (executable.use_llvm) |llvm| (if (llvm) "llvm" else "native") else "default";
             const binding_target = bindings.mod.resolved_target.?.query.zigTriple(b.allocator) catch @panic("OOM");
