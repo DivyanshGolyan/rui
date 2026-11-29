@@ -1,4 +1,7 @@
+from contextlib import chdir
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -168,6 +171,45 @@ class GitHubCommandTest(unittest.TestCase):
                           subprocess.CalledProcessError(1, "gh", stderr="HTTP 502")):
             with self.assertRaises(subprocess.CalledProcessError):
                 conflict_alert.gh("api", "repos/o/r")
+
+
+class LocalConflictPreflightTest(unittest.TestCase):
+    def test_clears_only_exact_heads_with_a_clean_merge_from_a_shallow_checkout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            upstream, checkout = root / "upstream", root / "checkout"
+            upstream.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=upstream, text=True, stderr=subprocess.PIPE).strip()
+
+            def commit(name, contents):
+                (upstream / name).write_text(contents)
+                git("add", name)
+                git("commit", "-m", contents.strip())
+                return git("rev-parse", "HEAD")
+
+            git("init", "-b", "main")
+            git("config", "user.name", "Fixture")
+            git("config", "user.email", "fixture@example.invalid")
+            git("config", "uploadpack.allowFilter", "true")
+            base = commit("shared", "base\n")
+            git("switch", "--detach", base)
+            clean = commit("different", "independent PR\n")
+            git("update-ref", "refs/pull/1/head", clean)
+            git("switch", "--detach", base)
+            conflict = commit("shared", "conflicting PR\n")
+            git("update-ref", "refs/pull/2/head", conflict)
+            git("update-ref", "refs/pull/3/head", clean)
+            git("switch", "main")
+            main = commit("shared", "new main\n")
+            git("clone", "--depth=1", "--filter=blob:none", upstream.as_uri(), str(checkout))
+
+            def pull(number, sha):
+                return {"number": number, "head": {"sha": sha}}
+
+            with chdir(checkout):
+                self.assertEqual(conflict_alert.locally_mergeable(main, [pull(1, clean), pull(2, conflict), pull(3, base)]), {1})
 
 
 if __name__ == "__main__":
