@@ -446,6 +446,58 @@ pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.Tm
     }
 }
 
+/// Fork a test-owned Store after its prefix writes commit. The fork uses the
+/// same bindings and selector, but later writes cannot reach the prefix Store.
+pub const StoreFork = struct {
+    mysql_name: Bounded(39) = .{},
+
+    pub fn open(case: *const Case, source: *Store, source_tmp: *std.testing.TmpDir, dest: *Store, tmp: *std.testing.TmpDir) !StoreFork {
+        const io = std.testing.io;
+        switch (case.engine) {
+            .sqlite => {
+                var path_buffer: [platform.max_database_path_bytes + 1]u8 = undefined;
+                const prefix = try tmp.dir.realPath(io, &path_buffer);
+                const suffix = "/store.sqlite3";
+                const length = prefix + suffix.len;
+                if (length >= path_buffer.len) return error.NameTooLong;
+                @memcpy(path_buffer[prefix .. length + 1], suffix ++ "\x00");
+                var database: ?*sqlite.c.sqlite3 = null;
+                {
+                    defer _ = sqlite.c.sqlite3_close(database);
+                    if (sqlite.c.sqlite3_open_v2(path_buffer[0..length :0], &database, sqlite.c.SQLITE_OPEN_READWRITE | sqlite.c.SQLITE_OPEN_CREATE, null) != sqlite.c.SQLITE_OK)
+                        return error.SqliteOpenFailed;
+                    const backup = sqlite.c.sqlite3_backup_init(database, "main", source.sqliteDatabase(), "main") orelse return error.SqliteBackupFailed;
+                    const copied = sqlite.c.sqlite3_backup_step(backup, -1);
+                    if (sqlite.c.sqlite3_backup_finish(backup) != sqlite.c.SQLITE_OK or copied != sqlite.c.SQLITE_DONE)
+                        return error.SqliteBackupFailed;
+                }
+                try openSqlite(dest, tmp, io, .{ .identity = source.storeId() });
+                return .{};
+            },
+            .mysql => {
+                var root: [protocol.max_store_bytes]u8 = undefined;
+                const length = try tmp.dir.realPath(io, &root);
+                var fork: StoreFork = .{};
+                var buffer: [39]u8 = undefined;
+                const name = try std.fmt.bufPrint(&buffer, "rui_history_{x:0>16}", .{std.hash.Wyhash.hash(0, root[0..length])});
+                try fork.mysql_name.set(name);
+                errdefer fork.remove();
+                try mysql_dialect_check.cloneForTesting(mysql_testing.database(source), name);
+                try mysql_testing.installBuiltFixture(io, name);
+                const selector = root[0..try source_tmp.dir.realPath(io, &root)];
+                try mysql_testing.openBuilt(dest, io, name, selector, .{});
+                dest.engine.mysql.state.testing_drop_armed = case.rerun;
+                return fork;
+            },
+        }
+    }
+
+    pub fn remove(self: StoreFork) void {
+        if (self.mysql_name.slice().len != 0)
+            mysql_dialect_check.dropCloneForTesting(self.mysql_name.slice()) catch @panic("remove MySQL test history");
+    }
+};
+
 pub const baseline_sqlite_ddl: [:0]const u8 = @embedFile("migration_baseline.sqlite.sql");
 pub const baseline_mysql_ddl: [:0]const u8 = @embedFile("migration_baseline.mysql.sql");
 pub const baseline_rows: [:0]const u8 = @embedFile("migration_baseline_rows.sql");

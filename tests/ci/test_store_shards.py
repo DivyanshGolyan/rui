@@ -140,12 +140,19 @@ class LauncherTest(unittest.TestCase):
     def test_cli_runs_all_sqlite_shards_and_only_selected_live_mysql_tests(self):
         events = self.directory / "events"
         record = self.directory / "record"
+        gates = [self.directory / f"gate-{name}" for name in ("0", "1", "2", "3", "mysql")]
+        for gate in gates:
+            os.mkfifo(gate)
         self.script(
             "from pathlib import Path\n"
             "assert 'RUI_STORE_MYSQL_ONLY' not in os.environ\n"
             "assert 'RUI_TEST_UNRELATED_ENV' not in os.environ\n"
             "shard = os.environ['RUI_UNIT_SHARD']\n"
-            "if os.environ.get('RUI_TEST_MYSQL_SOCKET'):\n"
+            f"directory = Path({str(self.directory)!r})\n"
+            "name = 'mysql' if os.environ.get('RUI_TEST_MYSQL_SOCKET') else shard.split('/')[0]\n"
+            "(directory / ('ready-' + name)).touch()\n"
+            "with open(directory / ('gate-' + name)) as gate: gate.read()\n"
+            "if name == 'mysql':\n"
             "    selected = os.environ['RUI_UNIT_ONLY']\n"
             "    event = 'mysql ' + selected + ' ' + shard\n"
             "    Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=1 migrations=1 conformance=1\\n')\n"
@@ -155,18 +162,41 @@ class LauncherTest(unittest.TestCase):
             "    event = 'sqlite ' + shard\n"
             f"with open({str(events)!r}, 'a') as stream: stream.write(event + '\\n')\n"
             "print('1/1 store.test.' + shard.split('/')[0] + '...OK', flush=True)\n", names="shard")
-        result = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "tests/ci/store_shards.py"), "run", str(self.binary), "--timeout", "30"],
-            env=dict(os.environ, RUI_UNIT_SHARD_COUNT="4", RUI_TEST_UNRELATED_ENV="unset in fixture",
-                     RUI_TEST_REQUIRE_ENGINES="sqlite,mysql", RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"),
-                     RUI_TEST_MYSQL_RECORD=str(record), RUI_STORE_MYSQL_ONLY="store.test.0"),
-            capture_output=True, text=True, timeout=30)
+        with self.release_gates(lambda: all((self.directory / gate.name.replace("gate-", "ready-")).exists()
+                                            for gate in gates), gates):
+            result = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "tests/ci/store_shards.py"), "run", str(self.binary), "--timeout", "30"],
+                env=dict(os.environ, RUI_UNIT_SHARD_COUNT="4", RUI_TEST_UNRELATED_ENV="unset in fixture",
+                         RUI_TEST_REQUIRE_ENGINES="sqlite,mysql", RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"),
+                         RUI_TEST_MYSQL_RECORD=str(record), RUI_STORE_MYSQL_ONLY="store.test.0"),
+                capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         launches = events.read_text().splitlines()
-        self.assertCountEqual(launches[:-1], [f"sqlite {index}/4" for index in range(4)])
-        self.assertEqual(launches[-1], "mysql store.test.0 0/1")
+        self.assertCountEqual(launches, [*(f"sqlite {index}/4" for index in range(4)), "mysql store.test.0 0/1"])
         self.assertEqual(shards.live_engines.parse_record(Path(shards.live_engines.accepted(str(record))).read_text()),
                          {"prepares": 1, "migrations": 1, "conformance": 1})
+
+    def test_scoped_sqlite_failure_clears_the_previous_mysql_proof(self):
+        record = self.directory / "record"
+        proof = Path(shards.live_engines.accepted(str(record)))
+        proof.write_text("prepares=1 migrations=1 conformance=1\n")
+        self.script(
+            "from pathlib import Path\n"
+            "index = os.environ['RUI_UNIT_SHARD'].split('/')[0]\n"
+            "if os.environ.get('RUI_TEST_MYSQL_SOCKET'):\n"
+            "    Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=1 migrations=1 conformance=1\\n')\n"
+            "    print('1/1 store.test.' + index + '...OK', flush=True)\n"
+            "else:\n"
+            "    print('1/1 store.test.' + index + '...FAIL (Expected)', flush=True)\n"
+            "    raise SystemExit(1)\n", names="shard")
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tests/ci/store_shards.py"), "run", str(self.binary), "--timeout", "30"],
+            env=dict(os.environ, RUI_TEST_REQUIRE_ENGINES="sqlite,mysql",
+                     RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"),
+                     RUI_TEST_MYSQL_RECORD=str(record), RUI_STORE_MYSQL_ONLY="store.test.0"),
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(proof.exists())
 
     def test_shard_zero_finishes_global_mutations_before_peers_start(self):
         gate = self.directory / "global gate"

@@ -706,7 +706,26 @@ pub fn historyFrom(shape: Shape, selector: []const u8, fill: Fill) !void {
     try cloneInto(template, names.history, selector);
 }
 
-fn cloneInto(template: []const u8, target: []const u8, selector: []const u8) !void {
+pub fn cloneForTesting(source: []const u8, target: []const u8) !void {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    try cloneInto(source, target, null);
+}
+
+pub fn dropCloneForTesting(name: []const u8) !void {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    var buffer: [160]u8 = undefined;
+    try setup(try std.fmt.bufPrint(&buffer, "DROP DATABASE IF EXISTS {s};DROP DATABASE IF EXISTS {s}_oracle", .{ name, name }));
+}
+
+fn cloneInto(template: []const u8, target: []const u8, selector: ?[]const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -727,7 +746,9 @@ fn cloneInto(template: []const u8, target: []const u8, selector: []const u8) !vo
         try loadIn(target, shown[1], true);
         try loadIn(target, try std.fmt.allocPrint(arena, "INSERT INTO `{s}` ({s}) SELECT {s} FROM `{s}`.`{s}`", .{ table, list.written(), list.written(), template, table }), true);
     }
-    try loadIn(target, try std.fmt.allocPrint(arena, "UPDATE store_meta SET meta_value='{s}' WHERE meta_key='store_selector'", .{selector}), false);
+    if (selector) |value| {
+        try loadIn(target, try std.fmt.allocPrint(arena, "UPDATE store_meta SET meta_value='{s}' WHERE meta_key='store_selector'", .{value}), false);
+    }
 }
 
 fn queryValues(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
