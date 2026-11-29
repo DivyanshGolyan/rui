@@ -59,7 +59,7 @@ pub fn build(b: *std.Build) void {
     const test_filters = b.option([]const []const u8, "test-filter", "Run tests whose names contain this text (repeatable)") orelse &.{};
     if (ci.directory != null and test_filters.len != 0) @panic("CI artifacts contain unfiltered tests");
     const model_queue_output = b.option([]const u8, "model-queue-output", "Write model-queue qualification JSON to this path");
-    const units = unit_module.add(b, ci, target, pinned_transport, test_filters, pr_ci);
+    const units = unit_module.add(b, ci, target, pinned_transport, test_filters, pr_ci, ci_mode);
     const ci_names = ci_module.nameTests(b, ci, target, optimize);
     if (test_filters.len == 0) b.top_level_steps.get("test-logic").?.step.dependOn(ci_names);
     @import("build/vaxis_clipboard.zig").add(b, ci, target, optimize, ci_names);
@@ -209,7 +209,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{ .root_source_file = b.path("src/tests.zig"), .target = target, .optimize = .ReleaseSafe }),
         .filters = &.{"seed CLI mixed parts fixture"},
     });
-    product.configureUnitRoot(b, public_parts_seed, target, pinned_transport);
+    product.configureUnitRoot(b, public_parts_seed, target, pinned_transport, null);
     const public_parts_integration = b.addSystemCommand(&.{ "python3", "-B" });
     public_parts_integration.addFileArg(b.path("tests/integration/public_parts_integration.py"));
     public_parts_integration.addFileArg(release_safe);

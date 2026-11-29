@@ -64,9 +64,15 @@ pub fn rsqlCollect(b: *std.Build) bool {
     return rsqlTable(b).collect;
 }
 
-pub fn configureUnitRoot(b: *std.Build, compile: *std.Build.Step.Compile, target: std.Build.ResolvedTarget, pinned: ?PinnedTransport) void {
+pub fn configureUnitRoot(
+    b: *std.Build,
+    compile: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    pinned: ?PinnedTransport,
+    sqlite_optimize: ?std.builtin.OptimizeMode,
+) void {
     configurePauses(b, compile, true);
-    configureSqlite(b, compile);
+    configureSqlite(b, compile, sqlite_optimize orelse compile.root_module.optimize.?);
     configureYaml(b, compile);
     configureBashPlatform(b, compile);
     configureHostLaunch(b, compile);
@@ -235,7 +241,7 @@ fn configureRui(
 ) void {
     configurePauses(b, executable, test_pauses);
     executable.root_module.link_libc = true;
-    configureSqlite(b, executable);
+    configureSqlite(b, executable, executable.root_module.optimize.?);
     configureYaml(b, executable);
     configureBashPlatform(b, executable);
     configureHostLaunch(b, executable);
@@ -544,7 +550,7 @@ fn configureYaml(b: *std.Build, compile: *std.Build.Step.Compile) void {
     module.linkLibrary(yamlLibrary(b, module.resolved_target.?, module.optimize.?));
 }
 
-fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile) void {
+fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode) void {
     const sqlite = b.dependency("sqlite", .{});
     const module = compile.root_module;
     if (module.root_source_file != null) {
@@ -553,7 +559,7 @@ fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile) void {
     }
     module.link_libc = true;
     module.addIncludePath(sqlite.path("."));
-    module.linkLibrary(componentLibrary(b, module.resolved_target.?, module.optimize.?, .sqlite));
+    module.linkLibrary(componentLibrary(b, module.resolved_target.?, optimize, .sqlite));
 }
 
 fn configureBashPlatform(b: *std.Build, compile: *std.Build.Step.Compile) void {
@@ -689,7 +695,7 @@ pub fn addSqliteShell(
             .optimize = optimize,
         }),
     });
-    configureSqlite(b, executable);
+    configureSqlite(b, executable, optimize);
     sqliteMacros(executable.root_module);
     executable.root_module.addCSourceFile(.{
         .file = sqlite.path("shell.c"),

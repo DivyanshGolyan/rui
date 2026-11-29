@@ -118,10 +118,13 @@ its separate aggregate/default witness and `RUI_TEST_EXACT_INACTIVITY=1`; normal
 unit/check runs force `0`. The complete aggregate also remains the macOS
 semantic/type-check root.
 
-Only unfiltered **Mac unit roots** omit DWARF. ReleaseSafe optimization and
-runtime safety checks are unchanged. This reduces LLVM memory; filtered
-reproduction retains source-resolved diagnostics. Production artifacts, stack
-trace/codegen probes, logic tests and the deadline witness are not stripped.
+Unfiltered **Mac unit roots** omit DWARF. The native CI producer compiles these
+two Zig unit roots in Debug with runtime safety checks. Both link the ReleaseSafe
+SQLite library for the Store fixtures. Local and
+filtered runs retain ReleaseSafe, and filtered reproduction includes DWARF.
+The ReleaseSafe product actors still run the native process and release suites.
+Stack trace/codegen probes, logic tests and the deadline witness keep their
+existing modes and symbols.
 Each Mac root reserves 3 GiB in Zig's scheduler. The existing separate macOS
 unit producer and all PR/stable/qualification target names remain unchanged.
 Artifact receipts validate both independently named executables.

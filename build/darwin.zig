@@ -9,6 +9,10 @@ pub fn unitMaxRss(filter_count: usize, target: std.Build.ResolvedTarget) usize {
     return if (filter_count == 0 and target.result.os.tag == .macos) 3 * 1024 * 1024 * 1024 else 0;
 }
 
+pub fn useDebugUnitRoots(ci_mode: bool, filter_count: usize, target: std.Build.ResolvedTarget) bool {
+    return ci_mode and filter_count == 0 and target.result.os.tag == .macos;
+}
+
 pub fn unitStrip(filter_count: usize, target: std.Build.ResolvedTarget) ?bool {
     return if (filter_count == 0 and target.result.os.tag == .macos) true else null;
 }
