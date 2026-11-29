@@ -191,9 +191,9 @@ pub const Requests = struct {
             .current => try body.appendShape(protocol.inspect_session_request.head ++ protocol.inspect_session_request.tail, .{ paths.store_identity.slice(), session }),
             .full => try body.appendShape((protocol.inspect_session_request.head ++ protocol.inspect_session_request.profile ++ protocol.inspect_session_request.tail), .{ paths.store_identity.slice(), session }),
         }
-        const fd = try openRead(self, paths, "/v1/inspect-session", body.slice());
+        const fd = try openRead(self, paths, "/v1/inspect-session", body.slice(), null);
         defer closeSocket(self.io, fd);
-        return readReportResponse(self, fd, sink, reply_buffer);
+        return readReportResponse(self, fd, sink, reply_buffer, null);
     }
 
     pub fn exportFailedResponse(self: Requests, store_path: []const u8, session: []const u8, selection: protocol.FailedResponseExport, destination: std.Io.File, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
@@ -203,7 +203,7 @@ pub const Requests = struct {
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape((protocol.inspect_session_request.head ++ protocol.inspect_session_request.failed_response ++ protocol.inspect_session_request.tail), .{ paths.store_identity.slice(), session, selection.part, selection.operation, selection.attempt });
-        const fd = try openRead(self, &paths, "/v1/inspect-session", body.slice());
+        const fd = try openRead(self, &paths, "/v1/inspect-session", body.slice(), null);
         defer closeSocket(self.io, fd);
         const head = try readResponseHeadUntil(self, fd, .{}, null);
         if (head.status != 200) {
@@ -211,7 +211,7 @@ pub const Requests = struct {
             return .{ .command = try readCommandBodyUntil(self, fd, head, reply_buffer, .{}, null) };
         }
         if (head.kind != .content_bytes) return error.InvalidResponse;
-        try readResponseBody(self, fd, head.content_length, destination, .withhold_final_window);
+        try readResponseBody(self, fd, head.content_length, destination, .withhold_final_window, null);
         return .{ .report = .{ .bytes = head.content_length } };
     }
 
@@ -230,9 +230,9 @@ pub const Requests = struct {
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
         try appendListSessions(&body, paths.store_identity.slice(), workspace, archive, cursor);
-        const fd = try openRead(self, &paths, "/v1/list-sessions", body.slice());
+        const fd = try openRead(self, &paths, "/v1/list-sessions", body.slice(), null);
         defer closeSocket(self.io, fd);
-        return readReportResponse(self, fd, sink, reply_buffer);
+        return readReportResponse(self, fd, sink, reply_buffer, null);
     }
 
     pub fn listArchivedWindow(self: Requests, store_path: []const u8, window: session_list.ArchivedWindow, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
@@ -246,9 +246,9 @@ pub const Requests = struct {
         try body.appendShape(protocol.list_sessions_request.cursor, .{ @as(u64, 0), @as(u64, 0) });
         try body.appendShape(protocol.list_sessions_request.window, .{ session_list.formatArchivedCursor(window.cursor, &text), @as(u64, window.rows) });
         try body.appendShape(protocol.list_sessions_request.tail, .{});
-        const fd = try openRead(self, &paths, "/v1/list-sessions", body.slice());
+        const fd = try openRead(self, &paths, "/v1/list-sessions", body.slice(), null);
         defer closeSocket(self.io, fd);
-        return readReportResponse(self, fd, sink, reply_buffer);
+        return readReportResponse(self, fd, sink, reply_buffer, null);
     }
 
     pub fn publishAction(self: Requests, store_path: []const u8, handle: []const u8, key: []const u8, text: []const u8, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
@@ -258,9 +258,9 @@ pub const Requests = struct {
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.FixedJsonBuffer(protocol.shapeBytes(protocol.action_publish_request)) = .{};
         try body.appendShape(protocol.action_publish_request, .{ paths.store_identity.slice(), handle, key, text });
-        const fd = try openRead(self, &paths, "/v1/action-publish", body.slice());
+        const fd = try openRead(self, &paths, "/v1/action-publish", body.slice(), null);
         defer closeSocket(self.io, fd);
-        return readReportResponse(self, fd, sink, reply_buffer);
+        return readReportResponse(self, fd, sink, reply_buffer, null);
     }
 
     pub fn readAction(self: Requests, store_path: []const u8, session: []const u8, action_id: u64, offset: u64, after: u64, sink: anytype, reply_buffer: *ReplyBuffer) !protocol_reply.ReportReply {
@@ -270,9 +270,9 @@ pub const Requests = struct {
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.read_action_request.all, .{ paths.store_identity.slice(), session, action_id, offset, after });
-        const fd = try openRead(self, &paths, "/v1/read-action", body.slice());
+        const fd = try openRead(self, &paths, "/v1/read-action", body.slice(), null);
         defer closeSocket(self.io, fd);
-        return readReportResponse(self, fd, sink, reply_buffer);
+        return readReportResponse(self, fd, sink, reply_buffer, null);
     }
 
     pub fn readActionArguments(self: Requests, store_path: []const u8, session: []const u8, action_id: u64, destination: std.Io.File, reply_buffer: *ReplyBuffer) !protocol_reply.ResultReply {
@@ -316,7 +316,7 @@ pub const Requests = struct {
         try cursor.validate();
         var body: protocol.RequestBuffer = .{};
         try body.appendShape((protocol.activity_page_request.head ++ protocol.activity_page_request.tail), .{ paths.store_identity.slice(), session, cursor.end, cursor.position, cursor.ordinal, cursor.direction, cursor.kinds, cursor.limit });
-        const fd = try openRead(self, paths, "/v1/activity-page", body.slice());
+        const fd = try openRead(self, paths, "/v1/activity-page", body.slice(), null);
         defer closeSocket(self.io, fd);
         const Sink = struct {
             buffer: protocol.FixedJsonBuffer(activity_reply.max_page_bytes) = .{},
@@ -326,7 +326,7 @@ pub const Requests = struct {
         };
         var sink: Sink = .{};
         var buffer: ReplyBuffer = .{};
-        return switch (try readReportResponse(self, fd, &sink, &buffer)) {
+        return switch (try readReportResponse(self, fd, &sink, &buffer, null)) {
             .report => .{ .page = try protocol_reply.ActivityPage.parse(sink.buffer.slice(), cursor) },
             .command => |reply| .{ .failure = try protocol_reply.decodeReadFailure(reply, false) },
         };
@@ -341,9 +341,9 @@ pub const Requests = struct {
         } else {
             try body.appendShape(protocol.tools_reload_request.all, .{paths.store_identity.slice()});
         }
-        const fd = try openRead(self, &paths, "/v1/control/tools-reload", body.slice());
+        const fd = try openRead(self, &paths, "/v1/control/tools-reload", body.slice(), null);
         defer closeSocket(self.io, fd);
-        const reply = try readReportBody(self, fd, gpa, toolsRefusal);
+        const reply = try readReportBody(self, fd, gpa, toolsRefusal, null);
         defer gpa.free(reply);
         return parseToolsAsked(gpa, reply);
     }
@@ -353,9 +353,9 @@ pub const Requests = struct {
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.tools_status_request, .{paths.store_identity.slice()});
-        const fd = try openRead(self, &paths, "/v1/tools-status", body.slice());
+        const fd = try openRead(self, &paths, "/v1/tools-status", body.slice(), null);
         defer closeSocket(self.io, fd);
-        const reply = try readReportBody(self, fd, gpa, toolsRefusal);
+        const reply = try readReportBody(self, fd, gpa, toolsRefusal, null);
         defer gpa.free(reply);
         return parseToolsStatus(gpa, reply);
     }
@@ -365,7 +365,7 @@ pub const Requests = struct {
         const paths = try resolveClientPaths(self.io, store_path);
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.model_list_request, .{paths.store_identity.slice()});
-        const fd = try openRead(self, &paths, "/v1/model-list", body.slice());
+        const fd = try openRead(self, &paths, "/v1/model-list", body.slice(), null);
         defer closeSocket(self.io, fd);
         return readModelListResponse(self, fd, gpa);
     }
@@ -379,32 +379,11 @@ pub const Requests = struct {
         } else {
             try body.appendShape(protocol.model_refresh_request, .{ paths.store_identity.slice(), name.slice() });
         }
-        const address = try std.Io.net.UnixAddress.init(paths.socket.slice());
-        const fd = try connectRequest(self, address, deadline);
+        const fd = try openRead(self, &paths, "/v1/model-list", body.slice(), deadline);
         defer closeSocket(self.io, fd);
-        var header_buffer: [512]u8 = undefined;
-        const header = try std.fmt.bufPrint(&header_buffer, "POST /v1/model-list HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{body.len});
-        try writeAllRequest(self, fd, header, deadline);
-        try writeAllRequest(self, fd, body.slice(), deadline);
-        const response = try self.readModelRefreshBody(fd, gpa, deadline);
+        const response = try readReportBody(self, fd, gpa, modelListRefusal, deadline);
         defer gpa.free(response);
         return protocol_reply.modelRefresh(gpa, response, ticket);
-    }
-
-    fn readModelRefreshBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator, deadline: i128) ![]u8 {
-        const head = try readResponseHeadUntil(requests, fd, .{}, deadline);
-        if (head.kind != .command_json or head.status != 200) return error.InvalidResponse;
-        var bytes: std.ArrayList(u8) = .empty;
-        errdefer bytes.deinit(gpa);
-        var remaining = head.content_length;
-        var buffer: [protocol.content_window_bytes]u8 = undefined;
-        while (remaining != 0) {
-            const count = try readRequest(requests, fd, buffer[0..@intCast(@min(remaining, buffer.len))], deadline);
-            if (count == 0) return requests.transportFailure(error.TruncatedResponse);
-            try bytes.appendSlice(gpa, buffer[0..count]);
-            remaining -= count;
-        }
-        return bytes.toOwnedSlice(gpa);
     }
 
     pub fn skillSuggestions(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, scope: @import("skill_suggestions.zig").Scope, prefix: []const u8) !@import("skill_suggestions.zig").Page {
@@ -426,7 +405,7 @@ pub const Requests = struct {
                 try body.appendShape(protocol.skill_suggestions_workspace_request, .{ paths.store_identity.slice(), workspace, prefix });
             },
         }
-        const fd = try openRead(self, &paths, "/v1/skill-suggestions", body.slice());
+        const fd = try openRead(self, &paths, "/v1/skill-suggestions", body.slice(), null);
         defer closeSocket(self.io, fd);
         const Sink = struct {
             bytes: std.ArrayList(u8) = .empty,
@@ -439,7 +418,7 @@ pub const Requests = struct {
         var sink: Sink = .{ .gpa = gpa };
         defer sink.bytes.deinit(gpa);
         var buffer: ReplyBuffer = .{};
-        switch (try readReportResponse(self, fd, &sink, &buffer)) {
+        switch (try readReportResponse(self, fd, &sink, &buffer, null)) {
             .report => {},
             .command => |reply| return self.failRead(try self.captureReadFailure(reply)),
         }
@@ -462,9 +441,9 @@ pub const Requests = struct {
         if (owner.id() == 0 or owner.id() > std.math.maxInt(i64)) return error.InvalidTarget;
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.public_parts_request, .{ paths.store_identity.slice(), session, protocol.OwnerJson{ .owner = owner } });
-        const fd = try openRead(self, paths, "/v1/public-parts", body.slice());
+        const fd = try openRead(self, paths, "/v1/public-parts", body.slice(), null);
         defer closeSocket(self.io, fd);
-        return readReportResponse(self, fd, sink, reply_buffer);
+        return readReportResponse(self, fd, sink, reply_buffer, null);
     }
 
     pub fn readPublicPartContent(self: Requests, store_path: []const u8, session: []const u8, owner: content_value.Owner, part: content_value.Part, sink: anytype) !?protocol_reply.ReadFailure {
@@ -505,7 +484,7 @@ pub const Requests = struct {
         if (owner.id() == 0 or owner.id() > std.math.maxInt(i64) or part.ordinal >= @import("input_parts.zig").max_parts) return error.InvalidTarget;
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.public_part_content_request.all, .{ paths.store_identity.slice(), session, protocol.OwnerJson{ .owner = owner }, part.ordinal, 0 });
-        return openRead(self, paths, "/v1/public-part-content", body.slice());
+        return openRead(self, paths, "/v1/public-part-content", body.slice(), null);
     }
 
     pub fn readActivityContent(self: Requests, store_path: []const u8, session: []const u8, position: u64, ordinal: u64, expected: ?protocol_reply.CommandObservation.ContentReference, sink: anytype) !?protocol_reply.ReadFailure {
@@ -522,7 +501,7 @@ pub const Requests = struct {
         if (position == 0 or position > std.math.maxInt(i64) or ordinal > std.math.maxInt(i64)) return error.InvalidTarget;
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.activity_content_request.head ++ protocol.activity_content_request.tail, .{ paths.store_identity.slice(), session, position, ordinal });
-        const fd = try openRead(self, paths, "/v1/activity-content", body.slice());
+        const fd = try openRead(self, paths, "/v1/activity-content", body.slice(), null);
         defer closeSocket(self.io, fd);
         return readPublicContentResponse(self, fd, expected, sink);
     }
@@ -541,7 +520,7 @@ pub const Requests = struct {
         if (position == 0 or position > std.math.maxInt(i64)) return error.InvalidTarget;
         var body: protocol.RequestBuffer = .{};
         try body.appendShape(protocol.activity_content_request.head ++ protocol.activity_content_request.tail, .{ paths.store_identity.slice(), session, position, 0 });
-        const fd = try openRead(self, paths, "/v1/activity-content", body.slice());
+        const fd = try openRead(self, paths, "/v1/activity-content", body.slice(), null);
         defer closeSocket(self.io, fd);
         return readFirstLine(self, fd, null, buffer);
     }
@@ -675,17 +654,17 @@ fn readPublicContentResponse(requests: Requests, fd: std.posix.fd_t, expected: ?
         }
         hash.update(window[0..wanted]);
         remaining -= wanted;
-        if (remaining == 0) try completeContentEOF(requests, fd, hash.finalResult(), expected);
+        if (remaining == 0) try completeContentEOF(requests, fd, hash.finalResult(), expected, null);
         if (@TypeOf(sink) == std.Io.File) try sink.writeStreamingAll(requests.io, window[0..wanted]) else try sink.feed(window[0..wanted]);
     }
-    if (head.content_length == 0) try completeContentEOF(requests, fd, hash.finalResult(), expected);
+    if (head.content_length == 0) try completeContentEOF(requests, fd, hash.finalResult(), expected, null);
     return null;
 }
 
-fn completeContentEOF(requests: Requests, fd: std.posix.fd_t, actual: [32]u8, expected: ?protocol_reply.CommandObservation.ContentReference) !void {
+fn completeContentEOF(requests: Requests, fd: std.posix.fd_t, actual: [32]u8, expected: ?protocol_reply.CommandObservation.ContentReference, until: ?i128) !void {
     if (expected) |reference| if (!std.mem.eql(u8, &actual, &reference.digest)) return error.ContentBindingMismatch;
     var tail: [1]u8 = undefined;
-    if (try readRequest(requests, fd, &tail, ResponseTiming.transfer.deadline(std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds, null, true)) != 0) return error.InvalidResponse;
+    if (try readRequest(requests, fd, &tail, ResponseTiming.transfer.deadline(std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds, until, true)) != 0) return error.InvalidResponse;
 }
 
 pub const MessageOperand = union(enum) {
@@ -1993,7 +1972,7 @@ pub fn readResultAt(requests: Requests, paths: *const platform.Paths, key: []con
     if (key.len > protocol.max_key_bytes or !std.unicode.utf8ValidateSlice(key)) return error.InvalidKey;
     var body: protocol.RequestBuffer = .{};
     try body.appendShape(protocol.read_result_request, .{ paths.store_identity.slice(), key });
-    const fd = try openRead(requests, paths, "/v1/read-result", body.slice());
+    const fd = try openRead(requests, paths, "/v1/read-result", body.slice(), null);
     defer closeSocket(io, fd);
     return switch (try readResultResponseSink(requests, fd, sink, reply_buffer)) {
         .answer => |answer| .{ .answer = .{ .bytes = answer.bytes } },
@@ -2079,7 +2058,7 @@ fn readActionContent(requests: Requests, paths: *const platform.Paths, session: 
     if (!protocol.validSessionId(session) or action_id == 0) return error.InvalidTarget;
     var body: protocol.RequestBuffer = .{};
     try body.appendShape(shape, .{ paths.store_identity.slice(), session, action_id });
-    const fd = try openRead(requests, paths, route, body.slice());
+    const fd = try openRead(requests, paths, route, body.slice(), null);
     defer closeSocket(io, fd);
     return readResultResponseSink(requests, fd, destination, reply_buffer);
 }
@@ -3256,14 +3235,14 @@ const Utf8Validator = struct {
     }
 };
 
-fn openRead(requests: Requests, paths: *const platform.Paths, comptime route: []const u8, body: []const u8) !std.posix.fd_t {
+fn openRead(requests: Requests, paths: *const platform.Paths, comptime route: []const u8, body: []const u8, until: ?i128) !std.posix.fd_t {
     const address = try std.Io.net.UnixAddress.init(paths.socket.slice());
-    const fd = try connectRequest(requests, address, null);
+    const fd = try connectRequest(requests, address, until);
     errdefer closeSocket(requests.io, fd);
     var header_buffer: [512]u8 = undefined;
     const header = try std.fmt.bufPrint(&header_buffer, "POST " ++ route ++ " HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{body.len});
-    try writeAllRequest(requests, fd, header, null);
-    try writeAllRequest(requests, fd, body, null);
+    try writeAllRequest(requests, fd, header, until);
+    try writeAllRequest(requests, fd, body, until);
     return fd;
 }
 
@@ -3649,7 +3628,7 @@ fn readResultResponseSink(
         return .{ .command = try readCommandBodyUntil(requests, fd, head, reply_buffer, .{}, null) };
     }
     if (head.kind != .result_text) return error.InvalidResponse;
-    try readResponseBody(requests, fd, head.content_length, sink, .withhold_final_window);
+    try readResponseBody(requests, fd, head.content_length, sink, .withhold_final_window, null);
     return .{ .answer = .{ .bytes = head.content_length } };
 }
 
@@ -3787,7 +3766,7 @@ fn parseToolsStatus(gpa: std.mem.Allocator, reply: []const u8) !ToolsStatus {
     return out;
 }
 
-fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator, comptime refusal: anytype) ![]u8 {
+fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator, comptime refusal: anytype, until: ?i128) ![]u8 {
     const Sink = struct {
         bytes: std.ArrayList(u8) = .empty,
         gpa: std.mem.Allocator,
@@ -3798,7 +3777,7 @@ fn readReportBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator
     var sink: Sink = .{ .gpa = gpa };
     errdefer sink.bytes.deinit(gpa);
     var buffer: ReplyBuffer = .{};
-    return switch (try readReportResponse(requests, fd, &sink, &buffer)) {
+    return switch (try readReportResponse(requests, fd, &sink, &buffer, until)) {
         .report => try sink.bytes.toOwnedSlice(gpa),
         .command => |reply| return refusal(reply),
     };
@@ -3821,7 +3800,7 @@ fn modelListRefusal(reply: protocol_reply.CommandReply) error{InvalidResponse} {
 }
 
 fn readModelListResponse(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator) ![]u8 {
-    return readReportBody(requests, fd, gpa, modelListRefusal);
+    return readReportBody(requests, fd, gpa, modelListRefusal, null);
 }
 
 fn readReportResponse(
@@ -3829,34 +3808,35 @@ fn readReportResponse(
     fd: std.posix.fd_t,
     sink: anytype,
     reply_buffer: *ReplyBuffer,
+    until: ?i128,
 ) !protocol_reply.ReportReply {
     reply_buffer.len = 0;
-    const head = try readResponseHeadUntil(requests, fd, .{}, null);
+    const head = try readResponseHeadUntil(requests, fd, .{}, until);
     if (head.status != 200) {
         if (head.kind != .command_json) return error.InvalidResponse;
-        return .{ .command = try readCommandBodyUntil(requests, fd, head, reply_buffer, .{}, null) };
+        return .{ .command = try readCommandBodyUntil(requests, fd, head, reply_buffer, .{}, until) };
     }
     if (head.kind != .command_json) return error.InvalidResponse;
-    try readResponseBody(requests, fd, head.content_length, sink, .stream);
+    try readResponseBody(requests, fd, head.content_length, sink, .stream, until);
     return .{ .report = .{ .bytes = head.content_length } };
 }
 
-fn readResponseBody(requests: Requests, fd: std.posix.fd_t, length: u64, sink: anytype, delivery: enum { stream, withhold_final_window }) !void {
+fn readResponseBody(requests: Requests, fd: std.posix.fd_t, length: u64, sink: anytype, delivery: enum { stream, withhold_final_window }, until: ?i128) !void {
     const io = requests.io;
     var remaining = length;
     var buffer: [protocol.content_window_bytes]u8 = undefined;
-    if (length == 0 and delivery == .withhold_final_window) try completeContentEOF(requests, fd, undefined, null);
+    if (length == 0 and delivery == .withhold_final_window) try completeContentEOF(requests, fd, undefined, null, until);
     while (remaining != 0) {
         const wanted: usize = @intCast(@min(remaining, buffer.len));
         var filled: usize = 0;
         while (filled != wanted) {
-            const count = try readRequest(requests, fd, buffer[filled..wanted], ResponseTiming.transfer.deadline(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds, null, true));
+            const count = try readRequest(requests, fd, buffer[filled..wanted], ResponseTiming.transfer.deadline(std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds, until, true));
             if (count == 0) return requests.transportFailure(error.TruncatedResponse);
             filled += count;
             if (delivery == .stream) break;
         }
         remaining -= filled;
-        if (remaining == 0 and delivery == .withhold_final_window) try completeContentEOF(requests, fd, undefined, null);
+        if (remaining == 0 and delivery == .withhold_final_window) try completeContentEOF(requests, fd, undefined, null, until);
         if (@TypeOf(sink) == std.Io.File)
             try sink.writeStreamingAll(io, buffer[0..filled])
         else
@@ -5764,7 +5744,7 @@ test "runtime catalog refresh completion accepts a reply larger than its shipped
         if (!joined) thread.join();
     }
     const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).raw.nanoseconds + 10 * std.time.ns_per_s;
-    const received = try Requests.readModelRefreshBody(.{ .io = std.testing.io }, descriptors[0], allocator, deadline);
+    const received = try readReportBody(.{ .io = std.testing.io }, descriptors[0], allocator, modelListRefusal, deadline);
     defer allocator.free(received);
     thread.join();
     joined = true;
@@ -5785,7 +5765,7 @@ test "model refresh reader rejects a short body and respects its deadline" {
         defer closeTestDescriptor(pipe[0]);
         try writeTestResponse(pipe[1], header);
         const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).raw.nanoseconds + std.time.ns_per_s;
-        try std.testing.expectError(error.TruncatedResponse, Requests.readModelRefreshBody(requests, pipe[0], std.testing.allocator, deadline));
+        try std.testing.expectError(error.TruncatedResponse, readReportBody(requests, pipe[0], std.testing.allocator, modelListRefusal, deadline));
     }
     {
         const pipe = try testPipe();
@@ -5793,7 +5773,7 @@ test "model refresh reader rejects a short body and respects its deadline" {
         defer closeTestDescriptor(pipe[1]);
         try writeAll(pipe[1], header);
         const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).raw.nanoseconds + 10 * std.time.ns_per_ms;
-        try std.testing.expectError(error.ResponseInactive, Requests.readModelRefreshBody(requests, pipe[0], std.testing.allocator, deadline));
+        try std.testing.expectError(error.ResponseInactive, readReportBody(requests, pipe[0], std.testing.allocator, modelListRefusal, deadline));
     }
 }
 
@@ -5809,7 +5789,7 @@ test "Session list client streams a page larger than the resident reply buffer" 
     const destination = try tmp.dir.createFile(std.testing.io, "page", .{ .read = true });
     defer destination.close(std.testing.io);
     var reply_buffer: ReplyBuffer = .{};
-    const reply = try readReportResponse(.{ .io = std.testing.io }, descriptors[0], destination, &reply_buffer);
+    const reply = try readReportResponse(.{ .io = std.testing.io }, descriptors[0], destination, &reply_buffer, null);
     switch (reply) {
         .report => |report| try std.testing.expectEqual(@as(u64, page_bytes), report.bytes),
         .command => return error.ExpectedReport,
@@ -7653,4 +7633,77 @@ test "model refresh replies bind observations to the requested generation and Ho
     try std.testing.expectEqual(protocol.ModelRefreshStatus.pending, pending.status);
     try std.testing.expectError(error.InvalidResponse, protocol_reply.modelRefresh(std.testing.allocator, body, .{ .instance = @splat(0xab), .generation = 4 }));
     try std.testing.expectError(error.InvalidResponse, protocol_reply.modelRefresh(std.testing.allocator, body, .{ .instance = @splat(0xcd), .generation = 3 }));
+}
+
+test "shared report reader handles normal and deadline reads and refusals" {
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |bounded| {
+        for ([_]u16{ 200, 503 }) |status| {
+            const pipe = try testPipe();
+            defer closeTestDescriptor(pipe[0]);
+            var response: [512]u8 = undefined;
+            const wire = try std.fmt.bufPrint(&response, "HTTP/1.1 {d} Test\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n{{}}", .{status});
+            try writeTestResponse(pipe[1], wire);
+            const deadline: ?i128 = if (bounded) std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + std.time.ns_per_s else null;
+            if (status == 200) {
+                const bytes = try readReportBody(.{ .io = io }, pipe[0], std.testing.allocator, modelListRefusal, deadline);
+                defer std.testing.allocator.free(bytes);
+                try std.testing.expectEqualStrings("{}", bytes);
+            } else try std.testing.expectError(error.InvalidResponse, readReportBody(.{ .io = io }, pipe[0], std.testing.allocator, modelListRefusal, deadline));
+        }
+    }
+}
+
+test "shared report reader handles partial headers and bodies on deadline and cancellation" {
+    const io = std.testing.io;
+    const full_header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n";
+    const Cancel = struct {
+        token: *Cancellation,
+        fd: std.posix.fd_t,
+        observed: bool = false,
+        fn empty(self: *@This()) bool {
+            return (socket_os.unreadBytes(self.fd) orelse return false) == 0;
+        }
+        fn run(self: *@This()) void {
+            test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(1)), self, empty) catch {
+                self.token.requestStop();
+                return;
+            };
+            self.observed = true;
+            self.token.requestStop();
+        }
+    };
+    for ([_]bool{ false, true }) |body| for ([_]enum { expiry, cancel_bounded, cancel_normal }{ .expiry, .cancel_bounded, .cancel_normal }) |mode| {
+        const cancel = mode != .expiry;
+        const pipe = try testPipe();
+        defer closeTestDescriptor(pipe[0]);
+        defer closeTestDescriptor(pipe[1]);
+        try writeAll(pipe[1], if (body) full_header ++ "{}" else "HTTP/1.1 200");
+        var token: Cancellation = .{};
+        const requests: Requests = .{ .io = io, .cancellation = if (cancel) &token else null };
+        var trigger: Cancel = .{ .token = &token, .fd = pipe[0] };
+        const thread = if (cancel) try std.Thread.spawn(.{}, Cancel.run, .{&trigger}) else null;
+        const deadline: ?i128 = if (mode == .cancel_normal) null else std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + (if (cancel) @as(i128, 2 * std.time.ns_per_s) else 100 * std.time.ns_per_ms);
+        const result = readReportBody(requests, pipe[0], std.testing.allocator, modelListRefusal, deadline);
+        if (thread) |value| value.join();
+        if (cancel) {
+            try std.testing.expect(trigger.observed);
+            try std.testing.expectError(error.Cancelled, result);
+        } else {
+            try std.testing.expectError(error.ResponseInactive, result);
+            try std.testing.expectEqual(@as(?c_int, 0), socket_os.unreadBytes(pipe[0]));
+        }
+    };
+}
+
+test "shared report reader rejects truncated ordinary and deadline responses" {
+    const io = std.testing.io;
+    const response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 8\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n{}";
+    for ([_]bool{ false, true }) |bounded| {
+        const pipe = try testPipe();
+        defer closeTestDescriptor(pipe[0]);
+        try writeTestResponse(pipe[1], response);
+        const deadline: ?i128 = if (bounded) std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + std.time.ns_per_s else null;
+        try std.testing.expectError(error.TruncatedResponse, readReportBody(.{ .io = io }, pipe[0], std.testing.allocator, modelListRefusal, deadline));
+    }
 }
