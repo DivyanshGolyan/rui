@@ -1163,6 +1163,7 @@ def main():
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--phase", choices=("development", "review"), default="review")
+    parser.add_argument("--pr-screens", action="store_true", help="also classify screen evidence for this checkout")
     args = parser.parse_args()
     available = set(build_files.steps())
     paths, base = changed_paths(args.base, args.head)
@@ -1170,6 +1171,9 @@ def main():
     result = select(paths, args.phase, available, contents=revision_contents(paths, base, head))
     result["base"] = base
     result["head"] = head
+    if args.pr_screens:
+        from pr_shape import screens_required
+        result["screens_required"] = screens_required(paths, base=base, graph=tree_graph())
     print(json.dumps(result, indent=2))
 
 

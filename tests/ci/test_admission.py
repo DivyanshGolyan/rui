@@ -65,7 +65,8 @@ def documentation_env():
 def plan_sources():
     names = ['tests/ci/' + name for name in (
         'select_tests.py', 'ci_plan.py', 'docs_only.py', 'qualification.py', 'strict_paths.py', 'platform_boundary.py',
-        'import_architecture.py', 'build_files.py', 'release_numbers.py')]
+        'import_architecture.py', 'build_files.py', 'release_numbers.py', 'pr_shape.py', 'conflict_alert.py',
+        'screens_comment.py')]
     names += [path.relative_to(ROOT).as_posix() for path in build_files.files()]
     names += ['src/store/schema.zig']
     return {name: (ROOT / name).read_text() for name in names} | {
