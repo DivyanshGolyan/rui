@@ -30,7 +30,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, pinned_transport: pr
     );
     {
         const apple = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos });
-        macos_types_step.dependOn(&product.addRui(b, apple, .ReleaseSafe, "rui-typecheck-macos", null).step);
+        macos_types_step.dependOn(&product.addRuiBuildCheck(b, apple, .ReleaseSafe, "rui-typecheck-macos", null).step);
         const apple_tests = b.addTest(.{
             .name = "test-typecheck-macos",
             .root_module = b.createModule(.{
