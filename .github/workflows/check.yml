@@ -27,6 +27,10 @@ on:
         description: Record Linux producer cache contents and filesystem reuse
         type: boolean
         default: false
+      clock_trial:
+        description: Compare two independent native clock witnesses on the same runner
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -69,9 +73,51 @@ concurrency:
 # Leave setup uncapped: cold fetch outliers still have the original job budget.
 
 jobs:
+  clock_trial:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.clock_trial }}
+    name: Native exact clock witnesses (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+    env:
+      TARGETS: '["test-full","server-delivery-integration"]'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: ${{ env.TARGETS }}
+          cache-part: compiled
+          publish-caches: 'false'
+      - uses: ./.github/actions/darwin-tmpdir
+        if: ${{ runner.os == 'Linux' }}
+      - name: Compile the two exact witness inputs once
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          rui=$(GITHUB_RUN_ID=46278611295 python3 -B tests/ci/release_under_test.py 0.101.4             b49493599402d7a7964f8f2c7acd68ad9be7a93b "$RUNNER_TEMP/release-under-test")
+          uname -sm
+          shasum -a 256 "$rui"
+          zig build ci-build -Dci-targets=test-full,server-delivery-integration             "-Drui-under-test=$rui" --prefix "$RUNNER_TEMP/clock-artifacts" -j2 --summary all
+          echo "RUI_UNDER_TEST=$rui" >> "$GITHUB_ENV"
+      - name: Compare two separate invocations with one two-witness build graph
+        run: |
+          set -euo pipefail
+          shasum -a 256 "$RUNNER_TEMP"/clock-artifacts/bin/*
+          options=("-Dci-artifacts=$RUNNER_TEMP/clock-artifacts/bin" "-Drui-under-test=$RUI_UNDER_TEST" -j2 --summary all --test-timeout 5m)
+          echo "Separate exact witnesses"
+          time (zig build test-full "${options[@]}"; zig build server-delivery-integration "${options[@]}")
+          echo "Concurrent exact witnesses"
+          time zig build test-full server-delivery-integration "${options[@]}"
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.clock_trial }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -181,7 +227,7 @@ jobs:
         continue-on-error: true
         run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
-    if: ${{ !github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ !github.event.repository.private && !inputs.clock_trial && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -893,7 +939,7 @@ jobs:
   linux:
     needs: [plan, policy, pr_linux, linux_build, linux_build_unit, linux_suites, macos_typecheck]
     # A pull request's admission runs the same aggregate (require_linux_parts.sh) itself.
-    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' }}
+    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' && !inputs.clock_trial }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
