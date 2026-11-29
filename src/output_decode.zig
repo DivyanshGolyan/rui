@@ -1826,6 +1826,51 @@ test "responses usage maps onto Rui's four counts" {
     }
 }
 
+test "responses usage distinguishes recorded counts from unusable summaries" {
+    const cases = [_]struct { usage: []const u8, usable: bool }{
+        .{ .usage = "{\"total_tokens\":1.5}", .usable = false },
+        .{ .usage = "{\"total_tokens\":1}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1}", .usable = false },
+        .{ .usage = "{\"output_tokens\":1}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1,\"output_tokens\":null}", .usable = false },
+        .{ .usage = "{\"input_tokens\":null,\"output_tokens\":1}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1,\"output_tokens\":1.5}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1,\"output_tokens\":-1}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1,\"output_tokens\":9223372036854775808}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1,\"output_tokens\":0}", .usable = true },
+        .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1}", .usable = true },
+        .{ .usage = "{\"total_tokens\":0,\"input_tokens\":99999}", .usable = false },
+        .{ .usage = "{\"total_tokens\":1.5,\"input_tokens\":0,\"output_tokens\":0}", .usable = true },
+        .{ .usage = "{\"input_tokens\":1,\"input_tokens\":2,\"output_tokens\":0}", .usable = false },
+        .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1,\"output_tokens\":2}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1,\"input_tokens\":null,\"output_tokens\":0}", .usable = false },
+        .{ .usage = "{\"input_tokens\":null,\"input_tokens\":1,\"output_tokens\":0}", .usable = false },
+        .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1,\"output_tokens\":null}", .usable = false },
+        .{ .usage = "{\"input_tokens\":0,\"output_tokens\":null,\"output_tokens\":1}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1.5,\"input_tokens\":1,\"output_tokens\":0}", .usable = false },
+        .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1,\"output_tokens\":1.5}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1,\"input_tokens\":1,\"output_tokens\":0}", .usable = false },
+        .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1,\"output_tokens\":1}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1,\"input_\\u0074okens\":2,\"output_tokens\":0}", .usable = false },
+        .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1,\"output_\\u0074okens\":2}", .usable = false },
+        .{ .usage = "{\"input_tokens\":99999,\"input_tokens\":99999,\"output_tokens\":0}", .usable = false },
+        .{ .usage = "{\"input_tokens\":0,\"output_tokens\":99999,\"output_tokens\":99999}", .usable = false },
+        .{ .usage = "{\"total_tokens\":0,\"input_tokens\":99999,\"input_tokens\":null,\"output_tokens\":0}", .usable = false },
+        .{ .usage = "{\"input_tokens\":0,\"output_tokens\":null,\"output_tokens\":99999,\"total_tokens\":0}", .usable = false },
+        .{ .usage = "{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":1},\"output_tokens\":0}", .usable = true },
+        .{ .usage = "{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens\":0}", .usable = false },
+        .{ .usage = "{\"input_tokens\":0,\"details\":{\"input_tokens\":99999,\"output_tokens\":99999},\"output_tokens\":0}", .usable = true },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for (cases) |case| {
+        const file = try tmp.dir.createFile(std.testing.io, "usage", .{ .read = true, .truncate = true });
+        defer file.close(std.testing.io);
+        try file.writeStreamingAll(std.testing.io, case.usage);
+        try std.testing.expectEqual(case.usable, (try readUsageForTesting(std.testing.io, file, 0, case.usage.len)) != null);
+    }
+}
+
 test "context overflow requires exact valid provider code over SSE" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
