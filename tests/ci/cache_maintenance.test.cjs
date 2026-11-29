@@ -550,7 +550,12 @@ test('publishers save after work without capping setup or shard recovery', () =>
       for (const [index, step] of steps.entries()) {
         if (index === compile || !step.includes('timeout-minutes:')) continue;
         if (/name: Run (?:selected targets|required native targets)/.test(step)) {
-          assert.match(step, name === 'macos_suites' ? /timeout-minutes: 45\n/ : /timeout-minutes: 35\n/, label);
+          if (name === 'linux_suites') {
+            assert.match(step, /timeout-minutes: \$\{\{ matrix\.groups && 160 \|\| 35 \}\}\n/, label);
+            assert.match(step, /timeout --kill-after=15s 35m python3 -B tests\/ci\/run_selected\.py/, label);
+          } else {
+            assert.match(step, name === 'macos_suites' ? /timeout-minutes: 45\n/ : /timeout-minutes: 35\n/, label);
+          }
         } else {
           assert.match(step, /name: Bisect .*promotion batch/, `${label} introduced an unrelated step cap`);
           assert.match(step, /timeout-minutes: 240\n/, label);

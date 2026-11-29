@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import subprocess
@@ -56,32 +57,36 @@ def cancel_checks(api, repo, head):
 def alert(api, repo, main_sha, attempts=10, delay=6, sleep=time.sleep):
     waiting = [pr["number"] for pr in pages(api, f"repos/{repo}/pulls?state=open&base=main")]
     alerted, failed = [], []
-    for attempt in range(attempts):
-        unjudged = []
-        for number in waiting:
-            try:
-                pr = judged(api, repo, number, main_sha)
-                if pr is None:
-                    unjudged.append(number)
-                    continue
-                if pr["state"] != "open" or pr["mergeable"]:
-                    continue
-                cancel_checks(api, repo, pr["head"]["sha"])
-                marker = MARKER.format(head=pr["head"]["sha"])
-                if any(marker in comment["body"] for comment in pages(api, f"repos/{repo}/issues/{number}/comments?")):
-                    continue
-                api("POST", f"repos/{repo}/issues/{number}/comments", [("body", (
-                    f"{marker}\nThis PR conflicts with main at {main_sha[:12]}, so GitHub runs no checks on it, and its running checks are cancelled. "
-                    "Merge origin/main into the branch and push."))])
-                alerted.append(number)
-            except (subprocess.CalledProcessError, KeyError, IndexError) as failure:
-                print(f"::warning::#{number}: {failure}: {getattr(failure, 'stderr', '') or ''}".strip())
-                failed.append(number)
-        waiting = unjudged
-        if not waiting:
-            break
-        if attempt + 1 < attempts:
-            sleep(delay)
+    # GitHub recomputes merge candidates after each move of main. Issue the
+    # independent read calls together, then keep cancellation and comments ordered.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for attempt in range(attempts):
+            unjudged = []
+            reads = [(number, pool.submit(judged, api, repo, number, main_sha)) for number in waiting]
+            for number, read in reads:
+                try:
+                    pr = read.result()
+                    if pr is None:
+                        unjudged.append(number)
+                        continue
+                    if pr["state"] != "open" or pr["mergeable"]:
+                        continue
+                    cancel_checks(api, repo, pr["head"]["sha"])
+                    marker = MARKER.format(head=pr["head"]["sha"])
+                    if any(marker in comment["body"] for comment in pages(api, f"repos/{repo}/issues/{number}/comments?")):
+                        continue
+                    api("POST", f"repos/{repo}/issues/{number}/comments", [("body", (
+                        f"{marker}\nThis PR conflicts with main at {main_sha[:12]}, so GitHub runs no checks on it, and its running checks are cancelled. "
+                        "Merge origin/main into the branch and push."))])
+                    alerted.append(number)
+                except (subprocess.CalledProcessError, KeyError, IndexError) as failure:
+                    print(f"::warning::#{number}: {failure}: {getattr(failure, 'stderr', '') or ''}".strip())
+                    failed.append(number)
+            waiting = unjudged
+            if not waiting:
+                break
+            if attempt + 1 < attempts:
+                sleep(delay)
     for number in waiting:
         print(f"::warning::#{number}: GitHub did not judge its merge with {main_sha[:12]} in time")
     return alerted, waiting, failed
