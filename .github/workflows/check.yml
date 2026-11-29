@@ -97,16 +97,13 @@ jobs:
           options=(-Doptimize=ReleaseSafe -Dtarget=aarch64-macos -Dtrial-link-identity=true -j3 --summary all)
           /usr/bin/time -p zig build "${options[@]}" -Dtrial-version=0.101.10001 "-Dtrial-revision=$source" --prefix "$RUNNER_TEMP/first"
           /usr/bin/time -p zig build "${options[@]}" -Dtrial-version=0.101.10002 "-Dtrial-revision=$source" --prefix "$RUNNER_TEMP/second"
+      - name: Compare native Mach-O code sections
+        shell: bash
+        run: |
+          set -euo pipefail
           a="$RUNNER_TEMP/first/bin/rui"
           b="$RUNNER_TEMP/second/bin/rui"
-          test "$("$a" --version)" = "rui 0.101.10001 ($source)"
-          test "$("$b" --version)" = "rui 0.101.10002 ($source)"
-          diff <("$a" --help) <("$b" --help)
-          codesign --verify --strict "$a"
-          codesign --verify --strict "$b"
-          xcrun dsymutil "$b" -o "$RUNNER_TEMP/rui.dSYM"
-          test "$(dwarfdump --uuid "$b" | awk '{print $2}')" = "$(dwarfdump --uuid "$RUNNER_TEMP/rui.dSYM" | awk '{print $2}')"
-          echo "Both linked identities start and the debug companion matches"
+          file "$a" "$b"
           python3 -B - "$a" "$b" <<'PYTHON'
           import hashlib
           import struct
@@ -134,6 +131,25 @@ jobs:
           assert left == right, (left, right)
           print("Identical native code SHA-256", left)
           PYTHON
+      - name: Verify native signatures, versions and help
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - "$(git rev-parse HEAD)" "$RUNNER_TEMP/first/bin/rui" "$RUNNER_TEMP/second/bin/rui" <<'PYTHON'
+          import subprocess
+          import sys
+
+          source, first, second = sys.argv[1:]
+
+          def run(arguments):
+              print("Running", *arguments, flush=True)
+              return subprocess.check_output(arguments, timeout=30, text=True)
+
+          for actor, version in [(first, "0.101.10001"), (second, "0.101.10002")]:
+              run(["codesign", "--verify", "--strict", actor])
+              assert run([actor, "--version"]).strip() == f"rui {version} ({source})"
+          assert run([first, "--help"]) == run([second, "--help"])
+          PYTHON
       - name: Run full native startup on the restamped executable
         shell: bash
         run: |
@@ -141,6 +157,14 @@ jobs:
           options=(-Dci-targets=host-launch-integration "-Drui-under-test=$RUNNER_TEMP/second/bin/rui" -j2 --summary all)
           if [ -n "${RUI_CI_SCREEN_OBSERVER:-}" ]; then options+=("-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"); fi
           zig build host-launch-integration "${options[@]}"
+      - name: Verify the native debug companion
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          b="$RUNNER_TEMP/second/bin/rui"
+          xcrun dsymutil --num-threads=2 "$b" -o "$RUNNER_TEMP/rui.dSYM"
+          test "$(dwarfdump --uuid "$b" | awk '{print $2}')" = "$(dwarfdump --uuid "$RUNNER_TEMP/rui.dSYM" | awk '{print $2}')"
 
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
