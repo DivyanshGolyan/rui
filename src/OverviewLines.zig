@@ -174,7 +174,7 @@ pub const Settings = struct {
         self.hover.targets = try ctx.arena.dupe(Hover.Rect, &.{target});
         const status = @import("upgrade_status.zig");
         var buffer: [status.max_line_bytes]u8 = undefined;
-        const update = status.control(@import("transport_options").version, self.props.available, self.props.run, &buffer, if (self.props.caps.unicode) .unicode else .ascii);
+        const update = status.control(@import("build_identity.zig").version(), self.props.available, self.props.run, &buffer, if (self.props.caps.unicode) .unicode else .ascii);
         const busy = if (self.props.run) |run| run.going() else false;
         const show_update = update.tone != .quiet or busy;
         const text = if (show_update)

@@ -64,6 +64,7 @@ def latest_run(pr, runs):
 # Rerun the plan and its dependents when the preflight kept Linux from starting. Otherwise
 # a current run needs only admission. A legacy run's wire check is in its policy job.
 ADMISSION_JOB = "admission"
+DRAFT_STEP = "Reject draft admission before checkout"
 WIRE_STEP = "Require the wire contract against the newest release"
 PLAN_JOB = "plan"
 PREFLIGHT_STEP = "Check wire compatibility before starting Linux"
@@ -74,6 +75,7 @@ POLICY_JOBS = ("policy", "linux pr")
 class WireGate:
     job: dict | None
     updated: bool
+    draft: bool = False
 
 
 def wire_gate(run, jobs):
@@ -96,8 +98,12 @@ def wire_gate(run, jobs):
     admission = [job for job in latest if job["name"] == ADMISSION_JOB]
     if len(admission) > 1:
         raise ValueError(f"run {run['id']} has multiple latest admission jobs")
-    if admission and any(step["name"] == WIRE_STEP for step in admission[0].get("steps") or []):
-        return WireGate(admission[0], updated=True)
+    if admission:
+        steps = admission[0].get("steps") or []
+        if any(step["name"] == DRAFT_STEP and step.get("conclusion") == "failure" for step in steps):
+            return WireGate(None, updated=True, draft=True)
+        if any(step["name"] == WIRE_STEP for step in steps):
+            return WireGate(admission[0], updated=True)
     policy = [job for job in latest if job["name"] in POLICY_JOBS]
     policy = [job for job in policy if job["conclusion"] != "skipped"] or policy[:1]
     if len(policy) > 1:
@@ -120,6 +126,8 @@ def select_rerun(pr, files, runs, jobs, published, now):
     if run is None:
         return Selection(None, "no check.yml PR run for the current head yet")
     gate = wire_gate(run, jobs)
+    if gate.draft:
+        return Selection(None, f"run {run['id']} was for a draft; waiting for its ready run", waiting=True)
     if checked_since(run, gate) >= published:
         return Selection(None, f"run {run['id']} checks after publication; it reads the new release itself")
     if now - timestamp(run["created_at"]) > RERUN_WINDOW:

@@ -64,6 +64,7 @@ jobs:
         with:
           publish-caches: 'false'
           targets: '["host-launch-integration"]'
+          reuse-screen-observer: 'true'
       # Prepare the previous release before any check runs, so every check, and
       # every promotion replay of one, finds it whatever failed before.
       - name: Check out the previous known installed build
@@ -167,6 +168,12 @@ jobs:
           # A standalone assignment, so a failed fetch fails this step instead of leaving rui empty.
           rui=$(python3 -B tests/ci/release_under_test.py "$VERSION" "$SHA" "$RUNNER_TEMP/release-under-test")
           echo "rui=$rui" >> "$GITHUB_OUTPUT"
+      - name: Record the ordinary upgrade temporary directory
+        if: ${{ inputs.batch-base != '' && runner.os == 'Linux' }}
+        run: echo "RUI_UPGRADE_TMPDIR=${TMPDIR:-}" >> "$GITHUB_ENV"
+      - name: Keep Linux startup's macOS-shaped temporary path coverage
+        if: ${{ inputs.batch-base != '' && runner.os == 'Linux' }}
+        uses: ./.github/actions/darwin-tmpdir
       - name: Start detached, then install, save real work, reinstall and restart the same Store
         # Each check's only copy; steps.py records the failed ones for a promotion to replay.
         timeout-minutes: 45
@@ -182,6 +189,11 @@ jobs:
           zig version
           # Use the exact release for stopped Stores unless this batch changes
           # the source installer or the build inputs it reads.
+          if [ "$RUNNER_OS" = Linux ] && [ -n "$BATCH_BASE" ]; then
+            export RUI_STARTUP_TMPDIR="$TMPDIR"
+            unset TMPDIR
+            if [ -n "$RUI_UPGRADE_TMPDIR" ]; then export TMPDIR="$RUI_UPGRADE_TMPDIR"; fi
+          fi
           export STOPPED_RELEASE=""
           if [ -n "$RUI_UNDER_TEST" ] && [ -n "$BATCH_BASE" ] &&
             git diff --quiet "$BATCH_BASE" HEAD -- install.sh release/publish.sh \
@@ -190,7 +202,7 @@ jobs:
             STOPPED_RELEASE="$RUI_UNDER_TEST"
           fi
           python3 -B tests/ci/steps.py --output-root "$RUNNER_TEMP/rui-upgrade-data" \
-            'startup=RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts" zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"}' \
+            'startup=RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts" env ${RUI_STARTUP_TMPDIR:+"TMPDIR=$RUI_STARTUP_TMPDIR"} zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"} ${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration "-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}' \
             'current-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} . .' \
             'running-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
             'plain-start-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host --plain-start ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \

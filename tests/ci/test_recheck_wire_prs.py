@@ -103,6 +103,17 @@ class SelectionTest(unittest.TestCase):
                 self.assertIn(f"latest run 20 is {status}", selection.reason)
                 self.assertTrue(selection.waiting)
 
+    def test_ready_transition_waits_for_a_run_with_real_wire_checks(self):
+        draft = job(conclusion="failure", steps=[
+            {"name": "Reject draft admission before checkout", "conclusion": "failure"},
+            {"name": owner.WIRE_STEP, "conclusion": "skipped"},
+        ])
+        pending = self.select(jobs=[draft])
+        self.assertIsNone(pending.job_id)
+        self.assertTrue(pending.waiting)
+        ready = self.select(runs=[run(), run(20)], jobs=[draft, job(200, run_id=20)])
+        self.assertEqual(ready.job_id, 200)
+
     def test_newest_completed_run_selects_its_admission_not_the_old_run(self):
         self.assertEqual(self.select(runs=[run(), run(20)],
                                      jobs=[job(), job(200, run_id=20)]).job_id, 200)

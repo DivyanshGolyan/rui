@@ -12,7 +12,7 @@ PRs changing `src/` follow [Shape before code](../../CODING_STANDARDS.md#shape-b
 Every PR commit states its actual test commands and results.
 Open every PR with `python3 tests/ci/open_pr.py open --title TITLE --body-file FILE`, which reports overlapping work, opens it as a draft and requests `@codex review`.
 It refuses a body admission would reject, so a PR that changes UI files opens with its screens captured (`verify-rui frames`, then `--frames DIR`) or with a `No screen change:` line; publish the frames with `verify-rui publish DIR --pr N` as soon as it prints the number.
-A draft runs only the plan job, so Codex rounds do not start, then cancel, the selected suite.
+While a PR is a draft, `admission` reports the draft status before checkout. Mark it ready to plan and run its selected checks.
 Codex reviews a draft only on request: after each fix push, comment `@codex review` again.
 Once Codex is clean on the published head, run `python3 tests/ci/open_pr.py ready`; selected CI then runs once on that head, and the PR merges when it is green.
 Two PRs may open ready with `open_pr.py open --ready`, so CI runs beside review: a fix for a red `main`, and a PR other open PRs are waiting on.

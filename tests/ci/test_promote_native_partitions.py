@@ -70,5 +70,18 @@ sys.exit(1 if str(len(rows) - 1) == os.environ["FAIL_BATCH"] else 0)
             self.assertNotEqual(result.returncode, 0)
 
 
+    def test_exact_clock_pair_runs_together_without_other_batches(self):
+        selected = ["check-full", "server-delivery-integration", "transport-h2-integration", "test-full", "test-logic"]
+        combined = execution_batches(selected, "both", parallel_clock_witnesses=True)
+        self.assertEqual(combined, [
+            ["check-full", "-Dcheck-part=execution"], ["test-logic"],
+            ["server-delivery-integration", "test-full"], ["transport-h2-integration"],
+            ["check-full", "-Dcheck-part=callers"],
+        ])
+        absent = [target for target in selected if target != "test-full"]
+        self.assertEqual(execution_batches(absent, "both", parallel_clock_witnesses=True),
+                         execution_batches(absent, "both"))
+
+
 if __name__ == "__main__":
     unittest.main()

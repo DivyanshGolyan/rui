@@ -340,7 +340,7 @@ fn field(writer: *std.Io.Writer, value: []const u8) !void {
 }
 
 pub fn writeCheck(writer: *std.Io.Writer, checked: *const Check) !void {
-    try writer.print("Running client: Rui {s}\nClient executable: ", .{@import("transport_options").version});
+    try writer.print("Running client: Rui {s}\nClient executable: ", .{@import("build_identity.zig").version()});
     try field(writer, checked.running_executable);
     try writer.writeAll("\nInstallation destination: ");
     try field(writer, checked.home);

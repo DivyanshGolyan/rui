@@ -149,7 +149,7 @@ class AdmissionTest(unittest.TestCase):
         self.assertLess(plan.index('- name: Require PR Shape'), plan.index(preflight_name))
         self.assertEqual(admission.count("if: ${{ needs.plan.result == 'success' && needs.plan.outputs.screens_required == 'true' }}"), 1)
         self.assertIn('sparse-checkout: |\n            tests/ci\n', admission)
-        self.assertIn('ref: ${{ needs.plan.outputs.candidate_ref }}', admission)
+        self.assertIn("ref: ${{ needs.plan.outputs.candidate_local != '' && github.sha || needs.plan.outputs.candidate_ref }}", admission)
         self.assertIn('run: python3 tests/ci/pr_shape.py --screens', admission)
         self.assertLess(admission.index('- name: Require screen evidence'),
                         admission.index('- name: Require candidate acceptance'))
@@ -528,6 +528,13 @@ class AdmissionTest(unittest.TestCase):
                     self.assertNotEqual(subprocess.run(['bash', '-euc', script],
                         env=dict(env, **{key: result})).returncode, 0)
 
+    def test_candidate_bundle_consumer_can_read_actions_artifacts(self):
+        workflow = CHECK.read_text()
+        worker = job(workflow, 'pr_linux')
+        permissions = worker.split('    permissions:\n', 1)[1].split('    steps:', 1)[0]
+        self.assertRegex(permissions, r'(?m)^      actions: read\b')
+        self.assertRegex(worker, r'fresh_candidate\.py --bundle [^\n]+ --restore')
+
     def test_all_selected_checkouts_use_the_immutable_candidate(self):
         text = CHECK.read_text()
         jobs = re.findall(r'(?m)^  ([a-z_]+):$', text.split('\njobs:', 1)[1])
@@ -537,6 +544,10 @@ class AdmissionTest(unittest.TestCase):
             for checkout in checkouts:
                 with self.subTest(job=name):
                     expected = '${{ github.sha }}' if name in ('plan', 'policy', 'mac_runner') else '${{ needs.plan.outputs.candidate_ref }}'
+                    if name in ('pr_linux', 'admission'):
+                        expected = "${{ needs.plan.outputs.candidate_local != '' && github.sha || needs.plan.outputs.candidate_ref }}"
+                        self.assertIn('CANDIDATE_ARTIFACT: ${{ needs.plan.outputs.candidate_artifact }}', body)
+                        self.assertIn('fresh_candidate.py --bundle "$RUNNER_TEMP/candidate.bundle" --restore', body)
                     self.assertIn('ref: ' + expected, checkout)
         self.assertIn('candidate_ref: ${{ steps.select.outputs.candidate_ref }}', job(text, 'plan'))
         self.assertIn('CANDIDATE_REF: ${{ steps.fresh.outputs.ref || github.sha }}', job(text, 'plan'))
@@ -1134,7 +1145,10 @@ class PromoteJobGraphTest(unittest.TestCase):
 class JobGraphTest(unittest.TestCase):
     def runs(self, fixture, event='pull_request', **kwargs):
         output = fixture.plan(self, event=event, **kwargs)
-        return jobs_running(CHECK.read_text(), output, event)
+        workflow = CHECK.read_text()
+        draft = event == 'pull_request' and kwargs.get('draft', False)
+        self.assertIn("github.event_name != 'pull_request' || !github.event.pull_request.draft", job(workflow, 'plan'))
+        return jobs_running(workflow, output, event, root_result='skipped' if draft else 'success')
 
     def test_a_pull_request_push_runs_only_the_linux_part_and_admission(self):
         macos = {'mac_runner', 'macos_build', 'macos_suites', 'macos', 'linux'}
@@ -1144,7 +1158,7 @@ class JobGraphTest(unittest.TestCase):
             ready = self.runs(fixture, candidate=candidate)
             self.assertEqual(ready, {'plan', 'pr_linux', 'admission'})
             draft = self.runs(fixture, candidate=candidate, draft=True)
-            self.assertEqual(draft, {'plan', 'admission'})
+            self.assertEqual(draft, {'admission'})
         with PlanFixture() as fixture:
             fixture.write('README.md', 'First sentence. Second sentence.\n')
             candidate = fixture.commit()
@@ -1405,6 +1419,31 @@ class ReleaseFlowTest(unittest.TestCase):
                 self.assertNotIn('/contracts/', command)
                 if '--output' in command:
                     self.assertIn('--output "$STEP_OUTPUT"', command)
+
+    def test_promotion_startup_runs_in_the_required_upgrade_tier(self):
+        tier = (ROOT / '.github/workflows/qualification-tier.yml').read_text()
+        upgrade = UPGRADE.read_text()
+        self.assertIn("upgrade-owns-startup: true", job(tier, "selected"))
+        self.assertIn("uses: ./.github/workflows/previous-release-upgrade.yml", job(tier, "upgrade"))
+        self.assertIn("upgrade", job_needs(job(tier, "qualified")))
+        checks = CHECK.read_text()
+        for worker in ("linux_suites", "macos_suites"):
+            self.assertIn("inputs.promotion && inputs.upgrade-owns-startup", job(checks, worker))
+        self.assertIn("uses: ./.github/actions/darwin-tmpdir", upgrade)
+        startup = next(line for line in upgrade.splitlines() if "'startup=" in line)
+        self.assertIn('env ${RUI_STARTUP_TMPDIR:+"TMPDIR=$RUI_STARTUP_TMPDIR"}', startup)
+
+    def test_standalone_upgrade_uses_the_verified_screen_observer_when_available(self):
+        setup = (ROOT / '.github/actions/setup/action.yml').read_text()
+        upgrade = UPGRADE.read_text()
+        restore = setup.split('- uses: ./.github/actions/setup/screen-cache', 1)[1].split('    - name:', 1)[0]
+        self.assertIn("inputs.reuse-screen-observer == 'true'", restore)
+        self.assertIn("inputs.cold != 'true'", restore)
+        self.assertIn("(inputs.cache-part || inputs.check-part) == 'compiled' && inputs.publish-caches", restore)
+        self.assertIn("reuse-screen-observer: 'true'", upgrade)
+        startup = next(line for line in upgrade.splitlines() if "'startup=" in line)
+        self.assertIn('${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration '
+                      '"-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}', startup)
 
     def test_upgrade_prepares_the_previous_release_before_any_check(self):
         body = job(UPGRADE.read_text(), 'upgrade')

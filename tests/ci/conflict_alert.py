@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 import json
 import os
 import re
@@ -46,38 +47,58 @@ def judged(api, repo, number, main_sha):
     return None
 
 
-def locally_mergeable(main_sha, pulls):
-    """Clear exact heads that Git can merge while GitHub refreshes its preview."""
-    candidates = {pr["number"]: pr["head"]["sha"] for pr in pulls
-                  if isinstance(pr.get("number"), int) and COMMIT.fullmatch(pr.get("head", {}).get("sha", ""))}
-    if not candidates or not COMMIT.fullmatch(main_sha):
-        return set()
-    try:
-        shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"],
-                                          text=True, timeout=3).strip() == "true"
-        options = ["--unshallow"] if shallow else []
-        heads = [f"+refs/pull/{number}/head:{PREFLIGHT_REFS}{number}" for number in candidates]
-        subprocess.run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", *options,
-                        "origin", main_sha, *heads],
-                       check=True, capture_output=True, timeout=18)
-        found = subprocess.check_output(["git", "for-each-ref", "--format=%(refname:strip=2) %(objectname)",
-                                         PREFLIGHT_REFS], text=True, timeout=3)
-    except (OSError, subprocess.SubprocessError):
-        return set()
-    fetched = dict(line.split() for line in found.splitlines())
-    candidates = {number: head for number, head in candidates.items() if fetched.get(str(number)) == head}
+@dataclass(frozen=True)
+class LocalMerge:
+    state: str
+    tree: str | None = None
 
-    def clean(head):
+
+def local_merge_trees(main_sha, candidates):
+    """Fetch exact heads in one request, then compute their Git merge trees."""
+    candidates = {number: head for number, head in candidates.items()
+                  if type(number) is int and COMMIT.fullmatch(head)}
+    if not candidates or not COMMIT.fullmatch(main_sha):
+        return {}
+    shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"],
+                                      text=True, timeout=3).strip() == "true"
+    options = ["--unshallow"] if shallow else []
+    heads = [f"+refs/pull/{number}/head:{PREFLIGHT_REFS}{number}" for number in candidates]
+    subprocess.run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", *options,
+                    "origin", main_sha, *heads],
+                   check=True, capture_output=True, timeout=18)
+    found = subprocess.check_output(["git", "for-each-ref", "--format=%(refname:strip=2) %(objectname)",
+                                     PREFLIGHT_REFS], text=True, timeout=3)
+    fetched = dict(line.split() for line in found.splitlines())
+
+    def merge_one(candidate):
+        number, head = candidate
+        if fetched.get(str(number)) != head:
+            return LocalMerge("moved")
         try:
             merge = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", main_sha, head],
-                                   capture_output=True, timeout=10)
-            return merge.returncode == 0
+                                   capture_output=True, text=True, timeout=10)
         except (OSError, subprocess.SubprocessError):
-            return False
+            return LocalMerge("unavailable")
+        if merge.returncode == 1:
+            return LocalMerge("conflict")
+        tree = merge.stdout.strip()
+        if merge.returncode == 0 and COMMIT.fullmatch(tree):
+            return LocalMerge("clean", tree)
+        return LocalMerge("unavailable")
 
     with ThreadPoolExecutor(max_workers=4) as pool:
-        verdicts = pool.map(clean, candidates.values())
-        return {number for number, clear in zip(candidates, verdicts, strict=True) if clear}
+        return dict(zip(candidates, pool.map(merge_one, candidates.items()), strict=True))
+
+
+def locally_mergeable(main_sha, pulls):
+    """Clear exact heads that Git can merge while GitHub refreshes its preview."""
+    heads = {pr["number"]: pr["head"]["sha"] for pr in pulls
+             if isinstance(pr.get("number"), int) and COMMIT.fullmatch(pr.get("head", {}).get("sha", ""))}
+    try:
+        merges = local_merge_trees(main_sha, heads)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return {number for number, candidate in merges.items() if candidate.state == "clean"}
 
 
 def cancel_checks(api, repo, head):

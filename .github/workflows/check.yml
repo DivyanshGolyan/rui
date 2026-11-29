@@ -38,6 +38,10 @@ on:
         description: Run the full suite on Linux and macOS and name each failing job's suspects in the batch
         required: true
         type: boolean
+      upgrade-owns-startup:
+        description: This promotion requires the same native startup witness in the upgrade tier
+        type: boolean
+        default: false
       # main-build.yml after each merge: never a test, never a promotion.
       compile_only:
         description: Compile every gate and unit root and type-check macOS; run no tests
@@ -181,7 +185,7 @@ jobs:
         continue-on-error: true
         run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -189,6 +193,8 @@ jobs:
       change_kind: ${{ steps.select.outputs.change_kind }}
       draft_run: ${{ steps.select.outputs.draft_run }}
       candidate_ref: ${{ steps.select.outputs.candidate_ref }}
+      candidate_artifact: ${{ steps.candidate_upload.outputs.artifact-id }}
+      candidate_local: ${{ steps.fresh.outputs.local }}
       targets: ${{ steps.select.outputs.targets }}
       linux_compile_targets: ${{ steps.select.outputs.linux_compile_targets }}
       native_targets: ${{ steps.select.outputs.native_targets }}
@@ -211,7 +217,7 @@ jobs:
       compile_only: ${{ steps.select.outputs.compile_only }}
       main_red: ${{ steps.main_red.outputs.main_red }}
     steps:
-      - name: PR admission trigger ${{ github.event.pull_request.number }} ${{ github.event.pull_request.draft && 'draft' || 'ready' }}
+      - name: PR admission trigger ${{ github.event.pull_request.number }} ready
         if: ${{ github.event_name == 'pull_request' }}
         run: ':'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -229,7 +235,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: python3 -B tests/ci/main_red.py
-      # GitHub rebuilds a PR's merge lazily; check the merge on main as it is now.
+      # A stale GitHub preview can be replaced by a verified merge of the same parents.
       - name: Merge onto current main
         id: fresh
         if: ${{ github.event_name == 'pull_request' }}
@@ -237,12 +243,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          MERGE=$(python3 -B tests/ci/fresh_candidate.py)
-          git fetch --no-tags --filter=blob:none --depth=2 origin "$MERGE"
-          git checkout --detach "$MERGE"
-          echo "ref=$MERGE" >> "$GITHUB_OUTPUT"
+        run: python3 -B tests/ci/fresh_candidate.py --bundle "$RUNNER_TEMP/candidate.bundle"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: candidate_upload
+        if: ${{ steps.fresh.outputs.local != '' }}
+        with:
+          name: selected-candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate.bundle
+          if-no-files-found: error
+          retention-days: 30
       - name: Select existing targets
         id: select
         env:
@@ -356,16 +365,26 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      actions: read # Download the plan's same-run candidate bundle by ID.
     env:
       RUI_FOCUSED_DIAGNOSTIC: ${{ github.event_name == 'workflow_dispatch' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.candidate_ref }}
+          ref: ${{ needs.plan.outputs.candidate_local != '' && github.sha || needs.plan.outputs.candidate_ref }}
           fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '0' }}
           # Migration policy compares the released and unreleased steps.
           fetch-tags: true
           filter: blob:none
+      - name: Restore the exact local merge from plan
+        if: ${{ needs.plan.outputs.candidate_local != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_ARTIFACT: ${{ needs.plan.outputs.candidate_artifact }}
+          CANDIDATE_REF: ${{ needs.plan.outputs.candidate_ref }}
+          CANDIDATE_RECEIPT: ${{ needs.plan.outputs.candidate_local }}
+          CANDIDATE_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B tests/ci/fresh_candidate.py --bundle "$RUNNER_TEMP/candidate.bundle" --restore
       - name: Bind allowance checks to the candidate's verified main parent
         if: ${{ github.event_name == 'pull_request' }}
         # The planner verified the GitHub merge candidate's first parent on
@@ -849,6 +868,8 @@ jobs:
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
+          CLOCK_WITNESSES: ${{ inputs.promotion && runner.environment == 'github-hosted' && '--parallel-clock-witnesses' || '' }}
+          RUI_UPGRADE_OWNS_STARTUP: ${{ inputs.promotion && inputs.upgrade-owns-startup }}
           PACKED_GROUPS: ${{ toJSON(matrix.groups || fromJSON('[]')) }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
@@ -859,7 +880,7 @@ jobs:
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
           zig fmt --check --ast-check build.zig build src
           if [ "$PACKED_GROUPS" = "[]" ]; then
-            python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY
+            python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES
             exit
           fi
           groups=$(jq -ce '.[]' <<<"$PACKED_GROUPS")
@@ -869,7 +890,7 @@ jobs:
             targets=$(jq -ce '.targets' <<<"$group")
             part=$(jq -er '.part' <<<"$group")
             printf -v command '%q ' timeout --kill-after=15s 35m python3 -B tests/ci/run_selected.py "$targets" \
-              --check-part "$part" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY
+              --check-part "$part" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES
             diagnostics='${RUI_FAILURE_ARTIFACTS:-${RUNNER_TEMP:-/tmp}/rui-failure-artifacts}'
             steps+=("$name=RUI_FAILURE_ARTIFACTS=\"$diagnostics/$name\" $command")
           done <<<"$groups"
@@ -985,6 +1006,8 @@ jobs:
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
+          CLOCK_WITNESSES: ${{ inputs.promotion && runner.environment == 'github-hosted' && '--parallel-clock-witnesses' || '' }}
+          RUI_UPGRADE_OWNS_STARTUP: ${{ inputs.promotion && inputs.upgrade-owns-startup }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
@@ -993,7 +1016,7 @@ jobs:
           test "$(uname -m)" = arm64
           echo "Native execution CPUs: $(sysctl -n hw.logicalcpu); memory bytes: $(sysctl -n hw.memsize)"
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY
+          python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES
       - name: Retain bounded failed-fixture diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -1012,7 +1035,7 @@ jobs:
     # Keep the existing required status. A failed/cancelled matrix member must
     # fail this aggregate, even when its sibling completes successfully.
     needs: [plan, macos_build, macos_suites]
-    if: ${{ always() && (needs.plan.outputs.native == 'true' || needs.plan.result == 'failure') }}
+    if: ${{ always() && github.event_name != 'pull_request' && (needs.plan.outputs.native == 'true' || needs.plan.result == 'failure') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -1053,7 +1076,7 @@ jobs:
           exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.plan.outputs.candidate_ref }}
+          ref: ${{ needs.plan.outputs.candidate_local != '' && github.sha || needs.plan.outputs.candidate_ref }}
           # A wire change expands this checkout to main and the v0 tags. The
           # publisher can then rerun this job alone against the new release.
           fetch-depth: 2
@@ -1065,6 +1088,15 @@ jobs:
             src/protocol.zig
           sparse-checkout-cone-mode: false
           persist-credentials: false
+      - name: Restore the exact local merge from plan
+        if: ${{ needs.plan.outputs.candidate_local != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_ARTIFACT: ${{ needs.plan.outputs.candidate_artifact }}
+          CANDIDATE_REF: ${{ needs.plan.outputs.candidate_ref }}
+          CANDIDATE_RECEIPT: ${{ needs.plan.outputs.candidate_local }}
+          CANDIDATE_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B tests/ci/fresh_candidate.py --bundle "$RUNNER_TEMP/candidate.bundle" --restore
       - name: Stop when main is red
         if: ${{ needs.plan.outputs.main_red != '' }}
         env:

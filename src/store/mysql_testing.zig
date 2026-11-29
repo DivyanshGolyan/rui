@@ -932,10 +932,48 @@ pub fn handlerReads(storage: *Store) !u64 {
     return total;
 }
 
+const HistoryReads = struct {
+    turns: u64,
+    admissions: u64,
+
+    fn since(end: HistoryReads, start: HistoryReads) HistoryReads {
+        return .{ .turns = end.turns - start.turns, .admissions = end.admissions - start.admissions };
+    }
+};
+
+fn storeHistoryReads(storage: *Store) !HistoryReads {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    const observer = try connection();
+    var buffer: [512]u8 = undefined;
+    // These are the two tables whose history grows between samples. The
+    // separate fixture connection observes them without reading Store rows.
+    try observer.query(try std.fmt.bufPrint(
+        &buffer,
+        "SELECT COALESCE(SUM(CASE WHEN OBJECT_NAME='turn' THEN COUNT_READ END),0) AS turns," ++
+            "COALESCE(SUM(CASE WHEN OBJECT_NAME='message_admission' THEN COUNT_READ END),0) AS admissions " ++
+            "FROM performance_schema.table_io_waits_summary_by_table WHERE OBJECT_SCHEMA='{s}' AND OBJECT_NAME IN ('turn','message_admission')",
+        .{database(storage)},
+    ));
+    var columns: rows.Columns(HistoryReads) = undefined;
+    var result: ?HistoryReads = null;
+    while (!observer.isReady()) switch (try observer.next()) {
+        .columns => |n| columns = try rows.readColumns(HistoryReads, observer, n),
+        .row => {
+            var row: HistoryReads = undefined;
+            try rows.decodeRow(HistoryReads, &columns, observer, &row);
+            result = row;
+        },
+        .err => return error.QueryFailed,
+        else => {},
+    };
+    return result orelse error.QueryFailed;
+}
+
 test "store.mysql obligation reconciliation reads stay flat in completed Turn history" {
     const fixtures = @import("tests.zig");
     for ([_]bool{ false, true }) |active| {
-        var costs: [2]u64 = undefined;
+        var costs: [2]HistoryReads = undefined;
         for ([_]usize{ 10, 10_000 }, &costs) |history, *cost| {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -963,15 +1001,25 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             }
             try rawExec(&storage, "ANALYZE TABLE turn,message_admission,session");
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
-            const before = try handlerReads(&storage);
+            const before = try storeHistoryReads(&storage);
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
-            cost.* = (try handlerReads(&storage)) - before;
+            cost.* = (try storeHistoryReads(&storage)).since(before);
+            // Both counters must observe a real scan of their full history.
+            const scan_before = try storeHistoryReads(&storage);
+            try rawExec(&storage, "SELECT SUM(turn_id) FROM turn FORCE INDEX(PRIMARY);" ++
+                "SELECT SUM(admission_id) FROM message_admission FORCE INDEX(PRIMARY)");
+            const scan = (try storeHistoryReads(&storage)).since(scan_before);
+            try std.testing.expect(scan.turns >= 2 * history);
+            try std.testing.expect(scan.admissions >= 2 * history);
             try std.testing.expectEqual(@as(u64, if (active) 2 else 0), try queryU64(&storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
             try std.testing.expect(!storage.isFenced());
         }
-        std.debug.print("MySQL obligation reconcile active={}: 10={d}, 10000={d} handler reads (child and ancestor)\n", .{ active, costs[0], costs[1] });
-        try std.testing.expect(costs[0] > 0);
-        try std.testing.expectEqual(costs[0], costs[1]);
+        std.debug.print("MySQL obligation reconcile active={}: 10={d} Turn/{d} Message reads, 10000={d} Turn/{d} Message reads (child and ancestor)\n", .{
+            active, costs[0].turns, costs[0].admissions, costs[1].turns, costs[1].admissions,
+        });
+        try std.testing.expect(costs[0].turns > 0);
+        try std.testing.expect(costs[0].admissions > 0);
+        try std.testing.expectEqualDeep(costs[0], costs[1]);
     }
 }
 

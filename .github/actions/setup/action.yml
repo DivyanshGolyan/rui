@@ -21,6 +21,9 @@ inputs:
   publish-maker:
     description: Seed the stock Zig command driver from a trusted maintenance runner
     default: 'false'
+  reuse-screen-observer:
+    description: Restore the verified baseline observer for a standalone acceptance step
+    default: 'false'
   screen-sources:
     description: Materialize screen packages for a filesystem cache profile
     default: 'false'
@@ -101,11 +104,11 @@ runs:
         publish: ${{ inputs.publish-maker }}
     - uses: ./.github/actions/setup/screen-cache
       id: screen-cache
-      if: ${{ runner.environment == 'github-hosted' && steps.fixtures.outputs.screen == 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && (inputs.cache-part || inputs.check-part) == 'compiled' }}
+      if: ${{ runner.environment == 'github-hosted' && steps.fixtures.outputs.screen == 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && ((inputs.cache-part || inputs.check-part) == 'compiled' || inputs.reuse-screen-observer == 'true') }}
       continue-on-error: true
       with:
         tools-identity: ${{ steps.caches.outputs.tools-identity }}
-        publish: ${{ inputs.publish-caches }}
+        publish: ${{ (inputs.cache-part || inputs.check-part) == 'compiled' && inputs.publish-caches || 'false' }}
     - name: Reuse restored compilation at new inodes
       if: ${{ inputs.cold != 'true' }}
       shell: bash

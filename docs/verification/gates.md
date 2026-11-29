@@ -71,6 +71,7 @@ Syntax checks, probe compilation and unrelated product tests do not qualify a re
 [Build targets](../../build.zig), the [composed fixture driver](../../tests/integration/check.sh) and the workflows define what runs.
 Required functional assertions stay required when their fixture changes.
 Run the unsplit `zig build check-full` for single-machine isolated latency or release evidence.
+In Promote, the required installed-release upgrade job owns the fresh detached-startup check on the qualified Linux and macOS executables. The Linux check uses the same macOS-shaped temporary path as the caller suite. Standalone checks still run their own startup fixture.
 Serial execution reduces unrelated load but does not establish scheduler order. Use owner-visible outcomes or handshakes for ordering claims.
 Fixture elapsed-time logs measure fixture cost. Isolated latency, CPU time and speedup require their own measurements.
 
@@ -97,6 +98,7 @@ Changes to their build wiring or fixtures need both routine and long-step eviden
 
 `check-full` alone does not claim exact-duration evidence.
 Release evidence requires `check-full`, the long step and applicable platform and resource gates.
+On a hosted promotion worker that selects both `test-full` and `server-delivery-integration`, the two real-clock witnesses run together from verified compiled inputs. Both full-duration assertions must pass.
 
 Optional `cross-check-linux` and `cross-check-macos` compile supported and experimental architectures.
 They are not native evidence or a support promise.
@@ -141,8 +143,10 @@ Linux x86_64 pull requests use `-Dpr-ci=true`: both `rui-pr-check` and the synth
 The upgrade fixture uses the same production sources with a synthetic release identity; its archive size and checksum are derived from the supplied binary.
 In PR mode only, that fixture also strips debug data, matching shipped Linux archive packaging and avoiding unnecessary checksum and extraction work in native publication tests.
 Promotion, release and default local builds retain Zig's default backend.
+A Linux PR producer that selects the synthetic upgrade fixture can link its regular and upgrade actors from one ReleaseSafe implementation object. Each actor links its own version and revision record, and the synthetic archive actor remains stripped.
 
 Each platform builds its target closure once with `ci-build -Dci-targets=...`.
+Compile-only producers prepare pinned Zig and the selected screen observer sources. The execution jobs install their own Go, Node, Python packages and tmux as needed by their suites.
 A ready PR's single `linux pr` job instead compiles its closure in place with `build_artifact.py compile` and transfers no artifact. It restores a trusted main build snapshot read-only, choosing `compiled-unit` when it only needs the native or Store unit roots and `compiled` when it also builds integrations. The Linux unit producers use stable fixture identities across main and PR compiles. The worker still validates inputs through Zig and executes every selected test freshly.
 For the five-target PR batch covering human CLI, model picker, overview, portable logic and native units, with that same compile scope and no live MySQL requirement, one Zig graph compiles and executes the selected targets. Each target waits for its own prerequisites. The job requires both the policy verdict and fresh acceptance, and finishes the pinned dependency fetch before admission.
 Linux x86_64 producers use eight Zig async job slots so subprocess waits do not serialize independent compiles; this also applies to promotion's LLVM builds, while `-Dpr-ci` remains exclusive to pull requests.

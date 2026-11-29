@@ -670,27 +670,39 @@ SCREEN_TARGETS = frozenset({"check", "check-full", "terminal-restoration-integra
                             "peer-integration"})
 
 
-def setup_requirements(targets):
-    return {"go": bool(({"measurement-check"} | set(RESOURCES)).intersection(targets)), "node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": bool(SCREEN_TARGETS.intersection(targets)), "tmux": "upgrade-integration" in targets}
+def setup_requirements(targets, *, compile_only=False):
+    screen = bool(SCREEN_TARGETS.intersection(targets))
+    if compile_only:
+        return {"go": False, "node": False, "python": False, "screen": screen, "tmux": False}
+    return {"go": bool(({"measurement-check"} | set(RESOURCES)).intersection(targets)), "node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": screen, "tmux": "upgrade-integration" in targets}
 
 
-def execution_batches(targets, check_part="all"):
+def execution_batches(targets, check_part="all", *, parallel_clock_witnesses=False):
     if check_part != "all" and "check-full" not in targets:
         raise ValueError("A full-check part requires check-full in the selection")
     if check_part == "both":
-        return [*execution_batches(targets, "execution"), ["check-full", "-Dcheck-part=callers"]]
+        return [*execution_batches(targets, "execution", parallel_clock_witnesses=parallel_clock_witnesses),
+                ["check-full", "-Dcheck-part=callers"]]
     if check_part == "execution":
         return [["check-full", "-Dcheck-part=execution"],
-                *execution_batches([target for target in targets if target != "check-full"])]
+                *execution_batches([target for target in targets if target != "check-full"],
+                                   parallel_clock_witnesses=parallel_clock_witnesses)]
     if check_part not in {"all", "callers"}:
         raise ValueError(f"Unknown full-check part: {check_part}")
     isolated = {"check", "check-full", "admission-debug-integration", "test-full",
                 "host-launch-integration", "server-delivery-integration",
                 "transport-h2-integration", "codex-h2-integration", "upgrade-integration"}
     shared = [target for target in targets if target not in isolated]
-    return (([shared] if shared else [])
-            + [[target, "-Dcheck-part=callers"] if target == "check-full" and check_part == "callers"
-               else [target] for target in targets if target in isolated])
+    batches = ([shared] if shared else []) + [
+        [target, "-Dcheck-part=callers"] if target == "check-full" and check_part == "callers" else [target]
+        for target in targets if target in isolated
+    ]
+    if parallel_clock_witnesses:
+        clocks = (["server-delivery-integration"], ["test-full"])
+        if all(witness in batches for witness in clocks):
+            first, second = sorted(batches.index(witness) for witness in clocks)
+            batches[first].extend(batches.pop(second))
+    return batches
 
 
 def matches(path, patterns):
