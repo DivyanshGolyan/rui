@@ -6,7 +6,7 @@ const std = @import("std");
 pub const Interruption = enum {
     /// The window or terminal lost keyboard focus.
     focus_lost,
-    /// The pointer left the surface that holds the gesture, with no release coming.
+    /// The pointer left the surface that holds the gesture.
     pointer_left,
 };
 
@@ -25,22 +25,19 @@ pub const Held = enum {
 pub fn cancels(interruption: Interruption, held: Held) bool {
     return switch (interruption) {
         .focus_lost => true,
-        // The feed keeps a copy drag whose pointer left the pane, so the drag can
-        // scroll the feed from outside it; every other held selection has no release coming.
-        .pointer_left => held != .feed_copy,
+        // Root still captures feed drags and releases outside the feed.
+        .pointer_left => held == .document_copy,
     };
 }
 
-test "SUI-201 an interruption ends every held selection except a feed copy whose pointer left" {
-    // Expected outcomes are the behaviour before this table: DocumentView and FeedView
-    // each handled the two events by hand.
+test "SUI-201 focus loss ends every selection and pointer leave preserves feed selections" {
     const expected = [_]struct { Interruption, Held, bool }{
         .{ .focus_lost, .document_copy, true },
         .{ .focus_lost, .feed_copy, true },
         .{ .focus_lost, .feed_quote, true },
         .{ .pointer_left, .document_copy, true },
         .{ .pointer_left, .feed_copy, false },
-        .{ .pointer_left, .feed_quote, true },
+        .{ .pointer_left, .feed_quote, false },
     };
     try std.testing.expectEqual(std.enums.values(Interruption).len * std.enums.values(Held).len, expected.len);
     for (expected) |row| try std.testing.expectEqual(row[2], cancels(row[0], row[1]));
