@@ -1171,14 +1171,20 @@ fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
     try self.depart(ctx);
 }
 
+pub fn deinit(self: *Self) void {
+    self.input.deinit();
+}
+
+pub fn keepDraft(self: *Self) !void {
+    if (self.app_hooks.drafts) |drafts| try drafts.putDraft(self.init.gpa, self.session, self.input.snapshot(), self.input.image());
+}
+
 fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.leaving) |outcome| {
         self.closePresentation();
         const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, false);
         if (blurred == .editor and blurred.editor == .refused) self.notice = refusedNotice(blurred.editor.refused);
-        if (self.app_hooks.drafts) |drafts| {
-            try drafts.putDraft(self.init.gpa, self.session, self.input.snapshot(), self.input.image());
-        }
+        try self.keepDraft();
         self.app_consent.withdraw();
         self.app_card.ready_pending = false;
         self.stop();

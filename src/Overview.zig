@@ -893,7 +893,7 @@ fn disposeSession(self: *Self, left: Left) void {
         for (files.actions) |file| file.close(self.init.io);
     }
     if (left.frontend) |frontend| {
-        frontend.input.deinit();
+        frontend.deinit();
         self.init.gpa.destroy(frontend);
     }
 }
@@ -973,7 +973,7 @@ noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?
 fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
     const gpa = self.init.gpa;
     if (left) |held| if (held.frontend) |frontend| {
-        try self.session_drafts.putDraft(gpa, &held.session, frontend.input.snapshot(), frontend.input.image());
+        try frontend.keepDraft();
     };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
