@@ -97,8 +97,9 @@ jobs:
             trial_debug=false
             if [ "$mode" = debug ]; then trial_debug=true; fi
             echo "Compiling $mode"
-            /usr/bin/time -l zig build ci-build -Dci-targets=test-native,test-store -Dci-part=unit \
+            /usr/bin/time -l zig build ci-build -Dci-targets=test-native,test-store \
               --prefix "$RUNNER_TEMP/$mode" --summary all -j2 "-Dtrial-debug-mac-unit=$trial_debug"
+            test -s "$RUNNER_TEMP/$mode/bin/ci-cpu.json"
             du -h "$RUNNER_TEMP/$mode/bin/"*
           done
       - name: Run the same compiled cases and compare every result
@@ -132,6 +133,20 @@ jobs:
           done
           diff -u "$RUNNER_TEMP/safe.status" "$RUNNER_TEMP/debug.status"
           wc -l "$RUNNER_TEMP/safe.status"
+
+      - name: Retain both compiled roots if their comparison needs debugging
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mac-unit-optimization-diagnostic
+          path: |
+            ${{ runner.temp }}/safe/bin/
+            ${{ runner.temp }}/debug/bin/
+            ${{ runner.temp }}/safe.log
+            ${{ runner.temp }}/debug.log
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: warn
 
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
