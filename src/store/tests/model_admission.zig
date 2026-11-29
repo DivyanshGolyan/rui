@@ -14,6 +14,7 @@ const ActionAttemptBinding = action_domain.ActionAttemptBinding;
 const ActionSettlement = action_domain.ActionSettlement;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
 const AttemptBinding = store_core.AttemptBinding;
+const Session = protocol.Bounded(protocol.max_session_bytes);
 const Faults = store_core.Faults;
 const HistoricalSettings = historical_domain.HistoricalSettings;
 const TestingPage = store_testing.TestingPage;
@@ -972,44 +973,66 @@ test "model admission work excludes failed historical Operation population, in r
 test "model admission work excludes accepted compaction base history, in rounds" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            var bounded = true;
+            var history_tmp = std.testing.tmpDir(.{});
+            defer history_tmp.cleanup();
+            var history: Store = undefined;
+            try store_testing.testingStore(case, &history, &history_tmp, std.testing.io);
+            defer history.close() catch unreachable;
+            const prefix = try Measure.writeHistory(&history, &history_tmp, 128);
             for ([_]Measure.Suffix{ .unchanged, .low, .high, .missing }) |suffix| {
-                const small = try Measure.run(case, 8, suffix);
-                const large = try Measure.run(case, 128, suffix);
-                bounded = bounded and large == small;
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var storage: Store = undefined;
+                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                defer storage.close() catch unreachable;
+                const small = try Measure.measure(&storage, &tmp, try Measure.writeHistory(&storage, &tmp, 8), suffix);
+                const large = if (suffix == .missing)
+                    try Measure.measure(&history, &history_tmp, prefix, suffix)
+                else fork: {
+                    var fork_tmp = std.testing.tmpDir(.{});
+                    defer fork_tmp.cleanup();
+                    var branch: Store = undefined;
+                    const fork = try store_testing.StoreFork.open(case, &history, &history_tmp, &branch, &fork_tmp);
+                    defer fork.remove();
+                    defer branch.close() catch unreachable;
+                    break :fork try Measure.measure(&branch, &fork_tmp, prefix, suffix);
+                };
+                try std.testing.expectEqual(small, large);
             }
-            try std.testing.expect(bounded);
         }
 
         const Measure = struct {
             const Suffix = enum { unchanged, low, high, missing };
 
-            fn run(engine: *store_testing.Case, population: usize, suffix: Suffix) !u16 {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                const session = try configureTestSession(&storage, "config");
-                try submitTestMessage(&storage, &tmp, "input", "input", session.slice(), "retain");
+            const History = struct { session: Session, current: AttemptBinding };
+
+            fn writeHistory(storage: *Store, tmp: *std.testing.TmpDir, population: usize) !History {
+                const session = try configureTestSession(storage, "config");
+                try submitTestMessage(storage, tmp, "input", "input", session.slice(), "retain");
                 var current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 for (0..population) |index| {
                     try storage.settleModelAttemptFailure(current, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
                     const base = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(base));
-                    try settleCompactionForTesting(&storage, &tmp, base, &.{.compaction});
+                    try settleCompactionForTesting(storage, tmp, base, &.{.compaction});
                     current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     if (index + 1 != population) {
                         const call = TestingCall{ .item_id = "old-item", .name = "unknown", .encoded_call_id = "old-call", .decoded_call_id = "old-call", .encoded_arguments = "{}", .decoded_arguments = "{}" };
-                        try settleCallsForTestingWithFaults(&storage, &tmp, current, "old-output", &.{call}, .{}, null);
+                        try settleCallsForTestingWithFaults(storage, tmp, current, "old-output", &.{call}, .{}, null);
                         current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                     }
                 }
+                return .{ .session = session, .current = current };
+            }
+
+            fn measure(storage: *Store, tmp: *std.testing.TmpDir, history: History, suffix: Suffix) !u16 {
+                const session = history.session;
+                const current = history.current;
                 if (suffix == .unchanged) {
                     try storage.settleModelAttemptFailure(current, .{ .uncorrelated = "network" }, .ordinary, .{});
                 } else {
                     const call = TestingCall{ .item_id = "item", .name = "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = "{}", .decoded_arguments = "{}" };
-                    try settleCallsForTestingWithFaults(&storage, &tmp, current, "output", &.{call}, .{}, switch (suffix) {
+                    try settleCallsForTestingWithFaults(storage, tmp, current, "output", &.{call}, .{}, switch (suffix) {
                         .low => "{\"input_tokens\":1,\"output_tokens\":0}",
                         .high => "{\"input_tokens\":1000,\"output_tokens\":0}",
                         .missing => null,
@@ -1022,8 +1045,8 @@ test "model admission work excludes accepted compaction base history, in rounds"
                 patch.configuration.compaction_trigger.state = .value;
                 try patch.configuration.compaction_trigger.value.set("1000");
                 try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
-                try submitTestMessage(&storage, &tmp, "pending", "pending", session.slice(), "");
-                const counter = TwinRounds.start(&storage);
+                try submitTestMessage(storage, tmp, "pending", "pending", session.slice(), "");
+                const counter = TwinRounds.start(storage);
                 const admitted = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 const taken = counter.taken();
                 try std.testing.expectEqual(if (suffix == .high) ModelOperationKind.compaction else ModelOperationKind.assistant_response, try storage.modelOperationKind(admitted));
@@ -1037,33 +1060,43 @@ test "model admission work excludes accepted compaction base history, in rounds"
 test "model admission work excludes usage-covered accepted tool and instruction history, in rounds" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            var bounded = true;
             for ([_]Measure.Population{ .rejection, .action, .instruction }) |kind| {
+                var history_tmp = std.testing.tmpDir(.{});
+                defer history_tmp.cleanup();
+                var history: Store = undefined;
+                try store_testing.testingStore(case, &history, &history_tmp, std.testing.io);
+                defer history.close() catch unreachable;
+                const session = try Measure.writeHistory(&history, &history_tmp, 128, kind);
                 for ([_]bool{ false, true }) |compact| {
-                    var counts: [2]u16 = undefined;
-                    for ([_]usize{ 8, 128 }, 0..) |population, index| {
-                        counts[index] = Measure.run(case, population, kind, compact) catch |err| {
-                            std.debug.print("usage-history measurement failed engine={s} replay={} kind={s} compact={} population={d}: {s}\n", .{ @tagName(case.engine), case.rerun, @tagName(kind), compact, population, @errorName(err) });
-                            return err;
-                        };
-                    }
-                    if (counts[0] != counts[1]) std.debug.print("usage-history round bound failed engine={s} replay={} kind={s} compact={} small={d} large={d}\n", .{ @tagName(case.engine), case.rerun, @tagName(kind), compact, counts[0], counts[1] });
-                    bounded = bounded and counts[1] == counts[0];
+                    var tmp = std.testing.tmpDir(.{});
+                    defer tmp.cleanup();
+                    var storage: Store = undefined;
+                    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                    defer storage.close() catch unreachable;
+                    const small_session = try Measure.writeHistory(&storage, &tmp, 8, kind);
+                    const small = try Measure.measure(&storage, &tmp, small_session, 8, kind, compact);
+                    const large = if (compact)
+                        try Measure.measure(&history, &history_tmp, session, 128, kind, compact)
+                    else fork: {
+                        var fork_tmp = std.testing.tmpDir(.{});
+                        defer fork_tmp.cleanup();
+                        var branch: Store = undefined;
+                        const fork = try store_testing.StoreFork.open(case, &history, &history_tmp, &branch, &fork_tmp);
+                        defer fork.remove();
+                        defer branch.close() catch unreachable;
+                        break :fork try Measure.measure(&branch, &fork_tmp, session, 128, kind, compact);
+                    };
+                    if (small != large) std.debug.print("usage-history round bound failed engine={s} replay={} kind={s} compact={} small={d} large={d}\n", .{ @tagName(case.engine), case.rerun, @tagName(kind), compact, small, large });
+                    try std.testing.expectEqual(small, large);
                 }
             }
-            try std.testing.expect(bounded);
         }
 
         const Measure = struct {
             const Population = enum { rejection, action, instruction };
 
-            fn run(engine: *store_testing.Case, population: usize, kind: Population, compact: bool) !u16 {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                const session = try configureTestSession(&storage, "config");
+            fn writeHistory(storage: *Store, tmp: *std.testing.TmpDir, population: usize, kind: Population) !Session {
+                const session = try configureTestSession(storage, "config");
                 if (kind == .action) {
                     var tools: wire_request.ConfigureCommand = .{};
                     try tools.key.set("tools");
@@ -1074,42 +1107,54 @@ test "model admission work excludes usage-covered accepted tool and instruction 
                     try tools.configuration.permission_mode.value.set("bypass");
                     try std.testing.expect(try storage.configure(&tools, .{}) == .accepted);
                 }
+                for (0..population) |index| try writeEntry(storage, tmp, session, kind, index, null);
+                return session;
+            }
+
+            fn writeEntry(storage: *Store, tmp: *std.testing.TmpDir, session: Session, kind: Population, index: usize, usage_text: ?[]const u8) !void {
                 const call = TestingCall{ .item_id = "item", .name = if (kind == .action) "bash" else "unknown", .encoded_call_id = "call", .decoded_call_id = "call", .encoded_arguments = if (kind == .action) "{\\\"description\\\":\\\"Run no-op\\\",\\\"cmd\\\":\\\"true\\\",\\\"timeout_ms\\\":null}" else "{}", .decoded_arguments = if (kind == .action) "{\"description\":\"Run no-op\",\"cmd\":\"true\",\"timeout_ms\":null}" else "{}" };
                 const instructions: [400]u8 = @splat('x');
-                for (0..population + 1) |index| {
-                    var key: [64]u8 = undefined;
-                    if (kind == .instruction) {
-                        var patch: wire_request.ConfigureCommand = .{};
-                        try patch.key.set(try std.fmt.bufPrint(&key, "instructions-{d}", .{index}));
-                        try patch.session.set(session.slice());
-                        patch.configuration.instructions = try testingBytesContent(&tmp, "instruction", &instructions);
-                        defer patch.removeTemporaryContent(std.testing.io) catch unreachable;
-                        try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
-                    }
-                    const message_key = try std.fmt.bufPrint(&key, "message-{d}", .{index});
-                    try submitTestMessage(&storage, &tmp, "input", message_key, session.slice(), "old input");
-                    const binding = (try storage.admitNextModelAttempt(.{}) orelse return error.MissingPressureInput).permit.binding;
-                    if (kind == .instruction and index != population) {
-                        try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
-                    } else {
-                        try settleCallsForTestingWithFaults(&storage, &tmp, binding, "output", &.{call}, .{}, if (index == population) (if (compact) (if (kind == .instruction) "{\"input_tokens\":99900,\"output_tokens\":0}" else "{\"input_tokens\":99999,\"output_tokens\":0}") else "{\"input_tokens\":1,\"output_tokens\":0}") else null);
-                    }
-                    if (kind == .action) {
-                        const action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 1000, .{}) orelse return error.MissingPressureAction).permit.binding;
-                        _ = try storage.settleActionAttempt(action, .succeeded, "result", .{});
-                        if (index != population) {
-                            const continuation = (try storage.admitNextModelAttempt(.{}) orelse return error.MissingPressureContinuation).permit.binding;
-                            try storage.settleModelAttemptFailure(continuation, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
-                        }
+                var key: [64]u8 = undefined;
+                if (kind == .instruction) {
+                    var patch: wire_request.ConfigureCommand = .{};
+                    try patch.key.set(try std.fmt.bufPrint(&key, "instructions-{d}", .{index}));
+                    try patch.session.set(session.slice());
+                    patch.configuration.instructions = try testingBytesContent(tmp, "instruction", &instructions);
+                    defer patch.removeTemporaryContent(std.testing.io) catch unreachable;
+                    try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
+                }
+                const message_key = try std.fmt.bufPrint(&key, "message-{d}", .{index});
+                try submitTestMessage(storage, tmp, "input", message_key, session.slice(), "old input");
+                const binding = (try storage.admitNextModelAttempt(.{}) orelse return error.MissingPressureInput).permit.binding;
+                if (kind == .instruction and usage_text == null) {
+                    try storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
+                } else {
+                    try settleCallsForTestingWithFaults(storage, tmp, binding, "output", &.{call}, .{}, usage_text);
+                }
+                if (kind == .action) {
+                    const action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 1000, .{}) orelse return error.MissingPressureAction).permit.binding;
+                    _ = try storage.settleActionAttempt(action, .succeeded, "result", .{});
+                    if (usage_text == null) {
+                        const continuation = (try storage.admitNextModelAttempt(.{}) orelse return error.MissingPressureContinuation).permit.binding;
+                        try storage.settleModelAttemptFailure(continuation, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
                     }
                 }
+            }
+
+            fn measure(storage: *Store, tmp: *std.testing.TmpDir, session: Session, population: usize, kind: Population, compact: bool) !u16 {
+                const instructions: [400]u8 = @splat('x');
+                const usage_text = if (compact)
+                    if (kind == .instruction) "{\"input_tokens\":99900,\"output_tokens\":0}" else "{\"input_tokens\":99999,\"output_tokens\":0}"
+                else
+                    "{\"input_tokens\":1,\"output_tokens\":0}";
+                try writeEntry(storage, tmp, session, kind, population, usage_text);
                 var patch: wire_request.ConfigureCommand = .{};
                 try patch.key.set("policy");
                 try patch.session.set(session.slice());
                 patch.configuration.compaction_trigger.state = .value;
                 try patch.configuration.compaction_trigger.value.set("100000");
                 if (kind == .instruction) {
-                    patch.configuration.instructions = try testingBytesContent(&tmp, "pending-instruction", &instructions);
+                    patch.configuration.instructions = try testingBytesContent(tmp, "pending-instruction", &instructions);
                 }
                 defer patch.removeTemporaryContent(std.testing.io) catch unreachable;
                 try std.testing.expect(try storage.configure(&patch, .{}) == .accepted);
@@ -1117,17 +1162,17 @@ test "model admission work excludes usage-covered accepted tool and instruction 
                     var clear: wire_request.ConfigureCommand = .{};
                     try clear.key.set("clear");
                     try clear.session.set(session.slice());
-                    clear.configuration.instructions = try testingBytesContent(&tmp, "clear-instruction", "");
+                    clear.configuration.instructions = try testingBytesContent(tmp, "clear-instruction", "");
                     defer clear.removeTemporaryContent(std.testing.io) catch unreachable;
                     try std.testing.expect(try storage.configure(&clear, .{}) == .accepted);
                 }
-                try submitTestMessage(&storage, &tmp, "pending", "pending", session.slice(), "");
-                const counter = TwinRounds.start(&storage);
+                try submitTestMessage(storage, tmp, "pending", "pending", session.slice(), "");
+                const counter = TwinRounds.start(storage);
                 const admitted = (try storage.admitNextModelAttempt(.{}) orelse return error.MissingPressureAdmission).permit.binding;
                 const taken = counter.taken();
                 try std.testing.expectEqual(if (compact) ModelOperationKind.compaction else ModelOperationKind.assistant_response, try storage.modelOperationKind(admitted));
                 try std.testing.expectEqual(@as(u64, if (compact) 1 else 0), (try storage.inspectSessionForTesting(session.slice())).pending_messages);
-                if (kind == .instruction) try std.testing.expectEqual(@as(u64, @intCast(population + 1 + @as(usize, if (compact) 0 else 2))), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE source_revision IS NOT NULL", .{}));
+                if (kind == .instruction) try std.testing.expectEqual(@as(u64, @intCast(population + 1 + @as(usize, if (compact) 0 else 2))), try store_testing.queryU64(storage, "SELECT count(*) FROM conversation_entry WHERE source_revision IS NOT NULL", .{}));
                 return taken;
             }
         };
