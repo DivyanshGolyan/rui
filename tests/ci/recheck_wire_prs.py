@@ -61,11 +61,12 @@ def latest_run(pr, runs):
 
 
 # A run replays the workflow revision it was created from, so the jobs decide what it checks.
-# An updated run's `admission` job has the wire step: it reads the newest release there, last,
-# and merges the PR when it goes green. Rerunning it alone is cheap. A legacy run has no such
-# step; its wire check happens in the policy job, and rerunning that job reruns its dependents.
+# Rerun the plan and its dependents when the preflight kept Linux from starting. Otherwise
+# a current run needs only admission. A legacy run's wire check is in its policy job.
 ADMISSION_JOB = "admission"
 WIRE_STEP = "Require the wire contract against the newest release"
+PLAN_JOB = "plan"
+PREFLIGHT_STEP = "Check wire compatibility before starting Linux"
 POLICY_JOBS = ("policy", "linux pr")
 
 
@@ -76,7 +77,22 @@ class WireGate:
 
 
 def wire_gate(run, jobs):
-    latest = [job for job in jobs if job["run_id"] == run["id"] and job["run_attempt"] == run["run_attempt"]]
+    # A job-only rerun carries forward the other gates from earlier attempts.
+    latest_attempt = {}
+    latest = []
+    for job in sorted(jobs, key=lambda job: job["run_attempt"], reverse=True):
+        name, attempt = job["name"], job["run_attempt"]
+        if job["run_id"] != run["id"] or attempt > run["run_attempt"]:
+            continue
+        if attempt == latest_attempt.setdefault(name, attempt):
+            latest.append(job)
+    blocked = [job for job in latest if job["name"] == PLAN_JOB and job["conclusion"] == "failure"
+               and any(step["name"] == PREFLIGHT_STEP and step.get("conclusion") == "failure"
+                       for step in job.get("steps") or [])]
+    if len(blocked) > 1:
+        raise ValueError(f"run {run['id']} has multiple latest failed wire preflights")
+    if blocked:
+        return WireGate(blocked[0], updated=True)
     admission = [job for job in latest if job["name"] == ADMISSION_JOB]
     if len(admission) > 1:
         raise ValueError(f"run {run['id']} has multiple latest admission jobs")
@@ -114,6 +130,8 @@ def select_rerun(pr, files, runs, jobs, published, now):
     job = gate.job
     if job is None or job["status"] != "completed" or job["conclusion"] == "skipped":
         return Selection(None, f"run {run['id']} has no completed wire check yet")
+    if job["name"] == PLAN_JOB:
+        return Selection(job["id"], f"wire preflight in run {run['id']} and its dependents")
     if gate.updated:
         return Selection(job["id"], f"{ADMISSION_JOB} in run {run['id']}")
     return Selection(job["id"], f"{job['name']} in legacy run {run['id']} and its dependents")
@@ -147,7 +165,7 @@ def recheck_one(api, repo, pr, files, published, now):
     selected_pr = current
     runs = check_runs(api, repo, current)
     run = latest_run(current, runs)
-    jobs = (list(pages(api, f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest", "jobs"))
+    jobs = (list(pages(api, f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all", "jobs"))
             if run is not None else [])
     selection = select_rerun(current, files, runs, jobs, published, now())
     if selection.job_id is None:
