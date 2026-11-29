@@ -113,7 +113,7 @@ macOS stats before a nonblocking open and verifies the opened handle is regular 
 `watch_github_pr` is an ordinary ephemeral Host-local Action with its own runner (`github_pr_watch`) and one execution credit, with no per-Session or per-Host limit.
 The Host binds the GitHub account when the watch starts and never changes it; an omitted account must resolve to the only account of the Host's own noninteractive `gh` profile, with ambient `GH_TOKEN`-style variables removed, and no other account is ever tried.
 It is a signal to look, never a merge-readiness verdict, and its text is built only from typed values: titles, bodies, review text, check output and headers are never exposed.
-A value read from an unreadable page is `incomplete` and cannot end a watch on its own. A watch ends at its first meaningful change or after at most one hour.
+A value read from an unreadable page is `incomplete` and never counts as a change. A watch ends at its first meaningful change or after at most one hour.
 A settled checks aggregate change ends the watch. It also ends when two complete checks observations on the same head show the same Check Run ID move from pending to failure, even if the aggregate was already `failing`.
 Both cases report `checks` in `changed`. The snapshot still reports the aggregate.
 A Check Run must be pending in the previous complete checks observation to qualify. A run first seen failed or missing from that observation does not qualify. An optional job, an unrelated workflow, or a rerun can qualify on the current head.

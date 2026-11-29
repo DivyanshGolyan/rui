@@ -42,8 +42,7 @@ const Worker = struct {
     gh: []const u8,
     url: Bounded(descriptor.max_url_bytes),
     account: ?Bounded(descriptor.max_login_bytes),
-    seed: u64,
-    pacing: watch.Pacing,
+    watch_state: watch.Watch = undefined,
     deadline: std.Io.Clock.Timestamp,
     origin: if (test_hooks) ?[]const u8 else void,
     budget: fetch.Budget,
@@ -121,20 +120,19 @@ const Worker = struct {
 
     fn poll(self: *Worker, login: []const u8, secret: *const transport.Secret) error{Cancelled}!void {
         const pr = watch.parseUrl(self.url.slice()) catch return self.end(.pr_inaccessible, null, null);
-        var state_machine: watch.Watch = .{ .pacing = self.pacing, .seed = self.seed };
         while (true) {
             if (self.cancel.load(.acquire)) return error.Cancelled;
-            switch (try self.pollOnce(&state_machine, secret, login, pr)) {
+            switch (try self.pollOnce(secret, login, pr)) {
                 .wait_ms => |milliseconds| try self.wait(milliseconds),
                 .end => |ending| return self.end(ending.outcome, ending.latest, ending.retry_at),
             }
         }
     }
 
-    fn pollOnce(self: *Worker, state_machine: *watch.Watch, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey) error{Cancelled}!watch.Watch.Decision {
-        if (self.expired()) return state_machine.step(.expired);
+    fn pollOnce(self: *Worker, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey) error{Cancelled}!watch.Watch.Decision {
+        if (self.expired()) return self.watch_state.step(.expired);
         var hint: ?i64 = null;
-        var observed = self.fetchOnce(secret, login, pr, &hint) catch |err| return state_machine.step(.{ .failed = .{
+        var observed = self.fetchOnce(secret, login, pr, &hint) catch |err| return self.watch_state.step(.{ .failed = .{
             .fault = switch (err) {
                 error.Cancelled => return error.Cancelled,
                 error.AuthenticationFailed, error.IdentityMismatch => .revoked,
@@ -148,8 +146,8 @@ const Worker = struct {
             .remaining_ms = self.remainingMs(),
         } });
         defer observed.deinit(self.allocator);
-        return state_machine.observe(observed.observation) catch state_machine.step(.{ .failed = .{
-            .fault = .transient,
+        return self.watch_state.step(.{ .observed = .{
+            .observation = observed.observation,
             .seen_at = @intCast(std.Io.Clock.real.now(self.io).toSeconds()),
             .remaining_ms = self.remainingMs(),
         } });
@@ -256,12 +254,11 @@ const Active = struct {
             .gh = setup.gh,
             .url = arguments.url,
             .account = arguments.account,
-            .seed = self.action(),
-            .pacing = setup.limits.pacing,
             .deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(limit_ms)), .clock = .awake }),
             .origin = setup.origin,
             .budget = .{ .context = setup.budget, .acquire = pressure.Budget.acquireOpaque },
         };
+        self.worker.watch_state.init(setup.limits.pacing, self.action());
         switch (self.attempt.launch(.effect, now, self, spawn)) {
             .started => {},
             .authority, .handoff => |err| return err,
@@ -942,8 +939,6 @@ test "PRW-81 a cancelled worker holds no Resolution and a finished one always do
         .gh = "/nonexistent/gh",
         .url = try .from("https://github.com/org/repo/pull/42"),
         .account = try .from("alice"),
-        .seed = 0,
-        .pacing = .loopback,
         .deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).addDuration(.{ .raw = .fromSeconds(60), .clock = .awake }),
         .origin = if (test_hooks) null else {},
         .budget = undefined,

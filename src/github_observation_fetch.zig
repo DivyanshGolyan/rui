@@ -185,7 +185,6 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
             .statuses => parse.statuses(parsed.value, head, checks),
             .reviews => parse.reviews(parsed.value, head, reviews),
         } catch return false;
-        if (result.count > watch.observation_page_size) return false;
         switch (kind) {
             .runs, .statuses => for (checks.items[checks_before..checks.len], checks_before..) |item, i| {
                 for (checks.items[0..i]) |previous| {
@@ -233,7 +232,7 @@ fn validLinks(link: ?[]const u8, pr: watch.PrKey, head: watch.Digest, kind: Kind
         var page_number = false;
         var all_runs = false;
         while (parts.next()) |part| {
-            if (std.mem.eql(u8, part, "per_page=100") and !per_page) {
+            if (std.mem.eql(u8, part, std.fmt.comptimePrint("per_page={d}", .{watch.observation_page_size})) and !per_page) {
                 per_page = true;
             } else if (std.mem.startsWith(u8, part, "page=") and !page_number) {
                 const number = part[5..];
