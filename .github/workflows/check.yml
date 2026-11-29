@@ -27,6 +27,10 @@ on:
         description: Record Linux producer cache contents and filesystem reuse
         type: boolean
         default: false
+      portable_native_trial:
+        description: Compare native compilation with shared portable test sources on one Mac
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -69,9 +73,39 @@ concurrency:
 # Leave setup uncapped: cold fetch outliers still have the original job budget.
 
 jobs:
+  portable_native_trial:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.portable_native_trial }}
+    name: Shared portable and native compile A/B
+    runs-on: macos-15
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["test-logic","test-native"]'
+          cache-part: compiled-unit
+          publish-caches: 'false'
+      - name: Build both native inventories and run both test compositions
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          sysctl hw.logicalcpu hw.memsize vm.swapusage
+          export ZIG_LOCAL_CACHE_DIR="$RUNNER_TEMP/portable-native-cache"
+          python3 -B tests/ci/portable_native_trial.py
+          sysctl vm.swapusage
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: portable-native-trial-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/portable-native-trial.json
+          if-no-files-found: warn
+          retention-days: 3
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.portable_native_trial }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -181,7 +215,7 @@ jobs:
         continue-on-error: true
         run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && !inputs.portable_native_trial }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -878,7 +912,7 @@ jobs:
   linux:
     needs: [plan, policy, pr_linux, linux_build, linux_build_unit, linux_suites, macos_typecheck]
     # A pull request's admission runs the same aggregate (require_linux_parts.sh) itself.
-    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' }}
+    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' && !inputs.portable_native_trial }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

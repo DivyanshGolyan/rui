@@ -342,6 +342,11 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
 fn unitFilters(b: *std.Build) [unit_partition.roots.len][]const []const u8 {
     const io = b.graph.io;
     var lists: [unit_partition.roots.len]std.ArrayList([]const u8) = @splat(.empty);
+    var portable_canary: std.StringHashMapUnmanaged(void) = .empty;
+    if (b.option([]const u8, "native-core-trial-omit", "Portable test source paths in the native compile trial")) |paths| {
+        var selected = std.mem.splitScalar(u8, paths, ',');
+        while (selected.next()) |path| portable_canary.put(b.allocator, path, {}) catch @panic("OOM");
+    }
     var directory = b.root.openDir(io, "src", .{ .iterate = true }) catch @panic("Cannot open unit sources");
     defer directory.close(io);
     b.dependOnDirectoryContents(b.path("src"));
@@ -354,6 +359,7 @@ fn unitFilters(b: *std.Build) [unit_partition.roots.len][]const []const u8 {
         std.mem.replaceScalar(u8, prefix, std.fs.path.sep, '.');
         const index = @backingInt(unit_partition.owner(prefix));
         b.dependOnFileContents(b.path(b.fmt("src/{s}", .{entry.path})));
+        if (index == @backingInt(unit_partition.Root.native) and portable_canary.contains(entry.path)) continue;
         const source = entry.dir.readFileAllocOptions(io, entry.basename, b.allocator, .limited(16 * 1024 * 1024), .of(u8), 0) catch @panic("Cannot read unit source");
         var tokenizer = std.zig.Tokenizer.init(source);
         var depth: usize = 0;

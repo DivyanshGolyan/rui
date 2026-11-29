@@ -1,0 +1,237 @@
+[
+  {
+    "source": "src/HostStartupWait.zig",
+    "prefix": "HostStartupWait.test.",
+    "sha256": "8dbea47c878a1b7e5b461513f1f0dc455077d98f07e9aa7c303dc6d9252d3c66"
+  },
+  {
+    "source": "src/action_control.zig",
+    "prefix": "action_control.test.",
+    "sha256": "f8f5ffe6ea0a71b2d52bb6c276adf2544f62708d2e81751d96561f12437cabcb"
+  },
+  {
+    "source": "src/action_receipt.zig",
+    "prefix": "action_receipt.test.",
+    "sha256": "2094e0b02a0e07d038e3d562280bc2c7d8904808aa7798e0c8a03f595bb2bab8"
+  },
+  {
+    "source": "src/answer_link_click.zig",
+    "prefix": "answer_link_click.test.",
+    "sha256": "130e1400937435ed1dbd383625c43ca408f0ea603230df3c366c5afa7aa0eeba"
+  },
+  {
+    "source": "src/built_in_tool.zig",
+    "prefix": "built_in_tool.test.",
+    "sha256": "5eb49b760f8cbd4056bbc0e93b63532a63e37d2cd1366556f5b86eaa586c0963"
+  },
+  {
+    "source": "src/byte_size.zig",
+    "prefix": "byte_size.test.",
+    "sha256": "246e91b3af485982daf02d12c8db252358ee2a38785a6caa27c47e3880ccf91f"
+  },
+  {
+    "source": "src/chat_info_focus.zig",
+    "prefix": "chat_info_focus.test.",
+    "sha256": "cab65c917086a5a1e435848b3a2a2930fb3e705f67adad619e06b0c3a24d43d4"
+  },
+  {
+    "source": "src/chat_info_save.zig",
+    "prefix": "chat_info_save.test.",
+    "sha256": "c035f1fc99b1f0c15e6f5a651383ee5c63357f0179ddc8aa27d0875336fbac3e"
+  },
+  {
+    "source": "src/citation_marker.zig",
+    "prefix": "citation_marker.test.",
+    "sha256": "fd03f2f690b74388ea105e02e593a0ff6a91cdf606d5dae3211bcd23f6616715"
+  },
+  {
+    "source": "src/connections_refresh.zig",
+    "prefix": "connections_refresh.test.",
+    "sha256": "91dba419daf09c3a32c111a49fdd374670353cd17b036c2101f20165599908a8"
+  },
+  {
+    "source": "src/copy_gesture.zig",
+    "prefix": "copy_gesture.test.",
+    "sha256": "29cbff30271f88af515704786b47b9923fa43781c5c6e3734a73252a6e16ca91"
+  },
+  {
+    "source": "src/draft_layout.zig",
+    "prefix": "draft_layout.test.",
+    "sha256": "389b3f23c5efeb169cba67558b2d1b99074f04982a1d1d77fde3acf7abc6b92b"
+  },
+  {
+    "source": "src/environment.zig",
+    "prefix": "environment.test.",
+    "sha256": "a0e724a0d931edbaee917c67367864eca50c049add4b7f2f884dfb4ea9bb8df2"
+  },
+  {
+    "source": "src/error_set.zig",
+    "prefix": "error_set.test.",
+    "sha256": "3f6a1a61607349e400fc00b348e3d19922eb78d073cd26cc089507356460026d"
+  },
+  {
+    "source": "src/github_watch_origin.zig",
+    "prefix": "github_watch_origin.test.",
+    "sha256": "52928f4f8fb3173f66129db6e2262565bd60efdee609c0f2e3f9b3cdc4480d34"
+  },
+  {
+    "source": "src/hex_value.zig",
+    "prefix": "hex_value.test.",
+    "sha256": "ab22d29c646cd2fe76e8dd5ef3ecf4aee73b0e1ede66f2b9999cb5a6ca867d19"
+  },
+  {
+    "source": "src/home_path.zig",
+    "prefix": "home_path.test.",
+    "sha256": "2cfd34fe97d172a2e7f35a53ad5229f6ed8fad4e2246a9c05f28d5fd12808854"
+  },
+  {
+    "source": "src/host_drain.zig",
+    "prefix": "host_drain.test.",
+    "sha256": "00a63ee1f3d95558c846da1b6938f82780cabfd5d66c7b28b567530589ad40da"
+  },
+  {
+    "source": "src/host_restart.zig",
+    "prefix": "host_restart.test.",
+    "sha256": "09da9121bed57de68ede2ae7d3ab9bc332219fcfb12f024a175b3e67fcaa7e94"
+  },
+  {
+    "source": "src/http1/Parser.zig",
+    "prefix": "http1.Parser.test.",
+    "sha256": "cf29806e06dcd2a62cdb63664d98e12b212430aa76457ca682a4ef89db7914c8"
+  },
+  {
+    "source": "src/interruption.zig",
+    "prefix": "interruption.test.",
+    "sha256": "cffec7ab2e9d213a3b20cef8b75f02a9da322e15e528f70f66a7b8b6d012fb41"
+  },
+  {
+    "source": "src/json_ascii.zig",
+    "prefix": "json_ascii.test.",
+    "sha256": "6345ec8a3f426b98cd60f8cad6aa5b7c565ad4c00b775bf896ff702417fc7232"
+  },
+  {
+    "source": "src/json_scalar.zig",
+    "prefix": "json_scalar.test.",
+    "sha256": "b03695958c597450576c9fddecf2e3b5734bb505f2d137b359885355f8acfe31"
+  },
+  {
+    "source": "src/mcp/EventStream.zig",
+    "prefix": "mcp.EventStream.test.",
+    "sha256": "bb96cc6db1cbc1a3022476caecce4652b03757e085d8dfbd06a88345782060b7"
+  },
+  {
+    "source": "src/mcp/relist.zig",
+    "prefix": "mcp.relist.test.",
+    "sha256": "d93d9eb8d5d5461d30f2dfa8404b94e57b2ead1f579a6edeef18702819a624f0"
+  },
+  {
+    "source": "src/process_memory.zig",
+    "prefix": "process_memory.test.",
+    "sha256": "06f8f329bea10fbc7c8224e504e6ef4e2d48d07023aa8f532d866eb0953c614b"
+  },
+  {
+    "source": "src/provider_name.zig",
+    "prefix": "provider_name.test.",
+    "sha256": "cd7776341f9e6df9245446f24c5a47cfae87a12489a3815740f0333bc9f2025b"
+  },
+  {
+    "source": "src/queue_horizon.zig",
+    "prefix": "queue_horizon.test.",
+    "sha256": "17032e8ce2d7b7ec60d020fb76bdc89f9be64de209e003ad43d01c65a50a4af7"
+  },
+  {
+    "source": "src/queue_lifecycle.zig",
+    "prefix": "queue_lifecycle.test.",
+    "sha256": "9dab3466da112a103ceb75f88ce07a3e20a6a4bbf392e9d7927bfed7f1de7d8b"
+  },
+  {
+    "source": "src/request_wait.zig",
+    "prefix": "request_wait.test.",
+    "sha256": "a0a6c2f636db64a5ea1d09c2e17a1e5aacc302fd2ceb75eecc665b0429a786b9"
+  },
+  {
+    "source": "src/retry_policy.zig",
+    "prefix": "retry_policy.test.",
+    "sha256": "e4ee37b7f23521091bfca37dc894fd92c378b128ce31286104939b65491e867e"
+  },
+  {
+    "source": "src/secret_value.zig",
+    "prefix": "secret_value.test.",
+    "sha256": "eeabdeeab84c943a495b0edf6063a5e5dfdf54fa704197c05ec39b0af533657e"
+  },
+  {
+    "source": "src/session_archive.zig",
+    "prefix": "session_archive.test.",
+    "sha256": "a8c849e7c0cff6029c519fe2da60f1024c1f038c3d1f233551c7fa51e7ba9c62"
+  },
+  {
+    "source": "src/session_consent.zig",
+    "prefix": "session_consent.test.",
+    "sha256": "7fd985fa412a881adbb5d5760468656d3938549fe737aed5ba39ba3fb43628b8"
+  },
+  {
+    "source": "src/session_departure.zig",
+    "prefix": "session_departure.test.",
+    "sha256": "01e80134ff69f098a721d147f7881426c2b03c8aaebef7ea8996643f0b396450"
+  },
+  {
+    "source": "src/session_id.zig",
+    "prefix": "session_id.test.",
+    "sha256": "b75da54c74724850f517aab2f0924d223b21e74639be62f7f0d899f533c2c2b2"
+  },
+  {
+    "source": "src/session_settings.zig",
+    "prefix": "session_settings.test.",
+    "sha256": "77d4944ab9c9ea9b7bbf6215de8af3c05d0dcbe9c649dbaeee1664dd11dbfab6"
+  },
+  {
+    "source": "src/skill_reference.zig",
+    "prefix": "skill_reference.test.",
+    "sha256": "816fb822410151d984355efb765d9a6c8d8c481d4659622b3916c6d12d7975a0"
+  },
+  {
+    "source": "src/source_kind.zig",
+    "prefix": "source_kind.test.",
+    "sha256": "da86e7bc2382f0885280344eb1d7d698d039bac952674fbf2c5b34b5a57dfa1d"
+  },
+  {
+    "source": "src/submission_state.zig",
+    "prefix": "submission_state.test.",
+    "sha256": "a9d38bf340a49c3f0514ff0daaaedeedaf6d283059f5a4a572587de4de2f005b"
+  },
+  {
+    "source": "src/theme.zig",
+    "prefix": "theme.test.",
+    "sha256": "09d20efe6cfa2c4ef35457cf148315a74b0bbcf2424f48e4a78998dc9b6c2867"
+  },
+  {
+    "source": "src/ticket_ledger.zig",
+    "prefix": "ticket_ledger.test.",
+    "sha256": "ec0023f1595f7d10a25b6a863502b3726110dfa37c8d372e5924e68168b3cb3b"
+  },
+  {
+    "source": "src/turn_ending.zig",
+    "prefix": "turn_ending.test.",
+    "sha256": "870c2b79e63318a0869e3e464d8abbf2d1afdd124dabe8ecc518c43890d15ff0"
+  },
+  {
+    "source": "src/upgrade_status.zig",
+    "prefix": "upgrade_status.test.",
+    "sha256": "55e86a6a34d2fb227878c6ce44f2f12ed2800923c47b9f8311d67d10e2dd8139"
+  },
+  {
+    "source": "src/utf8_validation.zig",
+    "prefix": "utf8_validation.test.",
+    "sha256": "dff236da15a5fd8faf8fd954d04a7f17a3adddd2ecf998e8ec206c94028bc189"
+  },
+  {
+    "source": "src/widgets/Feed.zig",
+    "prefix": "widgets.Feed.test.",
+    "sha256": "77e25ff9719247cb965b57b987ce56a02f6ab1ec76ff2bd63387ebf05f0834a2"
+  },
+  {
+    "source": "src/widgets/key_list_step.zig",
+    "prefix": "widgets.key_list_step.test.",
+    "sha256": "e5a1896883d0806f0476d1ca503b52d78e46071d441ae094339d44eb971606b6"
+  }
+]
