@@ -30,6 +30,7 @@ pub fn build(b: *std.Build) void {
     // CPU. The check above makes CI's target the native platform with the baseline CPU. Dependencies share
     // graph.host, so this must come before any b.dependency call.
     if (ci_mode) b.graph.host = target;
+    product.addTranslationContract(b);
     const ci_cpu = std.json.Stringify.valueAlloc(b.allocator, .{
         .policy = "baseline",
         .arch = @tagName(target.result.cpu.arch),

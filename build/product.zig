@@ -519,8 +519,23 @@ fn configureVaxis(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("vaxis", dependency.module("vaxis"));
 }
 
+const TranslationHost = struct {
+    os: std.Target.Os.Tag,
+    arch: std.Target.Cpu.Arch,
+};
+
 fn addBindings(b: *std.Build, module: *std.Build.Module, name: []const u8, header: []const u8) Translator {
-    const bindings: Translator = .init(b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast }), .{
+    const host = @import("builtin");
+    return addBindingsForHost(b, module, name, header, .{ .os = host.os.tag, .arch = host.cpu.arch });
+}
+
+fn addBindingsForHost(b: *std.Build, module: *std.Build.Module, name: []const u8, header: []const u8, host: TranslationHost) Translator {
+    // This executable runs on the build host, even for cross-compiled bindings.
+    const dependency = if (host.os == .linux and host.arch == .x86_64)
+        b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast, .llvm = false })
+    else
+        b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast });
+    const bindings: Translator = .init(dependency, .{
         .name = name,
         .c_source_file = b.addWriteFiles().add(b.fmt("{s}.h", .{name}), header),
         .target = module.resolved_target.?,
@@ -528,6 +543,48 @@ fn addBindings(b: *std.Build, module: *std.Build.Module, name: []const u8, heade
     });
     module.addImport(name, bindings.mod);
     return bindings;
+}
+
+pub fn addTranslationContract(b: *std.Build) void {
+    const contract = b.step("test-build-translator", "Verify the build host and binding target of the C translator");
+    const artifacts = b.addWriteFiles();
+    const actual_host = @import("builtin");
+    const hosts = [_]struct { name: []const u8, host: ?[]const u8, backend: []const u8 }{
+        .{ .name = "actual", .host = null, .backend = if (actual_host.os.tag == .linux and actual_host.cpu.arch == .x86_64) "native" else "default" },
+        .{ .name = "linux-x86", .host = "x86_64-linux-gnu", .backend = "native" },
+        .{ .name = "linux-arm", .host = "aarch64-linux-gnu", .backend = "default" },
+        .{ .name = "macos-arm", .host = "aarch64-macos", .backend = "default" },
+        .{ .name = "macos-x86", .host = "x86_64-macos", .backend = "default" },
+    };
+    for ([_]std.Target.Query{
+        .{ .os_tag = .macos, .cpu_arch = .aarch64 },
+        .{ .os_tag = .linux, .cpu_arch = .aarch64, .abi = .gnu },
+    }) |query| {
+        const target = b.resolveTargetQuery(query);
+        const triple = query.zigTriple(b.allocator) catch @panic("OOM");
+        const target_arg = b.fmt("--target={s}", .{triple});
+        for (hosts) |case| {
+            const name = b.fmt("translator-{s}-{s}", .{ case.name, triple });
+            const module = b.createModule(.{ .target = target, .optimize = .ReleaseSafe });
+            const bindings = if (case.host) |host_triple| simulated: {
+                const host = std.Target.Query.parse(.{ .arch_os_abi = host_triple }) catch @panic("Invalid translator contract host");
+                break :simulated addBindingsForHost(b, module, name, "typedef int sample;", .{ .os = host.os_tag.?, .arch = host.cpu_arch.? });
+            } else addBindings(b, module, name, "typedef int sample;");
+            const executable = bindings.run.argv.items[0].artifact.artifact;
+            const backend = if (executable.use_llvm) |llvm| (if (llvm) "llvm" else "native") else "default";
+            const binding_target = bindings.mod.resolved_target.?.query.zigTriple(b.allocator) catch @panic("OOM");
+            var command_target: []const u8 = "";
+            for (bindings.run.argv.items) |arg| {
+                if (arg == .bytes and std.mem.startsWith(u8, arg.bytes, "--target=")) command_target = arg.bytes;
+            }
+            const observed = b.fmt("{s}\n{s}\n{s}\n", .{ backend, binding_target, command_target });
+            const expected = b.fmt("{s}\n{s}\n{s}\n", .{ case.backend, triple, target_arg });
+            const report = artifacts.add(b.fmt("{s}.txt", .{name}), observed);
+            const check = b.addCheckFile(report, .{ .expected_exact = expected });
+            check.setName(name);
+            contract.dependOn(&check.step);
+        }
+    }
 }
 
 pub fn configurePosix(b: *std.Build, module: *std.Build.Module) void {

@@ -745,7 +745,7 @@ STORE_PATHS = ("src/store.zig", "src/store/*", *UNIT_HARNESS)
 
 
 PR_OWN_FILE_TARGETS = frozenset({"mysql-wire-integration", "measurement-check"})
-PR_SELECTED_TARGETS = frozenset({"deep-modules", "deep-modules-test", "test-vaxis-clipboard"})
+PR_SELECTED_TARGETS = frozenset({"deep-modules", "deep-modules-test", "test-vaxis-clipboard", "test-build-translator"})
 PROMOTION_CORE_TARGETS = frozenset({"check-full", "test-logic", "admission-debug-integration"})
 PROMOTION_EXTRA_TARGETS = frozenset({"deep-modules", "mysql-wire-integration"})
 PR_NEVER_TARGETS = PROMOTION_EXTRA_TARGETS - PR_OWN_FILE_TARGETS - PR_SELECTED_TARGETS
@@ -884,6 +884,10 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
                        if any(matches(path, patterns) and (path not in contents or changed(path, *contents[path]))
                               for path in paths)}
     targets, native_targets, reasons = set(), set(), set()
+    if BUILD_HUB in paths:
+        targets.add("test-build-translator")
+        native_targets.add("test-build-translator")
+        reasons.add("C translation: verify the build-host backend and preserve the bindings target")
     live_targets, live_reasons = set(), set()
     unclassified = False
     live_needs = set()
