@@ -292,6 +292,12 @@ jobs:
         run: |
           BASE=$(python3 -c 'import json; print(json.load(open("selection.json"))["base"])')
           python3 tests/ci/pr_shape.py "$BASE"
+      - name: Check wire compatibility before starting Linux
+        if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && steps.main_red.outputs.main_red == '' }}
+        run: |
+          set -euo pipefail
+          changed=$(git diff --name-only HEAD^1 HEAD -- openapi.json src/wire_version.zig)
+          if [ -n "$changed" ]; then bash tests/ci/require_wire.sh; fi
   policy:
     needs: plan
     # A ready PR runs policy inside its single job.
@@ -987,23 +993,7 @@ jobs:
           echo "::error::main is red (#${MAIN_RED// /, #}); this PR's build and tests were skipped to save runner minutes. Push again or reopen the PR once it is closed; a rerun reuses the old PR body."
           exit 1
       - name: Require the wire contract against the newest release
-        run: |
-          set -euo pipefail
-          # Each missing input fails here; the tests alone would skip and pass.
-          git rev-parse --verify -q origin/main >/dev/null || {
-            echo '::error::origin/main is missing, so the wire check has no merge base.'; exit 1; }
-          git tag --list 'v0.*' > "$RUNNER_TEMP/tags"
-          grep -qE '^v0\.[0-9]+\.[0-9]+$' "$RUNNER_TEMP/tags" || {
-            echo '::error::No v0 release tag is fetched, so the wire check has no release to compare.'; exit 1; }
-          cd tests/ci
-          python3 -B -m unittest -v \
-            test_wire_version.WireVersionTest.test_wire_contract_changes_bump_wire_version \
-            test_wire_version.WireVersionTest.test_wire_version_moves_once_per_release > "$RUNNER_TEMP/wire-version.log" 2>&1 || {
-            cat "$RUNNER_TEMP/wire-version.log"; exit 1; }
-          cat "$RUNNER_TEMP/wire-version.log"
-          if grep -q skipped "$RUNNER_TEMP/wire-version.log"; then
-            echo '::error::A wire-version test skipped, so the wire contract was not compared.'; exit 1
-          fi
+        run: bash tests/ci/require_wire.sh
       - name: Require screen evidence
         if: ${{ needs.plan.outputs.screens_required == 'true' }}
         env:

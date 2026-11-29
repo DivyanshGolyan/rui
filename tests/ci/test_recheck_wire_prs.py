@@ -193,6 +193,15 @@ class SelectionTest(unittest.TestCase):
         self.assertIsNone(self.select(jobs=[job(started_at=AFTER), legacy(101, started_at=BEFORE)]).job_id)
         self.assertEqual(self.select(jobs=[job(), legacy(101, started_at=AFTER)]).job_id, 100)
 
+    def test_a_failed_preflight_restarts_linux_when_a_release_could_clear_it(self):
+        for outcome, started_at, expected in (("failure", BEFORE, 101), ("failure", AFTER, None),
+                                              ("success", BEFORE, None), ("skipped", BEFORE, None)):
+            with self.subTest(outcome=outcome, started_at=started_at):
+                plan = job(101, name=owner.PLAN_JOB, started_at=started_at, conclusion="failure",
+                           steps=[{"name": owner.PREFLIGHT_STEP, "conclusion": outcome}])
+                selection = self.select(jobs=[plan, job(started_at=AFTER)])
+                self.assertEqual(selection.job_id, expected)
+
     def test_legacy_run_reruns_its_policy_job_once_completed(self):
         selection = self.select(jobs=[legacy()])
         self.assertEqual(selection.job_id, 100)
@@ -639,17 +648,22 @@ class AdapterTest(unittest.TestCase):
                       output.split("::error::")[-1])
 
     def test_actual_workflow_admission_reads_the_newest_release_and_fails_without_it(self):
-        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/check.yml").read_text()
+        root = Path(__file__).resolve().parents[2]
+        workflow = (root / ".github/workflows/check.yml").read_text()
+        guard = (root / "tests/ci/require_wire.sh").read_text()
         admission = workflow_job(workflow, "admission")
+        plan = workflow_job(workflow, "plan")
         self.assertIn("fetch-depth: 0", admission)
         self.assertIn("sparse-checkout-cone-mode: false", admission)
         for path in ("tests/ci", "openapi.json", "src/wire_version.zig", "src/protocol.zig"):
             self.assertIn(f"            {path}\n", admission)
-        self.assertIn("test_wire_version.WireVersionTest.test_wire_contract_changes_bump_wire_version", admission)
-        self.assertIn("test_wire_version.WireVersionTest.test_wire_version_moves_once_per_release", admission)
-        self.assertIn("git rev-parse --verify -q origin/main", admission)
-        self.assertIn("::error::", admission)
-        self.assertIn("grep -q skipped", admission)
+        for body in (plan.split(owner.PREFLIGHT_STEP, 1)[1], admission.split(owner.WIRE_STEP, 1)[1]):
+            self.assertIn("bash tests/ci/require_wire.sh", body)
+        self.assertIn("test_wire_version.WireVersionTest.test_wire_contract_changes_bump_wire_version", guard)
+        self.assertIn("test_wire_version.WireVersionTest.test_wire_version_moves_once_per_release", guard)
+        self.assertIn("git rev-parse --verify -q origin/main", guard)
+        self.assertIn("::error::", guard)
+        self.assertIn("grep -q skipped", guard)
 
     def test_actual_workflow_keeps_policy_gate_and_admission_dependency_and_fetches_tags(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/check.yml").read_text()
