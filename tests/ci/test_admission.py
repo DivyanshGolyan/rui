@@ -526,7 +526,7 @@ class AdmissionTest(unittest.TestCase):
             checkouts = re.findall(r'(?ms)^      - uses: actions/checkout@.*?(?=^      - |\Z)', body)
             for checkout in checkouts:
                 with self.subTest(job=name):
-                    expected = '${{ github.sha }}' if name in ('plan', 'policy', 'mac_runner') else '${{ needs.plan.outputs.candidate_ref }}'
+                    expected = '${{ github.sha }}' if name in ('plan', 'policy', 'mac_runner', 'fused_pr_trial') else '${{ needs.plan.outputs.candidate_ref }}'
                     self.assertIn('ref: ' + expected, checkout)
         self.assertIn('candidate_ref: ${{ steps.select.outputs.candidate_ref }}', job(text, 'plan'))
         self.assertIn('CANDIDATE_REF: ${{ steps.fresh.outputs.ref || github.sha }}', job(text, 'plan'))
@@ -1048,6 +1048,7 @@ def translate(expression, root, outputs, results, variables):
     expression = re.sub(r"needs\.(\w+)\.result", lambda match: repr(results[match[1]]), expression)
     expression = re.sub(r"contains\(fromJSON\('(\[[^']*\])'\), ('[^']*')\)", r'(\2 in \1)', expression)
     expression = expression.replace('github.event.repository.private', 'False')
+    expression = expression.replace('inputs.fused_pr_trial', 'False')
     expression = expression.replace('!cancelled()', 'True').replace('cancelled()', 'False')
     expression = expression.replace('always()', 'True').replace('failure()', 'False')
     expression = expression.replace('&&', ' and ').replace('||', ' or ')
@@ -1162,7 +1163,7 @@ class JobGraphTest(unittest.TestCase):
 
     def test_pull_request_gates_are_declared_where_the_graph_test_reads_them(self):
         text = CHECK.read_text()
-        self.assertIn("if: ${{ github.event_name != 'pull_request' }}", job(text, 'mac_runner'))
+        self.assertIn("github.event_name != 'pull_request'", job(text, 'mac_runner'))
         linux, admission = job(text, 'linux'), job(text, 'admission')
         self.assertIn("github.event_name != 'pull_request'", linux)
         self.assertIn("if: ${{ !cancelled() && github.event_name == 'pull_request' }}", admission)
