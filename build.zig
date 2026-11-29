@@ -571,7 +571,9 @@ pub fn build(b: *std.Build) void {
         native_gate.dependOn(&units.run_renderer_allocation.step);
         native_gate.dependOn(&units.run_os_tests.step);
     }
-    if (!pr_ci) process_integrations.addFileInput(ci.path(release_small));
+    // A prebuilt ReleaseSafe executable is the product under test. Keep the
+    // extra compile-mode check in the local graph and CI's source fallback.
+    if (!pr_ci and rui_under_test == null) process_integrations.addFileInput(ci.path(release_small));
     full_check_step.dependOn(&process_integrations.step);
 
     const sqlite_shell = measurement_module.addCheck(b, ci, target, release_safe);
