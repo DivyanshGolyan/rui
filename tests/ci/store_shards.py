@@ -314,7 +314,16 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
         return run_scoped_engines(binary, arguments, timeout, *split, output)
     started = time.monotonic()
     record = environ.get(live_engines.MYSQL_RECORD)
-    count = 1 if environ.get("RUI_UNIT_ONLY") else SHARD_COUNT if mode in ("run", "native") else 1
+    scoped = bool(environ.get("RUI_UNIT_ONLY"))
+    scoped_mysql = scoped and mode == "run" and bool(environ.get(live_engines.MYSQL_SOCKET))
+    count = 1 if scoped else SHARD_COUNT if mode in ("run", "native") else 1
+    if scoped_mysql:
+        inventory_env = dict(environ, RUI_UNIT_SHARD="0/1")
+        inventory_env.pop("RUI_UNIT_EXCLUSIVE", None)
+        selected = metadata.query(binary, timeout=min(30, timeout), environ=inventory_env)
+        # Avoid starting several database fixtures for a narrow witness. A
+        # broad selection can use the same balanced workers as the full root.
+        count = min(SHARD_COUNT, max(1, len(selected) // 32))
     if stop is None:
         stop = threading.Event()
     test_timeout = duration(environ["RUI_UNIT_TEST_TIMEOUT"]) if environ.get("RUI_UNIT_TEST_TIMEOUT") else None
@@ -399,6 +408,13 @@ def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
             for name, seconds in top:
                 print(f"{seconds:.3f}s {name}")
         if record and mode == "run":
+            if scoped_mysql and count > 1:
+                # Some scoped shards may contain only SQLite-only checks.
+                # Their runnable inventory still passed, and at least one
+                # shard must have produced the live-engine proof.
+                records = [path for path in records if Path(path).is_file()]
+                if not records:
+                    raise ValueError("no scoped shard recorded a live MySQL check")
             merge_records(records, live_engines.accepted(record))
         print(f"{'Store root' if mode == 'run' else mode} wall: {time.monotonic() - started:.3f}s; "
               f"{sum(len(result.tests) for result in results)} tests across {count} processes", flush=True)
