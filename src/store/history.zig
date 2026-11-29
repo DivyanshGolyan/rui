@@ -120,7 +120,7 @@ pub fn build(io: std.Io, engine: Engine, tmp: *std.testing.TmpDir, start: *const
     return built;
 }
 
-fn buildSqlite(built: *Built, start: *const Start) !void {
+fn openSqliteFile(built: *Built) !void {
     var path_buffer: [platform.max_database_path_bytes + 1:0]u8 = undefined;
     var raw: ?*c.sqlite3 = null;
     if (c.sqlite3_open(try std.fmt.bufPrintSentinel(&path_buffer, "{s}", .{built.path()}, 0), &raw) != c.SQLITE_OK) {
@@ -128,6 +128,10 @@ fn buildSqlite(built: *Built, start: *const Start) !void {
         return error.StoreOpenFailed;
     }
     built.raw = raw.?;
+}
+
+fn buildSqlite(built: *Built, start: *const Start) !void {
+    try openSqliteFile(built);
     errdefer built.deinit();
     const database = built.raw.?;
 
@@ -141,14 +145,18 @@ fn buildSqlite(built: *Built, start: *const Start) !void {
         try insertBaselineMeta(database, built.root());
         if (start.baseline_rows) try sqlite.exec(database, store_testing.baseline_rows);
         for (stepsBelow(start.format)) |step| for (step.sqlite) |statement| try sqlite.exec(database, statement);
-        var format_buffer: [256]u8 = undefined;
-        try sqlite.exec(database, try std.fmt.bufPrintSentinel(&format_buffer, "PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ start.format, start.format }, 0));
+        try setSqliteFormat(database, start.format);
         try sqlite.exec(database, "COMMIT");
     }
     try sqlite.exec(database, "PRAGMA foreign_keys=ON;PRAGMA legacy_alter_table=OFF");
 
     try sqlite.exec(database, start.sql.text(.sqlite));
     try expectNoForeignKeyViolations(database);
+}
+
+fn setSqliteFormat(database: *c.sqlite3, format: u32) !void {
+    var buffer: [256]u8 = undefined;
+    try sqlite.exec(database, try std.fmt.bufPrintSentinel(&buffer, "PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ format, format }, 0));
 }
 
 fn buildMysql(built: *Built, start: *const Start) !void {
@@ -216,25 +224,84 @@ fn openHistoryDatabase(case: *const store_testing.Case, storage: *store_core.Sto
     storage.engine.mysql.state.testing_drop_armed = case.rerun;
 }
 
+fn nextSqliteHistory(seed: *Built, format: u32) !void {
+    const step = schema.migrations[format - schema.migration_baseline];
+    const database = seed.raw.?;
+    try sqlite.exec(database, "BEGIN");
+    errdefer sqlite.rollback(database);
+    for (step.sqlite) |statement| try sqlite.exec(database, statement);
+    try sqlite.exec(database, "COMMIT");
+}
+
+fn copySqliteHistory(seed: *const Built, tmp: *std.testing.TmpDir, format: u32) !Built {
+    var copy = seed.*;
+    copy.raw = null;
+    copy.format = format;
+    copy.root_len = try tmp.dir.realPath(copy.io, &copy.root_storage);
+    copy.path_len = (try std.fmt.bufPrint(&copy.path_storage, "{s}/store.sqlite3", .{copy.root()})).len;
+    try openSqliteFile(&copy);
+    errdefer copy.deinit();
+
+    const database = copy.raw.?;
+    const backup = c.sqlite3_backup_init(database, "main", seed.raw.?, "main") orelse return error.SqliteBackupFailed;
+    const copied = c.sqlite3_backup_step(backup, -1);
+    if (c.sqlite3_backup_finish(backup) != c.SQLITE_OK or copied != c.SQLITE_DONE)
+        return error.SqliteBackupFailed;
+
+    {
+        try sqlite.exec(database, "BEGIN");
+        errdefer sqlite.rollback(database);
+        const selector = try sqlite.prepare(database, "UPDATE store_meta SET meta_value=?1 WHERE meta_key='store_selector'");
+        defer _ = c.sqlite3_finalize(selector);
+        try sqlite.bindText(selector, 1, copy.root());
+        try sqlite.expectDone(selector);
+        // Prefixes after format 53 contain an ID. Each restored Store still
+        // gets its own, as it would when replaying that migration in isolation.
+        try sqlite.exec(database, "UPDATE store_meta SET meta_value=lower(hex(randomblob(16))) WHERE meta_key='store_id'");
+        try setSqliteFormat(database, format);
+        try sqlite.exec(database, "COMMIT");
+    }
+    try sqlite.exec(database, "PRAGMA foreign_keys=ON;PRAGMA legacy_alter_table=OFF");
+    try expectNoForeignKeyViolations(database);
+    return copy;
+}
+
 test "a Store built at every format from the baseline to the current one upgrades to a current Store" {
-    inline for (comptime std.enums.values(Engine)) |engine| {
-        if (engine != .mysql or try mysql_testing.available()) {
-            var format: u32 = schema.migration_baseline;
-            while (format <= schema.schema_version) : (format += 1) {
-                if (engine == .mysql and format != schema.migration_baseline and format != schema.schema_version) continue;
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                const start: Start = .{ .format = format };
-                var built = try build(std.testing.io, engine, &tmp, &start);
-                defer built.deinit();
-                try std.testing.expectEqual(format, try built.storedFormat());
-                try built.upgrade();
-                if (engine == .mysql) try mysql_dialect_check.historyExpectUpgraded(built.root(), built.baseline_only);
-                if (engine == .sqlite) {
-                    try schema.openExisting(std.testing.io, built.raw.?, built.root(), null, null);
-                }
-                try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
-            }
+    const io = std.testing.io;
+    {
+        var seed_tmp = std.testing.tmpDir(.{});
+        defer seed_tmp.cleanup();
+        var seed = try build(io, .sqlite, &seed_tmp, &.{ .format = schema.migration_baseline });
+        defer seed.deinit();
+        // Build each prefix once. Only the copies receive per-format metadata
+        // and run the full production upgrade.
+        try sqlite.exec(seed.raw.?, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
+        var format: u32 = schema.migration_baseline;
+        while (format <= schema.schema_version) : (format += 1) {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var built = try copySqliteHistory(&seed, &tmp, format);
+            defer built.deinit();
+            try std.testing.expectEqual(format, try built.storedFormat());
+            try built.upgrade();
+            try schema.openExisting(io, built.raw.?, built.root(), null, null);
+            try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
+            if (format < schema.schema_version) try nextSqliteHistory(&seed, format);
+        }
+    }
+    if (try mysql_testing.available()) {
+        var format: u32 = schema.migration_baseline;
+        while (format <= schema.schema_version) : (format += 1) {
+            if (format != schema.migration_baseline and format != schema.schema_version) continue;
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const start: Start = .{ .format = format };
+            var built = try build(io, .mysql, &tmp, &start);
+            defer built.deinit();
+            try std.testing.expectEqual(format, try built.storedFormat());
+            try built.upgrade();
+            try mysql_dialect_check.historyExpectUpgraded(built.root(), built.baseline_only);
+            try std.testing.expectEqual(schema.schema_version, try built.storedFormat());
         }
     }
 }
