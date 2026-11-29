@@ -240,7 +240,7 @@ test {
     _ = @import("named_scratch.zig");
     _ = @import("prefix_seal.zig");
     _ = @import("codec_abi.zig");
-    _ = @import("codecs.zig");
+    _ = @import("codecs_tests.zig");
     _ = @import("new_session_selection.zig");
     _ = @import("request_encoding.zig");
     _ = @import("ResponseTiming.zig");
