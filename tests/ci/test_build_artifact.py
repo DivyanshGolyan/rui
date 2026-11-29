@@ -595,13 +595,14 @@ class PrModeTest(unittest.TestCase):
         build = build_files.source()
         integration = build.split("pub fn addIntegrationRui(", 1)[1]
         integration = integration.split("\n}", 1)[0]
-        self.assertIn("withPrBackend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false), pr_ci)", integration)
+        self.assertIn("withPrBackend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false, .ReleaseSafe), pr_ci)", integration)
         pause = build.split("pub fn addPauseIntegrationRui(", 1)[1].split("\n}", 1)[0]
-        self.assertIn("withPrBackend(addPauseRui(b, target, .ReleaseSafe, name, pinned_transport), pr_ci)", pause)
+        self.assertIn("if (ci_mode and target.result.os.tag == .macos) .Debug else .ReleaseSafe", pause)
+        self.assertIn("withPrBackend(addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true, .ReleaseSafe), pr_ci)", pause)
         backend = build.split("fn withPrBackend(", 1)[1].split("\n}", 1)[0]
         self.assertIn("if (pr_ci) executable.use_llvm = false;", backend)
         self.assertEqual(build.count("use_llvm = false;"), 1)
-        self.assertIn('product.addPauseIntegrationRui(b, target, "rui-pause-check", pinned_transport, pr_ci)', build)
+        self.assertIn('product.addPauseIntegrationRui(b, target, "rui-pause-check", pinned_transport, pr_ci, ci_mode)', build)
         self.assertNotIn("release_safe.use_llvm", build)
         self.assertNotIn("pub fn addRuiWithIdentity", build)
         for name in ("rui-pr-check", "rui-upgrade-release-fixture"):
@@ -609,7 +610,7 @@ class PrModeTest(unittest.TestCase):
                 self.assertIn(f'product.addIntegrationRui(b, target, "{name}", pinned_transport, pr_ci,', build)
         self.assertIn('product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport)', build)
         ordinary = build.split("pub fn addRui(", 1)[1].split("\n}", 1)[0]
-        self.assertIn("addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), false)", ordinary)
+        self.assertIn("addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), false, optimize)", ordinary)
         identity = build.split("fn addRuiWithIdentity(", 1)[1].split("\n}", 1)[0]
         self.assertNotIn("use_llvm", identity)
         self.assertEqual(build.count("b.graph.host = "), 1)
