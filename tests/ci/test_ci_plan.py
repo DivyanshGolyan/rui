@@ -374,7 +374,8 @@ class PrLinuxMySqlWorkflowTest(unittest.TestCase):
         self.assertNotIn('on SQLite,', job)
         self.assertIn(guard, start)
         self.assertIn(guard, wait)
-        self.assertIn("if: ${{ !cancelled() && needs.plan.outputs.pr_mysql_migration == 'true' }}", verify)
+        self.assertIn("if: ${{ !cancelled() && steps.selected.outcome != 'skipped' && needs.plan.outputs.pr_mysql_migration == 'true' }}", verify)
+        self.assertIn('id: selected', by_name[run[0]])
         self.assertIn('tests/integration/mysql_server.py', start)
         self.assertIn('tests/ci/live_engine_step.py export mysql', start)
         order = [name for name in by_name]
