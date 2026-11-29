@@ -210,6 +210,9 @@ def write_times(path, measured):
 
 
 def report(result):
+    if os.environ.get("RUI_TRIAL_UNIT_STATUS"):
+        for name, _, state in result.tests:
+            print("unit trial " + json.dumps([name, state]), flush=True)
     passed = sum(state == "OK" for _, _, state in result.tests)
     skipped = sum(state == "SKIP" for _, _, state in result.tests)
     print(f"{result.label}: {passed} passed, {skipped} skipped, {result.seconds:.3f}s; exit {result.status}", flush=True)

@@ -27,6 +27,10 @@ on:
         description: Record Linux producer cache contents and filesystem reuse
         type: boolean
         default: false
+      mac_unit_optimization_trial:
+        description: Compare current optimized and debug compilation and execution on the same Mac
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -73,9 +77,50 @@ concurrency:
 # Leave setup uncapped: cold fetch outliers still have the original job budget.
 
 jobs:
+  mac_unit_optimization_trial:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.mac_unit_optimization_trial }}
+    name: Native unit ReleaseSafe and Debug A/B
+    runs-on: macos-15
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          targets: '["test-native","test-store"]'
+          check-part: compiled
+      - name: Measure both compilations with a shared dependency cache
+        run: |
+          set -euo pipefail
+          sysctl hw.ncpu hw.memsize vm.swapusage
+          for mode in safe debug; do
+            option=()
+            if [ "$mode" = debug ]; then option=(-Dtrial-debug-mac-unit=true); fi
+            echo "Compiling $mode"
+            /usr/bin/time -l zig build ci-build -Dci-targets=test-native,test-store -Dci-part=unit \
+              --prefix "$RUNNER_TEMP/$mode" --summary all -j2 "${option[@]}"
+            du -h "$RUNNER_TEMP/$mode/bin/"*
+          done
+      - name: Run the same compiled cases and compare every result
+        env:
+          RUI_TRIAL_UNIT_STATUS: '1'
+          RUI_UNIT_TEST_TIMEOUT: 5m
+          RUI_TEST_REQUIRE_ENGINES: sqlite
+        run: |
+          set -euo pipefail
+          for mode in safe debug; do
+            echo "Executing $mode"
+            /usr/bin/time -p zig build unit-roots -Dci-artifacts="$RUNNER_TEMP/$mode/bin" \
+              --summary all --test-timeout 5m -j2 2>&1 | tee "$RUNNER_TEMP/$mode.log"
+            grep '^unit trial ' "$RUNNER_TEMP/$mode.log" | LC_ALL=C sort > "$RUNNER_TEMP/$mode.status"
+            test "$(wc -l < "$RUNNER_TEMP/$mode.status")" -gt 2000
+          done
+          diff -u "$RUNNER_TEMP/safe.status" "$RUNNER_TEMP/debug.status"
+          wc -l "$RUNNER_TEMP/safe.status"
+
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.mac_unit_optimization_trial }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -185,7 +230,7 @@ jobs:
         continue-on-error: true
         run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
-    if: ${{ !github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ !inputs.mac_unit_optimization_trial && !github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
