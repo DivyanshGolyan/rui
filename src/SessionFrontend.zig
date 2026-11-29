@@ -763,7 +763,7 @@ fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void
     const mouse = if (event == .mouse) event.mouse else return;
     if (self.app_content.capturePointerLifecycle(ctx, mouse)) return;
     if (mouse.type == .press or mouse.type == .motion) return;
-    if (!self.app_content.capturesCopySelection()) return;
+    if (!self.app_content.capturesSelection()) return;
     if (!self.selectionContextActive()) {
         if (self.app_content.cancelSelection()) ctx.redraw = true;
         if (self.app_content.capturePointerLifecycle(ctx, mouse)) return;
@@ -4265,11 +4265,11 @@ test "SUI-143 SessionFrontend selection routes Root targets while links and quot
     }
 }
 
-test "SUI-197 SessionFrontend uses the release cell for an in-feed quote and cancels on leave" {
+test "SUI-197 SessionFrontend uses the release cell for an in-feed quote and survives leaving until release" {
     for (std.enums.values(DragEndpointPath)) |path| try dragEndpointWitness(path);
 }
 
-const DragEndpointPath = enum { inside, leave_and_return };
+const DragEndpointPath = enum { inside, leave_and_return, release_outside };
 
 fn dragEndpointWitness(path: DragEndpointPath) !void {
     const Pointer = @import("testing/app_events.zig");
@@ -4293,7 +4293,10 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
         const start = screenTextPoint(frame, "abcdef", 0, 0) orelse return error.MissingDragText;
         const last_motion: ScreenPoint = .{ .row = start.row, .col = start.col + 2 };
-        const release: ScreenPoint = .{ .row = start.row, .col = start.col + 4 };
+        const release: ScreenPoint = .{
+            .row = start.row,
+            .col = if (path == .release_outside) Root.list_width else start.col + 4,
+        };
         var ctx = held.context();
 
         try Reports.send(&ctx, frame, if (alt) 8 else 0, start, 'M');
@@ -4305,23 +4308,23 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         try std.testing.expectEqualStrings("leftRIGHT", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
 
-        if (path == .leave_and_return) {
+        if (path != .inside) {
             try held.self.app_content.widget().handleEvent(&ctx, .mouse_leave);
             try Reports.send(&ctx, frame, 32, .{ .row = start.row, .col = Root.list_width }, 'M');
-            try std.testing.expectEqual(!alt, held.self.app_content.dragging());
-            try Reports.send(&ctx, frame, 32, last_motion, 'M');
-            try std.testing.expectEqual(!alt, held.self.app_content.dragging());
-            try std.testing.expectEqual(!alt, held.self.feedState().selection_held);
+            try std.testing.expect(held.self.app_content.dragging());
+            if (path == .leave_and_return) try Reports.send(&ctx, frame, 32, last_motion, 'M');
+            try std.testing.expect(held.self.app_content.dragging());
+            try std.testing.expect(held.self.feedState().selection_held);
         }
 
         try Reports.send(&ctx, frame, 0, release, 'm');
         try std.testing.expect(!held.self.feedState().selection_held);
         try std.testing.expect(!held.self.app_content.dragging());
         try std.testing.expectEqual(@as(usize, if (alt) 0 else 1), clipboardCount(&ctx));
-        if (!alt) try std.testing.expectEqualStrings("abcde", lastClipboard(&ctx).?);
-        const expected_draft = if (alt and path == .inside) "left\n> abcde\nRIGHT" else "leftRIGHT";
+        if (!alt and path != .release_outside) try std.testing.expectEqualStrings("abcde", lastClipboard(&ctx).?);
+        const expected_draft = if (alt and path != .release_outside) "left\n> abcde\nRIGHT" else "leftRIGHT";
         try std.testing.expectEqualStrings(expected_draft, held.self.input.composition().bytes);
-        try std.testing.expectEqual(@as(usize, if (alt and path == .inside) "left\n> abcde\n".len else 4), held.self.input.composition().cursor);
+        try std.testing.expectEqual(@as(usize, if (alt and path != .release_outside) "left\n> abcde\n".len else 4), held.self.input.composition().cursor);
         try std.testing.expectEqual(null, held.self.input.submitted);
         try std.testing.expectEqual(null, held.self.submission.intent);
 
@@ -4349,7 +4352,7 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
         var ctx = held.context();
         try Pointer.mouse(&ctx, frame, .{ .col = user.col + 4, .row = user.row, .button = .left, .type = .press, .mods = .{} });
         if (gesture == .drag) try Pointer.mouse(&ctx, frame, .{ .col = user.col + 5, .row = user.row, .button = .left, .type = .drag, .mods = .{} });
-        try std.testing.expect(held.self.app_content.capturesCopySelection());
+        try std.testing.expect(held.self.app_content.capturesSelection());
 
         switch (context) {
             .consent => {
@@ -12361,6 +12364,8 @@ test "App Session quote gesture preserves the caret and cancels under Escape mod
         var fixture: ChromeFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
+        fixture.root.session = fixture.widget;
+        fixture.root.session_keys = fixture.self.keyOwner();
         const self = fixture.self;
         self.screen.feed.trim(self.screen.feed.count, 0);
         var document: viewport.Sized(128, true) = .{};
