@@ -63,10 +63,12 @@ Seven MySQL tests change server-global admission settings or packet limits.
 Two history-construction fixtures also need this window: their 190-second and
 134-second unsharded costs grow under concurrent MySQL service, and the longer
 one exceeded the unchanged 300-second test deadline in CI. The partition owner
-also isolates the native obligation and creator rollup Handler-read comparisons: they
-read `SHOW SESSION STATUS` on the Store connection, but those counters include
+also isolates the native obligation and creator rollup read comparisons. The
+obligation test observes handler reads of its private Store tables through
+`performance_schema` on a separate fixture connection. The creator rollup test
+uses `SHOW SESSION STATUS` on the Store connection. Its counters include
 internal data-dictionary reads, which peer fixture DDL can induce through shared
-metadata-cache churn. It pins these eleven tests to shard zero and places them first
+metadata-cache churn. The owner pins these eleven tests to shard zero and places them first
 in that process. The launcher holds an exclusive lease on the shared MySQL socket
 until the stock runner starts shard zero's first ordinary test, after the settings
 are restored, both history fixtures finish, and the Handler comparisons return. It then starts the other three shards and
@@ -75,9 +77,8 @@ also hold that shared lease, so they can overlap all ordinary Store tests.
 A source-domain test checks that every server-global mutator belongs to this
 prelude; the compiled-inventory domain also checks both long histories and the
 Handler comparisons belong to it exactly once, before ordinary work for K=1..8.
-Their assertions, history populations, replay coverage and timeout remain
-unchanged. The Handler test keeps its existing session-scoped counter, warm-up
-and strict equality; serialization removes peer DDL from its measurement window. No extra Store test process or binary is needed.
+The read tests compare the small and large populations with strict equality
+after a warm-up. No extra Store test process or binary is needed.
 
 The launcher's process-specific MySQL namespaces isolate dialect-check schemas
 between native and every Store shard. The fixed-name MySQL session tests stay together on Store shard zero; dialect and migration tests use the process namespace and participate in balancing;

@@ -932,6 +932,21 @@ pub fn handlerReads(storage: *Store) !u64 {
     return total;
 }
 
+fn storeTableReads(storage: *Store) !u64 {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    const observer = try connection();
+    var buffer: [512]u8 = undefined;
+    // This schema is private to the fixture. Observe only its tables, using
+    // the separate fixture connection so the observation adds no Store reads.
+    try observer.query(try std.fmt.bufPrint(
+        &buffer,
+        "SELECT COALESCE(SUM(COUNT_READ), 0) AS value FROM performance_schema.table_io_waits_summary_by_table WHERE OBJECT_SCHEMA='{s}'",
+        .{database(storage)},
+    ));
+    return readU64(observer);
+}
+
 test "store.mysql obligation reconciliation reads stay flat in completed Turn history" {
     const fixtures = @import("tests.zig");
     for ([_]bool{ false, true }) |active| {
@@ -963,13 +978,19 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             }
             try rawExec(&storage, "ANALYZE TABLE turn,message_admission,session");
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
-            const before = try handlerReads(&storage);
+            const before = try storeTableReads(&storage);
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
-            cost.* = (try handlerReads(&storage)) - before;
+            cost.* = (try storeTableReads(&storage)) - before;
+            // Calibrate the schema-local counter with a real primary-index scan
+            // after measuring reconciliation. A dead observer must fail here.
+            const scan_before = try storeTableReads(&storage);
+            try rawExec(&storage, "SELECT SUM(turn_id) FROM turn FORCE INDEX(PRIMARY)");
+            const scan_reads = (try storeTableReads(&storage)) - scan_before;
+            try std.testing.expect(scan_reads >= 2 * history);
             try std.testing.expectEqual(@as(u64, if (active) 2 else 0), try queryU64(&storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
             try std.testing.expect(!storage.isFenced());
         }
-        std.debug.print("MySQL obligation reconcile active={}: 10={d}, 10000={d} handler reads (child and ancestor)\n", .{ active, costs[0], costs[1] });
+        std.debug.print("MySQL obligation reconcile active={}: 10={d}, 10000={d} Store table reads (child and ancestor)\n", .{ active, costs[0], costs[1] });
         try std.testing.expect(costs[0] > 0);
         try std.testing.expectEqual(costs[0], costs[1]);
     }
