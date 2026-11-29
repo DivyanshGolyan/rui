@@ -3591,9 +3591,9 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
             self.inspection.status_requested = true;
             self.poll_at = 0;
         }
-        for (self.job.result.configure_resolved[0..self.job.result.configure_resolved_count]) |original| {
-            _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = original } });
-            self.app_info.clearUnconfirmed(original);
+        for (self.job.result.configure_resolved[0..self.job.result.configure_resolved_count]) |resolved| {
+            _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = resolved } });
+            self.app_info.clearUnconfirmed(resolved.original);
         }
     }
     if (observed) |read| try self.lender.observed(self.lender.context, read.snapshot, read.opening);

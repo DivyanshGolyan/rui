@@ -387,8 +387,8 @@ pub const Requests = struct {
         try writeAllRequest(self, fd, header, deadline);
         try writeAllRequest(self, fd, body.slice(), deadline);
         const response = try self.readModelRefreshBody(fd, gpa, deadline);
-        errdefer gpa.free(response);
-        return parseModelRefresh(gpa, response, ticket);
+        defer gpa.free(response);
+        return protocol_reply.modelRefresh(gpa, response, ticket);
     }
 
     fn readModelRefreshBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator, deadline: i128) ![]u8 {
@@ -3653,29 +3653,8 @@ fn readResultResponseSink(
     return .{ .answer = .{ .bytes = head.content_length } };
 }
 
-pub const ModelRefreshTicket = struct { instance: protocol.InstanceId, generation: u64 };
-pub const ModelRefreshReply = struct {
-    ticket: ModelRefreshTicket,
-    status: protocol.ModelRefreshStatus,
-    body: []u8,
-};
-
-fn parseModelRefresh(gpa: std.mem.Allocator, body: []u8, expected: ?ModelRefreshTicket) !ModelRefreshReply {
-    const Wire = struct { version: []const u8, type: []const u8, instance: []const u8, generation: []const u8, status: []const u8, connections: std.json.Value };
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const wire = std.json.parseFromSliceLeaky(Wire, arena.allocator(), body, .{}) catch return error.InvalidResponse;
-    if (!std.mem.eql(u8, wire.version, protocol.wire_version) or !std.mem.eql(u8, wire.type, "model_refresh") or wire.connections != .array) return error.InvalidResponse;
-    const ticket: ModelRefreshTicket = .{ .instance = protocol.parseInstanceId(wire.instance) catch return error.InvalidResponse, .generation = std.fmt.parseInt(u64, wire.generation, 10) catch return error.InvalidResponse };
-    if (ticket.generation == 0) return error.InvalidResponse;
-    const status = std.meta.stringToEnum(protocol.ModelRefreshStatus, wire.status) orelse return error.InvalidResponse;
-    if (expected) |want| {
-        if (ticket.generation != want.generation) return error.InvalidResponse;
-        if (!std.mem.eql(u8, &ticket.instance, &want.instance) and status != .stale_instance) return error.InvalidResponse;
-        if (status == .accepted) return error.InvalidResponse;
-    } else if (status != .accepted) return error.InvalidResponse;
-    return .{ .ticket = ticket, .status = status, .body = body };
-}
+pub const ModelRefreshTicket = protocol_reply.ModelRefreshTicket;
+pub const ModelRefreshReply = protocol_reply.ModelRefreshReply;
 
 pub const ToolsAsked = struct {
     pub const Ask = struct { server: Bounded(@import("tool_record.zig").max_server_bytes) = .{}, generation: u64 = 0 };
@@ -5791,14 +5770,11 @@ test "runtime catalog refresh completion accepts a reply larger than its shipped
     joined = true;
     try std.testing.expect(peer.failure == null);
     try std.testing.expectEqualStrings(body.written(), received);
-    const parsed = try parseModelRefresh(allocator, received, .{ .instance = @splat(0), .generation = 1 });
+    var parsed = try protocol_reply.modelRefresh(allocator, received, .{ .instance = @splat(0), .generation = 1 });
+    defer parsed.menu.deinit(allocator);
     try std.testing.expectEqual(protocol.ModelRefreshStatus.succeeded, parsed.status);
-    const prefix = protocol.model_refresh_reply.head.len;
-    const end = std.mem.lastIndexOf(u8, received, ",\"instance\":").?;
-    var menu = try @import("model_picker.zig").read(allocator, received[prefix..end]);
-    defer menu.deinit(allocator);
-    try std.testing.expectEqual(count, menu.entries.len);
-    for (menu.entries) |entry| try std.testing.expect(entry.known);
+    try std.testing.expectEqual(count, parsed.menu.entries.len);
+    for (parsed.menu.entries) |entry| try std.testing.expect(entry.known);
 }
 
 test "model refresh reader rejects a short body and respects its deadline" {
@@ -7672,7 +7648,9 @@ test "model refresh replies bind observations to the requested generation and Ho
     const body = try std.testing.allocator.dupe(u8, raw);
     defer std.testing.allocator.free(body);
     const matching: ModelRefreshTicket = .{ .instance = @splat(0xab), .generation = 3 };
-    try std.testing.expectEqual(protocol.ModelRefreshStatus.pending, (try parseModelRefresh(std.testing.allocator, body, matching)).status);
-    try std.testing.expectError(error.InvalidResponse, parseModelRefresh(std.testing.allocator, body, .{ .instance = @splat(0xab), .generation = 4 }));
-    try std.testing.expectError(error.InvalidResponse, parseModelRefresh(std.testing.allocator, body, .{ .instance = @splat(0xcd), .generation = 3 }));
+    var pending = try protocol_reply.modelRefresh(std.testing.allocator, body, matching);
+    defer pending.menu.deinit(std.testing.allocator);
+    try std.testing.expectEqual(protocol.ModelRefreshStatus.pending, pending.status);
+    try std.testing.expectError(error.InvalidResponse, protocol_reply.modelRefresh(std.testing.allocator, body, .{ .instance = @splat(0xab), .generation = 4 }));
+    try std.testing.expectError(error.InvalidResponse, protocol_reply.modelRefresh(std.testing.allocator, body, .{ .instance = @splat(0xcd), .generation = 3 }));
 }

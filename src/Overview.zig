@@ -140,7 +140,7 @@ const ModelWork = union(enum) {
 };
 const ModelAttempt = struct { name: @import("connection.zig").Name, serial: u64, deadline: i128 };
 const ModelBody = union(enum) {
-    ready: struct { bytes: []u8, instance: ?protocol.InstanceId = null },
+    ready: struct { menu: model_picker.Menu, instance: ?protocol.InstanceId = null },
     pending: struct { attempt: ModelAttempt, ticket: client.ModelRefreshTicket },
 };
 
@@ -1571,10 +1571,7 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
         .models => |target| {
             const gpa = self.init.gpa;
             switch (try self.ops.models(self, requests, gpa, target)) {
-                .ready => |body| {
-                    defer gpa.free(body.bytes);
-                    self.answer = .{ .menu = .{ .value = try model_picker.read(gpa, try protocol_reply.modelListProviders(body.bytes)), .instance = body.instance } };
-                },
+                .ready => |body| self.answer = .{ .menu = .{ .value = body.menu, .instance = body.instance } },
                 .pending => |pending| self.answer = .{ .model_pending = .{ .attempt = pending.attempt, .ticket = pending.ticket } },
             }
         },
@@ -1743,25 +1740,28 @@ fn creationInput(self: *const Self, snapshot: *const CreationSnapshot) !configur
 
 fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, model_job: ModelWork) !ModelBody {
     const attempt, const ticket = switch (model_job) {
-        .list => return .{ .ready = .{ .bytes = try requests.modelList(self.options.store, gpa) } },
+        .list => {
+            const bytes = try requests.modelList(self.options.store, gpa);
+            defer gpa.free(bytes);
+            return .{ .ready = .{ .menu = try model_picker.read(gpa, try protocol_reply.modelListProviders(bytes)) } };
+        },
         .begin => |value| .{ value, @as(?client.ModelRefreshTicket, null) },
         .observe => |value| .{ value.attempt, @as(?client.ModelRefreshTicket, value.ticket) },
     };
     const now = std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds;
     if (now >= attempt.deadline) return error.ModelRefreshTimedOut;
     const deadline = @min(attempt.deadline, now + 2 * std.time.ns_per_s);
-    const result = try requests.modelRefresh(self.options.store, gpa, attempt.name, ticket, deadline);
-    defer gpa.free(result.body);
+    var result = try requests.modelRefresh(self.options.store, gpa, attempt.name, ticket, deadline);
     switch (result.status) {
-        .accepted, .pending => return .{ .pending = .{ .attempt = attempt, .ticket = result.ticket } },
-        .succeeded => {
-            const head = protocol.model_refresh_reply.head;
-            if (!std.mem.startsWith(u8, result.body, head)) return error.InvalidResponse;
-            const end = std.mem.lastIndexOf(u8, result.body, ",\"instance\":") orelse return error.InvalidResponse;
-            if (end < head.len) return error.InvalidResponse;
-            return .{ .ready = .{ .bytes = try std.mem.concat(gpa, u8, &.{ protocol.model_list_reply.head, result.body[head.len..end], protocol.model_list_reply.tail }), .instance = result.ticket.instance } };
+        .accepted, .pending => {
+            result.menu.deinit(gpa);
+            return .{ .pending = .{ .attempt = attempt, .ticket = result.ticket } };
         },
-        else => return error.ModelRefreshFailed,
+        .succeeded => return .{ .ready = .{ .menu = result.menu, .instance = result.ticket.instance } },
+        else => {
+            result.menu.deinit(gpa);
+            return error.ModelRefreshFailed;
+        },
     }
 }
 
@@ -2354,7 +2354,9 @@ const fake_operations: Operations = .{
                 .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
             });
             try reply.writer.writeAll(protocol.model_list_reply.tail);
-            return .{ .ready = .{ .bytes = try reply.toOwnedSlice() } };
+            const bytes = try reply.toOwnedSlice();
+            defer gpa.free(bytes);
+            return .{ .ready = .{ .menu = try model_picker.read(gpa, try protocol_reply.modelListProviders(bytes)) } };
         }
     }.models,
     .confirm = struct {
@@ -5149,11 +5151,13 @@ test "new account moves supersede pending refreshes and expiry preserves the las
     const overview = rig.overview;
     _ = try overview.event(.{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "last-good\n" } } }}) } });
     const moved: view.Event = .{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = @import("connection.zig").Name.parse("work").? } } } } };
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqual(@as(usize, 1), Stub.requests);
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();
@@ -5165,7 +5169,9 @@ test "new account moves supersede pending refreshes and expiry preserves the las
     try std.testing.expect(overview.model_wait == null and overview.worker.thread == null);
     try std.testing.expectEqual(@as(usize, 2), Stub.requests);
     try std.testing.expectEqualStrings("last-good", view.models(&overview.state).menu.?.entries[0].id);
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
     _ = try overview.event(moved);
+    _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
     _ = try overview.event(moved);
     try overview.dispatch(.all);
     try rig.answered();

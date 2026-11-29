@@ -1082,7 +1082,7 @@ pub const ConversationInput = union(enum) {
     configure: union(enum) {
         reserve: []const u8,
         completed: struct { outcome: @import("configure_outcome.zig").Outcome, connection: ?@import("connection.zig").Name = null },
-        observed: @import("configure_outcome.zig").Original,
+        observed: @import("configure_outcome.zig").Resolved,
     },
 
     cancel_upgrade,
@@ -1262,6 +1262,8 @@ pub const Request = struct {
     sent: submission.Recovery = .none,
     configure_intent: Bounded(max_configure_intent_bytes) = .{},
     configure_store: Bounded(@import("store_path.zig").max_bytes) = .{},
+    configure_connection: ?@import("connection.zig").Name = null,
+    configure_superseded: bool = false,
 };
 
 pub const Notice = struct {
@@ -2123,25 +2125,32 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                         }
                     },
                     .completed => |completion| {
-                        if (completion.outcome == .accepted) if (completion.connection) |name| {
-                            state.models.refresh_serial +%= 1;
-                            state.models.refresh_target = name;
-                            state.models.refresh_pending = true;
-                            askModels(state, &effects, .forced);
-                        };
-                        if (state.pendingAt(.configure, input.reference)) |at| switch (completion.outcome) {
-                            .accepted, .rejected, .not_sent => state.answer(at, .done, ""),
-                            .unconfirmed => |original| {
-                                state.requests[at].configure_store = original.store;
-                                state.answer(at, .unknown, &original.key);
-                            },
-                        };
+                        if (state.pendingAt(.configure, input.reference)) |at| {
+                            switch (completion.outcome) {
+                                .accepted => {
+                                    if (completion.connection != null) supersedeOlderConfigure(state, input.reference, at);
+                                    settleConfigureModels(state, &effects, completion.connection);
+                                    state.answer(at, .done, "");
+                                },
+                                .rejected, .not_sent => state.answer(at, .done, ""),
+                                .unconfirmed => |original| {
+                                    state.requests[at].configure_store = original.store;
+                                    state.requests[at].configure_connection = completion.connection;
+                                    state.answer(at, .unknown, &original.key);
+                                },
+                            }
+                        }
                     },
-                    .observed => |original| {
+                    .observed => |resolved| {
+                        const original = resolved.original;
                         for (state.requests[0..state.request_count], 0..) |*request, at| {
                             if (request.kind != .configure or request.status != .unknown or request.session == null or
                                 !std.mem.eql(u8, &request.session.?, &input.reference) or !request.text.eql(&original.key) or
                                 !request.configure_store.eql(original.store.slice())) continue;
+                            if (resolved.accepted and request.configure_connection != null and !request.configure_superseded) {
+                                supersedeOlderConfigure(state, input.reference, at);
+                                settleConfigureModels(state, &effects, request.configure_connection);
+                            }
                             state.answer(at, .done, "");
                             break;
                         }
@@ -2399,6 +2408,22 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
     if (state.walked(.{ .due = now_ms }).start) |request| {
         effects.add(.{ .list = request });
         askModels(state, effects, .refresh);
+    }
+}
+
+fn supersedeOlderConfigure(state: *State, reference: Reference, before: usize) void {
+    for (state.requests[0..before]) |*request| {
+        if (request.kind == .configure and request.status == .unknown and request.session != null and
+            std.mem.eql(u8, &request.session.?, &reference) and request.configure_connection != null) request.configure_superseded = true;
+    }
+}
+
+fn settleConfigureModels(state: *State, effects: *Effects, destination: ?@import("connection.zig").Name) void {
+    if (destination) |name| {
+        state.models.refresh_serial +%= 1;
+        state.models.refresh_target = name;
+        state.models.refresh_pending = true;
+        askModels(state, effects, .forced);
     }
 }
 
@@ -5708,9 +5733,9 @@ test "SUI-135 Configure ledger retains each unknown through later edits and Sess
         var status: [max_unconfirmed_line_bytes]u8 = undefined;
         try std.testing.expect(unconfirmedLine(&state, &status) != null);
         const other_store = try @import("bounded.zig").Bounded(@import("store_path.zig").max_bytes).from("/store-b");
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .key = a, .store = other_store } } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = .{ .key = a, .store = other_store }, .accepted = true } } } } });
         try std.testing.expectEqual(@as(usize, if (second_unknown) 2 else 1), state.request_count);
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .key = a, .store = store } } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = .{ .key = a, .store = store }, .accepted = true } } } } });
         try std.testing.expectEqual(@as(usize, @intFromBool(second_unknown)), state.request_count);
         if (second_unknown) try std.testing.expect(state.requests[0].text.eql(&b));
     }
@@ -5733,9 +5758,9 @@ test "SUI-135 Configure ledger capacity is released only by the matching observe
     const refused = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: low" } } } });
     try std.testing.expectEqual(IntentAdmission.refused, refused.intent_admission);
     const unrelated: [36]u8 = "01234567-89ab-4cde-8012-0123456789af".*;
-    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .key = unrelated, .store = store } } } } });
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = .{ .key = unrelated, .store = store }, .accepted = true } } } } });
     try std.testing.expectEqual(@as(usize, max_requests), state.request_count);
-    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .key = first, .store = store } } } } });
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = .{ .key = first, .store = store }, .accepted = true } } } } });
     try std.testing.expectEqual(@as(usize, max_requests - 1), state.request_count);
     const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: low" } } } });
     try std.testing.expectEqual(IntentAdmission.admitted, next.intent_admission);
@@ -5756,7 +5781,7 @@ test "SUI-135 identical Configure keys in different Stores retire independently"
     }
     var snapshot: [max_requests]Original = undefined;
     try std.testing.expectEqual(@as(usize, 2), unknownConfigureKeys(&state, ref, &snapshot));
-    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = b } } } });
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = b, .accepted = true } } } } });
     try std.testing.expectEqual(@as(usize, 1), state.request_count);
     try std.testing.expect(state.requests[0].text.eql(&key));
     try std.testing.expect(state.requests[0].configure_store.eql("/store-a"));
@@ -11612,4 +11637,52 @@ test "newer accepted account moves supersede older model reads" {
         _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "fresh\n" } } }}) } });
         try std.testing.expectEqualStrings("fresh", state.models.menu.entries[0].id);
     }
+}
+
+test "Configure settlement refreshes only the current accepted account move once" {
+    const Name = @import("connection.zig").Name;
+    const original: @import("configure_outcome.zig").Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store") };
+    for ([_]bool{ false, true }) |accepted| for ([_]bool{ false, true }) |superseded| {
+        var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
+        defer state.deinit();
+        _ = try step(&state, .{ .open = "models".* });
+        _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
+        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original }, .connection = Name.parse("work").? } } } } });
+        if (superseded) {
+            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "newer account" } } } });
+            _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = Name.parse("work").? } } } } });
+            _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "current\n" } } }}) } });
+        }
+        const observed: Event = .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = original, .accepted = accepted } } } } };
+        try expectEffects(if (accepted and !superseded) &.{.list_models} else &.{}, try step(&state, observed));
+        try expectEffects(&.{}, try step(&state, observed));
+    };
+}
+
+test "recovered account moves supersede only older accepted moves of the same Session" {
+    const Name = @import("connection.zig").Name;
+    const Original = @import("configure_outcome.zig").Original;
+    const a: Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ab".*, .store = try .from("/store") };
+    const b: Original = .{ .key = "01234567-89ab-4cde-8012-0123456789ac".*, .store = try .from("/store") };
+    for ([_]bool{ false, true }) |reverse| for ([_]bool{ false, true }) |second_accepted| for ([_]bool{ false, true }) |other_session| {
+        var state = try opened(&.{ session("models", .{ .finished = ago(1) }, .{}), session("second", .{ .finished = ago(1) }, .{}) });
+        defer state.deinit();
+        _ = try step(&state, .{ .open = "models".* });
+        _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
+        const second: Reference = if (other_session) "second".* else "models".*;
+        for ([_]struct { reference: Reference, original: Original, name: []const u8 }{ .{ .reference = "models".*, .original = a, .name = "alpha" }, .{ .reference = second, .original = b, .name = "beta" } }) |item| {
+            _ = try step(&state, .{ .conversed = .{ .reference = item.reference, .work = .idle, .input = .{ .configure = .{ .reserve = "account" } } } });
+            _ = try step(&state, .{ .conversed = .{ .reference = item.reference, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = item.original }, .connection = Name.parse(item.name).? } } } } });
+        }
+        const first_event: Event = .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = a, .accepted = true } } } } };
+        const second_event: Event = .{ .conversed = .{ .reference = second, .work = .idle, .input = .{ .configure = .{ .observed = .{ .original = b, .accepted = second_accepted } } } } };
+        _ = try step(&state, if (reverse) second_event else first_event);
+        _ = try step(&state, if (reverse) first_event else second_event);
+        const expected: u64 = if (second_accepted and (other_session or !reverse)) 2 else 1;
+        try std.testing.expectEqual(expected, state.models.refresh_serial);
+        _ = try step(&state, first_event);
+        _ = try step(&state, second_event);
+        try std.testing.expectEqual(expected, state.models.refresh_serial);
+    };
 }
