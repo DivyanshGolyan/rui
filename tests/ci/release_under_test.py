@@ -12,21 +12,26 @@ import os
 from pathlib import Path
 import platform
 import re
+import shutil
 import subprocess
 import sys
+import tarfile
 import time
+import zlib
 
 STDERR = 2
 PLATFORMS = {("Linux", "x86_64"): "linux-x86_64", ("Darwin", "arm64"): "darwin-arm64"}
 
 
 RETRY_DELAYS = (10, 30)
+LINUX_DEBUG_FILE = "rui.debug"
 
 
-def download(run_id, repository, name, destination, sleep=time.sleep):
-    for delay in (*RETRY_DELAYS, None):
+def download(run_id, repository, name, destination, sleep=time.sleep, *, opportunistic=False):
+    for delay in (None,) if opportunistic else (*RETRY_DELAYS, None):
         result = subprocess.run(["gh", "run", "download", run_id, "--repo", repository, "--name", name,
-                                 "--dir", str(destination)], check=False, stdout=STDERR)
+                                 "--dir", str(destination)], check=False, stdout=STDERR,
+                                timeout=30 if opportunistic else None)
         if result.returncode == 0:
             return
         if delay is None:
@@ -35,9 +40,9 @@ def download(run_id, repository, name, destination, sleep=time.sleep):
         sleep(delay)
 
 
-def fetch(run_id, repository, target, version, sha, destination, sleep=time.sleep):
+def fetch(run_id, repository, target, version, sha, destination, sleep=time.sleep, *, opportunistic=False):
     destination.mkdir(parents=True, exist_ok=True)
-    download(run_id, repository, f"rui-{target}", destination, sleep)
+    download(run_id, repository, f"rui-{target}", destination, sleep, opportunistic=opportunistic)
     if version is None:
         # Selected can compile its other actors beside Release build without
         # waiting for the version output. The executable must still report HEAD.
@@ -57,6 +62,35 @@ def fetch(run_id, repository, target, version, sha, destination, sleep=time.slee
     if reported != f"rui {version} ({sha})\n":
         raise SystemExit(f"{executable} reports {reported!r}, not release {version} at {sha}")
     return executable
+
+
+def linux_debug_file(executable):
+    """Extract the exact GNU debuglink companion and check its embedded CRC."""
+    name = executable.parent.parent.name
+    directory = executable.parent.parent.parent
+    debug = executable.with_name(LINUX_DEBUG_FILE)
+    with tarfile.open(directory / f"{name}-debug.tar.gz", "r|gz") as archive:
+        for member in archive:
+            if member.name != f"{name}/bin/{LINUX_DEBUG_FILE}":
+                continue
+            if not member.isfile() or debug.exists():
+                raise ValueError("Invalid Linux release debug archive")
+            with archive.extractfile(member) as source, debug.open("xb") as output:
+                shutil.copyfileobj(source, output)
+    if not debug.is_file():
+        raise ValueError("Missing Linux release debug companion")
+    section = directory / "gnu-debuglink"
+    subprocess.run(["objcopy", "--dump-section", f".gnu_debuglink={section}", str(executable),
+                    str(directory / "objcopy-output")], check=True, timeout=10)
+    checksum = 0
+    with debug.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            checksum = zlib.crc32(chunk, checksum)
+    debug_name = LINUX_DEBUG_FILE.encode() + b"\x00"
+    padding = b"\x00" * (-len(debug_name) % 4)
+    if section.read_bytes() != debug_name + padding + checksum.to_bytes(4, "little"):
+        raise ValueError("Linux release debug companion does not match its executable")
+    return debug
 
 
 def main():

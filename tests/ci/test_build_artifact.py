@@ -139,6 +139,9 @@ cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
         gh.chmod(0o755)
         (build_artifact.roots()['packages'] / 'pinned-source').write_text('restored by setup\n')
         shutil.rmtree(build_artifact.roots()['binaries'])
+        debug = built / 'rui.debug'
+        debug.write_text('the corresponding debug file\n')
+        self.enterContext(patch.object(build_artifact.release_under_test, 'linux_debug_file', return_value=debug))
         for revision in ('source', 'unrelated'):
             with self.subTest(revision=revision):
                 release.write_text(f'#!/bin/sh\necho "rui 0.80.0 ({revision})"\n')
@@ -150,6 +153,8 @@ cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
                 path = binaries / build_artifact.RELEASE_EXECUTABLE
                 if revision == 'source':
                     self.assertEqual(path.read_text(), release.read_text())
+                    if target == 'linux-x86_64':
+                        self.assertEqual((binaries / 'rui.debug').read_bytes(), debug.read_bytes())
                     self.assertIn('-Drui-under-test=', (self.root / 'compiled').read_text())
                     self.assertIn(f'-Drui-under-test={path}', command)
                 else:
