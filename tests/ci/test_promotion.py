@@ -443,6 +443,8 @@ class SuspectReportTest(unittest.TestCase):
         self.assertEqual(promotion.targets_of("check-full -Dcheck-part=execution"), ["check-full"])
         self.assertEqual(promotion.targets_of("admission-debug-integration human-cli-integration"),
                          ["admission-debug-integration", "human-cli-integration"])
+        self.assertEqual(promotion.targets_of("full-callers+deep-modules+admission-debug-integration"),
+                         ["check-full", "deep-modules", "admission-debug-integration"])
 
     def test_the_report_prints_each_failed_steps_lines_and_its_excerpt(self):
         failed = [dict(name="deep-modules", argv=["x"], excerpt=["boom", "last line"]),
