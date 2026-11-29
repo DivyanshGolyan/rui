@@ -134,7 +134,66 @@ fn withPrBackend(executable: *std.Build.Step.Compile, pr_ci: bool) *std.Build.St
     return executable;
 }
 
-const BuildIdentity = struct { version: []const u8, revision: []const u8 };
+const BuildIdentity = struct {
+    version: []const u8,
+    revision: []const u8,
+    linked: bool = false,
+};
+
+/// Both Linux PR actors use the same runtime and build configuration. Keep
+/// their executable identity in the separate object that the final link receives.
+pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?PinnedTransport) *std.Build.Step.Compile {
+    const core = b.addObject(.{
+        .name = "rui-pr-core",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linked = true }, false);
+    return withPrBackend(core, true);
+}
+
+pub fn linkPrActor(
+    b: *std.Build,
+    core: *std.Build.Step.Compile,
+    name: []const u8,
+    identity: BuildIdentity,
+) *std.Build.Step.Compile {
+    const target = core.root_module.resolved_target.?;
+    const optimize = core.root_module.optimize.?;
+    const source = b.fmt(
+        \\fn bytes(comptime capacity: usize, comptime value: []const u8) [capacity]u8 {{
+        \\    if (value.len >= capacity) @compileError("identity does not fit");
+        \\    var result: [capacity]u8 = @splat(0);
+        \\    @memcpy(result[0..value.len], value);
+        \\    return result;
+        \\}}
+        \\export const rui_build_version = bytes(80, "{f}");
+        \\export const rui_version_line = bytes(160, "{f}");
+        \\export const rui_user_agent = bytes(80, "{f}");
+    , .{
+        std.zig.fmtString(identity.version),
+        std.zig.fmtString(b.fmt("rui {s} ({s})\n", .{ identity.version, identity.revision })),
+        std.zig.fmtString(b.fmt("rui/{s}", .{identity.revision})),
+    });
+    const stamp = b.addObject(.{
+        .name = "rui-identity",
+        .root_module = b.createModule(.{
+            .root_source_file = b.addWriteFiles().add("identity.zig", source),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const final = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    final.root_module.addObject(core);
+    final.root_module.addObject(stamp);
+    return withPrBackend(final, true);
+}
 
 var identity_memo: ?struct { owner: *std.Build, identity: BuildIdentity } = null;
 
@@ -162,6 +221,18 @@ fn addRuiWithIdentity(
             .optimize = optimize,
         }),
     });
+    configureRui(b, executable, target, pinned_transport, identity, test_pauses);
+    return executable;
+}
+
+fn configureRui(
+    b: *std.Build,
+    executable: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    pinned_transport: ?PinnedTransport,
+    identity: BuildIdentity,
+    test_pauses: bool,
+) void {
     configurePauses(b, executable, test_pauses);
     executable.root_module.link_libc = true;
     configureSqlite(b, executable);
@@ -171,7 +242,6 @@ fn addRuiWithIdentity(
     configureTerminalEditor(b, executable);
     darwin.configureClipboard(b, executable.root_module, target, if (pinned_transport) |transport| transport.output else null);
     configureTransportWithIdentity(b, executable, target, pinned_transport, identity);
-    return executable;
 }
 
 pub const PinnedTransport = struct {
@@ -225,6 +295,7 @@ fn configureTransportWithIdentity(
 ) void {
     const options = b.addOptions();
     options.addOption(bool, "enabled", transportEnabled(target));
+    options.addOption(bool, "linked_identity", identity.linked);
     options.addOption([]const u8, "revision", identity.revision);
     options.addOption([]const u8, "version", identity.version);
     compile.root_module.addOptions("transport_options", options);

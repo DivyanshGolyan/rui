@@ -142,6 +142,7 @@ Linux x86_64 pull requests use `-Dpr-ci=true`: both `rui-pr-check` and the synth
 The upgrade fixture uses the same production sources with a synthetic release identity; its archive size and checksum are derived from the supplied binary.
 In PR mode only, that fixture also strips debug data, matching shipped Linux archive packaging and avoiding unnecessary checksum and extraction work in native publication tests.
 Promotion, release and default local builds retain Zig's default backend.
+A Linux PR producer that selects the synthetic upgrade fixture can link its regular and upgrade actors from one ReleaseSafe implementation object. Each actor links its own version and revision record, and the synthetic archive actor remains stripped.
 
 Each platform builds its target closure once with `ci-build -Dci-targets=...`.
 Compile-only producers prepare pinned Zig and the selected screen observer sources. The execution jobs install their own Go, Node, Python packages and tmux as needed by their suites.
