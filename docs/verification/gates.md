@@ -98,6 +98,7 @@ Changes to their build wiring or fixtures need both routine and long-step eviden
 
 `check-full` alone does not claim exact-duration evidence.
 Release evidence requires `check-full`, the long step and applicable platform and resource gates.
+On a hosted promotion worker that selects both `test-full` and `server-delivery-integration`, the two real-clock witnesses run together from verified compiled inputs. Both full-duration assertions must pass.
 
 Optional `cross-check-linux` and `cross-check-macos` compile supported and experimental architectures.
 They are not native evidence or a support promise.

@@ -23,6 +23,8 @@ def main():
     parser.add_argument("targets", help="JSON array from the selector")
     parser.add_argument("--check-part", choices=("all", "execution", "callers", "both"), default="all")
     parser.add_argument("--ci-artifacts", help="Verified emitted executables from this run's producer")
+    parser.add_argument("--parallel-clock-witnesses", action="store_true",
+                        help="Run the two independent real-clock witnesses together when both are selected")
     parser.add_argument("--retry", action="store_true",
                         help="Rerun a failed batch once; the selector allows it only without strict paths")
     parser.add_argument("--quarantine", choices=("off", "admission", "promotion"), default="off",
@@ -30,7 +32,9 @@ def main():
                              "then passes a second such failure, promotion fails it")
     args = parser.parse_args()
     targets = json.loads(args.targets)
-    batches = execution_batches(targets, args.check_part)
+    if args.parallel_clock_witnesses and not args.ci_artifacts:
+        parser.error("Concurrent clock witnesses require verified compiled inputs")
+    batches = execution_batches(targets, args.check_part, parallel_clock_witnesses=args.parallel_clock_witnesses)
     for index, batch in enumerate(batches):
         returncode, output = execute(batch, args.ci_artifacts)
         if returncode and args.quarantine != "off" and (flakes := listed(output)):
