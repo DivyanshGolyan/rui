@@ -488,6 +488,7 @@ pub const ConfigurationReads = struct {
     lane: tool_set.LaneApps = .{},
     lane_tools: tool_defs.HostToolSet = .{ .records = &.{}, .digests = &.{} },
     parent_apps: Bounded(tool_set.max_app_names_bytes) = .{},
+    fresh: struct { row: fresh_selection_read.Row = undefined, found: store_access.Found = .missing, checked: bool = false } = .{},
 
     fn instructionsValue(reads: *ConfigurationReads, configuration: *const content_custody.Configuration) *content_domain.Import {
         return if (configuration.instructions.state == .value) &reads.instructions else &reads.empty;
@@ -758,6 +759,7 @@ pub const Request = struct {
     saved: *tool_set.SavedSelection,
     declarations: std.mem.Allocator,
     attach_parent: bool = true,
+    receipt: ?*command_reply.CreationConfiguration = null,
 };
 
 pub const ValidationRound = enum { lane, model, saved_tools, saved_loaded, loaded_source, loaded };
@@ -1067,7 +1069,132 @@ const ApplyState = struct {
     catalog: skills_domain.Appending,
 };
 
+const receipt_max_members = std.fmt.comptimePrint("{d}", .{@import("../../tool_name.zig").max_tools});
+pub fn receiptNamesSql(comptime set: []const u8) []const u8 {
+    return "(SELECT @list(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set ++ " AND member.ordinal>=0 AND member.ordinal<" ++ receipt_max_members ++ ")";
+}
+pub fn receiptRowsSql(comptime set: []const u8) []const u8 {
+    return "(SELECT count(*) FROM tool_set_member member WHERE member.tool_set_id=" ++ set ++ " AND member.ordinal>=0 AND member.ordinal<" ++ receipt_max_members ++ ")";
+}
+pub fn receiptInvalidOrdinalSql(comptime set: []const u8) []const u8 {
+    return "(EXISTS(SELECT 1 FROM tool_set_member member WHERE member.tool_set_id=" ++ set ++ " AND member.ordinal<0) OR EXISTS(SELECT 1 FROM tool_set_member member WHERE member.tool_set_id=" ++ set ++ " AND member.ordinal>=" ++ receipt_max_members ++ "))";
+}
+
+const fresh_selection_read = rsql.Read(.{
+    .sql = "SELECT coalesce(" ++ receiptNamesSql("configured.tool_set_id") ++ ",'') AS tools," ++
+        "coalesce(" ++ receiptNamesSql("loaded.tool_set_id") ++ ",'') AS loaded_tools," ++
+        "configured.member_count AS tools_count,loaded.member_count AS loaded_count," ++
+        receiptRowsSql("configured.tool_set_id") ++ " AS tools_rows," ++ receiptRowsSql("loaded.tool_set_id") ++ " AS loaded_rows," ++
+        receiptInvalidOrdinalSql("configured.tool_set_id") ++ " AS tools_invalid," ++ receiptInvalidOrdinalSql("loaded.tool_set_id") ++ " AS loaded_invalid " ++
+        "FROM tool_set configured JOIN tool_set loaded ON loaded.tool_set_id=?2 WHERE configured.tool_set_id=?1",
+    .Args = struct { tools: u64, loaded: u64 },
+    .Row = struct {
+        tools: *Bounded(tool_set.max_names_bytes),
+        loaded_tools: *Bounded(tool_set.max_names_bytes),
+        tools_count: u64,
+        loaded_count: u64,
+        tools_rows: u64,
+        loaded_rows: u64,
+        tools_invalid: bool,
+        loaded_invalid: bool,
+    },
+    .cardinality = .optional,
+});
+
+fn prepareFreshSelection(row: *fresh_selection_read.Row, out: *command_reply.CreationConfiguration) void {
+    row.* = .{ .tools = &out.tools, .loaded_tools = &out.loaded_tools, .tools_count = undefined, .loaded_count = undefined, .tools_rows = undefined, .loaded_rows = undefined, .tools_invalid = undefined, .loaded_invalid = undefined };
+}
+
+fn checkSelectedNames(actual: *const Bounded(tool_set.max_names_bytes), expected: *const command_input.ToolsField) !void {
+    var wanted = expected.iterator();
+    if (actual.len != 0) {
+        var each = std.mem.splitScalar(u8, actual.slice(), ',');
+        while (each.next()) |name| {
+            const value = wanted.next() orelse return error.CorruptStore;
+            if (!std.mem.eql(u8, name, value)) return error.CorruptStore;
+        }
+    }
+    if (wanted.next() != null) return error.CorruptStore;
+}
+
+fn checkFreshSelection(row: *const fresh_selection_read.Row, reads: *const ConfigurationReads) !void {
+    if (row.tools_invalid or row.loaded_invalid or row.tools_count != row.tools_rows or row.loaded_count != row.loaded_rows) return error.CorruptStore;
+    try receiptNames(row.tools, row.tools_count, row.tools);
+    try receiptNames(row.loaded_tools, row.loaded_count, row.loaded_tools);
+    const tools = if (reads.tools) |*selection| selection.names else return error.CorruptStore;
+    const loaded = if (reads.loaded_tools) |*selection| selection.names else tools;
+    try checkSelectedNames(row.tools, tools);
+    try checkSelectedNames(row.loaded_tools, loaded);
+}
+
+pub noinline fn receiptNames(names: *const Bounded(tool_set.max_names_bytes), count: u64, out: *Bounded(tool_set.max_names_bytes)) !void {
+    var sorted: command_input.ToolsField = .{ .state = .value };
+    if (names.len != 0) {
+        var each = std.mem.splitScalar(u8, names.slice(), ',');
+        while (each.next()) |name| sorted.insert(name) catch return error.CorruptStore;
+    }
+    if (sorted.count != count) return error.CorruptStore;
+    for (sorted.names.bytes[0..sorted.names.len]) |*byte| if (byte.* == ' ') {
+        byte.* = ',';
+    };
+    out.* = sorted.names;
+}
+
+test "creation receipt names reject empty segments and sort valid names" {
+    var input: Bounded(tool_set.max_names_bytes) = .{};
+    var output: Bounded(tool_set.max_names_bytes) = .{};
+    try input.set("z,a");
+    try receiptNames(&input, 2, &output);
+    try std.testing.expectEqualStrings("a,z", output.slice());
+    for ([_][]const u8{ ",foo", "foo,", "foo,,bar", "foo,foo" }) |invalid| {
+        try input.set(invalid);
+        try std.testing.expectError(error.CorruptStore, receiptNames(&input, 2, &output));
+    }
+    input.len = 0;
+    try receiptNames(&input, 0, &output);
+    try std.testing.expectEqual(@as(usize, 0), output.len);
+    try std.testing.expectError(error.CorruptStore, receiptNames(&input, 1, &output));
+}
+
+fn creationReceipt(reads: *const ConfigurationReads, out: *command_reply.CreationConfiguration) !void {
+    const next = &reads.next;
+    const tools = if (reads.tools) |*selection| selection.names else return error.CorruptStore;
+    const loaded = if (reads.loaded_tools) |*selection| selection.names else tools;
+    out.connection = next.provider;
+    out.model = next.model;
+    out.reasoning_effort = next.reasoning_effort;
+    out.workspace = next.workspace;
+    out.tools = tools.names;
+    out.loaded_tools = loaded.names;
+    for (out.tools.bytes[0..out.tools.len]) |*byte| if (byte.* == ' ') {
+        byte.* = ',';
+    };
+    for (out.loaded_tools.bytes[0..out.loaded_tools.len]) |*byte| if (byte.* == ' ') {
+        byte.* = ',';
+    };
+    out.permission_mode = try permissionMode(next.permission_mode);
+    out.compaction_trigger = next.compaction_trigger orelse 115200;
+}
+
 pub fn applyStep(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads, ran: ?ApplyRound) !Applying {
+    const receipt = if (request.session.len == 0) request.receipt else null;
+    if (receipt != null and ran == .creation and !reads.fresh.checked) {
+        if (!reads.fresh.found.get()) return error.CorruptStore;
+        try checkFreshSelection(&reads.fresh.row, reads);
+        reads.fresh.checked = true;
+    }
+    const step = try applyRound(a, request, faults, reads, ran);
+    if (receipt) |out| switch (step) {
+        .round => |round| if (round == .creation and !reads.fresh.checked) {
+            prepareFreshSelection(&reads.fresh.row, out);
+            a.readInto(fresh_selection_read, .{ .tools = reads.next.tool_set_id, .loaded = reads.next.loaded_tool_set_id orelse reads.next.tool_set_id }, &reads.fresh.row, &reads.fresh.found);
+        },
+        .accepted => try creationReceipt(reads, out),
+    };
+    return step;
+}
+
+fn applyRound(a: anytype, request: *const Request, faults: Faults, reads: *ConfigurationReads, ran: ?ApplyRound) !Applying {
     const at = ran orelse return applyContent(a, request, faults, reads);
     switch (at) {
         .app_set => {

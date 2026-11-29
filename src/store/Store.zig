@@ -1978,7 +1978,7 @@ const scratch_align = @max(@alignOf(configuration_domain.ConfigurationReads), @a
 const accepted_settlement_growth = 16248;
 
 comptime {
-    if (@sizeOf(configuration_domain.ConfigurationReads) != 23712 or scratch_bytes != 23712)
+    if (@sizeOf(configuration_domain.ConfigurationReads) != 23776 or scratch_bytes != 23776)
         @compileError(std.fmt.comptimePrint("the Store's scratch is {d} bytes and the configure reads {d}; restate them here", .{ scratch_bytes, @sizeOf(configuration_domain.ConfigurationReads) }));
     if (@sizeOf(model_settlement_domain.Batch) - 4888 > accepted_settlement_growth) @compileError("the settlement batch outgrew what the owner accepted");
 }

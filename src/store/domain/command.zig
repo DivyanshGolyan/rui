@@ -124,24 +124,13 @@ const message_replay = rsql.Read(.{
     .cardinality = .one,
 });
 
-const receipt_max_members = std.fmt.comptimePrint("{d}", .{@import("../../tool_name.zig").max_tools});
-fn receiptNamesSql(comptime set: []const u8) []const u8 {
-    return "(SELECT @list(tool.name) FROM tool_set_member member JOIN tool_record tool ON tool.tool_record_id=member.tool_record_id WHERE member.tool_set_id=" ++ set ++ " AND member.ordinal>=0 AND member.ordinal<" ++ receipt_max_members ++ ")";
-}
-fn receiptRowsSql(comptime set: []const u8) []const u8 {
-    return "(SELECT count(*) FROM tool_set_member member WHERE member.tool_set_id=" ++ set ++ " AND member.ordinal>=0 AND member.ordinal<" ++ receipt_max_members ++ ")";
-}
-fn receiptInvalidOrdinalSql(comptime set: []const u8) []const u8 {
-    return "(EXISTS(SELECT 1 FROM tool_set_member member WHERE member.tool_set_id=" ++ set ++ " AND member.ordinal<0) OR EXISTS(SELECT 1 FROM tool_set_member member WHERE member.tool_set_id=" ++ set ++ " AND member.ordinal>=" ++ receipt_max_members ++ "))";
-}
-
 const creation_receipt_read = rsql.Read(.{
     .sql = "SELECT r.provider,r.model,r.reasoning_effort,r.workspace," ++
-        "coalesce(" ++ receiptNamesSql("r.tool_set_id") ++ ",'') AS tools," ++
-        "coalesce(" ++ receiptNamesSql(tool_set.offeredSetSql("r")) ++ ",'') AS loaded_tools," ++
+        "coalesce(" ++ configuration_domain.receiptNamesSql("r.tool_set_id") ++ ",'') AS tools," ++
+        "coalesce(" ++ configuration_domain.receiptNamesSql(tool_set.offeredSetSql("r")) ++ ",'') AS loaded_tools," ++
         "r.permission_mode,r.compaction_trigger,configured.member_count AS tools_count,loaded.member_count AS loaded_count," ++
-        receiptRowsSql("r.tool_set_id") ++ " AS tools_rows," ++ receiptRowsSql(tool_set.offeredSetSql("r")) ++ " AS loaded_rows," ++
-        receiptInvalidOrdinalSql("r.tool_set_id") ++ " AS tools_invalid," ++ receiptInvalidOrdinalSql(tool_set.offeredSetSql("r")) ++ " AS loaded_invalid " ++
+        configuration_domain.receiptRowsSql("r.tool_set_id") ++ " AS tools_rows," ++ configuration_domain.receiptRowsSql(tool_set.offeredSetSql("r")) ++ " AS loaded_rows," ++
+        configuration_domain.receiptInvalidOrdinalSql("r.tool_set_id") ++ " AS tools_invalid," ++ configuration_domain.receiptInvalidOrdinalSql(tool_set.offeredSetSql("r")) ++ " AS loaded_invalid " ++
         "FROM session_revision r JOIN tool_set configured ON configured.tool_set_id=r.tool_set_id " ++
         "JOIN tool_set loaded ON loaded.tool_set_id=" ++ tool_set.offeredSetSql("r") ++
         " WHERE r.session_ref=?1 AND r.revision=1 AND r.command_key=?2",
@@ -165,61 +154,14 @@ const creation_receipt_read = rsql.Read(.{
     .cardinality = .optional,
 });
 
-const fresh_selection_read = rsql.Read(.{
-    .sql = "SELECT coalesce(" ++ receiptNamesSql("configured.tool_set_id") ++ ",'') AS tools," ++
-        "coalesce(" ++ receiptNamesSql("loaded.tool_set_id") ++ ",'') AS loaded_tools," ++
-        "configured.member_count AS tools_count,loaded.member_count AS loaded_count," ++
-        receiptRowsSql("configured.tool_set_id") ++ " AS tools_rows," ++ receiptRowsSql("loaded.tool_set_id") ++ " AS loaded_rows," ++
-        receiptInvalidOrdinalSql("configured.tool_set_id") ++ " AS tools_invalid," ++ receiptInvalidOrdinalSql("loaded.tool_set_id") ++ " AS loaded_invalid " ++
-        "FROM tool_set configured JOIN tool_set loaded ON loaded.tool_set_id=?2 WHERE configured.tool_set_id=?1",
-    .Args = struct { tools: u64, loaded: u64 },
-    .Row = struct {
-        tools: *Bounded(tool_set.max_names_bytes),
-        loaded_tools: *Bounded(tool_set.max_names_bytes),
-        tools_count: u64,
-        loaded_count: u64,
-        tools_rows: u64,
-        loaded_rows: u64,
-        tools_invalid: bool,
-        loaded_invalid: bool,
-    },
-    .cardinality = .optional,
-});
-
-fn prepareFreshSelection(row: *fresh_selection_read.Row, out: *command_reply.CreationConfiguration) void {
-    row.* = .{ .tools = &out.tools, .loaded_tools = &out.loaded_tools, .tools_count = undefined, .loaded_count = undefined, .tools_rows = undefined, .loaded_rows = undefined, .tools_invalid = undefined, .loaded_invalid = undefined };
-}
-
-fn checkSelectedNames(actual: *const Bounded(tool_set.max_names_bytes), expected: *const command_input.ToolsField) !void {
-    var wanted = expected.iterator();
-    if (actual.len != 0) {
-        var each = std.mem.splitScalar(u8, actual.slice(), ',');
-        while (each.next()) |name| {
-            const value = wanted.next() orelse return error.CorruptStore;
-            if (!std.mem.eql(u8, name, value)) return error.CorruptStore;
-        }
-    }
-    if (wanted.next() != null) return error.CorruptStore;
-}
-
-fn checkFreshSelection(row: *const fresh_selection_read.Row, reads: *const configuration_domain.ConfigurationReads) !void {
-    if (row.tools_invalid or row.loaded_invalid or row.tools_count != row.tools_rows or row.loaded_count != row.loaded_rows) return error.CorruptStore;
-    try receiptNames(row.tools, row.tools_count, row.tools);
-    try receiptNames(row.loaded_tools, row.loaded_count, row.loaded_tools);
-    const tools = if (reads.tools) |*selection| selection.names else return error.CorruptStore;
-    const loaded = if (reads.loaded_tools) |*selection| selection.names else tools;
-    try checkSelectedNames(row.tools, tools);
-    try checkSelectedNames(row.loaded_tools, loaded);
-}
-
-fn prepareReceipt(row: *creation_receipt_read.Row, reads: *configuration_domain.ConfigurationReads) void {
+fn prepareReceipt(row: *creation_receipt_read.Row, out: *command_reply.CreationConfiguration) void {
     row.* = .{
         .provider = undefined,
-        .model = &reads.next.model,
+        .model = &out.model,
         .reasoning_effort = undefined,
-        .workspace = &reads.next.workspace,
-        .tools = &reads.saved_tools.names,
-        .loaded_tools = &reads.saved_loaded.names,
+        .workspace = &out.workspace,
+        .tools = &out.tools,
+        .loaded_tools = &out.loaded_tools,
         .permission_mode = undefined,
         .compaction_trigger = undefined,
         .tools_count = undefined,
@@ -231,65 +173,14 @@ fn prepareReceipt(row: *creation_receipt_read.Row, reads: *configuration_domain.
     };
 }
 
-noinline fn receiptNames(names: *const Bounded(tool_set.max_names_bytes), count: u64, out: *Bounded(tool_set.max_names_bytes)) !void {
-    var sorted: command_input.ToolsField = .{ .state = .value };
-    if (names.len != 0) {
-        var each = std.mem.splitScalar(u8, names.slice(), ',');
-        while (each.next()) |name| sorted.insert(name) catch return error.CorruptStore;
-    }
-    if (sorted.count != count) return error.CorruptStore;
-    for (sorted.names.bytes[0..sorted.names.len]) |*byte| if (byte.* == ' ') {
-        byte.* = ',';
-    };
-    out.* = sorted.names;
-}
-
-test "creation receipt names reject empty segments and sort valid names" {
-    var input: Bounded(tool_set.max_names_bytes) = .{};
-    var output: Bounded(tool_set.max_names_bytes) = .{};
-    try input.set("z,a");
-    try receiptNames(&input, 2, &output);
-    try std.testing.expectEqualStrings("a,z", output.slice());
-    for ([_][]const u8{ ",foo", "foo,", "foo,,bar", "foo,foo" }) |invalid| {
-        try input.set(invalid);
-        try std.testing.expectError(error.CorruptStore, receiptNames(&input, 2, &output));
-    }
-    input.len = 0;
-    try receiptNames(&input, 0, &output);
-    try std.testing.expectEqual(@as(usize, 0), output.len);
-    try std.testing.expectError(error.CorruptStore, receiptNames(&input, 1, &output));
-}
-
-fn creationReceipt(row: *const creation_receipt_read.Row, out: *command_reply.CreationConfiguration) !void {
+fn replayedReceipt(row: *const creation_receipt_read.Row, out: *command_reply.CreationConfiguration) !void {
     if (row.tools_invalid or row.loaded_invalid or row.tools_count != row.tools_rows or row.loaded_count != row.loaded_rows) return error.CorruptStore;
     out.connection = row.provider;
-    out.model = row.model.*;
     out.reasoning_effort = row.reasoning_effort;
-    out.workspace = row.workspace.*;
-    try receiptNames(row.tools, row.tools_count, &out.tools);
-    try receiptNames(row.loaded_tools, row.loaded_count, &out.loaded_tools);
+    try configuration_domain.receiptNames(row.tools, row.tools_count, &out.tools);
+    try configuration_domain.receiptNames(row.loaded_tools, row.loaded_count, &out.loaded_tools);
     out.permission_mode = try configuration_domain.permissionMode(row.permission_mode);
     out.compaction_trigger = row.compaction_trigger orelse 115200;
-}
-
-fn freshReceipt(reads: *const configuration_domain.ConfigurationReads, out: *command_reply.CreationConfiguration) !void {
-    const next = &reads.next;
-    const tools = if (reads.tools) |*selection| selection.names else return error.CorruptStore;
-    const loaded = if (reads.loaded_tools) |*selection| selection.names else tools;
-    out.connection = next.provider;
-    out.model = next.model;
-    out.reasoning_effort = next.reasoning_effort;
-    out.workspace = next.workspace;
-    out.tools = tools.names;
-    out.loaded_tools = loaded.names;
-    for (out.tools.bytes[0..out.tools.len]) |*byte| if (byte.* == ' ') {
-        byte.* = ',';
-    };
-    for (out.loaded_tools.bytes[0..out.loaded_tools.len]) |*byte| if (byte.* == ' ') {
-        byte.* = ',';
-    };
-    out.permission_mode = try configuration_domain.permissionMode(next.permission_mode);
-    out.compaction_trigger = next.compaction_trigger orelse 115200;
 }
 
 fn admitFromSession(
@@ -381,7 +272,7 @@ pub const SubmitMessage = struct {
     pub const Declined = error{};
 
     input: Input,
-    scratch: union { plain: MessageReads, receipt: creation_receipt_read.Row, fresh: fresh_selection_read.Row } = undefined,
+    scratch: union { plain: MessageReads, receipt: creation_receipt_read.Row } = undefined,
     target: target_session.Result = null,
     creation: *configuration_domain.ConfigurationReads = undefined,
     applied: ?*const configuration_domain.Applied = null,
@@ -397,7 +288,6 @@ pub const SubmitMessage = struct {
     } = undefined,
     admission_id: u64 = 0,
     receipt_found: store_access.Found = .missing,
-    fresh_checked: bool = false,
     pending: enum { accepted, rejected } = .accepted,
     refusal_diagnostic: ?u64 = null,
 
@@ -483,7 +373,7 @@ pub const SubmitMessage = struct {
                 r.read(message_replay, .{ .key = command.key.slice() }, &t.later.replay);
                 if (command.configuration != null and t.input.receipt != null) {
                     t.scratch = .{ .receipt = undefined };
-                    prepareReceipt(&t.scratch.receipt, t.creation);
+                    prepareReceipt(&t.scratch.receipt, t.input.receipt.?);
                     r.readInto(creation_receipt_read, .{ .session = message.saved.?.target.slice(), .key = command.key.slice() }, &t.scratch.receipt, &t.receipt_found);
                 }
                 return .{ .round = .replay };
@@ -520,7 +410,7 @@ pub const SubmitMessage = struct {
             else => unreachable,
         };
         if (command.configuration != null and t.input.receipt != null and !t.receipt_found.get()) return error.CorruptStore;
-        if (command.configuration != null and t.input.receipt != null) try creationReceipt(&t.scratch.receipt, t.input.receipt orelse return error.CorruptStore);
+        if (command.configuration != null and t.input.receipt != null) try replayedReceipt(&t.scratch.receipt, t.input.receipt orelse return error.CorruptStore);
         const row = &t.later.replay;
         if (row.content_id.get() != existing.primary_content_id.? or !existing.target.eql(row.session_ref.slice())) return error.CorruptStore;
         const admission_id = row.admission_id.get();
@@ -586,6 +476,7 @@ pub const SubmitMessage = struct {
             .configuration = &t.input.command.configuration.?,
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
+            .receipt = t.input.receipt,
         };
     }
 
@@ -611,27 +502,13 @@ pub const SubmitMessage = struct {
     }
 
     noinline fn apply(t: *SubmitMessage, r: *transition.Round(SubmitMessage), ran: ?configuration_domain.ApplyRound) !transition.Next(SubmitMessage) {
-        if (ran == .creation and t.input.receipt != null and !t.fresh_checked) {
-            if (!t.receipt_found.get()) return error.CorruptStore;
-            try checkFreshSelection(&t.scratch.fresh, t.creation);
-            t.fresh_checked = true;
-        }
         const applied = switch (try configuration_domain.applyStep(r, &t.request(r), r.faults(), t.creation, ran)) {
-            .round => |round| {
-                if (round == .creation and !t.fresh_checked) if (t.input.receipt) |receipt| {
-                    t.scratch = .{ .fresh = undefined };
-                    prepareFreshSelection(&t.scratch.fresh, receipt);
-                    const next = &t.creation.next;
-                    r.readInto(fresh_selection_read, .{ .tools = next.tool_set_id, .loaded = next.loaded_tool_set_id orelse next.tool_set_id }, &t.scratch.fresh, &t.receipt_found);
-                };
-                return .{ .round = switch (round) {
-                    inline else => |tag| @field(rounds.At, @tagName(tag)),
-                } };
-            },
+            .round => |round| return .{ .round = switch (round) {
+                inline else => |tag| @field(rounds.At, @tagName(tag)),
+            } },
             .accepted => |value| value,
         };
         t.applied = applied;
-        if (t.input.receipt) |receipt| try freshReceipt(t.creation, receipt);
         if (t.input.parts_saving != null) {
             t.head = applied.head;
             return t.admit(r, applied);
@@ -1251,9 +1128,8 @@ pub const Configure = struct {
     input: Input,
     reads: *configuration_domain.ConfigurationReads = undefined,
     applied: ?*const configuration_domain.Applied = null,
-    projection: union { replay: creation_receipt_read.Row, fresh: fresh_selection_read.Row } = undefined,
+    replay: creation_receipt_read.Row = undefined,
     receipt_found: store_access.Found = .missing,
-    fresh_checked: bool = false,
     rejection: ?configuration_admission.Rejection = null,
     reloaded: ?skills_domain.Result = null,
     outcome: content_domain.Import = undefined,
@@ -1310,9 +1186,8 @@ pub const Configure = struct {
             .conflict => return t.done(.conflict),
             .accepted => |existing| {
                 if (existing.created and t.input.receipt != null) {
-                    t.projection = .{ .replay = undefined };
-                    prepareReceipt(&t.projection.replay, t.reads);
-                    r.readInto(creation_receipt_read, .{ .session = reads.saved_command.?.target.slice(), .key = command.key.slice() }, &t.projection.replay, &t.receipt_found);
+                    prepareReceipt(&t.replay, t.input.receipt.?);
+                    r.readInto(creation_receipt_read, .{ .session = reads.saved_command.?.target.slice(), .key = command.key.slice() }, &t.replay, &t.receipt_found);
                     return .{ .round = .receipt };
                 }
                 return t.finishReplay();
@@ -1335,7 +1210,7 @@ pub const Configure = struct {
             .accepted => |value| value,
             else => unreachable,
         };
-        if (existing.created and t.input.receipt != null) try creationReceipt(&t.projection.replay, t.input.receipt orelse return error.CorruptStore);
+        if (existing.created and t.input.receipt != null) try replayedReceipt(&t.replay, t.input.receipt orelse return error.CorruptStore);
         return t.done(.{ .accepted = .{
             .replayed = true,
             .revision = existing.revision,
@@ -1361,6 +1236,7 @@ pub const Configure = struct {
             .configuration = &t.input.command.configuration,
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
+            .receipt = t.input.receipt,
         };
     }
 
@@ -1375,24 +1251,10 @@ pub const Configure = struct {
     }
 
     noinline fn apply(t: *Configure, r: *transition.Round(Configure), ran: ?configuration_domain.ApplyRound) !transition.Next(Configure) {
-        const creating = t.input.command.session.len == 0;
-        if (ran == .creation and creating and t.input.receipt != null and !t.fresh_checked) {
-            if (!t.receipt_found.get()) return error.CorruptStore;
-            try checkFreshSelection(&t.projection.fresh, t.reads);
-            t.fresh_checked = true;
-        }
         const applied = switch (try configuration_domain.applyStep(r, &t.request(r), r.faults(), t.reads, ran)) {
-            .round => |round| {
-                if (round == .creation and creating and !t.fresh_checked) if (t.input.receipt) |receipt| {
-                    t.projection = .{ .fresh = undefined };
-                    prepareFreshSelection(&t.projection.fresh, receipt);
-                    const next = &t.reads.next;
-                    r.readInto(fresh_selection_read, .{ .tools = next.tool_set_id, .loaded = next.loaded_tool_set_id orelse next.tool_set_id }, &t.projection.fresh, &t.receipt_found);
-                };
-                return .{ .round = switch (round) {
-                    inline else => |tag| @field(rounds.At, @tagName(tag)),
-                } };
-            },
+            .round => |round| return .{ .round = switch (round) {
+                inline else => |tag| @field(rounds.At, @tagName(tag)),
+            } },
             .accepted => |value| value,
         };
         t.applied = applied;
@@ -1401,7 +1263,6 @@ pub const Configure = struct {
         reads.command_answer = .{ .accepted = true, .revision = applied.revision, .created = command.session.len == 0 };
         try configuration_domain.queueConfiguredCommand(r, applied, command.key.slice(), .configure, &reads.command_digest, applied.instructions_id, applied.output_schema_id, &reads.command_answer);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
-        if (command.session.len == 0) if (t.input.receipt) |receipt| try freshReceipt(reads, receipt);
         return .commit;
     }
 
