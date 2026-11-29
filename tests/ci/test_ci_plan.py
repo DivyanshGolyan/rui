@@ -82,7 +82,8 @@ class PlanTest(unittest.TestCase):
     def test_only_unit_compile_selection_uses_main_unit_cache(self):
         for targets, expected in (
                 ([], False), (['test'], True), (['test-native', 'test-store'], True),
-                (['test-pg', 'test-logic'], True), (['test-logic', 'human-cli-integration'], False)):
+                (['test-pg', 'test-logic'], False), (['test-h2'], False), (['test-logic'], False),
+                (['test-store', 'test-pg'], False), (['test-native', 'human-cli-integration'], False)):
             with self.subTest(targets=targets):
                 p = selection()
                 p['fast_targets'] = targets
@@ -126,7 +127,7 @@ class PlanTest(unittest.TestCase):
                                         split_native_full=promotion),
                     linux_split=not pr_job and split_build(linux),
                     pr_job=pr_job, pr_setup_targets=sorted(linux) if pr_job else [],
-                    pr_unit_cache=pr_job and bool(linux) and set(linux) <= {'test', 'test-native', 'test-store', 'test-logic', 'test-h2', 'test-pg'},
+                    pr_unit_cache=pr_job and bool(linux) and set(linux) <= {'test', 'test-native', 'test-store'},
                     native=bool(mac),
                     retry=False,
                     quarantine={'draft': 'off', 'ready': 'admission', 'manual': 'off',
