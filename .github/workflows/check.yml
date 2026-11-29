@@ -643,9 +643,13 @@ jobs:
         timeout-minutes: 62
         env:
           TARGETS: ${{ needs.plan.outputs.native_targets }}
+          PROMOTION: ${{ inputs.promotion || false }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           sysctl hw.ncpu hw.memsize vm.swapusage
-          /usr/bin/time -l python3 -B tests/ci/build_artifact.py build "$TARGETS" --part all
+          options=()
+          if [ "$PROMOTION" = true ]; then options+=(--release-executable); fi
+          /usr/bin/time -l python3 -B tests/ci/build_artifact.py build "$TARGETS" --part all "${options[@]}"
           sysctl vm.swapusage
       - name: Save reusable caches even after failure
         if: ${{ always() }}

@@ -14,7 +14,11 @@ import tempfile
 import zipfile
 
 import git_command
+import release_under_test
 import rsql_table
+
+
+RELEASE_EXECUTABLE = "rui-release-under-test"
 
 
 class Mismatch(ValueError):
@@ -64,13 +68,29 @@ def compile_command(targets, part="all", *, jobs=None, pr_mode=False):
     return ["zig", "build", "ci-build", *mode, "-Dci-targets=" + ",".join(targets), "-Dci-part=" + part]
 
 
-def build(targets, part="all"):
+def build(targets, part="all", *, release_executable=False):
     prefix = Path(os.environ["RUNNER_TEMP"]) / "rui-compiled-build"
     if prefix.exists():
         shutil.rmtree(prefix)
-    subprocess.run([*compile_command(targets, part, pr_mode=pr_ci()),
-                    "--prefix", str(prefix), "--summary", "all"], check=True)
-    return prefix / "bin"
+    command = [*compile_command(targets, part, pr_mode=pr_ci()), "--prefix", str(prefix), "--summary", "all"]
+    binaries = prefix / "bin"
+    if release_executable:
+        target = release_under_test.PLATFORMS[(platform.system(), platform.machine())]
+        installed = binaries / RELEASE_EXECUTABLE
+        subprocess.run([*command, f"-Drui-under-test={installed}"], check=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix="rui-ci-release-") as directory:
+                executable = release_under_test.fetch(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REPOSITORY"],
+                                                      target, None, git("rev-parse", "HEAD"), Path(directory))
+                staged = prefix / "staged-release"
+                shutil.copy2(executable, staged)
+                staged.replace(installed)
+            print("Using the same-run release executable for ReleaseSafe checks", flush=True)
+            return binaries
+        except (OSError, SystemExit, subprocess.SubprocessError) as error:
+            print(f"::warning::Release executable unavailable ({error}); compiling it locally", flush=True)
+    subprocess.run(command, check=True)
+    return binaries
 
 
 def linked_package_file(root, link):
@@ -285,13 +305,18 @@ def main():
     parser.add_argument("--part", choices=("all", "unit", "rest"), default="all")
     parser.add_argument("--artifact-id", action="append", default=[],
                         help="A producer artifact; an empty value (an unsplit build) is ignored")
+    parser.add_argument("--release-executable", action="store_true",
+                        help="use this Promote run's production executable in the macOS producer")
     args = parser.parse_args()
+    if args.release_executable and (args.operation != "build" or args.part != "all" or platform.system() != "Darwin"):
+        parser.error("--release-executable requires the whole macOS producer")
     targets = json.loads(args.targets)
     if args.operation != "restore":
         refuse_stale_table()
     try:
         if args.operation == "build":
-            package(targets, Path(os.environ["RUNNER_TEMP"]) / "rui-compiled", build(targets, args.part), args.part)
+            package(targets, Path(os.environ["RUNNER_TEMP"]) / "rui-compiled",
+                    build(targets, args.part, release_executable=args.release_executable), args.part)
         elif args.operation == "compile":
             compile_here(targets)
             print("Compiled locally for this job's own gates; compiled only, acceptance not yet established", flush=True)

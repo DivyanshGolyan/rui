@@ -384,7 +384,7 @@ pub fn build(b: *std.Build) void {
     upgrade_integration.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
     upgrade_integration.addArg("python3");
     upgrade_integration.addFileArg(b.path("tests/integration/upgrade_integration.py"));
-    upgrade_integration.addFileArg(ci.path(upgrade_release));
+    upgrade_integration.addFileArg(if (rui_under_test != null) release_safe else ci.path(upgrade_release));
     const upgrade_step = b.step("upgrade-integration", "Run isolated release publication and exact Host upgrade lifecycle cases");
     upgrade_step.dependOn(&upgrade_integration.step);
 
