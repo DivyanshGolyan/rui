@@ -39,8 +39,6 @@ const Weighted = struct { index: usize, name: []const u8, seconds: f64 };
 
 pub fn exclusive(name: []const u8) bool {
     const isolated = [_][]const u8{
-        "store.tests.model_admission.test.model admission work excludes accepted compaction base history, in rounds",
-        "store.tests.model_admission.test.model admission work excludes usage-covered accepted tool and instruction history, in rounds",
         "store.mysql_testing.test.store.mysql obligation reconciliation reads stay flat in completed Turn history",
         "store.engine_contract.test.SH-2 a COMMIT whose answer was lost is saved once or not at all, and the caller is told which",
         "store.tests.session_list.test.SL-1: Session list rolls up eligible descendants beyond the page",
@@ -173,7 +171,7 @@ test "unit shard LPT balances known tests and validates selectors" {
     try std.testing.expectEqual(Shard{ .index = 3, .count = 4 }, try Shard.parse("3/4"));
 }
 
-test "history fixtures own a contention-free window for every shard count" {
+test "history fixtures are balanced among ordinary Store shards" {
     const names = [_][]const u8{
         "store.tests.model_admission.test.model admission work excludes accepted compaction base history, in rounds",
         "store.tests.model_admission.test.model admission work excludes usage-covered accepted tool and instruction history, in rounds",
@@ -190,36 +188,26 @@ test "history fixtures own a contention-free window for every shard count" {
         .{ .name = names[4], .seconds = 100 },
         .{ .name = names[5], .seconds = 100 },
     };
-    try std.testing.expect(exclusive(names[0]));
-    try std.testing.expect(exclusive(names[1]));
+    try std.testing.expect(!exclusive(names[0]));
+    try std.testing.expect(!exclusive(names[1]));
     try std.testing.expect(!exclusive(names[2]));
     for (1..9) |count| {
         const placement = try assign(std.testing.allocator, &names, &times, count);
         defer std.testing.allocator.free(placement);
-        try std.testing.expectEqual(@as(usize, 0), placement[0]);
-        try std.testing.expectEqual(@as(usize, 0), placement[1]);
         for (placement) |index| try std.testing.expect(index < count);
-        if (count == 4) {
-            for (0..count) |shard| {
-                var ordinary: usize = 0;
-                for (placement[2..]) |index| if (index == shard) {
-                    ordinary += 1;
-                };
-                try std.testing.expectEqual(@as(usize, 1), ordinary);
-            }
-        }
+        if (count > 1) try std.testing.expect(placement[0] != placement[1]);
     }
     const without_histories = try assign(std.testing.allocator, &names, times[2..], 4);
     defer std.testing.allocator.free(without_histories);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 0, 0, 1, 2, 3 }, without_histories);
-    const with_session = [_][]const u8{ names[0], names[1], "store.mysql_session_tests.test.fixed", "a", "b", "c" };
+    try std.testing.expectEqualSlices(usize, &.{ 1, 0, 2, 3, 0, 1 }, without_histories);
+    const with_session = [_][]const u8{ "store.mysql_session_tests.test.fixed", "a", "b", "c" };
     const session_times = [_]Timing{
-        .{ .name = with_session[2], .seconds = 100 }, .{ .name = "a", .seconds = 100 },
+        .{ .name = with_session[0], .seconds = 100 }, .{ .name = "a", .seconds = 100 },
         .{ .name = "b", .seconds = 100 },             .{ .name = "c", .seconds = 100 },
     };
     const ordinary_session = try assign(std.testing.allocator, &with_session, &session_times, 4);
     defer std.testing.allocator.free(ordinary_session);
-    try std.testing.expectEqualSlices(usize, &.{ 0, 0, 0, 1, 2, 3 }, ordinary_session);
+    try std.testing.expectEqualSlices(usize, &.{ 0, 1, 2, 3 }, ordinary_session);
 }
 
 test "session handler comparison has exclusive ownership for every shard count" {
