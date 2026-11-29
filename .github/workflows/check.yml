@@ -94,11 +94,11 @@ jobs:
           set -euo pipefail
           sysctl hw.ncpu hw.memsize vm.swapusage
           for mode in safe debug; do
-            option=()
-            if [ "$mode" = debug ]; then option=(-Dtrial-debug-mac-unit=true); fi
+            trial_debug=false
+            if [ "$mode" = debug ]; then trial_debug=true; fi
             echo "Compiling $mode"
             /usr/bin/time -l zig build ci-build -Dci-targets=test-native,test-store -Dci-part=unit \
-              --prefix "$RUNNER_TEMP/$mode" --summary all -j2 "${option[@]}"
+              --prefix "$RUNNER_TEMP/$mode" --summary all -j2 "-Dtrial-debug-mac-unit=$trial_debug"
             du -h "$RUNNER_TEMP/$mode/bin/"*
           done
       - name: Run the same compiled cases and compare every result
@@ -112,8 +112,23 @@ jobs:
             echo "Executing $mode"
             /usr/bin/time -p zig build unit-roots -Dci-artifacts="$RUNNER_TEMP/$mode/bin" \
               --summary all --test-timeout 5m -j2 2>&1 | tee "$RUNNER_TEMP/$mode.log"
-            grep '^unit trial ' "$RUNNER_TEMP/$mode.log" | LC_ALL=C sort > "$RUNNER_TEMP/$mode.status"
-            test "$(wc -l < "$RUNNER_TEMP/$mode.status")" -gt 2000
+            PYTHONPATH=tests/ci python3 -B - "$RUNNER_TEMP/$mode/bin" "$RUNNER_TEMP/$mode.log" <<'PYTHON'
+          import collections
+          import json
+          import pathlib
+          import sys
+          import unit_test_metadata
+          binaries, log = map(pathlib.Path, sys.argv[1:])
+          inventory = [
+              name
+              for root in ("unit-native-tests", "unit-store-store_tests")
+              for name in unit_test_metadata.query(binaries / root)
+          ]
+          states = [line.removeprefix("unit trial ") for line in log.read_text().splitlines() if line.startswith("unit trial ")]
+          if collections.Counter(json.loads(state)[0] for state in states) != collections.Counter(inventory):
+              raise SystemExit("The recorded terminal results do not cover the compiled inventory")
+          log.with_suffix(".status").write_text("\n".join(sorted(states)) + "\n")
+          PYTHON
           done
           diff -u "$RUNNER_TEMP/safe.status" "$RUNNER_TEMP/debug.status"
           wc -l "$RUNNER_TEMP/safe.status"
@@ -972,7 +987,7 @@ jobs:
   linux:
     needs: [plan, policy, pr_linux, linux_build, linux_build_unit, linux_suites, macos_typecheck]
     # A pull request's admission runs the same aggregate (require_linux_parts.sh) itself.
-    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' }}
+    if: ${{ always() && !inputs.mac_unit_optimization_trial && !github.event.repository.private && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

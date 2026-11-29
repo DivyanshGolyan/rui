@@ -209,8 +209,11 @@ def write_times(path, measured):
         temporary.unlink(missing_ok=True)
 
 
+TRIAL_UNIT_STATUS = bool(os.environ.get("RUI_TRIAL_UNIT_STATUS"))
+
+
 def report(result):
-    if os.environ.get("RUI_TRIAL_UNIT_STATUS"):
+    if TRIAL_UNIT_STATUS:
         for name, _, state in result.tests:
             print("unit trial " + json.dumps([name, state]), flush=True)
     passed = sum(state == "OK" for _, _, state in result.tests)
