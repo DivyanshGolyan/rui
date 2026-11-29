@@ -35,6 +35,10 @@ on:
         description: Test native linker combinations on the real startup C files and a small Zig main
         type: boolean
         default: false
+      linked_identity_apple:
+        description: Relink the full implementation with the native Apple driver and direct compiler objects
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -157,8 +161,75 @@ jobs:
           uname -sm
           source=$(git rev-parse HEAD)
           options=(-Doptimize=ReleaseSafe -Dtarget=aarch64-macos -Dtrial-link-identity=true -j3 --summary all)
-          /usr/bin/time -p zig build "${options[@]}" -Dtrial-version=0.101.10001 "-Dtrial-revision=$source" --prefix "$RUNNER_TEMP/first"
+          if [ "${{ inputs.linked_identity_apple }}" = true ]; then
+            options+=(--verbose --cache-dir "$RUNNER_TEMP/rui-direct-link-cache")
+          fi
+          { /usr/bin/time -p zig build "${options[@]}" -Dtrial-version=0.101.10001 "-Dtrial-revision=$source" --prefix "$RUNNER_TEMP/first"; } 2>&1 | tee "$RUNNER_TEMP/rui-direct-compiler.log"
           /usr/bin/time -p zig build "${options[@]}" -Dtrial-version=0.101.10002 "-Dtrial-revision=$source" --prefix "$RUNNER_TEMP/second"
+      - name: Relink the real core and both version stamps with Apple's linker
+        if: ${{ inputs.linked_identity_apple && !inputs.linked_identity_smoke }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -B - "$RUNNER_TEMP" "$PWD/src" <<'PYTHON'
+          import hashlib
+          import json
+          import pathlib
+          import shlex
+          import shutil
+          import subprocess
+          import sys
+          import time
+
+          temporary, src = map(pathlib.Path, sys.argv[1:])
+          cache = temporary / "rui-direct-link-cache" / "o"
+          inputs = temporary / "rui-apple-link-inputs"
+          inputs.mkdir()
+          [core] = list(cache.rglob("rui-core_zcu.o"))
+          shutil.copyfile(core, inputs / "rui-core.o")
+          command = next(line.removeprefix("info(verbose): ") for line in
+                         (temporary / "rui-direct-compiler.log").read_text().splitlines()
+                         if " build-obj " in line and " --name rui-core " in line)
+          arguments = shlex.split(command)
+          libraries = ["librui-sqlite.a", "librui-yaml.a", "libssl.a", "libcrypto.a", "libnghttp2.a"]
+          for name in libraries:
+              [source] = {pathlib.Path(item) for item in arguments if pathlib.Path(item).name == name}
+              shutil.copyfile(source, inputs / name)
+          sdk = subprocess.check_output(["xcrun", "--show-sdk-path"], text=True).strip()
+          clang = ["xcrun", "clang", "-arch", "arm64", "-mmacosx-version-min=15.0", "-isysroot", sdk]
+          files = ["bash_platform.c", "host_launch.c", "host_identity.c", "os/clipboard_macos.m"]
+          for name in files:
+              flags = ["-fobjc-arc"] if name.endswith(".m") else ["-std=c11"]
+              subprocess.run([*clang, "-O2", *flags, "-c", src / name, "-o", inputs / (pathlib.Path(name).stem + ".o")], check=True)
+          stamps = list(cache.rglob("rui-identity_zcu.o")) or list(cache.rglob("rui-identity.o"))
+          for slot, version in [("first", "0.101.10001"), ("second", "0.101.10002")]:
+              [stamp] = [path for path in stamps if version.encode() in path.read_bytes()]
+              shutil.copyfile(stamp, inputs / f"stamp-{slot}.o")
+          inputs_sha = {}
+          for path in inputs.iterdir():
+              with path.open("rb") as stream:
+                  inputs_sha[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+          (inputs / "sha256.json").write_text(json.dumps(inputs_sha, indent=2) + "\n")
+          frameworks = [flag for name in ["AppKit", "CoreGraphics", "ImageIO", "Security", "CoreFoundation"]
+                        for flag in ("-framework", name)]
+          for slot in ("first", "second"):
+              output = temporary / slot / "bin" / "rui"
+              output.rename(output.with_name("rui-zig"))
+              objects = [inputs / (pathlib.Path(name).stem + ".o") for name in files]
+              started = time.monotonic()
+              subprocess.run([*clang, inputs / "rui-core.o", inputs / f"stamp-{slot}.o", *objects,
+                              *(inputs / name for name in libraries), *frameworks, "-o", output], check=True)
+              subprocess.run(["codesign", "--force", "--sign", "-", output], check=True)
+              print(f"Apple link and ad-hoc signature for {slot}: {time.monotonic() - started:.3f}s", flush=True)
+          PYTHON
+      - name: Retain exact positive or failing Apple link inputs
+        if: ${{ always() && inputs.linked_identity_apple && !inputs.linked_identity_smoke }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rui-native-apple-link-inputs
+          path: ${{ runner.temp }}/rui-apple-link-inputs/
+          retention-days: 1
+          if-no-files-found: warn
       - name: Compare native Mach-O code sections
         if: ${{ !inputs.linked_identity_smoke }}
         shell: bash
