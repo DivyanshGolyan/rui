@@ -21,7 +21,7 @@ fn boolean(v: Value) Invalid!bool {
     return v.bool;
 }
 fn array(v: Value) Invalid![]const Value {
-    if (v != .array or v.array.items.len > 100) return error.InvalidResponse;
+    if (v != .array or v.array.items.len > watch.observation_page_size) return error.InvalidResponse;
     return v.array.items;
 }
 fn digest(v: Value) Invalid!watch.Digest {

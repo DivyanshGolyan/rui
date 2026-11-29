@@ -495,6 +495,7 @@ jobs:
         with:
           targets: ${{ needs.plan.outputs.linux_compile_targets }}
           check-part: compiled
+          screen-sources: ${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
           # Diagnostic PR-profile builds must never enter main's LLVM snapshot.
           publish-caches: ${{ github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.cache_profile) }}
       - name: Record restored Linux cache contents
@@ -523,12 +524,16 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
           PART: ${{ needs.plan.outputs.linux_split == 'true' && 'rest' || 'all' }}
+          PROMOTION: ${{ inputs.promotion || false }}
+          GH_TOKEN: ${{ inputs.promotion && github.token || '' }}
         run: |
           trace=()
+          options=()
+          if [ "$PROMOTION" = true ]; then options+=(--release-executable); fi
           if [ "${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}" = true ]; then
             trace=(strace -f -qq -yy -s 4096 -e trace=%file -o "$RUNNER_TEMP/rui-cache-profile/access.trace")
           fi
-          "${trace[@]}" python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART"
+          "${trace[@]}" python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART" "${options[@]}"
       - name: Compare original and compacted caches with unchanged and edited LLVM and PR producers
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
         env:

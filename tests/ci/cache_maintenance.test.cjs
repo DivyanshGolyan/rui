@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
-const {existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
+const {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
 const {test} = require('node:test');
@@ -181,7 +181,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.match(setupAction, /- uses: \.\/\.github\/actions\/setup\/caches\n +id: caches\n +with:\n +check-part: \$\{\{ inputs\.cache-part \|\| inputs\.check-part \}\}\n/,
                'setup restores cache-part when a job names one');
   const cacheAction = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
-  assert.match(cacheAction, /packages-hit:\n +description: [^\n]+\n +value: \$\{\{ steps\.packages-cache\.outputs\.cache-hit \}\}/);
+  assert.match(cacheAction, /packages-hit:\n +description: [^\n]+\n +value: \$\{\{ steps\.build-packages\.outputs\.present == 'true' \|\| steps\.packages-cache\.outputs\.cache-hit == 'true' \}\}/);
   assert.match(cacheAction, /id: packages-cache\n[\s\S]*?path: zig-pkg\n +key: rui-packages-v1-\$\{\{ hashFiles\('build\.zig\.zon'\) \}\}\n +restore-keys: rui-packages-v1-/);
   const guard = setupAction.match(/- name: Fetch the existing pinned dependency graph\n +if: \$\{\{ (.*?) \}\}/)[1];
   const decideFetch = values => {
@@ -262,6 +262,30 @@ test('build restores keep each part apart and seed parts without snapshots from 
     [{glibcPackage: '0ubuntu8.12', gcc: '6ubuntu2~24.04.1', binutils: '4ubuntu2.6'}, true],
     [{perl: 'v5.40.0'}, false], [{glibc: '2.41'}, false],
   ]) assert.equal(identity({...image, ...change}) === base, same, JSON.stringify(change));
+});
+
+test('only a reader with the current pins skips the separate packages archive', () => {
+  const cacheAction = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
+  const step = cacheAction.split('id: build-packages\n')[1].split('    - uses: actions/cache/restore')[0];
+  assert.match(step, /inputs\.publish-caches != 'true'/);
+  assert.match(cacheAction, /id: packages-cache\n +if: .*steps\.build-packages\.outputs\.present != 'true'/);
+  const script = step.match(/^      run: \|\n((?: {8}.*\n)+)/m)[1].replace(/^ {8}/gm, '');
+  const cwd = mkdtempSync(join(tmpdir(), 'rui-pins-from-snapshot-'));
+  try {
+    const output = join(cwd, 'output');
+    const run = (matched, current, baseline) => {
+      writeFileSync(output, '');
+      execFileSync('bash', ['-c', script], {cwd, env: {...process.env, MATCHED: matched,
+        CURRENT: current, BASELINE: baseline, GITHUB_OUTPUT: output}});
+      return readFileSync(output, 'utf8').trim();
+    };
+    assert.equal(run('compiled.current-source', 'compiled.current-', 'baseline.current-'), '');
+    mkdirSync(join(cwd, 'zig-pkg'));
+    assert.equal(run('compiled.current-source', 'compiled.current-', 'baseline.current-'), 'present=true');
+    assert.equal(run('baseline.current-source', 'compiled.current-', 'baseline.current-'), 'present=true');
+    assert.equal(run('compiled.previous-source', 'compiled.current-', 'baseline.current-'), '');
+    assert.equal(run('compiled.previous-source', 'compiled.current-', ''), '');
+  } finally { rmSync(cwd, {recursive: true, force: true}); }
 });
 
 test('compiled restores its v4 snapshot, then seeds from the v2 baseline', () => {
@@ -672,13 +696,37 @@ test('a bad compaction bridge response suppresses only the build publication', (
   try {
     for (const report of reports) {
       assert.deepEqual(publicationKeys(env, () => report),
-        {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner'});
+        {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner', screen: ''});
     }
     assert.deepEqual(publicationKeys(env, () => { throw new Error('child failed'); }),
-      {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner'});
+      {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner', screen: ''});
   } finally { console.log = originalLog; }
   assert.equal(messages.length, reports.length + 1);
   assert.ok(messages.every(line => line.startsWith('Build cache publication declined: ')));
+});
+
+test('the shared cache policy publishes an observer only from eligible complete work', () => {
+  const key = 'exact-screen-key';
+  for (const source of ['refs/heads/main', 'refs/pull/42/merge']) {
+    for (const publish of ['true', 'false']) {
+      for (const hit of ['true', 'false', '']) {
+        for (const setup of ['success', 'failure']) {
+          for (const work of ['success', 'failure', 'cancelled', 'skipped']) {
+            const env = {...publisherEnv(work), GITHUB_REF: source, SETUP_OUTCOME: setup,
+              RUI_CACHE_SCREEN_KEY: key, RUI_CACHE_SCREEN_HIT: hit, RUI_CACHE_SCREEN_PUBLISH: publish};
+            const allowed = source === 'refs/heads/main' && publish === 'true' && hit !== 'true' &&
+              setup === 'success' && work === 'success';
+            assert.equal(publicationKeys(env, () => ({key: ''})).screen, allowed ? key : '');
+          }
+        }
+      }
+    }
+  }
+  const publisher = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
+  assert.match(publisher, /publication-key: \$\{\{ steps.save-keys.outputs.screen-key \}\}/);
+  const observer = readFileSync(`${__dirname}/../../.github/actions/setup/screen-cache/action.yml`, 'utf8');
+  assert.match(observer, /key: \$\{\{ inputs.publication-key \}\}/);
+  assert.doesNotMatch(observer, /^\s+restore-keys:/m);
 });
 
 test('real publication bridge declines untrimmed Linux partials and complete candidates without qualified work', () => {
@@ -800,8 +848,25 @@ test('partial compilation restores by existing prefixes without claiming an exac
     assert.notEqual(saveKey({kind, key, setupOutcome: 'success', workOutcome: 'failure', runId: '123', runAttempt: '2'}), partial);
   }
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
-  assert.match(setup, /- name: Fetch the screen observer's pinned package graph\n +if: .*steps\.caches\.outputs\.build-hit != 'true'/,
-    'the separate screen graph still fetches on a partial build snapshot');
+  const restore = setup.split("- name: Fetch the screen observer's pinned package graph\n")[1];
+  assert.match(restore, /if: \$\{\{ inputs\.compiled != 'true' \}\}/);
+  const script = restore.match(/^      run: \|\n((?: {8}.*\n)+)/m)[1].replace(/^ {8}/gm, '');
+  const cwd = mkdtempSync(join(tmpdir(), 'rui-screen-restore-'));
+  try {
+    mkdirSync(join(cwd, 'src'));
+    writeFileSync(join(cwd, 'src/fetch_screen_dependencies.sh'), 'echo fetched\n');
+    for (const profile of ['true', 'false']) {
+      for (const screen of ['true', 'false']) {
+        for (const restored of ['true', 'false', '']) {
+          const output = execFileSync('bash', ['-c', script], {cwd, encoding: 'utf8', env: {...process.env,
+            PROFILE_SOURCES: profile, SCREEN_NEEDED: screen, OBSERVER_RESTORED: restored}}).trim();
+          assert.equal(output, profile === 'true' || (screen === 'true' && restored !== 'true') ? 'fetched' : '');
+        }
+      }
+    }
+  } finally { rmSync(cwd, {recursive: true, force: true}); }
+  const check = readFileSync(`${__dirname}/../../.github/workflows/check.yml`, 'utf8');
+  assert.match(check, /screen-sources: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.cache_profile \}\}/);
 });
 
 test('prune retains newest partial per build or CPU prefix independently of complete snapshots', async () => {
