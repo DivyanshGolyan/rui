@@ -23,6 +23,9 @@ inputs:
     description: Outcome of the bounded compile or configure step
     default: ''
 outputs:
+  tools-identity:
+    description: Hash of native build tools and platform ABI inputs
+    value: ${{ steps.tools.outputs.identity }}
   build-hit:
     description: Whether the build cache restored an exact key
     value: ${{ steps.build-cache.outputs.cache-hit }}
@@ -222,3 +225,8 @@ runs:
           .zig-cache
           !.zig-cache/o/ci-compiled
         key: ${{ steps.save-keys.outputs.runner-key }}
+    - uses: ./.github/actions/setup/screen-cache
+      if: ${{ inputs.save-only == 'true' && inputs.setup-outcome == 'success' && inputs.work-outcome == 'success' && env.RUI_CI_SCREEN_WRITE_KEY != '' }}
+      continue-on-error: true
+      with:
+        save-only: 'true'
