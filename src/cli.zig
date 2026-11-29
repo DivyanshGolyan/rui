@@ -5482,7 +5482,6 @@ test "host status and start classify a Host's reply however late it comes" {
         failure: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            defer self.listener.deinit(std.testing.io);
             for (self.replies) |reply| self.answer(reply) catch |err| {
                 self.failure = err;
                 return;

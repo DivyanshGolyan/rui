@@ -90,68 +90,68 @@ jobs:
         with:
           publish-caches: 'false'
           targets: '["test-native","test-store"]'
-      - name: Verify the exact previously compiled unit binaries
+      - name: Verify the retained optimized control results
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          previous=8fca64552c35ca815ad62bd57defa909e815481a
-          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46313209421" --jq .head_sha)" = "$previous"
-          git diff --exit-code "$previous" HEAD -- build.zig build src tests .github/actions
+          previous=6e8e28d16f5b0b0bce1aec352b311bf0de15fa83
+          test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46314865485" --jq .head_sha)" = "$previous"
+          git diff --exit-code "$previous" HEAD -- build.zig build tests .github/actions
+          test "$(git diff --name-only "$previous" HEAD -- src)" = src/cli.zig
           archive="$RUNNER_TEMP/mac-unit-optimization.zip"
-          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15330988829/zip" > "$archive"
-          printf '%s  %s\n' 087049bf61a44d8337ed16e4e8276f0594e5f2f1baf1427730bc9a052e5093ef "$archive" | shasum -a 256 -c -
-          unzip -q "$archive" -d "$RUNNER_TEMP"
-          for mode in safe debug; do
-            test -s "$RUNNER_TEMP/$mode/bin/ci-cpu.json"
-            chmod +x "$RUNNER_TEMP/$mode/bin/unit-native-tests" "$RUNNER_TEMP/$mode/bin/unit-store-store_tests"
-          done
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/15331402588/zip" > "$archive"
+          printf '%s  %s\n' 9441ed8fa94e7c8dde544b7897db867b3e11bf991b71366d044a4d3a0350d11f "$archive" | shasum -a 256 -c -
+          unzip -p "$archive" safe.log > "$RUNNER_TEMP/native-safe-control.log"
           python3 -c 'import h2.config'
-      - name: Run the same compiled cases and compare every result
+      - name: Compile only the Debug native root with the listener owned by the test
+        run: |
+          set -euo pipefail
+          /usr/bin/time -l zig build ci-build -Dci-targets=test-native -Dtrial-debug-mac-unit=true \
+            --prefix "$RUNNER_TEMP/native-debug" --summary all -j2
+      - name: Compare the full Debug native test results with the ReleaseSafe control
         env:
           RUI_TRIAL_UNIT_STATUS: '1'
           RUI_UNIT_TEST_TIMEOUT: 5m
           RUI_TEST_REQUIRE_ENGINES: sqlite
         run: |
           set -euo pipefail
-          for mode in safe debug; do
-            echo "Executing $mode"
-            /usr/bin/time -p zig build unit-roots -Dci-artifacts="$RUNNER_TEMP/$mode/bin" \
-              --summary all --test-timeout 5m -j2 2>&1 | tee "$RUNNER_TEMP/$mode.log"
-            PYTHONPATH=tests/ci python3 -B - "$RUNNER_TEMP/$mode/bin" "$RUNNER_TEMP/$mode.log" <<'PYTHON'
+          /usr/bin/time -p zig build test-native -Dci-artifacts="$RUNNER_TEMP/native-debug/bin" \
+            --summary all --test-timeout 5m -j2 2>&1 | tee "$RUNNER_TEMP/native-debug.log"
+          PYTHONPATH=tests/ci python3 -B - "$RUNNER_TEMP" <<'PYTHON'
           import collections
           import json
           import pathlib
           import sys
           import unit_test_metadata
-          binaries, log = map(pathlib.Path, sys.argv[1:])
-          inventory = [
-              name
-              for root in ("unit-native-tests", "unit-store-store_tests")
-              for name in unit_test_metadata.query(binaries / root)
-          ]
-          states = [line.removeprefix("unit trial ") for line in log.read_text().splitlines() if line.startswith("unit trial ")]
-          if collections.Counter(json.loads(state)[0] for state in states) != collections.Counter(inventory):
-              raise SystemExit("The recorded terminal results do not cover the compiled inventory")
-          log.with_suffix(".status").write_text("\n".join(sorted(states)) + "\n")
-          PYTHON
-          done
-          diff -u "$RUNNER_TEMP/safe.status" "$RUNNER_TEMP/debug.status"
-          wc -l "$RUNNER_TEMP/safe.status"
 
-      - name: Retain both compiled roots if their comparison needs debugging
+          directory = pathlib.Path(sys.argv[1])
+          def results(path):
+              return collections.Counter(
+                  tuple(json.loads(line.removeprefix("unit trial ")))
+                  for line in path.read_text().splitlines()
+                  if line.startswith("unit trial ") and not line.startswith('unit trial ["store.')
+              )
+
+          baseline = results(directory / "native-safe-control.log")
+          debug = results(directory / "native-debug.log")
+          inventory = unit_test_metadata.query(directory / "native-debug/bin/unit-native-tests")
+          names = collections.Counter({name: 1 for (name, state) in debug})
+          if names != collections.Counter(inventory):
+              raise SystemExit("The Debug results do not cover the full compiled native inventory")
+          if baseline != debug:
+              raise SystemExit(f"Different result counts: {sum((baseline-debug).values())} baseline, {sum((debug-baseline).values())} Debug")
+          print(f"Same {len(debug)} named native results with both modes")
+          PYTHON
+      - name: Retain the Debug runtime log on failure
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mac-unit-optimization-diagnostic
-          path: |
-            ${{ runner.temp }}/safe/bin/
-            ${{ runner.temp }}/debug/bin/
-            ${{ runner.temp }}/safe.log
-            ${{ runner.temp }}/debug.log
-          compression-level: 0
+          name: mac-unit-listener-diagnostic
+          path: ${{ runner.temp }}/native-debug.log
           retention-days: 1
           if-no-files-found: warn
+
 
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
