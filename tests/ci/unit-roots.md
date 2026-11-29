@@ -134,7 +134,7 @@ measured separately; `measure` replaces only that root's entries and keeps the
 other root's, so a removed test drops out of its own root only:
 
 ```sh
-python3 tests/ci/store_shards.py measure PATH/TO/unit-store-tests \
+python3 tests/ci/store_shards.py measure PATH/TO/unit-store-store_tests \
   --timeout 1800 --output tests/ci/unit_test_times.json
 python3 tests/ci/store_shards.py measure PATH/TO/unit-native \
   --timeout 1800 --output tests/ci/unit_test_times.json
@@ -218,7 +218,7 @@ Recheck full inventories (including anonymous/nested names and multiplicities):
 
 ```sh
 python3 -B tests/ci/unit_test_names.py BEFORE/test-tests \
-  AFTER/unit-native-tests AFTER/unit-store-tests
+  AFTER/unit-native-tests AFTER/unit-store-store_tests
 ```
 
 `--dump` exports raw names. The comparison uses counters, rejecting drops,

@@ -18,7 +18,7 @@ pub const UnitRoot = struct {
 
 pub const roots = [_]UnitRoot{
     .{ .id = .native, .name = "unit-native", .source = "src/tests.zig", .target = "test-native", .partition = "native" },
-    .{ .id = .store, .name = "unit-store", .source = "src/tests.zig", .target = "test-store", .partition = "store" },
+    .{ .id = .store, .name = "unit-store", .source = "src/store_tests.zig", .target = "test-store", .partition = "store" },
     .{ .id = .filtered, .name = "test", .source = "src/tests.zig", .target = "test", .filtered_only = true },
     .{ .id = .deadline, .name = "deadline-witness", .source = "src/tests.zig", .target = "test-full", .filter = "Host processing wait does not consume response transfer inactivity" },
     .{ .id = .logic, .name = "test", .source = "src/logic_tests.zig", .target = "test-logic-only" },
