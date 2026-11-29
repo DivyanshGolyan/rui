@@ -670,8 +670,11 @@ SCREEN_TARGETS = frozenset({"check", "check-full", "terminal-restoration-integra
                             "peer-integration"})
 
 
-def setup_requirements(targets):
-    return {"go": bool(({"measurement-check"} | set(RESOURCES)).intersection(targets)), "node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": bool(SCREEN_TARGETS.intersection(targets)), "tmux": "upgrade-integration" in targets}
+def setup_requirements(targets, *, compile_only=False):
+    screen = bool(SCREEN_TARGETS.intersection(targets))
+    if compile_only:
+        return {"go": False, "node": False, "python": False, "screen": screen, "tmux": False}
+    return {"go": bool(({"measurement-check"} | set(RESOURCES)).intersection(targets)), "node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": screen, "tmux": "upgrade-integration" in targets}
 
 
 def execution_batches(targets, check_part="all"):
