@@ -20,6 +20,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          sparse-checkout: tests/ci/conflict_alert.py
+          sparse-checkout-cone-mode: false
       - name: Comment on each open PR that this move of main left conflicting, and cancel its running checks
         env:
           GH_TOKEN: ${{ github.token }}
