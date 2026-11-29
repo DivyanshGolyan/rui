@@ -984,7 +984,7 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             // Calibrate the schema-local counter with a real primary-index scan
             // after measuring reconciliation. A dead observer must fail here.
             const scan_before = try storeTableReads(&storage);
-            _ = try queryU64(&storage, "SELECT SUM(turn_id) FROM turn FORCE INDEX(PRIMARY)", .{});
+            try rawExec(&storage, "SELECT SUM(turn_id) FROM turn FORCE INDEX(PRIMARY)");
             const scan_reads = (try storeTableReads(&storage)) - scan_before;
             try std.testing.expect(scan_reads >= 2 * history);
             try std.testing.expectEqual(@as(u64, if (active) 2 else 0), try queryU64(&storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
