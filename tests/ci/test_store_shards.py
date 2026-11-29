@@ -682,13 +682,16 @@ class StoreInventoryTest(unittest.TestCase):
         binary = os.environ["RUI_TEST_STORE_BINARY"]
         with patch.dict(os.environ, RUI_UNIT_EXCLUSIVE="1"):
             exclusive = inventories.query(binary)
-        isolated = {
+        histories = {
             "store.tests.model_admission.test.model admission work excludes accepted compaction base history, in rounds",
             "store.tests.model_admission.test.model admission work excludes usage-covered accepted tool and instruction history, in rounds",
+        }
+        isolated = {
             "store.mysql_testing.test.store.mysql obligation reconciliation reads stay flat in completed Turn history",
             "store.tests.session_list.test.SL-1: Session list rolls up eligible descendants beyond the page",
         }
         self.assertTrue(isolated.issubset(exclusive))
+        self.assertTrue(histories.isdisjoint(exclusive))
         self.assertEqual(len(exclusive), 7 + len(isolated))
         self.assertEqual(len(exclusive), len(set(exclusive)))
         for count in range(1, 9):
