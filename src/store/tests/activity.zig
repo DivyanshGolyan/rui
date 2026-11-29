@@ -774,16 +774,21 @@ test "a hosted search whose saved facts cannot have come from a settlement reads
                 .{ .name = "more targets than an item may hold", .sql = "INSERT INTO hosted_target(operation_id,item_ordinal,target_ordinal,content_id) " ++ sequence_to_first_argument ++
                     "SELECT t.operation_id,t.item_ordinal,value,t.content_id FROM hosted_target t CROSS JOIN sequence WHERE t.item_ordinal=0 AND t.target_ordinal=0 AND value>=2", .count = 65 },
             };
+            var seed_tmp = std.testing.tmpDir(.{});
+            defer seed_tmp.cleanup();
+            var seed: Store = undefined;
+            try store_testing.testingStore(case, &seed, &seed_tmp, std.testing.io);
+            defer seed.close() catch unreachable;
+            const session = try settleHostedItems(&seed, &seed_tmp, &.{
+                "{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"queries\":[\"first-target\",\"second-target\"]}}",
+                "{\"type\":\"web_search_call\",\"id\":\"ws2\",\"action\":{\"type\":\"find_in_page\",\"url\":\"site.example\",\"pattern\":\"the-pattern\"}}",
+            });
             inline for (mutations) |mutation| {
                 var tmp = std.testing.tmpDir(.{});
                 defer tmp.cleanup();
                 var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                try store_testing.StoreFork.openCurrent(case, &seed, &seed_tmp, &storage, &tmp);
                 defer storage.close() catch unreachable;
-                const session = try settleHostedItems(&storage, &tmp, &.{
-                    "{\"type\":\"web_search_call\",\"id\":\"ws1\",\"action\":{\"type\":\"search\",\"queries\":[\"first-target\",\"second-target\"]}}",
-                    "{\"type\":\"web_search_call\",\"id\":\"ws2\",\"action\":{\"type\":\"find_in_page\",\"url\":\"site.example\",\"pattern\":\"the-pattern\"}}",
-                });
                 const whole = try store_core.activityPageForTesting(&storage, .{ .session = session, .direction = .backward });
                 try std.testing.expect(whole.count >= 3);
                 if (mutation.count) |count| {
