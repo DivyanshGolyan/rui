@@ -15,7 +15,9 @@ pub fn build(b: *std.Build) void {
     const ci_targets = b.option([]const u8, "ci-targets", "Comma-separated CI targets to compile");
     const ci_part = b.option(ci_module.CiPart, "ci-part", "Which selected CI compiles this producer emits") orelse .all;
     const ci: ci_module.CiArtifacts = .{ .b = b, .directory = b.option([]const u8, "ci-artifacts", "Verified native CI executables") };
+    const ci_screen_observer = b.option([]const u8, "ci-screen-observer", "Verified baseline CI screen observer");
     const ci_mode = ci_targets != null or ci.directory != null;
+    if (ci_screen_observer != null and ci_targets == null) @panic("A cached screen observer is only used by CI producers");
     const ci_query: std.Target.Query = .{ .cpu_model = .baseline };
     const target = b.standardTargetOptions(.{ .default_target = if (ci_mode) ci_query else .{} });
     const optimize = b.standardOptimizeOption(.{});
@@ -142,7 +144,7 @@ pub fn build(b: *std.Build) void {
     });
     product.configurePauses(b, pause_fixture, true);
     _ = product.useOs(b, pause_fixture.root_module);
-    const screen_emulator = screen_module.addScreenEmulator(b, ci, ci_mode);
+    const screen_emulator = screen_module.addScreenEmulator(b, ci, ci_mode, ci_screen_observer);
     const screen = screen_emulator.library;
     const screen_emulator_step = b.step("screen-emulator", "Install the PTY screen observer's libghostty-vt, for harnesses outside build steps");
     screen_emulator_step.dependOn(&b.addInstallLibFile(screen_emulator.library, screen_emulator.name).step);

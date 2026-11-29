@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
-const {existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
+const {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
 const {test} = require('node:test');
@@ -672,13 +672,37 @@ test('a bad compaction bridge response suppresses only the build publication', (
   try {
     for (const report of reports) {
       assert.deepEqual(publicationKeys(env, () => report),
-        {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner'});
+        {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner', screen: ''});
     }
     assert.deepEqual(publicationKeys(env, () => { throw new Error('child failed'); }),
-      {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner'});
+      {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner', screen: ''});
   } finally { console.log = originalLog; }
   assert.equal(messages.length, reports.length + 1);
   assert.ok(messages.every(line => line.startsWith('Build cache publication declined: ')));
+});
+
+test('the shared cache policy publishes an observer only from eligible complete work', () => {
+  const key = 'exact-screen-key';
+  for (const source of ['refs/heads/main', 'refs/pull/42/merge']) {
+    for (const publish of ['true', 'false']) {
+      for (const hit of ['true', 'false', '']) {
+        for (const setup of ['success', 'failure']) {
+          for (const work of ['success', 'failure', 'cancelled', 'skipped']) {
+            const env = {...publisherEnv(work), GITHUB_REF: source, SETUP_OUTCOME: setup,
+              RUI_CACHE_SCREEN_KEY: key, RUI_CACHE_SCREEN_HIT: hit, RUI_CACHE_SCREEN_PUBLISH: publish};
+            const allowed = source === 'refs/heads/main' && publish === 'true' && hit !== 'true' &&
+              setup === 'success' && work === 'success';
+            assert.equal(publicationKeys(env, () => ({key: ''})).screen, allowed ? key : '');
+          }
+        }
+      }
+    }
+  }
+  const publisher = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
+  assert.match(publisher, /publication-key: \$\{\{ steps.save-keys.outputs.screen-key \}\}/);
+  const observer = readFileSync(`${__dirname}/../../.github/actions/setup/screen-cache/action.yml`, 'utf8');
+  assert.match(observer, /key: \$\{\{ inputs.publication-key \}\}/);
+  assert.doesNotMatch(observer, /^\s+restore-keys:/m);
 });
 
 test('real publication bridge declines untrimmed Linux partials and complete candidates without qualified work', () => {
@@ -800,8 +824,22 @@ test('partial compilation restores by existing prefixes without claiming an exac
     assert.notEqual(saveKey({kind, key, setupOutcome: 'success', workOutcome: 'failure', runId: '123', runAttempt: '2'}), partial);
   }
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
-  assert.match(setup, /- name: Fetch the screen observer's pinned package graph\n +if: .*steps\.caches\.outputs\.build-hit != 'true'/,
-    'the separate screen graph still fetches on a partial build snapshot');
+  const restore = setup.split("- name: Fetch the screen observer's pinned package graph\n")[1];
+  assert.match(restore, /steps\.screen-cache\.outputs\.restored != 'true'/);
+  const script = restore.match(/^      run: \|\n((?: {8}.*\n)+)/m)[1].replace(/^ {8}/gm, '');
+  const cwd = mkdtempSync(join(tmpdir(), 'rui-screen-restore-'));
+  try {
+    mkdirSync(join(cwd, 'src'));
+    writeFileSync(join(cwd, 'src/fetch_screen_dependencies.sh'), 'echo fetched\n');
+    const runFetch = (cold, hit) => execFileSync('bash', ['-c', script], {
+      cwd, env: {...process.env, COLD: cold, BUILD_HIT: hit}, encoding: 'utf8',
+    }).trim();
+    assert.equal(runFetch('false', 'true'), 'fetched', 'an observer-only snapshot can lack source packages');
+    mkdirSync(join(cwd, 'screen-emulator/zig-pkg'), {recursive: true});
+    assert.equal(runFetch('false', 'true'), '');
+    assert.equal(runFetch('false', 'false'), 'fetched', 'a partial snapshot may carry older pinned sources');
+    assert.equal(runFetch('true', 'true'), 'fetched');
+  } finally { rmSync(cwd, {recursive: true, force: true}); }
 });
 
 test('prune retains newest partial per build or CPU prefix independently of complete snapshots', async () => {

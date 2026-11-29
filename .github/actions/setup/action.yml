@@ -88,6 +88,13 @@ runs:
         echo "$RUNNER_TEMP/rui-zig" >> "$GITHUB_PATH"
         echo "ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig" >> "$GITHUB_ENV"
         mkdir -p .zig-cache/tmp "$HOME/.cache/zig/tmp"
+    - uses: ./.github/actions/setup/screen-cache
+      id: screen-cache
+      if: ${{ runner.environment == 'github-hosted' && steps.fixtures.outputs.screen == 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && (inputs.cache-part || inputs.check-part) == 'compiled' }}
+      continue-on-error: true
+      with:
+        tools-identity: ${{ steps.caches.outputs.tools-identity }}
+        publish: ${{ inputs.publish-caches }}
     - name: Reuse restored compilation at new inodes
       if: ${{ inputs.cold != 'true' }}
       shell: bash
@@ -128,6 +135,13 @@ runs:
     # It keeps its own zig-pkg: Zig refuses ghostty's path dependencies from
     # a package directory outside it.
     - name: Fetch the screen observer's pinned package graph
-      if: ${{ steps.fixtures.outputs.screen == 'true' && inputs.compiled != 'true' && (inputs.cold == 'true' || steps.caches.outputs.build-hit != 'true') }}
+      if: ${{ steps.fixtures.outputs.screen == 'true' && inputs.compiled != 'true' && steps.screen-cache.outputs.restored != 'true' }}
       shell: bash
-      run: bash src/fetch_screen_dependencies.sh
+      env:
+        COLD: ${{ inputs.cold }}
+        BUILD_HIT: ${{ steps.caches.outputs.build-hit }}
+      run: |
+        # A general build cache saved with a prebuilt observer may lack its sources.
+        if [ "$COLD" = true ] || [ "$BUILD_HIT" != true ] || [ ! -d screen-emulator/zig-pkg ]; then
+          bash src/fetch_screen_dependencies.sh
+        fi

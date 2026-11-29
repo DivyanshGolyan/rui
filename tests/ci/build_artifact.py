@@ -65,6 +65,8 @@ def compile_command(targets, part="all", *, jobs=None, pr_mode=False):
         jobs = 8
     if jobs is not None:
         mode.append(f"-j{jobs}")
+    if observer := os.environ.get("RUI_CI_SCREEN_OBSERVER"):
+        mode.append(f"-Dci-screen-observer={observer}")
     return ["zig", "build", "ci-build", *mode, "-Dci-targets=" + ",".join(targets), "-Dci-part=" + part]
 
 
