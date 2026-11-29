@@ -15,6 +15,7 @@ the batch's first-parent commits by binary search, capped at BISECT_CAP_SECONDS.
 Replay output goes to files. The verdict never turns a promotion green.
 """
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import io
 import json
 import os
@@ -35,6 +36,7 @@ from qualification import matrix_targets
 
 BISECT_CAP_SECONDS = 90 * 60
 TOP_SUSPECTS = 5
+SNAPSHOT_WORKERS = 4
 UNATTRIBUTED = "unattributed"
 SNAPSHOT = ("src", "tests", "build", "build.zig", "build.zig.zon")
 TIER_LABELS = {select_tests.DIRECT: "tier a (own source)", select_tests.GRAPH: "tier b (import or rule)",
@@ -207,14 +209,25 @@ def attribute_paths(paths, root, names, read, contents):
             for path in paths}
 
 
+def attribute_or_unattributed(sha, attribute=snapshot_attribution):
+    try:
+        return attribute(sha)
+    except Exception as error:
+        return dict(sha=sha, subject="(subject unavailable)", paths={}, tokens={}, error=repr(error))
+
+
 def attributed(shas, attribute=snapshot_attribution):
-    entries = []
-    for sha in shas:
-        try:
-            entries.append(attribute(sha))
-        except Exception as error:
-            print(f"{SUSPECT_PREFIX}note: could not attribute {sha} ({error!r}); it is listed last as unattributed")
-            entries.append(dict(sha=sha, subject="(subject unavailable)", paths={}, tokens={}, error=repr(error)))
+    workers = min(len(shas), SNAPSHOT_WORKERS, os.cpu_count() or 1)
+    if attribute is snapshot_attribution and workers > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            entries = list(pool.map(attribute_or_unattributed, shas))
+    else:
+        entries = [attribute_or_unattributed(sha, attribute) for sha in shas]
+    # The position in first-parent order breaks ties in the report.
+    for entry in entries:
+        if "error" in entry:
+            print(f"{SUSPECT_PREFIX}note: could not attribute {entry['sha']} ({entry['error']}); "
+                  "it is listed last as unattributed")
     return entries
 
 
