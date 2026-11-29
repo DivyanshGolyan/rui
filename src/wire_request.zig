@@ -43,6 +43,7 @@ pub const Ingress = struct {
     part_sink: PartSink = undefined,
     part_started: u32 = 0,
     part_finished: u32 = 0,
+    parts_progress: ?protocol.PartsProgress = null,
     part_image: bool = false,
     part_format: ?@import("input_media.zig").Format = null,
     capture: ContentCapture = undefined,
@@ -168,7 +169,7 @@ pub const Ingress = struct {
         try self.metadata.append(self.allocator, byte);
     }
 
-    fn parse(self: *Ingress) !void {
+    fn parse(self: *Ingress, parts_progress: ?*?protocol.PartsProgress) !void {
         var source: protocol.MetadataSource = .{ .input = self.metadata.items };
         var parser = Parser{
             .source = &source,
@@ -176,6 +177,7 @@ pub const Ingress = struct {
             .captured = self.contents[0..self.content_count],
             .part_started = self.part_started,
             .part_finished = self.part_finished,
+            .parts_progress = parts_progress,
         };
         parser.parse(&self.request) catch |err| {
             self.part_image = parser.part_image;
@@ -201,7 +203,7 @@ pub const Ingress = struct {
 
     fn preview(self: *Ingress) !void {
         while (true) {
-            self.parse() catch |err| switch (err) {
+            self.parse(&self.parts_progress) catch |err| switch (err) {
                 error.NeedInput => return,
                 error.NeedContent, error.NeedSchema, error.NeedArray => {
                     std.debug.assert(self.content_count < self.contents.len);
@@ -237,7 +239,7 @@ pub const Ingress = struct {
 
     pub fn finish(self: *Ingress) !*Request {
         if (self.received != self.options.content_length) return error.UnexpectedEndOfBody;
-        self.parse() catch |err| switch (err) {
+        self.parse(null) catch |err| switch (err) {
             error.NeedInput, error.NeedContent, error.NeedSchema, error.NeedArray, error.NeedPartStart, error.NeedPartEnd => return error.UnexpectedEndOfBody,
             else => return err,
         };
@@ -1437,5 +1439,37 @@ test "SH-67 ordered wire input accepts the part limit and refuses the next part"
             _ = try ingress.finish();
             try std.testing.expectEqual(@as(u32, maximum), ingress.parts_loan.?.count);
         }
+    }
+}
+
+test "ordered part preview validates later parts before an out-of-order request header" {
+    const first = "{\"parts\":[{\"type\":\"text\",\"text\":\"first\"}";
+    const header = "],\"store\":\"s\",\"version\":\"" ++ protocol.wire_version ++ "\",\"session\":\"k7m2qx\",\"key\":\"k\",\"kind\":\"message\"}";
+    const endings = [_]struct { body: []const u8, failure: ?anyerror = null }{
+        .{ .body = ",{\"text\":\"second\",\"type\":\"text\"}" ++ header },
+        .{ .body = ",{\"type\":\"text\",\"mime\":\"image/png\",\"text\":\"second\"}" ++ header, .failure = error.InvalidMessage },
+        .{ .body = "{\"type\":\"text\",\"text\":\"second\"}" ++ header, .failure = error.InvalidJsonShape },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root);
+    var used: std.atomic.Value(u64) = .init(0);
+    var retained: ?named_scratch.Owner = null;
+    for (endings, 0..) |ending, request_number| {
+        var ingress: Ingress = undefined;
+        ingress.init(std.testing.allocator, .{ .io = std.testing.io, .content_length = first.len + ending.body.len, .scratch_path = root[0..root_len], .request_number = request_number, .retained_scratch = &retained, .scratch_budget = .{ .used = &used, .limit = 1024 * 1024 } });
+        try ingress.feed(first);
+        if (ending.failure) |failure| {
+            try std.testing.expectError(failure, ingress.feed(ending.body));
+            try std.testing.expect(ingress.parts_loan == null);
+        } else {
+            try ingress.feed(ending.body);
+            _ = try ingress.finish();
+            try std.testing.expectEqual(@as(u32, 2), ingress.parts_loan.?.count);
+        }
+        ingress.deinit();
+        try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+        try std.testing.expect(retained == null);
     }
 }
