@@ -1322,58 +1322,79 @@ test "SH-63 wire image decoding streams standard base64 into capture" {
     }
 }
 
+const ordered_message_header = "\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"k7m2qx\"";
+
 test "SH-64 ordered Message parts stream and reject invalid media" {
     const jpeg = @embedFile("testing/fixtures/input-baseline.jpg");
-    var encoded: [std.base64.standard.Encoder.calcSize(jpeg.len)]u8 = undefined;
-    _ = std.base64.standard.Encoder.encode(&encoded, jpeg);
+    var encoded_jpeg: [std.base64.standard.Encoder.calcSize(jpeg.len)]u8 = undefined;
+    _ = std.base64.standard.Encoder.encode(&encoded_jpeg, jpeg);
     const png = @embedFile("codecs/fixtures/image-input/pixel.png");
     var encoded_png: [std.base64.standard.Encoder.calcSize(png.len)]u8 = undefined;
     _ = std.base64.standard.Encoder.encode(&encoded_png, png);
-    for ([_]enum { valid, valid_png, wrong_mime, unsupported_mime, malformed_base64 }{ .valid, .valid_png, .wrong_mime, .unsupported_mime, .malformed_base64 }) |scenario| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const root_len = try tmp.dir.realPath(std.testing.io, &root);
+    const cases = [_]struct {
+        data: []const u8,
+        mime: []const u8,
+        image: []const u8 = "",
+        separator: []const u8 = ",",
+        tail: []const u8 = "",
+        failure: ?anyerror = null,
+    }{
+        .{ .data = &encoded_jpeg, .mime = "image/jpeg", .image = jpeg },
+        .{ .data = &encoded_png, .mime = "image/png", .image = png },
+        .{ .data = &encoded_jpeg, .mime = "image/png", .failure = error.ImageMimeMismatch },
+        .{ .data = &encoded_jpeg, .mime = "image/gif", .failure = error.UnsupportedImage },
+        .{ .data = "!!!!", .mime = "image/jpeg", .failure = error.InvalidBase64 },
+        .{ .data = &encoded_jpeg, .mime = "image/jpeg", .separator = "", .failure = error.InvalidJsonShape },
+        .{ .data = &encoded_jpeg, .mime = "image/jpeg", .tail = ",", .failure = error.InvalidJsonShape },
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(std.testing.io, &root);
+    for (cases) |case| for ([_]bool{ false, true }) |parts_first| for ([_]bool{ false, true }) |fragmented| {
+        const body = try std.fmt.allocPrint(std.testing.allocator, "{{{s}\"parts\":[{{\"text\":\"before\",\"type\":\"text\"}}{s}{{\"data\":\"{s}\",\"mime\":\"{s}\",\"type\":\"image\"}},{{\"type\":\"text\",\"text\":\"after\"}}{s}]{s}}}", .{
+            if (parts_first) "" else ordered_message_header ++ ",",
+            case.separator,
+            case.data,
+            case.mime,
+            case.tail,
+            if (parts_first) "," ++ ordered_message_header else "",
+        });
+        defer std.testing.allocator.free(body);
         var used: std.atomic.Value(u64) = .init(0);
         var retained: ?named_scratch.Owner = null;
-        const mime = switch (scenario) {
-            .valid_png, .wrong_mime => "image/png",
-            .unsupported_mime => "image/gif",
-            else => "image/jpeg",
-        };
-        const payload: []const u8 = if (scenario == .malformed_base64) "!!!!" else if (scenario == .valid_png) &encoded_png else &encoded;
-        const body = try std.fmt.allocPrint(std.testing.allocator, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"k7m2qx\",\"parts\":[{{\"text\":\"before\",\"type\":\"text\"}},{{\"data\":\"{s}\",\"mime\":\"{s}\",\"type\":\"image\"}},{{\"type\":\"text\",\"text\":\"after\"}}]}}", .{ payload, mime });
-        defer std.testing.allocator.free(body);
         var ingress: Ingress = undefined;
         ingress.init(std.testing.allocator, .{ .io = std.testing.io, .content_length = body.len, .scratch_path = root[0..root_len], .request_number = 12, .retained_scratch = &retained, .scratch_budget = .{ .used = &used, .limit = 100000 } });
-        defer ingress.deinit();
-        if (scenario != .valid and scenario != .valid_png) {
-            const expected: anyerror = switch (scenario) {
-                .wrong_mime => error.ImageMimeMismatch,
-                .unsupported_mime => error.UnsupportedImage,
-                .malformed_base64 => error.InvalidBase64,
-                .valid, .valid_png => unreachable,
-            };
-            try std.testing.expectError(expected, ingress.feed(body));
+        defer {
+            ingress.deinit();
+            std.testing.expectEqual(@as(u64, 0), used.load(.acquire)) catch unreachable;
+            std.testing.expect(retained == null) catch unreachable;
+        }
+        const delivered: anyerror!void = delivered: {
+            if (!fragmented) break :delivered ingress.feed(body);
+            for (body) |byte| ingress.feed(&.{byte}) catch |err| break :delivered err;
+            break :delivered {};
+        };
+        if (case.failure) |failure| {
+            try std.testing.expectError(failure, delivered);
             try std.testing.expect(ingress.parts_loan == null);
             continue;
         }
-        for (body) |byte| try ingress.feed(&.{byte});
+        try delivered;
         const request = try ingress.finish();
         try std.testing.expectEqual(protocol.FieldState.omitted, request.message.text.state);
         var cursor = ingress.parts_loan.?.cursor();
-        const image: []const u8 = if (scenario == .valid_png) png else jpeg;
-        for ([_][]const u8{ "before", image, "after" }, 0..) |expected, ordinal| {
+        for ([_][]const u8{ "before", case.image, "after" }, 0..) |expected, ordinal| {
             const part = (try cursor.next()).?;
             try std.testing.expect((part.kind == .image) == (ordinal == 1));
-            try std.testing.expectEqual(@as(u64, expected.len), part.range.length);
             const actual = try std.testing.allocator.alloc(u8, expected.len);
             defer std.testing.allocator.free(actual);
+            try std.testing.expectEqual(@as(u64, expected.len), part.range.length);
             try std.testing.expectEqual(expected.len, try part.range.file.readPositionalAll(std.testing.io, actual, part.range.offset));
             try std.testing.expectEqualSlices(u8, expected, actual);
         }
         try std.testing.expect((try cursor.next()) == null);
-    }
+    };
 }
 
 test "SH-66 part ingress failures release scratch without publishing a loan" {
@@ -1421,9 +1442,11 @@ test "SH-67 ordered wire input accepts the part limit and refuses the next part"
         var body: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer body.deinit();
         try body.writer.writeAll("{\"version\":\"" ++ protocol.wire_version ++ "\",\"kind\":\"message\",\"store\":\"s\",\"key\":\"k\",\"session\":\"k7m2qx\",\"parts\":[");
+        var last_part: usize = 0;
         for (0..count) |index| {
+            last_part = body.written().len;
             if (index != 0) try body.writer.writeByte(',');
-            try body.writer.writeAll("{\"type\":\"text\",\"text\":\"\"}");
+            try body.writer.print("{{\"type\":\"text\",\"text\":\"p{d}\"}}", .{index});
         }
         try body.writer.writeAll("]}");
         var used: std.atomic.Value(u64) = .init(0);
@@ -1431,45 +1454,26 @@ test "SH-67 ordered wire input accepts the part limit and refuses the next part"
         var ingress: Ingress = undefined;
         ingress.init(std.testing.allocator, .{ .io = std.testing.io, .content_length = body.written().len, .scratch_path = root[0..root_len], .request_number = 14, .retained_scratch = &retained, .scratch_budget = .{ .used = &used, .limit = 2 * 1024 * 1024 } });
         defer ingress.deinit();
+        try ingress.feed(body.written()[0..last_part]);
         if (count > maximum) {
-            try std.testing.expectError(error.TooManyInputParts, ingress.feed(body.written()));
+            try std.testing.expectError(error.TooManyInputParts, ingress.feed(body.written()[last_part..]));
             try std.testing.expect(ingress.parts_loan == null);
         } else {
-            try ingress.feed(body.written());
+            try ingress.feed(body.written()[last_part..]);
             _ = try ingress.finish();
             try std.testing.expectEqual(@as(u32, maximum), ingress.parts_loan.?.count);
+            var cursor = ingress.parts_loan.?.cursor();
+            var wanted: [16]u8 = undefined;
+            var bytes: [16]u8 = undefined;
+            for (0..maximum) |index| {
+                const expected = try std.fmt.bufPrint(&wanted, "p{d}", .{index});
+                const part = (try cursor.next()).?;
+                try std.testing.expect(part.kind == .text);
+                try std.testing.expectEqual(@as(u64, expected.len), part.range.length);
+                const read = try part.range.file.readPositionalAll(std.testing.io, bytes[0..expected.len], part.range.offset);
+                try std.testing.expectEqualStrings(expected, bytes[0..read]);
+            }
+            try std.testing.expect((try cursor.next()) == null);
         }
-    }
-}
-
-test "ordered part preview validates later parts before an out-of-order request header" {
-    const first = "{\"parts\":[{\"type\":\"text\",\"text\":\"first\"}";
-    const header = "],\"store\":\"s\",\"version\":\"" ++ protocol.wire_version ++ "\",\"session\":\"k7m2qx\",\"key\":\"k\",\"kind\":\"message\"}";
-    const endings = [_]struct { body: []const u8, failure: ?anyerror = null }{
-        .{ .body = ",{\"text\":\"second\",\"type\":\"text\"}" ++ header },
-        .{ .body = ",{\"type\":\"text\",\"mime\":\"image/png\",\"text\":\"second\"}" ++ header, .failure = error.InvalidMessage },
-        .{ .body = "{\"type\":\"text\",\"text\":\"second\"}" ++ header, .failure = error.InvalidJsonShape },
-    };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const root_len = try tmp.dir.realPath(std.testing.io, &root);
-    var used: std.atomic.Value(u64) = .init(0);
-    var retained: ?named_scratch.Owner = null;
-    for (endings, 0..) |ending, request_number| {
-        var ingress: Ingress = undefined;
-        ingress.init(std.testing.allocator, .{ .io = std.testing.io, .content_length = first.len + ending.body.len, .scratch_path = root[0..root_len], .request_number = request_number, .retained_scratch = &retained, .scratch_budget = .{ .used = &used, .limit = 1024 * 1024 } });
-        try ingress.feed(first);
-        if (ending.failure) |failure| {
-            try std.testing.expectError(failure, ingress.feed(ending.body));
-            try std.testing.expect(ingress.parts_loan == null);
-        } else {
-            try ingress.feed(ending.body);
-            _ = try ingress.finish();
-            try std.testing.expectEqual(@as(u32, 2), ingress.parts_loan.?.count);
-        }
-        ingress.deinit();
-        try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
-        try std.testing.expect(retained == null);
     }
 }
