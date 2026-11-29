@@ -370,11 +370,7 @@ def run(binary, arguments, timeout, mode, environ, output=None):
     return 0
 
 
-def main(argv=None):
-    # The selection belongs to this launcher. The fixture sanitizer drops it
-    # along with unrelated environment before we start the test binaries.
-    mysql_only = os.environ.get(MYSQL_ONLY)
-    host_process.enter()
+def main(argv=None, *, mysql_only=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
     parser.add_argument("binary")
@@ -385,9 +381,9 @@ def main(argv=None):
         parser.error("timeout must be finite and positive")
     if args.mode == "measure" and "mysql" not in os.environ.get(live_engines.REQUIRE, "").split(","):
         parser.error("measurement requires live MySQL in RUI_TEST_REQUIRE_ENGINES")
-    environ = dict(os.environ)
+    environ = os.environ
     if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
-        environ[MYSQL_ONLY] = mysql_only
+        environ = dict(environ, **{MYSQL_ONLY: mysql_only})
     try:
         return run(args.binary, arguments, args.timeout, args.mode, environ, args.output)
     except (OSError, ValueError) as error:
@@ -396,4 +392,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # Only this launcher needs the selection. Keep fixture sanitization at
+    # the process boundary and pass the selection directly to its owner.
+    mysql_only = os.environ.get(MYSQL_ONLY)
+    host_process.enter()
+    sys.exit(main(mysql_only=mysql_only))

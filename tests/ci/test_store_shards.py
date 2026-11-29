@@ -625,7 +625,7 @@ class CompilerShardTest(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("RUI_TEST_STORE_BINARY"), "set RUI_TEST_STORE_BINARY for the complete compiled Store inventory")
 class StoreInventoryTest(unittest.TestCase):
-    def test_exclusive_prelude_contains_histories_and_handler_comparison_for_k_1_through_8(self):
+    def test_exclusive_prelude_contains_server_globals_and_isolated_load_cases_for_k_1_through_8(self):
         binary = os.environ["RUI_TEST_STORE_BINARY"]
         with patch.dict(os.environ, RUI_UNIT_EXCLUSIVE="1"):
             exclusive = inventories.query(binary)
@@ -633,6 +633,7 @@ class StoreInventoryTest(unittest.TestCase):
             "store.tests.model_admission.test.model admission work excludes accepted compaction base history, in rounds",
             "store.tests.model_admission.test.model admission work excludes usage-covered accepted tool and instruction history, in rounds",
             "store.mysql_testing.test.store.mysql obligation reconciliation reads stay flat in completed Turn history",
+            "store.tests.session_list.test.SL-1: Session list rolls up eligible descendants beyond the page",
         }
         self.assertTrue(isolated.issubset(exclusive))
         self.assertEqual(len(exclusive), 7 + len(isolated))
