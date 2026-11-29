@@ -87,6 +87,27 @@ def shards(targets, platform="linux", limit=LINUX_SHARDS, *, mysql_suites=None, 
     return provision(rows)
 
 
+def pack_promotion_callers(matrix):
+    # Share one worker among the ordinary process groups. Keep every live
+    # engine, long unit/Store run, and dedicated measurement isolated.
+    packed, separate = [], []
+    for row in matrix["include"]:
+        callers = row["part"] == "callers" or len(row["targets"]) > 1
+        if callers and not (row["resource"] or row["live_mysql"] or row["live_postgres"]):
+            packed.append(row)
+        else:
+            separate.append(row)
+    if len(packed) < 2:
+        return matrix
+    separate.append(dict(
+        name="+".join(row["name"] for row in packed),
+        targets=sorted({target for row in packed for target in row["targets"]}),
+        part="all", resource=False, args=[], live_mysql=False, live_postgres=False, mysql_dialect=False,
+        groups=[{"name": row["name"], "targets": row["targets"], "part": row["part"]} for row in packed],
+    ))
+    return {"include": separate}
+
+
 def qualification(suite, platform):
     targets = []
     if suite in ("footprint", "resources", "all"):
