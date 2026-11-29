@@ -16,7 +16,7 @@ import sys
 import time
 import zipfile
 
-from conflict_alert import COMMIT, github
+from conflict_alert import COMMIT, github, local_merge_trees
 
 ATTEMPTS = 12
 PAUSE_SECONDS = 5
@@ -78,17 +78,14 @@ def local_merge(api, repo, number, main, head, pr, bundle):
     require_main(pr, repo)
     if not all(isinstance(sha, str) and COMMIT.fullmatch(sha) for sha in (main, head)) or not number.isdecimal():
         raise Stale("Invalid source identity for the local candidate")
-    history = ["--unshallow"] if git("rev-parse", "--is-shallow-repository") == "true" else []
-    git("fetch", "--no-tags", "--filter=blob:none", *history, "origin", main,
-        f"+refs/pull/{number}/head:{CANDIDATE_REF}/head")
-    if git("rev-parse", CANDIDATE_REF + "/head") != head:
+    candidate = local_merge_trees(main, {int(number): head}).get(int(number))
+    if candidate is None or candidate.state == "unavailable":
+        raise OSError("Git could not calculate the local merge tree")
+    if candidate.state == "moved":
         raise Stale("The fetched PR head moved before planning")
-    try:
-        tree = git("merge-tree", "--write-tree", "--no-messages", main, head)
-    except subprocess.CalledProcessError as failure:
-        if failure.returncode == 1:
-            raise Stale(f"PR #{number} conflicts with main {main[:12]}; merge main into it") from failure
-        raise
+    if candidate.state == "conflict":
+        raise Stale(f"PR #{number} conflicts with main {main[:12]}; merge main into it")
+    tree = candidate.tree
     instant = git("show", "-s", "--format=%ct", main)
     identity = {"GIT_AUTHOR_NAME": "Rui CI", "GIT_AUTHOR_EMAIL": "ci@rui.invalid",
                 "GIT_COMMITTER_NAME": "Rui CI", "GIT_COMMITTER_EMAIL": "ci@rui.invalid",
