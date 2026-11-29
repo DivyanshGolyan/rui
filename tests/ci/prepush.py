@@ -204,7 +204,9 @@ def unit_target(targets, cause, graph, registry=None):
     selected = set(targets)
     candidates = [root for root in registry if selected.intersection(root["owners"])]
     if cause.zig_binary:
-        candidates = [root for root in candidates if cause.zig_binary in
+        # Accept failure logs captured before Store received its own source root.
+        binary = "unit-store" if cause.zig_binary == "unit-store-tests" else cause.zig_binary
+        candidates = [root for root in candidates if binary in
                       (root["name"], root["name"] + "-" + Path(root["source"]).stem)]
     else:
         candidates = [root for root in candidates if not root.get("filtered_only")
