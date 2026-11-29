@@ -519,53 +519,72 @@ fn configureVaxis(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("vaxis", dependency.module("vaxis"));
 }
 
-const Translation = struct {
-    native_backend: bool,
-    target: std.Build.ResolvedTarget,
-
-    fn forHost(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch, target: std.Build.ResolvedTarget) Translation {
-        return .{ .native_backend = os == .linux and arch == .x86_64, .target = target };
-    }
+const TranslationHost = struct {
+    os: std.Target.Os.Tag,
+    arch: std.Target.Cpu.Arch,
 };
 
-test "the translator uses the build host backend and preserves the binding target" {
-    for ([_]std.Target.Query{
-        .{ .os_tag = .macos, .cpu_arch = .aarch64 },
-        .{ .os_tag = .linux, .cpu_arch = .aarch64, .abi = .gnu },
-    }) |query| {
-        const target: std.Build.ResolvedTarget = .{ .query = query, .result = try std.zig.system.resolveTargetQuery(std.testing.io, query) };
-        for ([_]struct { std.Target.Os.Tag, std.Target.Cpu.Arch, bool }{
-            .{ .linux, .x86_64, true },
-            .{ .linux, .aarch64, false },
-            .{ .macos, .aarch64, false },
-            .{ .macos, .x86_64, false },
-        }) |host| {
-            const translation = Translation.forHost(host[0], host[1], target);
-            try std.testing.expectEqual(host[2], translation.native_backend);
-            try std.testing.expect(target.query.eql(translation.target.query));
-            try std.testing.expectEqual(target.result.os.tag, translation.target.result.os.tag);
-            try std.testing.expectEqual(target.result.cpu.arch, translation.target.result.cpu.arch);
-            try std.testing.expectEqual(target.result.abi, translation.target.result.abi);
-        }
-    }
+fn addBindings(b: *std.Build, module: *std.Build.Module, name: []const u8, header: []const u8) Translator {
+    const host = @import("builtin");
+    return addBindingsForHost(b, module, name, header, .{ .os = host.os.tag, .arch = host.cpu.arch });
 }
 
-fn addBindings(b: *std.Build, module: *std.Build.Module, name: []const u8, header: []const u8) Translator {
+fn addBindingsForHost(b: *std.Build, module: *std.Build.Module, name: []const u8, header: []const u8, host: TranslationHost) Translator {
     // This executable runs on the build host, even for cross-compiled bindings.
-    const host = @import("builtin");
-    const translation = Translation.forHost(host.os.tag, host.cpu.arch, module.resolved_target.?);
-    const dependency = if (translation.native_backend)
+    const dependency = if (host.os == .linux and host.arch == .x86_64)
         b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast, .llvm = false })
     else
         b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast });
     const bindings: Translator = .init(dependency, .{
         .name = name,
         .c_source_file = b.addWriteFiles().add(b.fmt("{s}.h", .{name}), header),
-        .target = translation.target,
+        .target = module.resolved_target.?,
         .optimize = module.optimize.?,
     });
     module.addImport(name, bindings.mod);
     return bindings;
+}
+
+pub fn addTranslationContract(b: *std.Build) void {
+    const contract = b.step("test-build-translator", "Verify the build host and binding target of the C translator");
+    const artifacts = b.addWriteFiles();
+    const actual_host = @import("builtin");
+    const hosts = [_]struct { name: []const u8, host: ?TranslationHost, backend: []const u8 }{
+        .{ .name = "actual", .host = null, .backend = if (actual_host.os.tag == .linux and actual_host.cpu.arch == .x86_64) "native" else "default" },
+        .{ .name = "linux-x86", .host = .{ .os = .linux, .arch = .x86_64 }, .backend = "native" },
+        .{ .name = "linux-arm", .host = .{ .os = .linux, .arch = .aarch64 }, .backend = "default" },
+        .{ .name = "macos-arm", .host = .{ .os = .macos, .arch = .aarch64 }, .backend = "default" },
+        .{ .name = "macos-x86", .host = .{ .os = .macos, .arch = .x86_64 }, .backend = "default" },
+    };
+    for ([_]std.Target.Query{
+        .{ .os_tag = .macos, .cpu_arch = .aarch64 },
+        .{ .os_tag = .linux, .cpu_arch = .aarch64, .abi = .gnu },
+    }) |query| {
+        const target = b.resolveTargetQuery(query);
+        const triple = query.zigTriple(b.allocator) catch @panic("OOM");
+        const target_arg = b.fmt("--target={s}", .{triple});
+        for (hosts) |case| {
+            const name = b.fmt("translator-{s}-{s}", .{ case.name, triple });
+            const module = b.createModule(.{ .target = target, .optimize = .ReleaseSafe });
+            const bindings = if (case.host) |host|
+                addBindingsForHost(b, module, name, "typedef int sample;", host)
+            else
+                addBindings(b, module, name, "typedef int sample;");
+            const executable = bindings.run.argv.items[0].artifact.artifact;
+            const backend = if (executable.use_llvm) |llvm| (if (llvm) "llvm" else "native") else "default";
+            const binding_target = bindings.mod.resolved_target.?.query.zigTriple(b.allocator) catch @panic("OOM");
+            var command_target: []const u8 = "";
+            for (bindings.run.argv.items) |arg| {
+                if (arg == .bytes and std.mem.startsWith(u8, arg.bytes, "--target=")) command_target = arg.bytes;
+            }
+            const observed = b.fmt("{s}\n{s}\n{s}\n", .{ backend, binding_target, command_target });
+            const expected = b.fmt("{s}\n{s}\n{s}\n", .{ case.backend, triple, target_arg });
+            const report = artifacts.add(b.fmt("{s}.txt", .{name}), observed);
+            const check = b.addCheckFile(report, .{ .expected_exact = expected });
+            check.setName(name);
+            contract.dependOn(&check.step);
+        }
+    }
 }
 
 pub fn configurePosix(b: *std.Build, module: *std.Build.Module) void {

@@ -30,13 +30,7 @@ pub fn build(b: *std.Build) void {
     // CPU. The check above makes CI's target the native platform with the baseline CPU. Dependencies share
     // graph.host, so this must come before any b.dependency call.
     if (ci_mode) b.graph.host = target;
-    const translator_contract = b.addTest(.{
-        .name = "translator-contract",
-        .root_module = b.createModule(.{ .root_source_file = b.path("build/product.zig"), .target = b.graph.host }),
-    });
-    const run_translator_contract = ci.run(translator_contract);
-    run_translator_contract.has_side_effects = true;
-    b.step("test-build-translator", "Verify the build host and binding target of the C translator").dependOn(&run_translator_contract.step);
+    product.addTranslationContract(b);
     const ci_cpu = std.json.Stringify.valueAlloc(b.allocator, .{
         .policy = "baseline",
         .arch = @tagName(target.result.cpu.arch),
