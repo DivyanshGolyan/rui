@@ -133,7 +133,7 @@ pub fn addIntegrationRui(
 /// The pause-enabled fixture exercises named test cuts. Native Mac CI can
 /// compile it in Debug and still use the same optimized SQLite library.
 pub fn addPauseIntegrationRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, pinned_transport: ?PinnedTransport, pr_ci: bool, ci_mode: bool) *std.Build.Step.Compile {
-    const optimize: std.builtin.OptimizeMode = if (ci_mode and target.result.os.tag == .macos) .Debug else .ReleaseSafe;
+    const optimize = darwin.pauseIntegrationOptimize(ci_mode, target);
     return withPrBackend(addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true, .ReleaseSafe), pr_ci);
 }
 
