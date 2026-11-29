@@ -354,6 +354,8 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.candidate_ref }}
           fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '0' }}
+          # Migration policy compares the released and unreleased steps.
+          fetch-tags: true
           filter: blob:none
       - name: Bind allowance checks to the candidate's verified main parent
         if: ${{ github.event_name == 'pull_request' }}
