@@ -136,7 +136,8 @@ class FailureArtifactsTest(unittest.TestCase):
         for name, parts in (("check.yml", 3), ("previous-release-upgrade.yml", 1)):
             with self.subTest(workflow=name):
                 workflow = Path(".github/workflows", name).read_text()
-                self.assertEqual(len(re.findall(r"RUI_FAILURE_ARTIFACTS[:=]", workflow)), parts)
+                roots = re.findall(r'RUI_FAILURE_ARTIFACTS(?:: \$\{\{ runner\.temp \}\}|="\$RUNNER_TEMP)/rui-failure-artifacts', workflow)
+                self.assertEqual(len(roots), parts)
                 blocks = workflow.split("      - name: Retain bounded failed-fixture diagnostics\n")[1:]
                 self.assertEqual(len(blocks), parts)
                 for block in blocks:
