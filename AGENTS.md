@@ -76,32 +76,10 @@ This section owns only how Codex reports what it finds:
 - **Design before cases.** Report a departure from those sections (duplicated authority, policy mixed with I/O in a shell, public surface that exposes representation) ahead of any single edge case it causes.
 - **Domain tests.** For an edge case in a combination of states, report once the missing test over the owner's whole domain and name the cases it must include.
 
-## Rules from Promote reds
+## Checks that still need judgment
 
-Each rule here came from a mistake that reached `main` and first failed in Promote more than once.
-Fix a repeat at the enforcing owner, not here; drop a row once its mistake can no longer be written.
-
-| Rule | Enforced by |
-| --- | --- |
-| A MySQL migration step never searches `CHECK_CLAUSE` for a quoted needle. | `check_clause_lint` in [release_numbers.py](tests/ci/release_numbers.py), policy suite. |
-| A change to a migration step, migration input or Zig code with a MySQL leg proves it on live MySQL 8.4 before merge. | `touches_mysql_migration` and `mysql_leg_tests` set `pr_mysql_migration` ([gates](docs/verification/gates.md)). |
-| A migration step a release shipped is never edited; a step no release carries may be repaired in place without asking. | `locked_main_steps` and the release-tag check in [test_store_schema_version.py](tests/ci/test_store_schema_version.py). |
-| An old-format Store in a test is built forward from frozen formats, never rewound from today's. | `src/store/history.zig` is the only builder; the rewind helpers are deleted. |
-| A change to where a Host listens or how the restart census finds it runs the previous-release upgrade on the PR. | `UPGRADE_CHECK_PATHS` in [select_tests.py](tests/ci/select_tests.py) and its selection test. |
-| A CLI rename that changes help text keeps the upgrade check's `Dialect` reading this build as the newest release. | `Dialect.assert_newest` in [previous_release_upgrade.py](tests/integration/previous_release_upgrade.py); Promote only, so a judgment call on CLI PRs. |
-| A fake Host that serves a derived endpoint holds its interface directory's lock. | `host_process.claimed_endpoint` is the shared owner; nothing fails a hand-rolled bind, so a judgment call. |
-
-## Rules from agent corrections
-
-Each rule here is one the operator corrected an agent on more than once.
-Fix a repeat at the enforcing owner, not here; drop a row once its mistake can no longer be written.
-
-| Rule | Enforced by |
-| --- | --- |
-| A PR opens, and turns ready, only with a body admission accepts: Goal line, Summary sketch for `src/` changes, and for UI files either `No screen change: <reason>` or screens already captured (`open_pr.py open --frames DIR`). | `open_pr.py open` and `open_pr.py ready` call `pr_shape.ready_refusal`; `.claude/hooks/ready_pr_shape.py` asks it for MCP create and ready calls; `gh pr create` and `gh pr ready` typed by hand are not covered. |
-| A message or checklist says the work waits on the person only while a question is open. | `.claude/hooks/person_messages.py` refuses it unless the message asks (`?`, a card) or `request_decision` was called this turn. |
-| A decision card is in everyday words: no backticks, quoted symbols, identifiers or flags. | `.claude/hooks/person_messages.py` (`CODE_WORDS`); extend it each time a card draws "didn't understand". |
-| A PR merges only after its latest completed review is clean (Codex's, or while Codex is out the `pr-reviewer` agent's). | `.claude/hooks/review_before_merge.py` refuses the merge; it reads reviews through `tests/ci/merge_review.py`; [Review evidence](docs/agents/landing.md#review-evidence). |
+- After a CLI rename that changes help, verify [the previous-release upgrade check](tests/integration/previous_release_upgrade.py) still reads this build as the newest release. Promote checks this after merge.
+- A fake Host serving a derived endpoint holds its interface directory's lock through [`host_process.claimed_endpoint`](tests/integration/host_process.py).
 
 ## Status updates and reports
 
