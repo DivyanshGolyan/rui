@@ -143,7 +143,7 @@ In PR mode only, that fixture also strips debug data, matching shipped Linux arc
 Promotion, release and default local builds retain Zig's default backend.
 
 Each platform builds its target closure once with `ci-build -Dci-targets=...`.
-A ready PR's single `linux pr` job instead compiles its closure in place with `build_artifact.py compile` and transfers no artifact. It restores, read-only, the Linux `compiled` snapshot that main's `linux_build` producer publishes (setup's `cache-part`), keeping the package sources setup restored.
+A ready PR's single `linux pr` job instead compiles its closure in place with `build_artifact.py compile` and transfers no artifact. It restores a trusted main build snapshot read-only, choosing `compiled-unit` when it only needs unit roots and `compiled` when it also builds integrations. The Linux unit producers use stable fixture identities across main and PR compiles. The worker still validates inputs through Zig and executes every selected test freshly.
 Linux x86_64 producers use eight Zig async job slots so subprocess waits do not serialize independent compiles; this also applies to promotion's LLVM builds, while `-Dpr-ci` remains exclusive to pull requests.
 Changes to the shared artifact producer select the full Linux build gate and Debug admission, which promotion runs with native macOS; a PR runs `test-logic` through the changed producer ([Two tiers](#two-tiers)).
 On Linux, when the selection compiles the single-threaded unit test binary alongside other gates, one producer builds only that binary (`-Dci-part=unit`) and another builds the rest (`-Dci-part=rest`); build.zig refuses a split whose selection never reaches the unit compile. macOS never splits: one producer builds every part (`-Dci-part=all`).
