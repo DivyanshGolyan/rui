@@ -417,6 +417,9 @@ fn preferenceCases() !void {
             const effort = choice(effort_state, "high");
             const base: Request = .{ .creating = true, .parent = parent, .provider = provider, .model = model, .can_read_images = false, .tools = &tools, .loaded_tools = &tools, .permission_mode = &mode, .reasoning_effort = &effort, .compaction_trigger = &compact };
             const fallback = resolve(catalog.shipped, base);
+            var update_base = base;
+            update_base.creating = false;
+            const update_without = resolve(catalog.shipped, update_base);
             for (saved_modes) |saved_mode| for (saved_efforts) |saved_effort| {
                 var request = base;
                 request.preferences = .{ .permission_mode = saved_mode, .reasoning_effort = saved_effort };
@@ -439,8 +442,6 @@ fn preferenceCases() !void {
                 try std.testing.expectEqualStrings(expected_effort.value.slice(), actual.reasoning_effort.value.slice());
                 request.creating = false;
                 const update = resolve(catalog.shipped, request);
-                request.preferences = .{};
-                const update_without = resolve(catalog.shipped, request);
                 try std.testing.expectEqual(update_without.permission_mode.state, update.permission_mode.state);
                 try std.testing.expectEqualStrings(update_without.permission_mode.value.slice(), update.permission_mode.value.slice());
                 try std.testing.expectEqual(update_without.reasoning_effort.state, update.reasoning_effort.state);
