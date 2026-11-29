@@ -1097,7 +1097,7 @@ def revision_text(commit, path):
     return shown.stdout if shown.returncode == 0 else None
 
 
-MYSQL_LEG = re.compile(r"\bforEachEngine\(|@import\(\"(?:[./]*store/)?mysql_testing\.zig\"\)")
+MYSQL_LEG = re.compile(r"\bforEachEngine(?:With)?\(|@import\(\"(?:[./]*store/)?mysql_testing\.zig\"\)")
 
 
 MYSQL_ALWAYS = ("store.mysql_dialect_check.", "store.tests.session.")
