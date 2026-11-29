@@ -57,7 +57,7 @@ PACKAGES = {"std", "builtin", "vaxis", "terminal_width", "terminal_unicode", "h2
 UNIT_ROOTS = {
     "test-native": ("src/tests.zig", "src/unit_test_partition.zig", "src/signal_stack_probe.zig",
                     "tests/integration/answer_renderer_allocation.zig"),
-    "test-store": ("src/store.zig", "src/unit_test_partition.zig"),
+    "test-store": ("src/store_tests.zig", "src/unit_test_partition.zig"),
     "test-logic": (FUNCTIONAL_CORES, "tests/integration/answer_renderer_allocation.zig"),
     "test-h2": ("src/h2/h2.zig",),
     "test-pg": ("src/store/wire/pg.zig",),

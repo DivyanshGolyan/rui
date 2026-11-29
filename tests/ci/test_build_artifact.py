@@ -78,7 +78,7 @@ else:
     if flaky.exists():
         flaky.unlink()
         sys.exit(9)
-    root = 'unit-store-tests' if 'test-store' in sys.argv else 'unit-native-tests'
+    root = 'unit-store-store_tests' if 'test-store' in sys.argv else 'unit-native-tests'
     binary = Path('.zig-cache/o/ci-compiled') / root
     if not binary.exists():
         binary = Path('.zig-cache/o/ci-compiled/test-tests')
@@ -291,7 +291,7 @@ cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
         native = unit_root / 'unit-native-tests'
         native.write_bytes((build_artifact.roots()['binaries'] / 'test-tests').read_bytes())
         native.chmod(0o751)
-        for name in ('unit-store-tests',):
+        for name in ('unit-store-store_tests',):
             binary = unit_root / name
             binary.write_text('#!/bin/sh\necho store >> "$GATE_LOG"\nexit 0\n')
             binary.chmod(0o751)
@@ -312,7 +312,7 @@ cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
         build_artifact.restore(['202', '201'], ['test'])
         self.assertEqual(self.gates(), ['producer'])
         self.assertFalse((self.root / 'compiled').exists())
-        for name in ('unit-native-tests', 'unit-store-tests'):
+        for name in ('unit-native-tests', 'unit-store-store_tests'):
             restored = build_artifact.roots()['binaries'] / name
             original = self.root / 'unit-bin' / name
             self.assertEqual(restored.read_bytes(), original.read_bytes())
@@ -321,7 +321,7 @@ cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
         self.assertTrue((build_artifact.roots()['binaries'] / 'test-logic_tests').exists())
 
     def test_split_target_runs_its_restored_root(self):
-        for target, root in (('test-native', 'unit-native-tests'), ('test-store', 'unit-store-tests')):
+        for target, root in (('test-native', 'unit-native-tests'), ('test-store', 'unit-store-store_tests')):
             with self.subTest(target=target):
                 self.inputs['targets'] = [target, 'test-logic']
                 self.split_downloads()
@@ -330,7 +330,7 @@ cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
                 self.assertEqual(self.gates(targets=json.dumps([target])),
                                  ['producer' if target == 'test-native' else 'store'])
                 shutil.rmtree(self.root / 'unit-bin')
-                for name in ('unit-native-tests', 'unit-store-tests'):
+                for name in ('unit-native-tests', 'unit-store-store_tests'):
                     (build_artifact.roots()['binaries'] / name).unlink()
 
     def test_split_rejects_tampered_or_missing_additional_unit_roots(self):
@@ -340,8 +340,8 @@ cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
             original_receipt = json.loads(unit.read('compiled.json'))
             original_archive = unit.read('compiled.tar.gz')
         self.assertEqual(set(original_receipt['executables']), {
-            'binaries/unit-native-tests', 'binaries/unit-store-tests'})
-        for name in ('unit-store-tests',):
+            'binaries/unit-native-tests', 'binaries/unit-store-store_tests'})
+        for name in ('unit-store-store_tests',):
             for damage in ('tampered', 'missing'):
                 with self.subTest(root=name, damage=damage):
                     archive = io.BytesIO()
@@ -368,7 +368,7 @@ cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
                     summary = (self.root / 'summary').read_text()
                     self.assertIn('was rejected', summary)
                     self.assertNotIn('Using verified producer artifact', summary)
-                    for extra in ('unit-native-tests', 'unit-store-tests'):
+                    for extra in ('unit-native-tests', 'unit-store-store_tests'):
                         self.assertFalse((build_artifact.roots()['binaries'] / extra).exists())
 
     def test_split_restore_uses_the_same_cli_and_executes_the_producer(self):

@@ -161,6 +161,10 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.match(producer, /^ +check-part: compiled$/m);
   assert.match(producer, /^ +publish-caches: \$\{\{ github\.ref == 'refs\/heads\/main' && /m);
   assert.equal(prPart, prCacheChoice);
+  const policyOnly = "${{ needs.plan.outputs.linux_compile_targets == '[]' }}";
+  for (const input of ['cold', 'compiled']) {
+    assert.equal(prSetup.match(new RegExp(`^ +${input}: (.*)$`, 'm'))[1], policyOnly);
+  }
   assert.match(setupOf(job('linux_build_unit')), /^ +check-part: compiled-unit$/m);
   const v2 = `rui-build-v2-Linux-X64-0.17.1-${'a'.repeat(64)}-`;
   const v4 = v2.replace('v2', 'v4');

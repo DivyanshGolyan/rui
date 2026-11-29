@@ -184,12 +184,12 @@ pub fn openBuilt(storage: *Store, io: std.Io, name: []const u8, selector: []cons
 fn empty(name: []const u8) !void {
     var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer text.deinit();
-    try text.writer.print("USE {s};SET foreign_key_checks=0;", .{name});
+    try text.writer.print("USE {s};SET foreign_key_checks=0;START TRANSACTION;", .{name});
     for (comptime schema.objects(.mysql)) |object| {
         if (object.kind == .table) try text.writer.print("DELETE FROM {s};", .{object.name});
     }
-    try text.writer.print("DELETE FROM {s}_oracle.touched_oracle;SET foreign_key_checks=1", .{name});
-    errdefer run("SET foreign_key_checks=1") catch @panic("foreign keys stayed off");
+    try text.writer.print("DELETE FROM {s}_oracle.touched_oracle;COMMIT;SET foreign_key_checks=1", .{name});
+    errdefer run("ROLLBACK;SET foreign_key_checks=1") catch @panic("could not restore the MySQL fixture session");
     try run(text.written());
 }
 
