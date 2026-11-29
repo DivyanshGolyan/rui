@@ -220,7 +220,8 @@ def unit_target(targets, cause, graph, registry=None):
 
 PR_JOB = "linux pr"
 PR_COMPILE_STEP = "Compile only the binaries the selected targets need"
-PR_RUN_STEP = "Run selected targets on SQLite, stopping at the first failure"
+PR_RUN_STEP = "Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)"
+PR_RUN_STEPS = {PR_RUN_STEP, "Run selected targets on SQLite, stopping at the first failure"}
 
 
 def red_command(job, cause, available, *, compile_targets=(), graph=None):
@@ -238,7 +239,7 @@ def red_command(job, cause, available, *, compile_targets=(), graph=None):
         failed = {step["name"] for step in job.get("steps", ()) if step.get("conclusion") in ("failure", "cancelled")}
         if PR_COMPILE_STEP in failed:
             name = "linux_build"
-        elif PR_RUN_STEP not in failed:
+        elif not PR_RUN_STEPS & failed:
             compile_targets = ()
     if name == "linux_build":
         if not compile_targets or not set(compile_targets) <= available:
