@@ -471,7 +471,7 @@ pub fn build(b: *std.Build) void {
     format.addDirectoryArg(b.path("build"));
     format.addDirectoryArg(b.path("src"));
     format.addDirectoryArg(b.path("tests/ci/deep_modules"));
-    const release_small = product.addRui(b, target, .ReleaseSmall, "rui-release-small-check", pinned_transport);
+    const release_small = product.addRuiBuildCheck(b, target, .ReleaseSmall, "rui-release-small-check", pinned_transport);
     const fast_integrations = screen_module.screenCommand(b, screen, &.{"env"});
     fast_integrations.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
     fast_integrations.addPrefixedFileArg("RUI_TEST_PAUSE_BINARY=", ci.path(pause_rui));
