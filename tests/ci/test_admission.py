@@ -1408,6 +1408,19 @@ class ReleaseFlowTest(unittest.TestCase):
                 if '--output' in command:
                     self.assertIn('--output "$STEP_OUTPUT"', command)
 
+    def test_promotion_startup_runs_in_the_required_upgrade_tier(self):
+        tier = (ROOT / '.github/workflows/qualification-tier.yml').read_text()
+        upgrade = UPGRADE.read_text()
+        self.assertIn("upgrade-owns-startup: true", job(tier, "selected"))
+        self.assertIn("uses: ./.github/workflows/previous-release-upgrade.yml", job(tier, "upgrade"))
+        self.assertIn("upgrade", job_needs(job(tier, "qualified")))
+        checks = CHECK.read_text()
+        for worker in ("linux_suites", "macos_suites"):
+            self.assertIn("inputs.promotion && inputs.upgrade-owns-startup", job(checks, worker))
+        self.assertIn("uses: ./.github/actions/darwin-tmpdir", upgrade)
+        startup = next(line for line in upgrade.splitlines() if "'startup=" in line)
+        self.assertIn('env ${RUI_STARTUP_TMPDIR:+"TMPDIR=$RUI_STARTUP_TMPDIR"}', startup)
+
     def test_standalone_upgrade_uses_the_verified_screen_observer_when_available(self):
         setup = (ROOT / '.github/actions/setup/action.yml').read_text()
         upgrade = UPGRADE.read_text()
