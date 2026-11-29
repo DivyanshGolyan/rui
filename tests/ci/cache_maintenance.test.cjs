@@ -825,21 +825,24 @@ test('partial compilation restores by existing prefixes without claiming an exac
   }
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
   const restore = setup.split("- name: Fetch the screen observer's pinned package graph\n")[1];
-  assert.match(restore, /steps\.screen-cache\.outputs\.restored != 'true'/);
+  assert.match(restore, /if: \$\{\{ inputs\.compiled != 'true' \}\}/);
   const script = restore.match(/^      run: \|\n((?: {8}.*\n)+)/m)[1].replace(/^ {8}/gm, '');
   const cwd = mkdtempSync(join(tmpdir(), 'rui-screen-restore-'));
   try {
     mkdirSync(join(cwd, 'src'));
     writeFileSync(join(cwd, 'src/fetch_screen_dependencies.sh'), 'echo fetched\n');
-    const runFetch = (cold, hit) => execFileSync('bash', ['-c', script], {
-      cwd, env: {...process.env, COLD: cold, BUILD_HIT: hit}, encoding: 'utf8',
-    }).trim();
-    assert.equal(runFetch('false', 'true'), 'fetched', 'an observer-only snapshot can lack source packages');
-    mkdirSync(join(cwd, 'screen-emulator/zig-pkg'), {recursive: true});
-    assert.equal(runFetch('false', 'true'), '');
-    assert.equal(runFetch('false', 'false'), 'fetched', 'a partial snapshot may carry older pinned sources');
-    assert.equal(runFetch('true', 'true'), 'fetched');
+    for (const profile of ['true', 'false']) {
+      for (const screen of ['true', 'false']) {
+        for (const restored of ['true', 'false', '']) {
+          const output = execFileSync('bash', ['-c', script], {cwd, encoding: 'utf8', env: {...process.env,
+            PROFILE_SOURCES: profile, SCREEN_NEEDED: screen, OBSERVER_RESTORED: restored}}).trim();
+          assert.equal(output, profile === 'true' || (screen === 'true' && restored !== 'true') ? 'fetched' : '');
+        }
+      }
+    }
   } finally { rmSync(cwd, {recursive: true, force: true}); }
+  const check = readFileSync(`${__dirname}/../../.github/workflows/check.yml`, 'utf8');
+  assert.match(check, /screen-sources: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.cache_profile \}\}/);
 });
 
 test('prune retains newest partial per build or CPU prefix independently of complete snapshots', async () => {

@@ -840,6 +840,13 @@ pub const MetadataSource = struct {
     }
 };
 
+/// Location and count of finished input parts in append-only wire metadata.
+pub const PartsProgress = struct {
+    start: usize,
+    end: usize,
+    count: u32,
+};
+
 fn ParserOf(comptime Custody: type) type {
     const ContentField = Requests(Custody).ContentField;
     const Configuration = Requests(Custody).Configuration;
@@ -855,6 +862,7 @@ fn ParserOf(comptime Custody: type) type {
         part_ordinal: u32 = 0,
         part_started: u32 = 0,
         part_finished: u32 = 0,
+        parts_progress: ?*?PartsProgress = null,
         part_image: bool = false,
         part_format: ?@import("input_media.zig").Format = null,
         captured: []const ContentField = &.{},
@@ -1071,12 +1079,22 @@ fn ParserOf(comptime Custody: type) type {
         fn scanParts(self: *Parser) !void {
             const Field = enum { type, mime, text, data };
             try self.expectByte('[');
-            var count: u32 = 0;
-            if (!try self.consumeIf(']')) while (true) {
+            const start = self.source.start;
+            std.debug.assert(self.part_ordinal == 0);
+            if (self.parts_progress) |progress| if (progress.*) |saved| {
+                std.debug.assert(saved.start == start and saved.end <= self.source.input.len and saved.count <= self.part_finished);
+                self.source.start = saved.end;
+                self.part_ordinal = saved.count;
+            };
+            if (try self.consumeIf(']')) {
+                if (self.part_ordinal == 0) return error.InvalidMessage;
+                return;
+            }
+            if (self.part_ordinal != 0) try self.expectByte(',');
+            while (true) {
                 if (self.part_ordinal >= @import("input_parts.zig").max_parts) return error.TooManyInputParts;
                 const ordinal = self.part_ordinal;
                 self.part_ordinal += 1;
-                count += 1;
                 try self.expectByte('{');
                 var members: Members = .{};
                 var seen: std.enums.EnumSet(Field) = .empty;
@@ -1102,10 +1120,10 @@ fn ParserOf(comptime Custody: type) type {
                     self.part_format = if (mime.eql("image/png")) .png else if (mime.eql("image/jpeg")) .jpeg else return error.UnsupportedImage;
                 } else return error.InvalidMessage;
                 if (ordinal >= self.part_finished) return error.NeedPartEnd;
+                if (self.parts_progress) |progress| progress.* = .{ .start = start, .end = self.source.start, .count = self.part_ordinal };
                 if (try self.consumeIf(']')) break;
                 try self.expectByte(',');
-            };
-            if (count == 0) return error.InvalidMessage;
+            }
         }
 
         fn scanConfiguration(self: *Parser) !void {

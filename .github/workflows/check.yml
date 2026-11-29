@@ -216,7 +216,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 0
+          # A PR plans from the verified merge and its first parent. Runs with
+          # a user-supplied base can compare any earlier revision.
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
           filter: blob:none
       - name: Pause PR CI while main is red
         id: main_red
@@ -237,7 +239,7 @@ jobs:
         run: |
           set -euo pipefail
           MERGE=$(python3 -B tests/ci/fresh_candidate.py)
-          git fetch --no-tags --filter=blob:none origin "$MERGE"
+          git fetch --no-tags --filter=blob:none --depth=2 origin "$MERGE"
           git checkout --detach "$MERGE"
           echo "ref=$MERGE" >> "$GITHUB_OUTPUT"
       - name: Select existing targets
@@ -300,7 +302,12 @@ jobs:
         run: |
           set -euo pipefail
           changed=$(git diff --name-only HEAD^1 HEAD -- openapi.json src/wire_version.zig)
-          if [ -n "$changed" ]; then bash tests/ci/require_wire.sh; fi
+          if [ -n "$changed" ]; then
+            # Wire compares the current main ancestry and the published tags.
+            git fetch --unshallow --filter=blob:none --no-tags origin \
+              '+refs/heads/main:refs/remotes/origin/main' '+refs/tags/v0.*:refs/tags/v0.*'
+            bash tests/ci/require_wire.sh
+          fi
   policy:
     needs: plan
     # A ready PR runs policy inside its single job.
@@ -488,6 +495,7 @@ jobs:
         with:
           targets: ${{ needs.plan.outputs.linux_compile_targets }}
           check-part: compiled
+          screen-sources: ${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
           # Diagnostic PR-profile builds must never enter main's LLVM snapshot.
           publish-caches: ${{ github.ref == 'refs/heads/main' && !(github.event_name == 'workflow_dispatch' && inputs.cache_profile) }}
       - name: Record restored Linux cache contents
