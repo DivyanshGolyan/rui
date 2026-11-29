@@ -4,7 +4,7 @@ from itertools import product
 import unittest
 from unittest.mock import patch
 
-from ci_plan import plan
+from ci_plan import FUSED_PR_TARGETS, plan
 from docs_only import ChangeKind
 from qualification import pack_promotion_callers, shards, split_build
 
@@ -25,6 +25,21 @@ def selection(documentation=False):
 
 
 class PlanTest(unittest.TestCase):
+    def test_only_the_measured_ready_pr_scope_uses_one_build_graph(self):
+        for event, draft, additions, unit, mysql, expected in (
+            ('pull_request', False, [], False, False, True),
+            ('pull_request', False, ['test-store'], False, False, False),
+            ('pull_request', False, [], True, False, False),
+            ('pull_request', False, [], False, True, False),
+            ('pull_request', True, [], False, False, False),
+            ('workflow_dispatch', False, [], False, False, False),
+        ):
+            with self.subTest(event=event, draft=draft, additions=additions, unit=unit, mysql=mysql):
+                chosen = selection()
+                chosen.update(fast_targets=FUSED_PR_TARGETS + additions, unit_compile_required=unit, mysql_migration=mysql)
+                outcome = plan(chosen, event_name=event, draft=draft, promotion=False, change_kind=ChangeKind.NORMAL)
+                self.assertEqual(outcome.outputs['pr_fused'], expected)
+
     def test_only_a_pull_request_may_skip_policy_self_checks(self):
         for event_name, draft, promotion, skips in (('pull_request', False, False, ['test_unchanged']),
                                                     ('pull_request', True, False, ['test_unchanged']),
@@ -127,7 +142,7 @@ class PlanTest(unittest.TestCase):
                     macos_matrix=shards(mac, 'macos', mysql_suites=original['mysql_suites'],
                                         split_native_full=promotion),
                     linux_split=not pr_job and split_build(linux),
-                    pr_job=pr_job, pr_setup_targets=sorted(linux) if pr_job else [],
+                    pr_job=pr_job, pr_fused=False, pr_setup_targets=sorted(linux) if pr_job else [],
                     pr_unit_cache=pr_job and bool(linux) and set(linux) <= {'test', 'test-native', 'test-store'},
                     native=bool(mac),
                     retry=False,
@@ -407,20 +422,21 @@ class PrLinuxMySqlWorkflowTest(unittest.TestCase):
         start = by_name['Start MySQL 8.4 for the live migration check']
         wait = by_name['Wait for MySQL 8.4']
         verify = by_name['Require that the live MySQL migration check ran']
-        run = [name for name in by_name if name.startswith('Run selected targets')]
-        self.assertEqual(run, ['Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)'])
+        run = 'Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)'
+        fused = by_name['Run selected targets and compile their prerequisites in one Zig graph']
+        self.assertIn("if: ${{ needs.plan.outputs.pr_fused == 'true' }}", fused)
         self.assertNotIn('on SQLite,', job)
         self.assertIn(guard, start)
         self.assertIn(guard, wait)
         self.assertIn("if: ${{ !cancelled() && steps.selected.outcome != 'skipped' && needs.plan.outputs.pr_mysql_migration == 'true' }}", verify)
-        self.assertIn('id: selected', by_name[run[0]])
+        self.assertIn('id: selected', by_name[run])
         self.assertIn('tests/integration/mysql_server.py', start)
         self.assertIn('tests/ci/live_engine_step.py export mysql', start)
         order = [name for name in by_name]
         self.assertLess(order.index('Start MySQL 8.4 for the live migration check'),
                         order.index('Compile only the binaries the selected targets need'))
-        self.assertLess(order.index('Wait for MySQL 8.4'), order.index(run[0]))
-        self.assertLess(order.index(run[0]), order.index('Require that the live MySQL migration check ran'))
+        self.assertLess(order.index('Wait for MySQL 8.4'), order.index(run))
+        self.assertLess(order.index(run), order.index('Require that the live MySQL migration check ran'))
         self.assertEqual(job.count('needs.plan.outputs.pr_mysql_migration'), 3)
 
 

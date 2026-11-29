@@ -364,12 +364,14 @@ class AdmissionTest(unittest.TestCase):
         gate_if = re.search(r'(?m)^        if: \$\{\{ (.*) \}\}$',
                             workflow.split(f'      - name: {gate}\n', 1)[1].split('\n      - ', 1)[0])[1]
 
-        def gate_runs(policy, compiled):
+        def gate_runs(policy, compiled, fused=False):
             expression = gate_if.replace('success()', repr(compiled)).replace('&&', ' and ')
             expression = expression.replace('steps.compile.outputs.policy', repr(policy))
+            expression = expression.replace('needs.plan.outputs.pr_fused', repr(str(fused).lower()))
             return eval(expression, {})
 
         self.assertTrue(gate_runs('', True))
+        self.assertFalse(gate_runs('', True, fused=True))
 
         plan = {'linux_compile_targets': '["test-logic"]', 'policy_skips': '["test_unchanged"]'}
         step_env = re.search(r'(?ms)^      - name: Compile only the binaries the selected targets need\n.*?^        run:',
@@ -504,6 +506,16 @@ class AdmissionTest(unittest.TestCase):
             self.assertIn('${{ needs.' + name + '.result }}', text)
         self.assertNotIn('needs.linux.result', text)
         self.assertIn('${{ github.event.pull_request.draft }}', text)
+
+    def test_both_linux_pr_acceptance_paths_apply_the_quarantine_plan(self):
+        worker = job(CHECK.read_text(), 'pr_linux')
+        for name in (
+            'Run selected targets and compile their prerequisites in one Zig graph',
+            'Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)',
+        ):
+            self.assertIn('--quarantine "$QUARANTINE"', step_script(worker, name))
+            section = worker.split('- name: ' + name, 1)[1].split('      - name:', 1)[0]
+            self.assertIn('QUARANTINE: ${{ needs.plan.outputs.quarantine }}', section)
 
     def test_native_aggregate_requires_real_producers_and_every_suite(self):
         script = step_script(job(CHECK.read_text(), 'macos'), 'Require every selected Apple Silicon part')

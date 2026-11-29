@@ -11,6 +11,7 @@ from select_tests import PROMOTION_CORE_TARGETS, PROMOTION_EXTRA_TARGETS, live_m
 
 # The unit producer installs only the native and Store partitions.
 MAIN_UNIT_CACHE_TARGETS = frozenset({"test", "test-native", "test-store"})
+FUSED_PR_TARGETS = ["human-cli-integration", "model-picker-integration", "overview-integration", "test-logic", "test-native"]
 
 
 @dataclass(frozen=True)
@@ -106,11 +107,14 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         if not {'test', 'check', 'check-full'} & set(compile_targets):
             compile_targets = sorted(set(compile_targets) | {'test'})
     p['linux_compile_targets'] = compile_targets
+    pr_fused = (ready_pr and pr_job and p['targets'] == FUSED_PR_TARGETS and compile_targets == p['targets']
+                and not p.get('mysql_migration', False))
     linux_matrix = shards([] if pr_job else p['targets'], mysql_suites=p['mysql_suites'])
     if promotion:
         linux_matrix = pack_promotion_callers(linux_matrix)
     outputs = dict(
         pr_job=pr_job,
+        pr_fused=pr_fused,
         pr_mysql_migration=pr_job and bool(p.get('mysql_migration', False)),
         pr_mysql_tests=' '.join(p.get('mysql_tests', [])) if pr_job and p.get('mysql_migration', False) else '',
         pr_setup_targets=sorted(set(p['targets']) | set(compile_targets)) if pr_job else [],
