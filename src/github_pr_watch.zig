@@ -808,69 +808,69 @@ test "only a previously pending Check Run ID counts as a new failure" {
     try expectEnd(.changed, null, try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure) }));
 }
 
-test "a head change does not carry pending Check Run IDs onto the new head" {
-    const historical = checkRun(1, .failure);
-    var state: Watch = .{ .pacing = .{}, .seed = 0 };
-    try std.testing.expect((try observeChecks(&state, @splat(0xab), .open, .complete, &.{ historical, checkRun(2, .pending) })) == .wait_ms);
-    const ended = try observeChecks(&state, @splat(0xcd), .open, .complete, &.{ historical, checkRun(2, .failure) });
-    try expectEnd(.changed, null, ended);
-    try std.testing.expectEqual(Changes{ .head = true }, ended.end.latest.?.changed);
-}
-
-test "pending run failure requires matching sources and complete checks" {
+test "a failed Check Run wakes only after the same ID was pending on the current head" {
     const Cases = struct {
-        prior: CheckSource = .check_run,
-        current: CheckSource = .check_run,
-        state: CheckState = .failure,
-        checks: Coverage = .complete,
+        prior_source: CheckSource = .check_run,
+        current_source: CheckSource = .check_run,
+        prior_state: CheckState = .pending,
+        current_state: CheckState = .failure,
+        prior_checks: Coverage = .complete,
+        current_checks: Coverage = .complete,
         reviews: Coverage = .complete,
-        wakes: bool = false,
+        same_head: bool = true,
+        prior_failure: bool = true,
+        at_capacity: bool = false,
+        changed: ?Changes = null,
     };
     const head: Digest = @splat(0xab);
-    const history = checkRun(1, .failure);
+    var history = checkRun(max_check_runs + 1, .failure);
+    history.source = .commit_status;
     for ([_]Cases{
-        .{ .prior = .commit_status },
-        .{ .current = .commit_status },
-        .{ .state = .pending },
-        .{ .state = .success },
-        .{ .state = .neutral },
-        .{ .state = .skipped },
-        .{ .checks = .partial },
-        .{ .reviews = .partial, .wakes = true },
-        .{ .wakes = true },
+        .{ .prior_source = .commit_status },
+        .{ .current_source = .commit_status },
+        .{ .prior_state = .failure },
+        .{ .prior_state = .success },
+        .{ .prior_state = .neutral },
+        .{ .prior_state = .skipped },
+        .{ .current_state = .pending },
+        .{ .current_state = .success },
+        .{ .current_state = .neutral },
+        .{ .current_state = .skipped },
+        .{ .prior_checks = .partial },
+        .{ .current_checks = .partial },
+        .{ .reviews = .partial, .changed = .{ .checks = true } },
+        .{ .same_head = false, .changed = .{ .head = true } },
+        .{ .prior_failure = false, .changed = .{ .checks = true } },
+        .{ .at_capacity = true, .changed = .{ .checks = true } },
+        .{ .changed = .{ .checks = true } },
     }) |scenario| {
         var state: Watch = .{ .pacing = .{}, .seed = 0 };
-        var pending = checkRun(2, .pending);
-        pending.source = scenario.prior;
-        try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ history, pending })) == .wait_ms);
-        var current = checkRun(2, scenario.state);
-        current.source = scenario.current;
+        const run_count: usize = if (scenario.at_capacity) max_check_runs else 1;
+        const run_id = run_count;
+        var prior: [max_check_runs + 1]Check = undefined;
+        prior[0] = history;
+        for (prior[1..run_count], 1..) |*check, index| check.* = checkRun(index, .pending);
+        prior[run_count] = checkRun(run_id, scenario.prior_state);
+        prior[run_count].source = scenario.prior_source;
+        const first: usize = if (scenario.prior_failure) 0 else 1;
+        try std.testing.expect((try observeChecks(&state, head, .open, scenario.prior_checks, prior[first .. run_count + 1])) == .wait_ms);
+
+        var current = [_]Check{ history, checkRun(run_id, scenario.current_state) };
+        current[1].source = scenario.current_source;
         var event = seen(testSnapshot(.open, .pending, .none), .complete);
-        event.observed.observation.checks = &.{ history, current };
-        event.observed.observation.checks_coverage = scenario.checks;
+        const current_head: Digest = if (scenario.same_head) head else @splat(0xcd);
+        event.observed.observation.head_before = current_head;
+        event.observed.observation.head_after = current_head;
+        event.observed.observation.checks = current[first..];
+        event.observed.observation.checks_coverage = scenario.current_checks;
         event.observed.observation.reviews_coverage = scenario.reviews;
         const decision = state.step(event);
-        if (scenario.wakes) {
+        if (scenario.changed) |changed| {
             try expectEnd(.changed, null, decision);
-            try std.testing.expectEqual(Changes{ .checks = true }, decision.end.latest.?.changed);
+            try std.testing.expectEqual(changed, decision.end.latest.?.changed);
             try std.testing.expectEqual(scenario.reviews, decision.end.latest.?.coverage);
         } else {
             try std.testing.expect(decision == .wait_ms);
         }
     }
-}
-
-test "the Watch can retain every pending ID allowed by the fetch bound" {
-    const head: Digest = @splat(0xab);
-    var history = checkRun(max_check_runs + 1, .failure);
-    history.source = .commit_status;
-    var checks: [max_check_runs + 1]Check = undefined;
-    checks[0] = history;
-    for (checks[1..], 1..) |*check, index| check.* = checkRun(index, .pending);
-    var state: Watch = .{ .pacing = .{}, .seed = 0 };
-    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &checks)) == .wait_ms);
-    const last_failed = checkRun(max_check_runs, .failure);
-    const ended = try observeChecks(&state, head, .open, .complete, &.{ history, last_failed });
-    try expectEnd(.changed, null, ended);
-    try std.testing.expectEqual(Changes{ .checks = true }, ended.end.latest.?.changed);
 }
