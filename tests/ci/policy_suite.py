@@ -70,6 +70,7 @@ def units(tests: unittest.TestSuite) -> list[list[unittest.TestCase]]:
             modules[module] = (hasattr(module, "setUpModule") or hasattr(module, "tearDownModule")
                                or "addModuleCleanup" in source)
 
+    class_fixtures = {}
     groups = {}
     for test in tests:
         kind = type(test)
@@ -77,16 +78,18 @@ def units(tests: unittest.TestSuite) -> list[list[unittest.TestCase]]:
         if modules.get(module, False):
             key = ("module", kind.__module__)
         else:
-            shared = (kind.setUpClass.__func__ is not unittest.TestCase.setUpClass.__func__
-                      or kind.tearDownClass.__func__ is not unittest.TestCase.tearDownClass.__func__)
-            for base in kind.__mro__:
-                if base is unittest.TestCase:
-                    break
-                try:
-                    shared |= "addClassCleanup" in inspect.getsource(base)
-                except (OSError, TypeError):
-                    shared = True
-            key = ("class", kind) if shared else ("test", test.id())
+            if kind not in class_fixtures:
+                shared = (kind.setUpClass.__func__ is not unittest.TestCase.setUpClass.__func__
+                          or kind.tearDownClass.__func__ is not unittest.TestCase.tearDownClass.__func__)
+                for base in kind.__mro__:
+                    if base is unittest.TestCase:
+                        break
+                    try:
+                        shared |= "addClassCleanup" in inspect.getsource(base)
+                    except (OSError, TypeError):
+                        shared = True
+                class_fixtures[kind] = shared
+            key = ("class", kind) if class_fixtures[kind] else ("test", test.id())
         groups.setdefault(key, []).append(test)
     return list(groups.values())
 
