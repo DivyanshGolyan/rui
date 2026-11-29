@@ -27,7 +27,7 @@ class UnitRootRegistryTest(unittest.TestCase):
         binaries = {row["name"] + "-" + Path(row["source"]).stem: row["target"] for row in rows}
         self.assertEqual(binaries, {
             "unit-native-tests": "test-native",
-            "unit-store-tests": "test-store",
+            "unit-store-store_tests": "test-store",
             "test-tests": "test",
             "deadline-witness-tests": "test-full",
             "test-logic_tests": "test-logic-only",
@@ -107,7 +107,7 @@ class UnitRootRegistryTest(unittest.TestCase):
             return {row["name"] + "-" + Path(row["source"]).stem: set(row["owners"])
                     for row in build_files.unit_root_rows(self.root)}
         before = memberships()
-        self.assertEqual(before["unit-store-tests"], {
+        self.assertEqual(before["unit-store-store_tests"], {
             ("test-store", "all"), ("test", "all"), ("check", "all"),
             ("check-full", "all"), ("check-full", "execution"),
         })
@@ -115,12 +115,12 @@ class UnitRootRegistryTest(unittest.TestCase):
                     '.gate = "check", .items = &.{ .h2, .pg }')
         changed = memberships()
         self.assertNotIn(("check", "all"), changed["unit-native-tests"])
-        self.assertNotIn(("check", "all"), changed["unit-store-tests"])
+        self.assertNotIn(("check", "all"), changed["unit-store-store_tests"])
         self.assertIn(("check", "all"), changed["test-h2"])
         self.change("build/unit.zig", '.roots = &.{ .native, .store }', '.roots = &.{.native}')
         changed = memberships()
-        self.assertNotIn(("test", "all"), changed["unit-store-tests"])
-        self.assertIn(("test-store", "all"), changed["unit-store-tests"])
+        self.assertNotIn(("test", "all"), changed["unit-store-store_tests"])
+        self.assertIn(("test-store", "all"), changed["unit-store-store_tests"])
         self.assertIn(("test", "all"), changed["unit-native-tests"])
 
     def test_unknown_composition_and_group_syntax_is_refused(self):

@@ -364,6 +364,7 @@ AssertionError
 
     def test_composed_and_packed_parts_preserve_each_failed_binary(self):
         roots = (("unit-native-tests", "codex_auth.test.refresh", "test-native"),
+                 ("unit-store-tests", "store.tests.test.previous Store root failure", "test-store"),
                  ("test-h2", "tests.test.a read cap defers expiry only for streams on that connection", "test-h2"),
                  ("test-pg", "pg.test.live query", None))
         for matrix in ("check", "check-full", "full-execution", "check+test-logic", "test-native+test-store+test-h2+test-pg"):
@@ -472,7 +473,7 @@ AssertionError
     def test_every_registered_root_matches_independent_membership_standalone_and_packed(self):
         units = {
             "unit-native-tests": ("test-native", {"test-native", "test", "check", "check-full", "full-execution"}),
-            "unit-store-tests": ("test-store", {"test-store", "test", "check", "check-full", "full-execution"}),
+            "unit-store-store_tests": ("test-store", {"test-store", "test", "check", "check-full", "full-execution"}),
             "test-tests": ("test", {"test-native", "test-store", "test", "check", "check-full", "full-execution"}),
             "deadline-witness-tests": ("test-full", {"test-full"}),
             "test-logic_tests": ("test-logic-only", {"test-logic", "test-logic-only"}),
