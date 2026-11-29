@@ -358,6 +358,7 @@ jobs:
       contents: read
     env:
       RUI_FOCUSED_DIAGNOSTIC: ${{ github.event_name == 'workflow_dispatch' }}
+      RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -463,7 +464,6 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.targets }}
           SKIPS: ${{ needs.plan.outputs.policy_skips }}
-          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
         run: |
           set -euo pipefail
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
@@ -490,7 +490,6 @@ jobs:
           TARGETS: ${{ needs.plan.outputs.targets }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_STORE_MYSQL_ONLY: ${{ needs.plan.outputs.pr_mysql_tests }}
-          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
         run: |
           set -euo pipefail
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
