@@ -31,6 +31,7 @@ import build_files
 from promotion_lines import BISECT_PREFIX, EXCERPT_PREFIX, SUSPECT_PREFIX
 import select_tests
 import steps
+from qualification import matrix_targets
 
 BISECT_CAP_SECONDS = 90 * 60
 TOP_SUSPECTS = 5
@@ -41,7 +42,7 @@ TIER_LABELS = {select_tests.DIRECT: "tier a (own source)", select_tests.GRAPH: "
 
 
 def targets_of(step_name):
-    return [word for word in step_name.split() if not word.startswith("-")]
+    return [target for word in step_name.split() if not word.startswith("-") for target, _ in matrix_targets(word)]
 
 
 def fetch(base, head):
