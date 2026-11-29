@@ -11,6 +11,10 @@ on:
       base:
         description: Base commit; selection covers base..ref
         required: true
+      full_selection:
+        description: Run the broader Linux selection for this diff (default uses the PR target selection)
+        type: boolean
+        default: false
       linux_targets:
         description: Optional JSON target array for focused Linux diagnostics
         type: string
@@ -248,6 +252,7 @@ jobs:
           COMPILE_ONLY: ${{ inputs.compile_only || false }}
           LINUX_TARGETS: ${{ inputs.linux_targets || '' }}
           NATIVE_TARGETS: ${{ inputs.native_targets || '' }}
+          FULL_SELECTION: ${{ inputs.full_selection || false }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
@@ -267,6 +272,7 @@ jobs:
           result = plan(selection, event_name=os.environ['EVENT_NAME'],
                         draft=os.environ['DRAFT'] == 'true', promotion=os.environ['PROMOTION'] == 'true',
                         change_kind=kind, compile_only=os.environ['COMPILE_ONLY'] == 'true',
+                        full_selection=os.environ.get('FULL_SELECTION') == 'true',
                         main_red=bool(os.environ.get('MAIN_RED')), **focused)
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               print('candidate_ref=' + os.environ['CANDIDATE_REF'], file=f)

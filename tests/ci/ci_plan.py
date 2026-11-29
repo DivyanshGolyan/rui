@@ -18,7 +18,7 @@ class Plan:
 
 def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
          change_kind: ChangeKind, compile_only: bool = False, linux_targets=_UNSET, native_targets=_UNSET,
-         main_red: bool = False) -> Plan:
+         main_red: bool = False, full_selection: bool = False) -> Plan:
     if promotion and compile_only:
         raise ValueError('A promotion runs its suites; a compile-only build runs none')
     p = dict(selection)
@@ -38,6 +38,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
     if event_name != 'pull_request' or promotion:
         p['policy_skips'] = []
     ready_pr = event_name == 'pull_request' and not draft_run
+    focused_diagnostic = event_name == 'workflow_dispatch' and not (full_selection or promotion or compile_only)
     quarantine = ('promotion' if promotion
                   else 'admission' if p['retry'] else 'off')
     if draft_run or kind == ChangeKind.DOCUMENTATION:
@@ -73,6 +74,10 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         p['retry'] = False
     else:
         p['native_targets'] = []
+        if focused_diagnostic:
+            p['targets'] = list(p['fast_targets'])
+            p['retry'] = False
+            quarantine = 'off'
     for field, targets in (('targets', linux_targets), ('native_targets', native_targets)):
         if targets is _UNSET:
             continue
@@ -86,7 +91,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         p[field] = list(targets)
         p['retry'] = False
         quarantine = 'off'
-    if linux_targets is not _UNSET:
+    if focused_diagnostic or linux_targets is not _UNSET:
         p['cache_execution_checks'] = False
         p['typecheck_macos'] = False
         p['linux_memory_checks'] = False
