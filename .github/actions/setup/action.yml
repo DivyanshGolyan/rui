@@ -18,6 +18,9 @@ inputs:
   compiled:
     description: A verified same-run artifact supplies emitted executables and pinned package sources
     default: 'false'
+  publish-maker:
+    description: Seed the stock Zig command driver from a trusted maintenance runner
+    default: 'false'
   screen-sources:
     description: Materialize screen packages for a filesystem cache profile
     default: 'false'
@@ -91,6 +94,40 @@ runs:
         echo "$RUNNER_TEMP/rui-zig" >> "$GITHUB_PATH"
         echo "ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig" >> "$GITHUB_ENV"
         mkdir -p .zig-cache/tmp "$HOME/.cache/zig/tmp"
+    - name: Identify Zig's stock command driver
+      if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' && runner.arch == 'X64' && inputs.cold != 'true' && inputs.compiled == 'true' && (steps.caches.outputs.runner-match != 'true' || inputs.publish-maker == 'true') }}
+      id: maker-key
+      continue-on-error: true
+      shell: bash
+      run: |
+        set -euo pipefail
+        compiler=$(sha256sum "$RUNNER_TEMP/rui-zig/zig" | cut -d ' ' -f 1)
+        cpu=$(sed -n '1,/^$/p' /proc/cpuinfo | awk -F: '/^(vendor_id|cpu family|model[[:space:]]|flags)[[:space:]]*:/{print $2}' | sha256sum | cut -c1-24)
+        echo "key=rui-stock-maker-v1-Linux-X64-$compiler-$cpu" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: maker-cache
+      if: ${{ steps.maker-key.outputs.key != '' }}
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/rui-stock-maker
+        key: ${{ steps.maker-key.outputs.key }}
+    - name: Seed the stock command driver from the pinned compiler alone
+      id: seed-maker
+      if: ${{ steps.maker-key.outputs.key != '' && steps.maker-cache.outputs.cache-hit != 'true' && inputs.publish-maker == 'true' && github.ref == 'refs/heads/main' }}
+      continue-on-error: true
+      shell: bash
+      run: python3 -B tests/ci/zig_maker_cache.py seed "$RUNNER_TEMP/rui-stock-maker" "$RUNNER_TEMP/rui-zig/zig"
+    - name: Restore only the stock compiler helper
+      if: ${{ steps.maker-cache.outputs.cache-hit == 'true' || steps.seed-maker.outcome == 'success' }}
+      continue-on-error: true
+      shell: bash
+      run: python3 -B tests/ci/zig_maker_cache.py install "$RUNNER_TEMP/rui-stock-maker" "$ZIG_GLOBAL_CACHE_DIR"
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: ${{ steps.seed-maker.outcome == 'success' }}
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/rui-stock-maker
+        key: ${{ steps.maker-key.outputs.key }}
     - uses: ./.github/actions/setup/screen-cache
       id: screen-cache
       if: ${{ runner.environment == 'github-hosted' && steps.fixtures.outputs.screen == 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && (inputs.cache-part || inputs.check-part) == 'compiled' }}
@@ -123,11 +160,6 @@ runs:
         echo "ZIG_LOCAL_CACHE_DIR=$root/local" >> "$GITHUB_ENV"
         echo "ZIG_GLOBAL_CACHE_DIR=$root/global" >> "$GITHUB_ENV"
         echo "ZIG_LOCAL_PKG_DIR=$root/packages" >> "$GITHUB_ENV"
-        # Zig 0.17.1 can compile its own Maker command driver in Debug.
-        # This leaves the project optimization mode and package checks intact.
-        if [ "$(uname -s)/$(uname -m)" = Linux/x86_64 ]; then
-          echo 'ZIG_DEBUG_CMD=1' >> "$GITHUB_ENV"
-        fi
     - name: Fetch the existing pinned dependency graph
       if: ${{ inputs.compiled != 'true' && (inputs.cold == 'true' || steps.caches.outputs.packages-hit != 'true') }}
       shell: bash

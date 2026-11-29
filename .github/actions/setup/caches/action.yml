@@ -32,6 +32,9 @@ outputs:
   build-match:
     description: How the build cache restored - exact, restore-key or miss
     value: ${{ steps.build-cache.outputs.cache-hit == 'true' && 'exact' || steps.build-cache.outputs.cache-matched-key != '' && 'restore-key' || 'miss' }}
+  runner-match:
+    description: Either an exact or a compatible runner cache was restored
+    value: ${{ steps.runner-cache.outputs.cache-matched-key != '' && 'true' || 'false' }}
   packages-hit:
     description: Whether a restored snapshot supplied the current pinned packages
     value: ${{ steps.build-packages.outputs.present == 'true' || steps.packages-cache.outputs.cache-hit == 'true' }}
