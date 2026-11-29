@@ -161,16 +161,18 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     for (tests, identities) |*entry, identity| {
         const definition = root(identity);
         const partition = if (definition.filtered_only) unit_partition.roots[0] else std.meta.stringToEnum(unit_partition.Root, definition.partition.?) orelse @panic("Unknown unit registry partition");
+        const collecting_store = identity == .store and product.rsqlCollect(b);
         const compile = b.addTest(.{
             .name = definition.name,
             .max_rss = darwin.unitMaxRss(test_filters.len, target),
             // Zig 0.17.1's x86-64 backend crashes (SIGSEGV) on the Store root of a collect build,
             // so that one compile takes the default backend; rsql_table.py reads only its exports.
-            .use_llvm = if (target.result.cpu.arch == .x86_64 and !(identity == .store and product.rsqlCollect(b))) false else null,
+            .use_llvm = if (target.result.cpu.arch == .x86_64 and !collecting_store) false else null,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(definition.source),
                 .target = target,
-                .optimize = .ReleaseSafe,
+                // Only the exports are read; the collector's tests never execute.
+                .optimize = if (collecting_store) .Debug else .ReleaseSafe,
                 .strip = darwin.unitStrip(test_filters.len, target),
             }),
             .filters = if (definition.filtered_only) test_filters else unit_filters[@backingInt(partition)],
