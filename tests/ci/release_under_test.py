@@ -8,6 +8,7 @@ publishes. Prints only the executable's path, after checking its release identit
 every diagnostic goes to stderr, and any failure exits non-zero.
 """
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -93,15 +94,41 @@ def linux_debug_file(executable):
     return debug
 
 
+def wait_for_linux_actor(run_id, repository, sha, destination, sleep=time.sleep):
+    target = "linux-x86_64"
+    endpoint = f"repos/{repository}/actions/runs/{run_id}/artifacts?name=rui-{target}&per_page=1"
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        try:
+            output = subprocess.check_output(["gh", "api", endpoint], stderr=subprocess.DEVNULL, timeout=5)
+            available = any(not artifact["expired"] for artifact in json.loads(output)["artifacts"])
+        except (KeyError, ValueError, subprocess.SubprocessError):
+            available = False
+        if available:
+            executable = fetch(run_id, repository, target, None, sha, destination, opportunistic=True)
+            linux_debug_file(executable)
+            return executable
+        # GitHub's artifact endpoint exposes readiness by polling.
+        sleep(min(8, max(0, deadline - time.monotonic())))
+    raise SystemExit("the same-run Linux release archive did not arrive before the reuse deadline")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("version")
     parser.add_argument("sha")
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--wait-for-linux-actor", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     target = PLATFORMS.get((platform.system(), platform.machine()))
     if target is None:
         raise SystemExit(f"no release archive for {platform.system()} {platform.machine()}")
+    if args.wait_for_linux_actor:
+        if target != "linux-x86_64":
+            parser.error("the fallback compile race is only used by the Linux x86_64 producer")
+        print(wait_for_linux_actor(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REPOSITORY"],
+                                   args.sha, args.destination))
+        return 0
     print(fetch(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REPOSITORY"], target, args.version, args.sha,
                 args.destination))
     return 0

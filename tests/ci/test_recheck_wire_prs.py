@@ -662,12 +662,15 @@ class AdapterTest(unittest.TestCase):
         guard = (root / "tests/ci/require_wire.sh").read_text()
         admission = workflow_job(workflow, "admission")
         plan = workflow_job(workflow, "plan")
-        self.assertIn("fetch-depth: 0", admission)
+        self.assertIn("fetch-depth: 2", admission)
         self.assertIn("sparse-checkout-cone-mode: false", admission)
         for path in ("tests/ci", "openapi.json", "src/wire_version.zig", "src/protocol.zig"):
             self.assertIn(f"            {path}\n", admission)
         for body in (plan.split(owner.PREFLIGHT_STEP, 1)[1], admission.split(owner.WIRE_STEP, 1)[1]):
-            self.assertIn("bash tests/ci/require_wire.sh", body)
+            self.assertIn("bash tests/ci/require_wire.sh --candidate", body)
+        self.assertIn("git diff --name-only HEAD^1 HEAD", guard)
+        self.assertIn("'+refs/heads/main:refs/remotes/origin/main' '+refs/tags/v0.*:refs/tags/v0.*'", guard)
+        self.assertLess(admission.index("Reject draft admission before checkout"), admission.index("actions/checkout@"))
         self.assertIn("test_wire_version.WireVersionTest.test_wire_contract_changes_bump_wire_version", guard)
         self.assertIn("test_wire_version.WireVersionTest.test_wire_version_moves_once_per_release", guard)
         self.assertIn("git rev-parse --verify -q origin/main", guard)
