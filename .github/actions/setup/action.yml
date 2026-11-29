@@ -18,6 +18,9 @@ inputs:
   compiled:
     description: A verified same-run artifact supplies emitted executables and pinned package sources
     default: 'false'
+  publish-maker:
+    description: Seed the stock Zig command driver from a trusted maintenance runner
+    default: 'false'
   screen-sources:
     description: Materialize screen packages for a filesystem cache profile
     default: 'false'
@@ -91,6 +94,11 @@ runs:
         echo "$RUNNER_TEMP/rui-zig" >> "$GITHUB_PATH"
         echo "ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig" >> "$GITHUB_ENV"
         mkdir -p .zig-cache/tmp "$HOME/.cache/zig/tmp"
+    - uses: ./.github/actions/setup/caches/maker
+      if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' && runner.arch == 'X64' && inputs.cold != 'true' && inputs.compiled == 'true' && (steps.caches.outputs.runner-match != 'true' || inputs.publish-maker == 'true') }}
+      continue-on-error: true
+      with:
+        publish: ${{ inputs.publish-maker }}
     - uses: ./.github/actions/setup/screen-cache
       id: screen-cache
       if: ${{ runner.environment == 'github-hosted' && steps.fixtures.outputs.screen == 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && (inputs.cache-part || inputs.check-part) == 'compiled' }}
