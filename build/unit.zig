@@ -133,7 +133,7 @@ pub const Units = struct {
     run_os_tests: *std.Build.Step.Run,
 };
 
-pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pinned_transport: ?product.PinnedTransport, test_filters: []const []const u8, pr_ci: bool) Units {
+pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pinned_transport: ?product.PinnedTransport, test_filters: []const []const u8, pr_ci: bool, ci_mode: bool) Units {
     const native_group = group(.native_pair);
     if (native_group.roots.len == 0) @panic("Native group must contain a unit root");
     const identities = b.allocator.alloc(UnitRoot.Id, if (test_filters.len == 0) unit_partition.roots.len else 1) catch @panic("OOM");
@@ -141,6 +141,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     const tests = b.allocator.alloc(*std.Build.Step.Compile, identities.len) catch @panic("OOM");
     var runs: Runs = .initFill(null);
     const unit_filters = if (test_filters.len == 0) unitFilters(b) else undefined;
+    const debug_macos_units = darwin.useDebugUnitRoots(ci_mode, test_filters.len, target);
     const filtered_runner: ?std.Build.Step.Compile.TestRunner = if (test_filters.len != 0) runner: {
         const generate = b.addSystemCommand(&.{ "python3", "-B" });
         generate.addFileArg(b.path("tests/ci/unit_test_runner.py"));
@@ -172,8 +173,9 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .root_module = b.createModule(.{
                 .root_source_file = b.path(definition.source),
                 .target = target,
-                // Only the exports are read; the collector's tests never execute.
-                .optimize = if (collecting_store) .Debug else .ReleaseSafe,
+                // The RSQL collector only exports data. Native Mac CI executes
+                // these unit roots separately from the optimized product actors.
+                .optimize = if (collecting_store or debug_macos_units) .Debug else .ReleaseSafe,
                 .strip = darwin.unitStrip(test_filters.len, target),
             }),
             .filters = if (definition.filtered_only) test_filters else unit_filters[@backingInt(partition)],
@@ -190,7 +192,8 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
                 .optimize = .ReleaseSafe,
             }));
         }
-        product.configureUnitRoot(b, compile, target, pinned_transport);
+        const sqlite_optimize: ?std.builtin.OptimizeMode = if (debug_macos_units and !collecting_store) .ReleaseSafe else null;
+        product.configureUnitRoot(b, compile, target, pinned_transport, sqlite_optimize);
     }
     const native = nativeGroup(b, ci, identities, tests, test_filters.len != 0, &runs);
     runs.set(.native_pair, native.final);
@@ -220,7 +223,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         .filters = if (test_filters.len != 0) test_filters else &.{root(.deadline).filter.?},
         .test_runner = filtered_runner,
     });
-    product.configureUnitRoot(b, deadline_witness, target, pinned_transport);
+    product.configureUnitRoot(b, deadline_witness, target, pinned_transport, null);
     const run_full_tests = ci.run(deadline_witness);
     run_full_tests.has_side_effects = true;
     run_full_tests.setEnvironmentVariable("RUI_TEST_EXACT_INACTIVITY", "1");
