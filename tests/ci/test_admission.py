@@ -1403,6 +1403,7 @@ class ReleaseFlowTest(unittest.TestCase):
         restore = setup.split('- uses: ./.github/actions/setup/screen-cache', 1)[1].split('    - name:', 1)[0]
         self.assertIn("inputs.reuse-screen-observer == 'true'", restore)
         self.assertIn("inputs.cold != 'true'", restore)
+        self.assertIn("(inputs.cache-part || inputs.check-part) == 'compiled' && inputs.publish-caches", restore)
         self.assertIn("reuse-screen-observer: 'true'", upgrade)
         startup = next(line for line in upgrade.splitlines() if "'startup=" in line)
         self.assertIn('${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration '

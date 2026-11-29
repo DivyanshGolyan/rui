@@ -108,7 +108,7 @@ runs:
       continue-on-error: true
       with:
         tools-identity: ${{ steps.caches.outputs.tools-identity }}
-        publish: ${{ inputs.publish-caches }}
+        publish: ${{ (inputs.cache-part || inputs.check-part) == 'compiled' && inputs.publish-caches || 'false' }}
     - name: Reuse restored compilation at new inodes
       if: ${{ inputs.cold != 'true' }}
       shell: bash
