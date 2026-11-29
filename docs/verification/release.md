@@ -5,7 +5,7 @@
 ## Landing cadence
 
 `main` is the integration branch; `stable` and the latest release are what users run.
-PRs open as drafts and become ready once Codex is clean, so selected CI runs once per reviewed head; [scheduled promotion](#scheduled-promotion) runs the expensive tier on `main` every three hours and publishes a green HEAD to users, and a manual promotion publishes a qualified commit.
+PRs open as drafts and become ready once Codex is clean. On a draft run, `admission` refuses the draft before checkout. A ready run plans and executes selected CI. [Scheduled promotion](#scheduled-promotion) runs the expensive tier on `main` every three hours and publishes a green HEAD to users, and a manual promotion publishes a qualified commit.
 GitHub must require pull requests and the GitHub Actions `admission` check on `main`, with no bypass; it does not require an up-to-date base.
 Use squash merges under linear history.
 A PR's checks qualify its merge with the base they ran on, so a green PR merges without rerunning after `main` moves.
@@ -44,9 +44,7 @@ The allowlist reads committed Git paths and modes against the selector's resolve
 Reference and consistency checks remain reviewed evidence, not automated link validation.
 The `admission` aggregate, which runs on every PR run that is not cancelled, requires the exact results for the declared change kind; on a PR the Mac and cache-execution jobs must be skipped.
 Failed, cancelled, missing or unexpectedly skipped required jobs do not qualify a candidate, and an unselected Mac job must be skipped.
-A draft PR runs only the plan (candidate, `git diff --check` and selection summary) and cheap aggregates; policy, builds and suites are skipped.
-The plan owns draft routing without changing the diff's documentation/normal classification; readiness computes a fresh full selection.
-Draft checks never satisfy `admission`.
+On a draft, `admission` reports the draft status before checkout. Marking the PR ready computes a fresh candidate, checks `git diff --check`, and selects its verification gates.
 Local `prepush.py` supplies cheap feedback only; [landing](../agents/landing.md#publish-and-merge) keeps current-candidate admission and clean Codex evidence as merge gates.
 Correctness failures are fixed on the PR before it reaches `main`.
 

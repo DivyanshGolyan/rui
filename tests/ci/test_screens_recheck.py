@@ -156,6 +156,10 @@ class ScreensRecheckTest(unittest.TestCase):
         self.execute(api)
         self.assertEqual(api.posts, [])
 
+        api = FakeGitHub([run(1)], {1: [{"name": "plan", "conclusion": "skipped"}, job(11)]})
+        self.assertIn("draft run skipped planning", self.execute(api))
+        self.assertEqual(api.posts, [])
+
     def case_same_second_transition_uses_run_trigger_state(self):
         for marker, expected in (("PR admission trigger 42 ready", 1),
                                  ("PR admission trigger 42 draft", 0), (None, 0)):

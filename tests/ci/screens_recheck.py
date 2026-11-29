@@ -28,6 +28,8 @@ def decide(pr, repo, number, head, run, jobs, events, expired):
         return "stop", "No current PR run; its future admission will read the screens"
     ready = max((event["created_at"] for event in events if event.get("event") == "ready_for_review"), default="")
     plan = next((job for job in jobs if job["name"] == "plan"), {})
+    if plan.get("conclusion") == "skipped":
+        return "stop", "The draft run skipped planning. The next ready run will read the screens."
     triggers = {step["name"] for step in plan.get("steps", [])
                 if step["name"].startswith("PR admission trigger ")}
     associated = {str(item["number"]) for item in run.get("pull_requests", [])}
