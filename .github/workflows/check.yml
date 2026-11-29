@@ -299,15 +299,7 @@ jobs:
           python3 tests/ci/pr_shape.py "$BASE" --screens-required "$(jq -er '.screens_required | tostring' selection.json)"
       - name: Check wire compatibility before starting Linux
         if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && steps.main_red.outputs.main_red == '' }}
-        run: |
-          set -euo pipefail
-          changed=$(git diff --name-only HEAD^1 HEAD -- openapi.json src/wire_version.zig)
-          if [ -n "$changed" ]; then
-            # Wire compares the current main ancestry and the published tags.
-            git fetch --unshallow --filter=blob:none --no-tags origin \
-              '+refs/heads/main:refs/remotes/origin/main' '+refs/tags/v0.*:refs/tags/v0.*'
-            bash tests/ci/require_wire.sh
-          fi
+        run: bash tests/ci/require_wire.sh --candidate
   policy:
     needs: plan
     # A ready PR runs policy inside its single job.
@@ -1016,12 +1008,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
+      - name: Reject draft admission before checkout
+        if: ${{ github.event.pull_request.draft }}
+        run: |
+          echo '::error::A draft never admits: mark the PR ready for review.'
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.candidate_ref }}
-          # The wire check reads origin/main and every v0 tag when this job starts; the
-          # recheck reruns this job alone after a release is published.
-          fetch-depth: 0
+          # A wire change expands this checkout to main and the v0 tags. The
+          # publisher can then rerun this job alone against the new release.
+          fetch-depth: 2
           filter: blob:none
           sparse-checkout: |
             tests/ci
@@ -1038,7 +1035,8 @@ jobs:
           echo "::error::main is red (#${MAIN_RED// /, #}); this PR's build and tests were skipped to save runner minutes. Push again or reopen the PR once it is closed; a rerun reuses the old PR body."
           exit 1
       - name: Require the wire contract against the newest release
-        run: bash tests/ci/require_wire.sh
+        if: ${{ needs.plan.result == 'success' }}
+        run: bash tests/ci/require_wire.sh --candidate
       - name: Require screen evidence
         if: ${{ needs.plan.outputs.screens_required == 'true' }}
         env:
@@ -1101,7 +1099,7 @@ jobs:
             *) echo 'Missing or invalid cache selection' >&2; exit 1 ;;
           esac
       - name: Require every selected Linux part
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !github.event.pull_request.draft }}
         env:
           DRAFT_RUN: ${{ needs.plan.outputs.draft_run }}
           CHANGE_KIND: ${{ needs.plan.outputs.change_kind }}
@@ -1120,7 +1118,7 @@ jobs:
           COMPILE_ONLY: ${{ needs.plan.outputs.compile_only }}
         run: bash tests/ci/require_linux_parts.sh
       - name: Name each failed job and its cause
-        if: ${{ failure() }}
+        if: ${{ failure() && !github.event.pull_request.draft }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/failure_cause.py explain
