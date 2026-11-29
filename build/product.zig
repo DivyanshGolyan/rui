@@ -193,6 +193,9 @@ pub fn linkStampedRui(
         .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
     });
     darwin.copyCoreLinkPaths(target, core.root_module, final.root_module);
+    // The native launcher owns a pre-main constructor. Keep its relocations
+    // for the final executable link, alongside the platform libraries.
+    configureHostLaunch(b, final);
     final.root_module.addObject(core);
     final.root_module.addObject(stamp);
     return withPrBackend(final, pr_ci);
@@ -240,7 +243,7 @@ fn addRuiWithIdentity(
     configureSqlite(b, executable);
     configureYaml(b, executable);
     configureBashPlatform(b, executable);
-    configureHostLaunch(b, executable);
+    if (!identity.linked) configureHostLaunch(b, executable);
     configureTerminalEditor(b, executable);
     darwin.configureClipboard(b, executable.root_module, target, if (pinned_transport) |transport| transport.output else null);
     configureTransportWithIdentity(b, executable, target, pinned_transport, identity);
