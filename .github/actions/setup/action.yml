@@ -18,6 +18,9 @@ inputs:
   compiled:
     description: A verified same-run artifact supplies emitted executables and pinned package sources
     default: 'false'
+  screen-sources:
+    description: Materialize screen packages for a filesystem cache profile
+    default: 'false'
   publish-caches:
     # Only main publishes. PR jobs compile about as fast from main's snapshots
     # as from their own, whose 0.1-0.7 GB saves per job overflowed the shared
@@ -135,8 +138,15 @@ runs:
     # It keeps its own zig-pkg: Zig refuses ghostty's path dependencies from
     # a package directory outside it.
     - name: Fetch the screen observer's pinned package graph
-      if: ${{ steps.fixtures.outputs.screen == 'true' && inputs.compiled != 'true' && steps.screen-cache.outputs.restored != 'true' }}
+      if: ${{ inputs.compiled != 'true' }}
       shell: bash
       # A general build cache saved with a prebuilt observer can contain old
       # package pins. The fetch owner downloads only the missing packages.
-      run: bash src/fetch_screen_dependencies.sh
+      env:
+        PROFILE_SOURCES: ${{ inputs.screen-sources }}
+        SCREEN_NEEDED: ${{ steps.fixtures.outputs.screen }}
+        OBSERVER_RESTORED: ${{ steps.screen-cache.outputs.restored }}
+      run: |
+        if [ "$PROFILE_SOURCES" = true ] || { [ "$SCREEN_NEEDED" = true ] && [ "$OBSERVER_RESTORED" != true ]; }; then
+          bash src/fetch_screen_dependencies.sh
+        fi

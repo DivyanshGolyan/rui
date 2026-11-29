@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
-const {existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
+const {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
 const {test} = require('node:test');
@@ -825,19 +825,24 @@ test('partial compilation restores by existing prefixes without claiming an exac
   }
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
   const restore = setup.split("- name: Fetch the screen observer's pinned package graph\n")[1];
-  for (const screen of ['true', 'false']) {
-    for (const compiled of ['true', 'false']) {
-      for (const restored of ['true', 'false', '']) {
-        for (const build of ['true', 'false']) {
-          assert.equal(saveGuard(restore, {'steps.fixtures.outputs.screen': screen, 'inputs.compiled': compiled,
-            'steps.screen-cache.outputs.restored': restored, 'steps.caches.outputs.build-hit': build}, true),
-          screen === 'true' && compiled !== 'true' && restored !== 'true');
+  assert.match(restore, /if: \$\{\{ inputs\.compiled != 'true' \}\}/);
+  const script = restore.match(/^      run: \|\n((?: {8}.*\n)+)/m)[1].replace(/^ {8}/gm, '');
+  const cwd = mkdtempSync(join(tmpdir(), 'rui-screen-restore-'));
+  try {
+    mkdirSync(join(cwd, 'src'));
+    writeFileSync(join(cwd, 'src/fetch_screen_dependencies.sh'), 'echo fetched\n');
+    for (const profile of ['true', 'false']) {
+      for (const screen of ['true', 'false']) {
+        for (const restored of ['true', 'false', '']) {
+          const output = execFileSync('bash', ['-c', script], {cwd, encoding: 'utf8', env: {...process.env,
+            PROFILE_SOURCES: profile, SCREEN_NEEDED: screen, OBSERVER_RESTORED: restored}}).trim();
+          assert.equal(output, profile === 'true' || (screen === 'true' && restored !== 'true') ? 'fetched' : '');
         }
       }
     }
-  }
-  assert.match(restore, /^      run: bash src\/fetch_screen_dependencies\.sh$/m,
-    'the pin-aware package owner handles both stale and missing files');
+  } finally { rmSync(cwd, {recursive: true, force: true}); }
+  const check = readFileSync(`${__dirname}/../../.github/workflows/check.yml`, 'utf8');
+  assert.match(check, /screen-sources: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.cache_profile \}\}/);
 });
 
 test('prune retains newest partial per build or CPU prefix independently of complete snapshots', async () => {
