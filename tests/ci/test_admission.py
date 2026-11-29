@@ -112,12 +112,14 @@ class PlanFixture:
         self.git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-qm', 'fixture')
         return self.git('rev-parse', 'HEAD')
 
-    def run(self, base=None, candidate=None, event='pull_request', draft=False, promotion=False, compile_only=False, native_targets=None):
+    def run(self, base=None, candidate=None, event='pull_request', draft=False, promotion=False, compile_only=False,
+            native_targets=None, full_selection=False):
         self.output = self.root / 'output'
         self.output.write_text('')
         script = step_script(job(CHECK.read_text(), 'plan'), 'Select existing targets')
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', BASE=base or self.base, DRAFT=str(draft).lower(), EVENT_NAME=event,
                    PROMOTION=str(promotion).lower(), COMPILE_ONLY=str(compile_only).lower(),
+                   FULL_SELECTION=str(full_selection).lower(),
                    GITHUB_REF_NAME='5/merge', CANDIDATE_REF=candidate or self.git('rev-parse', 'HEAD'),
                    GITHUB_OUTPUT=str(self.output), GITHUB_STEP_SUMMARY=str(self.root / 'summary'),
                    NATIVE_TARGETS=json.dumps(native_targets) if native_targets is not None else '')
@@ -691,16 +693,17 @@ class CandidatePlanTest(unittest.TestCase):
 
                 kind = ChangeKind.DOCUMENTATION if name == 'documentation' else ChangeKind.NORMAL
 
-                def run(event, draft=False, promotion=False):
+                def run(event, draft=False, promotion=False, full_selection=False):
                     return plan(selected, event_name=event, draft=draft, promotion=promotion,
-                                change_kind=kind).outputs
+                                change_kind=kind, full_selection=full_selection).outputs
                 ready = run('pull_request')
                 self.assertEqual(set(ready['targets']), expected)
                 self.assertFalse(set(ready['targets']) & self.PR_TIER_NEVER)
                 self.assertEqual(ready['pr_job'], name != 'documentation', 'every ready normal PR is one job')
                 self.assertEqual(ready['linux_matrix'], {'include': []})
                 self.assertEqual(run('pull_request', draft=True)['targets'], [])
-                self.assertEqual(run('workflow_dispatch')['targets'], selected['targets'])
+                self.assertEqual(run('workflow_dispatch')['targets'], selected['fast_targets'])
+                self.assertEqual(run('workflow_dispatch', full_selection=True)['targets'], selected['targets'])
                 promoted = set(run('workflow_dispatch', promotion=True)['targets'])
                 self.assertLessEqual({'check-full', 'test-logic', 'admission-debug-integration'}, promoted)
                 from select_tests import covers
@@ -793,18 +796,21 @@ class CandidatePlanTest(unittest.TestCase):
         with PlanFixture() as fixture:
             fixture.write('tests/ci/ci_plan.py', """from types import SimpleNamespace
 
-def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, main_red=False):
+def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, full_selection, main_red=False):
     return SimpleNamespace(outputs=dict(owner='called', event=event_name, draft=draft,
-        promotion=promotion, kind=change_kind.value, base=selection['base'], compile_only=compile_only),
+        promotion=promotion, kind=change_kind.value, base=selection['base'], compile_only=compile_only,
+        full_selection=full_selection),
         selection=dict(summary='from owner'))
 """)
             candidate = fixture.commit()
             output = fixture.plan(self, candidate=candidate, draft=True)
             self.assertEqual(output, dict(owner='called', event='pull_request', draft='true',
                 promotion='false', kind='normal', base=fixture.base, compile_only='false',
-                candidate_ref=candidate))
+                candidate_ref=candidate, full_selection='false'))
             built = fixture.plan(self, candidate=candidate, event='push', compile_only=True)
             self.assertEqual((built['event'], built['compile_only']), ('push', 'true'))
+            full = fixture.plan(self, candidate=candidate, event='workflow_dispatch', full_selection=True)
+            self.assertEqual(full['full_selection'], 'true')
             summary = (fixture.root / 'summary').read_text()
             self.assertIn('"summary": "from owner"', summary)
 

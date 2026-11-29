@@ -86,7 +86,6 @@ class PlanTest(unittest.TestCase):
             ('manual', 'workflow_dispatch', False, False),
             ('promotion', 'workflow_dispatch', False, True),
         )
-        normal_linux = ['check', 'test-native', 'transport-h2-integration']
         promoted_linux = ['admission-debug-integration', 'check-full', 'deep-modules', 'host-status-integration',
                           'mysql-wire-integration', 'test-logic', 'transport-h2-integration']
         promoted_mac = ['admission-debug-integration', 'check-full', 'test-logic', 'transport-h2-integration']
@@ -94,7 +93,7 @@ class PlanTest(unittest.TestCase):
             ('draft', False): ([], []), ('draft', True): ([], []),
             ('ready', False): (selection()['fast_targets'], []),
             ('ready', True): ([], []),
-            ('manual', False): (selection()['targets'], []), ('manual', True): ([], []),
+            ('manual', False): (selection()['fast_targets'], []), ('manual', True): ([], []),
             ('promotion', False): (promoted_linux, promoted_mac),
             ('promotion', True): (promoted_linux[:-1], promoted_mac[:-1]),
         }
@@ -117,12 +116,12 @@ class PlanTest(unittest.TestCase):
                     linux_split=not pr_job and split_build(linux),
                     pr_job=pr_job, pr_setup_targets=sorted(linux) if pr_job else [],
                     native=bool(mac),
-                    retry=name == 'manual',
-                    quarantine={'draft': 'off', 'ready': 'admission', 'manual': 'admission',
+                    retry=False,
+                    quarantine={'draft': 'off', 'ready': 'admission', 'manual': 'off',
                                 'promotion': 'promotion'}[name],
-                    linux_memory=not documentation and name in ('manual', 'promotion'),
-                    cache_execution=not documentation and name in ('manual', 'promotion'),
-                    typecheck_macos=not documentation and name in ('manual', 'promotion'),
+                    linux_memory=not documentation and promotion,
+                    cache_execution=not documentation and promotion,
+                    typecheck_macos=not documentation and promotion,
                     policy_skips=['test_unchanged'] if event == 'pull_request' else [],
                     compile_only=False,
                     pr_mysql_migration=False,
@@ -243,7 +242,7 @@ class PlanTest(unittest.TestCase):
     def test_macos_matrix_is_one_row_and_never_splits_the_build(self):
         for native in (['check'], ['test'], ['check-full'], ['test-logic'], ['check-full', 'test-logic']):
             with self.subTest(native=native):
-                output = plan(dict(selection(), targets=[]), event_name='workflow_dispatch', draft=False,
+                output = plan(dict(selection(), targets=[], fast_targets=[]), event_name='workflow_dispatch', draft=False,
                               promotion=False, change_kind=ChangeKind.NORMAL, native_targets=native).outputs
                 self.assertEqual(output['native_targets'], native)
                 self.assertNotIn('macos_split', output)
@@ -277,7 +276,7 @@ class PlanTest(unittest.TestCase):
             plan(selection(), event_name='workflow_dispatch', draft=False, promotion=True,
                  change_kind=ChangeKind.NORMAL, compile_only=True)
 
-    def test_ready_pr_runs_the_fast_tier_and_every_other_event_the_full_selection(self):
+    def test_ready_pr_and_default_diagnostics_use_fast_targets_with_a_full_opt_in(self):
         for targets, fast in ((['check'], ['test-logic', 'test-native']),
                               (['check-full', 'test-store'], ['test-logic', 'test-native', 'test-store']),
                               (['test-logic'], ['test-logic']), ([], [])):
@@ -288,7 +287,12 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(ready['targets'], fast)
                 manual = plan(source, event_name='workflow_dispatch',
                               draft=False, promotion=False, change_kind=ChangeKind.NORMAL).outputs
-                self.assertEqual(manual['targets'], targets)
+                self.assertEqual(manual['targets'], fast)
+                full = plan(source, event_name='workflow_dispatch', full_selection=True,
+                            draft=False, promotion=False, change_kind=ChangeKind.NORMAL).outputs
+                self.assertEqual(full['targets'], targets)
+                for key in ('cache_execution', 'linux_memory', 'retry', 'typecheck_macos'):
+                    self.assertTrue(full[key], key)
                 promoted = plan(source, event_name='workflow_dispatch',
                                 draft=False, promotion=True, change_kind=ChangeKind.NORMAL).outputs
                 self.assertIn('check-full', promoted['targets'])
