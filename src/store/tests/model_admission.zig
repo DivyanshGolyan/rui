@@ -1012,14 +1012,14 @@ test "model admission work excludes accepted compaction base history, in rounds"
                 var current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 for (0..population) |index| {
                     try storage.settleModelAttemptFailure(current, .{ .uncorrelated = "overflow" }, .context_overflow, .{});
-                    const base = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    const base = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
                     try std.testing.expectEqual(ModelOperationKind.compaction, try storage.modelOperationKind(base));
                     try settleCompactionForTesting(storage, tmp, base, &.{.compaction});
-                    current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    current = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
                     if (index + 1 != population) {
                         const call = TestingCall{ .item_id = "old-item", .name = "unknown", .encoded_call_id = "old-call", .decoded_call_id = "old-call", .encoded_arguments = "{}", .decoded_arguments = "{}" };
                         try settleCallsForTestingWithFaults(storage, tmp, current, "old-output", &.{call}, .{}, null);
-                        current = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                        current = (try storage.admitModelAttempt(.tool_continuation, .{})).?.permit.binding;
                     }
                 }
                 return .{ .session = session, .current = current };
@@ -1135,7 +1135,7 @@ test "model admission work excludes usage-covered accepted tool and instruction 
                     const action = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 1000, .{}) orelse return error.MissingPressureAction).permit.binding;
                     _ = try storage.settleActionAttempt(action, .succeeded, "result", .{});
                     if (usage_text == null) {
-                        const continuation = (try storage.admitNextModelAttempt(.{}) orelse return error.MissingPressureContinuation).permit.binding;
+                        const continuation = (try storage.admitModelAttempt(.tool_continuation, .{}) orelse return error.MissingPressureContinuation).permit.binding;
                         try storage.settleModelAttemptFailure(continuation, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
                     }
                 }
