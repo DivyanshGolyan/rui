@@ -280,7 +280,7 @@ test "GroupedList quiet rows normalize whole lines before selection and hover in
             .from_person_at = if (wrote) 100 else null,
         };
         _ = try view.step(&state, .{ .list = .{ .page = .{ .rows = &.{listed}, .answer = .{ .delta = .full, .since = token } } } });
-        state.selected = if (selected) .{ .session = listed.reference } else .new_session;
+        state.cursor.selected = if (selected) .{ .session = listed.reference } else .new_session;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const first = (try view.Lines.at(arena.allocator(), &state, 0, width, caps, 0)).?;
