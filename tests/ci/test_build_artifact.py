@@ -126,6 +126,9 @@ else:
         target = build_artifact.release_under_test.PLATFORMS.get((build_artifact.platform.system(), build_artifact.platform.machine()))
         if target is None:
             self.skipTest('release executable is available on Linux x86_64 and Darwin arm64')
+        linux = target == 'linux-x86_64'
+        if linux and not (shutil.which('cc') and shutil.which('objcopy')):
+            self.skipTest('Linux release fixture needs the native compiler and objcopy')
         name = f'rui-0.80.0-{target}'
         built = self.root / 'release' / name / 'bin'
         built.mkdir(parents=True)
@@ -135,25 +138,34 @@ else:
 test "$5" = owner/repo && test "$7" = rui-{target} || exit 1
 while [ "$1" != --dir ]; do shift; done
 cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
+if [ -f "$RUNNER_TEMP/artifact-debug.tar.gz" ]; then
+    cp "$RUNNER_TEMP/artifact-debug.tar.gz" "$2/{name}-debug.tar.gz"
+fi
 ''')
         gh.chmod(0o755)
         (build_artifact.roots()['packages'] / 'pinned-source').write_text('restored by setup\n')
         shutil.rmtree(build_artifact.roots()['binaries'])
         debug = built / 'rui.debug'
-        debug.write_text('the corresponding debug file\n')
-        self.enterContext(patch.object(build_artifact.release_under_test, 'linux_debug_file', return_value=debug))
         for revision in ('source', 'unrelated'):
             with self.subTest(revision=revision):
-                release.write_text(f'#!/bin/sh\necho "rui 0.80.0 ({revision})"\n')
-                release.chmod(0o755)
+                if linux:
+                    subprocess.run(['cc', '-g', '-x', 'c', '-o', str(release), '-'], check=True, text=True,
+                                   input=f'#include <stdio.h>\nint main(void) {{ puts("rui 0.80.0 ({revision})"); }}\n')
+                    subprocess.run(['objcopy', '--only-keep-debug', str(release), str(debug)], check=True)
+                    subprocess.run(['objcopy', '--strip-all', f'--add-gnu-debuglink={debug}', str(release)], check=True)
+                    with tarfile.open(self.root / 'artifact-debug.tar.gz', 'w:gz') as archived:
+                        archived.add(debug, arcname=f'{name}/bin/rui.debug')
+                else:
+                    release.write_text(f'#!/bin/sh\necho "rui 0.80.0 ({revision})"\n')
+                    release.chmod(0o755)
                 with tarfile.open(self.root / 'artifact.tar.gz', 'w:gz') as archived:
-                    archived.add(built.parent, arcname=name)
+                    archived.add(release, arcname=f'{name}/bin/rui')
                 binaries = build_artifact.build(['check-full'], release_executable=True)
                 command = run_selected.command(['check-full', 'upgrade-integration'], str(binaries))
                 path = binaries / build_artifact.RELEASE_EXECUTABLE
                 if revision == 'source':
-                    self.assertEqual(path.read_text(), release.read_text())
-                    if target == 'linux-x86_64':
+                    self.assertEqual(path.read_bytes(), release.read_bytes())
+                    if linux:
                         self.assertEqual((binaries / 'rui.debug').read_bytes(), debug.read_bytes())
                     self.assertIn('-Drui-under-test=', (self.root / 'compiled').read_text())
                     self.assertIn(f'-Drui-under-test={path}', command)
