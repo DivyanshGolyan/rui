@@ -104,16 +104,13 @@ jobs:
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/first-click-control"
-          cp -R tests/integration "$work"
-          for name in upgrade_fixture.py upgrade_integration.py; do
-            git show "HEAD^:tests/integration/$name" > "$work/$name"
-          done
+          git worktree add --detach "$work" 0990a0808d598ba7f8bf34297c217f147f4083ed
           actor="$RUNNER_TEMP/archive-trial/bin/rui-upgrade-release-fixture"
           export RUI_TEST_GHOSTTY_VT="$RUNNER_TEMP/archive-trial/bin/libghostty-vt.so"
           status=0
           for phase in control shared; do
             source=tests/integration
-            if [ "$phase" = control ]; then source="$work"; fi
+            if [ "$phase" = control ]; then source="$work/tests/integration"; fi
             log="$RUNNER_TEMP/first-click-$phase.log"
             if /usr/bin/time -p python3 -B "$source/upgrade_integration.py" "$actor" first-click-watch > "$log" 2>&1; then
               echo "First-click $phase passed"
