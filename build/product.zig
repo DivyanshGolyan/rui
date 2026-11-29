@@ -134,7 +134,57 @@ fn withPrBackend(executable: *std.Build.Step.Compile, pr_ci: bool) *std.Build.St
     return executable;
 }
 
-const BuildIdentity = struct { version: []const u8, revision: []const u8 };
+const BuildIdentity = struct {
+    version: []const u8,
+    revision: []const u8,
+    linked: bool = false,
+};
+
+pub const StampedRui = struct {
+    executable: *std.Build.Step.Compile,
+    core: *std.Build.Module,
+};
+
+pub fn addStampedRui(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    pinned_transport: ?PinnedTransport,
+    identity: BuildIdentity,
+) StampedRui {
+    const template = addRuiWithIdentity(b, target, optimize, "rui-trial-template", pinned_transport, .{ .version = "unreleased", .revision = "linked", .linked = true }, false);
+    const core = b.addObject(.{ .name = "rui-core", .root_module = template.root_module });
+    const source = b.fmt(
+        \\fn bytes(comptime capacity: usize, comptime value: []const u8) [capacity]u8 {{
+        \\    if (value.len >= capacity) @compileError("identity does not fit");
+        \\    var result: [capacity]u8 = @splat(0);
+        \\    @memcpy(result[0..value.len], value);
+        \\    return result;
+        \\}}
+        \\export const rui_build_version = bytes(80, "{f}");
+        \\export const rui_version_line = bytes(160, "{f}");
+        \\export const rui_user_agent = bytes(80, "{f}");
+    , .{
+        std.zig.fmtString(identity.version),
+        std.zig.fmtString(b.fmt("rui {s} ({s})\n", .{ identity.version, identity.revision })),
+        std.zig.fmtString(b.fmt("rui/{s}", .{identity.revision})),
+    });
+    const stamp = b.addObject(.{
+        .name = "rui-identity",
+        .root_module = b.createModule(.{
+            .root_source_file = b.addWriteFiles().add("identity.zig", source),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const final = b.addExecutable(.{
+        .name = "rui",
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    final.root_module.addObject(core);
+    final.root_module.addObject(stamp);
+    return .{ .executable = final, .core = core.root_module };
+}
 
 var identity_memo: ?struct { owner: *std.Build, identity: BuildIdentity } = null;
 
@@ -225,6 +275,7 @@ fn configureTransportWithIdentity(
 ) void {
     const options = b.addOptions();
     options.addOption(bool, "enabled", transportEnabled(target));
+    options.addOption(bool, "linked_identity", identity.linked);
     options.addOption([]const u8, "revision", identity.revision);
     options.addOption([]const u8, "version", identity.version);
     compile.root_module.addOptions("transport_options", options);

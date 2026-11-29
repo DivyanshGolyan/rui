@@ -303,7 +303,7 @@ pub const Headers = struct {
         self.entries[0..3].* = .{
             .{ .name = "authorization", .value = shared.authorization(), .sensitive = true, .borrowed = true },
             .{ .name = "chatgpt-account-id", .value = shared.accountId(), .sensitive = true, .borrowed = true },
-            .{ .name = "user-agent", .value = "rui/" ++ @import("transport_options").revision, .borrowed = true },
+            .{ .name = "user-agent", .value = @import("build_identity.zig").userAgent(), .borrowed = true },
         };
         self.length = 3;
         if (credential.record.fedramp) {
@@ -327,7 +327,7 @@ pub const Headers = struct {
         self.credential = shared;
         self.entries[0..2].* = .{
             .{ .name = "authorization", .value = shared.authorization(), .sensitive = true, .borrowed = true },
-            .{ .name = "user-agent", .value = "rui/" ++ @import("transport_options").revision, .borrowed = true },
+            .{ .name = "user-agent", .value = @import("build_identity.zig").userAgent(), .borrowed = true },
         };
         self.length = 2;
     }
@@ -340,7 +340,7 @@ pub const Headers = struct {
         self.credential = shared;
         self.entries[0..2].* = .{
             .{ .name = "authorization", .value = shared.authorization(), .sensitive = true, .borrowed = true },
-            .{ .name = "user-agent", .value = "rui/" ++ @import("transport_options").revision, .borrowed = true },
+            .{ .name = "user-agent", .value = @import("build_identity.zig").userAgent(), .borrowed = true },
         };
         self.length = 2;
     }
