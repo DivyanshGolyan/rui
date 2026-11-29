@@ -44,9 +44,7 @@ The allowlist reads committed Git paths and modes against the selector's resolve
 Reference and consistency checks remain reviewed evidence, not automated link validation.
 The `admission` aggregate, which runs on every PR run that is not cancelled, requires the exact results for the declared change kind; on a PR the Mac and cache-execution jobs must be skipped.
 Failed, cancelled, missing or unexpectedly skipped required jobs do not qualify a candidate, and an unselected Mac job must be skipped.
-A draft PR runs only the plan (candidate, `git diff --check` and selection summary) and cheap aggregates; policy, builds and suites are skipped.
-The plan owns draft routing without changing the diff's documentation/normal classification; readiness computes a fresh full selection.
-Draft checks never satisfy `admission`.
+On a draft, `admission` reports the draft status before checkout. Marking the PR ready computes a fresh candidate, checks `git diff --check`, and selects its verification gates.
 Local `prepush.py` supplies cheap feedback only; [landing](../agents/landing.md#publish-and-merge) keeps current-candidate admission and clean Codex evidence as merge gates.
 Correctness failures are fixed on the PR before it reaches `main`.
 
