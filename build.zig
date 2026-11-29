@@ -187,7 +187,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{ .root_source_file = b.path("src/tests.zig"), .target = target, .optimize = .ReleaseSafe }),
         .filters = &.{"seed CLI mixed parts fixture"},
     });
-    product.configureUnitRoot(b, public_parts_seed, target, pinned_transport);
+    product.configureUnitRoot(b, public_parts_seed, target, pinned_transport, pr_ci);
     const public_parts_integration = b.addSystemCommand(&.{ "python3", "-B" });
     public_parts_integration.addFileArg(b.path("tests/integration/public_parts_integration.py"));
     public_parts_integration.addFileArg(release_safe);

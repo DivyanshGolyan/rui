@@ -64,7 +64,13 @@ pub fn rsqlCollect(b: *std.Build) bool {
     return rsqlTable(b).collect;
 }
 
-pub fn configureUnitRoot(b: *std.Build, compile: *std.Build.Step.Compile, target: std.Build.ResolvedTarget, pinned: ?PinnedTransport) void {
+pub fn configureUnitRoot(
+    b: *std.Build,
+    compile: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    pinned: ?PinnedTransport,
+    pr_ci: bool,
+) void {
     configurePauses(b, compile, true);
     configureSqlite(b, compile);
     configureYaml(b, compile);
@@ -72,7 +78,10 @@ pub fn configureUnitRoot(b: *std.Build, compile: *std.Build.Step.Compile, target
     configureHostLaunch(b, compile);
     configureTerminalEditor(b, compile);
     darwin.configureClipboard(b, compile.root_module, target, if (pinned) |transport| transport.output else null);
-    configureTransport(b, compile, target, pinned);
+    // The standalone tests do not attest a commit. Keep their build inputs
+    // stable when GitHub recreates a merge commit with the same tree.
+    const identity: BuildIdentity = if (pr_ci) .{ .version = "unreleased", .revision = "unit-test" } else buildIdentity(b);
+    configureTransportWithIdentity(b, compile, target, pinned, identity);
     configureOpenApi(b, compile);
 }
 
@@ -198,15 +207,6 @@ fn gitHead(b: *std.Build, query: []const []const u8) ?[]const u8 {
         .success => |stdout| std.mem.trim(u8, stdout, "\r\n"),
         else => null,
     };
-}
-
-fn configureTransport(
-    b: *std.Build,
-    compile: *std.Build.Step.Compile,
-    target: std.Build.ResolvedTarget,
-    maybe_pinned: ?PinnedTransport,
-) void {
-    configureTransportWithIdentity(b, compile, target, maybe_pinned, buildIdentity(b));
 }
 
 fn configureTransportWithIdentity(
