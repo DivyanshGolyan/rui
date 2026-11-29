@@ -519,17 +519,49 @@ fn configureVaxis(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("vaxis", dependency.module("vaxis"));
 }
 
+const Translation = struct {
+    native_backend: bool,
+    target: std.Build.ResolvedTarget,
+
+    fn forHost(os: std.Target.Os.Tag, arch: std.Target.Cpu.Arch, target: std.Build.ResolvedTarget) Translation {
+        return .{ .native_backend = os == .linux and arch == .x86_64, .target = target };
+    }
+};
+
+test "the translator uses the build host backend and preserves the binding target" {
+    for ([_]std.Target.Query{
+        .{ .os_tag = .macos, .cpu_arch = .aarch64 },
+        .{ .os_tag = .linux, .cpu_arch = .aarch64, .abi = .gnu },
+    }) |query| {
+        const target: std.Build.ResolvedTarget = .{ .query = query, .result = try std.zig.system.resolveTargetQuery(std.testing.io, query) };
+        for ([_]struct { std.Target.Os.Tag, std.Target.Cpu.Arch, bool }{
+            .{ .linux, .x86_64, true },
+            .{ .linux, .aarch64, false },
+            .{ .macos, .aarch64, false },
+            .{ .macos, .x86_64, false },
+        }) |host| {
+            const translation = Translation.forHost(host[0], host[1], target);
+            try std.testing.expectEqual(host[2], translation.native_backend);
+            try std.testing.expect(target.query.eql(translation.target.query));
+            try std.testing.expectEqual(target.result.os.tag, translation.target.result.os.tag);
+            try std.testing.expectEqual(target.result.cpu.arch, translation.target.result.cpu.arch);
+            try std.testing.expectEqual(target.result.abi, translation.target.result.abi);
+        }
+    }
+}
+
 fn addBindings(b: *std.Build, module: *std.Build.Module, name: []const u8, header: []const u8) Translator {
     // This executable runs on the build host, even for cross-compiled bindings.
     const host = @import("builtin");
-    const dependency = if (host.os.tag == .linux and host.cpu.arch == .x86_64)
+    const translation = Translation.forHost(host.os.tag, host.cpu.arch, module.resolved_target.?);
+    const dependency = if (translation.native_backend)
         b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast, .llvm = false })
     else
         b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast });
     const bindings: Translator = .init(dependency, .{
         .name = name,
         .c_source_file = b.addWriteFiles().add(b.fmt("{s}.h", .{name}), header),
-        .target = module.resolved_target.?,
+        .target = translation.target,
         .optimize = module.optimize.?,
     });
     module.addImport(name, bindings.mod);
