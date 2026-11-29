@@ -72,11 +72,9 @@ pub fn configureUnitRoot(b: *std.Build, compile: *std.Build.Step.Compile, target
     configureHostLaunch(b, compile);
     configureTerminalEditor(b, compile);
     darwin.configureClipboard(b, compile.root_module, target, if (pinned) |transport| transport.output else null);
-    // Linux x86_64 unit compiles use the same backend in main and PR builds.
-    // Their binaries do not attest a revision. Share the build inputs.
-    const shared_unit_identity = target.result.os.tag == .linux and target.result.cpu.arch == .x86_64;
-    const identity: BuildIdentity = if (shared_unit_identity) .{ .version = "unreleased", .revision = "unit-test" } else buildIdentity(b);
-    configureTransportWithIdentity(b, compile, target, pinned, identity);
+    // Unit executables never attest a Git revision. Keep their compiler input
+    // stable across commits, tags and native CI producers on every platform.
+    configureTransportWithIdentity(b, compile, target, pinned, .{ .version = "unreleased", .revision = "unit-test" });
     configureOpenApi(b, compile);
 }
 
