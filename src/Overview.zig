@@ -893,7 +893,7 @@ fn disposeSession(self: *Self, left: Left) void {
         for (files.actions) |file| file.close(self.init.io);
     }
     if (left.frontend) |frontend| {
-        frontend.input.deinit();
+        frontend.deinit();
         self.init.gpa.destroy(frontend);
     }
 }
@@ -973,7 +973,7 @@ noinline fn departGuided(self: *Self, ended: anyerror!void, answered: anyerror!?
 fn makeRelaunch(self: *Self, left: ?Left) !Relaunch {
     const gpa = self.init.gpa;
     if (left) |held| if (held.frontend) |frontend| {
-        try self.session_drafts.putDraft(gpa, &held.session, frontend.input.snapshot(), frontend.input.image());
+        try frontend.keepDraft();
     };
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
@@ -6456,6 +6456,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                         overview.opened = "cccccc".*;
                         const frontend = try gpa.create(SessionFrontend);
                         frontend.begin(rig.init, "/store", &overview.opened, "/requests", undefined, undefined, undefined, undefined, rig.screen, &cancellation, undefined);
+                        frontend.app_hooks.drafts = &overview.session_drafts;
                         if (drafted) frontend.input.restore(.{ .bytes = "open α", .cursor = 2, .anchor = .{ .position = 11, .end = 13 } });
                         overview.app_session = .{ .session = overview.opened, .frontend = frontend, .files = null, .ended = .detached };
                         _ = try overview.event(.{ .conversation = overview.opened });
