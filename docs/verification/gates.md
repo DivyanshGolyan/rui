@@ -71,6 +71,7 @@ Syntax checks, probe compilation and unrelated product tests do not qualify a re
 [Build targets](../../build.zig), the [composed fixture driver](../../tests/integration/check.sh) and the workflows define what runs.
 Required functional assertions stay required when their fixture changes.
 Run the unsplit `zig build check-full` for single-machine isolated latency or release evidence.
+In Promote, the required installed-release upgrade job owns the fresh detached-startup check on the qualified Linux and macOS executables. The Linux check uses the same macOS-shaped temporary path as the caller suite. Standalone checks still run their own startup fixture.
 Serial execution reduces unrelated load but does not establish scheduler order. Use owner-visible outcomes or handshakes for ordering claims.
 Fixture elapsed-time logs measure fixture cost. Isolated latency, CPU time and speedup require their own measurements.
 
