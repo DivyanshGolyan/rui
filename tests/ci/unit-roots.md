@@ -60,25 +60,22 @@ binary exposes its complete root, preserving unsharded measurements and
 inventory comparisons. Explicit `-Dtest-filter` runs retain one process.
 
 Seven MySQL tests change server-global admission settings or packet limits.
-Two history-construction fixtures also need this window: their 190-second and
-134-second unsharded costs grow under concurrent MySQL service, and the longer
-one exceeded the unchanged 300-second test deadline in CI. The partition owner
-also isolates the native obligation and creator rollup read comparisons. The
+The partition owner also isolates the native obligation and creator rollup read comparisons. The
 obligation test requires equal reads separately on `turn` and `message_admission`,
 the tables it grows. It observes the private schema through `performance_schema`
 on a separate fixture connection and calibrates each counter with a primary-index
 scan. The creator rollup test
 uses `SHOW SESSION STATUS` on the Store connection. Its counters include
 internal data-dictionary reads, which peer fixture DDL can induce through shared
-metadata-cache churn. The owner pins these eleven tests to shard zero and places them first
+metadata-cache churn. The owner pins these nine tests to shard zero and places them first
 in that process. The launcher holds an exclusive lease on the shared MySQL socket
 until the stock runner starts shard zero's first ordinary test, after the settings
-are restored, both history fixtures finish, and the Handler comparisons return. It then starts the other three shards and
+are restored and the Handler comparisons return. It then starts the other three shards and
 downgrades to a shared lease. Native, the TypeScript settings process tests and the live settings/Host-status fixtures
 also hold that shared lease, so they can overlap all ordinary Store tests.
 A source-domain test checks that every server-global mutator belongs to this
-prelude; the compiled-inventory domain also checks both long histories and the
-Handler comparisons belong to it exactly once, before ordinary work for K=1..8.
+prelude. The compiled inventory checks both Handler comparisons run first, and
+balances the two pooled history fixtures with ordinary work for K=1..8.
 The read tests compare the small and large populations with strict equality
 after a warm-up. No extra Store test process or binary is needed.
 
