@@ -27,6 +27,10 @@ on:
         description: Record Linux producer cache contents and filesystem reuse
         type: boolean
         default: false
+      sqlite_ram_trial:
+        description: Compare the same SQLite Store test executable on disk and tmpfs
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -69,9 +73,52 @@ concurrency:
 # Leave setup uncapped: cold fetch outliers still have the original job budget.
 
 jobs:
+  sqlite_ram_trial:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.sqlite_ram_trial }}
+    name: Store fixture storage A/B
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUI_TEST_REQUIRE_ENGINES: sqlite
+      RUI_TEST_EXACT_INACTIVITY: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.base }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["test-store"]'
+          cache-part: compiled-unit
+          publish-caches: 'false'
+      - name: Compile one baseline-CPU Store test executable
+        run: zig build ci-build -Dci-targets=test-store -Dpr-ci=true --prefix "$RUNNER_TEMP/sqlite-trial" -j4 --summary all
+      - name: Compare the same four Store shards on disk and RAM
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/sqlite-trial/bin/unit-store-store_tests"
+          git rev-parse HEAD
+          sha256sum "$binary"
+          lscpu | grep -E '^Architecture:|^CPU\(s\):|^Model name:'
+          test "$(stat -f -c %T /dev/shm)" = tmpfs
+          test -d .zig-cache/tmp && test ! -L .zig-cache/tmp
+          test -z "$(find .zig-cache/tmp -mindepth 1 -maxdepth 1 -print -quit)"
+          ram=$(mktemp -d /dev/shm/rui-sqlite-trial.XXXXXX)
+          cleanup() {
+            if [ -L .zig-cache/tmp ]; then rm .zig-cache/tmp; mkdir .zig-cache/tmp; fi
+            rmdir "$ram"
+          }
+          trap cleanup EXIT
+          for arm in disk1 ram1 ram2 disk2; do
+            if [ "$arm" = ram1 ]; then rmdir .zig-cache/tmp; ln -s "$ram" .zig-cache/tmp; fi
+            if [ "$arm" = disk2 ]; then rm .zig-cache/tmp; mkdir .zig-cache/tmp; fi
+            echo "::group::Store fixture storage $arm"
+            /usr/bin/time -v python3 -B tests/ci/store_shards.py run "$binary" --timeout 1200
+            echo '::endgroup::'
+          done
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.sqlite_ram_trial }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -181,7 +228,7 @@ jobs:
         continue-on-error: true
         run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && !inputs.sqlite_ram_trial }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -878,7 +925,7 @@ jobs:
   linux:
     needs: [plan, policy, pr_linux, linux_build, linux_build_unit, linux_suites, macos_typecheck]
     # A pull request's admission runs the same aggregate (require_linux_parts.sh) itself.
-    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' }}
+    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' && !inputs.sqlite_ram_trial }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
