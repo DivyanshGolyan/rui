@@ -947,6 +947,38 @@ fn storeTableReads(storage: *Store) !u64 {
     return readU64(observer);
 }
 
+const TableRead = struct {
+    table_name: protocol.Bounded(64),
+    index_name: protocol.Bounded(64),
+    read_count: u64,
+};
+
+fn indexedTableReads(storage: *Store) !std.ArrayList(TableRead) {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    const observer = try connection();
+    var buffer: [768]u8 = undefined;
+    try observer.query(try std.fmt.bufPrint(&buffer, "SELECT OBJECT_NAME AS table_name,COALESCE(INDEX_NAME,'(no index)') AS index_name,COUNT_READ AS read_count " ++
+        "FROM performance_schema.table_io_waits_summary_by_index_usage WHERE OBJECT_SCHEMA='{s}' ORDER BY OBJECT_NAME,INDEX_NAME", .{database(storage)}));
+    var result: std.ArrayList(TableRead) = .empty;
+    errdefer result.deinit(std.testing.allocator);
+    var columns: rows.Columns(TableRead) = undefined;
+    while (!observer.isReady()) switch (try observer.next()) {
+        .columns => |n| columns = try rows.readColumns(TableRead, observer, n),
+        .row => {
+            var row: TableRead = undefined;
+            try rows.decodeRow(TableRead, &columns, observer, &row);
+            try result.append(std.testing.allocator, row);
+        },
+        .err => |err| {
+            std.debug.print("MySQL read inventory error {d}: {s}\n", .{ err.code, err.message });
+            return error.QueryFailed;
+        },
+        else => {},
+    };
+    return result;
+}
+
 test "store.mysql obligation reconciliation reads stay flat in completed Turn history" {
     const fixtures = @import("tests.zig");
     for ([_]bool{ false, true }) |active| {
@@ -979,8 +1011,18 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             try rawExec(&storage, "ANALYZE TABLE turn,message_admission,session");
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
             const before = try storeTableReads(&storage);
+            var before_by_index = try indexedTableReads(&storage);
+            defer before_by_index.deinit(std.testing.allocator);
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
             cost.* = (try storeTableReads(&storage)) - before;
+            var after_by_index = try indexedTableReads(&storage);
+            defer after_by_index.deinit(std.testing.allocator);
+            for (after_by_index.items) |after| {
+                const prior = for (before_by_index.items) |entry| {
+                    if (std.mem.eql(u8, entry.table_name.slice(), after.table_name.slice()) and std.mem.eql(u8, entry.index_name.slice(), after.index_name.slice())) break entry.read_count;
+                } else 0;
+                if (after.read_count != prior) std.debug.print("MYSQL_FRONTIER active={} history={d} table={s} index={s} reads={d} before={d}\n", .{ active, history, after.table_name.slice(), after.index_name.slice(), after.read_count, prior });
+            }
             // Calibrate the schema-local counter with a real primary-index scan
             // after measuring reconciliation. A dead observer must fail here.
             const scan_before = try storeTableReads(&storage);
