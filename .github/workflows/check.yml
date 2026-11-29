@@ -805,23 +805,17 @@ jobs:
             exit
           fi
           groups=$(jq -ce '.[]' <<<"$PACKED_GROUPS")
-          status=0
+          steps=()
           while IFS= read -r group; do
             name=$(jq -er '.name' <<<"$group")
             targets=$(jq -ce '.targets' <<<"$group")
             part=$(jq -er '.part' <<<"$group")
-            echo "::group::Selected gates ($name)"
-            RUI_FAILURE_ARTIFACTS="$RUI_FAILURE_ARTIFACTS/$name" \
-            timeout --kill-after=15s 35m python3 -B tests/ci/run_selected.py "$targets" \
-              --check-part "$part" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY \
-              || { failed=$?; if [ "$status" = 0 ]; then status=$failed; fi; }
-            echo "::endgroup::"
-            if [ "${failed:-0}" != 0 ]; then
-              echo "::error title=Selected gates ($name)::Exit status $failed"
-            fi
-            unset failed
+            printf -v command '%q ' timeout --kill-after=15s 35m python3 -B tests/ci/run_selected.py "$targets" \
+              --check-part "$part" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY
+            diagnostics='${RUI_FAILURE_ARTIFACTS:-${RUNNER_TEMP:-/tmp}/rui-failure-artifacts}'
+            steps+=("$name=RUI_FAILURE_ARTIFACTS=\"$diagnostics/$name\" $command")
           done <<<"$groups"
-          exit "$status"
+          python3 -B tests/ci/steps.py "${steps[@]}"
       - name: Require that the live MySQL dialect check ran
         # Fails when the unit binary left no record or PREPAREd nothing, so
         # any path that keeps the check from running (selection, launcher
