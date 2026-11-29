@@ -516,6 +516,13 @@ class AdmissionTest(unittest.TestCase):
                     self.assertNotEqual(subprocess.run(['bash', '-euc', script],
                         env=dict(env, **{key: result})).returncode, 0)
 
+    def test_candidate_bundle_consumer_can_read_actions_artifacts(self):
+        workflow = CHECK.read_text()
+        worker = job(workflow, 'pr_linux')
+        permissions = worker.split('    permissions:\n', 1)[1].split('    steps:', 1)[0]
+        self.assertRegex(permissions, r'(?m)^      actions: read\b')
+        self.assertRegex(worker, r'fresh_candidate\.py --bundle [^\n]+ --restore')
+
     def test_all_selected_checkouts_use_the_immutable_candidate(self):
         text = CHECK.read_text()
         jobs = re.findall(r'(?m)^  ([a-z_]+):$', text.split('\njobs:', 1)[1])
