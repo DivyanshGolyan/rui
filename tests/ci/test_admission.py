@@ -524,7 +524,10 @@ class AdmissionTest(unittest.TestCase):
         upgrade = job(text, 'upgrade')
         self.assertIn('os: [ubuntu-24.04, macos-15]', upgrade)
         self.assertIn('ref: ${{ inputs.candidate-ref || github.sha }}', upgrade)
-        self.assertIn('python3 -B tests/integration/previous_release_upgrade.py "$RUNNER_TEMP/previous-release" .', upgrade)
+        stopped_option = '${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"}'
+        self.assertIn(f'previous_release_upgrade.py {stopped_option} . .', upgrade)
+        self.assertIn(f'previous_release_upgrade.py {stopped_option} "$RUNNER_TEMP/previous-release" .', upgrade)
+        self.assertIn('git diff --quiet "$BATCH_BASE" HEAD -- install.sh release/publish.sh', upgrade)
         script = step_script(upgrade, 'Validate immutable candidate')
         for value, success in (('a' * 40, True), ('refs/pull/5/merge', False), ('main', False), ('', False)):
             with self.subTest(candidate=value):
