@@ -92,13 +92,16 @@ class LauncherTest(unittest.TestCase):
             names = list(dict.fromkeys(re.findall(r"(?:store\.test\.|test\.)[a-z]+", text)))
         if names == "exclusive":
             inventory = "    i = int(os.environ.get('RUI_UNIT_SHARD', '0/1').split('/')[0])\n    names = (['store.test.exclusive'] if i == 0 else []) + ['store.test.normal' + str(i)]\n"
+        elif names == "wide":
+            inventory = ("    index,count = map(int, os.environ['RUI_UNIT_SHARD'].split('/'))\n"
+                         "    names = ['store.test.case' + str(i) for i in range(160) if i % count == index]\n")
         else:
             inventory = "    names = ['store.test.' + os.environ['RUI_UNIT_SHARD'].split('/')[0]]\n" if names == "shard" else f"    names = {names!r}\n"
         preamble = (
             "import sys, os, struct\n"
             "if '--listen=-' in sys.argv:\n"
             + inventory +
-            ("    if os.environ.get('RUI_UNIT_EXCLUSIVE'): names = ['store.test.exclusive']\n" if names == "exclusive" else "    if os.environ.get('RUI_UNIT_EXCLUSIVE'): names = []\n") +
+            ("    if 'RUI_UNIT_EXCLUSIVE' in os.environ: names = ['store.test.exclusive']\n" if names == "exclusive" else "    if 'RUI_UNIT_EXCLUSIVE' in os.environ: names = []\n") +
             "    strings = b'\\0'; offsets = []\n"
             "    for name in names:\n"
             "        offsets.append(len(strings)); strings += name.encode() + b'\\0'\n"
@@ -197,6 +200,26 @@ class LauncherTest(unittest.TestCase):
             capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertFalse(proof.exists())
+
+    def test_large_scoped_selection_uses_all_balanced_workers_and_joins_their_evidence(self):
+        record = self.directory / "record"
+        workers = self.directory / "workers"
+        self.script(
+            "from pathlib import Path\n"
+            "index,count = map(int, os.environ['RUI_UNIT_SHARD'].split('/'))\n"
+            f"with open({str(workers)!r}, 'a') as log: log.write(f'{{index}}/{{count}}\\n')\n"
+            "if index == 0:\n"
+            "    Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=1 migrations=1 conformance=1\\n')\n"
+            "cases = [i for i in range(160) if i % count == index]\n"
+            "for j, case in enumerate(cases, 1): print(f'{j}/{len(cases)} store.test.case{case}...OK', flush=True)\n",
+            names="wide")
+        env = dict(os.environ, RUI_UNIT_ONLY="store.test.", RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"),
+                   RUI_TEST_MYSQL_RECORD=str(record))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(shards.run(self.binary, [], 60, "run", env), 0)
+        self.assertCountEqual(workers.read_text().splitlines(), [f"{index}/4" for index in range(4)])
+        self.assertEqual(shards.live_engines.parse_record(Path(shards.live_engines.accepted(str(record))).read_text()),
+                         {"prepares": 1, "migrations": 1, "conformance": 1})
 
     def test_shard_zero_finishes_global_mutations_before_peers_start(self):
         gate = self.directory / "global gate"
