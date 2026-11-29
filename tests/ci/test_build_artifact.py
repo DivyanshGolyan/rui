@@ -371,6 +371,26 @@ cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
                     for extra in ('unit-native-tests', 'unit-store-store_tests'):
                         self.assertFalse((build_artifact.roots()['binaries'] / extra).exists())
 
+    def test_a_late_archive_error_keeps_an_already_verified_split_part(self):
+        build_artifact.clear()
+        binaries = build_artifact.roots()['binaries']
+        before = binaries / 'existing'
+        before.write_bytes(b'existing verified part')
+        archive = self.root / 'aliased-path.tar.gz'
+        with tarfile.open(archive, 'w:gz') as output:
+            for name in ('binaries/new', 'binaries//new'):
+                member = tarfile.TarInfo(name)
+                member.size = 3
+                output.addfile(member, io.BytesIO(b'new'))
+        targets = ['test']
+        receipt = dict(inputs=build_artifact.identity(targets, 'unit'), archive=build_artifact.digest(archive),
+                       run_id=int(os.environ['GITHUB_RUN_ID']), run_attempt=int(os.environ['GITHUB_RUN_ATTEMPT']),
+                       source_sha=build_artifact.git('rev-parse', 'HEAD'))
+        with self.assertRaisesRegex(ValueError, 'Unsafe compiled path'):
+            build_artifact.unpack(archive, receipt, targets)
+        self.assertEqual(list(binaries.iterdir()), [before])
+        self.assertEqual(before.read_bytes(), b'existing verified part')
+
     def test_split_restore_uses_the_same_cli_and_executes_the_producer(self):
         self.inputs.update(system='Linux', machine='x86_64', targets=['check', 'admission-debug-integration'])
         self.split_downloads()
