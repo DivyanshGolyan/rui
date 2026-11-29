@@ -315,8 +315,11 @@ def run(binary, arguments, timeout, mode, environ, output=None):
         results = []
         with cancellation(stop) as caught, live_engines.mysql_lease(environ, exclusive=mode != "native", timeout=timeout, stop=stop) as lock, ThreadPoolExecutor(max_workers=count) as pool:
             released = threading.Event()
-            exclusive_count = len(metadata.query(binary, timeout=min(30, timeout),
-                                  environ=dict(jobs[0][0], RUI_UNIT_EXCLUSIVE="1"))) if mode == "run" else 0
+            # Without the live MySQL server, these tests have no shared state.
+            exclusive_count = None
+            if mode == "run" and lock is not None:
+                exclusive_count = len(metadata.query(binary, timeout=min(30, timeout),
+                                      environ=dict(jobs[0][0], RUI_UNIT_EXCLUSIVE="1")))
             def release():
                 if not released.is_set():
                     if lock is not None:
@@ -327,7 +330,7 @@ def run(binary, arguments, timeout, mode, environ, output=None):
             def first():
                 try:
                     result = execute(binary, arguments, jobs[0][0], timeout, jobs[0][1], stop, test_timeout,
-                                     exclusive_count if mode == "run" else None, release if mode == "run" else None)
+                                     exclusive_count, release if exclusive_count is not None else None)
                     if result.status:
                         stop.set()
                     return result
