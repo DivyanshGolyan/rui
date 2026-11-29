@@ -50,17 +50,34 @@ class PlanTest(unittest.TestCase):
                 self.assertTrue(result['native'])
                 self.assertFalse(result['retry'])
                 self.assertEqual(result['quarantine'], 'off')
-        for targets in (None, False, 1, 1.5, {}, {'target': 'test'}, [], ['test', 'test'],
-                        '--help', ['--help'], ['test;false'], [1]):
-            with self.subTest(targets=targets), self.assertRaises(ValueError):
+    def test_focused_linux_dispatch_uses_only_named_targets_and_their_requirements(self):
+        targets = ['host-status-integration']
+        for native in ({}, {'native_targets': ['overview-integration']}):
+            with self.subTest(native=native):
+                result = plan(selection(), event_name='workflow_dispatch', draft=False, promotion=False,
+                              change_kind=ChangeKind.NORMAL, linux_targets=targets, **native).outputs
+                self.assertEqual(result['targets'], targets)
+                self.assertEqual(result['linux_compile_targets'], targets)
+                self.assertEqual(result['linux_matrix'], shards(targets, mysql_suites=['host-status-integration']))
+                self.assertTrue(result['linux_matrix']['include'][0]['live_mysql'])
+                self.assertEqual(result['native_targets'], native.get('native_targets', []))
+                for key in ('cache_execution', 'typecheck_macos', 'linux_memory', 'retry'):
+                    self.assertFalse(result[key], key)
+                self.assertEqual(result['quarantine'], 'off')
+
+    def test_diagnostic_targets_require_a_manual_run_and_distinct_target_names(self):
+        invalid = (None, False, 1, 1.5, {}, {'target': 'test'}, [], ['test', 'test'],
+                   '--help', ['--help'], ['test;false'], [1])
+        for field, targets in product(('linux_targets', 'native_targets'), invalid):
+            with self.subTest(field=field, targets=targets), self.assertRaises(ValueError):
                 plan(selection(), event_name='workflow_dispatch', draft=False, promotion=False,
-                     change_kind=ChangeKind.NORMAL, native_targets=targets)
-        for event, promotion, compile_only in (('pull_request', False, False),
-                                              ('workflow_dispatch', True, False),
-                                              ('workflow_dispatch', False, True)):
-            with self.subTest(event=event, promotion=promotion, compile_only=compile_only), self.assertRaises(ValueError):
+                     change_kind=ChangeKind.NORMAL, **{field: targets})
+        invalid_events = (('pull_request', False, False), ('workflow_dispatch', True, False),
+                          ('workflow_dispatch', False, True), ('workflow_call', False, False))
+        for field, (event, promotion, compile_only) in product(('linux_targets', 'native_targets'), invalid_events):
+            with self.subTest(field=field, event=event, promotion=promotion, compile_only=compile_only), self.assertRaises(ValueError):
                 plan(selection(), event_name=event, draft=False, promotion=promotion,
-                     compile_only=compile_only, change_kind=ChangeKind.NORMAL, native_targets=['test'])
+                     compile_only=compile_only, change_kind=ChangeKind.NORMAL, **{field: ['test']})
 
     def test_event_and_change_kind_domain(self):
         cases = (

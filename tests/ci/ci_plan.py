@@ -17,7 +17,8 @@ class Plan:
 
 
 def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
-         change_kind: ChangeKind, compile_only: bool = False, native_targets=_UNSET, main_red: bool = False) -> Plan:
+         change_kind: ChangeKind, compile_only: bool = False, linux_targets=_UNSET, native_targets=_UNSET,
+         main_red: bool = False) -> Plan:
     if promotion and compile_only:
         raise ValueError('A promotion runs its suites; a compile-only build runs none')
     p = dict(selection)
@@ -72,17 +73,23 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         p['retry'] = False
     else:
         p['native_targets'] = []
-    if native_targets is not _UNSET:
+    for field, targets in (('targets', linux_targets), ('native_targets', native_targets)):
+        if targets is _UNSET:
+            continue
         if event_name != 'workflow_dispatch' or promotion or compile_only:
-            raise ValueError('Native diagnostic targets require a manual acceptance run')
-        if (not isinstance(native_targets, list) or not native_targets
+            raise ValueError('Diagnostic targets require a manual acceptance run')
+        if (not isinstance(targets, list) or not targets
                 or any(not isinstance(target, str) or not re.fullmatch(r'[a-z][a-z0-9-]*', target)
-                       for target in native_targets)
-                or len(set(native_targets)) != len(native_targets)):
-            raise ValueError('Native diagnostic targets must be a nonempty array of distinct target names')
-        p['native_targets'] = list(native_targets)
+                       for target in targets)
+                or len(set(targets)) != len(targets)):
+            raise ValueError('Diagnostic targets must be a nonempty array of distinct target names')
+        p[field] = list(targets)
         p['retry'] = False
         quarantine = 'off'
+    if linux_targets is not _UNSET:
+        p['cache_execution_checks'] = False
+        p['typecheck_macos'] = False
+        p['linux_memory_checks'] = False
     p['native_required'] = bool(p['native_targets'])
     compile_targets = list(p['targets'])
     if ready_pr and kind == ChangeKind.NORMAL and p.get('unit_compile_required', False):

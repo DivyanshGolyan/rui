@@ -186,7 +186,9 @@ Within the macOS job, independent acceptance commands overlap through Zig's exis
 The shared build CI owner checks their exit status and keeps execution fresh while buffering combined output on stderr; inherited terminal I/O would hold Zig's global stderr lock.
 Compilation, generated outputs, explicit I/O checks and Zig test protocols keep their existing owners.
 The compiler-backed acceptance regression runs explicitly in the existing compiler-equipped `cache_execution` job alongside the warm-cache execution proof; its explicit `ACCEPTANCE_INPUTS` also select that job and focused local feedback, while it stays outside the five-minute Python policy suite.
-A Selected checks dispatch can supply a JSON `native_targets` array to reproduce an exact native selection through the same producer, matrix and acceptance owners; this diagnostic mode disables retries and quarantine.
+A Selected checks dispatch can supply a JSON `linux_targets` array to replay specific Linux targets, for example `gh workflow run check.yml --ref BRANCH -f base=BASE_SHA -f 'linux_targets=["overview-integration"]'`.
+The named targets use the existing producer, matrix and acceptance owners. The focused Linux dispatch skips diff-selected cache execution, Mac typecheck and Linux memory checks.
+To specify native macOS targets, supply a JSON `native_targets` array. The two inputs can be combined. Either input disables retries and quarantine.
 The `linux` and `macos` statuses fail if any selected job fails or is cancelled; on a pull request `linux` is skipped and `admission` runs the same requirement.
 A failing aggregate names each failed job of its run and whether infrastructure or a check failed it ([failure_cause.py](../../tests/ci/failure_cause.py)), so a red never reads only as an exit code.
 Use unsplit `zig build check-full` for single-machine isolated-latency or release evidence.
