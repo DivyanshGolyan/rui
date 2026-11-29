@@ -48,7 +48,6 @@ A capture made with no `reply` is a silent terminal, for a fixture that answers 
 | Resource owner | Comparable measurements and lifecycle evidence on applicable runners |
 
 The executable minimum is [select_tests.py](../../tests/ci/select_tests.py), using targets from [build.zig](../../build.zig) and its modules under `build/`.
-Run the full composed suites locally only to diagnose a CI red.
 [Evidence](../../CODING_STANDARDS.md#evidence) owns cheap local feedback, opt-in diagnostics and evidence reuse. Local receipts never establish hosted acceptance.
 
 ### Two tiers
@@ -181,7 +180,7 @@ The API-only cleanup job runs trusted main code with cache-deletion permission a
 
 CI uses standard `ubuntu-24.04` and Apple Silicon `macos-15` runners, plus `ubuntu-24.04-arm` for the Linux arm64 release build and the optional [self-hosted Mac runner](#self-hosted-mac-runner) for eligible Selected checks, including promotion's, with no paid host or storage expansion.
 Free eligibility does not prove capacity; report the actual runner outcome and do not raise paid spend silently.
-Apart from the shard rerun above and a [listed flake](#listed-flakes)'s rerun, test execution has no automatic retry.
+Automatic test retries are limited to [listed flakes](#listed-flakes) and one failed-batch rerun on a manually dispatched non-promotion run whose diff touches no strict path. Retain both results for a rerun.
 Infrastructure failures are not test execution: [Retry infrastructure failures](../../.github/workflows/infra-retry.yml) reruns a PR run's or a Promote run's failed jobs once when every failure was infrastructure (no runner took or kept the job, or a step that only fetches, installs or starts services failed with a network error such as GitHub's 504) and the PR run still tests the PR's head, or no later Promote run started.
 A build or test step's failure, a later attempt, any check failure in the run or a failed job routed to `rui-mac` (whose hook rejects the bot that triggers the rerun) never reruns, and a rerun job's tests had not run.
 A promotion's rerun also reruns the tier's `qualify / qualified` verdict and Release, so publication still requires every tier, and Release resumes an interrupted publication rather than publishing twice ([Release publication](release.md#release-publication)).
