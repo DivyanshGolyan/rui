@@ -596,10 +596,15 @@ test "PRW-74 a baseline completes only the dimensions it could not read" {
 }
 
 fn seen(snapshot: Snapshot, coverage: Coverage) Watch.Event {
+    const Fixture = struct {
+        const pending = [_]Check{checkRun(1, .pending)};
+        const passing = [_]Check{checkRun(1, .success)};
+        const failing = [_]Check{checkRun(1, .failure)};
+    };
     const checks: []const Check = switch (snapshot.checks) {
-        .pending => &.{checkRun(1, .pending)},
-        .passing => &.{checkRun(1, .success)},
-        .failing => &.{checkRun(1, .failure)},
+        .pending => &Fixture.pending,
+        .passing => &Fixture.passing,
+        .failing => &Fixture.failing,
         .incomplete => &.{},
     };
     std.debug.assert(snapshot.reviews == .none or snapshot.reviews == .incomplete);
@@ -653,7 +658,10 @@ test "PRW-75 a watch polls until a real change, and a partial page neither ends 
 
     var partial_first: Watch = .{ .pacing = .{}, .seed = 0 };
     _ = partial_first.step(seen(testSnapshot(.open, .incomplete, .none), .partial));
-    try std.testing.expect(partial_first.step(seen(testSnapshot(.open, .passing, .none), .complete)) == .wait_ms);
+    const passing = @call(.never_inline, seen, .{ testSnapshot(.open, .passing, .none), .complete });
+    const later = @call(.never_inline, seen, .{ testSnapshot(.open, .pending, .none), .complete });
+    try std.testing.expectEqual(CheckState.pending, later.observed.observation.checks[0].state);
+    try std.testing.expect(partial_first.step(passing) == .wait_ms);
     try std.testing.expectEqual(Checks.passing, partial_first.baseline.?.checks);
     try expectEnd(.changed, null, partial_first.step(seen(testSnapshot(.open, .failing, .none), .complete)));
 
