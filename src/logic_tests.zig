@@ -125,6 +125,7 @@ const cores = .{
     .{ "model_list.zig", @import("model_list.zig") },
     .{ "model_picker.zig", @import("model_picker.zig") },
     .{ "model_picker_view.zig", @import("model_picker_view.zig") },
+    .{ "model_refresh_state.zig", @import("model_refresh_state.zig") },
     .{ "models_dev.zig", @import("models_dev.zig") },
     .{ "mutation_answer.zig", @import("mutation_answer.zig") },
     .{ "mysql_url_value.zig", @import("mysql_url_value.zig") },
