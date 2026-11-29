@@ -166,12 +166,14 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .max_rss = darwin.unitMaxRss(test_filters.len, target),
             // Zig 0.17.1's x86-64 backend crashes (SIGSEGV) on the Store root of a collect build,
             // so that one compile takes the default backend; rsql_table.py reads only its exports.
-            .use_llvm = if ((target.result.cpu.arch == .x86_64 and !(identity == .store and product.rsqlCollect(b))) or
-                (identity == .store and target.result.os.tag == .macos and target.result.cpu.arch == .aarch64)) false else null,
+            .use_llvm = if (target.result.cpu.arch == .x86_64 and !(identity == .store and product.rsqlCollect(b))) false else null,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(definition.source),
                 .target = target,
-                .optimize = .ReleaseSafe,
+                .optimize = if (identity == .store and target.result.os.tag == .macos and target.result.cpu.arch == .aarch64)
+                    .Debug
+                else
+                    .ReleaseSafe,
                 .strip = darwin.unitStrip(test_filters.len, target),
             }),
             .filters = if (definition.filtered_only) test_filters else unit_filters[@backingInt(partition)],
