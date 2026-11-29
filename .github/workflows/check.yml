@@ -361,9 +361,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.plan.outputs.candidate_ref }}
-          # Caller-error allowances only shrink from trusted main history.
-          fetch-depth: 0
+          fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '0' }}
           filter: blob:none
+      - name: Bind allowance checks to the candidate's verified main parent
+        if: ${{ github.event_name == 'pull_request' }}
+        # The planner verified the GitHub merge candidate's first parent on
+        # main. Keep that exact trusted baseline even if main advances again.
+        run: git update-ref refs/remotes/origin/main HEAD^1
       - uses: ./.github/actions/setup
         id: setup
         with:
