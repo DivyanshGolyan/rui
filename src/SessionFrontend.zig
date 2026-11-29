@@ -12364,6 +12364,8 @@ test "App Session quote gesture preserves the caret and cancels under Escape mod
         var fixture: ChromeFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
+        fixture.root.session = fixture.widget;
+        fixture.root.session_keys = fixture.self.keyOwner();
         const self = fixture.self;
         self.screen.feed.trim(self.screen.feed.count, 0);
         var document: viewport.Sized(128, true) = .{};
