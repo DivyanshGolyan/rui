@@ -34,7 +34,7 @@ def decide(pr, repo, number, head, run, jobs, events, expired):
     provenance = (triggers == {f"PR admission trigger {number} ready"} and run["created_at"] >= ready
                   if triggers else associated == {str(number)} and run["created_at"] > ready)
     if not provenance:
-        return "stop", "::warning::Cannot confirm the PR or ready transition for this run; verify the current admission and rerun it if needed"
+        return "stop", "::warning::Cannot confirm the PR or ready transition for this run; check the current plan and admission, then rerun the failed screen gate if needed"
     screen = next((step for step in plan.get("steps", []) if step["name"] == PLAN_SCREEN_CHECK), {})
     if screen.get("conclusion") == "failure" and plan["status"] == "completed" and run["status"] == "completed":
         return "rerun", plan["id"]

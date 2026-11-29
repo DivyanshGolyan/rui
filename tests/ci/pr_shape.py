@@ -133,7 +133,7 @@ def screens_required(changed_paths, *, base=None, graph=None) -> bool:
 def screen_refusal(body) -> str | None:
     if not screen_evidence(body):
         return ("UI PRs need a visible user-attachments image/video line or a line 'No screen change: <reason>'. "
-                "Run verify-rui frames HEAD --before BASE, then verify-rui publish DIR --pr PR (gh 2.104.0+ and a classic PAT or gh OAuth token with push access); editing the body reruns admission.")
+                "Run verify-rui frames HEAD --before BASE, then verify-rui publish DIR --pr PR (gh 2.104.0+ and a classic PAT or gh OAuth token with push access). Editing the PR body reruns a failed screen preflight in plan, or admission when plan passed.")
     return None
 
 
