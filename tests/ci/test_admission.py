@@ -961,7 +961,7 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
                              promotion=False, change_kind=ChangeKind.NORMAL).outputs
                 self.assertTrue(ready['pr_job'])
                 output = plan(source, event_name='workflow_dispatch', draft=False,
-                              promotion=False, change_kind=ChangeKind.NORMAL).outputs
+                              promotion=False, change_kind=ChangeKind.NORMAL, full_selection=True).outputs
                 encoded = {key: json.dumps(value) if not isinstance(value, str) else value
                            for key, value in output.items()}
                 for build in ('success', 'skipped', 'failure'):
@@ -1133,6 +1133,8 @@ class JobGraphTest(unittest.TestCase):
                                    native_targets=['test-logic'])
             self.assertTrue({'mac_runner', 'macos_build', 'macos_suites', 'macos', 'linux'} <= dispatched)
             self.assertFalse({'admission', 'pr_linux'} & dispatched)
+            focused = self.runs(fixture, event='workflow_dispatch', candidate=candidate)
+            self.assertEqual(focused, {'mac_runner', 'plan', 'pr_linux', 'linux'})
             promoted = self.runs(fixture, event='workflow_call', candidate=candidate, promotion=True)
             self.assertTrue({'mac_runner', 'macos_build', 'macos_suites', 'linux'} <= promoted)
             self.assertFalse({'admission', 'pr_linux'} & promoted)
