@@ -79,6 +79,18 @@ class PlanTest(unittest.TestCase):
                 plan(selection(), event_name=event, draft=False, promotion=promotion,
                      compile_only=compile_only, change_kind=ChangeKind.NORMAL, **{field: ['test']})
 
+    def test_only_unit_compile_selection_uses_main_unit_cache(self):
+        for targets, expected in (
+                ([], False), (['test'], True), (['test-native', 'test-store'], True),
+                (['test-pg', 'test-logic'], False), (['test-h2'], False), (['test-logic'], False),
+                (['test-store', 'test-pg'], False), (['test-native', 'human-cli-integration'], False)):
+            with self.subTest(targets=targets):
+                p = selection()
+                p['fast_targets'] = targets
+                result = plan(p, event_name='pull_request', draft=False, promotion=False, change_kind=ChangeKind.NORMAL)
+                self.assertIs(result.outputs['pr_unit_cache'], expected)
+                self.assertEqual(result.outputs['linux_compile_targets'], targets)
+
     def test_event_and_change_kind_domain(self):
         cases = (
             ('draft', 'pull_request', True, False),
@@ -116,6 +128,7 @@ class PlanTest(unittest.TestCase):
                                         split_native_full=promotion),
                     linux_split=not pr_job and split_build(linux),
                     pr_job=pr_job, pr_setup_targets=sorted(linux) if pr_job else [],
+                    pr_unit_cache=pr_job and bool(linux) and set(linux) <= {'test', 'test-native', 'test-store'},
                     native=bool(mac),
                     retry=False,
                     quarantine={'draft': 'off', 'ready': 'admission', 'manual': 'off',

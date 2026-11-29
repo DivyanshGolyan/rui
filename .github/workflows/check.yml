@@ -206,6 +206,7 @@ jobs:
       pr_mysql_migration: ${{ steps.select.outputs.pr_mysql_migration }}
       pr_mysql_tests: ${{ steps.select.outputs.pr_mysql_tests }}
       pr_setup_targets: ${{ steps.select.outputs.pr_setup_targets }}
+      pr_unit_cache: ${{ steps.select.outputs.pr_unit_cache }}
       compile_only: ${{ steps.select.outputs.compile_only }}
       main_red: ${{ steps.main_red.outputs.main_red }}
     steps:
@@ -256,7 +257,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
-          python3 tests/ci/select_tests.py --base "$BASE" --phase review > selection.json
+          options=()
+          if [ "$EVENT_NAME" = pull_request ]; then options+=(--pr-screens); fi
+          python3 tests/ci/select_tests.py --base "$BASE" --phase review "${options[@]}" > selection.json
           cat selection.json
           BASE=$(python3 -c 'import json; print(json.load(open("selection.json"))["base"])')
           git diff --check "$BASE" HEAD
@@ -291,7 +294,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           BASE=$(python3 -c 'import json; print(json.load(open("selection.json"))["base"])')
-          python3 tests/ci/pr_shape.py "$BASE"
+          python3 tests/ci/pr_shape.py "$BASE" --screens-required "$(jq -er '.screens_required | tostring' selection.json)"
       - name: Check wire compatibility before starting Linux
         if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && steps.main_red.outputs.main_red == '' }}
         run: |
@@ -358,10 +361,10 @@ jobs:
         id: setup
         with:
           targets: ${{ needs.plan.outputs.pr_setup_targets }}
-          # Restore the Linux producer's snapshot that main publishes (linux_build); its
-          # C objects and build runner serve this job's one compile of every selected root.
-          cache-part: compiled
-          # The PR compiler profile restores main's cache without publishing.
+          # A unit-only build restores main's unit producer. Other selections
+          # use the ordinary producer snapshot for their integration actors.
+          cache-part: ${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'compiled' }}
+          # Trust only main's published caches here.
           publish-caches: 'false'
       - name: Log the CI host and compiled cache match
         env:

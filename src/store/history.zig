@@ -131,16 +131,21 @@ fn buildSqlite(built: *Built, start: *const Start) !void {
     errdefer built.deinit();
     const database = built.raw.?;
 
-    try sqlite.exec(database, store_testing.baseline_sqlite_ddl);
-    try sqlite.exec(database, std.fmt.comptimePrint("PRAGMA application_id={d};PRAGMA user_version={d}", .{ schema.application_id, schema.migration_baseline }));
-    try insertBaselineMeta(database, built.root());
-    try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON");
-    if (start.baseline_rows) try sqlite.exec(database, store_testing.baseline_rows);
-    for (stepsBelow(start.format)) |step| for (step.sqlite) |statement| try sqlite.exec(database, statement);
+    // Fixture setup writes a complete starting Store. Commit once before
+    // testing the shipped migration on that Store.
+    {
+        try sqlite.exec(database, "PRAGMA foreign_keys=OFF;PRAGMA legacy_alter_table=ON;BEGIN");
+        errdefer sqlite.rollback(database);
+        try sqlite.exec(database, store_testing.baseline_sqlite_ddl);
+        try sqlite.exec(database, std.fmt.comptimePrint("PRAGMA application_id={d};PRAGMA user_version={d}", .{ schema.application_id, schema.migration_baseline }));
+        try insertBaselineMeta(database, built.root());
+        if (start.baseline_rows) try sqlite.exec(database, store_testing.baseline_rows);
+        for (stepsBelow(start.format)) |step| for (step.sqlite) |statement| try sqlite.exec(database, statement);
+        var format_buffer: [256]u8 = undefined;
+        try sqlite.exec(database, try std.fmt.bufPrintSentinel(&format_buffer, "PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ start.format, start.format }, 0));
+        try sqlite.exec(database, "COMMIT");
+    }
     try sqlite.exec(database, "PRAGMA foreign_keys=ON;PRAGMA legacy_alter_table=OFF");
-
-    var format_buffer: [256]u8 = undefined;
-    try sqlite.exec(database, try std.fmt.bufPrintSentinel(&format_buffer, "PRAGMA user_version={d};UPDATE store_meta SET meta_value='{d}' WHERE meta_key='format'", .{ start.format, start.format }, 0));
 
     try sqlite.exec(database, start.sql.text(.sqlite));
     try expectNoForeignKeyViolations(database);

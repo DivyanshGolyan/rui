@@ -9,6 +9,9 @@ from qualification import pack_promotion_callers, shards, split_build
 _UNSET = object()
 from select_tests import PROMOTION_CORE_TARGETS, PROMOTION_EXTRA_TARGETS, live_mysql_suites, normalize
 
+# The unit producer installs only the native and Store partitions.
+MAIN_UNIT_CACHE_TARGETS = frozenset({"test", "test-native", "test-store"})
+
 
 @dataclass(frozen=True)
 class Plan:
@@ -111,6 +114,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         pr_mysql_migration=pr_job and bool(p.get('mysql_migration', False)),
         pr_mysql_tests=' '.join(p.get('mysql_tests', [])) if pr_job and p.get('mysql_migration', False) else '',
         pr_setup_targets=sorted(set(p['targets']) | set(compile_targets)) if pr_job else [],
+        pr_unit_cache=pr_job and bool(compile_targets) and set(compile_targets) <= MAIN_UNIT_CACHE_TARGETS,
         change_kind=kind.value,
         draft_run=draft_run,
         targets=p['targets'],
