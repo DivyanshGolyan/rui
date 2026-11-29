@@ -612,6 +612,8 @@ UNIT_HARNESS = ("tests/ci/unit_test_runner.py", "tests/ci/store_shards.py", "tes
                 "tests/ci/unit_test_names.py")
 RULES += ((UNIT_HARNESS, ("test-native", "test-store"), ("test-native", "test-store"),
            "Unit harness: the generated test runner and shard launcher of the sharded unit roots"),)
+RULES += ((("tests/ci/unit_store_mysql_times.json",), ("test-store",), (),
+           "Live MySQL Store shard timing profile"),)
 RULES += ((("tests/ci/vaxis_test_owners.json", "tests/ci/verify_vaxis_test_owners.py"),
            VAXIS_CLIPBOARD_TARGETS, VAXIS_CLIPBOARD_TARGETS,
            "Pinned Vaxis invariant owners: verify the external source and reader tests"),)

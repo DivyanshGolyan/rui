@@ -141,14 +141,6 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     const tests = b.allocator.alloc(*std.Build.Step.Compile, identities.len) catch @panic("OOM");
     var runs: Runs = .initFill(null);
     const unit_filters = if (test_filters.len == 0) unitFilters(b) else undefined;
-    const unit_runner: ?std.Build.LazyPath = if (test_filters.len == 0) runner: {
-        const generate = b.addSystemCommand(&.{ "python3", "-B" });
-        generate.addFileArg(b.path("tests/ci/unit_test_runner.py"));
-        generate.addFileArg(std.Build.LazyPath.zig_lib.path(b, "compiler/test_runner.zig"));
-        const output = generate.addOutputFileArg("unit_test_runner.zig");
-        generate.addFileArg(b.path("tests/ci/unit_test_times.json"));
-        break :runner output;
-    } else null;
     const filtered_runner: ?std.Build.Step.Compile.TestRunner = if (test_filters.len != 0) runner: {
         const generate = b.addSystemCommand(&.{ "python3", "-B" });
         generate.addFileArg(b.path("tests/ci/unit_test_runner.py"));
@@ -159,6 +151,15 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     const native_step = b.step(root(.native).target, "Run non-Store unit tests");
     const store_step = b.step(root(.store).target, "Run Store unit tests");
     for (tests, identities) |*entry, identity| {
+        const unit_runner: ?std.Build.LazyPath = if (test_filters.len == 0) runner: {
+            const generate = b.addSystemCommand(&.{ "python3", "-B" });
+            generate.addFileArg(b.path("tests/ci/unit_test_runner.py"));
+            generate.addFileArg(std.Build.LazyPath.zig_lib.path(b, "compiler/test_runner.zig"));
+            const output = generate.addOutputFileArg("unit_test_runner.zig");
+            generate.addFileArg(b.path("tests/ci/unit_test_times.json"));
+            if (identity == .store) generate.addFileArg(b.path("tests/ci/unit_store_mysql_times.json"));
+            break :runner output;
+        } else null;
         const definition = root(identity);
         const partition = if (definition.filtered_only) unit_partition.roots[0] else std.meta.stringToEnum(unit_partition.Root, definition.partition.?) orelse @panic("Unknown unit registry partition");
         const collecting_store = identity == .store and product.rsqlCollect(b);
