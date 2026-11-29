@@ -384,6 +384,7 @@ pub const SubmitMessage = struct {
     scratch: union { plain: MessageReads, receipt: creation_receipt_read.Row, fresh: fresh_selection_read.Row } = undefined,
     target: target_session.Result = null,
     creation: *configuration_domain.ConfigurationReads = undefined,
+    applied: ?*const configuration_domain.Applied = null,
     rejection: message_admission.Rejection = undefined,
     missing: ?required_settings.Missing = null,
     answer: StoredAnswer = undefined,
@@ -418,7 +419,7 @@ pub const SubmitMessage = struct {
             .creation => return t.apply(r, .creation),
             .catalog => return t.apply(r, .catalog),
             .text => {
-                const applied = &t.creation.applied;
+                const applied = t.applied.?;
                 t.head = applied.head;
                 return t.admit(r, applied);
             },
@@ -615,7 +616,7 @@ pub const SubmitMessage = struct {
             try checkFreshSelection(&t.scratch.fresh, t.creation);
             t.fresh_checked = true;
         }
-        switch (try configuration_domain.applyStep(r, &t.request(r), r.faults(), t.creation, ran)) {
+        const applied = switch (try configuration_domain.applyStep(r, &t.request(r), r.faults(), t.creation, ran)) {
             .round => |round| {
                 if (round == .creation and !t.fresh_checked) if (t.input.receipt) |receipt| {
                     t.scratch = .{ .fresh = undefined };
@@ -627,12 +628,13 @@ pub const SubmitMessage = struct {
                     inline else => |tag| @field(rounds.At, @tagName(tag)),
                 } };
             },
-            .accepted => {},
-        }
+            .accepted => |value| value,
+        };
+        t.applied = applied;
         if (t.input.receipt) |receipt| try freshReceipt(t.creation, receipt);
         if (t.input.parts_saving != null) {
-            t.head = t.creation.applied.head;
-            return t.admit(r, &t.creation.applied);
+            t.head = applied.head;
+            return t.admit(r, applied);
         }
         content_domain.lookup(r, &t.creation.message.text);
         return .{ .round = .text };
@@ -690,7 +692,7 @@ pub const SubmitMessage = struct {
     noinline fn admitSaved(t: *SubmitMessage, r: *transition.Round(SubmitMessage), text_id: u64) !transition.Next(SubmitMessage) {
         const command = t.input.command;
         const message = t.reads();
-        const configured: ?*const configuration_domain.Applied = if (command.configuration != null) &t.creation.applied else null;
+        const configured: ?*const configuration_domain.Applied = if (command.configuration != null) t.applied.? else null;
         t.answer = .{ .accepted = true };
         try queueMessageCommand(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer);
         const admission_id = try sourced_input.queue(r, &t.head, .{ .person = command.key.slice() }, text_id);
@@ -727,7 +729,7 @@ pub const SubmitMessage = struct {
                 .admission_id = t.admission_id,
                 .configuration = if (command.configuration != null) t.input.receipt else null,
                 .content = t.acceptedInput(),
-                .session = if (command.configuration != null) t.creation.applied.session else command.session,
+                .session = if (command.configuration != null) t.applied.?.session else command.session,
             },
         };
     }
@@ -1067,7 +1069,6 @@ pub const StartAgent = struct {
         try configuration.parent.value.set(t.input.caller);
         t.creation = r.configurationReads();
         t.creation.* = .{ .next = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } } };
-        t.creation.attach_parent = t.input.attached;
         configuration_domain.prepareConfiguration(r, "", configuration, t.creation);
         return .{ .round = .facts };
     }
@@ -1116,6 +1117,7 @@ pub const StartAgent = struct {
             .configuration = t.input.configuration,
             .initial_skills = t.input.initial_skills,
             .saved = &t.later.saved,
+            .attach_parent = t.input.attached,
         };
     }
 
@@ -1248,6 +1250,7 @@ pub const Configure = struct {
 
     input: Input,
     reads: *configuration_domain.ConfigurationReads = undefined,
+    applied: ?*const configuration_domain.Applied = null,
     projection: union { replay: creation_receipt_read.Row, fresh: fresh_selection_read.Row } = undefined,
     receipt_found: store_access.Found = .missing,
     fresh_checked: bool = false,
@@ -1392,6 +1395,7 @@ pub const Configure = struct {
             },
             .accepted => |value| value,
         };
+        t.applied = applied;
         const command = t.input.command;
         const reads = t.reads;
         reads.command_answer = .{ .accepted = true, .revision = applied.revision, .created = command.session.len == 0 };
@@ -1477,7 +1481,7 @@ pub const Configure = struct {
     pub fn announced(t: *const Configure) ?store_core.Announcement {
         if (t.rejection != null or t.reloaded != null or t.input.command.session.len != 0) return null;
         const callback = t.input.committed orelse return null;
-        return .{ .creation = .{ .callback = callback, .session = t.reads.applied.session.slice() } };
+        return .{ .creation = .{ .callback = callback, .session = t.applied.?.session.slice() } };
     }
 
     pub fn committed(t: *const Configure) Result {
@@ -1487,7 +1491,7 @@ pub const Configure = struct {
         else if (t.reloaded) |result|
             .{ .accepted = .{ .replayed = false, .revision = t.reads.next.revision, .created = false, .session = command.session, .skills = result.reload_status } }
         else
-            .{ .accepted = .{ .replayed = false, .revision = t.reads.applied.revision, .created = command.session.len == 0, .configuration = if (command.session.len == 0) t.input.receipt else null, .session = t.reads.applied.session } };
+            .{ .accepted = .{ .replayed = false, .revision = t.applied.?.revision, .created = command.session.len == 0, .configuration = if (command.session.len == 0) t.input.receipt else null, .session = t.applied.?.session } };
     }
 
     pub fn deinit(t: *Configure) void {
