@@ -97,6 +97,7 @@ jobs:
           set -euo pipefail
           previous=6e8e28d16f5b0b0bce1aec352b311bf0de15fa83
           test "$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/46314865485" --jq .head_sha)" = "$previous"
+          git fetch --no-tags --depth=1 origin "$previous"
           git diff --exit-code "$previous" HEAD -- build.zig build tests .github/actions ':(exclude)build/unit.zig' ':(exclude)build/link_table.json'
           test "$(git diff --name-only "$previous" HEAD -- src)" = src/cli.zig
           archive="$RUNNER_TEMP/mac-unit-optimization.zip"
