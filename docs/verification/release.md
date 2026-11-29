@@ -13,6 +13,7 @@ Nothing runs on `main` per merge.
 Two PRs that pass alone but break `main` together, by compilation or by a test, and a break the PR tier does not select, are caught by [scheduled promotion](#scheduled-promotion) within one three-hour tick, which names the batch commits suspected of each failed step and publishes nothing while HEAD is red.
 The owner accepted, on 18 Nov 2026, that the fast PR tier lets more breaks reach `main` and that they are found there within hours.
 A changed head requires current candidate checks before merge.
+When GitHub's merge preview still uses an older base, Selected checks can build the candidate from the verified main and PR commits. Linux and admission verify and import the exact candidate bundle from that plan, including on an admission-only rerun.
 
 Before admission, a Store schema edit compiles every native and Store unit partition unfiltered on the exact candidate.
 A branch that merged main gets only what its candidate's own diff selects; Scheduled and manual promotions compile every partition on main, so a merge that breaks only a unit partition is found there.

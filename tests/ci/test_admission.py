@@ -149,7 +149,7 @@ class AdmissionTest(unittest.TestCase):
         self.assertLess(plan.index('- name: Require PR Shape'), plan.index(preflight_name))
         self.assertEqual(admission.count("if: ${{ needs.plan.result == 'success' && needs.plan.outputs.screens_required == 'true' }}"), 1)
         self.assertIn('sparse-checkout: |\n            tests/ci\n', admission)
-        self.assertIn('ref: ${{ needs.plan.outputs.candidate_ref }}', admission)
+        self.assertIn("ref: ${{ needs.plan.outputs.candidate_local != '' && github.sha || needs.plan.outputs.candidate_ref }}", admission)
         self.assertIn('run: python3 tests/ci/pr_shape.py --screens', admission)
         self.assertLess(admission.index('- name: Require screen evidence'),
                         admission.index('- name: Require candidate acceptance'))
@@ -516,6 +516,13 @@ class AdmissionTest(unittest.TestCase):
                     self.assertNotEqual(subprocess.run(['bash', '-euc', script],
                         env=dict(env, **{key: result})).returncode, 0)
 
+    def test_candidate_bundle_consumer_can_read_actions_artifacts(self):
+        workflow = CHECK.read_text()
+        worker = job(workflow, 'pr_linux')
+        permissions = worker.split('    permissions:\n', 1)[1].split('    steps:', 1)[0]
+        self.assertRegex(permissions, r'(?m)^      actions: read\b')
+        self.assertRegex(worker, r'fresh_candidate\.py --bundle [^\n]+ --restore')
+
     def test_all_selected_checkouts_use_the_immutable_candidate(self):
         text = CHECK.read_text()
         jobs = re.findall(r'(?m)^  ([a-z_]+):$', text.split('\njobs:', 1)[1])
@@ -525,6 +532,10 @@ class AdmissionTest(unittest.TestCase):
             for checkout in checkouts:
                 with self.subTest(job=name):
                     expected = '${{ github.sha }}' if name in ('plan', 'policy', 'mac_runner') else '${{ needs.plan.outputs.candidate_ref }}'
+                    if name in ('pr_linux', 'admission'):
+                        expected = "${{ needs.plan.outputs.candidate_local != '' && github.sha || needs.plan.outputs.candidate_ref }}"
+                        self.assertIn('CANDIDATE_ARTIFACT: ${{ needs.plan.outputs.candidate_artifact }}', body)
+                        self.assertIn('fresh_candidate.py --bundle "$RUNNER_TEMP/candidate.bundle" --restore', body)
                     self.assertIn('ref: ' + expected, checkout)
         self.assertIn('candidate_ref: ${{ steps.select.outputs.candidate_ref }}', job(text, 'plan'))
         self.assertIn('CANDIDATE_REF: ${{ steps.fresh.outputs.ref || github.sha }}', job(text, 'plan'))
