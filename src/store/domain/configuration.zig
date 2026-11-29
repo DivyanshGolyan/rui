@@ -478,7 +478,6 @@ pub const ConfigurationReads = struct {
     saved_loaded: command_input.ToolsField = undefined,
     creator: ?[session_id.bytes]u8 = null,
     inherits_parent: bool = false,
-    attach_parent: bool = true,
     inherited: parent_settings.Row = undefined,
     parent_lane: Bounded(session_id.bytes) = .{},
     parent_found: store_access.Found = .missing,
@@ -758,6 +757,7 @@ pub const Request = struct {
     initial_skills: ?*const skills_domain.Initial,
     saved: *tool_set.SavedSelection,
     declarations: std.mem.Allocator,
+    attach_parent: bool = true,
 };
 
 pub const ValidationRound = enum { lane, model, saved_tools, saved_loaded, loaded_source, loaded };
@@ -1198,7 +1198,7 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     };
     const creator = if (reads.creator) |*reference| reference else null;
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
-    insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (reads.attach_parent) creator else null, creator, lane);
+    insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (request.attach_parent) creator else null, creator, lane);
     try accept(reads, head, &reads.reference);
     if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
         reads.step.applying.catalog = appending;

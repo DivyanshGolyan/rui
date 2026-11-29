@@ -153,8 +153,6 @@ field-leak store/Store.Store.instance
 field-leak store/Store.Store.touched
 field-leak store/access.Positions.head
 field-leak store/domain/configuration.Applied.head
-field-leak store/domain/configuration.ConfigurationReads.applied
-field-leak store/domain/configuration.ConfigurationReads.attach_parent
 field-leak store/domain/configuration.ConfigurationReads.command_answer
 field-leak store/domain/configuration.ConfigurationReads.lane_tools
 field-leak store/domain/configuration.ConfigurationReads.message
