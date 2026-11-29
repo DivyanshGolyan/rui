@@ -7,9 +7,9 @@ inputs:
   publish:
     description: Allow a trusted main producer to publish on a miss
     default: 'false'
-  save-only:
-    description: Publish the observer emitted by the completed producer
-    default: 'false'
+  publication-key:
+    description: Publish to this exact key selected by the cache policy owner
+    default: ''
 outputs:
   restored:
     description: Whether the exact observer passed its load and rendering check
@@ -19,7 +19,7 @@ runs:
   steps:
     - name: Identify the baseline observer
       id: key
-      if: ${{ inputs.save-only != 'true' }}
+      if: ${{ inputs.publication-key == '' }}
       shell: bash
       env:
         TOOLS: ${{ inputs.tools-identity }}
@@ -61,15 +61,22 @@ runs:
         else
           echo '::warning::The cached baseline screen observer could not be verified; building it from source.'
         fi
-    - name: Remember a missing exact key on trusted main
-      if: ${{ github.ref == 'refs/heads/main' && inputs.publish == 'true' && steps.key.outputs.value != '' && steps.cache.outputs.cache-hit != 'true' }}
+    - name: Record the restore result for the shared cache policy
+      if: ${{ steps.key.outputs.value != '' }}
       shell: bash
       env:
         CACHE_KEY: ${{ steps.key.outputs.value }}
-      run: echo "RUI_CI_SCREEN_WRITE_KEY=$CACHE_KEY" >> "$GITHUB_ENV"
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        PUBLISH: ${{ inputs.publish }}
+      run: |
+        {
+          echo "RUI_CACHE_SCREEN_KEY=$CACHE_KEY"
+          echo "RUI_CACHE_SCREEN_HIT=$CACHE_HIT"
+          echo "RUI_CACHE_SCREEN_PUBLISH=$PUBLISH"
+        } >> "$GITHUB_ENV"
     - name: Stage the independently compiled observer
       id: stage
-      if: ${{ github.ref == 'refs/heads/main' && inputs.save-only == 'true' && env.RUI_CI_SCREEN_WRITE_KEY != '' }}
+      if: ${{ inputs.publication-key != '' }}
       shell: bash
       run: |
         set -euo pipefail
@@ -87,4 +94,4 @@ runs:
       continue-on-error: true
       with:
         path: ${{ runner.temp }}/rui-screen-baseline
-        key: ${{ env.RUI_CI_SCREEN_WRITE_KEY }}
+        key: ${{ inputs.publication-key }}

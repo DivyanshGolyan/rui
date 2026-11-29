@@ -2,7 +2,7 @@ const {execFileSync} = require('node:child_process');
 const {appendFileSync} = require('node:fs');
 
 function saveKey({kind, key, setupOutcome, workOutcome,
-  compilerReady = false, successful = false, runId, runAttempt}) {
+  compilerReady = false, successful = false, publishingScreen = false, screenHit = false, runId, runAttempt}) {
   if (!key) return '';
   if (kind === 'compiler') return compilerReady ? key : '';
   if (setupOutcome !== 'success') return '';
@@ -17,6 +17,8 @@ function saveKey({kind, key, setupOutcome, workOutcome,
       return `${key}-partial-${runId}-${runAttempt}`;
     case 'packages':
       return successful ? key : '';
+    case 'screen':
+      return publishingScreen && !screenHit && workOutcome === 'success' ? key : '';
     default:
       throw new Error(`Unknown cache kind: ${kind}`);
   }
@@ -34,10 +36,12 @@ function publicationKeys(env, prepareBuild = publishBuild) {
     setupOutcome: env.SETUP_OUTCOME, workOutcome: env.WORK_OUTCOME,
     compilerReady: env.RUI_CACHE_COMPILER_READY === 'true',
     successful: env.JOB_SUCCESS === 'true',
+    publishingScreen: env.GITHUB_REF === 'refs/heads/main' && env.RUI_CACHE_SCREEN_PUBLISH === 'true',
+    screenHit: env.RUI_CACHE_SCREEN_HIT === 'true',
     runId: env.GITHUB_RUN_ID, runAttempt: env.GITHUB_RUN_ATTEMPT,
   };
   const keys = {};
-  for (const kind of ['compiler', 'build', 'packages', 'runner']) {
+  for (const kind of ['compiler', 'build', 'packages', 'runner', 'screen']) {
     let key = saveKey({...common, kind, key: env[`RUI_CACHE_${kind.toUpperCase()}_KEY`]});
     if (kind === 'build' && key) {
       try {

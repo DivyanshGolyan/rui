@@ -672,13 +672,37 @@ test('a bad compaction bridge response suppresses only the build publication', (
   try {
     for (const report of reports) {
       assert.deepEqual(publicationKeys(env, () => report),
-        {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner'});
+        {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner', screen: ''});
     }
     assert.deepEqual(publicationKeys(env, () => { throw new Error('child failed'); }),
-      {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner'});
+      {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner', screen: ''});
   } finally { console.log = originalLog; }
   assert.equal(messages.length, reports.length + 1);
   assert.ok(messages.every(line => line.startsWith('Build cache publication declined: ')));
+});
+
+test('the shared cache policy publishes an observer only from eligible complete work', () => {
+  const key = 'exact-screen-key';
+  for (const source of ['refs/heads/main', 'refs/pull/42/merge']) {
+    for (const publish of ['true', 'false']) {
+      for (const hit of ['true', 'false', '']) {
+        for (const setup of ['success', 'failure']) {
+          for (const work of ['success', 'failure', 'cancelled', 'skipped']) {
+            const env = {...publisherEnv(work), GITHUB_REF: source, SETUP_OUTCOME: setup,
+              RUI_CACHE_SCREEN_KEY: key, RUI_CACHE_SCREEN_HIT: hit, RUI_CACHE_SCREEN_PUBLISH: publish};
+            const allowed = source === 'refs/heads/main' && publish === 'true' && hit !== 'true' &&
+              setup === 'success' && work === 'success';
+            assert.equal(publicationKeys(env, () => ({key: ''})).screen, allowed ? key : '');
+          }
+        }
+      }
+    }
+  }
+  const publisher = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
+  assert.match(publisher, /publication-key: \$\{\{ steps.save-keys.outputs.screen-key \}\}/);
+  const observer = readFileSync(`${__dirname}/../../.github/actions/setup/screen-cache/action.yml`, 'utf8');
+  assert.match(observer, /key: \$\{\{ inputs.publication-key \}\}/);
+  assert.doesNotMatch(observer, /^\s+restore-keys:/m);
 });
 
 test('real publication bridge declines untrimmed Linux partials and complete candidates without qualified work', () => {

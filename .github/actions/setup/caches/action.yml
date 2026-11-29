@@ -226,7 +226,7 @@ runs:
           !.zig-cache/o/ci-compiled
         key: ${{ steps.save-keys.outputs.runner-key }}
     - uses: ./.github/actions/setup/screen-cache
-      if: ${{ inputs.save-only == 'true' && inputs.setup-outcome == 'success' && inputs.work-outcome == 'success' && env.RUI_CI_SCREEN_WRITE_KEY != '' }}
+      if: ${{ inputs.save-only == 'true' && steps.save-keys.outputs.screen-key != '' }}
       continue-on-error: true
       with:
-        save-only: 'true'
+        publication-key: ${{ steps.save-keys.outputs.screen-key }}
