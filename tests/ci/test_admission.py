@@ -141,14 +141,21 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn('screens_required: ${{ steps.shape.outputs.screens_required }}', plan)
         self.assertIn('- name: Require PR Shape\n        id: shape', plan)
         self.assertIn('python3 tests/ci/pr_shape.py "$BASE"', plan)
-        self.assertEqual(admission.count("if: ${{ needs.plan.outputs.screens_required == 'true' }}"), 1)
+        preflight_name = '- name: Require screen evidence before starting Linux'
+        preflight = plan.split(preflight_name, 1)[1].split('\n      - ', 1)[0]
+        self.assertIn("github.event_name == 'pull_request' && !github.event.pull_request.draft", preflight)
+        self.assertIn("steps.main_red.outputs.main_red == '' && steps.shape.outputs.screens_required == 'true'", preflight)
+        self.assertIn('run: python3 tests/ci/pr_shape.py --screens', preflight)
+        self.assertLess(plan.index('- name: Require PR Shape'), plan.index(preflight_name))
+        self.assertEqual(admission.count("if: ${{ needs.plan.result == 'success' && needs.plan.outputs.screens_required == 'true' }}"), 1)
         self.assertIn('sparse-checkout: |\n            tests/ci\n', admission)
         self.assertIn('ref: ${{ needs.plan.outputs.candidate_ref }}', admission)
         self.assertIn('run: python3 tests/ci/pr_shape.py --screens', admission)
         self.assertLess(admission.index('- name: Require screen evidence'),
                         admission.index('- name: Require candidate acceptance'))
+        screen_step = admission.split('- name: Require screen evidence', 1)[1].split('\n      - ', 1)[0]
         for name in ('PR_BODY', 'PR_NUMBER', 'GITHUB_REPOSITORY', 'GH_TOKEN'):
-            screen_step = admission.split('- name: Require screen evidence', 1)[1].split('\n      - ', 1)[0]
+            self.assertIn(name + ':', preflight)
             self.assertIn(name + ':', screen_step)
 
     def test_cold_native_compile_budget_does_not_extend_runtime_deadlines(self):
