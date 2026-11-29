@@ -24,7 +24,7 @@ pub fn build(b: *std.Build) void {
         .{ .description = "local Debug product with pauses", .artifact = product.addPauseRui(b, mac, .Debug, "mac-explicit-pauses", null), .mode = .Debug, .sqlite = .Debug },
         .{ .description = "shipping macOS product", .artifact = product.addRui(b, mac, .ReleaseSafe, "mac-release", null), .pauses = false },
         .{ .description = "shipping Linux product", .artifact = product.addRui(b, linux, .ReleaseSafe, "linux-release", null), .pauses = false },
-        .{ .description = "Linux PR product", .artifact = product.addIntegrationRui(b, linux, "linux-pr-product", null, true, product.buildIdentity(b)), .pauses = false, .llvm = false },
+        .{ .description = "Linux PR product core", .artifact = product.addPrActorCore(b, linux, null), .pauses = false, .llvm = false },
     };
     for (cases) |case| {
         const artifact = case.artifact;

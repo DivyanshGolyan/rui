@@ -141,19 +141,9 @@ pub fn build(b: *std.Build) void {
     product.configureTerminalEditor(b, terminal_notice);
 
     const production_safe = product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport);
-    const pr_actor_core: ?*std.Build.Step.Compile = shared: {
-        if (!pr_ci) break :shared null;
-        var selected = std.mem.splitScalar(u8, ci_targets orelse break :shared null, ',');
-        while (selected.next()) |name| {
-            if (std.mem.eql(u8, name, "upgrade-integration"))
-                break :shared product.addPrActorCore(b, target, pinned_transport);
-        }
-        break :shared null;
-    };
+    const pr_actor_core = if (pr_ci) product.addPrActorCore(b, target, pinned_transport) else null;
     const release_safe_compile = if (pr_actor_core) |core|
         product.linkPrActor(b, core, "rui-pr-check", product.buildIdentity(b))
-    else if (pr_ci)
-        product.addIntegrationRui(b, target, "rui-pr-check", pinned_transport, pr_ci, product.buildIdentity(b))
     else
         production_safe;
     // Promotion tests the release archive's own executable instead of compiling a second ReleaseSafe rui.
