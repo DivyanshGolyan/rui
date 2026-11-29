@@ -307,10 +307,6 @@ pub const Watch = struct {
         }
     }
 
-    fn compareCheckRunIds(a: u64, b: u64) std.math.Order {
-        return std.math.order(a, b);
-    }
-
     fn observeCheckRuns(self: *Watch, checks: []const Check) bool {
         // Reject overflow before reading or replacing the earlier complete set.
         var run_count: usize = 0;
@@ -322,7 +318,7 @@ pub const Watch = struct {
         const previous = self.pending_check_runs[0..self.pending_check_run_count];
         for (checks) |check| {
             if (check.source == .check_run and check.state == .failure and
-                std.sort.binarySearch(u64, previous, check.id, compareCheckRunIds) != null) return true;
+                std.mem.indexOfScalar(u64, previous, check.id) != null) return true;
         }
         self.pending_check_run_count = 0;
         for (checks) |check| {
@@ -331,7 +327,6 @@ pub const Watch = struct {
                 self.pending_check_run_count += 1;
             }
         }
-        std.mem.sortUnstable(u64, self.pending_check_runs[0..self.pending_check_run_count], {}, comptime std.sort.asc(u64));
         return false;
     }
 

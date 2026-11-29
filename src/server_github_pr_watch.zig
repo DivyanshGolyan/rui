@@ -131,10 +131,10 @@ const Worker = struct {
         }
     }
 
-    fn pollOnce(self: *Worker, state: *watch.Watch, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey) error{Cancelled}!watch.Watch.Decision {
-        if (self.expired()) return state.step(.expired);
+    fn pollOnce(self: *Worker, state_machine: *watch.Watch, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey) error{Cancelled}!watch.Watch.Decision {
+        if (self.expired()) return state_machine.step(.expired);
         var hint: ?i64 = null;
-        var observed = self.fetchOnce(secret, login, pr, &hint) catch |err| return state.step(.{ .failed = .{
+        var observed = self.fetchOnce(secret, login, pr, &hint) catch |err| return state_machine.step(.{ .failed = .{
             .fault = switch (err) {
                 error.Cancelled => return error.Cancelled,
                 error.AuthenticationFailed, error.IdentityMismatch => .revoked,
@@ -148,7 +148,7 @@ const Worker = struct {
             .remaining_ms = self.remainingMs(),
         } });
         defer observed.deinit(self.allocator);
-        return state.observe(observed.observation) catch state.step(.{ .failed = .{
+        return state_machine.observe(observed.observation) catch state_machine.step(.{ .failed = .{
             .fault = .transient,
             .seen_at = @intCast(std.Io.Clock.real.now(self.io).toSeconds()),
             .remaining_ms = self.remainingMs(),
