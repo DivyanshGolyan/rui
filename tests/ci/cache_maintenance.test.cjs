@@ -130,6 +130,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.deepEqual(order, ['prefix-deps', 'prefix-part', 'prefix-seed']);
   const workflows = `${root}/.github/workflows`;
   const parts = new Set(['all']);
+  const prCacheChoice = "${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'compiled' }}";
   for (const file of readdirSync(workflows).filter(file => file.endsWith('.yml'))) {
     for (const [, part] of readFileSync(`${workflows}/${file}`, 'utf8').matchAll(/^\s+(?:check|cache)-part: (.*?)\s*$/gm)) {
       if (part === '${{ matrix.part }}') {
@@ -139,6 +140,11 @@ test('build restores keep each part apart and seed parts without snapshots from 
           assert.match(value, /^[a-z][a-z0-9-]*$/);
           parts.add(value);
         }
+        continue;
+      }
+      if (file === 'check.yml' && part === prCacheChoice) {
+        parts.add('compiled');
+        parts.add('compiled-unit');
         continue;
       }
       assert.match(part, /^[a-z][a-z0-9-]*$/, `${file} names check part ${part}`);
@@ -154,13 +160,18 @@ test('build restores keep each part apart and seed parts without snapshots from 
   const producer = setupOf(job('linux_build'));
   assert.match(producer, /^ +check-part: compiled$/m);
   assert.match(producer, /^ +publish-caches: \$\{\{ github\.ref == 'refs\/heads\/main' && /m);
+  assert.equal(prPart, prCacheChoice);
+  assert.match(setupOf(job('linux_build_unit')), /^ +check-part: compiled-unit$/m);
   const v2 = `rui-build-v2-Linux-X64-0.17.1-${'a'.repeat(64)}-`;
-  const prKeys = nameKeys(prPart, 'd'.repeat(64), 'b'.repeat(64));
-  assert.deepEqual(order.map(output => prKeys[output]).filter(key => key !== ''), [
-    `rui-build-v4-Linux-X64-0.17.1-${'a'.repeat(64)}-compiled.${'d'.repeat(64)}-`,
-    `rui-build-v4-Linux-X64-0.17.1-${'a'.repeat(64)}-compiled.`,
-    `${v2}baseline.${'d'.repeat(64)}-`,
-  ], 'linux pr restores main\'s compiled producer snapshot');
+  const v4 = v2.replace('v2', 'v4');
+  for (const [part, prefix] of [['compiled', v4], ['compiled-unit', v2]]) {
+    const keys = nameKeys(part, 'd'.repeat(64), 'b'.repeat(64));
+    assert.deepEqual(order.map(output => keys[output]).filter(key => key !== ''), [
+      `${prefix}${part}.${'d'.repeat(64)}-`,
+      `${prefix}${part}.`,
+      `${v2}baseline.${'d'.repeat(64)}-`,
+    ], `linux PR can restore main's ${part} producer`);
+  }
   assert.match(prSetup, /^ +publish-caches: 'false'$/m);
   const setupAction = readFileSync(`${root}/.github/actions/setup/action.yml`, 'utf8');
   assert.match(setupAction, /- uses: \.\/\.github\/actions\/setup\/caches\n +id: caches\n +with:\n +check-part: \$\{\{ inputs\.cache-part \|\| inputs\.check-part \}\}\n/,
