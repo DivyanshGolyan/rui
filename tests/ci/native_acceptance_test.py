@@ -98,14 +98,15 @@ const std = @import("std");
 const ci = @import("build/ci.zig");
 pub fn build(b: *std.Build) void {
     const target = b.step("overlap", "Prove independent acceptance overlaps");
+    const buffering = b.option(enum { none, one, both }, "buffering", "Buffer acceptance output") orelse .none;
     for ([_][]const u8{ "first", "second" }) |name| {
         const run = b.addSystemCommand(&.{"python3"});
         run.addFileArg(b.path("peer.py"));
         run.addArg(name);
         target.dependOn(&run.step);
+        if (buffering == .one and std.mem.eql(u8, name, "first")) ci.bufferAcceptance(b, run);
     }
-    if (b.option(bool, "buffered", "Buffer acceptance output") orelse true)
-        ci.concurrentAcceptance(b);
+    if (buffering == .both) ci.concurrentAcceptance(b);
 }
 ''')
             (root / "peer.py").write_text('''
@@ -118,13 +119,13 @@ with socket.create_connection(("127.0.0.1", int(os.environ["OVERLAP_PORT"])), ti
     print(f"{sys.argv[1]} overlap observed={observed}", flush=True)
     sys.exit(0 if observed else 42)
 ''')
-            for buffered in (True, False):
-                with self.subTest(buffered=buffered), socket.socket() as server:
+            for buffering in ("none", "one", "both"):
+                buffered = buffering != "none"
+                with self.subTest(buffering=buffering), socket.socket() as server:
                     server.bind(("127.0.0.1", 0))
                     server.listen(2)
                     server.settimeout(120)
-                    command = ["zig", "build", "overlap", "-j2", "--summary", "all",
-                               "-Dbuffered=" + str(buffered).lower()]
+                    command = ["zig", "build", "overlap", "-j2", "--summary", "all", f"-Dbuffering={buffering}"]
                     peers = []
                     started = []
                     with subprocess.Popen(command, cwd=root,

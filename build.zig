@@ -545,6 +545,13 @@ pub fn build(b: *std.Build) void {
     process_integrations.addFileArg(ci.path(terminal_notice));
     process_integrations.addFileArg(ci.path(mysql_launch_admin));
     process_integrations.step.dependOn(&format.step);
+    // The execution shell cases use private SQLite Stores. The Linux native
+    // and Store roots keep their existing shared-terminal order and live-engine setup.
+    if (check_part == .execution and ci.directory != null and b.graph.host.result.os.tag == .linux and
+        std.mem.eql(u8, b.graph.environ_map.get("RUI_LINUX_EXECUTION_OVERLAP") orelse "", "true"))
+    {
+        ci_module.bufferAcceptance(b, process_integrations);
+    }
     const native_gate = if (check_part == .execution) full_check_step else &process_integrations.step;
     unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs);
     if (unit_module.includes("check-full", check_part, .native_pair)) {

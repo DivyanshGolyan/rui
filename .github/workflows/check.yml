@@ -27,6 +27,10 @@ on:
         description: Record Linux producer cache contents and filesystem reuse
         type: boolean
         default: false
+      linux_execution_overlap:
+        description: Time the Linux full execution shell cases beside the unit roots
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -59,7 +63,7 @@ permissions:
   checks: read
 
 concurrency:
-  group: selected-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}${{ inputs.promotion && format('-promotion-{0}', github.workflow) || '' }}${{ inputs.compile_only && '-compile' || '' }}
+  group: selected-${{ github.event_name }}-${{ github.event.pull_request.head.repo.full_name || github.repository }}-${{ github.event.pull_request.head.ref || github.ref_name }}${{ inputs.promotion && format('-promotion-{0}', github.workflow) || '' }}${{ inputs.compile_only && '-compile' || '' }}${{ inputs.linux_execution_overlap && '-execution-overlap' || '' }}
   cancel-in-progress: true
 
 # Cache timeout accounting, not a setup deadline:
@@ -813,6 +817,7 @@ jobs:
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
+          RUI_LINUX_EXECUTION_OVERLAP: ${{ !inputs.promotion && github.event_name == 'workflow_dispatch' && inputs.linux_execution_overlap }}
           PACKED_GROUPS: ${{ toJSON(matrix.groups || fromJSON('[]')) }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}

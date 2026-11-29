@@ -123,12 +123,16 @@ fn concurrentStep(b: *std.Build, step: *std.Build.Step, visited: *std.AutoHashMa
             .output_file, .output_file_dep, .output_directory => return,
             else => {},
         };
-        run.argv.insertSlice(b.allocator, 0, &.{
-            .{ .bytes = "sh" },              .{ .bytes = "-c" },
-            .{ .bytes = "exec \"$@\" >&2" }, .{ .bytes = "rui-acceptance" },
-        }) catch @panic("OOM");
-        run.expectExitCode(0);
-        run.has_side_effects = true;
+        bufferAcceptance(b, run);
     }
     for (step.dependencies.items) |dependency| concurrentStep(b, dependency, visited);
+}
+
+pub fn bufferAcceptance(b: *std.Build, run: *std.Build.Step.Run) void {
+    run.argv.insertSlice(b.allocator, 0, &.{
+        .{ .bytes = "sh" },              .{ .bytes = "-c" },
+        .{ .bytes = "exec \"$@\" >&2" }, .{ .bytes = "rui-acceptance" },
+    }) catch @panic("OOM");
+    run.expectExitCode(0);
+    run.has_side_effects = true;
 }
