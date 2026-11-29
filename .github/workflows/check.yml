@@ -1120,7 +1120,10 @@ jobs:
           COMPILE_ONLY: ${{ needs.plan.outputs.compile_only }}
         run: bash tests/ci/require_linux_parts.sh
       - name: Name each failed job and its cause
-        if: ${{ failure() && !github.event.pull_request.draft }}
+        if: ${{ failure() }}
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B tests/ci/failure_cause.py explain
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
+        run: |
+          if [ "$PR_DRAFT" = true ]; then exit 0; fi
+          python3 -B tests/ci/failure_cause.py explain
