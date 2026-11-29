@@ -147,15 +147,15 @@ AssertionError
                 self.assertEqual(self.plan()[1][0][1], command)
 
     def test_single_pr_job_reruns_the_failed_phase_with_its_logged_targets(self):
-        def pr_job(step):
+        def pr_job(step, run_step=prepush.PR_RUN_STEP):
             failed = job("linux pr")
             failed["steps"] = [dict(name="Policy checks", conclusion="success"),
                                dict(name="Compile only the binaries the selected targets need",
                                     conclusion="failure" if step == "compile" else "success"),
-                               dict(name="Run selected targets on SQLite, stopping at the first failure",
-                                    conclusion="failure" if step == "run" else "skipped" if step == "compile" else "success"),
-                               dict(name="Fail for the policy or format checks that failed above",
-                                    conclusion="failure" if step == "policy" else "skipped")]
+                               dict(name="Require successful policy checks before testing",
+                                    conclusion="failure" if step == "policy" else "skipped"),
+                               dict(name=run_step,
+                                    conclusion="failure" if step == "run" else "skipped")]
             return failed
 
         compile_env = 'env:\n  TARGETS: ["test-store","request-wait-integration","test-logic"]\n'
@@ -188,6 +188,13 @@ AssertionError
                        log=compile_env + run_env + "error: 'store.tests.test.queued input is pending' failed\n")
         self.assertIsInstance(self.plan()[1][0][1], prepush.Skipped,
                               "a unit failure outside the run step cannot borrow the run step's targets")
+        _, log, expected = cases[1]
+        self.configure(run=dict(RUN, run_attempt=10),
+                       jobs=[pr_job("run", "Run selected targets on SQLite, stopping at the first failure")], log=log)
+        command = self.plan()[1][0][1]
+        if isinstance(command, prepush.NeedsMySQL):
+            command = command.command
+        self.assertEqual(command[command.index("zig"):], expected)
 
     def test_policy_unittest_uses_module_and_test_filter(self):
         self.configure(jobs=[job("policy")], log="FAIL: test_empty_diff_runs_nothing (test_prepush.PrepushTest.test_empty_diff_runs_nothing)\n"

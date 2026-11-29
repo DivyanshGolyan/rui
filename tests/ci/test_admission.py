@@ -335,18 +335,23 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn('uses: ./.github/actions/policy\n', job(CHECK.read_text(), 'policy'))
         self.assertIn('      run: bash .github/actions/policy/checks.sh\n', POLICY.read_text())
 
-    def test_policy_beside_the_compile_keeps_its_status_and_fails_the_job_through_its_final_gate(self):
+    def test_policy_beside_the_compile_keeps_its_status_and_blocks_selected_tests(self):
         workflow = job(CHECK.read_text(), 'pr_linux')
         compile_step = step_script(workflow, 'Compile only the binaries the selected targets need')
-        gate = 'Fail for the policy or format checks that failed above'
+        gate = 'Require successful policy checks before testing'
         gate_script = step_script(workflow, gate)
+        self.assertLess(workflow.index(gate), workflow.index('Wait for MySQL 8.4\n'))
+        self.assertLess(workflow.index(gate), workflow.index('Run selected targets, stopping'))
+        self.assertNotIn('continue-on-error', workflow.split('- name: Check formatting\n', 1)[1].split('\n      - ', 1)[0])
         gate_if = re.search(r'(?m)^        if: \$\{\{ (.*) \}\}$',
                             workflow.split(f'      - name: {gate}\n', 1)[1].split('\n      - ', 1)[0])[1]
 
-        def gate_runs(policy):
-            expression = gate_if.replace('!cancelled()', 'True').replace('&&', ' and ').replace('||', ' or ')
+        def gate_runs(policy, compiled):
+            expression = gate_if.replace('success()', repr(compiled)).replace('&&', ' and ')
             expression = expression.replace('steps.compile.outputs.policy', repr(policy))
-            return eval(expression.replace('steps.format.outcome', repr('success')), {})
+            return eval(expression, {})
+
+        self.assertTrue(gate_runs('', True))
 
         plan = {'linux_compile_targets': '["test-logic"]', 'policy_skips': '["test_unchanged"]'}
         step_env = re.search(r'(?ms)^      - name: Compile only the binaries the selected targets need\n.*?^        run:',
@@ -384,10 +389,10 @@ class AdmissionTest(unittest.TestCase):
                 self.assertIn('policy log line', result.stdout)
                 self.assertIn('compile log line', result.stdout)
                 outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
-                self.assertEqual(gate_runs(outputs.get('policy', '')), policy != 'passes')
-                if policy != 'passes':
+                self.assertEqual(gate_runs(outputs.get('policy', ''), code == 0), code == 0 and policy != 'passes')
+                if code == 0 and policy != 'passes':
                     failed = subprocess.run(['bash', '-euc', gate_script], capture_output=True, text=True,
-                                            env=dict(POLICY=outputs['policy'], FORMAT='success'))
+                                            env=dict(POLICY=outputs['policy']))
                     self.assertNotEqual(failed.returncode, 0)
 
     def test_every_policy_check_runs_after_another_fails_and_any_failure_fails_the_suite(self):
