@@ -523,13 +523,15 @@ class PrModeTest(unittest.TestCase):
             self.assertNotIn(".strip", constructor)
 
     def test_backend_and_job_limit_cover_each_event_and_platform(self):
-        for event, system, machine, fast in (
-                (event, system, machine,
-                 event == "pull_request" and system == "Linux" and machine == "x86_64")
+        for event, focused, system, machine, fast in (
+                (event, focused, system, machine,
+                 (event == "pull_request" or (event == "workflow_dispatch" and focused == "true"))
+                 and system == "Linux" and machine == "x86_64")
                 for event in ("pull_request", "workflow_dispatch", "workflow_call", "push")
+                for focused in ("true", "false")
                 for system, machine in (("Linux", "x86_64"), ("Linux", "aarch64"), ("Darwin", "arm64"))):
-            with self.subTest(event=event, system=system, machine=machine), \
-                    patch.dict(os.environ, GITHUB_EVENT_NAME=event), \
+            with self.subTest(event=event, focused=focused, system=system, machine=machine), \
+                    patch.dict(os.environ, GITHUB_EVENT_NAME=event, RUI_FOCUSED_DIAGNOSTIC=focused), \
                     patch.object(build_artifact.platform, "system", return_value=system), \
                     patch.object(build_artifact.platform, "machine", return_value=machine), \
                     patch.object(build_artifact, "git", return_value="tree"), \
