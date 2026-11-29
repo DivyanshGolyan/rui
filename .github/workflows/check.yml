@@ -38,6 +38,10 @@ on:
         description: Run the full suite on Linux and macOS and name each failing job's suspects in the batch
         required: true
         type: boolean
+      upgrade-owns-startup:
+        description: This promotion requires the same native startup witness in the upgrade tier
+        type: boolean
+        default: false
       # main-build.yml after each merge: never a test, never a promotion.
       compile_only:
         description: Compile every gate and unit root and type-check macOS; run no tests
@@ -837,6 +841,7 @@ jobs:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
           CLOCK_WITNESSES: ${{ inputs.promotion && runner.environment == 'github-hosted' && '--parallel-clock-witnesses' || '' }}
+          RUI_UPGRADE_OWNS_STARTUP: ${{ inputs.promotion && inputs.upgrade-owns-startup }}
           PACKED_GROUPS: ${{ toJSON(matrix.groups || fromJSON('[]')) }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
@@ -974,6 +979,7 @@ jobs:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
           CLOCK_WITNESSES: ${{ inputs.promotion && runner.environment == 'github-hosted' && '--parallel-clock-witnesses' || '' }}
+          RUI_UPGRADE_OWNS_STARTUP: ${{ inputs.promotion && inputs.upgrade-owns-startup }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
