@@ -124,17 +124,17 @@ const Worker = struct {
         var state_machine: watch.Watch = .{ .pacing = self.pacing, .seed = self.seed };
         while (true) {
             if (self.cancel.load(.acquire)) return error.Cancelled;
-            switch (state_machine.step(try self.observe(secret, login, pr))) {
+            switch (try self.pollOnce(&state_machine, secret, login, pr)) {
                 .wait_ms => |milliseconds| try self.wait(milliseconds),
                 .end => |ending| return self.end(ending.outcome, ending.latest, ending.retry_at),
             }
         }
     }
 
-    fn observe(self: *Worker, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey) error{Cancelled}!watch.Watch.Event {
-        if (self.expired()) return .expired;
+    fn pollOnce(self: *Worker, state: *watch.Watch, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey) error{Cancelled}!watch.Watch.Decision {
+        if (self.expired()) return state.step(.expired);
         var hint: ?i64 = null;
-        var observed = self.fetchOnce(secret, login, pr, &hint) catch |err| return .{ .failed = .{
+        var observed = self.fetchOnce(secret, login, pr, &hint) catch |err| return state.step(.{ .failed = .{
             .fault = switch (err) {
                 error.Cancelled => return error.Cancelled,
                 error.AuthenticationFailed, error.IdentityMismatch => .revoked,
@@ -146,14 +146,13 @@ const Worker = struct {
             .retry_at = hint,
             .seen_at = @intCast(std.Io.Clock.real.now(self.io).toSeconds()),
             .remaining_ms = self.remainingMs(),
-        } };
+        } });
         defer observed.deinit(self.allocator);
-        const reduced = watch.reduce(null, observed.observation) catch return .{ .failed = .{
+        return state.observe(observed.observation) catch state.step(.{ .failed = .{
             .fault = .transient,
             .seen_at = @intCast(std.Io.Clock.real.now(self.io).toSeconds()),
             .remaining_ms = self.remainingMs(),
-        } };
-        return .{ .observed = .{ .snapshot = reduced.snapshot, .coverage = reduced.coverage } };
+        } });
     }
 
     fn fetchOnce(self: *Worker, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, retry_at: *?i64) !fetch.Result {

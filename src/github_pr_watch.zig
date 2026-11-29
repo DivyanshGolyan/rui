@@ -45,6 +45,9 @@ pub const Reviews = enum { none, pending, approved, changes_requested, incomplet
 pub const Coverage = enum { complete, partial };
 pub const CheckState = enum { pending, success, failure, neutral, skipped };
 pub const CheckSource = enum { check_run, commit_status };
+pub const observation_page_size = 100;
+pub const observation_page_limit = 10;
+const max_check_runs = observation_page_size * observation_page_limit;
 
 pub const Check = struct {
     source: CheckSource,
@@ -241,6 +244,9 @@ pub const Watch = struct {
     baseline: ?Snapshot = null,
     latest: ?Latest = null,
     failures: u8 = 0,
+    // One worker owns at most 8,000 bytes of pending Check Run IDs on its stack.
+    pending_check_runs: [max_check_runs]u64 = undefined,
+    pending_check_run_count: usize = 0,
 
     pub const Fault = enum {
         revoked,
@@ -252,21 +258,36 @@ pub const Watch = struct {
 
     pub const Event = union(enum) {
         expired,
-        observed: struct { snapshot: Snapshot, coverage: Coverage },
+        observed: struct { snapshot: Snapshot, coverage: Coverage, checks: []const Check = &.{} },
         failed: struct { fault: Fault, retry_at: ?i64 = null, seen_at: i64, remaining_ms: u64 },
     };
 
     pub const End = struct { outcome: Outcome, latest: ?Latest = null, retry_at: ?i64 = null };
     pub const Decision = union(enum) { wait_ms: u64, end: End };
 
+    pub fn observe(self: *Watch, observation: Observation) error{HeadChanged}!Decision {
+        const reduced = try reduce(null, observation);
+        return self.step(.{ .observed = .{
+            .snapshot = reduced.snapshot,
+            .coverage = reduced.coverage,
+            .checks = observation.checks,
+        } });
+    }
+
     pub fn step(self: *Watch, event: Event) Decision {
         switch (event) {
             .expired => return self.ended(.no_change, null),
             .observed => |observed| {
                 const first = self.baseline orelse observed.snapshot;
-                self.latest = .{ .snapshot = observed.snapshot, .changed = changesBetween(first, observed.snapshot), .coverage = observed.coverage };
+                var changed = changesBetween(first, observed.snapshot);
+                if (changed.head) self.pending_check_run_count = 0;
+                const newly_failed = !changed.head and observed.snapshot.checks != .incomplete and
+                    self.observeCheckRuns(observed.checks);
+                changed.checks = changed.checks or newly_failed;
+                self.latest = .{ .snapshot = observed.snapshot, .changed = changed, .coverage = observed.coverage };
                 self.baseline = rebase(first, observed.snapshot);
                 if (endingOutcome(first, observed.snapshot)) |outcome| return self.ended(outcome, null);
+                if (newly_failed) return self.ended(.changed, null);
                 self.failures = 0;
                 return .{ .wait_ms = self.pacing.poll_ms + self.jitter(self.pacing.poll_jitter_ms) };
             },
@@ -284,6 +305,34 @@ pub const Watch = struct {
                 },
             },
         }
+    }
+
+    fn compareCheckRunIds(a: u64, b: u64) std.math.Order {
+        return std.math.order(a, b);
+    }
+
+    fn observeCheckRuns(self: *Watch, checks: []const Check) bool {
+        // Reject overflow before reading or replacing the earlier complete set.
+        var run_count: usize = 0;
+        for (checks) |check| {
+            if (check.source == .check_run) run_count += 1;
+        }
+        if (run_count > max_check_runs) return false;
+
+        const previous = self.pending_check_runs[0..self.pending_check_run_count];
+        for (checks) |check| {
+            if (check.source == .check_run and check.state == .failure and
+                std.sort.binarySearch(u64, previous, check.id, compareCheckRunIds) != null) return true;
+        }
+        self.pending_check_run_count = 0;
+        for (checks) |check| {
+            if (check.source == .check_run and check.state == .pending) {
+                self.pending_check_runs[self.pending_check_run_count] = check.id;
+                self.pending_check_run_count += 1;
+            }
+        }
+        std.mem.sortUnstable(u64, self.pending_check_runs[0..self.pending_check_run_count], {}, comptime std.sort.asc(u64));
+        return false;
     }
 
     fn ended(self: *const Watch, outcome: Outcome, retry_at: ?i64) Decision {
@@ -678,4 +727,72 @@ test "PRW-63 an account choice lists the sorted logins or asks for authenticatio
     var buffer: [max_resolution_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("{\"outcome\":\"auth_required\",\"host\":\"github.com\"}", try encodeAccountChoice(&buffer, &.{}));
     try std.testing.expectEqualStrings("{\"outcome\":\"account_required\",\"host\":\"github.com\",\"usernames\":[\"alice\",\"bob_2\"]}", try encodeAccountChoice(&buffer, &.{ "alice", "bob_2" }));
+}
+
+fn checkRun(id: u64, state: CheckState) Check {
+    return .{ .source = .check_run, .identity = @splat(@truncate(id)), .updated_at = @intCast(id), .id = id, .state = state };
+}
+
+fn observeChecks(state: *Watch, head: Digest, lifecycle: Lifecycle, coverage: Coverage, checks: []const Check) !Watch.Decision {
+    return state.observe(.{
+        .observed_at = 7,
+        .head_before = head,
+        .head_after = head,
+        .lifecycle = lifecycle,
+        .checks = checks,
+        .checks_coverage = coverage,
+        .reviews = &.{},
+        .reviews_coverage = .complete,
+        .review_requested = false,
+    });
+}
+
+test "a pending Check Run failing ends a same-head watch whose checks were already failing" {
+    const head: Digest = @splat(0xab);
+    const historical = checkRun(1, .failure);
+    const pending = checkRun(2, .pending);
+    const failed = checkRun(2, .failure);
+    var state: Watch = .{ .pacing = .{}, .seed = 0 };
+    for (0..2) |_| {
+        try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, pending })) == .wait_ms);
+    }
+    try std.testing.expect((try observeChecks(&state, head, .open, .partial, &.{ historical, failed })) == .wait_ms);
+    var oversized: [max_check_runs + 1]Check = undefined;
+    for (&oversized, 0..) |*run, index| run.* = checkRun(index + 1, .failure);
+    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &oversized)) == .wait_ms);
+    const ended = try observeChecks(&state, head, .open, .complete, &.{ historical, failed });
+    try expectEnd(.changed, null, ended);
+    var buffer: [max_resolution_bytes]u8 = undefined;
+    const text = try encodeOutcome(&buffer, ended.end.outcome, ended.end.latest, ended.end.retry_at);
+    try std.testing.expectEqualStrings(
+        "{\"outcome\":\"changed\",\"snapshot\":{\"observed_at\":7,\"head_sha\":\"abababababababababababababababababababab\",\"lifecycle\":\"open\",\"checks\":\"failing\",\"reviews\":\"none\"},\"changed\":[\"checks\"],\"coverage\":\"complete\"}",
+        text,
+    );
+}
+
+test "only a previously pending Check Run ID counts as a new failure" {
+    const head: Digest = @splat(0xab);
+    const historical = checkRun(1, .failure);
+    const pending = checkRun(2, .pending);
+    const failed = checkRun(2, .failure);
+    const rerun_pending = checkRun(3, .pending);
+    const rerun_failed = checkRun(3, .failure);
+    var state: Watch = .{ .pacing = .{}, .seed = 0 };
+    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, pending })) == .wait_ms);
+    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, rerun_failed })) == .wait_ms);
+    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, failed, rerun_failed })) == .wait_ms);
+    try std.testing.expect((try observeChecks(&state, head, .open, .partial, &.{ historical, rerun_pending })) == .wait_ms);
+    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, rerun_failed })) == .wait_ms);
+    const next_run = checkRun(4, .pending);
+    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, next_run })) == .wait_ms);
+    try expectEnd(.changed, null, try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure) }));
+}
+
+test "a head change does not carry pending Check Run IDs onto the new head" {
+    const historical = checkRun(1, .failure);
+    var state: Watch = .{ .pacing = .{}, .seed = 0 };
+    try std.testing.expect((try observeChecks(&state, @splat(0xab), .open, .complete, &.{ historical, checkRun(2, .pending) })) == .wait_ms);
+    const ended = try observeChecks(&state, @splat(0xcd), .open, .complete, &.{ historical, checkRun(2, .failure) });
+    try expectEnd(.changed, null, ended);
+    try std.testing.expectEqual(Changes{ .head = true }, ended.end.latest.?.changed);
 }
