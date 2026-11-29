@@ -2,6 +2,11 @@ name: Previous installed-release upgrade
 # Internal candidate acceptance, also available for manual diagnosis.
 on:
   workflow_dispatch:
+    inputs:
+      screen_reuse_trial:
+        description: Run detached startup twice with the same qualified executable
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       candidate-ref:
@@ -34,7 +39,7 @@ concurrency:
 
 jobs:
   upgrade:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && !inputs.screen_reuse_trial }}
     name: upgrade (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.batch-base && 300 || 45 }}
@@ -219,3 +224,46 @@ jobs:
           BASE: ${{ inputs.batch-base }}
           HEAD_SHA: ${{ inputs.candidate-ref }}
         run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
+  screen_reuse_trial:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.screen_reuse_trial }}
+    name: Detached startup screen A/B (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          targets: '["host-launch-integration"]'
+          reuse-screen-observer: 'true'
+      - name: Verify the same released-version executable for both runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -f "${RUI_CI_SCREEN_OBSERVER:-missing}"
+          shasum -a 256 "$RUI_CI_SCREEN_OBSERVER"
+          rui=$(GITHUB_RUN_ID=46278611295 python3 -B tests/ci/release_under_test.py 0.101.4             b49493599402d7a7964f8f2c7acd68ad9be7a93b "$RUNNER_TEMP/release-under-test")
+          shasum -a 256 "$rui"
+          echo "RUI_UNDER_TEST=$rui" >> "$GITHUB_ENV"
+      - name: Run detached startup with the freshly built observer
+        shell: bash
+        run: |
+          set -euo pipefail
+          git rev-parse HEAD
+          uname -sm
+          /usr/bin/time -p bash src/fetch_screen_dependencies.sh
+          /usr/bin/time -p zig build host-launch-integration -j2 --summary all "-Drui-under-test=$RUI_UNDER_TEST"
+      - name: Run detached startup with the verified cached observer
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/time -p zig build host-launch-integration -j2 --summary all "-Drui-under-test=$RUI_UNDER_TEST"             -Dci-targets=host-launch-integration "-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"
