@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -117,6 +118,32 @@ class FetchTest(unittest.TestCase):
                             release_under_test.fetch("7", "o/r", "linux-x86_64", None, SHA, destination)
                 finally:
                     os.environ["PATH"] = search
+
+    @unittest.skipUnless(sys.platform == "linux" and shutil.which("cc") and shutil.which("objcopy"),
+                         "requires a native compiler and GNU objcopy")
+    def test_linux_release_debug_companion_matches_the_executable(self):
+        name = f"rui-{VERSION}-linux-x86_64"
+        executable = self.root / name / "bin/rui"
+        executable.parent.mkdir(parents=True)
+        subprocess.run(["cc", "-g", "-x", "c", "-o", str(executable), "-"],
+                       input="int main(void) { return 0; }\n", text=True, check=True)
+        symbols = executable.with_name("rui.debug")
+        subprocess.run(["objcopy", "--only-keep-debug", str(executable), str(symbols)], check=True)
+        subprocess.run(["objcopy", "--strip-all", f"--add-gnu-debuglink={symbols}", str(executable)], check=True)
+        original = symbols.read_bytes()
+        executable_digest = executable.read_bytes()
+        for expected in (original, b"unrelated debug file"):
+            with self.subTest(matches=expected == original):
+                symbols.write_bytes(expected)
+                with tarfile.open(self.root / f"{name}-debug.tar.gz", "w:gz") as archive:
+                    archive.add(symbols, arcname=f"{name}/bin/rui.debug")
+                symbols.unlink()
+                if expected == original:
+                    self.assertEqual(release_under_test.linux_debug_file(executable).read_bytes(), expected)
+                else:
+                    with self.assertRaisesRegex(ValueError, "does not match"):
+                        release_under_test.linux_debug_file(executable)
+                self.assertEqual(executable.read_bytes(), executable_digest)
 
 
 if __name__ == "__main__":

@@ -181,7 +181,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.match(setupAction, /- uses: \.\/\.github\/actions\/setup\/caches\n +id: caches\n +with:\n +check-part: \$\{\{ inputs\.cache-part \|\| inputs\.check-part \}\}\n/,
                'setup restores cache-part when a job names one');
   const cacheAction = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
-  assert.match(cacheAction, /packages-hit:\n +description: [^\n]+\n +value: \$\{\{ steps\.packages-cache\.outputs\.cache-hit \}\}/);
+  assert.match(cacheAction, /packages-hit:\n +description: [^\n]+\n +value: \$\{\{ steps\.build-packages\.outputs\.present == 'true' \|\| steps\.packages-cache\.outputs\.cache-hit == 'true' \}\}/);
   assert.match(cacheAction, /id: packages-cache\n[\s\S]*?path: zig-pkg\n +key: rui-packages-v1-\$\{\{ hashFiles\('build\.zig\.zon'\) \}\}\n +restore-keys: rui-packages-v1-/);
   const guard = setupAction.match(/- name: Fetch the existing pinned dependency graph\n +if: \$\{\{ (.*?) \}\}/)[1];
   const decideFetch = values => {
@@ -262,6 +262,30 @@ test('build restores keep each part apart and seed parts without snapshots from 
     [{glibcPackage: '0ubuntu8.12', gcc: '6ubuntu2~24.04.1', binutils: '4ubuntu2.6'}, true],
     [{perl: 'v5.40.0'}, false], [{glibc: '2.41'}, false],
   ]) assert.equal(identity({...image, ...change}) === base, same, JSON.stringify(change));
+});
+
+test('only a reader with the current pins skips the separate packages archive', () => {
+  const cacheAction = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
+  const step = cacheAction.split('id: build-packages\n')[1].split('    - uses: actions/cache/restore')[0];
+  assert.match(step, /inputs\.publish-caches != 'true'/);
+  assert.match(cacheAction, /id: packages-cache\n +if: .*steps\.build-packages\.outputs\.present != 'true'/);
+  const script = step.match(/^      run: \|\n((?: {8}.*\n)+)/m)[1].replace(/^ {8}/gm, '');
+  const cwd = mkdtempSync(join(tmpdir(), 'rui-pins-from-snapshot-'));
+  try {
+    const output = join(cwd, 'output');
+    const run = (matched, current, baseline) => {
+      writeFileSync(output, '');
+      execFileSync('bash', ['-c', script], {cwd, env: {...process.env, MATCHED: matched,
+        CURRENT: current, BASELINE: baseline, GITHUB_OUTPUT: output}});
+      return readFileSync(output, 'utf8').trim();
+    };
+    assert.equal(run('compiled.current-source', 'compiled.current-', 'baseline.current-'), '');
+    mkdirSync(join(cwd, 'zig-pkg'));
+    assert.equal(run('compiled.current-source', 'compiled.current-', 'baseline.current-'), 'present=true');
+    assert.equal(run('baseline.current-source', 'compiled.current-', 'baseline.current-'), 'present=true');
+    assert.equal(run('compiled.previous-source', 'compiled.current-', 'baseline.current-'), '');
+    assert.equal(run('compiled.previous-source', 'compiled.current-', ''), '');
+  } finally { rmSync(cwd, {recursive: true, force: true}); }
 });
 
 test('compiled restores its v4 snapshot, then seeds from the v2 baseline', () => {

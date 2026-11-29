@@ -78,18 +78,25 @@ def build(targets, part="all", *, release_executable=False):
     binaries = prefix / "bin"
     if release_executable:
         target = release_under_test.PLATFORMS[(platform.system(), platform.machine())]
+        linux = target == "linux-x86_64"
         installed = binaries / RELEASE_EXECUTABLE
+        debug = binaries / release_under_test.LINUX_DEBUG_FILE
         subprocess.run([*command, f"-Drui-under-test={installed}"], check=True)
         try:
             with tempfile.TemporaryDirectory(prefix="rui-ci-release-") as directory:
                 executable = release_under_test.fetch(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REPOSITORY"],
-                                                      target, None, git("rev-parse", "HEAD"), Path(directory))
+                                                      target, None, git("rev-parse", "HEAD"), Path(directory),
+                                                      opportunistic=linux)
+                if linux:
+                    shutil.copy2(release_under_test.linux_debug_file(executable), debug)
                 staged = prefix / "staged-release"
                 shutil.copy2(executable, staged)
                 staged.replace(installed)
             print("Using the same-run release executable for ReleaseSafe checks", flush=True)
             return binaries
-        except (OSError, SystemExit, subprocess.SubprocessError) as error:
+        except (OSError, SystemExit, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
+            if linux:
+                debug.unlink(missing_ok=True)
             print(f"::warning::Release executable unavailable ({error}); compiling it locally", flush=True)
     subprocess.run(command, check=True)
     return binaries
@@ -155,30 +162,38 @@ def unpack(archive, receipt, targets):
     if digest(archive) != receipt["archive"]:
         raise ValueError("Compiled archive digest mismatch")
     destinations = roots()
-    present = {str(PurePosixPath(label, path.relative_to(root)))
+    present = {PurePosixPath(label, path.relative_to(root))
                for label, root in destinations.items() for path in root.rglob("*") if path.is_file()}
-    seen = set()
-    with tarfile.open(archive, "r:gz") as source:
-        for member in source:
-            path = PurePosixPath(member.name)
-            if (path.is_absolute() or ".." in path.parts or len(path.parts) < 2
-                    or path.parts[0] not in destinations or member.name in seen or member.name in present):
-                raise ValueError("Unsafe compiled path")
-            seen.add(member.name)
-            if not member.isfile():
-                raise ValueError("Unsafe compiled file")
-        names = seen | present
-        for name in names:
-            if any(str(parent) in names for parent in PurePosixPath(name).parents):
-                raise ValueError("Compiled file used as parent")
-    with tarfile.open(archive, "r:gz") as source:
-        for member in source:
-            path = PurePosixPath(member.name)
+    directories = {parent for path in present for parent in path.parents}
+    # Stage while validating the stream. Failed archives leave the verified
+    # destination and any other split producer untouched.
+    with tempfile.TemporaryDirectory(prefix="rui-compiled-", dir=destinations["binaries"].parent) as scratch:
+        staged = []
+        with tarfile.open(archive, "r:gz") as source:
+            for member in source:
+                path = PurePosixPath(member.name)
+                if (path.is_absolute() or ".." in path.parts or len(path.parts) < 2
+                        or path.parts[0] not in destinations or path in present):
+                    raise ValueError("Unsafe compiled path")
+                if not member.isfile():
+                    raise ValueError("Unsafe compiled file")
+                if path in directories or any(parent in present for parent in path.parents):
+                    raise ValueError("Compiled file used as parent")
+                destination = destinations[path.parts[0]].joinpath(*path.parts[1:])
+                if destination.exists() or destination.is_symlink():
+                    raise ValueError("Unsafe compiled path")
+                present.add(path)
+                directories.update(path.parents)
+                output = Path(scratch).joinpath(*path.parts)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with source.extractfile(member) as incoming, output.open("wb") as outgoing:
+                    shutil.copyfileobj(incoming, outgoing)
+                output.chmod(member.mode & 0o777)
+                staged.append((path, output))
+        for path, output in staged:
             destination = destinations[path.parts[0]].joinpath(*path.parts[1:])
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with source.extractfile(member) as incoming, destination.open("wb") as outgoing:
-                shutil.copyfileobj(incoming, outgoing)
-            destination.chmod(member.mode & 0o777)
+            shutil.move(output, destination)
 
 
 def clear():
@@ -308,10 +323,11 @@ def main():
     parser.add_argument("--artifact-id", action="append", default=[],
                         help="A producer artifact; an empty value (an unsplit build) is ignored")
     parser.add_argument("--release-executable", action="store_true",
-                        help="use this Promote run's production executable in the macOS producer")
+                        help="use this Promote run's production executable for ReleaseSafe integration actors")
     args = parser.parse_args()
-    if args.release_executable and (args.operation != "build" or args.part != "all" or platform.system() != "Darwin"):
-        parser.error("--release-executable requires the whole macOS producer")
+    if args.release_executable and (args.operation != "build" or args.part == "unit" or
+                                    (platform.system(), platform.machine()) not in release_under_test.PLATFORMS):
+        parser.error("--release-executable requires a native ReleaseSafe producer")
     targets = json.loads(args.targets)
     if args.operation != "restore":
         refuse_stale_table()
