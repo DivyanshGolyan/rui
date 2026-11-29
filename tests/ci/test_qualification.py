@@ -1,7 +1,7 @@
 """Qualification owns the matrix aliases consumed by red reproduction."""
 import unittest
 
-from qualification import matrix_targets, shards
+from qualification import matrix_targets, pack_promotion_callers, shards
 
 
 class MatrixIdentityTest(unittest.TestCase):
@@ -35,6 +35,22 @@ class MatrixIdentityTest(unittest.TestCase):
         rows = shards(["check-full"], "macos", mysql_suites=set())["include"]
         self.assertEqual([(row["name"], row["targets"], row["part"]) for row in rows],
                          [("native", ["check-full"], "all")])
+
+    def test_promotion_packs_only_ordinary_caller_groups_without_dropping_checks(self):
+        targets = ["check-full", "admission-debug-integration", "deep-modules", "host-status-integration",
+                   "mysql-wire-integration", "rsql-table", "test-logic", "test-native", "transport-h2-integration"]
+        original = shards(targets, mysql_suites={"host-status-integration", "mysql-wire-integration"})
+        result = pack_promotion_callers(original)["include"]
+        packed, = [row for row in result if "groups" in row]
+        standalone = [row for row in original["include"] if row["name"] not in {group["name"] for group in packed["groups"]}]
+        self.assertIn("full-callers", [group["name"] for group in packed["groups"]])
+        self.assertIn("full-execution", [row["name"] for row in standalone])
+        self.assertEqual(result[:-1], standalone)
+        self.assertTrue(all(not row["live_mysql"] and not row["live_postgres"] for row in original["include"]
+                            if row not in standalone))
+        self.assertCountEqual(matrix_targets(packed["name"]),
+                              [(target, group["part"]) for group in packed["groups"] for target in group["targets"]])
+        self.assertEqual(pack_promotion_callers({"include": result}), {"include": result})
 
     def test_macos_emits_one_native_row_beside_resource_rows(self):
         targets = ["check-full", "test-logic", "admission-debug-integration", "measure-repeat-work"]

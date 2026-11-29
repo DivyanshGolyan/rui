@@ -709,7 +709,7 @@ jobs:
     timeout-minutes: ${{ inputs.promotion && 300 || 35 }}
     strategy:
       # qualification.py packs Selected suites into at most ten shards, so
-      # every shard starts at once; beside a long gate the short suites share three.
+      # every shard starts at once; on Promote, eligible caller groups share one runner.
       fail-fast: false
       max-parallel: 10
       matrix: ${{ fromJSON(needs.plan.outputs.linux_matrix) }}
@@ -786,10 +786,12 @@ jobs:
           python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
             || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
       - name: Run selected targets
-        timeout-minutes: 35
+        # Packed groups keep the same individual 35-minute execution budget.
+        timeout-minutes: ${{ matrix.groups && 160 || 35 }}
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
+          PACKED_GROUPS: ${{ toJSON(matrix.groups || fromJSON('[]')) }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
           QUARANTINE: ${{ needs.plan.outputs.quarantine }}
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
@@ -798,7 +800,28 @@ jobs:
           test "$(uname -m)" = x86_64
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
           zig fmt --check --ast-check build.zig build src
-          python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY
+          if [ "$PACKED_GROUPS" = "[]" ]; then
+            python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY
+            exit
+          fi
+          groups=$(jq -ce '.[]' <<<"$PACKED_GROUPS")
+          status=0
+          while IFS= read -r group; do
+            name=$(jq -er '.name' <<<"$group")
+            targets=$(jq -ce '.targets' <<<"$group")
+            part=$(jq -er '.part' <<<"$group")
+            echo "::group::Selected gates ($name)"
+            RUI_FAILURE_ARTIFACTS="$RUI_FAILURE_ARTIFACTS/$name" \
+            timeout --kill-after=15s 35m python3 -B tests/ci/run_selected.py "$targets" \
+              --check-part "$part" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY \
+              || { failed=$?; if [ "$status" = 0 ]; then status=$failed; fi; }
+            echo "::endgroup::"
+            if [ "${failed:-0}" != 0 ]; then
+              echo "::error title=Selected gates ($name)::Exit status $failed"
+            fi
+            unset failed
+          done <<<"$groups"
+          exit "$status"
       - name: Require that the live MySQL dialect check ran
         # Fails when the unit binary left no record or PREPAREd nothing, so
         # any path that keeps the check from running (selection, launcher
