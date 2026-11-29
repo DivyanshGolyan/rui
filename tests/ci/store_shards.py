@@ -370,7 +370,7 @@ def run(binary, arguments, timeout, mode, environ, output=None):
     return 0
 
 
-def main(argv=None):
+def main(argv=None, *, mysql_only=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
     parser.add_argument("binary")
@@ -381,13 +381,19 @@ def main(argv=None):
         parser.error("timeout must be finite and positive")
     if args.mode == "measure" and "mysql" not in os.environ.get(live_engines.REQUIRE, "").split(","):
         parser.error("measurement requires live MySQL in RUI_TEST_REQUIRE_ENGINES")
+    environ = os.environ
+    if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
+        environ = dict(environ, **{MYSQL_ONLY: mysql_only})
     try:
-        return run(args.binary, arguments, args.timeout, args.mode, os.environ, args.output)
+        return run(args.binary, arguments, args.timeout, args.mode, environ, args.output)
     except (OSError, ValueError) as error:
         print(f"unit root gate failed: {Path(args.binary).name}: {error}", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
+    # Only this launcher needs the selection. Keep fixture sanitization at
+    # the process boundary and pass the selection directly to its owner.
+    mysql_only = os.environ.get(MYSQL_ONLY)
     host_process.enter()
-    sys.exit(main())
+    sys.exit(main(mysql_only=mysql_only))
