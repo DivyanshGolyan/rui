@@ -601,6 +601,7 @@ BUILD_MODULES = {
     "build/vaxis_clipboard.zig": VAXIS_CLIPBOARD_TARGETS,
     ".github/actions/setup/caches/action.yml": ("test-logic",),
     ".github/actions/setup/caches/save-keys.cjs": ("test-logic",),
+    ".github/actions/setup/screen-cache/action.yml": ("terminal-restoration-integration",),
     ".github/actions/setup/fixtures/action.yml":
         ("dispatch-integration", "measurement-check", "ts-client", "upgrade-integration"),
 }

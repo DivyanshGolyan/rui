@@ -8,10 +8,16 @@ pub const ScreenEmulator = struct {
     child: ?*std.Build.Step.Run,
 };
 
-pub fn addScreenEmulator(b: *std.Build, ci: CiArtifacts, baseline: bool) ScreenEmulator {
+pub fn addScreenEmulator(b: *std.Build, ci: CiArtifacts, baseline: bool, cached: ?[]const u8) ScreenEmulator {
     const name = darwin.screenLibraryName(b.graph.host.result.os.tag);
     if (ci.directory) |directory|
         return .{ .library = .{ .cwd_relative = b.pathJoin(&.{ directory, name }) }, .name = name, .child = null };
+    if (cached) |path| {
+        const copy = b.addSystemCommand(&.{"cp"});
+        copy.addFileArg(.{ .cwd_relative = path });
+        const library = copy.addOutputFileArg(name);
+        return .{ .library = library, .name = name, .child = copy };
+    }
     const child = b.addSystemCommand(&.{ b.graph.zig_exe, "build", "install", "--summary", "none", "--build-file" });
     child.addFileArg(b.path("screen-emulator/build.zig"));
     child.addFileInput(b.path("screen-emulator/build.zig.zon"));

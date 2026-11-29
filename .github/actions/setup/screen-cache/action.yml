@@ -1,0 +1,97 @@
+name: Baseline screen observer cache
+description: Reuse the pinned Ghostty VT test library independently of the Rui build
+inputs:
+  tools-identity:
+    description: Native toolchain identity from setup
+    default: ''
+  publish:
+    description: Allow a trusted main producer to publish on a miss
+    default: 'false'
+  publication-key:
+    description: Publish to this exact key selected by the cache policy owner
+    default: ''
+outputs:
+  restored:
+    description: Whether the exact observer passed its load and rendering check
+    value: ${{ steps.verify.outputs.restored }}
+runs:
+  using: composite
+  steps:
+    - name: Identify the baseline observer
+      id: key
+      if: ${{ inputs.publication-key == '' }}
+      shell: bash
+      env:
+        TOOLS: ${{ inputs.tools-identity }}
+        SOURCES: ${{ hashFiles('screen-emulator/build.zig', 'screen-emulator/build.zig.zon', 'build/screen.zig', 'src/fetch_screen_dependencies.sh', 'src/fetch_dependencies.sh') }}
+        PLATFORM: ${{ runner.os }}-${{ runner.arch }}
+      run: |
+        set -euo pipefail
+        if [ -z "$TOOLS" ] || [ -z "$SOURCES" ] || [ -z "${ImageVersion:-}" ]; then exit 0; fi
+        compiler=$(shasum -a 256 "$RUNNER_TEMP/rui-zig/zig" | cut -d ' ' -f 1)
+        echo "value=rui-screen-baseline-v1-$PLATFORM-$ImageVersion-$TOOLS-$compiler-$SOURCES" >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      id: cache
+      if: ${{ steps.key.outputs.value != '' }}
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/rui-screen-baseline
+        key: ${{ steps.key.outputs.value }}
+    - name: Check the restored observer digest and renderer
+      id: verify
+      if: ${{ steps.cache.outputs.cache-hit == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        root="$RUNNER_TEMP/rui-screen-baseline"
+        library="$root/libghostty-vt.so"
+        if [ "$RUNNER_OS" = macOS ]; then library="$root/libghostty-vt.dylib"; fi
+        if [ -f "$library" ] && [ ! -L "$library" ] && [ -f "$root/digest" ] && [ ! -L "$root/digest" ] \
+          && [ "$(shasum -a 256 "$library" | cut -d ' ' -f 1)" = "$(cat "$root/digest")" ] \
+          && PYTHONPATH=tests/integration RUI_TEST_GHOSTTY_VT="$library" python3 -B - <<'PY'
+        from terminal_screen import ScreenCapture
+        observer = ScreenCapture(8, 2)
+        observer.feed(b"\x1b]2;observer\x07Rui")
+        assert observer.title == "observer"
+        assert observer.screen.display[0].startswith("Rui")
+        PY
+        then
+          echo "RUI_CI_SCREEN_OBSERVER=$library" >> "$GITHUB_ENV"
+          echo 'restored=true' >> "$GITHUB_OUTPUT"
+        else
+          echo '::warning::The cached baseline screen observer could not be verified; building it from source.'
+        fi
+    - name: Record the restore result for the shared cache policy
+      if: ${{ steps.key.outputs.value != '' }}
+      shell: bash
+      env:
+        CACHE_KEY: ${{ steps.key.outputs.value }}
+        CACHE_HIT: ${{ steps.cache.outputs.cache-hit }}
+        PUBLISH: ${{ inputs.publish }}
+      run: |
+        {
+          echo "RUI_CACHE_SCREEN_KEY=$CACHE_KEY"
+          echo "RUI_CACHE_SCREEN_HIT=$CACHE_HIT"
+          echo "RUI_CACHE_SCREEN_PUBLISH=$PUBLISH"
+        } >> "$GITHUB_ENV"
+    - name: Stage the independently compiled observer
+      id: stage
+      if: ${{ inputs.publication-key != '' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        name=libghostty-vt.so
+        if [ "$RUNNER_OS" = macOS ]; then name=libghostty-vt.dylib; fi
+        source="$RUNNER_TEMP/rui-compiled-build/bin/$name"
+        if [ ! -f "$source" ]; then exit 0; fi
+        root="$RUNNER_TEMP/rui-screen-baseline"
+        mkdir -p "$root"
+        cp "$source" "$root/$name"
+        shasum -a 256 "$root/$name" | cut -d ' ' -f 1 > "$root/digest"
+        echo 'ready=true' >> "$GITHUB_OUTPUT"
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: ${{ steps.stage.outputs.ready == 'true' }}
+      continue-on-error: true
+      with:
+        path: ${{ runner.temp }}/rui-screen-baseline
+        key: ${{ inputs.publication-key }}
