@@ -231,6 +231,18 @@ fn readMessage(a: anytype, command: *const content_custody.MessageCommand, reads
     lookupCommand(a, command.key.slice(), &reads.saved);
 }
 
+/// What the Store's scratch holds while a configuring command runs: the configuration's own reads and the command's state, which never overlap in time.
+pub const Configuring = struct {
+    reads: configuration_domain.ConfigurationReads,
+    command: union { configure: ConfigureState, message: MessageReads },
+};
+
+const ConfigureState = struct {
+    saved: saved_command.Result,
+    digest: [32]u8,
+    answer: StoredAnswer,
+};
+
 pub const SubmitMessage = struct {
     pub const rounds = transition.rounds(.{
         .facts = .{.always},
@@ -275,6 +287,7 @@ pub const SubmitMessage = struct {
     scratch: union { plain: MessageReads, receipt: creation_receipt_read.Row } = undefined,
     target: target_session.Result = null,
     creation: *configuration_domain.ConfigurationReads = undefined,
+    creation_message: *MessageReads = undefined,
     applied: ?*const configuration_domain.Applied = null,
     rejection: message_admission.Rejection = undefined,
     missing: ?required_settings.Missing = null,
@@ -329,15 +342,17 @@ pub const SubmitMessage = struct {
     }
 
     fn reads(t: *SubmitMessage) *MessageReads {
-        return if (t.input.command.configuration != null) &t.creation.message else &t.scratch.plain;
+        return if (t.input.command.configuration != null) t.creation_message else &t.scratch.plain;
     }
 
     noinline fn start(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         r.resetDeclarations();
         const command = t.input.command;
         if (command.configuration != null) {
-            t.creation = r.configurationReads();
-            t.creation.* = .{ .next = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } } };
+            const scratch = r.configuring();
+            scratch.command = .{ .message = undefined };
+            t.creation = &scratch.reads;
+            t.creation_message = &scratch.command.message;
         }
         if (command.configuration == null) t.scratch = .{ .plain = undefined };
         const message = t.reads();
@@ -496,7 +511,7 @@ pub const SubmitMessage = struct {
     noinline fn applyValidated(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         if (t.input.captured) |captured| switch (captured.*) {
             .failed => |failure| return t.refuse(r, failure.rejection(), failure.bytes),
-            .bound => |bound| t.creation.message.bound = bound,
+            .bound => |bound| t.reads().bound = bound,
         };
         return t.apply(r, null);
     }
@@ -513,7 +528,7 @@ pub const SubmitMessage = struct {
             t.head = applied.head;
             return t.admit(r, applied);
         }
-        content_domain.lookup(r, &t.creation.message.text);
+        content_domain.lookup(r, &t.reads().text);
         return .{ .round = .text };
     }
 
@@ -944,8 +959,7 @@ pub const StartAgent = struct {
         lookupCommand(r, t.key, &t.later.taken);
         configuration.parent.state = .value;
         try configuration.parent.value.set(t.input.caller);
-        t.creation = r.configurationReads();
-        t.creation.* = .{ .next = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } } };
+        t.creation = &r.configuring().reads;
         configuration_domain.prepareConfiguration(r, "", configuration, t.creation);
         return .{ .round = .facts };
     }
@@ -1127,6 +1141,7 @@ pub const Configure = struct {
 
     input: Input,
     reads: *configuration_domain.ConfigurationReads = undefined,
+    state: *ConfigureState = undefined,
     applied: ?*const configuration_domain.Applied = null,
     replay: creation_receipt_read.Row = undefined,
     receipt_found: store_access.Found = .missing,
@@ -1169,9 +1184,11 @@ pub const Configure = struct {
     noinline fn start(t: *Configure, r: *transition.Round(Configure)) transition.Next(Configure) {
         r.resetDeclarations();
         const command = t.input.command;
-        t.reads = r.configurationReads();
-        t.reads.* = .{ .next = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } } };
-        lookupCommand(r, command.key.slice(), &t.reads.saved_command);
+        const scratch = r.configuring();
+        scratch.command = .{ .configure = undefined };
+        t.reads = &scratch.reads;
+        t.state = &scratch.command.configure;
+        lookupCommand(r, command.key.slice(), &t.state.saved);
         configuration_domain.prepareConfiguration(r, command.session.slice(), &command.configuration, t.reads);
         return .{ .round = .facts };
     }
@@ -1179,15 +1196,15 @@ pub const Configure = struct {
     noinline fn decide(t: *Configure, r: *transition.Round(Configure)) !transition.Next(Configure) {
         const command = t.input.command;
         const reads = t.reads;
-        const saved = &reads.saved_command;
-        configuration_domain.configureDigest(command, t.input.preset, saved, &reads.command_digest);
-        switch (try classify(configuration_admission.Rejection, saved, .configure, command.session.slice(), &reads.command_digest)) {
+        const saved = &t.state.saved;
+        configuration_domain.configureDigest(command, t.input.preset, saved, &t.state.digest);
+        switch (try classify(configuration_admission.Rejection, saved, .configure, command.session.slice(), &t.state.digest)) {
             .fresh => {},
             .conflict => return t.done(.conflict),
             .accepted => |existing| {
                 if (existing.created and t.input.receipt != null) {
                     prepareReceipt(&t.replay, t.input.receipt.?);
-                    r.readInto(creation_receipt_read, .{ .session = reads.saved_command.?.target.slice(), .key = command.key.slice() }, &t.replay, &t.receipt_found);
+                    r.readInto(creation_receipt_read, .{ .session = t.state.saved.?.target.slice(), .key = command.key.slice() }, &t.replay, &t.receipt_found);
                     return .{ .round = .receipt };
                 }
                 return t.finishReplay();
@@ -1206,7 +1223,7 @@ pub const Configure = struct {
 
     fn finishReplay(t: *Configure) !transition.Next(Configure) {
         const command = t.input.command;
-        const existing = switch (try classify(configuration_admission.Rejection, &t.reads.saved_command, .configure, command.session.slice(), &t.reads.command_digest)) {
+        const existing = switch (try classify(configuration_admission.Rejection, &t.state.saved, .configure, command.session.slice(), &t.state.digest)) {
             .accepted => |value| value,
             else => unreachable,
         };
@@ -1259,9 +1276,8 @@ pub const Configure = struct {
         };
         t.applied = applied;
         const command = t.input.command;
-        const reads = t.reads;
-        reads.command_answer = .{ .accepted = true, .revision = applied.revision, .created = command.session.len == 0 };
-        try configuration_domain.queueConfiguredCommand(r, applied, command.key.slice(), .configure, &reads.command_digest, applied.instructions_id, applied.output_schema_id, &reads.command_answer);
+        t.state.answer = .{ .accepted = true, .revision = applied.revision, .created = command.session.len == 0 };
+        try configuration_domain.queueConfiguredCommand(r, applied, command.key.slice(), .configure, &t.state.digest, applied.instructions_id, applied.output_schema_id, &t.state.answer);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1310,9 +1326,9 @@ pub const Configure = struct {
         const result = t.reloaded.?;
         const outcome_id = try content_domain.importBytes(r, &t.outcome, result.bytes);
         const status = result.reload_status orelse return error.CorruptStore;
-        reads.command_answer = .{ .accepted = true, .revision = reads.next.revision };
-        try reads.command_answer.code.set(if (status == .unchanged) "skills_unchanged" else "skills_reloaded");
-        try queueCommand(r, command.key.slice(), .configure, command.session.slice(), &reads.command_digest, outcome_id, null, &reads.command_answer);
+        t.state.answer = .{ .accepted = true, .revision = reads.next.revision };
+        try t.state.answer.code.set(if (status == .unchanged) "skills_unchanged" else "skills_reloaded");
+        try queueCommand(r, command.key.slice(), .configure, command.session.slice(), &t.state.digest, outcome_id, null, &t.state.answer);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }
@@ -1332,9 +1348,9 @@ pub const Configure = struct {
     fn reject(t: *Configure, r: *transition.Round(Configure), outcome_id: ?u64) !transition.Next(Configure) {
         const command = t.input.command;
         const reads = t.reads;
-        reads.command_answer = .{ .accepted = false, .missing = if (t.rejection.? == .missing_settings) reads.missing.? else null };
-        try reads.command_answer.code.set(@tagName(t.rejection.?));
-        try queueCommand(r, command.key.slice(), .configure, command.session.slice(), &reads.command_digest, outcome_id, null, &reads.command_answer);
+        t.state.answer = .{ .accepted = false, .missing = if (t.rejection.? == .missing_settings) reads.missing.? else null };
+        try t.state.answer.code.set(@tagName(t.rejection.?));
+        try queueCommand(r, command.key.slice(), .configure, command.session.slice(), &t.state.digest, outcome_id, null, &t.state.answer);
         if (r.faults().before_commit) return error.InjectedCommitFailure;
         return .commit;
     }

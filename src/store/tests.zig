@@ -784,8 +784,7 @@ pub fn TestingConfiguring(comptime Check: type) type {
             };
             while (true) switch (b.at) {
                 .prepare => {
-                    b.reads = r.configurationReads();
-                    b.reads.* = .{ .next = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } } };
+                    b.reads = &r.configuring().reads;
                     configuration_domain.prepareConfiguration(r, b.session, b.configuration, b.reads);
                     b.at = .{ .validate = null };
                     return .round;

@@ -181,9 +181,9 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.store.resetDeclarations();
         }
 
-        pub fn configurationReads(r: *Self) @typeInfo(@TypeOf(Store.configurationReads)).@"fn".return_type.? {
-            transacts("leases the configure reads");
-            return r.get().writer.store.configurationReads();
+        pub fn configuring(r: *Self) @typeInfo(@TypeOf(Store.configuring)).@"fn".return_type.? {
+            transacts("leases the configuring scratch");
+            return r.get().writer.store.configuring();
         }
 
         pub fn attemptTimings(r: *Self, operation: u64) @import("../model_timing.zig").Values {
