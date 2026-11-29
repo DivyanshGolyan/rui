@@ -351,31 +351,38 @@ test "the tool-group scan refuses a source with a call past its call items or on
                 const id = try std.fmt.bufPrint(&ids[i], "call-{d}", .{i});
                 call.* = .{ .item_id = id, .name = "unknown", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "{}", .decoded_arguments = "{}" };
             }
-            for ([_]usize{ 60, 61, 62 }) |size| for ([_]bool{ true, false }) |extra| {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                const session = try configureTestSession(&storage, "group-bounds");
-                try submitTestMessage(&storage, &tmp, "group-bounds-input", "group-bounds-key", session.slice(), "tools");
-                var binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            for ([_]usize{ 60, 61, 62 }) |size| {
+                var seed_tmp = std.testing.tmpDir(.{});
+                defer seed_tmp.cleanup();
+                var seed: Store = undefined;
+                try store_testing.testingStore(case, &seed, &seed_tmp, std.testing.io);
+                defer seed.close() catch unreachable;
+                const session = try configureTestSession(&seed, "group-bounds");
+                try submitTestMessage(&seed, &seed_tmp, "group-bounds-input", "group-bounds-key", session.slice(), "tools");
+                var binding = (try seed.admitNextModelAttempt(.{})).?.permit.binding;
                 var tampered: u64 = 0;
                 for ([_]usize{ 3, size, 3 }, 0..) |count, i| {
                     if (i == 1) tampered = binding.operation_id;
                     var prefix: [32]u8 = undefined;
-                    try settleCallsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&prefix, "group-bounds-{d}", .{i}), calls[0..count]);
-                    binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                    try settleCallsForTesting(&seed, &seed_tmp, binding, try std.fmt.bufPrint(&prefix, "group-bounds-{d}", .{i}), calls[0..count]);
+                    binding = (try seed.admitNextModelAttempt(.{})).?.permit.binding;
                 }
-                try std.testing.expectEqual(@as(usize, 3), try walk(&storage, binding));
-                if (extra) {
-                    try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,action_kind) " ++
-                        "SELECT operation_id,session_ref,?2,item_ordinal+100000,name_content_id,rejection_content_id,arguments_content_id,field_metadata,1 FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=0", .{ tampered, size });
-                } else {
-                    try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=?2", .{ tampered, size - 1 });
+                for ([_]bool{ true, false }) |extra| {
+                    var tmp = std.testing.tmpDir(.{});
+                    defer tmp.cleanup();
+                    var storage: Store = undefined;
+                    try store_testing.StoreFork.openCurrent(case, &seed, &seed_tmp, &storage, &tmp);
+                    defer storage.close() catch unreachable;
+                    try std.testing.expectEqual(@as(usize, 3), try walk(&storage, binding));
+                    if (extra) {
+                        try store_testing.withoutForeignKeys(&storage, "INSERT INTO model_tool_call(operation_id,session_ref,call_ordinal,item_ordinal,name_content_id,call_id_content_id,arguments_content_id,field_metadata,action_kind) " ++
+                            "SELECT operation_id,session_ref,?2,item_ordinal+100000,name_content_id,rejection_content_id,arguments_content_id,field_metadata,1 FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=0", .{ tampered, size });
+                    } else {
+                        try store_testing.withoutForeignKeys(&storage, "DELETE FROM model_tool_call WHERE operation_id=?1 AND call_ordinal=?2", .{ tampered, size - 1 });
+                    }
+                    try std.testing.expectError(error.CorruptStore, walk(&storage, binding));
                 }
-                try std.testing.expectError(error.CorruptStore, walk(&storage, binding));
-            };
+            }
         }
     }.run);
 }
