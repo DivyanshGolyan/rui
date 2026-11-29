@@ -973,21 +973,18 @@ test "model admission work excludes failed historical Operation population, in r
 test "model admission work excludes accepted compaction base history, in rounds" {
     const Cases = struct {
         const history_rounds = 128;
-        // Initial response, a compaction and resume per round, and all
-        // except the last round end with an additional tool continuation.
-        const history_operations = 3 * history_rounds;
 
         const Seed = struct {
             tmp: std.testing.TmpDir = undefined,
             storage: Store = undefined,
             history: ?Measure.History = null,
 
-            fn build(self: *Seed, case: *store_testing.Case) !void {
+            fn build(self: *Seed, case: *store_testing.Case, rounds: usize) !void {
                 self.tmp = std.testing.tmpDir(.{});
                 errdefer self.tmp.cleanup();
                 try store_testing.testingStore(case, &self.storage, &self.tmp, std.testing.io);
                 errdefer self.storage.close() catch unreachable;
-                self.history = try Measure.writeHistory(&self.storage, &self.tmp, history_rounds);
+                self.history = try Measure.writeHistory(&self.storage, &self.tmp, rounds);
             }
 
             fn deinit(self: *Seed) void {
@@ -1003,29 +1000,28 @@ test "model admission work excludes accepted compaction base history, in rounds"
             const seed = if (case.engine == .mysql) shared_mysql_seed else &sqlite_seed;
             if (seed.history == null) {
                 try std.testing.expect(!case.rerun);
-                try seed.build(case);
+                try seed.build(case, history_rounds);
             }
-            const prefix = seed.history.?;
+            var reference: Seed = .{};
+            defer reference.deinit();
+            try reference.build(case, 8);
             for ([_]Measure.Suffix{ .unchanged, .low, .high, .missing }) |suffix| {
-                var tmp = std.testing.tmpDir(.{});
-                defer tmp.cleanup();
-                var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                const small = try Measure.measure(&storage, &tmp, try Measure.writeHistory(&storage, &tmp, 8), suffix);
-                const large = if (case.engine == .sqlite and suffix == .missing)
-                    try Measure.measure(&seed.storage, &seed.tmp, prefix, suffix)
-                else fork: {
-                    var fork_tmp = std.testing.tmpDir(.{});
-                    defer fork_tmp.cleanup();
-                    var branch: Store = undefined;
-                    try store_testing.StoreFork.openCurrent(case, &seed.storage, &seed.tmp, &branch, &fork_tmp);
-                    defer branch.close() catch unreachable;
-                    try std.testing.expectEqual(@as(u64, history_operations), try store_testing.queryU64(&branch, "SELECT count(*) FROM model_operation", .{}));
-                    break :fork try Measure.measure(&branch, &fork_tmp, prefix, suffix);
-                };
+                const small = try measureBranch(&reference, case, 8, suffix);
+                const large = try measureBranch(seed, case, history_rounds, suffix);
                 try std.testing.expectEqual(small, large);
             }
+        }
+
+        fn measureBranch(seed: *Seed, case: *store_testing.Case, rounds: u64, suffix: Measure.Suffix) !u16 {
+            if (case.engine == .sqlite and suffix == .missing)
+                return Measure.measure(&seed.storage, &seed.tmp, seed.history.?, suffix);
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var branch: Store = undefined;
+            try store_testing.StoreFork.openCurrent(case, &seed.storage, &seed.tmp, &branch, &tmp);
+            defer branch.close() catch unreachable;
+            try std.testing.expectEqual(3 * rounds, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_operation", .{}));
+            return Measure.measure(&branch, &tmp, seed.history.?, suffix);
         }
 
         const Measure = struct {
@@ -1097,12 +1093,12 @@ test "model admission work excludes usage-covered accepted tool and instruction 
             storage: Store = undefined,
             session: ?Session = null,
 
-            fn build(self: *Seed, case: *store_testing.Case, kind: Measure.Population) !void {
+            fn build(self: *Seed, case: *store_testing.Case, count: usize, kind: Measure.Population) !void {
                 self.tmp = std.testing.tmpDir(.{});
                 errdefer self.tmp.cleanup();
                 try store_testing.testingStore(case, &self.storage, &self.tmp, std.testing.io);
                 errdefer self.storage.close() catch unreachable;
-                self.session = try Measure.writeHistory(&self.storage, &self.tmp, history_count, kind);
+                self.session = try Measure.writeHistory(&self.storage, &self.tmp, count, kind);
             }
 
             fn deinit(self: *Seed) void {
@@ -1119,33 +1115,31 @@ test "model admission work excludes usage-covered accepted tool and instruction 
                 const seed = if (case.engine == .mysql) mysql_seed else &sqlite_seed;
                 if (seed.session == null) {
                     try std.testing.expect(!case.rerun);
-                    try seed.build(case, kind);
+                    try seed.build(case, history_count, kind);
                 }
-                const session = seed.session.?;
+                var reference: Seed = .{};
+                defer reference.deinit();
+                try reference.build(case, 8, kind);
                 for ([_]bool{ false, true }) |compact| {
-                    var tmp = std.testing.tmpDir(.{});
-                    defer tmp.cleanup();
-                    var storage: Store = undefined;
-                    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                    defer storage.close() catch unreachable;
-                    const small_session = try Measure.writeHistory(&storage, &tmp, 8, kind);
-                    const small = try Measure.measure(&storage, &tmp, small_session, 8, kind, compact);
-                    const large = if (case.engine == .sqlite and compact)
-                        try Measure.measure(&seed.storage, &seed.tmp, session, history_count, kind, compact)
-                    else fork: {
-                        var fork_tmp = std.testing.tmpDir(.{});
-                        defer fork_tmp.cleanup();
-                        var branch: Store = undefined;
-                        try store_testing.StoreFork.openCurrent(case, &seed.storage, &seed.tmp, &branch, &fork_tmp);
-                        defer branch.close() catch unreachable;
-                        const model_operations: u64 = if (kind == .action) 2 * history_count else history_count;
-                        try std.testing.expectEqual(model_operations, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_operation", .{}));
-                        break :fork try Measure.measure(&branch, &fork_tmp, session, history_count, kind, compact);
-                    };
+                    const small = try measureBranch(&reference, case, 8, kind, compact);
+                    const large = try measureBranch(seed, case, history_count, kind, compact);
                     if (small != large) std.debug.print("usage-history round bound failed engine={s} replay={} kind={s} compact={} small={d} large={d}\n", .{ @tagName(case.engine), case.rerun, @tagName(kind), compact, small, large });
                     try std.testing.expectEqual(small, large);
                 }
             }
+        }
+
+        fn measureBranch(seed: *Seed, case: *store_testing.Case, count: usize, kind: Measure.Population, compact: bool) !u16 {
+            if (case.engine == .sqlite and compact)
+                return Measure.measure(&seed.storage, &seed.tmp, seed.session.?, count, kind, compact);
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var branch: Store = undefined;
+            try store_testing.StoreFork.openCurrent(case, &seed.storage, &seed.tmp, &branch, &tmp);
+            defer branch.close() catch unreachable;
+            const operations: u64 = if (kind == .action) 2 * count else count;
+            try std.testing.expectEqual(operations, try store_testing.queryU64(&branch, "SELECT count(*) FROM model_operation", .{}));
+            return Measure.measure(&branch, &tmp, seed.session.?, count, kind, compact);
         }
 
         const Measure = struct {
