@@ -27,6 +27,10 @@ on:
         description: Record Linux producer cache contents and filesystem reuse
         type: boolean
         default: false
+      linked_identity_trial:
+        description: Check two compiled PR actors with shared and separate cores
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -69,9 +73,63 @@ concurrency:
 # Leave setup uncapped: cold fetch outliers still have the original job budget.
 
 jobs:
+  linked_identity_trial:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.linked_identity_trial }}
+    name: Runtime parity for the shared native PR core
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      TARGETS: '["host-launch-integration","upgrade-integration"]'
+      RUI_FOCUSED_DIAGNOSTIC: 'true'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: ${{ env.TARGETS }}
+          cache-part: compiled
+          publish-caches: 'false'
+      - uses: ./.github/actions/darwin-tmpdir
+      - name: Build both ReleaseSafe actor pairs in the same compile cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          graph=(-Dpr-ci=true -Dci-targets=host-launch-integration,upgrade-integration -j4 --summary all)
+          if [ -n "${RUI_CI_SCREEN_OBSERVER:-}" ]; then graph+=("-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"); fi
+          zig build ci-build "${graph[@]}" --prefix "$RUNNER_TEMP/monolithic"
+          zig build ci-build "${graph[@]}" -Dtrial-share-pr-actors=true --prefix "$RUNNER_TEMP/linked"
+          for binary in rui-pr-check rui-upgrade-release-fixture; do
+            for flag in --version --help; do
+              diff <("$RUNNER_TEMP/monolithic/bin/$binary" "$flag") <("$RUNNER_TEMP/linked/bin/$binary" "$flag")
+            done
+            "$RUNNER_TEMP/linked/bin/$binary" --version
+            sha256sum "$RUNNER_TEMP"/{monolithic,linked}/bin/"$binary"
+          done
+      - name: Run native startup and full synthetic upgrade on both pairs
+        shell: bash
+        run: |
+          set -euo pipefail
+          failed=0
+          for pair in monolithic linked; do
+            echo "::group::$pair native startup and synthetic upgrade"
+            if ! RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/identity-failures/$pair"               python3 -B tests/ci/run_selected.py "$TARGETS" --ci-artifacts "$RUNNER_TEMP/$pair/bin"; then
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: native-identity-fixture-failure
+          path: ${{ runner.temp }}/identity-failures
+          retention-days: 3
+          if-no-files-found: ignore
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.linked_identity_trial }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -181,7 +239,7 @@ jobs:
         continue-on-error: true
         run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
-    if: ${{ !github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ !github.event.repository.private && !inputs.linked_identity_trial && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -878,7 +936,7 @@ jobs:
   linux:
     needs: [plan, policy, pr_linux, linux_build, linux_build_unit, linux_suites, macos_typecheck]
     # A pull request's admission runs the same aggregate (require_linux_parts.sh) itself.
-    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' }}
+    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' && !inputs.linked_identity_trial }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

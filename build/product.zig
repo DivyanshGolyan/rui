@@ -145,15 +145,26 @@ pub const StampedRui = struct {
     core: *std.Build.Module,
 };
 
-pub fn addStampedRui(
+pub fn addStampedRuiCore(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
     pinned_transport: ?PinnedTransport,
-    identity: BuildIdentity,
-) StampedRui {
+    pr_ci: bool,
+) *std.Build.Step.Compile {
     const template = addRuiWithIdentity(b, target, optimize, "rui-trial-template", pinned_transport, .{ .version = "unreleased", .revision = "linked", .linked = true }, false);
-    const core = b.addObject(.{ .name = "rui-core", .root_module = template.root_module });
+    return withPrBackend(b.addObject(.{ .name = "rui-core", .root_module = template.root_module }), pr_ci);
+}
+
+pub fn linkStampedRui(
+    b: *std.Build,
+    core: *std.Build.Step.Compile,
+    name: []const u8,
+    identity: BuildIdentity,
+    pr_ci: bool,
+) *std.Build.Step.Compile {
+    const target = core.root_module.resolved_target.?;
+    const optimize = core.root_module.optimize.?;
     const source = b.fmt(
         \\fn bytes(comptime capacity: usize, comptime value: []const u8) [capacity]u8 {{
         \\    if (value.len >= capacity) @compileError("identity does not fit");
@@ -178,12 +189,23 @@ pub fn addStampedRui(
         }),
     });
     const final = b.addExecutable(.{
-        .name = "rui",
+        .name = name,
         .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
     });
     final.root_module.addObject(core);
     final.root_module.addObject(stamp);
-    return .{ .executable = final, .core = core.root_module };
+    return withPrBackend(final, pr_ci);
+}
+
+pub fn addStampedRui(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    pinned_transport: ?PinnedTransport,
+    identity: BuildIdentity,
+) StampedRui {
+    const core = addStampedRuiCore(b, target, optimize, pinned_transport, false);
+    return .{ .executable = linkStampedRui(b, core, "rui", identity, false), .core = core.root_module };
 }
 
 var identity_memo: ?struct { owner: *std.Build, identity: BuildIdentity } = null;
