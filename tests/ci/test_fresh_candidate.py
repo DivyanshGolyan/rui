@@ -1,7 +1,11 @@
+import os
+from pathlib import Path
 import subprocess
+import tempfile
 import unittest
+import zipfile
 
-from fresh_candidate import Stale, fresh_merge
+from fresh_candidate import Stale, download_bundle, fresh_merge, git, prepare, restore, unpack_bundle
 
 REPO = "o/r"
 
@@ -56,6 +60,136 @@ class FreshMergeTest(unittest.TestCase):
     def test_merge_never_rebuilt_fails_instead_of_testing_old_main(self):
         with self.assertRaisesRegex(Stale, "did not give"):
             fresh_merge(api_for([(True, "old", "m1")] * 12), REPO, 1, "h", sleep=lambda _: None)
+
+
+class LocalCandidateTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        old_cwd = Path.cwd()
+        self.addCleanup(os.chdir, old_cwd)
+        upstream = self.root / 'remote'
+        upstream.mkdir()
+        os.chdir(upstream)
+        git('init', '-b', 'main')
+        git('config', 'user.name', 'fixture')
+        git('config', 'user.email', 'fixture@example.invalid')
+        git('config', 'uploadpack.allowFilter', 'true')
+        git('config', 'uploadpack.allowReachableSHA1InWant', 'true')
+        Path('shared').write_text('first\nsecond\nthird\nfourth\nlast\n')
+        git('add', '.')
+        git('commit', '-m', 'base')
+        self.old_base = git('rev-parse', 'HEAD')
+        git('branch', 'contribution')
+        Path('shared').write_text('main\nsecond\nthird\nfourth\nlast\n')
+        git('commit', '-am', 'main changed its first line')
+        self.main = git('rev-parse', 'HEAD')
+        git('switch', 'contribution')
+        Path('shared').write_text('first\nsecond\nthird\nfourth\nbranch\n')
+        git('commit', '-am', 'PR changed the last line')
+        self.head = git('rev-parse', 'HEAD')
+        git('update-ref', 'refs/pull/1/head', self.head)
+        Path('shared').write_text('conflict\nsecond\nthird\nfourth\nlast\n')
+        git('commit', '-am', 'PR conflicts with main')
+        self.conflict = git('rev-parse', 'HEAD')
+        self.upstream = upstream.as_uri()
+
+    def api(self, method, path):
+        if path.endswith('/branches/main'):
+            return {'commit': {'sha': self.main}}
+        if path.endswith('/pulls/1'):
+            return {'state': 'open', 'base': {'ref': 'main', 'repo': {'full_name': REPO}},
+                    'mergeable': True, 'merge_commit_sha': self.old_base, 'head': {'sha': self.head}}
+        if path.endswith('/commits/' + self.old_base):
+            return {'parents': []}
+        raise AssertionError(path)
+
+    def clone(self, where):
+        root = self.root / where
+        git('clone', '--branch', 'main', '--depth=1', '--filter=blob:none', self.upstream, str(root))
+        os.chdir(root)
+
+    def planned(self):
+        bundle = self.root / 'candidate.bundle'
+        self.clone('planner')
+        return bundle, prepare(self.api, REPO, '1', self.head, bundle)
+
+    def test_shallow_worker_restores_the_exact_clean_merge(self):
+        bundle, receipt = self.planned()
+        self.clone('worker')
+        git('sparse-checkout', 'set', '--no-cone', 'shared')
+        restore(bundle, ref=receipt['ref'], tree=receipt['tree'], base=self.main,
+                head=self.head, checksum=receipt['bundle'])
+        self.assertEqual(git('rev-parse', 'HEAD'), receipt['ref'])
+        self.assertEqual(git('rev-parse', 'HEAD^1'), self.main)
+        self.assertEqual(git('rev-parse', 'HEAD^2'), self.head)
+        self.assertEqual(Path('shared').read_text(), 'main\nsecond\nthird\nfourth\nbranch\n')
+
+    def test_bundle_digest_and_candidate_tree_are_both_required(self):
+        bundle, receipt = self.planned()
+        self.clone('worker')
+        with self.assertRaisesRegex(Stale, 'digest mismatch'):
+            restore(bundle, ref=receipt['ref'], tree=receipt['tree'], base=self.main,
+                    head=self.head, checksum='0' * 64)
+        with self.assertRaisesRegex(Stale, 'tree or ordered parents'):
+            restore(bundle, ref=receipt['ref'], tree=self.old_base, base=self.main,
+                    head=self.head, checksum=receipt['bundle'])
+        self.assertEqual(git('rev-parse', 'HEAD'), self.main)
+
+    def test_fetched_head_must_match_the_pr(self):
+        self.head = self.conflict
+        with self.assertRaisesRegex(Stale, 'fetched PR head moved'):
+            self.planned()
+
+    def test_local_conflict_cannot_be_bundled_even_when_preview_claims_clean(self):
+        git('update-ref', 'refs/pull/1/head', self.conflict)
+        self.head = self.conflict
+        with self.assertRaisesRegex(Stale, 'conflicts with main'):
+            self.planned()
+        self.assertFalse((self.root / 'candidate.bundle').exists())
+
+    def test_main_moving_during_the_local_merge_refuses_the_old_candidate(self):
+        calls = 0
+
+        def moved(method, path):
+            nonlocal calls
+            if path.endswith('/branches/main'):
+                calls += 1
+                if calls == 2:
+                    return {'commit': {'sha': self.old_base}}
+            return self.api(method, path)
+
+        self.clone('planner')
+        with self.assertRaisesRegex(Stale, 'Main moved'):
+            prepare(moved, REPO, '1', self.head, self.root / 'candidate.bundle')
+
+
+class BundleDownloadTest(unittest.TestCase):
+    def test_bundle_from_a_different_run_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            bundle = Path(directory) / 'candidate.bundle'
+            endpoint = f'repos/{REPO}/actions/artifacts/30'
+
+            def api(method, path):
+                self.assertEqual((method, path), ('GET', endpoint))
+                return {'workflow_run': {'id': 10}, 'expired': False}
+
+            with self.assertRaisesRegex(Stale, 'unavailable in this run'):
+                download_bundle(api, REPO, '11', '30', bundle)
+            self.assertFalse(bundle.exists())
+
+    def test_archive_must_contain_only_the_expected_bundle(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle, archive = root / 'candidate.bundle', root / 'archive.zip'
+            with zipfile.ZipFile(archive, 'w') as uploaded:
+                uploaded.writestr('candidate.bundle', b'payload')
+            unpack_bundle(archive, bundle)
+            self.assertEqual(bundle.read_bytes(), b'payload')
+
+            with zipfile.ZipFile(archive, 'a') as uploaded:
+                uploaded.writestr('unexpected', b'payload')
+            with self.assertRaisesRegex(Stale, 'exactly one bundle'):
+                unpack_bundle(archive, bundle)
 
 
 if __name__ == "__main__":
