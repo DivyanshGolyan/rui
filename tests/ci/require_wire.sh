@@ -1,6 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [ "${1:-}" = --candidate ]; then
+    changed=$(git diff --name-only HEAD^1 HEAD -- openapi.json src/wire_version.zig)
+    [ -n "$changed" ] || exit 0
+    depth=()
+    if [ "$(git rev-parse --is-shallow-repository)" = true ]; then depth+=(--unshallow); fi
+    git fetch "${depth[@]}" --filter=blob:none --no-tags origin \
+        '+refs/heads/main:refs/remotes/origin/main' '+refs/tags/v0.*:refs/tags/v0.*'
+fi
+
 # Each missing input fails here; the tests alone would skip and pass.
 git rev-parse --verify -q origin/main >/dev/null || {
     echo '::error::origin/main is missing, so the wire check has no merge base.'; exit 1; }
