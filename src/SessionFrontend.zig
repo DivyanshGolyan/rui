@@ -106,8 +106,7 @@ info_open: bool = false,
 info_effect: info_save.Effect = .idle,
 info_edit: ?ChatInfo.Edit = null,
 info_bytes: [@max(status_page.max_label_bytes, status_page.max_model_bytes)]u8 = undefined,
-app_hooks: AppHooks = .{ .root = undefined, .context = undefined, .leave = undefined, .copy = undefined, .on_open = undefined },
-app_caps: overview_view.Caps = .{},
+app_hooks: AppHooks = .{ .caps = undefined, .root = undefined, .context = undefined, .leave = undefined, .copy = undefined, .on_open = undefined },
 interrupted: *client.Cancellation = undefined,
 lender: Lender = quiet_overview,
 colour: bool,
@@ -187,6 +186,8 @@ test "a read freezes its viewport width method for live and historical answers" 
     try screen.init(std.testing.io, &environment, false);
     defer screen.deinit();
     var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen, .colour = false };
+    var caps: overview_view.Caps = .{};
+    self.app_hooks.caps = &caps;
     self.init.io = std.testing.io;
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
     self.submission = .{ .io = std.testing.io, .store = "unused", .session = "unused", .directory = "unused", .input = &self.input, .environment = .empty };
@@ -202,7 +203,7 @@ test "a read freezes its viewport width method for live and historical answers" 
 fn freeze(self: *Self, phase: ReadPhase) *Job {
     std.debug.assert(self.reader.thread == null);
 
-    self.job = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .colour = self.colour, .unicode_script = self.app_caps.unicode, .width_method = self.screen.vx.caps.unicode, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening, .queued_line = if (self.live.queued_line) |shown| shown.admission else 0, .inspection_kind = self.inspection.kind, .interrupted = self.interrupted, .line_read = self.line.read, .provider = self.line.provider, .hint_wanted = self.hint == .unread, .opened = self.screen.feed.opened };
+    self.job = .{ .init = self.init, .home = self.home, .store = self.store, .session = self.session, .files = self.files, .colour = self.colour, .unicode_script = self.viewCaps().unicode, .width_method = self.screen.vx.caps.unicode, .command = self.command, .configure = self.app_hooks.configure, .requests = self.requests, .status = self.status, .phase = phase, .cursor = self.scanCursor(), .opening = self.reading.opening, .queued_line = if (self.live.queued_line) |shown| shown.admission else 0, .inspection_kind = self.inspection.kind, .interrupted = self.interrupted, .line_read = self.line.read, .provider = self.line.provider, .hint_wanted = self.hint == .unread, .opened = self.screen.feed.opened };
 
     const job = &self.job;
     job.local_message_key = self.submission.messageKey() orelse self.submission.lastMessageKey();
@@ -236,9 +237,11 @@ test "reader freezes borrowed HOME independently of process initialization" {
     defer screen.deinit();
     const self = try std.testing.allocator.create(Self);
     defer std.testing.allocator.destroy(self);
+    var caps: overview_view.Caps = .{};
     for ([_][]const u8{ "", "/home/a b" }) |home| {
         for (std.enums.values(ReadPhase)) |phase| {
             self.* = .{ .init = undefined, .home = home, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen, .colour = false };
+            self.app_hooks.caps = &caps;
             self.init.io = std.testing.io;
             self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
             self.submission = .{ .io = std.testing.io, .store = "unused", .session = "unused", .directory = "unused", .input = &self.input, .environment = .empty };
@@ -369,6 +372,7 @@ pub const AppHooks = struct {
     host: ?HostAccess = null,
     configure: ?reads.Configure = null,
     drafts: ?*session_drafts.Drafts = null,
+    caps: *const overview_view.Caps,
     root: *Root,
     context: *anyopaque,
     leave: *const fn (*anyopaque, *vxfw.EventContext, Outcome) anyerror!void,
@@ -376,6 +380,10 @@ pub const AppHooks = struct {
     on_open: *const fn (*anyopaque, *vxfw.EventContext, *const [session_id.bytes]u8) anyerror!void,
     notice: ?Say = null,
 };
+
+fn viewCaps(self: *const Self) overview_view.Caps {
+    return self.app_hooks.caps.*;
+}
 
 fn cancelPointerSelection(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
@@ -419,7 +427,7 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
     return .{ .len = candidates.len, .modal = self.info_open or self.app_info.standaloneOpen() };
 }
 
-pub fn attach(self: *Self, hooks: AppHooks, caps: overview_view.Caps) vxfw.Widget {
+pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.app_hooks = hooks;
     self.notice = hooks.notice;
     self.app_input.bottom = &hooks.root.bottom;
@@ -429,8 +437,7 @@ pub fn attach(self: *Self, hooks: AppHooks, caps: overview_view.Caps) vxfw.Widge
         defer self.init.gpa.free(draft.snapshot.bytes);
         self.input.restoreWithImage(draft.snapshot, draft.image);
     };
-    self.app_caps = caps;
-    self.screen.setWidth(caps.width);
+    self.screen.setWidth(self.viewCaps().width);
     self.app_preview = .{ .document = &self.screen.browsing, .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
@@ -622,7 +629,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             return frontend.shown_notice.showsPanelCopy(frontend.nowMs());
         }
         fn caps(raw: *anyopaque) overview_view.Caps {
-            return owner(raw).app_caps;
+            return owner(raw).viewCaps();
         }
     };
     return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .caps = Backend.caps, .copied = Backend.copied };
@@ -1202,45 +1209,47 @@ fn surfaceOrigin(surface: vxfw.Surface, target: vxfw.Widget, row: i32, col: i32)
 
 fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    const caps = self.viewCaps();
+    self.screen.setWidth(caps.width);
     const screen = self.screen;
     if (!self.selectionContextActive()) _ = self.app_content.cancelSelection();
     if (!self.quoteReady()) _ = self.app_content.cancelQuote();
-    const normal = style.of(self.app_caps, .{});
-    const quiet = style.of(self.app_caps, .{ .colour = .quiet });
-    const attention = style.of(self.app_caps, .{ .colour = .attention });
-    const failure = style.of(self.app_caps, .{ .colour = .failure });
-    const hover = style.of(self.app_caps, .{ .background = .hover });
+    const normal = style.of(caps, .{});
+    const quiet = style.of(caps, .{ .colour = .quiet });
+    const attention = style.of(caps, .{ .colour = .attention });
+    const failure = style.of(caps, .{ .colour = .failure });
+    const hover = style.of(caps, .{ .background = .hover });
     const colours: viewport.Colours = .{
         .quiet = quiet.fg,
-        .user = style.of(self.app_caps, .{ .colour = .ink }).fg,
+        .user = style.of(caps, .{ .colour = .ink }).fg,
         .attention = attention.fg,
         .failure = failure.fg,
-        .band = style.of(self.app_caps, .{ .background = .bar }).bg,
-        .user_band = style.of(self.app_caps, .{ .background = .user_message }).bg,
-        .no_depth = self.app_caps.depth == .none,
-        .selection = style.of(self.app_caps, .{ .background = .selection }).bg,
+        .band = style.of(caps, .{ .background = .bar }).bg,
+        .user_band = style.of(caps, .{ .background = .user_message }).bg,
+        .no_depth = caps.depth == .none,
+        .selection = style.of(caps, .{ .background = .selection }).bg,
     };
     const facts_style = quiet;
     self.app_screen.style = normal;
     self.app_input.composer.caret = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
-    self.app_input.composer.setCaps(self.app_caps, self.input.image() != null);
+    self.app_input.composer.setCaps(caps, self.input.image() != null);
     self.app_input.composer.placeholder = if (self.line.read != null and self.line.folder != null) "What shall we work on?" else "";
     self.app_input.composer.editor = &self.input.editors[self.input.active];
     self.app_card.style = normal;
     self.app_card.quiet = quiet;
     self.app_card.hover_style = hover;
-    self.app_card.method = self.app_caps.width;
-    self.app_card.caps = self.app_caps;
+    self.app_card.method = caps.width;
+    self.app_card.caps = caps;
     self.app_preview.style = normal;
     self.app_preview.colours = colours;
     self.app_preview.hover_style = hover;
-    self.app_preview.method = self.app_caps.width;
+    self.app_preview.method = caps.width;
     self.app_content.style = normal;
     self.app_content.hover_style = hover;
     self.app_content.colours = colours;
-    self.app_content.method = self.app_caps.width;
+    self.app_content.method = caps.width;
     self.app_content.welcome = self.line.read != null and self.line.folder != null and self.line.first == null and self.submission.messageText() == null;
-    self.app_content.welcome_unicode = self.app_caps.unicode;
+    self.app_content.welcome_unicode = caps.unicode;
     self.app_content.welcome_quiet = quiet;
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
@@ -1261,7 +1270,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_document.style = normal;
     self.app_document.colours = colours;
     self.app_document.hover_style = hover;
-    self.app_document.method = self.app_caps.width;
+    self.app_document.method = caps.width;
     self.app_document.document = if (screen.view == .message) &screen.staging else &screen.browsing;
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(self.menuSource());
@@ -1269,7 +1278,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     var palette: ?vxfw.Widget = null;
     if (self.app_consent.request == null) if (menu_frame != null) {
         self.app_palette.menu = &self.menu;
-        self.app_palette.setCaps(self.app_caps);
+        self.app_palette.setCaps(caps);
         self.app_palette.max_height = @max(1, ctx.max.height.? / 3 -| 1);
         self.app_palette.userdata = self;
         self.app_palette.on_select = appSelectCommand;
@@ -1291,20 +1300,20 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .queued = self.queueWaiting(presentation.durable),
         .local_queued = local_waiting,
         .queued_note = if (local_preview) message_note else null,
-        .method = self.app_caps.width,
-        .styles = .{ .ink = style.of(self.app_caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
+        .method = caps.width,
+        .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
     });
     self.app_content.tail = chrome.activity.widget();
     self.app_content.latest_ending = self.live.latest_ending;
     self.app_content.retry_actionable = self.retryable() != null;
-    chrome.status.method = self.app_caps.width;
+    chrome.status.method = caps.width;
     chrome.status.quiet = quiet;
     chrome.status.attention = attention;
-    chrome.facts.method = self.app_caps.width;
+    chrome.facts.method = caps.width;
     chrome.facts.style = facts_style;
-    chrome.facts.selected = style.of(self.app_caps, .{ .colour = .normal, .background = .selection });
+    chrome.facts.selected = style.of(caps, .{ .colour = .normal, .background = .selection });
     chrome.facts.focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null;
-    chrome.marker.method = self.app_caps.width;
+    chrome.marker.method = caps.width;
     chrome.marker.style = .{ .reverse = true };
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     const list_visible = self.app_hooks.root.listVisible();
@@ -1400,7 +1409,8 @@ test "App Session retains the draft across a permission card arriving during pas
         }
     };
     var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-    const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open }, .{ .depth = .none });
+    var caps: overview_view.Caps = .{ .depth = .none };
+    const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
     self.reading.opening = false;
     self.screen.feed.at_end = true;
     self.screen.feed.at_start = true;
@@ -1416,7 +1426,7 @@ test "App Session retains the draft across a permission card arriving during pas
         .{ .caps = .{ .depth = .indexed }, .ground = .{ .index = 235 }, .band = .{ .index = 236 } },
         .{ .caps = .{ .depth = .none }, .ground = .default, .band = .default },
     }) |case| {
-        self.app_caps = case.caps;
+        caps = case.caps;
         self.app_content.colour = case.caps.depth != .none;
         const surface = try widget_.draw(draw_context);
         var rendered: vaxis.Screen = try .init(arena.allocator(), .{ .rows = 24, .cols = 80, .x_pixel = 0, .y_pixel = 0 });
@@ -1430,7 +1440,7 @@ test "App Session retains the draft across a permission card arriving during pas
         try std.testing.expectEqual(case.ground, rendered.readCell(79, 22).?.style.bg);
         try std.testing.expectEqual(case.ground, rendered.readCell(79, 23).?.style.bg);
     }
-    self.app_caps = .{ .depth = .none };
+    caps = .{ .depth = .none };
     _ = self.input.append("headTAIL");
     self.input.editors[self.input.active].setCursor(4);
     const pasted: @import("app_input.zig").Effects.Delivery = .{ .under = .main, .pasted = true };
@@ -1681,7 +1691,8 @@ test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps th
         };
         Hooks.left = null;
         var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-        const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open }, .{ .depth = .none });
+        var caps: overview_view.Caps = .{ .depth = .none };
+        const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
         self.reading.opening = false;
         self.screen.feed.at_end = true;
         self.screen.feed.at_start = true;
@@ -1745,7 +1756,8 @@ test "App Session link click leaves for the peer only where Esc would leave" {
     Hooks.opened = null;
     Hooks.left = null;
     var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-    const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open }, .{ .depth = .none });
+    var caps: overview_view.Caps = .{ .depth = .none };
+    const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
     self.reading.opening = false;
     self.screen.feed.at_end = true;
     self.screen.feed.at_start = true;
@@ -3737,6 +3749,7 @@ const HeldFrontend = struct {
     peer_id: [session_id.bytes]u8 = @splat(0),
     root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() },
     arena: std.heap.ArenaAllocator,
+    caps: overview_view.Caps = .{ .depth = .none },
     left: ?Outcome = null,
     upgrade: session_upgrade.Upgrade = .{},
     size: vxfw.MaxSize = .{ .width = 80, .height = 24 },
@@ -3765,7 +3778,7 @@ const HeldFrontend = struct {
         screen.feed.at_start = true;
         held.self.poll_at = std.math.maxInt(i96);
         held.self.submission.environment = .empty;
-        const child = held.self.attach(.{ .drafts = drafts, .root = &held.root, .context = held, .leave = onLeave, .copy = onCopy, .on_open = onOpen }, .{ .depth = .none });
+        const child = held.self.attach(.{ .drafts = drafts, .root = &held.root, .context = held, .leave = onLeave, .copy = onCopy, .on_open = onOpen, .caps = &held.caps });
         held.root.session = child;
         held.root.session_keys = held.self.keyOwner();
         return held;
@@ -3941,12 +3954,12 @@ test "App Session request overflow opens in place with Ctrl-O or a continuation 
                     const row: i16 = @intCast(preview.drawn.height);
                     for ([_]overview_view.Caps.Depth{ .direct, .indexed, .none }) |depth| {
                         errdefer std.debug.print("depth={s}\n", .{@tagName(depth)});
-                        held.self.app_caps = .{ .depth = depth };
+                        held.caps = .{ .depth = depth };
                         _ = try held.draw();
                         try preview.widget().handleEvent(&ctx, .mouse_enter);
                         try preview.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 2, .row = row, .button = .none, .type = .motion, .mods = .{} } });
                         const hovered = try preview.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = .{ .width = preview.size.width, .height = preview.size.height }, .cell_size = .{} });
-                        const role = style.of(held.self.app_caps, .{ .background = .hover });
+                        const role = style.of(held.caps, .{ .background = .hover });
                         for (0..hovered.size.width) |col| {
                             const cell = hovered.readCell(@intCast(col), @intCast(row)).style;
                             try std.testing.expectEqual(role.bg, cell.bg);
@@ -3955,7 +3968,7 @@ test "App Session request overflow opens in place with Ctrl-O or a continuation 
                         }
                         try preview.widget().handleEvent(&ctx, .mouse_leave);
                     }
-                    held.self.app_caps = .{ .depth = .none };
+                    held.caps = .{ .depth = .none };
                     _ = try held.draw();
                     for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
                         try preview.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 2, .row = row, .button = .left, .mods = .{}, .type = kind } });
@@ -3978,16 +3991,29 @@ test "App Session request overflow opens in place with Ctrl-O or a continuation 
     }
 }
 
+test "App Session draws with the width method its Overview currently reports, not the one it attached with" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    for ([_]vaxis.gwidth.Method{ .unicode, .wcwidth, .no_zwj, .unicode }) |method| {
+        errdefer std.debug.print("method={s}\n", .{@tagName(method)});
+        held.caps.width = method;
+        _ = try held.draw();
+        try std.testing.expectEqual(method, held.screen.vx.caps.unicode);
+        try std.testing.expectEqual(method, held.screen.vx.screen.width_method);
+        try std.testing.expectEqual(method, held.screen.browsing.width_method);
+    }
+}
+
 test "App Session binds the hover role to every widget it owns with a hover style at every depth" {
     for ([_]overview_view.Caps.Depth{ .direct, .indexed, .none }) |depth| {
         errdefer std.debug.print("depth={s}\n", .{@tagName(depth)});
         const held = try HeldFrontend.create();
         defer held.destroy();
-        held.self.app_caps = .{ .depth = depth };
+        held.caps = .{ .depth = depth };
         try held.keys("/c");
         _ = try held.draw();
         try std.testing.expect(held.self.menu.shown != null);
-        const role = style.of(held.self.app_caps, .{ .background = .hover });
+        const role = style.of(held.caps, .{ .background = .hover });
         var bound: usize = 0;
         const info = @typeInfo(Self).@"struct";
         inline for (info.field_names, info.field_types) |name, Field| {
@@ -6811,6 +6837,7 @@ const ChromeFixture = struct {
     interrupted: client.Cancellation = .{},
     self: *Self,
     root: Root,
+    caps: overview_view.Caps = undefined,
     widget: vxfw.Widget = undefined,
     arena: std.heap.ArenaAllocator,
     ctx: vxfw.EventContext = undefined,
@@ -6823,6 +6850,7 @@ const ChromeFixture = struct {
     };
 
     fn init(fixture: *ChromeFixture) !void {
+        fixture.caps = .{ .depth = .none };
         fixture.environ = try std.testing.environ.createMap(std.testing.allocator);
         fixture.screen = try std.testing.allocator.create(Screen);
         try fixture.screen.init(std.testing.io, &fixture.environ, false);
@@ -6842,7 +6870,7 @@ const ChromeFixture = struct {
         }.line;
         fixture.self.begin(init_, "unused", "k7m2qx", "unused", .{ .scratch = page, .action = page, .inspection = page, .details = page, .actions = .{ page, page }, .parts = page }, undefined, undefined, undefined, fixture.screen, &fixture.interrupted, lender);
         fixture.root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-        fixture.widget = fixture.self.attach(.{ .root = &fixture.root, .context = fixture.self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open }, .{ .depth = .none });
+        fixture.widget = fixture.self.attach(.{ .root = &fixture.root, .context = fixture.self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &fixture.caps });
         fixture.self.reading.opening = false;
         fixture.screen.feed.at_end = true;
         fixture.screen.feed.at_start = true;
@@ -10953,7 +10981,7 @@ test "chat input stays untinted and bottom anchored with fixed rules at 140 and 
                         defer held.destroy();
                         held.size = .{ .width = size.width, .height = size.height };
                         held.root.size = size;
-                        held.self.app_caps = .{ .background = background, .depth = depth };
+                        held.caps = .{ .background = background, .depth = depth };
                         try held.keys("\x1b[200~");
                         try held.keys(draft);
                         try held.keys("\x1b[201~");
@@ -10962,9 +10990,9 @@ test "chat input stays untinted and bottom anchored with fixed rules at 140 and 
                         const surface = try held.draw();
                         var rendered: vaxis.Screen = try .init(held.arena.allocator(), .{ .rows = size.height, .cols = size.width, .x_pixel = 0, .y_pixel = 0 });
                         try surface.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = size.width, .height = size.height, .screen = &rendered }, held.self.app_input.composer.widget());
-                        const input_style = style.of(held.self.app_caps, .{});
-                        const quiet_input = style.of(held.self.app_caps, .{ .colour = .quiet });
-                        const plain = style.of(held.self.app_caps, .{ .colour = .quiet });
+                        const input_style = style.of(held.caps, .{});
+                        const quiet_input = style.of(held.caps, .{ .colour = .quiet });
+                        const plain = style.of(held.caps, .{ .colour = .quiet });
                         const rows: u16 = if (draft.len == 0) 1 else 3;
                         const first = size.height - rows - 2;
                         try std.testing.expectEqualStrings("┄", rendered.readCell(0, first - 1).?.char.grapheme);
@@ -11107,7 +11135,7 @@ test "App Session palette total budget stays between input rules and reserves fe
         var rendered: vaxis.Screen = try .init(held.arena.allocator(), .{ .rows = case.height, .cols = case.width, .x_pixel = 0, .y_pixel = 0 });
         try opened.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = case.width, .height = case.height, .screen = &rendered }, held.self.app_input.composer.widget());
         const ground = rendered.readCell(case.width - 1, case.height - 3).?.style.bg;
-        const selected = style.of(held.self.app_caps, .{ .background = .selection });
+        const selected = style.of(held.caps, .{ .background = .selection });
         var last: std.Io.Writer.Allocating = .init(held.arena.allocator());
         for (0..panel.surface.size.height) |row| for (0..panel.surface.size.width) |col| {
             const cell = panel.surface.readCell(@intCast(col), @intCast(row));
@@ -12500,8 +12528,8 @@ test "SUI-44 empty chat welcome is centred until the first message" {
         const held = try HeldFrontend.create();
         defer held.destroy();
         held.size = .{ .width = width, .height = if (width == 46) 30 else 40 };
-        held.self.app_caps.unicode = unicode;
-        held.self.app_caps.depth = .direct;
+        held.caps.unicode = unicode;
+        held.caps.depth = .direct;
         const subtitle = if (unicode) "cotton · light enough to carry far" else "cotton - light enough to carry far";
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "cotton") == null);
         held.self.line = .{ .read = .{ .revision = 1, .end = 0 }, .folder = .{} };
@@ -12520,7 +12548,7 @@ test "SUI-44 empty chat welcome is centred until the first message" {
             try std.testing.expect(@abs(@as(isize, @intCast(2 * std.mem.indexOf(u8, line, "rui").? + 3)) - @as(isize, width)) <= 2);
             const next = lines.next().?;
             try std.testing.expectEqualStrings(subtitle, std.mem.trim(u8, next, " "));
-            const cells = @import("display_text.zig").width(subtitle, .{ .viewport = held.self.app_caps.width });
+            const cells = @import("display_text.zig").width(subtitle, .{ .viewport = held.caps.width });
             const col = std.mem.indexOf(u8, next, subtitle).?;
             try std.testing.expect(@abs(@as(isize, @intCast(2 * col + cells)) - @as(isize, width)) <= 2);
             const gpa = held.arena.allocator();
@@ -12528,7 +12556,7 @@ test "SUI-44 empty chat welcome is centred until the first message" {
             const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = held.size.height.?, .screen = &screen };
             const surface = try held.draw();
             try surface.render(window, held.self.widget());
-            try std.testing.expectEqual(style.of(held.self.app_caps, .{ .colour = .quiet }).fg, screen.readCell(@intCast(col), row + 1).?.style.fg);
+            try std.testing.expectEqual(style.of(held.caps, .{ .colour = .quiet }).fg, screen.readCell(@intCast(col), row + 1).?.style.fg);
         }
         try std.testing.expect(found);
         try held.keys("draft");

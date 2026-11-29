@@ -83,7 +83,6 @@ field-leak SessionChrome.SessionChrome.facts
 field-leak SessionChrome.SessionChrome.info
 field-leak SessionChrome.SessionChrome.marker
 field-leak SessionChrome.SessionChrome.status
-field-leak SessionFrontend.SessionFrontend.app_caps
 field-leak SessionFrontend.SessionFrontend.reader
 field-leak SessionInput.SessionInput.editors
 field-leak SessionScreen.SessionScreen.anchor
