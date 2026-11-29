@@ -54,7 +54,7 @@ The executable minimum is [select_tests.py](../../tests/ci/select_tests.py), usi
 
 The [selector](../../tests/ci/select_tests.py) owns target and path selection.
 [Check](../../.github/workflows/check.yml) owns PR job order and failure handling.
-A manual Selected checks run uses the PR target selection for its chosen diff. Set `full_selection=true` to run the broader Linux selection, or pass `linux_targets` and `native_targets` to name the cases to replay.
+A manual Selected checks run uses the PR target selection and single Linux job for its chosen diff. Set `full_selection=true` to run the broader Linux selection, or pass `linux_targets` and `native_targets` to name the cases to replay.
 [Promote](../../.github/workflows/promote.yml) runs broader qualification on main; see [landing cadence](release.md#landing-cadence) for what must pass before release.
 
 Read the affected subsystem’s [required evidence](../../VERIFICATION.md#contract-index) for behavior the selected checks must demonstrate.

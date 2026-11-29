@@ -40,8 +40,9 @@ def roots():
 
 
 def pr_ci():
-    return (os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
-            and platform.system() == "Linux" and platform.machine() == "x86_64")
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    focused = event == "workflow_dispatch" and os.environ.get("RUI_FOCUSED_DIAGNOSTIC") == "true"
+    return ((event == "pull_request" or focused) and platform.system() == "Linux" and platform.machine() == "x86_64")
 
 
 def identity(targets, part):
