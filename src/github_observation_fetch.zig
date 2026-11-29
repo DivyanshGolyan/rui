@@ -374,7 +374,7 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
         var body: std.ArrayList(u8) = .empty;
         defer body.deinit(allocator);
         const oversized = page == watch.observation_page_limit;
-        const page_count = if (oversized) watch.observation_page_size + 1 else watch.observation_page_size;
+        const page_count: usize = if (oversized) watch.observation_page_size + 1 else watch.observation_page_size;
         const header = try std.fmt.allocPrint(allocator, "{{\"total_count\":{d},\"check_runs\":[", .{if (oversized) page_count else watch.observation_page_limit * watch.observation_page_size});
         defer allocator.free(header);
         try body.appendSlice(allocator, header);
