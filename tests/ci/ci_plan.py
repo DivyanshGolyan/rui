@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import re
 
 from docs_only import ChangeKind
-from qualification import shards, split_build
+from qualification import pack_promotion_callers, shards, split_build
 
 
 _UNSET = object()
@@ -103,6 +103,9 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         if not {'test', 'check', 'check-full'} & set(compile_targets):
             compile_targets = sorted(set(compile_targets) | {'test'})
     p['linux_compile_targets'] = compile_targets
+    linux_matrix = shards([] if pr_job else p['targets'], mysql_suites=p['mysql_suites'])
+    if promotion:
+        linux_matrix = pack_promotion_callers(linux_matrix)
     outputs = dict(
         pr_job=pr_job,
         pr_mysql_migration=pr_job and bool(p.get('mysql_migration', False)),
@@ -113,7 +116,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         targets=p['targets'],
         linux_compile_targets=compile_targets,
         native_targets=p['native_targets'],
-        linux_matrix=shards([] if pr_job else p['targets'], mysql_suites=p['mysql_suites']),
+        linux_matrix=linux_matrix,
         linux_split=not pr_job and split_build(compile_targets),
         macos_matrix=shards(p['native_targets'], 'macos', mysql_suites=p['mysql_suites'],
                             split_native_full=promotion or native_targets is not _UNSET),

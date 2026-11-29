@@ -65,7 +65,8 @@ def documentation_env():
 def plan_sources():
     names = ['tests/ci/' + name for name in (
         'select_tests.py', 'ci_plan.py', 'docs_only.py', 'qualification.py', 'strict_paths.py', 'platform_boundary.py',
-        'import_architecture.py', 'build_files.py', 'release_numbers.py')]
+        'import_architecture.py', 'build_files.py', 'release_numbers.py', 'pr_shape.py', 'conflict_alert.py',
+        'screens_comment.py')]
     names += [path.relative_to(ROOT).as_posix() for path in build_files.files()]
     names += ['src/store/schema.zig']
     return {name: (ROOT / name).read_text() for name in names} | {
@@ -166,7 +167,9 @@ class AdmissionTest(unittest.TestCase):
         qualify = job((ROOT / '.github/workflows/qualify-macos.yml').read_text(), 'compile')
         self.assertIn("    timeout-minutes: ${{ needs.plan.outputs.platform == 'linux' && 15 || 60 }}", qualify)
         self.assertIn('    timeout-minutes: ${{ inputs.promotion && 300 || 35 }}', job(text, 'linux_suites'))
-        self.assertEqual(step_budget(job(text, 'linux_suites'), 'Run selected targets'), 35)
+        linux_suite = job(text, 'linux_suites')
+        self.assertIn('timeout-minutes: ${{ matrix.groups && 160 || 35 }}', linux_suite)
+        self.assertIn('timeout --kill-after=15s 35m python3 -B tests/ci/run_selected.py', linux_suite)
         self.assertIn('    timeout-minutes: ${{ inputs.promotion && 300 || 60 }}', job(text, 'macos_suites'))
         self.assertEqual(step_budget(job(text, 'macos_suites'), 'Run required native targets'), 45)
         upgrade = job(UPGRADE.read_text(), 'upgrade')
