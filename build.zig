@@ -44,6 +44,7 @@ pub fn build(b: *std.Build) void {
         if (!std.mem.eql(u8, recorded, ci_cpu)) @panic("CI CPU identity mismatch");
     }
     const pinned_transport = product.addPinnedTransport(b, target);
+    product.addDependencyCacheSeed(b, target, pinned_transport);
 
     const test_pauses = b.option(bool, "test-pauses", "Enable test pause points in the product executable") orelse false;
     const rui = if (test_pauses) product.addPauseRui(b, target, optimize, "rui", pinned_transport) else product.addRui(b, target, optimize, "rui", pinned_transport);

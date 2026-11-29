@@ -435,6 +435,13 @@ pub fn yamlLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
     return componentLibrary(b, target, optimize, .yaml);
 }
 
+pub fn addDependencyCacheSeed(b: *std.Build, target: std.Build.ResolvedTarget, transport: PinnedTransport) void {
+    const seed = b.step("ci-dependency-seed", "Compile pinned native dependencies for the build cache");
+    seed.dependOn(&componentLibrary(b, target, .ReleaseSafe, .sqlite).step);
+    seed.dependOn(&yamlLibrary(b, target, .ReleaseSafe).step);
+    transport.output.addStepDependencies(seed);
+}
+
 fn sqliteMacros(module: *std.Build.Module) void {
     module.addCMacro("SQLITE_THREADSAFE", "1");
     module.addCMacro("SQLITE_DEFAULT_PAGE_SIZE", "4096");

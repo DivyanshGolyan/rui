@@ -79,7 +79,7 @@ jobs:
         id: setup
         with:
           check-part: baseline
-      - name: Warm production compilation, not test acceptance
+      - name: Warm pinned native dependencies for the CI baseline CPU
         id: compile
         # Cache timing: green 568 s, run 43433947643; minimum margin 120 s.
         # No measured save window fits; keep the existing job deadline only.
@@ -88,8 +88,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$EXPECTED_ARCH"
-          zig build -Doptimize=ReleaseSafe --summary all
-          echo "Compilation cache baseline for $(git rev-parse HEAD) on $(uname -s)/$(uname -m). No test acceptance or release qualification." >> "$GITHUB_STEP_SUMMARY"
+          zig build ci-dependency-seed -Dcpu=baseline --summary all
+          echo "Native dependency cache baseline for $(git rev-parse HEAD) on $(uname -s)/$EXPECTED_ARCH." >> "$GITHUB_STEP_SUMMARY"
       - name: Save reusable caches even after failure
         if: ${{ always() }}
         uses: ./.github/actions/setup/caches
