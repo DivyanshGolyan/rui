@@ -18,6 +18,9 @@ inputs:
   compiled:
     description: A verified same-run artifact supplies emitted executables and pinned package sources
     default: 'false'
+  screen-sources:
+    description: Materialize screen packages for a filesystem cache profile
+    default: 'false'
   publish-caches:
     # Only main publishes. PR jobs compile about as fast from main's snapshots
     # as from their own, whose 0.1-0.7 GB saves per job overflowed the shared
@@ -88,6 +91,13 @@ runs:
         echo "$RUNNER_TEMP/rui-zig" >> "$GITHUB_PATH"
         echo "ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig" >> "$GITHUB_ENV"
         mkdir -p .zig-cache/tmp "$HOME/.cache/zig/tmp"
+    - uses: ./.github/actions/setup/screen-cache
+      id: screen-cache
+      if: ${{ runner.environment == 'github-hosted' && steps.fixtures.outputs.screen == 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && (inputs.cache-part || inputs.check-part) == 'compiled' }}
+      continue-on-error: true
+      with:
+        tools-identity: ${{ steps.caches.outputs.tools-identity }}
+        publish: ${{ inputs.publish-caches }}
     - name: Reuse restored compilation at new inodes
       if: ${{ inputs.cold != 'true' }}
       shell: bash
@@ -128,6 +138,15 @@ runs:
     # It keeps its own zig-pkg: Zig refuses ghostty's path dependencies from
     # a package directory outside it.
     - name: Fetch the screen observer's pinned package graph
-      if: ${{ steps.fixtures.outputs.screen == 'true' && inputs.compiled != 'true' && (inputs.cold == 'true' || steps.caches.outputs.build-hit != 'true') }}
+      if: ${{ inputs.compiled != 'true' }}
       shell: bash
-      run: bash src/fetch_screen_dependencies.sh
+      # A general build cache saved with a prebuilt observer can contain old
+      # package pins. The fetch owner downloads only the missing packages.
+      env:
+        PROFILE_SOURCES: ${{ inputs.screen-sources }}
+        SCREEN_NEEDED: ${{ steps.fixtures.outputs.screen }}
+        OBSERVER_RESTORED: ${{ steps.screen-cache.outputs.restored }}
+      run: |
+        if [ "$PROFILE_SOURCES" = true ] || { [ "$SCREEN_NEEDED" = true ] && [ "$OBSERVER_RESTORED" != true ]; }; then
+          bash src/fetch_screen_dependencies.sh
+        fi
