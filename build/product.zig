@@ -96,6 +96,20 @@ pub fn addRui(
     return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), false);
 }
 
+pub fn addRuiBuildCheck(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+    pinned_transport: ?PinnedTransport,
+) *std.Build.Step.Compile {
+    // These compile-only targets exercise the product build configuration.
+    return addRuiWithIdentity(b, target, optimize, name, pinned_transport, .{
+        .version = "unreleased",
+        .revision = "compile-check",
+    }, false);
+}
+
 pub fn addPauseRui(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, name: []const u8, pinned_transport: ?PinnedTransport) *std.Build.Step.Compile {
     return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true);
 }
