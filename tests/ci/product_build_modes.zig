@@ -1,0 +1,50 @@
+const std = @import("std");
+const product = @import("build/product.zig");
+const Mode = std.builtin.OptimizeMode;
+const Step = std.Build.Step;
+
+pub fn build(b: *std.Build) void {
+    const verify = b.step("verify", "Only the native Mac CI pause actor uses Debug with ReleaseSafe SQLite");
+    const linux = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux });
+    const mac = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos });
+    const Case = struct {
+        description: []const u8,
+        artifact: *Step.Compile,
+        mode: Mode = .ReleaseSafe,
+        sqlite: Mode = .ReleaseSafe,
+        pauses: bool = true,
+        llvm: ?bool = null,
+    };
+    const cases = [_]Case{
+        .{ .description = "macOS CI pause actor", .artifact = product.addPauseIntegrationRui(b, mac, "mac-ci", null, false, true), .mode = .Debug },
+        .{ .description = "macOS local pause actor", .artifact = product.addPauseIntegrationRui(b, mac, "mac-local", null, false, false) },
+        .{ .description = "Linux PR pause actor", .artifact = product.addPauseIntegrationRui(b, linux, "linux-pr", null, true, true), .llvm = false },
+        .{ .description = "Linux promotion pause actor", .artifact = product.addPauseIntegrationRui(b, linux, "linux-promote", null, false, true) },
+        .{ .description = "local Debug product", .artifact = product.addRui(b, mac, .Debug, "mac-debug", null), .mode = .Debug, .sqlite = .Debug, .pauses = false },
+        .{ .description = "local Debug product with pauses", .artifact = product.addPauseRui(b, mac, .Debug, "mac-explicit-pauses", null), .mode = .Debug, .sqlite = .Debug },
+        .{ .description = "shipping macOS product", .artifact = product.addRui(b, mac, .ReleaseSafe, "mac-release", null), .pauses = false },
+        .{ .description = "shipping Linux product", .artifact = product.addRui(b, linux, .ReleaseSafe, "linux-release", null), .pauses = false },
+        .{ .description = "Linux PR product", .artifact = product.addIntegrationRui(b, linux, "linux-pr-product", null, true, product.buildIdentity(b)), .pauses = false, .llvm = false },
+    };
+    for (cases) |case| {
+        const artifact = case.artifact;
+        const module = artifact.root_module;
+        const sqlite = sqliteMode(module);
+        if (module.optimize != case.mode or sqlite != case.sqlite or artifact.use_llvm != case.llvm) {
+            verify.dependOn(&b.addFail(b.fmt("{s}: got optimize={any}, SQLite={any}, LLVM={any}", .{
+                case.description, module.optimize, sqlite, artifact.use_llvm,
+            })).step);
+        }
+        const options = module.import_table.get("build_options").?.root_source_file.?;
+        const pause_option = b.fmt("pub const test_pauses: bool = {s};", .{if (case.pauses) "true" else "false"});
+        verify.dependOn(&b.addCheckFile(options, .{ .expected_matches = &.{pause_option} }).step);
+    }
+}
+
+fn sqliteMode(module: *const std.Build.Module) ?Mode {
+    for (module.link_objects.items) |object| switch (object) {
+        .other_step => |library| if (std.mem.eql(u8, library.name, "rui-sqlite")) return library.root_module.optimize,
+        else => {},
+    };
+    return null;
+}

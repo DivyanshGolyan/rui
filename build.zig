@@ -61,7 +61,15 @@ pub fn build(b: *std.Build) void {
     const model_queue_output = b.option([]const u8, "model-queue-output", "Write model-queue qualification JSON to this path");
     const units = unit_module.add(b, ci, target, pinned_transport, test_filters, pr_ci, ci_mode);
     const ci_names = ci_module.nameTests(b, ci, target, optimize);
-    if (test_filters.len == 0) b.top_level_steps.get("test-logic").?.step.dependOn(ci_names);
+    if (test_filters.len == 0) {
+        const logic = &b.top_level_steps.get("test-logic").?.step;
+        logic.dependOn(ci_names);
+        const modes = b.addSystemCommand(&.{ "python3", "-B" });
+        modes.addFileArg(b.path("tests/ci/product_build_modes.py"));
+        modes.addArg(b.graph.zig_exe);
+        modes.has_side_effects = true;
+        logic.dependOn(&modes.step);
+    }
     @import("build/vaxis_clipboard.zig").add(b, ci, target, optimize, ci_names);
     var unit_runs = units.runs;
 
