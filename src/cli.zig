@@ -134,7 +134,7 @@ fn run(init: std.process.Init) !void {
     while (true) switch (cli_invocation.next(facts, init.arena.allocator())) {
         .host_coordinator => return @import("host_coordinator.zig").run(init, allocator),
         .root_help => return std.Io.File.stdout().writeStreamingAll(init.io, usage_text),
-        .version => return std.Io.File.stdout().writeStreamingAll(init.io, version_text),
+        .version => return std.Io.File.stdout().writeStreamingAll(init.io, @import("build_identity.zig").versionLine()),
         .upgrade => |tail| return runUpgrade(init, tail),
         .publish_install => |tail| return publishInstall(init, tail),
         .installation => |kind| switch (kind) {
@@ -4800,8 +4800,6 @@ const usage_text =
     \\to retain a pre-known identity even if every notice and receipt is lost.
     \\
 ;
-
-const version_text = "rui " ++ @import("transport_options").version ++ " (" ++ @import("transport_options").revision ++ ")\n";
 
 fn usage() error{InvalidArguments} {
     return error.InvalidArguments;

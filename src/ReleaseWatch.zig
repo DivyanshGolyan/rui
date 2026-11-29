@@ -58,7 +58,7 @@ fn pollWith(self: *Self, init: std.process.Init, now_ms: u64, worker: ClientTask
 }
 
 fn running() ?upgrade_status.Version {
-    const version = release.Version.parse(@import("transport_options").version) catch return null;
+    const version = release.Version.parse(@import("build_identity.zig").version()) catch return null;
     return upgrade.versionOf(version);
 }
 
