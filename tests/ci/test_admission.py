@@ -335,9 +335,14 @@ class AdmissionTest(unittest.TestCase):
         self.assertNotIn('paths-ignore', text)
 
     def test_policy_runs_live_client_locality_with_trusted_main_history(self):
-        for name in ('policy', 'pr_linux'):
-            self.assertIn('fetch-depth: 0', job(CHECK.read_text(), name))
-        self.assertIn('uses: ./.github/actions/policy\n', job(CHECK.read_text(), 'policy'))
+        workflow = CHECK.read_text()
+        standalone = job(workflow, 'policy')
+        self.assertIn('fetch-depth: 0', standalone)
+        self.assertIn('uses: ./.github/actions/policy\n', standalone)
+        pull_request = job(workflow, 'pr_linux')
+        self.assertIn("fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '0' }}", pull_request)
+        self.assertLess(pull_request.index('run: git update-ref refs/remotes/origin/main HEAD^1'),
+                        pull_request.index('Compile only the binaries the selected targets need'))
         self.assertIn('      run: bash .github/actions/policy/checks.sh\n', POLICY.read_text())
 
     def test_policy_beside_the_compile_keeps_its_status_and_blocks_selected_tests(self):
