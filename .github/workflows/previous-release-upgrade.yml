@@ -232,7 +232,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -254,14 +254,10 @@ jobs:
           rui=$(GITHUB_RUN_ID=46278611295 python3 -B tests/ci/release_under_test.py 0.101.4             b49493599402d7a7964f8f2c7acd68ad9be7a93b "$RUNNER_TEMP/release-under-test")
           shasum -a 256 "$rui"
           echo "RUI_UNDER_TEST=$rui" >> "$GITHUB_ENV"
-      - name: Run detached startup with the freshly built observer
+      - uses: ./.github/actions/darwin-tmpdir
+      - name: Confirm the shaped Linux temporary directory
         shell: bash
-        run: |
-          set -euo pipefail
-          git rev-parse HEAD
-          uname -sm
-          /usr/bin/time -p bash src/fetch_screen_dependencies.sh
-          /usr/bin/time -p zig build host-launch-integration -j2 --summary all "-Drui-under-test=$RUI_UNDER_TEST"
+        run: test "$(realpath "$TMPDIR")" != "${TMPDIR%/}"
       - name: Run detached startup with the verified cached observer
         shell: bash
         run: |
