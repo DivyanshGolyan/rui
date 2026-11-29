@@ -64,13 +64,7 @@ pub fn rsqlCollect(b: *std.Build) bool {
     return rsqlTable(b).collect;
 }
 
-pub fn configureUnitRoot(
-    b: *std.Build,
-    compile: *std.Build.Step.Compile,
-    target: std.Build.ResolvedTarget,
-    pinned: ?PinnedTransport,
-    pr_ci: bool,
-) void {
+pub fn configureUnitRoot(b: *std.Build, compile: *std.Build.Step.Compile, target: std.Build.ResolvedTarget, pinned: ?PinnedTransport) void {
     configurePauses(b, compile, true);
     configureSqlite(b, compile);
     configureYaml(b, compile);
@@ -78,9 +72,10 @@ pub fn configureUnitRoot(
     configureHostLaunch(b, compile);
     configureTerminalEditor(b, compile);
     darwin.configureClipboard(b, compile.root_module, target, if (pinned) |transport| transport.output else null);
-    // The standalone tests do not attest a commit. Keep their build inputs
-    // stable when GitHub recreates a merge commit with the same tree.
-    const identity: BuildIdentity = if (pr_ci) .{ .version = "unreleased", .revision = "unit-test" } else buildIdentity(b);
+    // Linux x86_64 unit compiles use the same backend in main and PR builds.
+    // Their binaries do not attest a revision. Share the build inputs.
+    const shared_unit_identity = target.result.os.tag == .linux and target.result.cpu.arch == .x86_64;
+    const identity: BuildIdentity = if (shared_unit_identity) .{ .version = "unreleased", .revision = "unit-test" } else buildIdentity(b);
     configureTransportWithIdentity(b, compile, target, pinned, identity);
     configureOpenApi(b, compile);
 }
