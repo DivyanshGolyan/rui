@@ -64,8 +64,10 @@ Two history-construction fixtures also need this window: their 190-second and
 134-second unsharded costs grow under concurrent MySQL service, and the longer
 one exceeded the unchanged 300-second test deadline in CI. The partition owner
 also isolates the native obligation and creator rollup read comparisons. The
-obligation test observes handler reads of its private Store tables through
-`performance_schema` on a separate fixture connection. The creator rollup test
+obligation test requires equal reads separately on `turn` and `message_admission`,
+the tables it grows. It observes the private schema through `performance_schema`
+on a separate fixture connection and calibrates each counter with a primary-index
+scan. The creator rollup test
 uses `SHOW SESSION STATUS` on the Store connection. Its counters include
 internal data-dictionary reads, which peer fixture DDL can induce through shared
 metadata-cache churn. The owner pins these eleven tests to shard zero and places them first
