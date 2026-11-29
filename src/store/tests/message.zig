@@ -242,15 +242,6 @@ test "initial Message atomically allocates its Session and replays its original 
                 try std.testing.expect(reply == .accepted);
                 first = reply.accepted;
                 try std.testing.expectEqualDeep(expected_input, first.content);
-                try std.testing.expect(first.configuration != null);
-                const receipt = first.configuration.?;
-                try std.testing.expectEqualStrings("codex", receipt.connection.slice());
-                try std.testing.expectEqualStrings("model-a", receipt.model.slice());
-                const initial_session = try storage.inspectSessionForTesting(first.session.slice());
-                try std.testing.expectEqual(initial_session.reasoning_effort, receipt.reasoning_effort);
-                try std.testing.expectEqual(.bypass, receipt.permission_mode);
-                try std.testing.expectEqualStrings(workspace, receipt.workspace.slice());
-                try std.testing.expectEqual(@as(?u64, 115200), receipt.compaction_trigger);
                 try std.testing.expect(protocol.validSessionId(first.session.slice()));
                 const observed = try store_testing.observeCommandForTesting(&storage, "start");
                 try std.testing.expect(observed.target.eql(first.session.slice()));
@@ -271,18 +262,6 @@ test "initial Message atomically allocates its Session and replays its original 
                 try std.testing.expectEqual(protocol.MessageRejection.invalid_workspace, rejected.rejected.code);
                 try std.testing.expect(storage.submitMessageWithModel(&refused, null, .{}).rejected.replayed);
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
-                var edit = try completeConfiguration("receipt-edit", first.session.slice(), workspace, "model-b");
-                edit.configuration.tools = try .of(&.{"bash"});
-                edit.configuration.permission_mode.state = .value;
-                try edit.configuration.permission_mode.value.set("ask");
-                edit.configuration.compaction_trigger.state = .value;
-                try edit.configuration.compaction_trigger.value.set("100");
-                try std.testing.expect((try storage.configure(&edit, .{})) == .accepted);
-                var edited_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
-                const edited_replay = storage.submitMessageWithModelInto(&message, null, &edited_receipt, .{});
-                try std.testing.expect(edited_replay == .accepted and edited_replay.accepted.replayed);
-                try std.testing.expect(edited_replay.accepted.configuration != null);
-                try expectCreationReceipt(receipt.*, edited_replay.accepted.configuration.?.*);
             }
             {
                 var storage: Store = undefined;
@@ -290,8 +269,6 @@ test "initial Message atomically allocates its Session and replays its original 
                 var replay_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
                 const replay = storage.submitMessageWithModelInto(&message, null, &replay_receipt, .{}).accepted;
                 try std.testing.expect(replay.replayed);
-                try std.testing.expect(replay.configuration != null);
-                try expectCreationReceipt(first_receipt, replay.configuration.?.*);
                 try std.testing.expectEqual(first.admission_id, replay.admission_id);
                 try std.testing.expectEqualDeep(expected_input, replay.content);
                 try std.testing.expectEqualStrings(first.session.slice(), replay.session.slice());
@@ -1277,7 +1254,90 @@ test "creating Message replay reads independently of Session history in rounds" 
     }.run);
 }
 
-test "creating configuration receipt replays after edit and restart with history-independent rounds" {
+test "ADM-38 a creating configure or message answers with the receipt of what it saved, and a replay answers with the same receipt" {
+    try store_testing.forEachEngine(struct {
+        const Receipt = @import("../../creation_receipt.zig").Configuration;
+
+        fn expectSaved(receipt: *const Receipt, workspace: []const u8) !void {
+            try std.testing.expectEqualStrings("codex", receipt.connection.slice());
+            try std.testing.expectEqualStrings("model-a", receipt.model.slice());
+            try std.testing.expectEqual(@as(?@TypeOf(receipt.reasoning_effort.?), .low), receipt.reasoning_effort);
+            try std.testing.expectEqualStrings(workspace, receipt.workspace.slice());
+            try std.testing.expectEqualStrings("bash,find_tools,web_search", receipt.tools.slice());
+            try std.testing.expectEqualStrings("bash,find_tools", receipt.loaded_tools.slice());
+            try std.testing.expectEqual(.ask, receipt.permission_mode);
+            try std.testing.expectEqual(@as(?u64, 100), receipt.compaction_trigger);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            for ([_]bool{ false, true }) |as_message| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+                var create = try completeConfiguration("receipt-owner", "", workspace, "model-a");
+                create.configuration.tools = try .of(&.{ "bash", "find_tools", "web_search" });
+                create.configuration.loaded_tools = try .of(&.{ "bash", "find_tools" });
+                try create.configuration.permission_mode.value.set("ask");
+                try create.configuration.compaction_trigger.value.set("100");
+                create.configuration.reasoning_effort.state = .value;
+                try create.configuration.reasoning_effort.value.set("low");
+                var message: wire_request.MessageCommand = .{ .configuration = create.configuration };
+                try message.key.set("receipt-owner");
+                message.text = try testingBytesContent(&tmp, "receipt-owner-input", "initial");
+                defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+                var session: protocol.Bounded(protocol.max_session_bytes) = undefined;
+                {
+                    var storage: Store = undefined;
+                    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                    defer storage.close() catch unreachable;
+                    var created: Receipt = undefined;
+                    if (as_message) {
+                        const reply = storage.submitMessageWithModelInto(&message, null, &created, .{});
+                        try std.testing.expect(reply == .accepted and !reply.accepted.replayed and reply.accepted.configuration == &created);
+                        session = reply.accepted.session;
+                    } else {
+                        const reply = try storage.configureInto(&create, &created, .{});
+                        try std.testing.expect(reply == .accepted and reply.accepted.created and !reply.accepted.replayed and reply.accepted.configuration == &created);
+                        session = reply.accepted.session;
+                    }
+                    try expectSaved(&created, workspace);
+                    var edit = try completeConfiguration("receipt-owner-edit", session.slice(), workspace, "model-b");
+                    edit.configuration.permission_mode.state = .value;
+                    try edit.configuration.permission_mode.value.set("bypass");
+                    edit.configuration.compaction_trigger.state = .value;
+                    try edit.configuration.compaction_trigger.value.set("115200");
+                    try std.testing.expect((try storage.configure(&edit, .{})) == .accepted);
+                    var replayed: Receipt = undefined;
+                    if (as_message) {
+                        const reply = storage.submitMessageWithModelInto(&message, null, &replayed, .{});
+                        try std.testing.expect(reply == .accepted and reply.accepted.replayed and reply.accepted.configuration == &replayed);
+                    } else {
+                        const reply = try storage.configureInto(&create, &replayed, .{});
+                        try std.testing.expect(reply == .accepted and reply.accepted.replayed and reply.accepted.configuration == &replayed);
+                    }
+                    try expectSaved(&replayed, workspace);
+                }
+                {
+                    var storage: Store = undefined;
+                    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+                    defer storage.close() catch unreachable;
+                    var replayed: Receipt = undefined;
+                    if (as_message) {
+                        const reply = storage.submitMessageWithModelInto(&message, null, &replayed, .{});
+                        try std.testing.expect(reply == .accepted and reply.accepted.replayed);
+                    } else {
+                        const reply = try storage.configureInto(&create, &replayed, .{});
+                        try std.testing.expect(reply == .accepted and reply.accepted.replayed);
+                    }
+                    try expectSaved(&replayed, workspace);
+                }
+            }
+        }
+    }.run);
+}
+
+test "creating configure replay reads independently of Session history in rounds" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
@@ -1285,72 +1345,36 @@ test "creating configuration receipt replays after edit and restart with history
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
             var create = try completeConfiguration("configure-receipt", "", workspace, "model-a");
-            var original: @import("../../creation_receipt.zig").Configuration = undefined;
-            var session: protocol.Bounded(protocol.max_session_bytes) = undefined;
-            {
-                var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                var created_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
-                const created = try storage.configureInto(&create, &created_receipt, .{});
-                try std.testing.expect(created == .accepted and created.accepted.created and !created.accepted.replayed);
-                try std.testing.expect(created.accepted.configuration != null);
-                original = created.accepted.configuration.?.*;
-                session = created.accepted.session;
-                try std.testing.expectEqualStrings("codex", original.connection.slice());
-                try std.testing.expectEqualStrings("model-a", original.model.slice());
-                try std.testing.expectEqualStrings(workspace, original.workspace.slice());
-                try std.testing.expectEqual(.bypass, original.permission_mode);
-                try std.testing.expectEqual(@as(?u64, 115200), original.compaction_trigger);
-                const few = shared_fixtures.TwinRounds.start(&storage);
-                var early_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
-                const early = try storage.configureInto(&create, &early_receipt, .{});
-                const few_rounds = few.taken();
-                try std.testing.expect(early == .accepted and early.accepted.replayed and early.accepted.configuration != null);
-                try expectCreationReceipt(original, early.accepted.configuration.?.*);
-                for (0..64) |index| {
-                    var key: [64]u8 = undefined;
-                    const name = try std.fmt.bufPrint(&key, "configure-receipt-history-{d}", .{index});
-                    try submitTestMessage(&storage, &tmp, name, name, session.slice(), "history");
-                }
-                for (0..64) |index| {
-                    var key: [64]u8 = undefined;
-                    const name = try std.fmt.bufPrint(&key, "configure-receipt-revision-{d}", .{index});
-                    var update = try completeConfiguration(name, session.slice(), workspace, if (index % 2 == 0) "model-b" else "model-a");
-                    try std.testing.expect((try storage.configure(&update, .{})) == .accepted);
-                }
-                const many = shared_fixtures.TwinRounds.start(&storage);
-                var late_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
-                const late = try storage.configureInto(&create, &late_receipt, .{});
-                const many_rounds = many.taken();
-                try std.testing.expect(late == .accepted and late.accepted.replayed and late.accepted.configuration != null);
-                try expectCreationReceipt(original, late.accepted.configuration.?.*);
-                try std.testing.expect(few_rounds > 0);
-                try std.testing.expectEqual(few_rounds, many_rounds);
-                var edit = try completeConfiguration("configure-receipt-edit", session.slice(), workspace, "model-b");
-                edit.configuration.tools = try .of(&.{"bash"});
-                edit.configuration.permission_mode.state = .value;
-                try edit.configuration.permission_mode.value.set("ask");
-                edit.configuration.compaction_trigger.state = .value;
-                try edit.configuration.compaction_trigger.value.set("100");
-                var updated_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
-                const updated = try storage.configureInto(&edit, &updated_receipt, .{});
-                try std.testing.expect(updated == .accepted and !updated.accepted.created);
-                var replay_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
-                const replay = try storage.configureInto(&create, &replay_receipt, .{});
-                try std.testing.expect(replay == .accepted and replay.accepted.replayed and replay.accepted.configuration != null);
-                try expectCreationReceipt(original, replay.accepted.configuration.?.*);
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var created_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
+            const created = try storage.configureInto(&create, &created_receipt, .{});
+            try std.testing.expect(created == .accepted and created.accepted.created and !created.accepted.replayed);
+            const session = created.accepted.session;
+            const few = shared_fixtures.TwinRounds.start(&storage);
+            var early_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
+            const early = try storage.configureInto(&create, &early_receipt, .{});
+            const few_rounds = few.taken();
+            try std.testing.expect(early == .accepted and early.accepted.replayed);
+            for (0..64) |index| {
+                var key: [64]u8 = undefined;
+                const name = try std.fmt.bufPrint(&key, "configure-receipt-history-{d}", .{index});
+                try submitTestMessage(&storage, &tmp, name, name, session.slice(), "history");
             }
-            {
-                var storage: Store = undefined;
-                try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
-                defer storage.close() catch unreachable;
-                var replay_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
-                const replay = try storage.configureInto(&create, &replay_receipt, .{});
-                try std.testing.expect(replay == .accepted and replay.accepted.replayed and replay.accepted.configuration != null);
-                try std.testing.expectEqualStrings(session.slice(), replay.accepted.session.slice());
-                try expectCreationReceipt(original, replay.accepted.configuration.?.*);
+            for (0..64) |index| {
+                var key: [64]u8 = undefined;
+                const name = try std.fmt.bufPrint(&key, "configure-receipt-revision-{d}", .{index});
+                var update = try completeConfiguration(name, session.slice(), workspace, if (index % 2 == 0) "model-b" else "model-a");
+                try std.testing.expect((try storage.configure(&update, .{})) == .accepted);
             }
+            const many = shared_fixtures.TwinRounds.start(&storage);
+            var late_receipt: @import("../../creation_receipt.zig").Configuration = undefined;
+            const late = try storage.configureInto(&create, &late_receipt, .{});
+            const many_rounds = many.taken();
+            try std.testing.expect(late == .accepted and late.accepted.replayed);
+            try std.testing.expect(few_rounds > 0);
+            try std.testing.expectEqual(few_rounds, many_rounds);
         }
     }.run);
 }

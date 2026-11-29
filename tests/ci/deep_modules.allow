@@ -154,13 +154,8 @@ field-leak store/domain/configuration.Applied.head
 field-leak store/domain/configuration.ConfigurationReads.command_answer
 field-leak store/domain/configuration.ConfigurationReads.lane_tools
 field-leak store/domain/configuration.ConfigurationReads.message
-field-leak store/domain/configuration.ConfigurationReads.next
 field-leak store/domain/configuration.ConfigurationReads.saved_command
-field-leak store/domain/configuration.ConfigurationReads.saved_loaded
-field-leak store/domain/configuration.ConfigurationReads.saved_tools
 field-leak store/domain/configuration.CurrentConfiguration.label
-field-leak store/domain/configuration.CurrentConfiguration.model
-field-leak store/domain/configuration.CurrentConfiguration.workspace
 field-leak store/domain/model_admission.CompactionRead.pressure
 field-leak store/domain/session_list_read.RetryCrossings.touched
 field-leak store/domain/session_report_read.Pressure.read
