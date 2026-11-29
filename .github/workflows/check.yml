@@ -361,6 +361,10 @@ jobs:
         id: setup
         with:
           targets: ${{ needs.plan.outputs.pr_setup_targets }}
+          # Policy-only selections still need the pinned Zig for formatting and
+          # caller inventory, and can use the policy job's compiler-only setup.
+          cold: ${{ needs.plan.outputs.linux_compile_targets == '[]' }}
+          compiled: ${{ needs.plan.outputs.linux_compile_targets == '[]' }}
           # A unit-only build restores main's unit producer. Other selections
           # use the ordinary producer snapshot for their integration actors.
           cache-part: ${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'compiled' }}
