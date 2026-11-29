@@ -31,7 +31,7 @@ import os_semantics
 from host_process import canonical_fixture_root, dispose_all, start_ready_process, stop_process, wait_for
 from terminal_process import COLUMNS, ROWS, answers_to, terminal_process
 from terminal_screen import ScreenCapture, shown
-from upgrade_fixture import Gate, Releases
+from upgrade_fixture import Gate, ReleaseArchive, Releases
 
 
 terminal_process = functools.partial(terminal_process, eof=True)
@@ -1740,6 +1740,8 @@ def first_click_watch_cases(root, binary, releases):
     selected = f"0.{int(releases.version.split('.')[1]) + 1}.0"
     newer = f"0.{int(releases.version.split('.')[1]) + 2}.0"
 
+    future_archive = ReleaseArchive.build(binary, newer)
+
     def click(screen, label, *, left_only=False):
         frame = screen.contains(label)
         for row, line in enumerate(frame.splitlines()):
@@ -1753,7 +1755,7 @@ def first_click_watch_cases(root, binary, releases):
         for columns in (140, 46):
             TERMINAL_COLUMNS = columns
             for outcome in ("newer", "unchanged", "error", "cancel"):
-                fixture = Releases(binary, newer)
+                fixture = Releases(future_archive)
                 try:
                     future_name, future_sums = fixture.name, fixture.sums_path
                     fixture.version = selected
@@ -1860,7 +1862,7 @@ def main():
     if artifacts is not None:
         artifacts.mkdir(parents=True, exist_ok=True)
         assert not artifacts.is_relative_to(root), "artifacts must outlive fixture root"
-    releases = Releases(target_binary, version)
+    releases = Releases(ReleaseArchive.build(target_binary, version))
     complete = False
     try:
         if selection in ("all", "terminal", "first-click-watch"):

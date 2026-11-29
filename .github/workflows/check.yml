@@ -27,6 +27,10 @@ on:
         description: Record Linux producer cache contents and filesystem reuse
         type: boolean
         default: false
+      upgrade_archive_trial:
+        description: Compare independent first-click fixtures before and after sharing their archive
+        type: boolean
+        default: false
   # Promotion qualifies main HEAD against the batch since stable (promote.yml).
   workflow_call:
     inputs:
@@ -73,9 +77,57 @@ concurrency:
 # Leave setup uncapped: cold fetch outliers still have the original job budget.
 
 jobs:
+  upgrade_archive_trial:
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.upgrade_archive_trial }}
+    name: First-click release archive A/B
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["upgrade-integration"]'
+          publish-caches: 'false'
+      - name: Build the exact native upgrade actor and screen observer once
+        run: |
+          set -euo pipefail
+          args=()
+          if [ -n "${RUI_CI_SCREEN_OBSERVER:-}" ]; then args+=("-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"); fi
+          zig build ci-build -Dci-targets=upgrade-integration -Dpr-ci=true --prefix "$RUNNER_TEMP/archive-trial" --summary all "${args[@]}"
+          "$RUNNER_TEMP/archive-trial/bin/rui-upgrade-release-fixture" --version
+      - name: Verify the same first-click checks with both archive owners
+        env:
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/archive-trial-failures
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/first-click-control"
+          cp -R tests/integration "$work"
+          for name in upgrade_fixture.py upgrade_integration.py; do
+            git show "HEAD^:tests/integration/$name" > "$work/$name"
+          done
+          actor="$RUNNER_TEMP/archive-trial/bin/rui-upgrade-release-fixture"
+          export RUI_TEST_GHOSTTY_VT="$RUNNER_TEMP/archive-trial/bin/libghostty-vt.so"
+          status=0
+          for phase in control shared; do
+            source=tests/integration
+            if [ "$phase" = control ]; then source="$work"; fi
+            log="$RUNNER_TEMP/first-click-$phase.log"
+            if /usr/bin/time -p python3 -B "$source/upgrade_integration.py" "$actor" first-click-watch > "$log" 2>&1; then
+              echo "First-click $phase passed"
+            else
+              status=1
+              echo "First-click $phase failed"
+            fi
+            cat "$log"
+          done
+          exit "$status"
+
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && !inputs.upgrade_archive_trial }}
     continue-on-error: true
     runs-on: ubuntu-24.04
     timeout-minutes: 3
@@ -185,7 +237,7 @@ jobs:
         continue-on-error: true
         run: echo 'Hosted macOS is selected because the routing step was unavailable.' >> "$GITHUB_STEP_SUMMARY"
   plan:
-    if: ${{ !github.event.repository.private && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
+    if: ${{ !github.event.repository.private && !inputs.upgrade_archive_trial && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -927,7 +979,7 @@ jobs:
   linux:
     needs: [plan, policy, pr_linux, linux_build, linux_build_unit, linux_suites, macos_typecheck]
     # A pull request's admission runs the same aggregate (require_linux_parts.sh) itself.
-    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' }}
+    if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' && !inputs.upgrade_archive_trial }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
