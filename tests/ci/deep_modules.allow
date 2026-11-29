@@ -149,10 +149,7 @@ field-leak store/Store.Store.instance
 field-leak store/Store.Store.touched
 field-leak store/access.Positions.head
 field-leak store/domain/configuration.Applied.head
-field-leak store/domain/configuration.ConfigurationReads.command_answer
 field-leak store/domain/configuration.ConfigurationReads.lane_tools
-field-leak store/domain/configuration.ConfigurationReads.message
-field-leak store/domain/configuration.ConfigurationReads.saved_command
 field-leak store/domain/configuration.CurrentConfiguration.label
 field-leak store/domain/model_admission.CompactionRead.pressure
 field-leak store/domain/session_list_read.RetryCrossings.touched

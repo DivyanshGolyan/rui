@@ -455,10 +455,6 @@ const ConfigurationView = struct {
 pub const ConfigurationReads = struct {
     configuration: ConfigurationView = undefined,
     defaults: configuration_defaults.Resolved = undefined,
-    saved_command: command_domain.saved_command.Result = undefined,
-    command_digest: [32]u8 = undefined,
-    command_answer: StoredAnswer = undefined,
-    message: command_domain.MessageReads = undefined,
     next: CurrentConfiguration,
     validated: ValidatedConfiguration = undefined,
     step: union(enum) { validating: Validating, applying: ApplyState } = undefined,
@@ -623,6 +619,7 @@ fn newReference(io: std.Io, reference: *[session_id.bytes]u8) !void {
 }
 
 pub noinline fn prepareConfiguration(a: anytype, session: []const u8, configuration: *const content_custody.Configuration, reads: *ConfigurationReads) void {
+    reads.* = .{ .next = .{ .workspace = .{ .len = 0 }, .model = .{ .len = 0 } } };
     const creating = session.len == 0;
     reads.configuration.init(configuration);
     if (!creating) readSaved(a, session, &reads.next, &reads.found);
