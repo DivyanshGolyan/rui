@@ -6456,6 +6456,7 @@ test "relaunch departure matrix preserves every screen and all unsent drafts" {
                         overview.opened = "cccccc".*;
                         const frontend = try gpa.create(SessionFrontend);
                         frontend.begin(rig.init, "/store", &overview.opened, "/requests", undefined, undefined, undefined, undefined, rig.screen, &cancellation, undefined);
+                        frontend.app_hooks.drafts = &overview.session_drafts;
                         if (drafted) frontend.input.restore(.{ .bytes = "open α", .cursor = 2, .anchor = .{ .position = 11, .end = 13 } });
                         overview.app_session = .{ .session = overview.opened, .frontend = frontend, .files = null, .ended = .detached };
                         _ = try overview.event(.{ .conversation = overview.opened });
