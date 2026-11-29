@@ -72,7 +72,11 @@ pub fn configureUnitRoot(b: *std.Build, compile: *std.Build.Step.Compile, target
     configureHostLaunch(b, compile);
     configureTerminalEditor(b, compile);
     darwin.configureClipboard(b, compile.root_module, target, if (pinned) |transport| transport.output else null);
-    configureTransport(b, compile, target, pinned);
+    // Linux x86_64 unit compiles use the same backend in main and PR builds.
+    // Their binaries do not attest a revision. Share the build inputs.
+    const shared_unit_identity = target.result.os.tag == .linux and target.result.cpu.arch == .x86_64;
+    const identity: BuildIdentity = if (shared_unit_identity) .{ .version = "unreleased", .revision = "unit-test" } else buildIdentity(b);
+    configureTransportWithIdentity(b, compile, target, pinned, identity);
     configureOpenApi(b, compile);
 }
 
@@ -198,15 +202,6 @@ fn gitHead(b: *std.Build, query: []const []const u8) ?[]const u8 {
         .success => |stdout| std.mem.trim(u8, stdout, "\r\n"),
         else => null,
     };
-}
-
-fn configureTransport(
-    b: *std.Build,
-    compile: *std.Build.Step.Compile,
-    target: std.Build.ResolvedTarget,
-    maybe_pinned: ?PinnedTransport,
-) void {
-    configureTransportWithIdentity(b, compile, target, maybe_pinned, buildIdentity(b));
 }
 
 fn configureTransportWithIdentity(
