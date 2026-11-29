@@ -204,7 +204,7 @@ jobs:
           setup-outcome: ${{ steps.setup.outcome == 'success' && steps.fetch.outcome == 'success' && 'success' || 'failure' }}
           work-outcome: ${{ steps.compile.outcome }}
   previous_release:
-    # The upgrade check restores this; requested refs cannot publish caches.
+    # Only trusted main publishes this exact historical fixture executable.
     if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
@@ -213,15 +213,25 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
+      - name: Look up the installed previous-release build
+        id: restore
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/previous-install
+          key: rui-previous-install-v1-${{ runner.os }}-${{ runner.arch }}-0.17.1-0e4b2225d106dd63fa9c38801188facb5e9c6335
+          lookup-only: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup
         id: setup
+        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
         with:
           check-part: previous-release
       - name: Check out the pinned previous release
+        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # Keep in step with previous-release-upgrade.yml.
@@ -229,14 +239,7 @@ jobs:
           path: .amp/previous-release
           persist-credentials: false
       - run: mv .amp/previous-release "$RUNNER_TEMP/previous-release"
-      - name: Restore the existing previous-release compilation
-        id: restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/previous-release/.zig-cache
-            ${{ runner.temp }}/previous-release/zig-pkg
-          key: rui-previous-release-${{ runner.os }}-${{ runner.arch }}-0.17.1-0e4b2225d106dd63fa9c38801188facb5e9c6335
+        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
       - name: Build the previous release as its installer does
         id: compile
         # Cache timing: green 354 s, run 43381025988; minimum margin 120 s.
@@ -247,9 +250,12 @@ jobs:
         run: |
           set -euo pipefail
           bash src/fetch_dependencies.sh
-          zig build -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/previous-install" --summary all
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix "$RUNNER_TEMP/previous-install" --summary all
+          git rev-parse HEAD > "$RUNNER_TEMP/previous-install/source"
+          cd "$RUNNER_TEMP/previous-install"
+          shasum -a 256 bin/rui > SHA256SUMS
       - name: Save completed setup caches
-        if: ${{ success() }}
+        if: ${{ success() && steps.setup.outcome == 'success' }}
         uses: ./.github/actions/setup/caches
         with:
           save-only: 'true'
@@ -259,7 +265,5 @@ jobs:
         if: ${{ success() && steps.compile.outcome == 'success' && steps.restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-primary-key != '' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ${{ runner.temp }}/previous-release/.zig-cache
-            ${{ runner.temp }}/previous-release/zig-pkg
+          path: ${{ runner.temp }}/previous-install
           key: ${{ steps.restore.outputs.cache-primary-key }}
