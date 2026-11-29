@@ -58,6 +58,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import time
 if sys.argv[2] == 'ci-build':
     Path('compiled').write_text(' '.join(sys.argv[1:]))
     # A fresh fetch, or the package sources setup restored for a single job's own compile.
@@ -66,6 +67,10 @@ if sys.argv[2] == 'ci-build':
     assert not Path('.zig-cache/o/ci-compiled').exists()
     if int(os.environ['BUILD_EXIT']):
         sys.exit(int(os.environ['BUILD_EXIT']))
+    if '-Dci-targets=check-full' in sys.argv and not any(arg.startswith('-Drui-under-test=') for arg in sys.argv):
+        if os.environ.get('TEST_RELEASE_AFTER_FALLBACK'):
+            Path('fallback-started').touch()
+            time.sleep(30)
     destination = Path(sys.argv[sys.argv.index('--prefix') + 1]) / 'bin'
     destination.mkdir(parents=True, exist_ok=True)
     binary = destination / 'test-tests'
@@ -135,6 +140,19 @@ else:
         release = built / 'rui'
         gh = self.root / 'gh'
         gh.write_text(f'''#!/bin/sh
+if [ "$1" = api ]; then
+    test "$2" = 'repos/owner/repo/actions/runs/123/artifacts?name=rui-{target}&per_page=1' || exit 1
+    for attempt in $(seq 40); do
+        if [ -f fallback-started ]; then
+            echo '{{"artifacts": [{{"expired": false}}]}}'
+            exit 0
+        fi
+        sleep 0.05
+    done
+    echo '{{"artifacts": []}}'
+    exit 0
+fi
+if [ "$TEST_RELEASE_AFTER_FALLBACK" = yes ] && [ ! -f fallback-started ]; then exit 1; fi
 test "$5" = owner/repo && test "$7" = rui-{target} || exit 1
 while [ "$1" != --dir ]; do shift; done
 cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
@@ -146,8 +164,12 @@ fi
         (build_artifact.roots()['packages'] / 'pinned-source').write_text('restored by setup\n')
         shutil.rmtree(build_artifact.roots()['binaries'])
         debug = built / 'rui.debug'
-        for revision in ('source', 'unrelated'):
-            with self.subTest(revision=revision):
+        cases = [('source', False), ('unrelated', False)]
+        if linux:
+            cases.append(('source', True))
+        for revision, delayed in cases:
+            os.environ['TEST_RELEASE_AFTER_FALLBACK'] = 'yes' if delayed else ''
+            with self.subTest(revision=revision, delayed=delayed):
                 if linux:
                     subprocess.run(['cc', '-g', '-x', 'c', '-o', str(release), '-'], check=True, text=True,
                                    input=f'#include <stdio.h>\nint main(void) {{ puts("rui 0.80.0 ({revision})"); }}\n')
@@ -167,7 +189,10 @@ fi
                     self.assertEqual(path.read_bytes(), release.read_bytes())
                     if linux:
                         self.assertEqual((binaries / 'rui.debug').read_bytes(), debug.read_bytes())
-                    self.assertIn('-Drui-under-test=', (self.root / 'compiled').read_text())
+                    if delayed:
+                        self.assertTrue((self.root / 'fallback-started').is_file())
+                    else:
+                        self.assertIn('-Drui-under-test=', (self.root / 'compiled').read_text())
                     self.assertIn(f'-Drui-under-test={path}', command)
                 else:
                     self.assertEqual((binaries / 'rui-release-safe-check').read_text(), 'locally compiled')
