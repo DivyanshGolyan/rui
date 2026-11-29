@@ -1,11 +1,13 @@
 """Same-run compiled-output handoff, never a test-acceptance receipt."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -70,6 +72,65 @@ def compile_command(targets, part="all", *, jobs=None, pr_mode=False):
     return ["zig", "build", "ci-build", *mode, "-Dci-targets=" + ",".join(targets), "-Dci-part=" + part]
 
 
+@contextmanager
+def competing_process(command, **options):
+    with subprocess.Popen(command, start_new_session=True, **options) as process:
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def install_release_actor(executable, prefix, linux):
+    binaries = prefix / "bin"
+    if linux:
+        debug = release_under_test.LINUX_DEBUG_FILE
+        shutil.copy2(executable.with_name(debug), binaries / debug)
+    staged = prefix / "staged-release"
+    shutil.copy2(executable, staged)
+    staged.replace(binaries / RELEASE_EXECUTABLE)
+
+
+def compile_or_reuse_linux(command, prefix, sha):
+    """Let a verified same-run upload replace the fallback while it is still compiling."""
+    binaries = prefix / "bin"
+    with tempfile.TemporaryDirectory(prefix="rui-late-release-", dir=prefix) as directory:
+        temporary = Path(directory)
+        local = temporary / "local"
+        fallback_command = list(command)
+        fallback_command[fallback_command.index("--prefix") + 1] = str(local)
+        fetch_command = [sys.executable, "-B", release_under_test.__file__, "", sha,
+                         str(temporary / "release"), "--wait-for-linux-actor"]
+        with competing_process(fallback_command) as fallback:
+            with competing_process(fetch_command, stdout=subprocess.PIPE, text=True) as fetch:
+                while fetch.poll() is None and fallback.poll() is None:
+                    try:
+                        fallback.wait(timeout=0.2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if fetch.poll() == 0:
+                    try:
+                        install_release_actor(Path(fetch.stdout.read().strip()), prefix, linux=True)
+                    except OSError as error:
+                        print(f"::warning::Cannot install the late release executable: {error}", flush=True)
+                    else:
+                        print("Using the same-run release executable uploaded during fallback compilation", flush=True)
+                        return binaries
+            if (status := fallback.wait()) != 0:
+                raise subprocess.CalledProcessError(status, fallback_command)
+        original = binaries.rename(temporary / "original-bin")
+        try:
+            (local / "bin").rename(binaries)
+        except OSError:
+            original.rename(binaries)
+            raise
+    return binaries
+
+
 def build(targets, part="all", *, release_executable=False):
     prefix = Path(os.environ["RUNNER_TEMP"]) / "rui-compiled-build"
     if prefix.exists():
@@ -79,25 +140,26 @@ def build(targets, part="all", *, release_executable=False):
     if release_executable:
         target = release_under_test.PLATFORMS[(platform.system(), platform.machine())]
         linux = target == "linux-x86_64"
+        sha = git("rev-parse", "HEAD")
         installed = binaries / RELEASE_EXECUTABLE
         debug = binaries / release_under_test.LINUX_DEBUG_FILE
         subprocess.run([*command, f"-Drui-under-test={installed}"], check=True)
         try:
             with tempfile.TemporaryDirectory(prefix="rui-ci-release-") as directory:
                 executable = release_under_test.fetch(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REPOSITORY"],
-                                                      target, None, git("rev-parse", "HEAD"), Path(directory),
+                                                      target, None, sha, Path(directory),
                                                       opportunistic=linux)
                 if linux:
-                    shutil.copy2(release_under_test.linux_debug_file(executable), debug)
-                staged = prefix / "staged-release"
-                shutil.copy2(executable, staged)
-                staged.replace(installed)
+                    release_under_test.linux_debug_file(executable)
+                install_release_actor(executable, prefix, linux)
             print("Using the same-run release executable for ReleaseSafe checks", flush=True)
             return binaries
         except (OSError, SystemExit, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
             if linux:
                 debug.unlink(missing_ok=True)
             print(f"::warning::Release executable unavailable ({error}); compiling it locally", flush=True)
+            if linux:
+                return compile_or_reuse_linux(command, prefix, sha)
     subprocess.run(command, check=True)
     return binaries
 
