@@ -2,11 +2,14 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 
 MARKER = "<!-- conflict-alert head={head} -->"
+COMMIT = re.compile(r"[0-9a-f]{40}")
+PREFLIGHT_REFS = "refs/rui-conflict/"
 
 
 def gh(*args):
@@ -43,6 +46,40 @@ def judged(api, repo, number, main_sha):
     return None
 
 
+def locally_mergeable(main_sha, pulls):
+    """Clear exact heads that Git can merge while GitHub refreshes its preview."""
+    candidates = {pr["number"]: pr["head"]["sha"] for pr in pulls
+                  if isinstance(pr.get("number"), int) and COMMIT.fullmatch(pr.get("head", {}).get("sha", ""))}
+    if not candidates or not COMMIT.fullmatch(main_sha):
+        return set()
+    try:
+        shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"],
+                                          text=True, timeout=3).strip() == "true"
+        options = ["--unshallow"] if shallow else []
+        heads = [f"+refs/pull/{number}/head:{PREFLIGHT_REFS}{number}" for number in candidates]
+        subprocess.run(["git", "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--filter=blob:none", *options,
+                        "origin", main_sha, *heads],
+                       check=True, capture_output=True, timeout=18)
+        found = subprocess.check_output(["git", "for-each-ref", "--format=%(refname:strip=2) %(objectname)",
+                                         PREFLIGHT_REFS], text=True, timeout=3)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    fetched = dict(line.split() for line in found.splitlines())
+    candidates = {number: head for number, head in candidates.items() if fetched.get(str(number)) == head}
+
+    def clean(head):
+        try:
+            merge = subprocess.run(["git", "merge-tree", "--write-tree", "--no-messages", main_sha, head],
+                                   capture_output=True, timeout=10)
+            return merge.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        verdicts = pool.map(clean, candidates.values())
+        return {number for number, clear in zip(candidates, verdicts, strict=True) if clear}
+
+
 def cancel_checks(api, repo, head):
     for status in ("queued", "in_progress"):
         for run in pages(api, f"repos/{repo}/actions/runs?head_sha={head}&status={status}", "workflow_runs"):
@@ -54,8 +91,12 @@ def cancel_checks(api, repo, head):
                         raise
 
 
-def alert(api, repo, main_sha, attempts=10, delay=6, sleep=time.sleep):
-    waiting = [pr["number"] for pr in pages(api, f"repos/{repo}/pulls?state=open&base=main")]
+def alert(api, repo, main_sha, attempts=10, delay=6, sleep=time.sleep, *, precheck=None):
+    pulls = list(pages(api, f"repos/{repo}/pulls?state=open&base=main"))
+    cleared = precheck(main_sha, pulls) if precheck else set()
+    if cleared:
+        print(f"Git verified {len(cleared)} clean merge(s) with {main_sha[:12]}")
+    waiting = [pr["number"] for pr in pulls if pr["number"] not in cleared]
     alerted, failed = [], []
     # GitHub recomputes merge candidates after each move of main. Issue the
     # independent read calls together, then keep cancellation and comments ordered.
@@ -93,7 +134,8 @@ def alert(api, repo, main_sha, attempts=10, delay=6, sleep=time.sleep):
 
 
 def main():
-    alerted, _late, failed = alert(github, os.environ["GITHUB_REPOSITORY"], os.environ["MAIN_SHA"])
+    alerted, _late, failed = alert(github, os.environ["GITHUB_REPOSITORY"], os.environ["MAIN_SHA"],
+                                   precheck=locally_mergeable)
     print("commented on:", " ".join(f"#{number}" for number in alerted) or "none")
     sys.exit(1 if failed else 0)
 
