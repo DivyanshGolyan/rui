@@ -411,67 +411,89 @@ test "obligation frontier spans ending feed and Message transfers in either orde
         fn run(engine: *store_testing.Case) !void {
             inline for (std.enums.values(ObligationEnding)) |ending| {
                 inline for ([_]bool{ false, true }) |multi_hop| {
-                    inline for ([_]bool{ false, true }) |message_first| {
-                        var tmp = std.testing.tmpDir(.{});
-                        defer tmp.cleanup();
-                        const start = comptime obligationStart72(ending, multi_hop);
-                        var storage: Store = undefined;
-                        try history.openAt(engine, &storage, &tmp, std.testing.io, &start);
-                        var opened = true;
-                        defer if (opened) storage.close() catch unreachable;
-                        const root = try protocol.Bounded(protocol.max_session_bytes).from("rtfab1");
-                        const middle = try protocol.Bounded(protocol.max_session_bytes).from("mdfab2");
-                        const parent = if (multi_hop) middle else root;
-                        const child = try protocol.Bounded(protocol.max_session_bytes).from("chfab3");
-                        const own_turn: u64 = 1;
-                        const model_turn: u64 = if (multi_hop) 3 else 2;
-                        const baseline_end: u64 = 5;
-                        const between = try store_core.activityPageForTesting(&storage, .{ .session = root, .position = baseline_end, .kinds = if (ending == .quiet) .initOne(.turn_ended) else .full });
-                        try std.testing.expectEqual(@as(usize, 0), between.count);
-                        try std.testing.expect(between.work.work.state == .working);
-                        try std.testing.expectEqual(own_turn, between.work.work.turn.?);
-                        _ = try expectOneWork(&storage, &tmp, root.slice(), "working");
-                        if (message_first) {
-                            try std.testing.expect(try storage.deliverChildEnding(model_turn, .{}));
-                            try std.testing.expect(!try storage.deliverChildEnding(model_turn, .{}));
-                        }
-                        for (0..@as(usize, if (multi_hop) 2 else 1)) |_| {
-                            const expected = if (message_first and ending != .quiet and !multi_hop) "pending" else "working";
-                            _ = try expectOneWork(&storage, &tmp, root.slice(), expected);
-                            const forward = try store_testing.queryU64(&storage, "SELECT forward_id FROM session_forward WHERE source_id=?1 AND kind=2 AND position IS NULL ORDER BY forward_id LIMIT 1", .{model_turn});
-                            try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
-                            try std.testing.expect(!try storage.deliverSessionForward(forward, .{}));
-                        }
-                        const landed = try store_core.activityPageForTesting(&storage, .{ .session = root, .position = baseline_end, .kinds = .initOne(.turn_ended) });
-                        try std.testing.expectEqual(@as(usize, 1), landed.count);
-                        try std.testing.expectEqualStrings(child.slice(), landed.items[0].value.turn_ended.session.slice());
-                        if (!message_first) {
-                            _ = try expectOneWork(&storage, &tmp, root.slice(), "working");
-                            try storage.close();
-                            opened = false;
-                            tmp.cleanup();
-                            tmp = std.testing.tmpDir(.{});
-                            const forwarded = comptime obligationForwardedStart72(ending, multi_hop);
-                            try history.openAt(engine, &storage, &tmp, std.testing.io, &forwarded);
-                            opened = true;
-                            _ = try expectOneWork(&storage, &tmp, root.slice(), "working");
-                            try std.testing.expect(try storage.deliverChildEnding(model_turn, .{}));
-                        }
-                        if (ending == .quiet) {
-                            _ = try expectOneWork(&storage, &tmp, root.slice(), "finished");
-                            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
-                        } else {
-                            _ = try expectOneWork(&storage, &tmp, root.slice(), if (multi_hop) "working" else "pending");
-                            const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND session_ref=?2 AND outcome_code IS NULL", .{ next.turn_id, parent.slice() }));
-                            _ = try expectOneWork(&storage, &tmp, root.slice(), "working");
-                            const working = try store_core.activityPageForTesting(&storage, .{ .session = root });
-                            if (multi_hop) try std.testing.expectEqual(own_turn, working.work.work.turn.?) else try std.testing.expect(own_turn != working.work.work.turn.?);
-                        }
-                        try std.testing.expect(!storage.isFenced());
+                    var tmp = std.testing.tmpDir(.{});
+                    defer tmp.cleanup();
+                    var storage: Store = undefined;
+                    const start = comptime obligationStart72(ending, multi_hop);
+                    try history.openAt(engine, &storage, &tmp, std.testing.io, &start);
+                    var opened = true;
+                    defer if (opened) storage.close() catch unreachable;
+                    {
+                        // Both orders start after the same real migration. Give the
+                        // first order a private copy before either order changes it.
+                        var fork_tmp = std.testing.tmpDir(.{});
+                        defer fork_tmp.cleanup();
+                        var fork_store: Store = undefined;
+                        const fork = try store_testing.StoreFork.open(engine, &storage, &tmp, &fork_store, &fork_tmp);
+                        defer fork.remove();
+                        var fork_opened = true;
+                        defer if (fork_opened) fork_store.close() catch unreachable;
+                        try runOrder(engine, &fork_store, &fork_tmp, &fork_opened, ending, multi_hop, true);
                     }
+                    try runOrder(engine, &storage, &tmp, &opened, ending, multi_hop, false);
                 }
             }
+        }
+
+        fn runOrder(
+            engine: *store_testing.Case,
+            storage: *Store,
+            tmp: *std.testing.TmpDir,
+            opened: *bool,
+            comptime ending: ObligationEnding,
+            comptime multi_hop: bool,
+            comptime message_first: bool,
+        ) !void {
+            const root = try protocol.Bounded(protocol.max_session_bytes).from("rtfab1");
+            const middle = try protocol.Bounded(protocol.max_session_bytes).from("mdfab2");
+            const parent = if (multi_hop) middle else root;
+            const child = try protocol.Bounded(protocol.max_session_bytes).from("chfab3");
+            const own_turn: u64 = 1;
+            const model_turn: u64 = if (multi_hop) 3 else 2;
+            const baseline_end: u64 = 5;
+            const between = try store_core.activityPageForTesting(storage, .{ .session = root, .position = baseline_end, .kinds = if (ending == .quiet) .initOne(.turn_ended) else .full });
+            try std.testing.expectEqual(@as(usize, 0), between.count);
+            try std.testing.expect(between.work.work.state == .working);
+            try std.testing.expectEqual(own_turn, between.work.work.turn.?);
+            _ = try expectOneWork(storage, tmp, root.slice(), "working");
+            if (message_first) {
+                try std.testing.expect(try storage.deliverChildEnding(model_turn, .{}));
+                try std.testing.expect(!try storage.deliverChildEnding(model_turn, .{}));
+            }
+            for (0..@as(usize, if (multi_hop) 2 else 1)) |_| {
+                const expected = if (message_first and ending != .quiet and !multi_hop) "pending" else "working";
+                _ = try expectOneWork(storage, tmp, root.slice(), expected);
+                const forward = try store_testing.queryU64(storage, "SELECT forward_id FROM session_forward WHERE source_id=?1 AND kind=2 AND position IS NULL ORDER BY forward_id LIMIT 1", .{model_turn});
+                try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
+                try std.testing.expect(!try storage.deliverSessionForward(forward, .{}));
+            }
+            const landed = try store_core.activityPageForTesting(storage, .{ .session = root, .position = baseline_end, .kinds = .initOne(.turn_ended) });
+            try std.testing.expectEqual(@as(usize, 1), landed.count);
+            try std.testing.expectEqualStrings(child.slice(), landed.items[0].value.turn_ended.session.slice());
+            if (!message_first) {
+                _ = try expectOneWork(storage, tmp, root.slice(), "working");
+                try storage.close();
+                opened.* = false;
+                tmp.cleanup();
+                tmp.* = std.testing.tmpDir(.{});
+                const forwarded = comptime obligationForwardedStart72(ending, multi_hop);
+                try history.openAt(engine, storage, tmp, std.testing.io, &forwarded);
+                opened.* = true;
+                _ = try expectOneWork(storage, tmp, root.slice(), "working");
+                try std.testing.expect(try storage.deliverChildEnding(model_turn, .{}));
+            }
+            if (ending == .quiet) {
+                _ = try expectOneWork(storage, tmp, root.slice(), "finished");
+                try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
+            } else {
+                _ = try expectOneWork(storage, tmp, root.slice(), if (multi_hop) "working" else "pending");
+                const next = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+                try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(storage, "SELECT count(*) FROM turn WHERE turn_id=?1 AND session_ref=?2 AND outcome_code IS NULL", .{ next.turn_id, parent.slice() }));
+                _ = try expectOneWork(storage, tmp, root.slice(), "working");
+                const working = try store_core.activityPageForTesting(storage, .{ .session = root });
+                if (multi_hop) try std.testing.expectEqual(own_turn, working.work.work.turn.?) else try std.testing.expect(own_turn != working.work.work.turn.?);
+            }
+            try std.testing.expect(!storage.isFenced());
         }
     }.run);
 }
