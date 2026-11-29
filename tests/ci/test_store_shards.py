@@ -137,6 +137,37 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(shards.live_engines.parse_record(Path(shards.live_engines.accepted(str(record))).read_text()),
                          {"prepares": shards.SHARD_COUNT, "migrations": 1, "conformance": shards.SHARD_COUNT})
 
+    def test_cli_runs_all_sqlite_shards_and_only_selected_live_mysql_tests(self):
+        events = self.directory / "events"
+        record = self.directory / "record"
+        self.script(
+            "from pathlib import Path\n"
+            "assert 'RUI_STORE_MYSQL_ONLY' not in os.environ\n"
+            "assert 'RUI_TEST_UNRELATED_ENV' not in os.environ\n"
+            "shard = os.environ['RUI_UNIT_SHARD']\n"
+            "if os.environ.get('RUI_TEST_MYSQL_SOCKET'):\n"
+            "    selected = os.environ['RUI_UNIT_ONLY']\n"
+            "    event = 'mysql ' + selected + ' ' + shard\n"
+            "    Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=1 migrations=1 conformance=1\\n')\n"
+            "else:\n"
+            "    assert 'RUI_UNIT_ONLY' not in os.environ\n"
+            "    assert 'RUI_TEST_MYSQL_RECORD' not in os.environ\n"
+            "    event = 'sqlite ' + shard\n"
+            f"with open({str(events)!r}, 'a') as stream: stream.write(event + '\\n')\n"
+            "print('1/1 store.test.' + shard.split('/')[0] + '...OK', flush=True)\n", names="shard")
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tests/ci/store_shards.py"), "run", str(self.binary), "--timeout", "30"],
+            env=dict(os.environ, RUI_UNIT_SHARD_COUNT="4", RUI_TEST_UNRELATED_ENV="unset in fixture",
+                     RUI_TEST_REQUIRE_ENGINES="sqlite,mysql", RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"),
+                     RUI_TEST_MYSQL_RECORD=str(record), RUI_STORE_MYSQL_ONLY="store.test.0"),
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        launches = events.read_text().splitlines()
+        self.assertCountEqual(launches[:-1], [f"sqlite {index}/4" for index in range(4)])
+        self.assertEqual(launches[-1], "mysql store.test.0 0/1")
+        self.assertEqual(shards.live_engines.parse_record(Path(shards.live_engines.accepted(str(record))).read_text()),
+                         {"prepares": 1, "migrations": 1, "conformance": 1})
+
     def test_shard_zero_finishes_global_mutations_before_peers_start(self):
         gate = self.directory / "global gate"
         ready = self.directory / "global ready"

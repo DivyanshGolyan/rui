@@ -371,6 +371,10 @@ def run(binary, arguments, timeout, mode, environ, output=None):
 
 
 def main(argv=None):
+    # The selection belongs to this launcher. The fixture sanitizer drops it
+    # along with unrelated environment before we start the test binaries.
+    mysql_only = os.environ.get(MYSQL_ONLY)
+    host_process.enter()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
     parser.add_argument("binary")
@@ -381,13 +385,15 @@ def main(argv=None):
         parser.error("timeout must be finite and positive")
     if args.mode == "measure" and "mysql" not in os.environ.get(live_engines.REQUIRE, "").split(","):
         parser.error("measurement requires live MySQL in RUI_TEST_REQUIRE_ENGINES")
+    environ = dict(os.environ)
+    if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
+        environ[MYSQL_ONLY] = mysql_only
     try:
-        return run(args.binary, arguments, args.timeout, args.mode, os.environ, args.output)
+        return run(args.binary, arguments, args.timeout, args.mode, environ, args.output)
     except (OSError, ValueError) as error:
         print(f"unit root gate failed: {Path(args.binary).name}: {error}", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
-    host_process.enter()
     sys.exit(main())
