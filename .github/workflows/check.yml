@@ -300,6 +300,14 @@ jobs:
       - name: Check wire compatibility before starting Linux
         if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && steps.main_red.outputs.main_red == '' }}
         run: bash tests/ci/require_wire.sh --candidate
+      - name: Require screen evidence before starting Linux
+        if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && steps.main_red.outputs.main_red == '' && steps.shape.outputs.screens_required == 'true' }}
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tests/ci/pr_shape.py --screens
   policy:
     needs: plan
     # A ready PR runs policy inside its single job.
@@ -1040,7 +1048,7 @@ jobs:
         if: ${{ needs.plan.result == 'success' }}
         run: bash tests/ci/require_wire.sh --candidate
       - name: Require screen evidence
-        if: ${{ needs.plan.outputs.screens_required == 'true' }}
+        if: ${{ needs.plan.result == 'success' && needs.plan.outputs.screens_required == 'true' }}
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
