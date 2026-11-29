@@ -1,8 +1,23 @@
 [
   {
+    "source": "src/ActionConsent.zig",
+    "prefix": "ActionConsent.test.",
+    "sha256": "9dcce765e4f00ba2714d4f9032baa18a8172cf457fdd76014842f9aca6ef3863"
+  },
+  {
+    "source": "src/BashLifecycle.zig",
+    "prefix": "BashLifecycle.test.",
+    "sha256": "53760a4d67ba8a09750bed7a70cacec1a47b15789b28659d948539f41909a150"
+  },
+  {
     "source": "src/HostStartupWait.zig",
     "prefix": "HostStartupWait.test.",
     "sha256": "8dbea47c878a1b7e5b461513f1f0dc455077d98f07e9aa7c303dc6d9252d3c66"
+  },
+  {
+    "source": "src/TerminalText.zig",
+    "prefix": "TerminalText.test.",
+    "sha256": "936fa4e606ac135f53aea8aaf0734405502632f0aa4f09c81405eec884d89743"
   },
   {
     "source": "src/action_control.zig",
@@ -15,9 +30,29 @@
     "sha256": "2094e0b02a0e07d038e3d562280bc2c7d8904808aa7798e0c8a03f595bb2bab8"
   },
   {
+    "source": "src/activity_facts.zig",
+    "prefix": "activity_facts.test.",
+    "sha256": "a669a963d775d0fe81b206c52a5bed78146bfca2e4b7f0b9a5131f20e183c6e6"
+  },
+  {
+    "source": "src/activity_read.zig",
+    "prefix": "activity_read.test.",
+    "sha256": "cb09af8c412726b89190c7b4ed76ecd7429e8c4b78a5aeaf774bfa2c74dd1a95"
+  },
+  {
+    "source": "src/activity_reply.zig",
+    "prefix": "activity_reply.test.",
+    "sha256": "ef8c2d78596448c0659857cde43efd9eb9f2a647b9f3e377c5b08a7d12472468"
+  },
+  {
     "source": "src/answer_link_click.zig",
     "prefix": "answer_link_click.test.",
     "sha256": "130e1400937435ed1dbd383625c43ca408f0ea603230df3c366c5afa7aa0eeba"
+  },
+  {
+    "source": "src/app_input.zig",
+    "prefix": "app_input.test.",
+    "sha256": "79642417c05c69a043c100d668dbf0fb9ee74578e6e40795cedbf920c183496e"
   },
   {
     "source": "src/built_in_tool.zig",
@@ -30,6 +65,16 @@
     "sha256": "246e91b3af485982daf02d12c8db252358ee2a38785a6caa27c47e3880ccf91f"
   },
   {
+    "source": "src/caller_error.zig",
+    "prefix": "caller_error.test.",
+    "sha256": "e0c2289fbd0bb5424cb918e19e14ba00d097e923f1ced10e95b516826f65c568"
+  },
+  {
+    "source": "src/change_ring.zig",
+    "prefix": "change_ring.test.",
+    "sha256": "32b5e6b67cab6058a7c1a8918347b534722f644b37c863dd7a364a5b754b19d3"
+  },
+  {
     "source": "src/chat_info_focus.zig",
     "prefix": "chat_info_focus.test.",
     "sha256": "cab65c917086a5a1e435848b3a2a2930fb3e705f67adad619e06b0c3a24d43d4"
@@ -40,9 +85,99 @@
     "sha256": "c035f1fc99b1f0c15e6f5a651383ee5c63357f0179ddc8aa27d0875336fbac3e"
   },
   {
+    "source": "src/chatgpt_plan_wire.zig",
+    "prefix": "chatgpt_plan_wire.test.",
+    "sha256": "f88aad47185c0dd94dc17c97ed3cceb32082542335d6ffbc27c424418060cc4e"
+  },
+  {
     "source": "src/citation_marker.zig",
     "prefix": "citation_marker.test.",
     "sha256": "fd03f2f690b74388ea105e02e593a0ff6a91cdf606d5dae3211bcd23f6616715"
+  },
+  {
+    "source": "src/cli_value.zig",
+    "prefix": "cli_value.test.",
+    "sha256": "93c3489984de4b0852f6c6123c931d18b375421abef83c0d31ab7e94e0c50db0"
+  },
+  {
+    "source": "src/codec_abi.zig",
+    "prefix": "codec_abi.test.",
+    "sha256": "b0ec3c28e7efacd4f8527c7751076eb65378cc689605294b6646ca35baa5d9d7"
+  },
+  {
+    "source": "src/codecs/json.zig",
+    "prefix": "codecs.json.test.",
+    "sha256": "7078e6285a5c8e1afb10a1addf26b138fe06428b510b500c911694dc1d38f6ba"
+  },
+  {
+    "source": "src/codecs/messages.zig",
+    "prefix": "codecs.messages.test.",
+    "sha256": "1b450179d32dea51c47801cebf8e948ba7d3b6361bf93668078ece32a716ca66"
+  },
+  {
+    "source": "src/codecs/responses.zig",
+    "prefix": "codecs.responses.test.",
+    "sha256": "7259108aedd41bc3d4d86ae812caea67908d0e43367444d8175d29440f51960a"
+  },
+  {
+    "source": "src/codex_credential_policy.zig",
+    "prefix": "codex_credential_policy.test.",
+    "sha256": "aa2588b5bd6d0f87fcafb6e2735a6731f232b1c483e8916546a5c302ea0458f3"
+  },
+  {
+    "source": "src/codex_token_wire.zig",
+    "prefix": "codex_token_wire.test.",
+    "sha256": "ca7cb86851adfe65cf61b6f09cbc4ec7d4d9d3f703d37f7af9d7494a2be9787b"
+  },
+  {
+    "source": "src/command_input.zig",
+    "prefix": "command_input.test.",
+    "sha256": "c4170ac72ee88e010dc26244ab4c888971fdc31ab6b6efccec4ccf8d25694b67"
+  },
+  {
+    "source": "src/command_reply.zig",
+    "prefix": "command_reply.test.",
+    "sha256": "29cacc1deb928454d6dc5f8cd9fc378a6dd7ec8b2065141cd66f6cc7d69782cd"
+  },
+  {
+    "source": "src/command_spec.zig",
+    "prefix": "command_spec.test.",
+    "sha256": "b7c0b1ed282b1210982e3e27524421c9d73ec79f13869e4d06689883fe6081c6"
+  },
+  {
+    "source": "src/configuration_admission.zig",
+    "prefix": "configuration_admission.test.",
+    "sha256": "c07b45aa3958087079b4c886c6d9df1c6fface99ec8880b8573503d9b60686f8"
+  },
+  {
+    "source": "src/configuration_defaults.zig",
+    "prefix": "configuration_defaults.test.",
+    "sha256": "07ea2cffed32b7679756f668913bdf778a7d2111ba74cf7fd7ceb8510b942c88"
+  },
+  {
+    "source": "src/configure_input.zig",
+    "prefix": "configure_input.test.",
+    "sha256": "1e5441dd520c540f8904c6d955c0a4df31c3a1e85e58ddc8f2a7787c16f22097"
+  },
+  {
+    "source": "src/configure_outcome.zig",
+    "prefix": "configure_outcome.test.",
+    "sha256": "6d325ec94e9e3e6236bd19483d000f5cea4bdf7c67c2eb8cd7b2aacc0b748374"
+  },
+  {
+    "source": "src/connection.zig",
+    "prefix": "connection.test.",
+    "sha256": "42ce4426a153a202abf24cf64b9b6e58c93a84eeaed7fe545b582e4d07b38a95"
+  },
+  {
+    "source": "src/connection_limits.zig",
+    "prefix": "connection_limits.test.",
+    "sha256": "20f7851efd5e692a66e410d3ca49c00fad877495ca647ce0bace8cab87ea0250"
+  },
+  {
+    "source": "src/connection_names.zig",
+    "prefix": "connection_names.test.",
+    "sha256": "a010ad00df950f038178712508b0d41bc89c73a772920537ecc18577900a1ba4"
   },
   {
     "source": "src/connections_refresh.zig",
@@ -55,9 +190,44 @@
     "sha256": "29cbff30271f88af515704786b47b9923fa43781c5c6e3734a73252a6e16ca91"
   },
   {
+    "source": "src/creation_receipt_wire.zig",
+    "prefix": "creation_receipt_wire.test.",
+    "sha256": "53c6bedba4101ce93f9d2033df771988d817deaeaa1ffefbe534111bd523ede7"
+  },
+  {
+    "source": "src/defaults_report.zig",
+    "prefix": "defaults_report.test.",
+    "sha256": "2d8eace181f01d3cf2edc29516b710a8e408c60ae3665f31d6d067dacb762de7"
+  },
+  {
+    "source": "src/descriptor_capacity.zig",
+    "prefix": "descriptor_capacity.test.",
+    "sha256": "ffdaa8aef0fdf3968a09090ff0d08c7af8e7559ae7f7febdccc75bc2f9f18ebc"
+  },
+  {
+    "source": "src/display_text.zig",
+    "prefix": "display_text.test.",
+    "sha256": "a2078aeb8e2b0f294cc9401c991cc2abefd67cfab075671ea9eed12e4c4ed06b"
+  },
+  {
+    "source": "src/download_policy.zig",
+    "prefix": "download_policy.test.",
+    "sha256": "26fefbbb509fcec50cf6f82f1204f9048c8a3aff30b14f52956a41634eedff74"
+  },
+  {
     "source": "src/draft_layout.zig",
     "prefix": "draft_layout.test.",
     "sha256": "389b3f23c5efeb169cba67558b2d1b99074f04982a1d1d77fde3acf7abc6b92b"
+  },
+  {
+    "source": "src/endpoint_value.zig",
+    "prefix": "endpoint_value.test.",
+    "sha256": "8deae74ce7cac08009acde8b90cb90c8051016d45c3327b0ecc76bae5d98b912"
+  },
+  {
+    "source": "src/entry_text.zig",
+    "prefix": "entry_text.test.",
+    "sha256": "9e5b53c2883816e6d827453114771f52a3fd356e22dc037126819cee5427d766"
   },
   {
     "source": "src/environment.zig",
@@ -68,6 +238,26 @@
     "source": "src/error_set.zig",
     "prefix": "error_set.test.",
     "sha256": "3f6a1a61607349e400fc00b348e3d19922eb78d073cd26cc089507356460026d"
+  },
+  {
+    "source": "src/excerpt.zig",
+    "prefix": "excerpt.test.",
+    "sha256": "de6c314e8c0e83a13f28b7212aa7b070ddda5738043f600a65b645ca9d7b04bf"
+  },
+  {
+    "source": "src/failure_class.zig",
+    "prefix": "failure_class.test.",
+    "sha256": "5abc1bf225bf330b673e933af718953539cd1a1af614ce7e001a6c9c341a65fa"
+  },
+  {
+    "source": "src/failure_report.zig",
+    "prefix": "failure_report.test.",
+    "sha256": "b4f004852f0d630afe654810b57ac57126610e3b3ffc9542f2a7cea0e0ef0600"
+  },
+  {
+    "source": "src/feed_reads.zig",
+    "prefix": "feed_reads.test.",
+    "sha256": "72e7a84cb23135e0b141e3246a5b1af14beacbc2733eade2680b243de05ebe6a"
   },
   {
     "source": "src/github_watch_origin.zig",
@@ -100,6 +290,21 @@
     "sha256": "cf29806e06dcd2a62cdb63664d98e12b212430aa76457ca682a4ef89db7914c8"
   },
   {
+    "source": "src/http1/request.zig",
+    "prefix": "http1.request.test.",
+    "sha256": "12c2fd123bbe703a00811dce2c1a3728fd9731d89d46d2c5dd8db3eb12094d5e"
+  },
+  {
+    "source": "src/input_media.zig",
+    "prefix": "input_media.test.",
+    "sha256": "7c04974125b5f71e6393e7245719d463539466a7efb6ff346ac51fb4889b2f09"
+  },
+  {
+    "source": "src/input_parts.zig",
+    "prefix": "input_parts.test.",
+    "sha256": "b1e12f13d77d0a95f955479bfb24ccf1a3c38fd97a0eac7e627aedfa684f15d5"
+  },
+  {
     "source": "src/interruption.zig",
     "prefix": "interruption.test.",
     "sha256": "cffec7ab2e9d213a3b20cef8b75f02a9da322e15e528f70f66a7b8b6d012fb41"
@@ -115,9 +320,49 @@
     "sha256": "b03695958c597450576c9fddecf2e3b5734bb505f2d137b359885355f8acfe31"
   },
   {
+    "source": "src/keymap.zig",
+    "prefix": "keymap.test.",
+    "sha256": "bd399249449f007f0db0bdd8a9bb9300fd60060d49e517fadab14e027ce20b13"
+  },
+  {
+    "source": "src/line.zig",
+    "prefix": "line.test.",
+    "sha256": "45fcb2cd4fbbd52e7b5964677f917ed29b70449fb92cca1f7d8452f92a1e8889"
+  },
+  {
+    "source": "src/marks.zig",
+    "prefix": "marks.test.",
+    "sha256": "17cd7e92664dc2d93a8b430bc79133a5a732b28ec9b057af598adcff2ad55a8b"
+  },
+  {
     "source": "src/mcp/EventStream.zig",
     "prefix": "mcp.EventStream.test.",
     "sha256": "bb96cc6db1cbc1a3022476caecce4652b03757e085d8dfbd06a88345782060b7"
+  },
+  {
+    "source": "src/mcp/arguments.zig",
+    "prefix": "mcp.arguments.test.",
+    "sha256": "6603cdae749f877b6d17542b5374d4a5b980ca09b5cdf9f1d88f4b9a93a3553f"
+  },
+  {
+    "source": "src/mcp/document.zig",
+    "prefix": "mcp.document.test.",
+    "sha256": "69a60bb2620b25f3aaab1f7bf5eb748764c4e3ca2a783511dfa0fda2e4aa328f"
+  },
+  {
+    "source": "src/mcp/headers.zig",
+    "prefix": "mcp.headers.test.",
+    "sha256": "5e79a23d48b255551d9384b9f048b646496a7a8273e90ee46af5495969ae9c8b"
+  },
+  {
+    "source": "src/mcp/listen.zig",
+    "prefix": "mcp.listen.test.",
+    "sha256": "cecb95ef5cffdded3475970763039820e46ee9bad8b5e6860b2e231940bc86b8"
+  },
+  {
+    "source": "src/mcp/post.zig",
+    "prefix": "mcp.post.test.",
+    "sha256": "e8b01fdf4a27a080da136f56f8db4d898163d4dd26991606afcae6b8f6200342"
   },
   {
     "source": "src/mcp/relist.zig",
@@ -125,14 +370,119 @@
     "sha256": "d93d9eb8d5d5461d30f2dfa8404b94e57b2ead1f579a6edeef18702819a624f0"
   },
   {
+    "source": "src/mcp/reply.zig",
+    "prefix": "mcp.reply.test.",
+    "sha256": "a78d5a54d9319b3532638f5ae10a2d26a83337c058db9037d7857df8ea356e7e"
+  },
+  {
+    "source": "src/mcp/result_parts.zig",
+    "prefix": "mcp.result_parts.test.",
+    "sha256": "eb061d036f92e7d7925706c4302dad11aa3097710cac2e376b6a63bae8d01e24"
+  },
+  {
+    "source": "src/mcp/result_text.zig",
+    "prefix": "mcp.result_text.test.",
+    "sha256": "1a12b16f82e53ed8e75fe52fe63039b4bd6b1cd6ddcd569b30ec62b1c9f24d33"
+  },
+  {
+    "source": "src/mcp/result_text_golden_test.zig",
+    "prefix": "mcp.result_text_golden_test.test.",
+    "sha256": "f6284afabfe0799acb886e029ab6102ddabdc9625a44a48fa12d02eff15f2045"
+  },
+  {
+    "source": "src/mcp/shape.zig",
+    "prefix": "mcp.shape.test.",
+    "sha256": "71b0d9ae4a83ce0665af3cb50602706de7de27cae036b6399cb6dc619288d140"
+  },
+  {
+    "source": "src/memory_text.zig",
+    "prefix": "memory_text.test.",
+    "sha256": "9700939ba0b5424716d84db392beade81a84a72ac13bbee8c5a56fe275dfabe3"
+  },
+  {
+    "source": "src/model_capability.zig",
+    "prefix": "model_capability.test.",
+    "sha256": "bd22e204ebef1910cb62e70edf4549341675d5ff3a17dc973141da3ce7964eff"
+  },
+  {
+    "source": "src/model_catalog.zig",
+    "prefix": "model_catalog.test.",
+    "sha256": "8baedbf63fa85c1133d4dfbd0f1aa64032f7b2662aebe8e946d9269c5fe00d45"
+  },
+  {
+    "source": "src/model_evidence.zig",
+    "prefix": "model_evidence.test.",
+    "sha256": "8e3294246d007d36cff7de96d8c23a3475396f647640d0bb6dfc0517d8cb07fd"
+  },
+  {
+    "source": "src/model_list.zig",
+    "prefix": "model_list.test.",
+    "sha256": "2b8b5396b79082f9b4a9e094079092156cc516f627c5b64c7dfec02c08f8a507"
+  },
+  {
+    "source": "src/model_picker.zig",
+    "prefix": "model_picker.test.",
+    "sha256": "886ae08a8e1724278dc1fcebe02cde5c1fcf9d434b3a8e26c87917b05ee17a20"
+  },
+  {
+    "source": "src/model_picker_view.zig",
+    "prefix": "model_picker_view.test.",
+    "sha256": "7b4a567ee194878180d07a64915f067b687319ed2395ea0210204cb104d20686"
+  },
+  {
+    "source": "src/models_dev.zig",
+    "prefix": "models_dev.test.",
+    "sha256": "7f08838f679f62ea3cf155c5b0685d7262c68002f39313207e479358c0bf3985"
+  },
+  {
+    "source": "src/mutation_answer.zig",
+    "prefix": "mutation_answer.test.",
+    "sha256": "c8a56e2d229687eb0dbb01103076d7645349a956bcfead5f5daab11e12eb3248"
+  },
+  {
+    "source": "src/part_text.zig",
+    "prefix": "part_text.test.",
+    "sha256": "0bae809981b5fb0469e5595b2b6a21f90c3d11e7c507ce851d8cde16fe23ddc6"
+  },
+  {
+    "source": "src/preference_document.zig",
+    "prefix": "preference_document.test.",
+    "sha256": "87c22b6d18f7ec4302c789f41d7fe731dcf5515bff0db9a007183a6d18724ac9"
+  },
+  {
+    "source": "src/preset_value.zig",
+    "prefix": "preset_value.test.",
+    "sha256": "e50eb93800d915cc9abffd665d2aadeb55fdae959367563273c85b445abf5080"
+  },
+  {
     "source": "src/process_memory.zig",
     "prefix": "process_memory.test.",
     "sha256": "06f8f329bea10fbc7c8224e504e6ef4e2d48d07023aa8f532d866eb0953c614b"
   },
   {
+    "source": "src/product_defaults.zig",
+    "prefix": "product_defaults.test.",
+    "sha256": "ccbb01685aec93f37dc9dd028b027942bdf0a423d74635e39e85eaa7a589c8b8"
+  },
+  {
+    "source": "src/protocol.zig",
+    "prefix": "protocol.test.",
+    "sha256": "35d5731a3e9f691ca7aef9fb860481402b7d6049e172bec203d48c77a25db3df"
+  },
+  {
     "source": "src/provider_name.zig",
     "prefix": "provider_name.test.",
     "sha256": "cd7776341f9e6df9245446f24c5a47cfae87a12489a3815740f0333bc9f2025b"
+  },
+  {
+    "source": "src/provider_route.zig",
+    "prefix": "provider_route.test.",
+    "sha256": "6955961670e4f029c7c21a32d6072f0a7d0be25c45a83caf7e1e66ac4b0d5247"
+  },
+  {
+    "source": "src/provider_selection.zig",
+    "prefix": "provider_selection.test.",
+    "sha256": "75175c0af15d0a781e221b7a99f31f2e57edaa3c24844b1f6fdabaf57ec41ec8"
   },
   {
     "source": "src/queue_horizon.zig",
@@ -145,14 +495,59 @@
     "sha256": "9dab3466da112a103ceb75f88ce07a3e20a6a4bbf392e9d7927bfed7f1de7d8b"
   },
   {
+    "source": "src/read_image_arguments.zig",
+    "prefix": "read_image_arguments.test.",
+    "sha256": "74dbf0912c03328d698b0c3f0b7a7bff9940dd40d94d508fca8eb4062165aab2"
+  },
+  {
+    "source": "src/release_schedule.zig",
+    "prefix": "release_schedule.test.",
+    "sha256": "ba6b9a881f1f544a14fb18d025e90b0dbf2d880fb0806be5a6a99b371c79cb1c"
+  },
+  {
+    "source": "src/replay_binding.zig",
+    "prefix": "replay_binding.test.",
+    "sha256": "67953a9443c2cd61617c2eef1757348819eaeb9bb96572debf806a21ea44a4fe"
+  },
+  {
+    "source": "src/replay_recipe.zig",
+    "prefix": "replay_recipe.test.",
+    "sha256": "575e5cf258e98ef493ab3f7ef69f194bbf0c07e33c6d425449c926a25e0b9605"
+  },
+  {
     "source": "src/request_wait.zig",
     "prefix": "request_wait.test.",
     "sha256": "a0a6c2f636db64a5ea1d09c2e17a1e5aacc302fd2ceb75eecc665b0429a786b9"
   },
   {
+    "source": "src/required_settings.zig",
+    "prefix": "required_settings.test.",
+    "sha256": "aad6c5f6514edfadaef712c07a78d160b3933a4f34474b66da7a2dff2e8178be"
+  },
+  {
+    "source": "src/result_fault.zig",
+    "prefix": "result_fault.test.",
+    "sha256": "aae8e3677a7139db6300b546a8813983d9694bda49387b8604f26cdedfed3e91"
+  },
+  {
+    "source": "src/result_layout.zig",
+    "prefix": "result_layout.test.",
+    "sha256": "3e1fcdf7482e76d87931f54b7bb0bc532b56bd5b57975e72276e6c8ef76bd8dd"
+  },
+  {
     "source": "src/retry_policy.zig",
     "prefix": "retry_policy.test.",
     "sha256": "e4ee37b7f23521091bfca37dc894fd92c378b128ce31286104939b65491e867e"
+  },
+  {
+    "source": "src/saved_label.zig",
+    "prefix": "saved_label.test.",
+    "sha256": "2434b72bec9d00718e400ea066fc4b18ba3e6961e95971542dcf340270d57bfd"
+  },
+  {
+    "source": "src/schema_json.zig",
+    "prefix": "schema_json.test.",
+    "sha256": "642b22726e22c4069db987b51aff5b12722345f0cc1e31cfdc91c22e683d22f5"
   },
   {
     "source": "src/secret_value.zig",
@@ -163,6 +558,11 @@
     "source": "src/session_archive.zig",
     "prefix": "session_archive.test.",
     "sha256": "a8c849e7c0cff6029c519fe2da60f1024c1f038c3d1f233551c7fa51e7ba9c62"
+  },
+  {
+    "source": "src/session_class.zig",
+    "prefix": "session_class.test.",
+    "sha256": "4c94935a856f88d38cb4178e60c3245ee2b5836bae37b5038a85508681bc4ad0"
   },
   {
     "source": "src/session_consent.zig",
@@ -180,9 +580,39 @@
     "sha256": "b75da54c74724850f517aab2f0924d223b21e74639be62f7f0d899f533c2c2b2"
   },
   {
+    "source": "src/session_pin.zig",
+    "prefix": "session_pin.test.",
+    "sha256": "2c9b5a174bcafab4de1e096546fa7e3e10295c1e842227473fab5c71a5031b69"
+  },
+  {
+    "source": "src/session_reading.zig",
+    "prefix": "session_reading.test.",
+    "sha256": "2e1ab51e0cf61478038537b41c49b9b2dd802e60635d730077829a9f2bd0bddf"
+  },
+  {
     "source": "src/session_settings.zig",
     "prefix": "session_settings.test.",
     "sha256": "77d4944ab9c9ea9b7bbf6215de8af3c05d0dcbe9c649dbaeee1664dd11dbfab6"
+  },
+  {
+    "source": "src/session_upgrade.zig",
+    "prefix": "session_upgrade.test.",
+    "sha256": "fe1b41523ed5e7d6f46079dec6b14a8e574af57b0a1fcc064c647015d16ba507"
+  },
+  {
+    "source": "src/session_work.zig",
+    "prefix": "session_work.test.",
+    "sha256": "61971e9faa5b2b70ffa45d25c223934283619a7e87b1bb2f09f1681b53e43f7f"
+  },
+  {
+    "source": "src/setting_words.zig",
+    "prefix": "setting_words.test.",
+    "sha256": "e7619836ee5feb79c806d4231960829fbc6068d98731be3d5943550353c82cb5"
+  },
+  {
+    "source": "src/sign_in.zig",
+    "prefix": "sign_in.test.",
+    "sha256": "cab03b94290e621a799b0d559e24505f65f8ebe96f445df4e2ad2b07ec12af3e"
   },
   {
     "source": "src/skill_reference.zig",
@@ -195,9 +625,29 @@
     "sha256": "da86e7bc2382f0885280344eb1d7d698d039bac952674fbf2c5b34b5a57dfa1d"
   },
   {
+    "source": "src/start_report.zig",
+    "prefix": "start_report.test.",
+    "sha256": "da98220d4e301e2b27ed23a7812fd01b997b44084de04531ca976651f9f787fe"
+  },
+  {
+    "source": "src/status_page.zig",
+    "prefix": "status_page.test.",
+    "sha256": "a93129e1b455382a9013f59969e3259a259074ec7ac0db4d44d5776eea680995"
+  },
+  {
+    "source": "src/store_target.zig",
+    "prefix": "store_target.test.",
+    "sha256": "a1dbee9c06ef41f8d1eaeb373c3bb5e92ba81fcebada04a181a4062f9c639e61"
+  },
+  {
     "source": "src/submission_state.zig",
     "prefix": "submission_state.test.",
     "sha256": "a9d38bf340a49c3f0514ff0daaaedeedaf6d283059f5a4a572587de4de2f005b"
+  },
+  {
+    "source": "src/testing/say_text.zig",
+    "prefix": "testing.say_text.test.",
+    "sha256": "50d60ade1b9ef3d6663a552d8713d5e981fc0fb3ef6dcbfed46d3963773cbc0b"
   },
   {
     "source": "src/theme.zig",
@@ -210,9 +660,34 @@
     "sha256": "ec0023f1595f7d10a25b6a863502b3726110dfa37c8d372e5924e68168b3cb3b"
   },
   {
+    "source": "src/tool_fold.zig",
+    "prefix": "tool_fold.test.",
+    "sha256": "2c99ddd441611afdf1ccda2f73b93c195b52ed11eae52a0ebe68573232fd81a7"
+  },
+  {
+    "source": "src/tool_line.zig",
+    "prefix": "tool_line.test.",
+    "sha256": "a518624dc62f369dbd6533b3b97c6426c4a8d2fcacc246a263654f95b94029b9"
+  },
+  {
+    "source": "src/tool_presentation.zig",
+    "prefix": "tool_presentation.test.",
+    "sha256": "b11ec03d47d65654b03115416844df35468ed315da38e94463df0f40bf9499e8"
+  },
+  {
+    "source": "src/transport_policy.zig",
+    "prefix": "transport_policy.test.",
+    "sha256": "886a0e04c9c1a36b18fbc14922bc9872b1b79057fa90f947b52a362010133712"
+  },
+  {
     "source": "src/turn_ending.zig",
     "prefix": "turn_ending.test.",
     "sha256": "870c2b79e63318a0869e3e464d8abbf2d1afdd124dabe8ecc518c43890d15ff0"
+  },
+  {
+    "source": "src/turn_policy.zig",
+    "prefix": "turn_policy.test.",
+    "sha256": "488b0b935f2a122b4116af01a1052245c2dad8bb3aaeaad123a1edcba9c014a2"
   },
   {
     "source": "src/upgrade_status.zig",
@@ -233,5 +708,15 @@
     "source": "src/widgets/key_list_step.zig",
     "prefix": "widgets.key_list_step.test.",
     "sha256": "e5a1896883d0806f0476d1ca503b52d78e46071d441ae094339d44eb971606b6"
+  },
+  {
+    "source": "src/wire_field.zig",
+    "prefix": "wire_field.test.",
+    "sha256": "872e064d59ea1aee7a8ac0205547bbf4369c396ce65fd7f97c1f1f1cccc82a11"
+  },
+  {
+    "source": "src/word_search.zig",
+    "prefix": "word_search.test.",
+    "sha256": "5c36f51d9d6ec0ee64afc035327ded9e916c469297d1af43e50d81e4c6a5de30"
   }
 ]

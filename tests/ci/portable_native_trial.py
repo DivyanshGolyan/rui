@@ -46,15 +46,18 @@ def main():
             raise ValueError(f'Changed portable trial input: {path}')
     with tempfile.TemporaryDirectory(prefix='rui-portable-native-', dir=os.environ['RUNNER_TEMP']) as directory:
         root = Path(directory)
+        for targets, extra in [(['test-logic'], []),
+                               (['test-native'], ['-Dtest-filter=the hidden serve options narrow a Host'])]:
+            subprocess.run([*compile_command(targets), '--prefix', str(root / 'warm'), '--summary', 'all', *extra], check=True)
         control, treatment = root / 'control', root / 'shared'
-        build(control)
         build(treatment, [owner['source'].removeprefix('src/') for owner in owners])
+        build(control)
         complete = native_inventory(control)
         reduced = native_inventory(treatment)
         portable = portable_inventory(control)
         prefixes = tuple(owner['prefix'] for owner in owners)
         shared = {name for name in portable if name.startswith(prefixes)}
-        if not shared or portable != portable_inventory(treatment) or complete - reduced != shared or reduced - complete:
+        if len(shared) < 650 or portable != portable_inventory(treatment) or complete - reduced != shared or reduced - complete:
             raise ValueError('The shared compile changed the required test inventory')
         if (complete | portable) != (reduced | portable):
             raise ValueError('The shared compile lost a test obligation')
