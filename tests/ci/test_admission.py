@@ -527,6 +527,8 @@ class AdmissionTest(unittest.TestCase):
             for checkout in checkouts:
                 with self.subTest(job=name):
                     expected = '${{ github.sha }}' if name in ('plan', 'policy', 'mac_runner', 'fused_pr_trial') else '${{ needs.plan.outputs.candidate_ref }}'
+                    if name == 'fused_pr_trial':
+                        expected = '${{ inputs.base }}'
                     self.assertIn('ref: ' + expected, checkout)
         self.assertIn('candidate_ref: ${{ steps.select.outputs.candidate_ref }}', job(text, 'plan'))
         self.assertIn('CANDIDATE_REF: ${{ steps.fresh.outputs.ref || github.sha }}', job(text, 'plan'))
