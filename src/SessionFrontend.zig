@@ -539,7 +539,10 @@ fn reserveConfigure(self: *Self, intent: []const u8) !overview_view.IntentAdmiss
 
 fn finishConfigure(self: *Self, outcome: @import("configure_outcome.zig").Outcome) !void {
     if (self.info_effect != .configure) return;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = outcome } });
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .outcome = outcome, .connection = if (self.job.info_edit) |edit| switch (edit) {
+        .connection => |value| @import("connection.zig").Name.parse(value),
+        else => null,
+    } else null } } });
     self.info_effect = info_save.step(self.info_effect, .{ .edit_done = switch (outcome) {
         .accepted => .saved,
         .rejected, .not_sent => .failed,

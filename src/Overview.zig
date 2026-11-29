@@ -133,6 +133,8 @@ pub const HostRead = struct {
     connections: ?AppSettings.ConnectionsSnapshot = null,
 };
 
+const ModelBody = struct { bytes: []u8, instance: ?protocol.InstanceId = null };
+
 pub const Operations = struct {
     host: *const fn (*Self) HostRead,
     start_host: *const fn (*Self) HostLaunch,
@@ -143,7 +145,7 @@ pub const Operations = struct {
     stop: *const fn (*Self, client.Requests, client.SessionStopInput, *Reply) anyerror!void,
     archive: *const fn (*Self, client.Requests, client.SessionArchiveInput, *Reply) anyerror!void,
     pin: *const fn (*Self, client.Requests, client.SessionPinInput, *Reply) anyerror!void,
-    models: *const fn (*Self, client.Requests, std.mem.Allocator) anyerror![]u8,
+    models: *const fn (*Self, client.Requests, std.mem.Allocator, ?@import("connection.zig").Name) anyerror!ModelBody,
     confirm: *const fn (*Self) anyerror!void,
     open: *const fn (*Self, *vxfw.EventContext) anyerror!void,
 };
@@ -300,7 +302,7 @@ const Job = union(enum) {
     stop: view.Reference,
     archive: view.ArchiveRequest,
     pin: view.PinRequest,
-    models,
+    models: ?@import("connection.zig").Name,
     defaults: DefaultsEdit,
 
     const Quiescence = enum { cancel_read, settle_effect };
@@ -328,11 +330,11 @@ const Answer = union(enum) {
     archived: protocol_reply.ArchivedWindowPage,
     lines: [view.max_first_line_reads]Line,
     reply: Reply,
-    menu: model_picker.Menu,
+    menu: struct { value: model_picker.Menu, instance: ?protocol.InstanceId },
 
     fn deinit(self: *Answer, gpa: std.mem.Allocator) void {
         switch (self.*) {
-            .menu => |*menu| menu.deinit(gpa),
+            .menu => |*menu| menu.value.deinit(gpa),
             else => {},
         }
         self.* = .none;
@@ -1415,7 +1417,7 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
         },
         .archive => |request| self.queue(.{ .archive = request }),
         .pin => |request| self.queue(.{ .pin = request }),
-        .list_models => self.queue(.models),
+        .list_models => self.queue(.{ .models = self.state.modelRefreshTarget() }),
         .open => |reference| next = .{ .open = .{ .reference = reference, .browse = effects.browse_open } },
         .exit => return .{ .next = .leave, .intent_admission = effects.intent_admission },
     };
@@ -1526,11 +1528,11 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
             self.answer = .{ .reply = .refused("archive_request_failed") };
             try self.ops.archive(self, requests, .{ .store = self.options.store, .session = &request.reference, .archived = request.archived }, &self.answer.reply);
         },
-        .models => {
+        .models => |target| {
             const gpa = self.init.gpa;
-            const body = try self.ops.models(self, requests, gpa);
-            defer gpa.free(body);
-            self.answer = .{ .menu = try model_picker.read(gpa, try protocol_reply.modelListProviders(body)) };
+            const body = try self.ops.models(self, requests, gpa, target);
+            defer gpa.free(body.bytes);
+            self.answer = .{ .menu = .{ .value = try model_picker.read(gpa, try protocol_reply.modelListProviders(body.bytes)), .instance = body.instance } };
         },
         .defaults => |edit| {
             const readiness: preferences.Readinesses = .initFill(.configured);
@@ -1618,9 +1620,13 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
 
         .models => {
             outcome catch |err| return self.event(.{ .models = .failed(err) });
-            const menu = answer.menu;
+            var menu = answer.menu;
             answer.* = .none;
-            return self.event(.{ .models = .{ .menu = menu } });
+            if (menu.instance) |instance| if (!self.state.matchesModelHost(instance)) {
+                menu.value.deinit(self.init.gpa);
+                return self.event(.{ .models = .unanswered });
+            };
+            return self.event(.{ .models = .{ .menu = menu.value } });
         },
         .defaults => {
             const written = if (outcome) |_| true else |err| preferences.failure(err).saved;
@@ -1683,8 +1689,34 @@ fn creationInput(self: *const Self, snapshot: *const CreationSnapshot) !configur
     return configuration;
 }
 
-fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator) ![]u8 {
-    return requests.modelList(self.options.store, gpa);
+fn listModels(self: *Self, requests: client.Requests, gpa: std.mem.Allocator, target: ?@import("connection.zig").Name) !ModelBody {
+    const name = target orelse return .{ .bytes = try requests.modelList(self.options.store, gpa) };
+    const deadline = std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds + 20 * std.time.ns_per_s;
+    const first = try requests.modelRefresh(self.options.store, gpa, name, null, deadline);
+    gpa.free(first.body);
+    while (std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds < deadline) {
+        if (requests.cancellation) |token| if (token.stopped.load(.acquire)) return error.Cancelled;
+        const result = try requests.modelRefresh(self.options.store, gpa, name, first.ticket, deadline);
+        switch (result.status) {
+            .succeeded => {
+                defer gpa.free(result.body);
+                const head = protocol.model_refresh_reply.head;
+                if (!std.mem.startsWith(u8, result.body, head)) return error.InvalidResponse;
+                const end = std.mem.lastIndexOf(u8, result.body, ",\"instance\":") orelse return error.InvalidResponse;
+                if (end < head.len) return error.InvalidResponse;
+                return .{ .bytes = try std.mem.concat(gpa, u8, &.{ protocol.model_list_reply.head, result.body[head.len..end], protocol.model_list_reply.tail }), .instance = result.ticket.instance };
+            },
+            .pending => {
+                gpa.free(result.body);
+                try std.Io.sleep(requests.io, .fromMilliseconds(100), .awake);
+            },
+            else => {
+                gpa.free(result.body);
+                return error.ModelRefreshFailed;
+            },
+        }
+    }
+    return error.ModelRefreshTimedOut;
 }
 
 fn realMs(self: *const Self) u64 {
@@ -2266,7 +2298,7 @@ const fake_operations: Operations = .{
         }
     }.pin,
     .models = struct {
-        fn models(_: *Self, _: client.Requests, gpa: std.mem.Allocator) ![]u8 {
+        fn models(_: *Self, _: client.Requests, gpa: std.mem.Allocator, _: ?@import("connection.zig").Name) !ModelBody {
             Seen.now.model_lists += 1;
             var reply: std.Io.Writer.Allocating = .init(gpa);
             errdefer reply.deinit();
@@ -2276,7 +2308,7 @@ const fake_operations: Operations = .{
                 .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
             });
             try reply.writer.writeAll(protocol.model_list_reply.tail);
-            return reply.toOwnedSlice();
+            return .{ .bytes = try reply.toOwnedSlice() };
         }
     }.models,
     .confirm = struct {
@@ -5017,7 +5049,7 @@ test "upgrade quiescence cancels read jobs rather than granting them mutation cu
     const Read = struct {
         var cancelled: bool = false;
 
-        fn models(_: *Self, requests: client.Requests, _: std.mem.Allocator) ![]u8 {
+        fn models(_: *Self, requests: client.Requests, _: std.mem.Allocator, _: ?@import("connection.zig").Name) !ModelBody {
             try test_poll.waitUntil(requests.io, test_poll.after(requests.io, .fromSeconds(10)), &requests.cancellation.?.stopped, test_poll.isSet);
             cancelled = requests.cancellation.?.stopped.load(.acquire);
             return error.Cancelled;
@@ -5033,7 +5065,7 @@ test "upgrade quiescence cancels read jobs rather than granting them mutation cu
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
     defer rig.close();
     Read.cancelled = false;
-    rig.overview.queue(.models);
+    rig.overview.queue(.{ .models = null });
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), rig.overview, Read.settled);
     try std.testing.expect(Read.cancelled);
     try std.testing.expect(rig.overview.worker.thread == null);

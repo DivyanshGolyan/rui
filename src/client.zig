@@ -370,6 +370,43 @@ pub const Requests = struct {
         return readModelListResponse(self, fd, gpa);
     }
 
+    pub fn modelRefresh(self: Requests, store_path: []const u8, gpa: std.mem.Allocator, name: @import("connection.zig").Name, ticket: ?ModelRefreshTicket, deadline: i128) !ModelRefreshReply {
+        try self.check();
+        const paths = try resolveClientPaths(self.io, store_path);
+        var body: protocol.RequestBuffer = .{};
+        if (ticket) |value| {
+            try body.appendShape(protocol.model_observe_request, .{ paths.store_identity.slice(), name.slice(), value.instance, value.generation });
+        } else {
+            try body.appendShape(protocol.model_refresh_request, .{ paths.store_identity.slice(), name.slice() });
+        }
+        const address = try std.Io.net.UnixAddress.init(paths.socket.slice());
+        const fd = try connectRequest(self, address, deadline);
+        defer closeSocket(self.io, fd);
+        var header_buffer: [512]u8 = undefined;
+        const header = try std.fmt.bufPrint(&header_buffer, "POST /v1/model-list HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n", .{body.len});
+        try writeAllRequest(self, fd, header, deadline);
+        try writeAllRequest(self, fd, body.slice(), deadline);
+        const response = try self.readModelRefreshBody(fd, gpa, deadline);
+        errdefer gpa.free(response);
+        return parseModelRefresh(gpa, response, ticket);
+    }
+
+    fn readModelRefreshBody(requests: Requests, fd: std.posix.fd_t, gpa: std.mem.Allocator, deadline: i128) ![]u8 {
+        const head = try readResponseHeadUntil(requests, fd, .{}, deadline);
+        if (head.kind != .command_json or head.status != 200) return error.InvalidResponse;
+        var bytes: std.ArrayList(u8) = .empty;
+        errdefer bytes.deinit(gpa);
+        var remaining = head.content_length;
+        var buffer: [protocol.content_window_bytes]u8 = undefined;
+        while (remaining != 0) {
+            const count = try readRequest(requests, fd, buffer[0..@intCast(@min(remaining, buffer.len))], deadline);
+            if (count == 0) return requests.transportFailure(error.TruncatedResponse);
+            try bytes.appendSlice(gpa, buffer[0..count]);
+            remaining -= count;
+        }
+        return bytes.toOwnedSlice(gpa);
+    }
+
     pub fn skillSuggestions(self: Requests, gpa: std.mem.Allocator, store_path: []const u8, scope: @import("skill_suggestions.zig").Scope, prefix: []const u8) !@import("skill_suggestions.zig").Page {
         try self.check();
         if (prefix.len > 64 or !std.unicode.utf8ValidateSlice(prefix)) return error.InvalidPrefix;
@@ -3616,6 +3653,30 @@ fn readResultResponseSink(
     return .{ .answer = .{ .bytes = head.content_length } };
 }
 
+pub const ModelRefreshTicket = struct { instance: protocol.InstanceId, generation: u64 };
+pub const ModelRefreshReply = struct {
+    ticket: ModelRefreshTicket,
+    status: protocol.ModelRefreshStatus,
+    body: []u8,
+};
+
+fn parseModelRefresh(gpa: std.mem.Allocator, body: []u8, expected: ?ModelRefreshTicket) !ModelRefreshReply {
+    const Wire = struct { version: []const u8, type: []const u8, instance: []const u8, generation: []const u8, status: []const u8, connections: std.json.Value };
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const wire = std.json.parseFromSliceLeaky(Wire, arena.allocator(), body, .{}) catch return error.InvalidResponse;
+    if (!std.mem.eql(u8, wire.version, protocol.wire_version) or !std.mem.eql(u8, wire.type, "model_refresh") or wire.connections != .array) return error.InvalidResponse;
+    const ticket: ModelRefreshTicket = .{ .instance = protocol.parseInstanceId(wire.instance) catch return error.InvalidResponse, .generation = std.fmt.parseInt(u64, wire.generation, 10) catch return error.InvalidResponse };
+    if (ticket.generation == 0) return error.InvalidResponse;
+    const status = std.meta.stringToEnum(protocol.ModelRefreshStatus, wire.status) orelse return error.InvalidResponse;
+    if (expected) |want| {
+        if (ticket.generation != want.generation) return error.InvalidResponse;
+        if (!std.mem.eql(u8, &ticket.instance, &want.instance) and status != .stale_instance) return error.InvalidResponse;
+        if (status == .accepted) return error.InvalidResponse;
+    } else if (status != .accepted) return error.InvalidResponse;
+    return .{ .ticket = ticket, .status = status, .body = body };
+}
+
 pub const ToolsAsked = struct {
     pub const Ask = struct { server: Bounded(@import("tool_record.zig").max_server_bytes) = .{}, generation: u64 = 0 };
     instance: protocol.InstanceId = @splat(0),
@@ -5377,6 +5438,8 @@ test "every request renders its exact worst-case bound from the shape it writes"
     const token = @as([protocol.SinceToken.max_bytes]u8, @splat('9'));
     const observation_token = @as([protocol_reply.SessionToken.max_bytes]u8, @splat(1));
     const reference = @as([protocol.session_id_bytes]u8, @splat(1));
+    const connection_name = @as([@import("connection.zig").max_name_bytes]u8, @splat(1));
+    const instance: protocol.InstanceId = @splat(0xff);
     const skill_prefix = @as([64]u8, @splat(1));
     const search_query = @as([256]u8, @splat(1));
     const id: u64 = std.math.maxInt(u64);
@@ -5406,7 +5469,9 @@ test "every request renders its exact worst-case bound from the shape it writes"
         .{ protocol.activity_content_request.all, .{ &store, &session, id, id, id }, protocol.max_activity_content_request_bytes },
         .{ protocol.skill_suggestions_session_request, .{ &store, &session, &skill_prefix }, comptime protocol.shapeBytes(protocol.skill_suggestions_session_request) },
         .{ protocol.skill_suggestions_workspace_request, .{ &store, &workspace, &skill_prefix }, comptime protocol.shapeBytes(protocol.skill_suggestions_workspace_request) },
-        .{ protocol.model_list_request, .{&store}, protocol.max_model_list_request_bytes },
+        .{ protocol.model_list_request, .{&store}, comptime protocol.shapeBytes(protocol.model_list_request) },
+        .{ protocol.model_refresh_request, .{ &store, &connection_name }, comptime protocol.shapeBytes(protocol.model_refresh_request) },
+        .{ protocol.model_observe_request, .{ &store, &connection_name, instance, id }, protocol.max_model_list_request_bytes },
     };
     var largest: usize = 0;
     inline for (cases, 0..) |case, index| {
@@ -5676,6 +5741,84 @@ test "runtime catalog model list client accepts a reply larger than its shipped 
     defer menu.deinit(allocator);
     try std.testing.expectEqual(count, menu.entries.len);
     for (menu.entries) |entry| try std.testing.expect(entry.known);
+}
+
+test "runtime catalog refresh completion accepts a reply larger than its shipped snapshot bound" {
+    const allocator = std.testing.allocator;
+    const count = protocol.model_list_reply.max_bytes / protocol.max_model_bytes + 1;
+    var body: std.Io.Writer.Allocating = .init(allocator);
+    defer body.deinit();
+    try body.writer.writeAll(protocol.model_refresh_reply.head);
+    try body.writer.writeAll("[{\"connection\":\"codex\",\"source\":\"catalog\",\"models\":[");
+    for (0..count) |index| {
+        var digits_buffer: [20]u8 = undefined;
+        const digits = try std.fmt.bufPrint(&digits_buffer, "{d}", .{index});
+        try body.writer.print("{s}{{\"id\":\"", .{if (index == 0) "" else ","});
+        try body.writer.splatByteAll('0', protocol.max_model_bytes - digits.len);
+        try body.writer.print("{s}\",\"known\":true}}", .{digits});
+    }
+    try body.writer.writeAll("]}]");
+    try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\"}");
+    try std.testing.expect(body.written().len > protocol.model_list_reply.max_bytes);
+    const response = try std.fmt.allocPrint(
+        allocator,
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n{s}",
+        .{ body.written().len, body.written() },
+    );
+    defer allocator.free(response);
+    const descriptors = try testPipe();
+    const Peer = struct {
+        fd: std.posix.fd_t,
+        response: []const u8,
+        failure: ?anyerror = null,
+        fn run(self: *@This()) void {
+            writeTestResponse(self.fd, self.response) catch |err| {
+                self.failure = err;
+            };
+        }
+    };
+    var peer: Peer = .{ .fd = descriptors[1], .response = response };
+    const thread = try std.Thread.spawn(.{}, Peer.run, .{&peer});
+    var joined = false;
+    defer {
+        closeTestDescriptor(descriptors[0]);
+        if (!joined) thread.join();
+    }
+    const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).raw.nanoseconds + 10 * std.time.ns_per_s;
+    const received = try Requests.readModelRefreshBody(.{ .io = std.testing.io }, descriptors[0], allocator, deadline);
+    defer allocator.free(received);
+    thread.join();
+    joined = true;
+    try std.testing.expect(peer.failure == null);
+    try std.testing.expectEqualStrings(body.written(), received);
+    const parsed = try parseModelRefresh(allocator, received, .{ .instance = @splat(0), .generation = 1 });
+    try std.testing.expectEqual(protocol.ModelRefreshStatus.succeeded, parsed.status);
+    const prefix = protocol.model_refresh_reply.head.len;
+    const end = std.mem.lastIndexOf(u8, received, ",\"instance\":").?;
+    var menu = try @import("model_picker.zig").read(allocator, received[prefix..end]);
+    defer menu.deinit(allocator);
+    try std.testing.expectEqual(count, menu.entries.len);
+    for (menu.entries) |entry| try std.testing.expect(entry.known);
+}
+
+test "model refresh reader rejects a short body and respects its deadline" {
+    const requests: Requests = .{ .io = std.testing.io };
+    const header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n{}";
+    {
+        const pipe = try testPipe();
+        defer closeTestDescriptor(pipe[0]);
+        try writeTestResponse(pipe[1], header);
+        const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).raw.nanoseconds + std.time.ns_per_s;
+        try std.testing.expectError(error.TruncatedResponse, Requests.readModelRefreshBody(requests, pipe[0], std.testing.allocator, deadline));
+    }
+    {
+        const pipe = try testPipe();
+        defer closeTestDescriptor(pipe[0]);
+        defer closeTestDescriptor(pipe[1]);
+        try writeAll(pipe[1], header);
+        const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).raw.nanoseconds + 10 * std.time.ns_per_ms;
+        try std.testing.expectError(error.ResponseInactive, Requests.readModelRefreshBody(requests, pipe[0], std.testing.allocator, deadline));
+    }
 }
 
 test "Session list client streams a page larger than the resident reply buffer" {
@@ -7522,4 +7665,14 @@ test "MCP tool list landing: empty, pending, landed, missing, never and restarte
             },
         }
     }
+}
+
+test "model refresh replies bind observations to the requested generation and Host" {
+    const raw = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":[],\"instance\":\"abababababababababababababababab\",\"generation\":\"3\",\"status\":\"pending\"}";
+    const body = try std.testing.allocator.dupe(u8, raw);
+    defer std.testing.allocator.free(body);
+    const matching: ModelRefreshTicket = .{ .instance = @splat(0xab), .generation = 3 };
+    try std.testing.expectEqual(protocol.ModelRefreshStatus.pending, (try parseModelRefresh(std.testing.allocator, body, matching)).status);
+    try std.testing.expectError(error.InvalidResponse, parseModelRefresh(std.testing.allocator, body, .{ .instance = @splat(0xab), .generation = 4 }));
+    try std.testing.expectError(error.InvalidResponse, parseModelRefresh(std.testing.allocator, body, .{ .instance = @splat(0xcd), .generation = 3 }));
 }

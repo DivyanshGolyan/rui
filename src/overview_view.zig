@@ -771,12 +771,15 @@ const Models = struct {
     revision: u64 = 0,
     read: model_picker_view.Read = .unread,
     asking: bool = false,
+    refresh_pending: bool = false,
+    refresh_target: ?@import("connection.zig").Name = null,
 
     const Transition = union(enum) {
         /// A consumer opened that needs the menu.
         ask,
         /// The list tick found a menu still loading.
         refresh,
+        forced,
         answered: struct { read: ModelsRead, left: bool },
         release,
     };
@@ -785,9 +788,18 @@ const Models = struct {
     fn apply(self: *Models, gpa: Allocator, event: Transition) bool {
         switch (event) {
             .ask => return self.ask(),
-            .refresh => return self.menu.loading() and self.ask(),
+            .refresh => return (self.refresh_pending or self.menu.loading()) and self.ask(),
+            .forced => return self.ask(),
             .answered => |answer| {
                 self.asking = false;
+                if (self.refresh_pending and !answer.left) {
+                    if (answer.read == .menu) {
+                        var stale = answer.read.menu;
+                        stale.deinit(gpa);
+                    }
+                    return self.ask();
+                }
+                self.refresh_target = null;
                 switch (answer.read) {
                     .menu => |menu| {
                         var owned = menu;
@@ -816,13 +828,14 @@ const Models = struct {
 
     fn ask(self: *Models) bool {
         if (self.asking) return false;
-        if (self.read == .read and !self.menu.loading()) return false;
+        if (!self.refresh_pending and self.read == .read and !self.menu.loading()) return false;
+        self.refresh_pending = false;
         self.asking = true;
         return true;
     }
 
     fn ready(self: *const Models) bool {
-        if (self.asking) return false;
+        if (self.asking or self.refresh_pending) return false;
         return switch (self.read) {
             .unread => false,
             .read => !self.menu.loading(),
@@ -1067,7 +1080,7 @@ pub const ConversationInput = union(enum) {
     pin: bool,
     configure: union(enum) {
         reserve: []const u8,
-        completed: @import("configure_outcome.zig").Outcome,
+        completed: struct { outcome: @import("configure_outcome.zig").Outcome, connection: ?@import("connection.zig").Name = null },
         observed: @import("configure_outcome.zig").Original,
     },
 
@@ -1440,6 +1453,15 @@ pub const State = struct {
         login_at: ?u64 = null,
         default: ?Default = null,
     };
+
+    pub fn matchesModelHost(self: *const State, instance: [16]u8) bool {
+        const current = self.read_instance orelse return false;
+        return std.mem.eql(u8, &current, &instance);
+    }
+
+    pub fn modelRefreshTarget(self: *const State) ?@import("connection.zig").Name {
+        return self.models.refresh_target;
+    }
 
     pub fn init(self: *State, gpa: Allocator, options: Options) error{OutOfMemory}!void {
         self.* = .{ .gpa = gpa, .home = options.home, .cwd = 0, .login_at = options.login_at, .default = options.default };
@@ -2095,8 +2117,13 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                             effects.intent_admission = .admitted;
                         }
                     },
-                    .completed => |outcome| {
-                        if (state.pendingAt(.configure, input.reference)) |at| switch (outcome) {
+                    .completed => |completion| {
+                        if (completion.outcome == .accepted) if (completion.connection) |name| {
+                            state.models.refresh_target = name;
+                            state.models.refresh_pending = true;
+                            askModels(state, &effects, .forced);
+                        };
+                        if (state.pendingAt(.configure, input.reference)) |at| switch (completion.outcome) {
                             .accepted, .rejected, .not_sent => state.answer(at, .done, ""),
                             .unconfirmed => |original| {
                                 state.requests[at].configure_store = original.store;
@@ -2269,7 +2296,9 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.upgrade.stand(run);
             if (run == .ended) state.listSoon();
         },
-        .models => |read| _ = state.models.apply(state.gpa, .{ .answered = .{ .read = read, .left = state.left } }),
+        .models => |read| if (state.models.apply(state.gpa, .{ .answered = .{ .read = read, .left = state.left } })) {
+            effects.add(.list_models);
+        },
         .defaults_saved => |saved| {
             if (saved) |binding| state.default = binding;
         },
@@ -5654,11 +5683,11 @@ test "SUI-135 Configure ledger retains each unknown through later edits and Sess
         defer state.deinit();
         const first = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort medium" } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, first.intent_admission);
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .unconfirmed = .{ .key = a, .store = store } } } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = .{ .key = a, .store = store } } } } } } });
         const next = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort high" } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, next.intent_admission);
         const second: @import("configure_outcome.zig").Outcome = if (second_unknown) .{ .unconfirmed = .{ .key = b, .store = store } } else .accepted;
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = second } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = second } } } } });
         _ = try step(&state, .{ .conversation = null });
         _ = try step(&state, .{ .conversation = ref });
         try std.testing.expectEqual(@as(usize, if (second_unknown) 2 else 1), state.request_count);
@@ -5693,7 +5722,7 @@ test "SUI-135 Configure ledger capacity is released only by the matching observe
         if (at == 0) first = key;
         const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: high" } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .unconfirmed = .{ .key = key, .store = store } } } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = .{ .key = key, .store = store } } } } } } });
     }
     const refused = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: low" } } } });
     try std.testing.expectEqual(IntentAdmission.refused, refused.intent_admission);
@@ -5717,7 +5746,7 @@ test "SUI-135 identical Configure keys in different Stores retire independently"
     for ([_]Original{ a, b }) |original| {
         const reserved = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .reserve = "effort: medium" } } } });
         try std.testing.expectEqual(IntentAdmission.admitted, reserved.intent_admission);
-        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .unconfirmed = original } } } } });
+        _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .{ .unconfirmed = original } } } } } });
     }
     var snapshot: [max_requests]Original = undefined;
     try std.testing.expectEqual(@as(usize, 2), unknownConfigureKeys(&state, ref, &snapshot));
@@ -11543,4 +11572,36 @@ test "request status is the newest request of the kind made for the Session" {
             }, mine));
         }
     }
+}
+
+test "an accepted account move requests a fresh model list and rejects an older answer" {
+    for ([_]bool{ false, true }) |inflight| {
+        var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
+        defer state.deinit();
+        _ = try step(&state, .{ .open = "models".* });
+        if (!inflight) _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old-model\n" } } }}) } });
+        _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "edit" } } } });
+        const move_effects = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = @import("connection.zig").Name.parse("work").? } } } } });
+        try expectEffects(if (inflight) &.{} else &.{.list_models}, move_effects);
+        if (inflight) try expectEffects(&.{.list_models}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old-model\n" } } }}) } }));
+        _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "new-model\n" } } }}) } });
+        try std.testing.expectEqualStrings("new-model", state.models.menu.entries[0].id);
+    }
+}
+
+test "newer accepted account moves supersede older model reads" {
+    const Name = @import("connection.zig").Name;
+    var state = try opened(&.{session("models", .{ .finished = ago(1) }, .{})});
+    defer state.deinit();
+    _ = try step(&state, .{ .open = "models".* });
+    _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "old\n" } } }}) } });
+    _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "first" } } } });
+    try expectEffects(&.{.list_models}, try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = Name.parse("alpha").? } } } } }));
+    _ = try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .reserve = "second" } } } });
+    try expectEffects(&.{}, try step(&state, .{ .conversed = .{ .reference = "models".*, .work = .idle, .input = .{ .configure = .{ .completed = .{ .outcome = .accepted, .connection = Name.parse("beta").? } } } } }));
+    try expectEffects(&.{.list_models}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "stale\n" } } }}) } }));
+    try std.testing.expect(state.modelRefreshTarget().?.eql(Name.parse("beta").?));
+    try std.testing.expectEqualStrings("old", state.models.menu.entries[0].id);
+    _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "fresh\n" } } }}) } });
+    try std.testing.expectEqualStrings("fresh", state.models.menu.entries[0].id);
 }
