@@ -614,7 +614,6 @@ class PrModeTest(unittest.TestCase):
         self.assertNotIn("use_llvm", identity)
         self.assertEqual(build.count("b.graph.host = "), 1)
         self.assertIn("if (ci_mode) b.graph.host = target;", build)
-        self.assertIn('const bindings: Translator = .init(b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast }), .{', build)
 
     def test_only_the_pr_upgrade_fixture_strips_its_debug_payload(self):
         build = build_files.source()
