@@ -306,12 +306,16 @@ def main():
                         help="with --running-host: install without the installer's restart, then start the candidate with rui host start in a process group that is killed when the previous Host stops")
     parser.add_argument("--candidate-release", type=pathlib.Path,
                         help="install this release executable instead of building the candidate")
+    parser.add_argument("--previous-source-build", type=pathlib.Path,
+                        help="use the prebuilt executable from the historical source checkout")
     parser.add_argument("previous", type=pathlib.Path)
     parser.add_argument("candidate", type=pathlib.Path)
     args = parser.parse_args()
     if args.plain_start and not args.running_host:
         parser.error("--plain-start requires --running-host")
     previous, candidate = args.previous.resolve(), args.candidate.resolve()
+    if args.previous_source_build and (args.running_host or previous == candidate):
+        parser.error("--previous-source-build requires a distinct historical source checkout")
     if not args.running_host:
         previous_format = supported_format(previous)
         candidate_minimum, candidate_format = supported_range(candidate)
@@ -337,7 +341,8 @@ def main():
         candidate_cli.assert_newest()
         # Use intentional source publication for the same-format reinstall. A release
         # installer would leave an already-selected identical version in place.
-        source_artifact = publisher if args.candidate_release and not args.running_host and previous == candidate else None
+        same_format_reinstall = bool(args.candidate_release and not args.running_host and previous == candidate)
+        source_artifact = publisher if same_format_reinstall else args.previous_source_build
         binary = install(previous, publisher, released=args.running_host, source_artifact=source_artifact)
         previous_artifact = binary.resolve()
         previous_hash = hashlib.sha256(previous_artifact.read_bytes()).digest()
@@ -404,7 +409,7 @@ def main():
                 print("Previous build saved the exact answer and released the Store", flush=True)
 
                 if args.candidate_release:
-                    if source_artifact is not None:
+                    if same_format_reinstall:
                         binary = install(candidate, publisher, source_artifact=source_artifact)
                     else:
                         binary, _ = install_candidate_release(candidate, publisher, root, restart=False)
