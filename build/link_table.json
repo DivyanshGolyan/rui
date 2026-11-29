@@ -1,5 +1,5 @@
 {
-  "inputs": "52b7d0f84d7fa3b15177ff1fe1cc009f",
+  "inputs": "68b663228b0cfa9aa77306cc9574c81c",
   "targets": {
     "activity-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "admission-debug-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
@@ -15,6 +15,7 @@
     "chatgpt-plan-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "check": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "check-full": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
+    "ci-dependency-seed": ["nghttp2", "openssl", "sqlite", "yaml"],
     "cli-image-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
     "codex-credential-integration": ["translate_c"],
     "codex-h2-integration": ["nghttp2", "openssl", "sqlite", "translate_c", "vaxis", "yaml"],
