@@ -62,7 +62,7 @@ Start it with the PR number alone, then post its verdict with `python3 tests/ci/
 Fix each finding at its class, post `open_pr.py review --fixed` (it refuses unless a finding is unresolved), and merge on green; there is no second review, and the gate is per PR, not per head.
 A bare Codex "no major issues" receipt does not clear it.
 A revert or fix-forward PR for a red `main` needs the same one review while Codex is out; run it as soon as the PR is open, since the review is short.
-A `sonnet-review-state:v1` marker counts only from a maintainer ([pr_timeline.py](../../tests/ci/pr_timeline.py) reads it with Codex's).
+An `opus-review-state:v1` marker counts only from a maintainer ([pr_timeline.py](../../tests/ci/pr_timeline.py) reads it with Codex's).
 [review_before_merge.py](../../.claude/hooks/review_before_merge.py) refuses `merge_pull_request`, `enable_pr_auto_merge` and `gh pr merge` on a PR whose latest review is missing or has unresolved findings, and [merge_review.py](../../tests/ci/merge_review.py) names the next step.
 It lets a merge through, with a warning, when GitHub cannot be read.
 When Codex reviews again, the same check reads Codex's reviews; delete the interim paragraph then.
