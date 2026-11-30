@@ -26,7 +26,6 @@ field-leak DraftEditor.DraftEditor.rejected
 field-leak OverviewLines.SessionControls.caps
 field-leak OverviewLines.Settings.props
 field-leak Root.Root.bottom
-field-leak Root.Root.divider
 field-leak Root.Root.input
 field-leak Root.Root.session_focus
 field-leak ScratchBudget.ScratchBudget.reclaim_context
