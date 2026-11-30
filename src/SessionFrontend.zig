@@ -7074,8 +7074,7 @@ const ChromeFixture = struct {
 
     fn press(fixture: *ChromeFixture, key: vaxis.Key) !void {
         testEnsureQueue(fixture.self);
-        fixture.root.session = fixture.widget;
-        fixture.root.session_keys = fixture.self.keyOwner();
+        if (fixture.root.session == null) try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
         fixture.ctx.consume_event = false;
         const phase = fixture.ctx.phase;
         defer fixture.ctx.phase = phase;
@@ -7932,8 +7931,7 @@ test "App Session footer takes list visibility from Root across desktop and phon
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.root.session = fixture.widget;
-    fixture.root.session_keys = fixture.self.keyOwner();
+    try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
     for ([_]struct { width: u16, list: bool }{
         .{ .width = 140, .list = true },
         .{ .width = 46, .list = false },
@@ -12531,8 +12529,7 @@ test "App Session quote gesture preserves the caret and cancels under Escape mod
         var fixture: ChromeFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
-        fixture.root.session = fixture.widget;
-        fixture.root.session_keys = fixture.self.keyOwner();
+        try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
         const self = fixture.self;
         self.screen.feed.trim(self.screen.feed.count, 0);
         var document: viewport.Sized(128, true) = .{};
