@@ -4,6 +4,7 @@ const action_domain = @import("../domain/action.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const store_testing = @import("../testing.zig");
+const sqlite = @import("../sqlite.zig");
 const completeSessionStop = tests.completeSessionStop;
 const configureTestSession = store_testing.configureTestSession;
 const settleItemsForTesting = store_testing.settleItemsForTesting;
@@ -16,8 +17,11 @@ fn nextWork(storage: *Store) !?action_domain.CoreWork {
     return storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true });
 }
 
+// Foreign keys stay off after the delete: the rows that still name the gone Session are what a plain Store holds, and
+// a strict test Store would refuse the Host's later writes to them.
 fn deleteSessionRow(storage: *Store, session: []const u8) !void {
-    try store_testing.sqlite_only.withoutForeignKeys(storage, "DELETE FROM session WHERE session_ref=?1", .{session});
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
+    try store_testing.sqlite_only.exec(storage, "DELETE FROM session WHERE session_ref=?1", .{session});
 }
 
 fn settleChildAnswer(storage: *Store, tmp: *std.testing.TmpDir, child: []const u8) !void {
