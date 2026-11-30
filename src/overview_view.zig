@@ -28,6 +28,7 @@ const utf8_validation = @import("utf8_validation.zig");
 const content_value = @import("content_value.zig");
 const unicode = @import("terminal_unicode");
 const gwidth = @import("terminal_width");
+const Caps = @import("terminal.zig").Caps;
 
 const Allocator = std.mem.Allocator;
 pub const Kind = session_work.Kind;
@@ -3503,56 +3504,6 @@ pub fn band(state: *const State) ?Band {
 
 pub const Rgb = @import("theme.zig").Rgb;
 
-pub const Skin = enum { day, night };
-
-pub const Caps = struct {
-    unicode: bool = true,
-    devanagari: bool = false,
-
-    width: gwidth.Method = .wcwidth,
-
-    depth: Depth = .direct,
-
-    background: ?Rgb = null,
-
-    pub const Depth = enum { none, indexed, direct };
-
-    pub const Environment = struct {
-        lc_all: ?[]const u8 = null,
-        lc_ctype: ?[]const u8 = null,
-        lang: ?[]const u8 = null,
-        no_color: ?[]const u8 = null,
-        colorterm: ?[]const u8 = null,
-        /// Windows Terminal sets WT_SESSION and forwards it into WSL, where COLORTERM does not reach.
-        wt_session: ?[]const u8 = null,
-    };
-
-    pub fn of(environment: Environment) Caps {
-        const locale = for ([_]?[]const u8{ environment.lc_all, environment.lc_ctype, environment.lang }) |value| {
-            if (value) |text| if (text.len != 0) break text;
-        } else null;
-        const utf8 = if (locale) |text| for (0..text.len) |at| {
-            if (std.ascii.startsWithIgnoreCase(text[at..], "utf-8") or std.ascii.startsWithIgnoreCase(text[at..], "utf8")) break true;
-        } else false else true;
-        const colorterm: []const u8 = environment.colorterm orelse "";
-        const no_color: []const u8 = environment.no_color orelse "";
-        const windows_terminal: []const u8 = environment.wt_session orelse "";
-        const depth: Depth = if (no_color.len != 0)
-            .none
-        else if (std.mem.eql(u8, colorterm, "truecolor") or std.mem.eql(u8, colorterm, "24bit") or windows_terminal.len != 0)
-            .direct
-        else
-            .indexed;
-        return .{ .unicode = utf8, .depth = depth };
-    }
-
-    pub fn skin(self: Caps) Skin {
-        const rgb = self.background orelse return .night;
-        const luminance = 2126 * @as(u32, rgb[0]) + 7152 * @as(u32, rgb[1]) + 722 * @as(u32, rgb[2]);
-        return if (luminance >= 10000 * 128) .day else .night;
-    }
-};
-
 pub const Style = overview_style.Style;
 pub const Segment = overview_style.Segment;
 
@@ -5841,7 +5792,7 @@ fn expectLines(text: []const u8, first: usize, expected: []const []const u8) !vo
 }
 
 fn expectScreenLine(state: *State, line: usize, expected: []const u8) !void {
-    const text = try screenText(state, 80, 24, .{ .devanagari = true });
+    const text = try screenText(state, 80, 24, .{});
     defer std.testing.allocator.free(text);
     var lines = std.mem.splitScalar(u8, text, '\n');
     for (0..line) |_| _ = lines.next();
@@ -5855,27 +5806,6 @@ test "session resume opens its Session through the overview, which then keeps it
     try expectEffects(&.{.{ .list = .{ .since = null, .archive = .active } }}, try step(&state, .{ .tick = test_now_s * 1000 }));
     _ = try respond(&state, .full, testToken(1), &mixed);
     try expectSelected(&state, "c3d4e5");
-}
-
-test "caps follow the locale that sets the character set, NO_COLOR, COLORTERM and Windows Terminal" {
-    for ([_]struct { Caps.Environment, Caps }{
-        .{ .{}, .{ .depth = .indexed } },
-        .{ .{ .lang = "en_US.UTF-8" }, .{ .depth = .indexed } },
-        .{ .{ .lang = "C" }, .{ .unicode = false, .depth = .indexed } },
-        .{ .{ .lang = "C.utf8" }, .{ .depth = .indexed } },
-        .{ .{ .lc_all = "C", .lang = "en_US.UTF-8" }, .{ .unicode = false, .depth = .indexed } },
-        .{ .{ .lc_all = "", .lc_ctype = "POSIX", .lang = "en_US.UTF-8" }, .{ .unicode = false, .depth = .indexed } },
-        .{ .{ .lc_ctype = "en_GB.utf-8", .lang = "C" }, .{ .depth = .indexed } },
-        .{ .{ .lang = "C", .no_color = "1" }, .{ .unicode = false, .depth = .none } },
-        .{ .{ .no_color = "1", .colorterm = "truecolor" }, .{ .depth = .none } },
-        .{ .{ .no_color = "" }, .{ .depth = .indexed } },
-        .{ .{ .colorterm = "truecolor" }, .{} },
-        .{ .{ .colorterm = "24bit" }, .{} },
-        .{ .{ .colorterm = "yes" }, .{ .depth = .indexed } },
-        .{ .{ .wt_session = "5f8a6c2e-3b1d-4e7a-9c0f-1a2b3c4d5e6f" }, .{} },
-        .{ .{ .wt_session = "" }, .{ .depth = .indexed } },
-        .{ .{ .wt_session = "5f8a6c2e-3b1d-4e7a-9c0f-1a2b3c4d5e6f", .no_color = "1" }, .{ .depth = .none } },
-    }) |case| try std.testing.expectEqual(case[1], Caps.of(case[0]));
 }
 
 test "a first line read one byte past the kept bound shows it was cut" {
@@ -6755,18 +6685,6 @@ test "numbers group the Indian way" {
         var buffer: [32]u8 = undefined;
         try std.testing.expectEqualStrings(case[1], grouped(&buffer, case[0]));
     }
-}
-
-test "the skin follows the terminal's background, night when it gave none" {
-    try std.testing.expectEqual(Skin.night, (Caps{}).skin());
-    try std.testing.expectEqual(Skin.night, (Caps{ .background = .{ 0x12, 0x18, 0x33 } }).skin());
-    try std.testing.expectEqual(Skin.night, (Caps{ .background = .{ 0, 0, 0 } }).skin());
-    try std.testing.expectEqual(Skin.day, (Caps{ .background = .{ 0xf3, 0xee, 0xe2 } }).skin());
-    try std.testing.expectEqual(Skin.day, (Caps{ .background = .{ 0xff, 0xff, 0xff } }).skin());
-    try std.testing.expectEqual(Skin.day, (Caps{ .background = .{ 128, 128, 128 } }).skin());
-    try std.testing.expectEqual(Skin.night, (Caps{ .background = .{ 127, 127, 127 } }).skin());
-    try std.testing.expectEqual(Skin.day, (Caps{ .background = .{ 0, 200, 0 } }).skin());
-    try std.testing.expectEqual(Skin.night, (Caps{ .background = .{ 0, 0, 255 } }).skin());
 }
 
 test "the status bar says the Upgrade at work, else the newest notice, else an Upgrade that holds, else an unconfirmed send" {

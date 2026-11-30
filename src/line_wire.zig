@@ -4,6 +4,8 @@
 const std = @import("std");
 const session_id = @import("session_id.zig");
 
+/// The `Upgrade` token that opens the line; the Host and clients both name it from here.
+pub const upgrade_token = "rui-line/1";
 pub const prefix_bytes = 4;
 pub const max_frame_bytes = 16 * 1024;
 pub const max_watched = 256;

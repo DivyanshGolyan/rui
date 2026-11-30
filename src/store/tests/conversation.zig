@@ -149,7 +149,7 @@ test "INS-4 private-only model output never becomes a conversation row" {
             const root_length = try tmp.dir.realPath(std.testing.io, &root);
             var used: std.atomic.Value(u64) = .init(0);
             var retained: ?named_scratch.Owner = null;
-            var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "private-metadata", .{ .used = &used, .limit = 1024 }, false, &retained);
+            var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "private-metadata", .{ .used = &used, .limit = 1024 }, .{}, &retained);
             defer metadata.deinit();
             _ = try output_decode.recordItemForTesting(&metadata, source, 0, bytes.len, 0, .assistant_response);
             try metadata.sealForRead();

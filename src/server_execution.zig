@@ -763,6 +763,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
             .scratch_path = run.shared.lease.paths.scratch.slice(),
             .budget = budget,
             .listing_urls = listing_urls,
+            .wake = run.shared.lifecycle.childExitWake(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
                 listingFailed(&run, .catalog, err);
@@ -779,10 +780,10 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer if (reactor) |active| {
         for (listing_slot.ListingSlot.all) |kind| endListing(active, kind, workspace.listings.getPtr(kind));
     };
-    run.shared.lifecycle.connectDispatchWake(reactor, run.shared.store);
+    run.shared.lifecycle.connectDispatchWake(run.shared.store);
     defer run.shared.store.commitWake().store(null, .release);
-    run.shared.store.queue().deferring.store(std.Thread.getCurrentId(), .monotonic);
-    defer run.shared.store.queue().deferring.store(0, .monotonic);
+    const deferral = run.shared.store.queue().deferOnThisThread();
+    defer deferral.end();
     const child_wake: child_exit_wake.Wake = run.shared.lifecycle.childExitWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
@@ -2812,7 +2813,10 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         run.shared.lease.paths.scratch.slice(),
         metadata_name,
         metadata_budget,
-        run.shared.probes.fails(.response_metadata_unlink),
+        .{
+            .unlink = run.shared.probes.fails(.response_metadata_unlink),
+            .writes = run.shared.probes.fails(.response_metadata),
+        },
         &retained_metadata,
     ) catch |err| {
         if (retained_metadata) |retained| {
@@ -2842,7 +2846,6 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     defer event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
     const operation = owner.purpose;
-    metadata.fail_writes = run.shared.probes.fails(.response_metadata);
     output_decode.interpret(&workspace.interpret, codec, run.shared.io, response.file, response.length, &metadata, event_data, operation, .{
         .openai = openai_model.slice(),
         .alternate = x_openai_model.slice(),
@@ -4958,7 +4961,7 @@ test "provider metadata uses shared scratch reclamation without widening its lim
         root,
         "metadata",
         retention.sharedBudget(),
-        false,
+        .{},
         &retained_metadata,
     );
     try std.testing.expectError(
@@ -4983,7 +4986,7 @@ test "provider metadata uses shared scratch reclamation without widening its lim
         root,
         "limited-metadata",
         retention.sharedBudget().narrowed(103),
-        false,
+        .{},
         &retained_metadata,
     );
     defer limited.deinit();

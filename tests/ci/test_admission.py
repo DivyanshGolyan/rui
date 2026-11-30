@@ -26,6 +26,7 @@ UPGRADE = ROOT / '.github/workflows/previous-release-upgrade.yml'
 PROMOTE = ROOT / '.github/workflows/promote.yml'
 RELEASE = ROOT / '.github/workflows/release.yml'
 RELEASE_BUILD = ROOT / '.github/workflows/release-build.yml'
+RELEASE_PLATFORM = ROOT / '.github/workflows/release-platform.yml'
 RENDERER = ROOT / '.github/workflows/renderer-contracts.yml'
 TIER = ROOT / '.github/workflows/qualification-tier.yml'
 LINUX_PARTS = ROOT / 'tests/ci/require_linux_parts.sh'
@@ -168,9 +169,9 @@ class AdmissionTest(unittest.TestCase):
             step = body.split(f'      - name: {name}\n', 1)[1].split('\n      - ', 1)[0]
             return int(re.search(r'(?m)^        timeout-minutes: (\d+)$', step)[1])
 
-        release = RELEASE_BUILD.read_text()
-        self.assertGreaterEqual(budget(job(text, 'linux_build')), budget(job(release, 'build')))
-        self.assertGreaterEqual(budget(job(text, 'macos_build')), budget(job(release, 'build')))
+        release = job(RELEASE_PLATFORM.read_text(), 'archive')
+        self.assertGreaterEqual(budget(job(text, 'linux_build')), budget(release))
+        self.assertGreaterEqual(budget(job(text, 'macos_build')), budget(release))
         qualify = job((ROOT / '.github/workflows/qualify-macos.yml').read_text(), 'compile')
         self.assertIn("    timeout-minutes: ${{ needs.plan.outputs.platform == 'linux' && 15 || 60 }}", qualify)
         self.assertIn('    timeout-minutes: ${{ inputs.promotion && 300 || 35 }}', job(text, 'linux_suites'))
@@ -544,6 +545,8 @@ class AdmissionTest(unittest.TestCase):
             for checkout in checkouts:
                 with self.subTest(job=name):
                     expected = '${{ github.sha }}' if name in ('plan', 'policy', 'mac_runner') else '${{ needs.plan.outputs.candidate_ref }}'
+                    if name == 'memory':
+                        expected = '${{ inputs.promotion-head }}'
                     if name in ('pr_linux', 'admission'):
                         expected = "${{ needs.plan.outputs.candidate_local != '' && github.sha || needs.plan.outputs.candidate_ref }}"
                         self.assertIn('CANDIDATE_ARTIFACT: ${{ needs.plan.outputs.candidate_artifact }}', body)
@@ -555,9 +558,10 @@ class AdmissionTest(unittest.TestCase):
         self.assertNotIn('refs/pull/', text)
 
     def test_upgrade_runs_both_platforms_in_promotion_and_never_on_prs(self):
-        self.assertNotIn('uses: ./.github/workflows/previous-release-upgrade.yml', CHECK.read_text())
-        promotion = job(TIER.read_text(), 'upgrade')
+        check = CHECK.read_text()
+        promotion = job(check, 'upgrade')
         self.assertIn('uses: ./.github/workflows/previous-release-upgrade.yml', promotion)
+        self.assertIn("inputs.promotion-head != ''", promotion)
         text = UPGRADE.read_text()
         self.assertNotIn('pull_request', text)
         self.assertIn('  workflow_call:', text)
@@ -899,6 +903,8 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
         body = job(workflow, name)
         if name == 'admission':
             body = body.split('      - name: Require candidate acceptance\n', 1)[1].split('\n      - ', 1)[0]
+        elif name == 'linux':
+            body = body.split('      - name: Require every selected Linux part\n', 1)[1].split('\n      - ', 1)[0]
         for key, expression in re.findall(r'(?m)^          ([A-Z_]+): \$\{\{ (.*?) \}\}$', body):
             if expression.startswith('needs.plan.outputs.'):
                 env[key] = output[expression.removeprefix('needs.plan.outputs.')]
@@ -992,7 +998,7 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
         from docs_only import ChangeKind
         from types import SimpleNamespace
         expression = re.search(r"(?m)^    if: \$\{\{ (.*) \}\}$", job(CHECK.read_text(), 'linux_suites'))[1]
-        expression = expression.replace('&&', 'and').replace('||', 'or').replace('!cancelled()', 'not cancelled()')
+        expression = expression.replace('inputs.release-version', "''").replace('&&', 'and').replace('||', 'or').replace('!cancelled()', 'not cancelled()')
         for targets in ([], ['test-native']):
             for required in (False, True):
                 source = dict(select([], 'review', set(build_files.steps())), targets=targets,
@@ -1026,6 +1032,40 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
         restore = suites.split('- name: Use the verified producer artifact or compile locally', 1)[1].split('      - ', 1)[0]
         self.assertIn('TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}', restore)
         self.assertIn('TARGETS: ${{ toJSON(matrix.targets) }}', suites)
+
+    def test_linux_qualification_joins_the_archive_or_one_shared_fallback(self):
+        from types import SimpleNamespace
+
+        workflow = CHECK.read_text()
+        suites = job(workflow, 'linux_suites')
+        fallback = job(workflow, 'linux_fallback')
+        self.assertIn('linux_archive', job_needs(suites))
+        self.assertIn('linux_fallback', job_needs(suites))
+        self.assertEqual(job_needs(job(workflow, 'linux_early_units')), ['plan', 'linux_build_unit'])
+        self.assertNotIn('other_archives', job_needs(suites))
+
+        def condition(body, needs, version):
+            expression = re.search(r"(?m)^    if: \$\{\{ (.*) \}\}$", body)[1]
+            expression = (expression.replace('!cancelled()', 'True').replace('&&', 'and')
+                          .replace('||', 'or').replace('inputs.release-version', repr(version)))
+            return eval(expression, {'__builtins__': {}, 'needs': needs,
+                                     'contains': lambda values, value: value in values, 'fromJSON': json.loads})
+
+        plan = SimpleNamespace(outputs=SimpleNamespace(pr_job='false', compile_only='false', targets='["check-full"]'))
+        for version, result, artifact, backup, runs_backup, runs_suites in (
+            ('', 'skipped', '', 'skipped', False, True),
+            ('0.80.0', 'success', '123', 'skipped', False, True),
+            ('0.80.0', 'success', '', 'skipped', True, False),
+            ('0.80.0', 'failure', '', 'skipped', True, False),
+            ('0.80.0', 'failure', '', 'success', True, True),
+        ):
+            with self.subTest(version=version, result=result, artifact=artifact, backup=backup):
+                needs = SimpleNamespace(plan=plan, linux_build=SimpleNamespace(result='success'),
+                                        linux_build_unit=SimpleNamespace(result='success'),
+                                        linux_archive=SimpleNamespace(result=result, outputs=SimpleNamespace(artifact=artifact)),
+                                        linux_fallback=SimpleNamespace(result=backup))
+                self.assertEqual(condition(fallback, needs, version), runs_backup)
+                self.assertEqual(condition(suites, needs, version), runs_suites)
 
     def test_compile_only_plan_flows_through_the_real_linux_aggregate(self):
         workflow = CHECK.read_text()
@@ -1066,6 +1106,10 @@ def job_needs(body):
 
 def translate(expression, root, outputs, results, variables):
     expression = re.sub(rf"needs\.{root}\.outputs\.(\w+)", lambda match: repr(outputs.get(match[1], '')), expression)
+    # These entry-point simulations never plan a release. Promotion's artifact
+    # states are exercised separately against the worker's real condition.
+    expression = re.sub(r"needs\.\w+\.outputs\.\w+", "''", expression)
+    expression = expression.replace('inputs.promotion-head', "''").replace('inputs.release-version', "''")
     expression = re.sub(r"vars\.(\w+)", lambda match: repr(variables.get(match[1], '')), expression)
     expression = re.sub(r"needs\.(\w+)\.result", lambda match: repr(results[match[1]]), expression)
     expression = re.sub(r"contains\(fromJSON\('(\[[^']*\])'\), ('[^']*')\)", r'(\2 in \1)', expression)
@@ -1210,8 +1254,9 @@ class ReleaseFlowTest(unittest.TestCase):
                 self.assertNotRegex(path.read_text(), r'auto_land|auto-land\.yml|stable_hold|completed_run')
 
     def test_only_promote_publishes_main(self):
-        for workflow, expected in ((RELEASE, ['promote.yml']), (RELEASE_BUILD, ['qualification-tier.yml']),
-                                   (UPGRADE, ['qualification-tier.yml']), (RENDERER, ['qualification-tier.yml']),
+        for workflow, expected in ((RELEASE, ['promote.yml']), (RELEASE_BUILD, ['check.yml']),
+                                   (RELEASE_PLATFORM, ['check.yml']),
+                                   (UPGRADE, ['check.yml']), (RENDERER, ['check.yml']),
                                    (TIER, ['promote.yml'])):
             release = workflow.read_text().split('\npermissions:', 1)[0]
             self.assertIn('  workflow_call:', release)
@@ -1277,14 +1322,13 @@ class ReleaseFlowTest(unittest.TestCase):
                     self.assertEqual(output.read(), f'scheduled={expected}\n')
 
     def test_memory_gates_the_release_archive_and_never_skips(self):
-        text = TIER.read_text()
-        memory = job(text, 'memory')
-        self.assertNotIn('\n    if:', memory)
-        self.assertIn('needs: release_build', memory)
-        self.assertIn('ref: ${{ inputs.head }}', memory)
+        memory = job(CHECK.read_text(), 'memory')
+        self.assertEqual(job_needs(memory), ['linux_archive'])
+        self.assertIn("inputs.release-version == '' || needs.linux_archive.result == 'success'", memory)
+        self.assertIn('ref: ${{ inputs.promotion-head }}', memory)
         self.assertIn('targets: \'["host-memory"]\'', memory)
         self.assertIn('python3 -B tests/ci/release_under_test.py "$VERSION" "$SHA"', memory)
-        self.assertIn('VERSION: ${{ needs.release_build.outputs.version }}', memory)
+        self.assertIn('VERSION: ${{ inputs.release-version }}', memory)
         self.assertIn('RUI_HOST_MEMORY_NOTES: ${{ runner.temp }}/host-memory.md', memory)
         self.assertIn('python3 -B tests/ci/steps.py --output-root "$RUNNER_TEMP/memory"', memory)
         self.assertIn('\'host-memory=zig build host-memory --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"}\'', memory)
@@ -1293,7 +1337,6 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertIn('name: rui-host-memory', upload)
         self.assertIn('path: ${{ runner.temp }}/host-memory.md', upload)
         self.assertEqual(permissions_of(memory), {'contents': 'read', 'actions': 'read'})
-        self.assertIn('needs: [selected, upgrade, renderer, memory]', job(text, 'report'))
 
     def test_one_tier_owns_qualification_and_its_verdict(self):
         text = TIER.read_text()
@@ -1301,33 +1344,42 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertEqual(re.findall(r'(?m)^  ([a-z_]+):', on), ['workflow_call'])
         self.assertEqual(re.findall(r'(?m)^      ([a-z-]+):\n        description', on), ['base', 'head', 'red-label', 'version'])
         self.assertEqual(re.findall(r'(?m)^  ([a-z_]+):', text.split('\njobs:\n', 1)[1]),
-                         ['release_build', 'selected', 'upgrade', 'renderer', 'memory', 'qualified', 'report'])
+                         ['release_plan', 'selected', 'qualified', 'report'])
         self.assertNotRegex(text, r'/release\.yml|id-token|actions: write')
-        build = job(text, 'release_build')
-        self.assertIn('uses: ./.github/workflows/release-build.yml', build)
-        self.assertIn('sha: ${{ inputs.head }}', build)
         selected = job(text, 'selected')
         self.assertIn('uses: ./.github/workflows/check.yml', selected)
         self.assertIn('promotion: true', selected)
+        self.assertIn('promotion-head: ${{ inputs.head }}', selected)
         self.assertIn('base: ${{ inputs.base }}', selected)
+        check = CHECK.read_text()
+        release_plan = job(text, 'release_plan')
+        self.assertEqual(permissions_of(release_plan), {'contents': 'write'})
+        self.assertIn("github.ref == 'refs/heads/main'", release_plan)
+        self.assertEqual(job_needs(selected), ['release_plan'])
+        build = job(check, 'release_build')
+        self.assertEqual(job_needs(build), ['linux_archive', 'other_archives'])
+        self.assertIn('uses: ./.github/workflows/release-build.yml', build)
+        self.assertIn('sha: ${{ inputs.promotion-head }}', build)
         for name, workflow in (('upgrade', 'previous-release-upgrade.yml'), ('renderer', 'renderer-contracts.yml')):
-            body = job(text, name)
+            body = job(check, name)
             self.assertIn(f'uses: ./.github/workflows/{workflow}', body)
-            self.assertIn('${{ inputs.head }}', body)
+            self.assertIn('${{ inputs.promotion-head }}', body)
             self.assertIn('batch-base: ${{ inputs.base }}', body)
-            self.assertIn('needs: release_build', body)
-            self.assertIn('release-version: ${{ needs.release_build.outputs.version }}', body)
+            self.assertEqual(job_needs(body), ['linux_archive', 'other_archives'])
+            self.assertIn('release-version: ${{ inputs.release-version }}', body)
+        outcomes = job(check, 'release_checks')
+        for gate in ('linux_archive', 'other_archives', 'release_build', 'upgrade', 'renderer', 'memory'):
+            self.assertIn(gate, job_needs(outcomes))
+            self.assertIn(f'${{{{ needs.{gate}.result }}}}', outcomes)
         qualified = job(text, 'qualified')
-        self.assertIn('needs: [release_build, selected, upgrade, renderer, memory]', qualified)
+        self.assertEqual(job_needs(qualified), ['release_plan', 'selected'])
         self.assertIn('if: ${{ always() }}', qualified)
         self.assertEqual(permissions_of(qualified), {'contents': 'read', 'statuses': 'write'})
         script = step_script(qualified, 'Record the verdict on HEAD')
         self.assertIn('main_qualified.py verdict $RESULTS', script)
         self.assertIn('main_qualified.py record --sha "$HEAD_SHA" --state "$state" --run-id "$GITHUB_RUN_ID" --version "$VERSION"',
                       script)
-        for tier in ('release_build', 'selected', 'upgrade', 'renderer', 'memory'):
-            self.assertIn(f'${{{{ needs.{tier}.result }}}}', qualified)
-        self.assertIn('      - name: Require every selected qualification tier\n', qualified)
+        self.assertIn("${{ needs.selected.outputs.release-qualification || 'skipped' }}", qualified)
         self.assertIn('run: test "$STATE" = success', qualified.split('Require every selected qualification tier', 1)[1])
         report = job(text, 'report')
         self.assertIn('if: ${{ failure() }}', report)
@@ -1346,7 +1398,7 @@ class ReleaseFlowTest(unittest.TestCase):
         for what, pattern in authorities.items():
             with self.subTest(authority=what):
                 self.assertEqual([name for name, body in sorted(workflows.items()) if re.search(pattern, body)],
-                                 ['qualification-tier.yml'])
+                                 ['check.yml' if what.startswith('calls the') else 'qualification-tier.yml'])
 
     def test_promotion_publishes_only_after_every_tier_on_the_same_sha(self):
         text = PROMOTE.read_text()
@@ -1369,7 +1421,7 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertIn('sha: ${{ needs.batch.outputs.head }}', release)
         self.assertIn("version: ${{ needs.batch.outputs.reuse == 'true' && needs.batch.outputs.version"
                       " || needs.qualify.outputs.version }}", release)
-        self.assertIn('value: ${{ jobs.release_build.outputs.version }}', TIER.read_text())
+        self.assertIn('value: ${{ jobs.release_plan.outputs.version }}', TIER.read_text())
         self.assertIn('artifact-run: ${{ needs.batch.outputs.run }}', release)
         self.assertEqual(RELEASE.read_text().count('gh run download "$ARTIFACT_RUN"'), 2)
         self.assertNotIn('gh run download "$GITHUB_RUN_ID"', RELEASE.read_text())
@@ -1393,7 +1445,8 @@ class ReleaseFlowTest(unittest.TestCase):
                 ('macos_suites', job(check, 'macos_suites'), 'run_selected.py'),
                 ('upgrade', job(UPGRADE.read_text(), 'upgrade'), 'steps.py'),
                 ('contracts', job(RENDERER.read_text(), 'contracts'), 'steps.py'),
-                ('memory', job(TIER.read_text(), 'memory'), 'steps.py')]
+                ('memory', job(check, 'memory'), 'steps.py'),
+                ('linux_early_units', job(check, 'linux_early_units'), 'run_selected.py')]
         for name, body, recorder in jobs:
             with self.subTest(job=name):
                 self.assertNotIn('Bisect the promotion batch', body)
@@ -1425,9 +1478,9 @@ class ReleaseFlowTest(unittest.TestCase):
         tier = (ROOT / '.github/workflows/qualification-tier.yml').read_text()
         upgrade = UPGRADE.read_text()
         self.assertIn("upgrade-owns-startup: true", job(tier, "selected"))
-        self.assertIn("uses: ./.github/workflows/previous-release-upgrade.yml", job(tier, "upgrade"))
-        self.assertIn("upgrade", job_needs(job(tier, "qualified")))
         checks = CHECK.read_text()
+        self.assertIn("uses: ./.github/workflows/previous-release-upgrade.yml", job(checks, "upgrade"))
+        self.assertIn("upgrade", job_needs(job(checks, "release_checks")))
         for worker in ("linux_suites", "macos_suites"):
             self.assertIn("inputs.promotion && inputs.upgrade-owns-startup", job(checks, worker))
         self.assertIn("uses: ./.github/actions/darwin-tmpdir", upgrade)

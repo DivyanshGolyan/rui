@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Self = @This();
@@ -49,7 +50,7 @@ pub const Props = struct {
     selected: ?u32 = null,
     selection_background: @import("overview_style.zig").Background = .selection,
     edges: ?List.Edges = null,
-    caps: overview_view.Caps = .{},
+    caps: Caps = .{},
     tail: ?Tail = null,
     on_press: ?Press = null,
     on_pointer: ?Pointer = null,
@@ -257,8 +258,8 @@ test "GroupedList selection preserves each segment foreground" {
 
 test "GroupedList quiet rows normalize whole lines before selection and hover in every colour depth" {
     const view = overview_view;
-    for ([_]view.Caps.Depth{ .direct, .indexed, .none }) |depth| for ([_]bool{ false, true }) |wrote| for ([_]bool{ false, true }) |selected| for ([_]?i16{ null, 0, 1 }) |hover_row| for ([_]u16{ 46, 140 }) |width| {
-        const caps: view.Caps = .{ .depth = depth };
+    for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| for ([_]bool{ false, true }) |wrote| for ([_]bool{ false, true }) |selected| for ([_]?i16{ null, 0, 1 }) |hover_row| for ([_]u16{ 46, 140 }) |width| {
+        const caps: Caps = .{ .depth = depth };
         const token: view.Token = .{ .instance = @splat(0xab), .generation = 1 };
         var state: view.State = undefined;
         try state.init(std.testing.allocator, .{ .cwd = "/work/quiet", .home = "/work" });
@@ -469,7 +470,7 @@ test "GroupedList markers count Sessions not the New Session entry and stay quie
     };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_]overview_view.Caps.Depth{ .direct, .none }) |depth| for ([_]u32{ 0, 6 }) |selected| {
+    for ([_]Caps.Depth{ .direct, .none }) |depth| for ([_]u32{ 0, 6 }) |selected| {
         var list: Self = .{ .props = .{ .rows = .{ .userdata = undefined, .count = 7, .rowFn = Source.row, .countFromFn = Source.count }, .selected = selected, .caps = .{ .depth = depth } }, .aboveFn = Source.above, .belowFn = Source.below };
         const surface = try list.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 4 }, .cell_size = .{} });
         const indicator = surface.children[if (selected == 0) surface.children.len - 1 else 1];
@@ -544,7 +545,7 @@ test "GroupedList row inset is stable for selection hover and plain rows" {
     const segments: []const Segment = &.{.{ .text = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ", .style = .{} }};
     const row: Row = .{ .segments = segments, .target = .new_session };
     const rows: []const Row = &.{ row, row, row };
-    for ([_]overview_view.Caps.Depth{ .direct, .indexed, .none }) |depth| for ([_]u16{ 0, 1, 2, 3, 4, 5, 8, 9, 20, 40, 46, 140 }) |width| {
+    for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| for ([_]u16{ 0, 1, 2, 3, 4, 5, 8, 9, 20, 40, 46, 140 }) |width| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var presses: Pressed = .{};
@@ -632,7 +633,7 @@ fn anchorStationaryCase() !void {
 }
 
 fn flashStyleCase() !void {
-    for ([_]overview_view.Caps.Depth{ .direct, .indexed, .none }) |depth| for ([_]bool{ false, true }) |selected| {
+    for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| for ([_]bool{ false, true }) |selected| {
         var segments = [_]Segment{.{ .text = "task", .style = .{ .background = .hover } }};
         const rows: []const Row = &.{.{ .segments = &segments }};
         var list: Self = .{ .props = .{ .rows = .of(&rows), .selected = if (selected) 0 else null, .caps = .{ .depth = depth } } };

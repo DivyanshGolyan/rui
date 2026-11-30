@@ -1,5 +1,6 @@
 const credential_location = @import("credential_location.zig");
 const std = @import("std");
+const terminal = @import("terminal.zig");
 const provider_route = @import("provider_route.zig");
 const host_endpoint = @import("host_endpoint.zig");
 const utf8_validation = @import("utf8_validation.zig");
@@ -1869,7 +1870,7 @@ fn requireInteractiveTerminal(init: std.process.Init, purpose: []const u8) !void
         stderr.diagnostic("rui needs terminal input and output {s}; scripts and agents use rui session start or rui session send --session ID, with Message text on stdin. No Host or Session changed. [terminal_required]\n", .{purpose});
         return error.InteractiveTerminalRequired;
     }
-    if (std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb")) {
+    if (!terminal.Environment.read(init.environ_map).interactive()) {
         stderr.diagnostic("rui needs a terminal that supports cursor addressing {s}; TERM=dumb does not. Set TERM for your terminal or use explicit one-shot commands. No Host or Session changed. [terminal_required]\n", .{purpose});
         return error.InteractiveTerminalRequired;
     }
@@ -4561,8 +4562,7 @@ fn showResult(init: std.process.Init, requester: client.Requests, saved: *const 
     var read_buffer: client.ReplyBuffer = .{};
     var output_buffer: [protocol.content_window_bytes]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &output_buffer);
-    const no_colour: []const u8 = init.environ_map.get("NO_COLOR") orelse "";
-    var renderer: AnswerRenderer = .{ .out = &output.interface, .home = init.environ_map.get("HOME") orelse "", .colour = no_colour.len == 0 };
+    var renderer: AnswerRenderer = .{ .out = &output.interface, .home = init.environ_map.get("HOME") orelse "", .colour = terminal.Environment.read(init.environ_map).colour() };
     const answer = blk: {
         errdefer _ = std.c.write(1, "\x1b[0m", 4);
         const answer = requester.readResultStream(saved.store.slice(), saved.key.slice(), &renderer, &read_buffer) catch |err| return readTransportFailure(init.io, saved.store.slice(), err);

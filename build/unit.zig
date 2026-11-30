@@ -125,7 +125,6 @@ fn nativeGroup(b: *std.Build, ci: CiArtifacts, identities: []const UnitRoot.Id, 
 }
 
 pub const Units = struct {
-    tests: []*std.Build.Step.Compile,
     native_binaries: []*std.Build.Step.Compile,
     runs: Runs,
     run_renderer_allocation: *std.Build.Step.Run,
@@ -342,7 +341,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         .{ root(.logic).target, logic_only_step },
         .{ root(.parser_llvm).target, parser_fuzz_step },
     }) |entry| attach(entry[0], .all, entry[1], &runs, .runs);
-    return .{ .tests = tests, .native_binaries = native.binaries, .runs = runs, .run_renderer_allocation = run_renderer_allocation, .signal_stack_probe = signal_stack_probe, .run_os_tests = run_os_tests };
+    return .{ .native_binaries = native.binaries, .runs = runs, .run_renderer_allocation = run_renderer_allocation, .signal_stack_probe = signal_stack_probe, .run_os_tests = run_os_tests };
 }
 
 fn unitFilters(b: *std.Build) [unit_partition.roots.len][]const []const u8 {

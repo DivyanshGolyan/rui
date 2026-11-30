@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const overview_view = @import("overview_view.zig");
@@ -8,7 +9,7 @@ const Hover = @import("widgets/Hover.zig");
 pub const Header = struct {
     drawn: bool = false,
     state: *const overview_view.State,
-    caps: overview_view.Caps = .{},
+    caps: Caps = .{},
     pub fn widget(self: *Header) vxfw.Widget {
         return .{ .userdata = self, .drawFn = draw };
     }
@@ -28,7 +29,7 @@ pub const Header = struct {
 
 pub const SessionControls = struct {
     state: *const overview_view.State,
-    caps: overview_view.Caps = .{},
+    caps: Caps = .{},
     userdata: *anyopaque,
     on_click: *const fn (*anyopaque, *vxfw.EventContext, overview_view.Click) anyerror!void,
     on_pointer: ?@import("GroupedList.zig").Pointer = null,
@@ -108,7 +109,7 @@ pub const Settings = struct {
         memory: ?overview_view.Memory = null,
         available: ?@import("upgrade_status.zig").Version = null,
         run: ?@import("upgrade_status.zig").Run = null,
-        caps: overview_view.Caps = .{},
+        caps: Caps = .{},
     };
 
     props: Props = .{},
@@ -254,7 +255,7 @@ pub fn sui4BottomControls() !void {
     defer arena.deinit();
     const status = @import("upgrade_status.zig");
     const runs = [_]?status.Run{ null, .checking, .cancelling, .{ .installing = .{ .found = .{ .host = .none } } }, .{ .ended = .{ .how = .{ .failed = .download }, .outcome = .unchanged } }, .{ .ended = .{ .how = .{ .upgraded = .{ .version = .{ .schema = 76, .patch = 0 }, .restarted = true } }, .outcome = .compatible } } };
-    for (runs) |run| for ([_]?status.Version{ null, .{ .schema = 76, .patch = 0 } }) |available| for ([_]overview_view.Caps{ .{}, .{ .unicode = false }, .{ .depth = .none }, .{ .background = .{ 255, 255, 255 } }, .{ .unicode = false, .background = .{ 255, 255, 255 } } }) |caps| for ([_]bool{ false, true }) |selected| for ([_]u16{ 0, 1, 8, 9, 10, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 34, 35, 36, 37, 44, 45, 46, 140 }) |width| for ([_]u16{ 0, 1, 2, 3, 4 }) |height| {
+    for (runs) |run| for ([_]?status.Version{ null, .{ .schema = 76, .patch = 0 } }) |available| for ([_]Caps{ .{}, .{ .unicode = false }, .{ .depth = .none }, .{ .background = .{ 255, 255, 255 } }, .{ .unicode = false, .background = .{ 255, 255, 255 } } }) |caps| for ([_]bool{ false, true }) |selected| for ([_]u16{ 0, 1, 8, 9, 10, 12, 13, 14, 15, 16, 17, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30, 31, 34, 35, 36, 37, 44, 45, 46, 140 }) |width| for ([_]u16{ 0, 1, 2, 3, 4 }) |height| {
         defer _ = arena.reset(.retain_capacity);
         var clicks: Clicks = .{};
         var settings: Settings = .{ .props = .{ .selected = selected, .caps = caps, .run = run, .available = available, .memory = .{ .rui = 38 * overview_view.mib, .tools = 120 * overview_view.mib } }, .userdata = &clicks, .on_click = Clicks.take };
@@ -297,7 +298,7 @@ test "SUI-195 the settings line uses the inputs it was last given, all of them a
     var clicks: Clicks = .{};
     var settings: Settings = .{ .userdata = &clicks, .on_click = Clicks.take };
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 2 }, .cell_size = .{} };
-    const caps: overview_view.Caps = .{ .depth = .direct };
+    const caps: Caps = .{ .depth = .direct };
 
     settings.present(.{ .selected = true, .caps = caps, .memory = .{ .rui = 38 * overview_view.mib, .tools = 120 * overview_view.mib } });
     var frame = try settings.widget().draw(draw_ctx);

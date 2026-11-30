@@ -174,7 +174,7 @@ class BuildWiringTest(unittest.TestCase):
         gate = build.split("    const native_gate =", 1)[1].split("    if (!pr_ci)", 1)[0]
         self.assertTrue(gate.startswith(" if (check_part == .execution) full_check_step else &process_integrations.step;"))
         self.assertIn('unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs)', gate)
-        self.assertIn('if (unit_module.includes("check-full", check_part, .native_pair))', gate)
+        self.assertIn('if (full_execution != .units and unit_module.includes("check-full", check_part, .native_pair))', gate)
         self.assertEqual(re.findall(r"native_gate\.dependOn\(([^;]+)\);", gate), ["&units.run_renderer_allocation.step", "&units.run_os_tests.step"])
         for row in build_files.unit_roots():
             if row["name"] in ("unit-native", "unit-store") or row["source"] in ("src/h2/h2.zig", "src/store/wire/pg.zig"):
@@ -182,7 +182,9 @@ class BuildWiringTest(unittest.TestCase):
                 self.assertIn(("check-full", "execution"), row["owners"])
                 self.assertNotIn(("check-full", "callers"), row["owners"])
         self.assertNotIn("process_integrations.step.dependOn", gate)
-        self.assertIn("full_check_step.dependOn(&process_integrations.step)", build)
+        self.assertIn("if (full_execution != .units) full_check_step.dependOn(&process_integrations.step)", build)
+        self.assertIn('for (unit_module.members("check-full", .execution)) |root|', build)
+        self.assertIn('if (unit_runs.get(root)) |run| collection.markUnit(run)', build)
 
     def test_filtered_runs_keep_single_stock_aggregate(self):
         build = build_files.source()
@@ -219,8 +221,8 @@ class BuildWiringTest(unittest.TestCase):
 
     def test_ci_classifies_all_unit_compiles_and_filters_track_sources(self):
         build = build_files.source()
-        self.assertIn("unit: []const *std.Build.Step.Compile", build)
-        self.assertIn("collection.unit, compile", build)
+        self.assertIn("collection.unit_steps.contains(source)", build)
+        self.assertIn("for (source.dependencies.items) |dependency| collection.markUnit(dependency)", build)
         self.assertIn("unit_partition.owner(prefix)", build)
         self.assertIn("dependOnDirectoryContents", build)
         self.assertIn("directory.walk", build)
