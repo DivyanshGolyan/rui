@@ -134,6 +134,9 @@ test "Current facts traverse every attention row and preserve metadata with fixe
         if (i != 0) try writer.writeAll(",");
         try writer.print("{{\"action\":\"{d}\",\"permission_revision\":\"23\"}}", .{i + 31});
     }
+    try writer.writeAll("],\"background_actions\":[");
+    try writer.print("{{\"action\":\"2001\",\"tool\":\"bash\",\"presentation\":{{\"line\":{{\"before\":\"Run parser tests\",\"peer\":null,\"after\":null}},\"code\":\"background\",\"sign\":\"finished\",\"publication_position\":null}},\"attempted_at\":\"1792925400\",\"background_at\":\"1792925300\",\"values\":\"2\",\"latest_value\":{{\"ordinal\":\"2\",\"published_at\":\"1792925450\",\"text\":{s}}}}},", .{reference});
+    try writer.writeAll("{\"action\":\"2002\",\"tool\":\"fetch_page\",\"server\":\"docs\",\"presentation\":{\"line\":{\"before\":\"Run parser tests\",\"peer\":null,\"after\":null},\"code\":\"background\",\"sign\":\"finished\",\"publication_position\":null},\"attempted_at\":null,\"background_at\":\"1792925310\",\"values\":\"0\",\"latest_value\":null}");
     try writer.writeAll("],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"3\",\"scratch_used_bytes\":\"987\",\"unavailable\":[\"structured_output\"]},\"extension\":\"");
     try writer.splatByteAll('x', 20000);
     try writer.writeAll("\"}");
@@ -146,7 +149,7 @@ test "Current facts traverse every attention row and preserve metadata with fixe
     try std.testing.expectEqual(@as(u64, 1001), facts.first_indeterminate.?);
     try std.testing.expect(facts.settings.reasoning_effort == null and facts.settings.reasoning_effort_override == null);
     const Sink = struct {
-        counts: [4]usize = @splat(0),
+        counts: [5]usize = @splat(0),
         pub fn visit(self: *@This(), attention: protocol_reply.Current.Attention) !void {
             const kind = @backingInt(attention);
             const i = self.counts[kind];
@@ -181,13 +184,26 @@ test "Current facts traverse every attention row and preserve metadata with fixe
                     try std.testing.expectEqual(@as(u64, 31 + i), row.action.value);
                     try std.testing.expectEqual(@as(u64, 23), row.permission_revision.value);
                 },
+                .background => |row| {
+                    try std.testing.expectEqual(@as(u64, 2001 + i), row.action.value);
+                    if (i == 0) {
+                        try std.testing.expect(row.server.value == null);
+                        try std.testing.expectEqual(@as(u64, 2), row.values.value);
+                        try std.testing.expectEqual(@as(u64, 2), row.latest_value.?.ordinal.value);
+                        try std.testing.expectEqual(@as(u64, 13), row.latest_value.?.text.value.text.length);
+                    } else {
+                        try std.testing.expectEqualStrings("docs", row.server.value.?.slice());
+                        try std.testing.expectEqual(@as(u64, 0), row.values.value);
+                        try std.testing.expect(row.latest_value == null);
+                    }
+                },
             }
             self.counts[kind] += 1;
         }
     };
     var sink: Sink = .{};
     try facts.traverse(io, file, &sink);
-    try std.testing.expectEqual([4]usize{ 257, 257, 257, 257 }, sink.counts);
+    try std.testing.expectEqual([5]usize{ 257, 257, 257, 257, 2 }, sink.counts);
     var json = rendered.writerStreaming(io, &buffer);
     try reply.writeJson(io, file, &json.interface);
     try json.flush();
