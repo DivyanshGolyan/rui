@@ -433,7 +433,7 @@ test "continued accepted output allows model revisions and keeps public text rea
         root_buffer[0..root_length],
         "continued-metadata",
         .{ .used = &metadata_used, .limit = 1_024 },
-        false,
+        .{},
         &retained_metadata,
     );
     defer metadata.deinit();

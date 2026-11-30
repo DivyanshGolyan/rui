@@ -167,7 +167,7 @@ test "provider interpretation preserves independently reported model evidence" {
         const root_length = try tmp.dir.realPath(std.testing.io, &root);
         var used: std.atomic.Value(u64) = .init(0);
         var retained: ?named_scratch.Owner = null;
-        var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root[0..root_length], "metadata", .{ .used = &used, .limit = 4096 }, false, &retained);
+        var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root[0..root_length], "metadata", .{ .used = &used, .limit = 4096 }, .{}, &retained);
         var metadata_owned = true;
         defer if (metadata_owned) metadata.deinit();
         const bytes = try std.testing.allocator.print("{s}data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"r\",\"status\":\"completed\",\"output\":[],\"usage\":{{\"input_tokens\":7,\"output_tokens\":4}}{s}}}}}\n\n", .{ prefix, case.body });
@@ -356,9 +356,8 @@ test "provider interpretation closes failure variants without granting settlemen
         try source.writeStreamingAll(std.testing.io, case.bytes);
         var used: std.atomic.Value(u64) = .init(0);
         var retained: ?named_scratch.Owner = null;
-        var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root[0..root_length], "metadata", .{ .used = &used, .limit = case.limit }, false, &retained);
+        var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root[0..root_length], "metadata", .{ .used = &used, .limit = case.limit }, .{ .writes = case.fault }, &retained);
         defer metadata.deinit();
-        metadata.fail_writes = case.fault;
         var data_used: std.atomic.Value(u64) = .init(0);
         var event_data: output_decode.EventData = undefined;
         try event_data.init(std.testing.io, root[0..root_length], "event-data", .{ .used = &data_used, .limit = case.bytes.len }, false, &retained);
@@ -381,7 +380,7 @@ fn expectStreamFailure(bytes: []const u8, kind: execution.FailureKind, code: []c
     const root_length = try tmp.dir.realPath(std.testing.io, &root);
     var used: std.atomic.Value(u64) = .init(0);
     var retained: ?named_scratch.Owner = null;
-    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root[0..root_length], "metadata", .{ .used = &used, .limit = 4096 }, false, &retained);
+    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root[0..root_length], "metadata", .{ .used = &used, .limit = 4096 }, .{}, &retained);
     defer metadata.deinit();
     var event_data: output_decode.EventData = undefined;
     try event_data.init(std.testing.io, root[0..root_length], "event-data", .{ .used = &used, .limit = 4096 }, false, &retained);
@@ -2187,7 +2186,7 @@ fn settleComposedForTesting(
         setup.root,
         file_prefix,
         .{ .used = &metadata_used, .limit = 1 << 20 },
-        false,
+        .{},
         &retained_metadata,
     );
     defer metadata.deinit();
@@ -3478,7 +3477,7 @@ fn settleItemsForTesting(setup: *PreparationTestSetup, binding: store.AttemptBin
     try source.sync(std.testing.io);
     var metadata_used: std.atomic.Value(u64) = .init(0);
     var retained_metadata: ?named_scratch.Owner = null;
-    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, setup.root, file_prefix, .{ .used = &metadata_used, .limit = 1 << 20 }, false, &retained_metadata);
+    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, setup.root, file_prefix, .{ .used = &metadata_used, .limit = 1 << 20 }, .{}, &retained_metadata);
     defer metadata.deinit();
     var calls: u64 = 0;
     for (ranges[0..items.len], 0..) |range, ordinal| {
@@ -3696,7 +3695,7 @@ test "compaction preparation appends request only trigger and replays asymmetric
     try source.sync(std.testing.io);
     var metadata_used: std.atomic.Value(u64) = .init(0);
     var retained_metadata: ?named_scratch.Owner = null;
-    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, setup.root, "compact-prep-metadata", .{ .used = &metadata_used, .limit = 4096 }, false, &retained_metadata);
+    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, setup.root, "compact-prep-metadata", .{ .used = &metadata_used, .limit = 4096 }, .{}, &retained_metadata);
     defer metadata.deinit();
     var event_data: output_decode.EventData = undefined;
     try event_data.init(std.testing.io, setup.root, "compact-event-data", .{ .used = &metadata_used, .limit = 4096 }, false, &retained_metadata);
@@ -5529,7 +5528,7 @@ test "historical accepted assistant output completeness and provenance fence rea
         const length = try tmp.dir.realPath(std.testing.io, &root);
         var used: std.atomic.Value(u64) = .init(0);
         var retained: ?named_scratch.Owner = null;
-        var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..length], "output-metadata", .{ .used = &used, .limit = 4096 }, false, &retained);
+        var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..length], "output-metadata", .{ .used = &used, .limit = 4096 }, .{}, &retained);
         defer metadata.deinit();
         var event_data: output_decode.EventData = undefined;
         try event_data.init(std.testing.io, root[0..length], "output-event-data", .{ .used = &used, .limit = 4096 }, false, &retained);

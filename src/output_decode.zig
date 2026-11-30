@@ -1218,7 +1218,7 @@ fn validateTestingWire(tmp: *std.testing.TmpDir, codec: protocol.Codec, bytes: [
         root[0..root_length],
         "provider-test-metadata",
         .{ .used = &used, .limit = metadata_limit },
-        false,
+        .{},
         &retained,
     );
     errdefer metadata.deinit();
@@ -1548,7 +1548,7 @@ test "SSE decoded data shares scratch charges and retains failed unlink ownershi
         var retained: ?named_scratch.Owner = null;
         const descriptors = @import("os/descriptor_limit.zig");
         const baseline = (try descriptors.observe(std.testing.io)).open_descriptors;
-        var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root, "metadata", budget, false, &retained);
+        var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root, "metadata", budget, .{}, &retained);
         var data: EventData = undefined;
         try data.init(std.testing.io, root, "response-9-1.tmp", budget, false, &retained);
         try std.testing.expectEqual(baseline + 2, (try descriptors.observe(std.testing.io)).open_descriptors);
@@ -1596,7 +1596,7 @@ test "an event's data is charged whole before its metadata from a shared budget"
     var used: std.atomic.Value(u64) = .init(0);
     const budget = ScratchBudget{ .used = &used, .limit = done.len + output_format.output_metadata_record_bytes };
     var retained: ?named_scratch.Owner = null;
-    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root, "metadata", budget, false, &retained);
+    var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, root, "metadata", budget, .{}, &retained);
     defer metadata.deinit();
     var data: EventData = undefined;
     try data.init(std.testing.io, root, "data", budget, false, &retained);
@@ -2234,7 +2234,7 @@ test "provider reasoning strings preserve raw items" {
         var used: std.atomic.Value(u64) = .init(0);
         var retained: ?named_scratch.Owner = null;
         const budget = ScratchBudget{ .used = &used, .limit = sse.len + 64 * 1024 };
-        var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, path, "metadata", budget, false, &retained);
+        var metadata = try output_format.OutputMetadataWriter.init(std.testing.io, path, "metadata", budget, .{}, &retained);
         defer metadata.deinit();
         var data: EventData = undefined;
         try data.init(std.testing.io, path, "data", budget, false, &retained);

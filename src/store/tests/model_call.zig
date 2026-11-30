@@ -43,7 +43,7 @@ test "model_call derives frozen model and usage from the resolved Operation" {
             const root_length = try tmp.dir.realPath(std.testing.io, &root);
             var used: std.atomic.Value(u64) = .init(0);
             var retained: ?named_scratch.Owner = null;
-            var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "model-call-metadata", .{ .used = &used, .limit = 1 << 20 }, false, &retained);
+            var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "model-call-metadata", .{ .used = &used, .limit = 1 << 20 }, .{}, &retained);
             defer metadata.deinit();
             var event_data: output_decode.EventData = undefined;
             try event_data.init(std.testing.io, root[0..root_length], "model-call-event-data", .{ .used = &used, .limit = 1 << 20 }, false, &retained);
