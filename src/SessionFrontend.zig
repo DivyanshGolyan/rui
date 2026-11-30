@@ -3401,13 +3401,12 @@ fn seedFeed(screen: *Screen, bytes: []const u8) !void {
 
 fn joinReader(self: *Self) ReadEnd {
     if (self.reader.thread == null) return .absent;
-    const result = self.reader.join();
+    const joined = self.reader.joinRead();
     const progress: ReadEnd.Progress = .{ .phase = self.reading.phase, .rendering = self.job.result.rendering };
-    const end: ReadEnd = if (result) |_| .complete else |err| if (err == error.Cancelled) .{ .cancelled = progress } else .{ .failed = .{ .err = err, .progress = progress } };
-    if (self.reader.read_failure) |failure| {
+    const end: ReadEnd = if (joined.outcome) |_| .complete else |err| if (err == error.Cancelled) .{ .cancelled = progress } else .{ .failed = .{ .err = err, .progress = progress } };
+    if (joined.read_failure) |failure| {
         std.debug.assert(self.reading.pending_diagnostic == null);
         self.reading.pending_diagnostic = .{ .failure = failure, .phase = self.reading.phase, .recoverable = end.preparationFailure() };
-        self.reader.read_failure = null;
     }
     return end;
 }
@@ -8868,13 +8867,14 @@ const RetryFenceWorker = struct {
     var release: std.atomic.Value(bool) = .init(false);
 
     fn ready(task: *Task) bool {
-        return release.load(.acquire) or task.cancellation.stopped.load(.acquire);
+        task.requests().check() catch return true;
+        return release.load(.acquire);
     }
     fn run(raw: *anyopaque, task: *Task) !void {
         const job: *Job = @ptrCast(@alignCast(raw));
         entered.store(true, .release);
         try test_poll.waitUntil(task.io, test_poll.after(task.io, .fromSeconds(10)), task, ready);
-        if (task.cancellation.stopped.load(.acquire)) return error.Cancelled;
+        try task.requests().check();
         job.result.retry = .{ .message = .{ .ending = job.retry.?, .position = 2, .length = text.len } };
     }
     fn start(self: *Self) !void {
@@ -9829,8 +9829,12 @@ test "failed reply retry click revalidates the frontend predicate before schedul
 }
 
 const RetrySettlementWorker = struct {
+    fn stopped(task: *Task) bool {
+        task.requests().check() catch return true;
+        return false;
+    }
     fn cancelled(_: *anyopaque, task: *Task) !void {
-        try test_poll.waitUntil(task.io, test_poll.after(task.io, .fromSeconds(10)), &task.cancellation.stopped, test_poll.isSet);
+        try test_poll.waitUntil(task.io, test_poll.after(task.io, .fromSeconds(10)), task, stopped);
         return error.Cancelled;
     }
     fn transport(_: *anyopaque, _: *Task) !void {
