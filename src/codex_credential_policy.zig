@@ -143,6 +143,27 @@ pub fn requireReady(record: *const Record) !void {
     }
 }
 
+/// What happened to a credential record; `apply` is the one place its state changes.
+pub const Event = enum { signed_out, refresh_claimed, refresh_rolled_back, replacement_ready };
+
+/// The one decision table for `Record.state`.
+fn next(state: State, event: Event) error{ RefreshRequiresLogin, SignedOut }!State {
+    return switch (event) {
+        .signed_out => .signed_out,
+        .refresh_claimed => switch (state) {
+            .ready => .refresh_pending,
+            .refresh_pending => error.RefreshRequiresLogin,
+            .signed_out => error.SignedOut,
+        },
+        .refresh_rolled_back => if (state == .refresh_pending) .ready else state,
+        .replacement_ready => .ready,
+    };
+}
+
+pub fn apply(record: *Record, event: Event) !void {
+    record.state = try next(record.state, event);
+}
+
 pub fn signOut(record: *Record) !void {
     const generation = std.math.add(u64, record.generation, 1) catch return error.GenerationExhausted;
     record.id_token.wipe();
@@ -150,7 +171,7 @@ pub fn signOut(record: *Record) !void {
     record.refresh_token.wipe();
     record.fedramp = false;
     record.expires_at = 0;
-    record.state = .signed_out;
+    try apply(record, .signed_out);
     record.generation = generation;
 }
 
@@ -209,8 +230,7 @@ pub const Claim = enum { claimed, superseded };
 
 pub fn claimRefresh(record: *Record, expected_generation: u64) !Claim {
     if (record.generation != expected_generation) return .superseded;
-    try requireReady(record);
-    record.state = .refresh_pending;
+    try apply(record, .refresh_claimed);
     return .claimed;
 }
 
@@ -776,20 +796,36 @@ test "local status reports renewal only at expiry, without the launch margin" {
     try std.testing.expectError(error.AccountMismatch, localStatus(&record, 0, &claims));
 }
 
-test "a refresh claim marks the current generation pending once" {
-    var record: Record = undefined;
-    try fixtureRecord(&record);
-    try std.testing.expectEqual(Claim.superseded, try claimRefresh(&record, 4));
-    try std.testing.expectEqual(Claim.superseded, try claimRefresh(&record, 6));
-    try std.testing.expectEqual(State.ready, record.state);
-    try std.testing.expectEqual(Claim.claimed, try claimRefresh(&record, 5));
-    try std.testing.expectEqual(State.refresh_pending, record.state);
-    try std.testing.expectEqual(@as(u64, 5), record.generation);
-    try std.testing.expectError(error.RefreshRequiresLogin, claimRefresh(&record, 5));
-    try std.testing.expectEqual(Claim.superseded, try claimRefresh(&record, 4));
-    try std.testing.expectEqual(Claim.superseded, try claimRefresh(&record, 6));
-    try std.testing.expectEqual(State.refresh_pending, record.state);
-    try std.testing.expectEqual(@as(u64, 5), record.generation);
+test "EXR-108 a credential record moves through every state x event as its rules say" {
+    for ([_]State{ .ready, .refresh_pending, .signed_out }) |state| {
+        var record: Record = undefined;
+        try fixtureRecord(&record);
+        record.state = state;
+        const claim: anyerror!Claim = switch (state) {
+            .ready => .claimed,
+            .refresh_pending => error.RefreshRequiresLogin,
+            .signed_out => error.SignedOut,
+        };
+        if (claim) |_| try requireReady(&record) else |expected| try std.testing.expectError(expected, requireReady(&record));
+
+        try std.testing.expectEqual(Claim.superseded, try claimRefresh(&record, 4));
+        try std.testing.expectEqual(Claim.superseded, try claimRefresh(&record, 6));
+        try std.testing.expectEqual(state, record.state);
+        try std.testing.expectEqual(@as(u64, 5), record.generation);
+
+        if (claim) |expected| try std.testing.expectEqual(expected, try claimRefresh(&record, 5)) else |expected| try std.testing.expectError(expected, claimRefresh(&record, 5));
+        const after_claim: State = switch (state) {
+            .ready => .refresh_pending,
+            .refresh_pending, .signed_out => state,
+        };
+        try std.testing.expectEqual(after_claim, record.state);
+        try std.testing.expectEqual(@as(u64, 5), record.generation);
+
+        try signOut(&record);
+        try std.testing.expectEqual(State.signed_out, record.state);
+        try std.testing.expectEqual(@as(u64, 6), record.generation);
+        try std.testing.expectError(error.SignedOut, requireReady(&record));
+    }
 }
 
 test "replacement admission advances generations and preserves refresh routing" {

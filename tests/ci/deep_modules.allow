@@ -195,7 +195,6 @@ scattered-transition app_input.State.layer
 scattered-transition call_classification.BashParser.phase
 scattered-transition clipboard_paste.Transaction.Read.outcome
 scattered-transition clipboard_paste.Transaction.phase
-scattered-transition codex_credential_policy.Record.state
 scattered-transition command_input.ToolsField.state
 scattered-transition h2/Connection.Connection.state
 scattered-transition h2/job.Job.state
