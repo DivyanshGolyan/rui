@@ -93,7 +93,7 @@ test "InputArea keeps facts below the composer when a notice replaces the status
     std.debug.assert(editor.set(draft, draft.len) == null);
     const small = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} });
     try std.testing.expectEqual(@as(u16, 5), small.size.height);
-    try std.testing.expectEqualStrings("s", small.children[0].surface.readCell(3, 1).char.grapheme);
+    try std.testing.expectEqualStrings("s", small.children[0].surface.readCell(4, 1).char.grapheme);
     try std.testing.expectEqualStrings("n", small.children[1].surface.readCell(0, 0).char.grapheme);
     try std.testing.expectEqualStrings("N", small.children[2].surface.readCell(0, 0).char.grapheme);
 }
@@ -220,7 +220,7 @@ test "InputArea approval has one document title above a choice between composer 
         try std.testing.expectEqual(null, card.choice_row);
         const composed = drafting.children[0].surface.children[1];
         try std.testing.expect(composed.surface.widget.eql(input.composer.widget()));
-        try std.testing.expectEqual(@as(u16, 7), composed.surface.cursor.?.col);
+        try std.testing.expectEqual(@as(u16, 8), composed.surface.cursor.?.col);
         try std.testing.expect(composed.origin.row > 0);
         try std.testing.expectEqualStrings("kept draft", editor.text());
         _ = consent.route(.escape);
@@ -243,7 +243,7 @@ test "InputArea has no empty status row below the footer" {
         const idle = try input.widget().draw(ctx);
         try std.testing.expectEqual(@as(u16, 4), idle.size.height);
         try std.testing.expectEqual(@as(usize, 2), idle.children.len);
-        try std.testing.expectEqualStrings("─", idle.children[0].surface.readCell(0, 2).char.grapheme);
+        try std.testing.expectEqualStrings("▔", idle.children[0].surface.readCell(1, 2).char.grapheme);
         try std.testing.expectEqual(@as(i17, 3), idle.children[1].origin.row);
 
         notice.text = "Copied 12 lines";

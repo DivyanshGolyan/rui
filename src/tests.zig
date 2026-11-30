@@ -35,6 +35,7 @@ test {
     _ = @import("widgets/cell_line.zig");
     _ = @import("widgets/List.zig");
     _ = @import("widgets/Feed.zig");
+    _ = @import("widgets/Dim.zig");
     _ = @import("feed_window.zig");
     _ = @import("feed_reads.zig");
     _ = @import("AppScreen.zig");

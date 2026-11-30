@@ -8,6 +8,8 @@ const Self = @This();
 const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
 const commands = @import("slash_commands.zig");
+const Rule = @import("widgets/Rule.zig");
+const session_line = @import("session_line.zig");
 
 editor: *Editor,
 method: vaxis.gwidth.Method = .unicode,
@@ -20,6 +22,9 @@ placeholder: []const u8 = "",
 image_attached: bool = false,
 ascii: bool = false,
 caret: bool = true,
+/// The chat name on the top edge (empty when it is not shown); the legend style draws it on the ground.
+title: []const u8 = "",
+legend: vaxis.Style = .{},
 panel: ?vxfw.Widget = null,
 max_rows: u16 = std.math.maxInt(u16),
 
@@ -31,6 +36,7 @@ pub const Props = struct {
     placeholder: []const u8 = "",
     editor: *Editor,
     known_word: ?commands.Span = null,
+    title: []const u8 = "",
 };
 
 /// Takes this frame's presentation; the composer draws from it until the next call.
@@ -41,10 +47,12 @@ pub fn present(self: *Self, props: Props) void {
     self.caret = props.caret;
     self.placeholder = props.placeholder;
     self.known_word = props.known_word;
-    self.style = widget_style.of(caps, .{});
-    self.quiet = widget_style.of(caps, .{ .colour = .quiet });
+    self.title = props.title;
+    self.style = widget_style.of(caps, .{ .background = .raised });
+    self.quiet = widget_style.of(caps, .{ .colour = .quiet, .background = .raised });
+    self.legend = widget_style.of(caps, .{ .colour = .quiet });
     self.caps = caps;
-    self.command_style = widget_style.of(caps, .{ .colour = .ink });
+    self.command_style = widget_style.of(caps, .{ .colour = .ink, .background = .raised });
     self.method = caps.width;
     self.ascii = !caps.unicode;
 }
@@ -67,17 +75,25 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const width = ctx.max.width.?;
     const height = ctx.max.height.?;
     if (width == 0 or height == 0) return vxfw.Surface.init(ctx.cell_arena, self.widget(), .{});
-    const rule: u16 = if (height >= layout.min_rule_height) 1 else 0;
-    const prefix: u16 = if (width >= 4) 3 else 0;
+    // The box is closed by edge rows and columns when it is tall and wide enough; `side` is the column inset and `rule` the row inset.
+    const edged = height >= layout.min_rule_height and width >= 4;
+    const side: u16 = @intFromBool(edged);
+    const rule: u16 = side;
+    const inner: u16 = width - 2 * side;
+    const prefix: u16 = if (inner >= 4) 3 else 0;
     const image_rows: u16 = @intFromBool(self.image_attached and height > 2 * rule + 1);
-    const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = width - prefix, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
+    const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = inner - prefix, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
     const text = text_drawn.surface;
     const shown = text_drawn.shown;
-    const panel = if (self.panel) |child| try child.draw(ctx.withConstraints(.{}, .{ .width = width, .height = height - text.size.height - 2 * rule - image_rows })) else null;
+    const panel = if (self.panel) |child| try child.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = height - text.size.height - 2 * rule - image_rows })) else null;
     const panel_rows: u16 = if (panel) |drawn_panel| drawn_panel.size.height else 0;
     const text_row = rule + panel_rows + image_rows;
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = text.size.height + 2 * rule + panel_rows + image_rows });
-    @memset(surface.buffer, .{ .style = self.style });
+    const last = surface.size.height - 1;
+    @memset(surface.buffer, .{ .style = widget_style.of(self.caps, .{}) });
+    for (rule..surface.size.height - rule) |row| for (side..width - side) |col| {
+        surface.writeCell(@intCast(col), @intCast(row), .{ .style = self.style });
+    };
     const command = if (self.known_word) |span| self.editor.text()[span.start..][0..span.len] else null;
     for (0..text.size.height) |row| for (0..text.size.width) |col| {
         var cell = text.readCell(col, row);
@@ -87,8 +103,18 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const at = @intFromPtr(glyph.ptr);
             if (glyph.len != 0 and at >= start and at - start < word.len and glyph.len <= word.len - (at - start)) cell.style = self.command_style;
         }
-        surface.writeCell(@intCast(col + prefix), @intCast(row + text_row), cell);
+        surface.writeCell(@intCast(col + side + prefix), @intCast(row + text_row), cell);
     };
+    if (edged) {
+        for (1..width - 1) |col| {
+            surface.writeCell(@intCast(col), 0, widget_style.edge(self.caps, .top, self.caret));
+            surface.writeCell(@intCast(col), last, widget_style.edge(self.caps, .bottom, self.caret));
+        }
+        for (rule..last) |row| {
+            surface.writeCell(0, @intCast(row), widget_style.edge(self.caps, .left, self.caret));
+            surface.writeCell(width - 1, @intCast(row), widget_style.edge(self.caps, .right, self.caret));
+        }
+    }
     var screen: vaxis.Screen = .{
         .width = surface.size.width,
         .height = surface.size.height,
@@ -104,28 +130,44 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .height = screen.height,
         .screen = &screen,
     };
-    if (rule != 0) for (0..width) |column| {
-        const cell = widget_style.line(self.caps, .horizontal);
-        surface.writeCell(@intCast(column), 0, cell);
-        surface.writeCell(@intCast(column), surface.size.height - 1, cell);
-    };
+    // The top edge carries the hidden-lines label, centred, and the chat name right-aligned after it; both are on the ground.
     const label_storage = try ctx.arena.create([64]u8);
     const label = layout.label(label_storage, shown.hidden_above, shown.hidden_below, if (self.ascii) .{ .up = "^", .down = "v", .dot = "-" } else .{ .up = "↑", .down = "↓", .dot = "·" });
-    if (rule != 0) if (layout.labelColumn(vaxis.gwidth.gwidth(label, self.method), width)) |column| {
-        _ = window.child(.{ .x_off = @intCast(column), .height = 1 }).printSegment(.{ .text = label, .style = self.quiet }, .{ .wrap = .none });
-    };
+    const label_cells = vaxis.gwidth.gwidth(label, self.method);
+    const label_column: ?usize = if (edged) layout.labelColumn(label_cells, inner) else null;
+    if (label_column) |column| {
+        _ = window.child(.{ .x_off = @intCast(side + column), .height = 1 }).printSegment(.{ .text = label, .style = self.legend }, .{ .wrap = .none });
+    }
+    if (edged and self.title.len != 0) {
+        const first_free: usize = if (label_column) |column| side + column + label_cells + 1 else side;
+        const right_end: usize = width - 1;
+        const room = right_end -| first_free;
+        if (room >= 4) {
+            const title_text = try titleText(ctx.arena, self.title, room, self.method);
+            const title_cells = vaxis.gwidth.gwidth(title_text, self.method);
+            _ = window.child(.{ .x_off = @intCast(right_end - title_cells), .height = 1 }).printSegment(.{ .text = title_text, .style = self.legend }, .{ .wrap = .none });
+        }
+    }
     for (0..shown.visible) |index| {
         const row: u16 = @intCast(index + text_row);
-        if (prefix != 0) _ = window.child(.{ .y_off = row, .height = 1, .width = prefix }).printSegment(.{
+        if (prefix != 0) _ = window.child(.{ .x_off = side, .y_off = row, .height = 1, .width = prefix }).printSegment(.{
             .text = if (shown.first + index != 0) "   " else if (self.ascii) " > " else " › ",
             .style = if (self.caret) self.style else self.quiet,
         }, .{ .wrap = .none });
     }
-    if (image_rows != 0) _ = window.child(.{ .x_off = prefix, .y_off = text_row - 1, .height = 1 }).printSegment(.{ .text = @import("part_text.zig").first_image, .style = self.quiet }, .{ .wrap = .none });
-    if (!self.image_attached and self.editor.text().len == 0) _ = window.child(.{ .x_off = prefix, .y_off = text_row, .height = 1 }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
-    if (self.caret) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + prefix, .shape = .block_blink };
-    if (panel) |drawn| surface.children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = rule, .col = 0 }, .surface = drawn }});
+    if (image_rows != 0) _ = window.child(.{ .x_off = side + prefix, .y_off = text_row - 1, .height = 1 }).printSegment(.{ .text = @import("part_text.zig").first_image, .style = self.quiet }, .{ .wrap = .none });
+    if (!self.image_attached and self.editor.text().len == 0) _ = window.child(.{ .x_off = side + prefix, .y_off = text_row, .height = 1 }).printSegment(.{ .text = self.placeholder, .style = self.quiet }, .{ .wrap = .none });
+    if (self.caret) surface.cursor = .{ .row = text.cursor.?.row + text_row, .col = text.cursor.?.col + side + prefix, .shape = .block_blink };
+    if (panel) |drawn| surface.children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = rule, .col = side }, .surface = drawn }});
     return surface;
+}
+
+/// The chat name padded by a space each side; cut with an ellipsis when it cannot fit in `room` cells.
+fn titleText(arena: std.mem.Allocator, title: []const u8, room: usize, method: vaxis.gwidth.Method) std.mem.Allocator.Error![]const u8 {
+    const padded = try std.fmt.allocPrint(arena, " {s} ", .{title});
+    if (session_line.cells(padded, method) <= room) return padded;
+    const cut = session_line.fit(padded, room - session_line.cells(session_line.ellipsis, method), method);
+    return std.fmt.allocPrint(arena, "{s}{s}", .{ padded[0..cut.len], session_line.ellipsis });
 }
 
 fn caretViewport() !void {
@@ -137,17 +179,19 @@ fn caretViewport() !void {
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 5 }, .cell_size = .{} };
     const tail = try composer.widget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 5), tail.size.height);
-    try std.testing.expectEqualStrings("f", tail.readCell(3, 1).char.grapheme);
-    try std.testing.expectEqualStrings("s", tail.readCell(3, 3).char.grapheme);
+    try std.testing.expectEqualStrings("f", tail.readCell(4, 1).char.grapheme);
+    try std.testing.expectEqualStrings("s", tail.readCell(4, 3).char.grapheme);
     try std.testing.expectEqual(@as(u16, 3), tail.cursor.?.row);
-    try std.testing.expectEqual(@as(u16, 6), tail.cursor.?.col);
-    try std.testing.expectEqualStrings("─", tail.readCell(0, 0).char.grapheme);
-    try std.testing.expectEqualStrings("─", tail.readCell(0, 4).char.grapheme);
+    try std.testing.expectEqual(@as(u16, 7), tail.cursor.?.col);
+    try std.testing.expectEqualStrings(" ", tail.readCell(0, 0).char.grapheme);
+    try std.testing.expectEqualStrings("▁", tail.readCell(1, 0).char.grapheme);
+    try std.testing.expectEqualStrings(" ", tail.readCell(0, 4).char.grapheme);
+    try std.testing.expectEqualStrings("▔", tail.readCell(1, 4).char.grapheme);
     editor.setCursor(0);
     const head = try composer.widget().draw(ctx.withConstraints(.{}, .{ .width = 8, .height = 5 }));
-    try std.testing.expectEqualStrings("›", head.readCell(1, 1).char.grapheme);
-    try std.testing.expectEqualStrings(" ", head.readCell(0, 1).char.grapheme);
-    try std.testing.expectEqualStrings("o", head.readCell(3, 1).char.grapheme);
+    try std.testing.expectEqualStrings("›", head.readCell(2, 1).char.grapheme);
+    try std.testing.expectEqualStrings("▕", head.readCell(0, 1).char.grapheme);
+    try std.testing.expectEqualStrings("o", head.readCell(4, 1).char.grapheme);
     try std.testing.expectEqual(@as(u16, 1), head.cursor.?.row);
     try std.testing.expectEqualStrings("one\ntwo\nthree\nfour\nfive\nsix", &bytes);
 }
@@ -170,15 +214,16 @@ fn caretWidthMethods() !void {
         errdefer std.debug.print("method={t} frame={t}\n", .{ method, other });
         const wide = try composer.widget().draw(ctx);
         try std.testing.expectEqual(@as(u16, 3), wide.size.height);
-        try std.testing.expectEqual(emoji, wide.readCell(4, 1).char.width);
-        try std.testing.expectEqualStrings("b", wide.readCell(4 + emoji, 1).char.grapheme);
+        try std.testing.expectEqual(emoji, wide.readCell(5, 1).char.width);
+        try std.testing.expectEqualStrings("b", wide.readCell(5 + emoji, 1).char.grapheme);
         try std.testing.expectEqual(@as(u16, 1), wide.cursor.?.row);
-        try std.testing.expectEqual(4 + emoji + 1, wide.cursor.?.col);
-        const narrow = try composer.widget().draw(ctx.withConstraints(.{}, .{ .width = 4 + emoji, .height = 6 }));
+        try std.testing.expectEqual(5 + emoji + 1, wide.cursor.?.col);
+        // The box adds two columns, so the same four-column text prefix and emoji-wide text wrap as before.
+        const narrow = try composer.widget().draw(ctx.withConstraints(.{}, .{ .width = 6 + emoji, .height = 6 }));
         try std.testing.expectEqual(@as(u16, 4), narrow.size.height);
-        try std.testing.expectEqualStrings("b", narrow.readCell(3, 2).char.grapheme);
+        try std.testing.expectEqualStrings("b", narrow.readCell(4, 2).char.grapheme);
         try std.testing.expectEqual(@as(u16, 2), narrow.cursor.?.row);
-        try std.testing.expectEqual(@as(u16, 4), narrow.cursor.?.col);
+        try std.testing.expectEqual(@as(u16, 5), narrow.cursor.?.col);
     };
 }
 
@@ -197,11 +242,11 @@ test "Composer draws between paste fragments that join the original suffix" {
         _ = editor.appEvent(keys, .paste_start, true);
         _ = editor.appEvent(keys, .{ .key_press = .{ .codepoint = 0, .text = case.first } }, true);
         const joined = try composer.widget().draw(ctx);
-        try std.testing.expectEqual(@as(u16, 6), joined.cursor.?.col);
+        try std.testing.expectEqual(@as(u16, 7), joined.cursor.?.col);
         _ = editor.appEvent(keys, .{ .key_press = .{ .codepoint = 0, .text = case.second } }, true);
         const continued = try composer.widget().draw(ctx);
         try std.testing.expectEqualStrings(case.expected, editor.text());
-        try std.testing.expectEqual(@as(u16, 6), continued.cursor.?.col);
+        try std.testing.expectEqual(@as(u16, 7), continued.cursor.?.col);
         _ = editor.appEvent(keys, .paste_end, false);
         const ended = try composer.widget().draw(ctx);
         try std.testing.expectEqualDeep(continued.cursor, ended.cursor);
@@ -217,11 +262,12 @@ fn emptyDraftPlaceholder() !void {
     defer arena.deinit();
     const surface = try composer.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 10 }, .cell_size = .{} });
     try std.testing.expectEqual(@as(u16, 3), surface.size.height);
-    try std.testing.expectEqualStrings("W", surface.readCell(3, 1).char.grapheme);
-    try std.testing.expect(surface.readCell(3, 1).style.dim);
-    try std.testing.expectEqual(@as(u16, 3), surface.cursor.?.col);
+    try std.testing.expectEqualStrings("W", surface.readCell(4, 1).char.grapheme);
+    try std.testing.expect(surface.readCell(4, 1).style.dim);
+    try std.testing.expectEqual(@as(u16, 4), surface.cursor.?.col);
     try std.testing.expectEqual(@as(usize, 0), editor.text().len);
-    for (0..surface.size.width) |col| try std.testing.expectEqual(vaxis.Color{ .index = 19 }, surface.readCell(col, 1).style.bg);
+    // The fill runs between the edge columns; the edges keep the ground.
+    for (1..surface.size.width - 1) |col| try std.testing.expectEqual(vaxis.Color{ .index = 19 }, surface.readCell(col, 1).style.bg);
 }
 
 fn caretClipping() !void {
@@ -262,9 +308,9 @@ fn emptyChatPrompt() !void {
     for ([_]u16{ 140, 46 }) |width| {
         const shown = try composer.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 3 }, .cell_size = .{} });
         try std.testing.expectEqual(@as(u16, 3), shown.size.height);
-        try std.testing.expectEqualStrings("›", shown.readCell(1, 1).char.grapheme);
-        for (3..width) |col| try std.testing.expectEqualStrings(" ", shown.readCell(col, 1).char.grapheme);
-        try std.testing.expectEqual(@as(u16, 3), shown.cursor.?.col);
+        try std.testing.expectEqualStrings("›", shown.readCell(2, 1).char.grapheme);
+        for (4..width - 1) |col| try std.testing.expectEqualStrings(" ", shown.readCell(col, 1).char.grapheme);
+        try std.testing.expectEqual(@as(u16, 4), shown.cursor.?.col);
     }
 }
 
@@ -277,12 +323,12 @@ pub fn sui4InactivePrompt() !void {
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 5 }, .cell_size = .{} };
     const focused = try composer.widget().draw(ctx);
     try std.testing.expect(focused.cursor != null);
-    try std.testing.expect(!focused.readCell(1, 1).style.dim);
+    try std.testing.expect(!focused.readCell(2, 1).style.dim);
     composer.caret = false;
     const inactive = try composer.widget().draw(ctx);
     try std.testing.expect(inactive.cursor == null);
-    try std.testing.expect(inactive.readCell(1, 1).style.dim);
-    try std.testing.expect(!inactive.readCell(3, 1).style.dim);
+    try std.testing.expect(inactive.readCell(2, 1).style.dim);
+    try std.testing.expect(!inactive.readCell(4, 1).style.dim);
 }
 
 fn composerTheme() !void {
@@ -294,8 +340,8 @@ fn composerTheme() !void {
     for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| {
         for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
             const caps: Caps = .{ .background = background, .depth = depth };
-            const input = widget_style.of(caps, .{});
-            const ground = widget_style.of(caps, .{ .colour = .quiet });
+            const input = widget_style.of(caps, .{ .background = .raised });
+            const ground = widget_style.of(caps, .{});
             for ([_]u16{ 140, 46 }) |width| for ([_][]const u8{ "What shall we work on?", "" }) |placeholder| {
                 for ([_]bool{ false, true }) |has_draft| for ([_]bool{ false, true }) |caret| {
                     const text = if (has_draft) draft else "";
@@ -305,7 +351,10 @@ fn composerTheme() !void {
                     const surface = try composer.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 10 }, .cell_size = .{} });
                     try std.testing.expectEqual(@as(u16, if (has_draft) 5 else 3), surface.size.height);
                     for (0..width) |col| {
-                        for (1..surface.size.height - 1) |row| try std.testing.expectEqual(input.bg, surface.readCell(col, row).style.bg);
+                        for (1..surface.size.height - 1) |row| {
+                            const edge_col = col == 0 or col == width - 1;
+                            try std.testing.expectEqual(if (edge_col) ground.bg else input.bg, surface.readCell(col, row).style.bg);
+                        }
                         try std.testing.expectEqual(ground.bg, surface.readCell(col, 0).style.bg);
                         try std.testing.expectEqual(ground.bg, surface.readCell(col, surface.size.height - 1).style.bg);
                     }
@@ -320,8 +369,8 @@ fn composerTheme() !void {
 test "Composer colours the list owner's exact word without taking TextArea's layout" {
     for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |terminal| for ([_]@TypeOf(@as(Caps, .{}).depth){ .direct, .none }) |depth| {
         const caps: Caps = .{ .background = terminal, .depth = depth };
-        const ink = widget_style.of(caps, .{ .colour = .ink });
-        const body = widget_style.of(caps, .{});
+        const ink = widget_style.of(caps, .{ .colour = .ink, .background = .raised });
+        const body = widget_style.of(caps, .{ .background = .raised });
         const Case = struct { typed: []const u8, word: ?commands.Span = null };
         for ([_]Case{
             .{ .typed = "/new", .word = .{ .start = 0, .len = 4 } },
@@ -343,7 +392,9 @@ test "Composer colours the list owner's exact word without taking TextArea's lay
                 defer arena.deinit();
                 const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 5 }, .cell_size = .{} };
                 const surface = try composer.widget().draw(ctx);
-                for (1..surface.size.height - 1) |row| for (3..width) |col| {
+                // The text starts after the box's edge and the prompt when the width has room for one.
+                const text_start: usize = if (width - 2 >= 4) 4 else 1;
+                for (1..surface.size.height - 1) |row| for (text_start..width - 1) |col| {
                     const cell = surface.readCell(@intCast(col), @intCast(row));
                     const at = @intFromPtr(cell.char.grapheme.ptr);
                     const start = @intFromPtr(editor.text().ptr);
@@ -382,16 +433,18 @@ test "Composer measures panels once between its rules without changing draft or 
         const before = try composer.frame(null, 6).draw(ctx);
         const after = try composer.frame(panel.widget(), 6).draw(ctx);
         const child = after.children[0];
-        const rule: u16 = if (height >= 3) 1 else 0;
+        const edged = height >= 3 and width >= 4;
+        const rule: u16 = @intFromBool(edged);
         try std.testing.expectEqual(@as(usize, 1), panel.draws);
         try std.testing.expectEqual(@as(i17, rule), child.origin.row);
+        try std.testing.expectEqual(@as(i17, rule), child.origin.col);
         try std.testing.expectEqual(@min(rows, height - before.size.height), child.surface.size.height);
         try std.testing.expectEqual(before.size.height + child.surface.size.height, after.size.height);
         try std.testing.expectEqual(before.cursor.?.row + child.surface.size.height, after.cursor.?.row);
         try std.testing.expectEqual(before.cursor.?.col, after.cursor.?.col);
         if (rule != 0) {
-            try std.testing.expectEqualStrings("─", after.readCell(0, 0).char.grapheme);
-            try std.testing.expectEqualStrings("─", after.readCell(0, after.size.height - 1).char.grapheme);
+            try std.testing.expectEqualStrings("▁", after.readCell(1, 0).char.grapheme);
+            try std.testing.expectEqualStrings("▔", after.readCell(1, after.size.height - 1).char.grapheme);
         }
         for (rule..before.size.height - rule) |row| for (0..width) |col| {
             try std.testing.expectEqualDeep(before.readCell(col, row), after.readCell(col, row + child.surface.size.height));
@@ -448,5 +501,102 @@ fn composerHiddenCounts() !void {
         try std.testing.expect(std.mem.indexOf(u8, row[0..used], case.label) != null);
         try std.testing.expectEqual(case.cursor, editor.cursor());
         try std.testing.expectEqualStrings(draft, editor.text());
+    }
+}
+
+fn rowCells(surface: vxfw.Surface, row: u16, from: u16, to: u16, out: []u8) []const u8 {
+    var used: usize = 0;
+    for (from..to) |col| {
+        const glyph = surface.readCell(col, row).char.grapheme;
+        @memcpy(out[used..][0..glyph.len], glyph);
+        used += glyph.len;
+    }
+    return out[0..used];
+}
+
+test "the composer is a closed exact-edge box, indigo with the keyboard and thread-coloured without it" {
+    const draft_lines = "one\ntwo\nthree\nfour\nfive\nsix";
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]Caps.Depth{ .direct, .none }) |depth| {
+        for ([_]bool{ true, false }) |unicode| {
+            for ([_]bool{ false, true }) |keyboard| {
+                for ([_]u16{ 20, 40, 84, 160 }) |width| {
+                    for ([_][]const u8{ "", "Session", "Refactor the composer box across every session pane" }) |title| {
+                        for ([_][]const u8{ "", draft_lines }) |draft| {
+                            const caps: Caps = .{ .depth = depth, .unicode = unicode };
+                            var bytes: [draft_lines.len]u8 = undefined;
+                            var editor: Editor = .init(&bytes);
+                            std.debug.assert(editor.set(draft, draft.len) == null);
+                            var composer: Self = .{ .editor = &editor };
+                            composer.present(.{ .caps = caps, .editor = &editor, .caret = keyboard, .title = title });
+                            const surface = try composer.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 10 }, .cell_size = .{} });
+                            const last = surface.size.height - 1;
+                            try std.testing.expectEqual(@as(u16, if (draft.len == 0) 3 else 8), surface.size.height);
+                            try std.testing.expectEqualStrings(draft, editor.text());
+                            try std.testing.expectEqual(keyboard, surface.cursor != null);
+
+                            const ground = widget_style.of(caps, .{});
+                            const raised = widget_style.of(caps, .{ .background = .raised });
+                            const lit = widget_style.of(caps, .{ .colour = if (keyboard) .ink else .rule });
+                            const top = Rule.edge(unicode, .top, .{}).char.grapheme;
+                            const bottom = Rule.edge(unicode, .bottom, .{}).char.grapheme;
+                            const left = Rule.edge(unicode, .left, .{}).char.grapheme;
+                            const right = Rule.edge(unicode, .right, .{}).char.grapheme;
+
+                            for ([_][2]u16{ .{ 0, 0 }, .{ width - 1, 0 }, .{ 0, last }, .{ width - 1, last } }) |corner| {
+                                const cell = surface.readCell(corner[0], corner[1]);
+                                try std.testing.expectEqualStrings(" ", cell.char.grapheme);
+                                try std.testing.expectEqual(ground.bg, cell.style.bg);
+                            }
+
+                            // The title is right-aligned on the top edge and ends at the column before the corner.
+                            var full_storage: [128]u8 = undefined;
+                            const full = if (title.len == 0) "" else try std.fmt.bufPrint(&full_storage, " {s} ", .{title});
+                            const title_cells: u16 = if (title.len == 0) 0 else if (full.len <= width - 2) @intCast(full.len) else width - 2;
+                            const top_end = width - 1 - title_cells;
+                            for (1..width - 1) |col| {
+                                const cell = surface.readCell(col, 0);
+                                if (col < top_end) {
+                                    try std.testing.expectEqualStrings(top, cell.char.grapheme);
+                                    try std.testing.expectEqual(lit.fg, cell.style.fg);
+                                }
+                                try std.testing.expectEqual(ground.bg, cell.style.bg);
+                            }
+                            for (1..width - 1) |col| {
+                                const cell = surface.readCell(col, last);
+                                try std.testing.expectEqualStrings(bottom, cell.char.grapheme);
+                                try std.testing.expectEqual(lit.fg, cell.style.fg);
+                                try std.testing.expectEqual(ground.bg, cell.style.bg);
+                            }
+                            if (title.len != 0) {
+                                var row_storage: [1024]u8 = undefined;
+                                const inner = rowCells(surface, 0, 1, width - 1, &row_storage);
+                                const ellipsis = session_line.ellipsis;
+                                if (full.len <= width - 2) {
+                                    try std.testing.expect(std.mem.endsWith(u8, inner, full));
+                                } else {
+                                    try std.testing.expect(std.mem.endsWith(u8, inner, ellipsis));
+                                    try std.testing.expect(std.mem.indexOf(u8, inner, full[0..2]) != null);
+                                }
+                            }
+
+                            for (1..last) |row| {
+                                const row_index: u16 = @intCast(row);
+                                const left_cell = surface.readCell(0, row_index);
+                                try std.testing.expectEqualStrings(left, left_cell.char.grapheme);
+                                try std.testing.expectEqual(lit.fg, left_cell.style.fg);
+                                try std.testing.expectEqual(ground.bg, left_cell.style.bg);
+                                const right_cell = surface.readCell(width - 1, row_index);
+                                try std.testing.expectEqualStrings(right, right_cell.char.grapheme);
+                                try std.testing.expectEqual(lit.fg, right_cell.style.fg);
+                                try std.testing.expectEqual(ground.bg, right_cell.style.bg);
+                                for (1..width - 1) |col| try std.testing.expectEqual(raised.bg, surface.readCell(col, row_index).style.bg);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

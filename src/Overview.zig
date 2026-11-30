@@ -6417,7 +6417,7 @@ fn sidebarLateListing() !void {
             const last_content_row = height - @as(u16, if (height <= 24) 1 else 2);
             if (height > 24) try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(height - 1), " "));
             const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
-            try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(chat_column, last_content_row - 1).?.char.grapheme);
+            try std.testing.expectEqualStrings(if (unicode) "▔" else "-", shown.screen.readCell(chat_column + 1, last_content_row - 1).?.char.grapheme);
             if (width >= Root.split_at) {
                 try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(0, last_content_row - 1).?.char.grapheme);
                 try std.testing.expectEqualStrings(if (unicode) "│" else "|", shown.screen.readCell(Root.list_width, last_content_row - 1).?.char.grapheme);
@@ -6451,7 +6451,7 @@ fn sidebarLateListing() !void {
         const row: u16 = if (mode == .unconfirmed or mode == .rejected) 26 else 27;
         const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
         try std.testing.expectEqual(row, overview.root.bottom.rule.?);
-        try std.testing.expectEqualStrings("─", shown.screen.readCell(chat_column, row).?.char.grapheme);
+        try std.testing.expectEqualStrings("▔", shown.screen.readCell(chat_column + 1, row).?.char.grapheme);
         if (mode == .notice) try std.testing.expect(std.mem.indexOf(u8, try shown.line(28), "Copied 3 lines") != null);
         if (mode == .unconfirmed) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Decision not confirmed") != null);
         if (mode == .rejected) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Rejected") != null);

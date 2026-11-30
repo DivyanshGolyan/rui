@@ -675,9 +675,10 @@ test "App settings and nested Keys share Composer input lines and preserve the d
             try std.testing.expect(composer.widget.eql(input.composer.widget()));
             try std.testing.expectEqual(@as(i17, 1), composer.children[0].origin.row);
             try std.testing.expect(composer.children[0].surface.widget.eql(page.widget()));
-            try std.testing.expectEqualStrings("─", composer.readCell(0, 0).char.grapheme);
-            try std.testing.expectEqualStrings("─", composer.readCell(0, composer.size.height - 1).char.grapheme);
-            try std.testing.expectEqualStrings("r", composer.readCell(3, composer.size.height - 2).char.grapheme);
+            try std.testing.expectEqualStrings(" ", composer.readCell(0, 0).char.grapheme);
+            try std.testing.expectEqualStrings("▁", composer.readCell(1, 0).char.grapheme);
+            try std.testing.expectEqualStrings("▔", composer.readCell(1, composer.size.height - 1).char.grapheme);
+            try std.testing.expectEqualStrings("r", composer.readCell(4, composer.size.height - 2).char.grapheme);
             try std.testing.expectEqualStrings("S", shown.children[1].surface.readCell(1, 0).char.grapheme);
             try std.testing.expectEqualStrings("retained draft", editor.text());
             try std.testing.expectEqual(@as(usize, 4), editor.cursor());

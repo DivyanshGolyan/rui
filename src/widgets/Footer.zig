@@ -10,6 +10,8 @@ notice: ?[]const u8 = null,
 style: vaxis.Style = .{},
 right_style: ?vaxis.Style = null,
 left_inset: u16 = 0,
+/// The cell the gaps show; null is the plain style. The bottom edge of the composer box uses its edge glyph here.
+fill: ?vaxis.Cell = null,
 
 pub fn widget(self: *const Self) vxfw.Widget {
     return .{ .userdata = @constCast(self), .drawFn = draw };
@@ -24,7 +26,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const max = ctx.max.size();
     const size: vxfw.Size = .{ .width = max.width, .height = @min(1, max.height) };
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
-    @memset(surface.buffer, .{ .style = self.style });
+    @memset(surface.buffer, self.fill orelse .{ .style = self.style });
     if (size.width == 0 or size.height == 0) return surface;
     const start = @min(self.left_inset, size.width);
     const right = cell_line.fit(ctx, self.rightText(), size.width - start);
@@ -104,4 +106,20 @@ test "Footer panel inset bounds both fields at wide narrow and tiny widths" {
             try std.testing.expectEqualStrings("c", surface.readCell(width - 1, 0).char.grapheme);
         }
     }
+}
+
+test "Footer gaps show its fill cell, and text keeps its own style" {
+    const edge_cell: vaxis.Cell = .{ .char = .{ .grapheme = "▔", .width = 1 }, .style = .{ .fg = .{ .index = 4 } } };
+    var footer: Self = .{ .left = "ab", .right = "y", .style = .{ .bold = true }, .fill = edge_cell };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 8, .height = 1 }, .cell_size = .{} };
+    const drawn = try footer.widget().draw(ctx);
+    for (2..7) |col| {
+        try std.testing.expectEqualStrings("▔", drawn.readCell(@intCast(col), 0).char.grapheme);
+        try std.testing.expectEqual(edge_cell.style.fg, drawn.readCell(@intCast(col), 0).style.fg);
+    }
+    try std.testing.expectEqualStrings("a", drawn.readCell(0, 0).char.grapheme);
+    try std.testing.expect(drawn.readCell(0, 0).style.bold);
+    try std.testing.expectEqualStrings("y", drawn.readCell(7, 0).char.grapheme);
 }
