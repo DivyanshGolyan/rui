@@ -23,7 +23,8 @@ pub const File = struct {
 };
 
 /// What one door reads before its transaction. Past either limit the remaining files wait for the next touch, as
-/// unreadable files do; both are checked between files.
+/// unreadable files do; both are checked between files, once one file is read, so every touch makes progress however
+/// long the work before the first file took.
 pub const Limits = struct {
     bytes: usize = std.math.maxInt(usize),
     deadline: ?std.Io.Clock.Timestamp = null,
@@ -35,7 +36,7 @@ pub const Limits = struct {
     }
 };
 
-/// What a Bash call's settlement reads: a slow disk delays the call's result by about the deadline, no more.
+/// What a Bash call's settlement reads: a slow disk delays the call's result by about the deadline plus one file.
 pub fn bashLimits(io: std.Io) Limits {
     return .{ .bytes = 256 * 1024, .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(100), .clock = .awake }) };
 }
@@ -45,8 +46,8 @@ const query_batch = 256;
 
 /// The AGENTS.md files governing `places`, or the Session's Workspace when null, that `session` has not captured. The
 /// Store answers for exactly the directories visited, so a captured file is never opened or charged to `limits`, and
-/// every visited directory is asked about, so a command that visits many makes progress on each touch. Batches stop at
-/// the deadline. Null when the Session is gone.
+/// every visited directory is asked about, so a repeated touch reaches past what earlier touches captured. Null when the
+/// Session is gone.
 pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []const u8, places: ?[]const []const u8, limits: Limits) !?[]const store.AgentsMdCandidate {
     const query = try arena.create(store.Store.AgentsMdQuery);
     query.* = .{};
@@ -63,7 +64,7 @@ pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []
     const captured = try arena.alloc(store.Store.AgentsMdCaptured, batch_len);
     var unseen: std.ArrayList([]const u8) = .empty;
     var start: usize = 0;
-    while (start < directories.len and !limits.reached(io, 0)) : (start += batch_len) {
+    while (start < directories.len) : (start += batch_len) {
         const batch = directories[start..@min(start + batch_len, directories.len)];
         for (batch, digests[0..batch.len]) |directory, *digest| digest.* = store.agentsMdDigest(directory);
         query.directories = digests[0..batch.len];
@@ -100,13 +101,13 @@ fn governingDirectories(arena: Allocator, io: std.Io, paths: []const []const u8)
     return directories.items;
 }
 
-/// `directories`' AGENTS.md files as the model reads them, in order, until `limits`. Allocates from `arena`, which the
-/// caller frees whole.
+/// `directories`' AGENTS.md files as the model reads them, in order, until `limits` once the first is read. Allocates
+/// from `arena`, which the caller frees whole.
 fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
     var found: std.ArrayList(store.AgentsMdCandidate) = .empty;
     var bytes: usize = 0;
     for (directories) |directory| {
-        if (limits.reached(io, bytes)) break;
+        if (found.items.len > 0 and limits.reached(io, bytes)) break;
         const file = try governing(arena, io, directory) orelse continue;
         const text = try render(arena, file);
         bytes += text.len;
@@ -414,7 +415,7 @@ test "agents md candidates over touched paths: files count as their directory, s
     try std.testing.expect(std.mem.startsWith(u8, all[0].text, "# AGENTS.md instructions for "));
 }
 
-test "agents md reads stop between files at the byte limit or the deadline, leaving the rest for the next touch" {
+test "agents md reads take the first unseen file, then stop between files at the byte limit or the deadline, leaving the rest for the next touch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -436,7 +437,14 @@ test "agents md reads stop between files at the byte limit or the deadline, leav
     try std.testing.expectEqualStrings(sub, rest[0].directory);
 
     const passed = std.Io.Clock.Timestamp.now(io, .awake);
-    try std.testing.expectEqual(@as(usize, 0), (try read(arena, io, directories, .{ .deadline = passed })).len);
+    const late = try read(arena, io, directories, .{ .deadline = passed });
+    try std.testing.expectEqual(@as(usize, 1), late.len);
+    try std.testing.expectEqualStrings(root, late[0].directory);
+    try tmp.dir.createDirPath(io, "plain");
+    const plain = try std.fs.path.join(arena, &.{ root, "plain" });
+    const past_plain = try read(arena, io, &.{ plain, sub, root }, .{ .deadline = passed });
+    try std.testing.expectEqual(@as(usize, 1), past_plain.len);
+    try std.testing.expectEqualStrings(sub, past_plain[0].directory);
 }
 
 test "agents md unshown asks the Store about every directory a door visits, past one batch, from either door" {
