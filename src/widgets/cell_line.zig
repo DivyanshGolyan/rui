@@ -4,6 +4,36 @@ const vxfw = vaxis.vxfw;
 
 pub const Fit = struct { text: []const u8, width: u16 };
 
+pub const ClipUnit = enum { codepoint, grapheme };
+pub const Viewport = struct { text: []const u8, caret: u16 };
+
+/// Keep a cell available for the caret and retain the text after it.
+pub fn viewport(ctx: vxfw.DrawContext, text: []const u8, cursor: usize, width: u16, unit: ClipUnit) Viewport {
+    if (width == 0) return .{ .text = text[cursor..], .caret = 0 };
+    const prefix = text[0..cursor];
+    if (printableAscii(prefix)) {
+        const caret: u16 = @intCast(@min(cursor, width - 1));
+        return .{ .text = text[cursor - caret ..], .caret = caret };
+    }
+
+    var start: usize = 0;
+    var graphemes = ctx.graphemeIterator(text);
+    var cells = ctx.stringWidth(prefix);
+    while (start < cursor and cells >= width) {
+        start += switch (unit) {
+            .codepoint => std.unicode.utf8ByteSequenceLength(text[start]) catch 1,
+            .grapheme => (graphemes.next() orelse break).len,
+        };
+        cells = ctx.stringWidth(text[start..cursor]);
+    }
+    return .{ .text = text[start..], .caret = @intCast(@min(cells, width - 1)) };
+}
+
+fn printableAscii(text: []const u8) bool {
+    for (text) |byte| if (!std.ascii.isPrint(byte)) return false;
+    return true;
+}
+
 pub fn fit(ctx: vxfw.DrawContext, text: []const u8, limit: u16) Fit {
     return walk(ctx, text, limit, null);
 }
@@ -48,4 +78,40 @@ test "a cell line stops at a line end and before the first grapheme that does no
     try std.testing.expectEqualStrings("b", surface.readCell(4, 0).char.grapheme);
     try std.testing.expectEqualStrings(" ", surface.readCell(5, 0).char.grapheme);
     try std.testing.expectEqual(@as(u16, 5), paint(ctx, surface, "x", 7, 0, .{}, 5));
+}
+
+test "an editor viewport leaves a caret cell and preserves the suffix at every clip boundary" {
+    const ctx: vxfw.DrawContext = .{ .arena = undefined, .cell_arena = undefined, .min = .{}, .max = .{}, .cell_size = .{} };
+    const cases = [_][]const u8{ "", "https://example.com/v1", "a界b", "a\u{301}界", "♥️👩‍🚀🇮🇳", "a\tb" };
+    for (cases) |text| {
+        for (std.enums.values(ClipUnit)) |unit| {
+            var cursor: usize = 0;
+            var cursors = ctx.graphemeIterator(text);
+            while (true) {
+                for (0..text.len + 2) |width| {
+                    const got = viewport(ctx, text, cursor, @intCast(width), unit);
+                    var start: usize = 0;
+                    var graphemes = ctx.graphemeIterator(text);
+                    while (start < cursor and ctx.stringWidth(text[start..cursor]) >= width) {
+                        start += switch (unit) {
+                            .codepoint => std.unicode.utf8ByteSequenceLength(text[start]) catch 1,
+                            .grapheme => (graphemes.next() orelse break).len,
+                        };
+                    }
+                    try std.testing.expectEqualStrings(text[start..], got.text);
+                    try std.testing.expectEqual(@min(ctx.stringWidth(text[start..cursor]), width -| 1), got.caret);
+                }
+                if (cursor == text.len) break;
+                cursor += switch (unit) {
+                    .codepoint => try std.unicode.utf8ByteSequenceLength(text[cursor]),
+                    .grapheme => cursors.next().?.len,
+                };
+            }
+        }
+    }
+
+    const full_url: [2048]u8 = @splat('x');
+    const got = viewport(ctx, &full_url, full_url.len - 5, 24, .codepoint);
+    try std.testing.expectEqualStrings(full_url[full_url.len - 28 ..], got.text);
+    try std.testing.expectEqual(23, got.caret);
 }
