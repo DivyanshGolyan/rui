@@ -257,7 +257,7 @@ const Sink = struct {
                         sink.best = scope;
                         sink.tied = false;
                     },
-                    .eq => if (try valueOrder(try eval(sink.value.?, scope), try eval(sink.value.?, current)) != .eq) {
+                    .eq => if (!sameValue(sink.value.?, scope, current)) {
                         sink.tied = true;
                     },
                     .gt => {},
@@ -300,6 +300,18 @@ fn joined(query: *const Select, scope: Scope, at: usize, sink: *Sink) Error!bool
 }
 
 /// Orders two matched rows by the ORDER BY terms in turn: `.lt` when `candidate` comes first. A DESC term reverses its own order.
+/// Whether two tied rows give the same value. A tie may yet lose to a better row, so a value that fails to evaluate or
+/// to compare only marks the tie; the winning row's value is evaluated again at the end.
+fn sameValue(value: *const Expr, left: Scope, right: Scope) bool {
+    const a = eval(value, left) catch return false;
+    const b = eval(value, right) catch return false;
+    return switch (a) {
+        .null => b == .null,
+        .int => |x| b == .int and b.int == x,
+        .text => |x| b == .text and std.mem.eql(u8, x, b.text),
+    };
+}
+
 fn orderRows(order: []const rule.Order, candidate: Scope, best: Scope) Error!std.math.Order {
     for (order) |term| {
         const ordering = try valueOrder(try candidate.lookup(term.column.alias, term.column.name), try best.lookup(term.column.alias, term.column.name));
@@ -585,7 +597,11 @@ test "SH-180 a scalar subquery takes its first ordered row, NULL for none, and r
 
 test "SH-180 a scalar subquery answers a losing, winning or equal-valued tie the same in every row order" {
     const cols = [_][]const u8{ "parent", "score" };
-    const best = comptime rule.of("(SELECT v.parent FROM child v WHERE v.score>=5 ORDER BY v.score DESC LIMIT 1)", .{});
+    // The second projection gives a text for parent 1 and an integer otherwise, so a tie can mix types.
+    const projections = comptime [_]rule.Expr{
+        rule.of("(SELECT v.parent FROM child v WHERE v.score>=5 ORDER BY v.score DESC LIMIT 1)", .{}),
+        rule.of("(SELECT CASE WHEN v.parent=1 THEN 'a' ELSE v.parent END FROM child v WHERE v.score>=5 ORDER BY v.score DESC LIMIT 1)", .{}),
+    };
     const Case = struct { rows: [3][2]i64, answer: ?i64 };
     const cases = [_]Case{
         .{ .rows = .{ .{ 1, 5 }, .{ 2, 5 }, .{ 3, 9 } }, .answer = 3 }, // a losing tie
@@ -593,7 +609,7 @@ test "SH-180 a scalar subquery answers a losing, winning or equal-valued tie the
         .{ .rows = .{ .{ 4, 9 }, .{ 4, 9 }, .{ 3, 5 } }, .answer = 4 }, // a winning tie of equal values
     };
     const orders = [_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } };
-    for (cases) |case| for (orders) |order| {
+    for (projections) |best| for (cases) |case| for (orders) |order| {
         var cells: [3][2]Value = undefined;
         var rows: [3][]const Value = undefined;
         for (order, 0..) |from, to| {
