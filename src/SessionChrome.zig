@@ -11,6 +11,9 @@ const Chip = @import("Chip.zig");
 const Hover = @import("widgets/Hover.zig");
 const Footer = @import("widgets/Footer.zig");
 const session_line = @import("session_line.zig");
+const Caps = @import("terminal.zig").Caps;
+const app_input = @import("app_input.zig");
+const widget_style = @import("widget_style.zig");
 const Self = @This();
 const empty_marker: vxfw.Text = .{ .text = "" };
 
@@ -42,6 +45,10 @@ pub const Identity = struct {
 };
 
 pub const View = struct {
+    caps: Caps,
+    footer_focus: ?chrome.FooterFocus = null,
+    focused: ?app_input.Target = null,
+    activity: ActivityBlock.View = .{},
     list_visible: bool = false,
     browsing: bool = false,
     new_entries: u64 = 0,
@@ -68,7 +75,7 @@ facts: struct {
     back: Chip,
     model: Chip,
     effort: Chip,
-    focus: ?chrome.FooterFocus = .input,
+    focus: ?chrome.FooterFocus = null,
     selected: vaxis.Style = .{ .reverse = true },
 },
 activity: ActivityBlock,
@@ -96,7 +103,7 @@ pub fn init(actions: Actions) Self {
         .status = .{ .key = chip(actions.key, actions.userdata), .stop = chip(actions.stop, actions.userdata) },
         .facts = .{ .back = chip(actions.back, actions.userdata), .model = chip(actions.model orelse actions.status_page, actions.userdata), .effort = chip(actions.effort orelse actions.status_page, actions.userdata) },
         .activity = .{ .more = chip(actions.status_page, actions.userdata) },
-        .marker = chip(actions.latest, actions.userdata),
+        .marker = .{ .label = "", .style = .{ .reverse = true }, .userdata = actions.userdata, .on_click = actions.latest },
         .info = chip(actions.status_page, actions.userdata),
         .pick = chip(actions.pick orelse actions.status_page, actions.userdata),
         .close = chip(actions.close orelse actions.status_page, actions.userdata),
@@ -105,6 +112,24 @@ pub fn init(actions: Actions) Self {
 }
 
 pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea.zig"), view: View) void {
+    const caps = view.caps;
+    const quiet = widget_style.of(caps, .{ .colour = .quiet });
+    const attention = widget_style.of(caps, .{ .colour = .attention });
+    self.status.method = caps.width;
+    self.status.quiet = quiet;
+    self.status.attention = attention;
+    self.facts.method = caps.width;
+    self.facts.style = quiet;
+    self.facts.selected = widget_style.of(caps, .{ .colour = .normal, .background = .selection });
+    self.facts.focus = view.footer_focus;
+    self.marker.method = caps.width;
+    self.activity.present(view.activity);
+    self.facts.back.focused = view.focused == .back;
+    self.info.focused = view.focused == .info;
+    self.marker.focused = view.focused == .latest;
+    self.details.focused = view.focused == .details;
+    self.status.key.focused = view.focused == .needs;
+    self.status.stop.focused = view.focused == .stop;
     self.status.bar = chrome.bar(.{
         .needs = view.needs,
         .progress = view.progress,
@@ -132,6 +157,28 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.marker.label = chrome.marker(&self.marker_text, view.new_entries);
     screen.marker = if (view.browsing) self.marker.widget() else empty_marker.widget();
     input.panel = view.overlay;
+}
+
+pub fn focusWidget(self: *Self, target: app_input.Target) ?vxfw.Widget {
+    return switch (target) {
+        .back => self.facts.back.widget(),
+        .model => self.facts.model.widget(),
+        .effort => self.facts.effort.widget(),
+        .info => self.info.widget(),
+        .latest => self.marker.widget(),
+        .details => self.details.widget(),
+        .needs => self.status.key.widget(),
+        .stop => self.status.stop.widget(),
+        .list, .settings_row, .input => null,
+    };
+}
+
+pub fn activityWidget(self: *Self) vxfw.Widget {
+    return self.activity.widget();
+}
+
+pub fn noteVisible(self: *const Self) bool {
+    return self.activity.noteVisible();
 }
 
 fn stateText(buffer: *[state_text_bytes]u8, said: chrome.Say, key: []const u8) []const u8 {
@@ -274,6 +321,15 @@ const Recorder = struct {
     fn event(_: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) !void {}
 };
 
+fn placeOnly(self: *Self, view: View) void {
+    var bytes: [16]u8 = undefined;
+    var editor: @import("DraftEditor.zig") = .init(&bytes);
+    var input: @import("InputArea.zig") = .{ .composer = .{ .editor = &editor } };
+    var content: AppScreen.Content = .{ .shown = undefined };
+    var screen: AppScreen.Session = .{ .content = &content, .input = input.widget(), .userdata = &content, .on_event = undefined };
+    self.place(&screen, &input, view);
+}
+
 fn clickAt(frame: vxfw.Surface, arena: std.mem.Allocator, ctx: *vxfw.EventContext, row: u16, col: u16) !void {
     var hits: std.ArrayList(vxfw.HitResult) = .empty;
     try frame.hitTest(arena, &hits, .{ .row = row, .col = col });
@@ -300,15 +356,19 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     transcript.present(.{ .caps = .{ .width = .unicode }, .document = document });
     var facade: AppScreen.Content = .{ .shown = transcript.widget() };
     var screen: AppScreen.Session = .{ .content = &facade, .input = input.widget(), .userdata = &recorder, .on_event = Recorder.event };
-    self.activity.present(.{
-        .work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 12 } },
-        .live = .{ .total = 5 },
-    });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} };
-    const view: View = .{ .needs = .attention("Not confirmed · ctrl+r retries"), .needs_key = "ctrl+r retries", .stoppable = true, .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(62) } }, .width = 80 };
+    const view: View = .{
+        .caps = .{ .width = .unicode },
+        .activity = .{ .work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 12 } }, .live = .{ .total = 5 } },
+        .needs = .attention("Not confirmed · ctrl+r retries"),
+        .needs_key = "ctrl+r retries",
+        .stoppable = true,
+        .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(62) } },
+        .width = 80,
+    };
 
     self.place(&screen, &input, view);
     try std.testing.expect(screen.tail == null and screen.marker != null);
@@ -332,6 +392,78 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.latest));
 }
 
+test "SUI-237 the chrome draws its status, facts and marker in its caps' styles and marks exactly the focused target" {
+    const Target = @import("app_input.zig").Target;
+    const Field = @import("app_input.zig").Field;
+    const Found = struct {
+        fn find(surface: vxfw.Surface, target: vxfw.Widget) ?vxfw.Surface {
+            if (surface.widget.eql(target) and surface.size.width != 0 and surface.size.height != 0) return surface;
+            for (surface.children) |child| if (find(child.surface, target)) |found| return found;
+            return null;
+        }
+    };
+    var recorder: Recorder = .{};
+    var self: Self = .init(recorder.actions());
+    var bytes: [16]u8 = undefined;
+    var editor: @import("DraftEditor.zig") = .init(&bytes);
+    var input: @import("InputArea.zig") = .{ .composer = .{ .editor = &editor } };
+    const document = try std.testing.allocator.create(@import("ConversationViewport.zig").Document);
+    defer std.testing.allocator.destroy(document);
+    document.* = .{};
+    try document.append(row_text.user_line ++ "Port the overview\nI'll start.\n");
+    var transcript: @import("DocumentView.zig") = .{};
+    transcript.present(.{ .caps = .{ .width = .unicode }, .document = document });
+    var facade: AppScreen.Content = .{ .shown = transcript.widget() };
+    var screen: AppScreen.Session = .{ .content = &facade, .input = input.widget(), .userdata = &recorder, .on_event = Recorder.event };
+    const focuses = [_]?Target{ null, .back, .model, .effort, .info, .latest, .details, .needs, .stop };
+    for ([_]Caps.Depth{ .none, .direct }) |depth| for (focuses) |focused| for ([_]bool{ false, true }) |browsing| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const caps: Caps = .{ .unicode = true, .width = .unicode, .depth = depth };
+        const footer: ?Field = if (focused) |target| switch (target) {
+            .model => .model,
+            .effort => .effort,
+            else => null,
+        } else .input;
+        const view: View = .{
+            .caps = caps,
+            .browsing = browsing,
+            .new_entries = 3,
+            .needs = .attention("Not confirmed · ctrl+r retries"),
+            .needs_key = "ctrl+r retries",
+            .stoppable = true,
+            .details = true,
+            .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(62) } },
+            .footer_focus = footer,
+            .focused = focused,
+            .width = 80,
+        };
+        const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} };
+        self.place(&screen, &input, view);
+        const frame = try screen.widget().draw(draw);
+
+        const quiet = widget_style.of(caps, .{ .colour = .quiet });
+        const selected = widget_style.of(caps, .{ .colour = .normal, .background = .selection });
+        var lit = quiet;
+        lit.reverse = true;
+        try std.testing.expectEqual(focused == .back, self.facts.back.focused);
+        try std.testing.expectEqual(focused == .info, self.info.focused);
+        try std.testing.expectEqual(focused == .latest, self.marker.focused);
+        try std.testing.expectEqual(focused == .details, self.details.focused);
+        try std.testing.expectEqual(focused == .needs, self.status.key.focused);
+        try std.testing.expectEqual(focused == .stop, self.status.stop.focused);
+        try std.testing.expect(!self.facts.model.focused and !self.facts.effort.focused);
+
+        try std.testing.expectEqualDeep(if (focused == .back) lit else quiet, Found.find(frame, self.facts.back.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .details) lit else quiet, Found.find(frame, self.details.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .needs) lit else quiet, Found.find(frame, self.status.key.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .stop) lit else quiet, Found.find(frame, self.status.stop.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (footer == .model) selected else quiet, Found.find(frame, self.facts.model.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (footer == .effort) selected else quiet, Found.find(frame, self.facts.effort.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqual(browsing, Found.find(frame, self.marker.widget()) != null);
+    };
+}
+
 test "SessionChrome puts notices in Footer without a state row and preserves needs and palette" {
     var recorder: Recorder = .{};
     var self: Self = .init(recorder.actions());
@@ -347,7 +479,7 @@ test "SessionChrome puts notices in Footer without a state row and preserves nee
     var screen: AppScreen.Session = .{ .content = &facade, .input = input.widget(), .userdata = &recorder, .on_event = Recorder.event };
     const palette: vxfw.Text = .{ .text = "/setup" };
 
-    self.place(&screen, &input, .{ .width = 80, .notice = chrome.Say.quiet("Copied 12 lines"), .overlay = .{ .inline_panel = palette.widget() } });
+    self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80, .notice = chrome.Say.quiet("Copied 12 lines"), .overlay = .{ .inline_panel = palette.widget() } });
     try std.testing.expectEqualStrings("Copied 12 lines", self.status.bar.notice.?.words);
     try std.testing.expectEqualStrings("", self.state.text);
     try std.testing.expect(input.panel.?.inline_panel.eql(palette.widget()));
@@ -355,14 +487,14 @@ test "SessionChrome puts notices in Footer without a state row and preserves nee
     defer arena.deinit();
     for ([_]u16{ 46, 140 }) |width| {
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 12 }, .cell_size = .{} };
-        self.place(&screen, &input, .{ .width = width, .facts = .{ .archive = .archived } });
+        self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = width, .facts = .{ .archive = .archived } });
         const idle = try input.widget().draw(ctx);
-        self.place(&screen, &input, .{ .width = width, .facts = .{ .archive = .archived }, .progress = chrome.Say.quiet("Opening…") });
+        self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = width, .facts = .{ .archive = .archived }, .progress = chrome.Say.quiet("Opening…") });
         const opening = try input.widget().draw(ctx);
         try std.testing.expectEqual(idle.size.height, opening.size.height);
         try std.testing.expectEqualStrings("", self.state.text);
         try say_text.expect("Opening…", self.status.bar.notice.?);
-        self.place(&screen, &input, .{ .width = width, .facts = .{ .archive = .archived }, .notice = chrome.Say.quiet("Copied 3 lines"), .stoppable = true });
+        self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = width, .facts = .{ .archive = .archived }, .notice = chrome.Say.quiet("Copied 3 lines"), .stoppable = true });
         const noticed = try input.widget().draw(ctx);
         try std.testing.expectEqual(idle.size.height, noticed.size.height);
         const footer = try input.facts.draw(ctx);
@@ -370,9 +502,9 @@ test "SessionChrome puts notices in Footer without a state row and preserves nee
         try std.testing.expectEqual(@as(usize, 1), footer.children.len);
     }
 
-    self.place(&screen, &input, .{ .width = 80 });
+    self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80 });
     try std.testing.expect(input.panel == null);
-    self.place(&screen, &input, .{ .width = 80, .notice = chrome.Say.quiet("Copied 12 lines"), .needs = .attention("Not confirmed · ctrl+r retries"), .needs_key = "ctrl+r retries" });
+    self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80, .notice = chrome.Say.quiet("Copied 12 lines"), .needs = .attention("Not confirmed · ctrl+r retries"), .needs_key = "ctrl+r retries" });
     try std.testing.expectEqualStrings("Not confirmed · ctrl+r retries", self.status.bar.left.words);
     try std.testing.expectEqualStrings("! ", self.status.bar.left.sign());
     try std.testing.expectEqualStrings("ctrl+r retries", self.status.key.label);
@@ -389,7 +521,7 @@ test "SUI-162 recovery notice priority follows the current view" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 1 }, .cell_size = .{} };
-    var view: View = .{ .width = 80, .repair_details = true, .details = true, .notice = chrome.Say.quiet("ctrl+r retries") };
+    var view: View = .{ .caps = .{ .width = .unicode }, .width = 80, .repair_details = true, .details = true, .notice = chrome.Say.quiet("ctrl+r retries") };
     for ([_]bool{ false, true, false }) |recovery| {
         view.notice_priority = if (recovery) .recovery else .normal;
         self.place(&screen, &input, view);
@@ -431,7 +563,7 @@ test "SessionChrome footer keeps identity left and active keys right, with back 
     defer arena.deinit();
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]u16{ 140, 46 }) |width| for ([_]bool{ true, false }) |list_visible| {
-        self.place(&screen, &input, .{ .width = width, .facts = .{ .current = .{ .model = "model", .effort = .high, .context = session_line.Context.atLeft(62) } }, .list_visible = list_visible, .stoppable = true });
+        self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = width, .facts = .{ .current = .{ .model = "model", .effort = .high, .context = session_line.Context.atLeft(62) } }, .list_visible = list_visible, .stoppable = true });
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} };
         const footer = try input.facts.draw(ctx);
         try std.testing.expectEqual(@as(u16, 1), footer.size.height);
@@ -444,7 +576,7 @@ test "SessionChrome footer keeps identity left and active keys right, with back 
     };
     try std.testing.expectEqual(@as(usize, 2), recorder.clicked.get(.back));
     try std.testing.expectEqual(@as(usize, 4), recorder.clicked.get(.stop));
-    self.place(&screen, &input, .{ .width = 46, .facts = .{ .archive = .archived } });
+    self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 46, .facts = .{ .archive = .archived } });
     const archived = try input.facts.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 1 }, .cell_size = .{} });
     for (archived.buffer) |cell| try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "/"));
     for (0..8) |width| for (0..2) |height| {
@@ -465,7 +597,7 @@ test "SessionChrome archive confirmation is one durable badge at both widths, wi
     var screen: AppScreen.Session = undefined;
     screen.input = input.widget();
     for ([_]u16{ 46, 99, 140 }) |width| {
-        self.place(&screen, &input, .{ .width = width, .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .low, .context = session_line.Context.atLeft(100) }, .archive = .archived } });
+        self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = width, .facts = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .low, .context = session_line.Context.atLeft(100) }, .archive = .archived } });
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 30 }, .cell_size = .{} };
         const drawn = try input.widget().draw(ctx);
         try std.testing.expectEqual(@as(u16, 4), drawn.size.height);
@@ -492,7 +624,7 @@ test "SessionChrome transient reply categories appear once in Footer and never i
     screen.input = input.widget();
     for ([_]chrome.Say{ .quiet("Copied 3 lines"), .quiet("Configured."), .attention("Unknown command /nope"), .attention("Copy unavailable"), .quiet("Opening tool output…"), .quiet("No earlier message."), .quiet("Restored chat") }) |said| for ([_]u16{ 46, 99 }) |width| {
         const notice = try std.fmt.allocPrint(arena.allocator(), "{s}{s}", .{ said.sign(), said.words });
-        self.place(&screen, &input, .{ .width = width, .facts = .{}, .notice = said });
+        self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = width, .facts = .{}, .notice = said });
         const drawn = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 30 }, .cell_size = .{} });
         try std.testing.expectEqual(@as(u16, 4), drawn.size.height);
         try std.testing.expectEqual(@as(usize, 2), drawn.children.len);
@@ -587,7 +719,7 @@ test "Session chrome back control exists only while the shell hides the list" {
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 1 }, .cell_size = .{} };
     for ([_]bool{ true, false, true, false }) |list_visible| {
-        self.place(&screen, &input, .{ .width = 80, .list_visible = list_visible, .facts = .{ .current = .{ .model = "gpt-5.5", .effort = .low, .context = session_line.Context.atLeft(100) } } });
+        self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80, .list_visible = list_visible, .facts = .{ .current = .{ .model = "gpt-5.5", .effort = .low, .context = session_line.Context.atLeft(100) } } });
         const row = try input.facts.draw(draw);
         if (list_visible) {
             try std.testing.expectEqualStrings("g", row.readCell(1, 0).char.grapheme);
@@ -690,9 +822,7 @@ test "SessionChrome identity chips preserve cells and clicks for every terminal 
         defer arena.deinit();
         var recorder: Recorder = .{};
         var self: Self = .init(recorder.actions());
-        self.list_visible = list_visible;
-        self.facts.method = method;
-        self.facts.identity = .{ .current = .{ .model = model, .effort = .low, .context = session_line.Context.atLeft(62) } };
+        placeOnly(&self, .{ .caps = .{ .width = method }, .list_visible = list_visible, .facts = .{ .current = .{ .model = model, .effort = .low, .context = session_line.Context.atLeft(62) } }, .width = width });
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} };
         const footer = try drawFooter(&self, draw);
         var terminal: vaxis.Screen = .{ .width = width, .height = 1, .width_method = method, .buf = try arena.allocator().alloc(vaxis.Cell, width) };
@@ -774,11 +904,13 @@ test "SessionChrome drawn field identity survives a newer model and nonbutton wo
 }
 
 test "SessionChrome footer text and button styling cover both widths and applied efforts" {
+    const caps: Caps = .{ .width = .unicode };
+    const quiet = widget_style.of(caps, .{ .colour = .quiet });
+    const selected = widget_style.of(caps, .{ .colour = .normal, .background = .selection });
     for ([_]u16{ 140, 46 }) |width| for ([_]chrome.FooterFocus{ .input, .model, .effort }) |focus| for ([_]bool{ false, true }) |explicit| {
         var recorder: Recorder = .{};
         var self: Self = .init(recorder.actions());
-        self.facts.focus = focus;
-        self.facts.identity = .{ .current = .{ .model = "m", .effort = if (explicit) .low else .high, .context = session_line.Context.atLeft(62) } };
+        placeOnly(&self, .{ .caps = caps, .footer_focus = focus, .facts = .{ .current = .{ .model = "m", .effort = if (explicit) .low else .high, .context = session_line.Context.atLeft(62) } }, .width = width });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} };
@@ -794,7 +926,8 @@ test "SessionChrome footer text and button styling cover both widths and applied
             const effort = child.surface.widget.eql(self.facts.effort.widget());
             if (!model and !effort) continue;
             buttons += 1;
-            try std.testing.expectEqual(if (model) focus == .model else focus == .effort, child.surface.readCell(0, 0).style.reverse);
+            const lit = if (model) focus == .model else focus == .effort;
+            try std.testing.expectEqualDeep(if (lit) selected else quiet, child.surface.readCell(0, 0).style);
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
             try child.surface.widget.handleEvent(&ctx, .mouse_enter);
             const hovered = try child.surface.widget.draw(draw);

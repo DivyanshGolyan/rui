@@ -422,14 +422,14 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
     const self: *Self = @ptrCast(@alignCast(raw));
     const candidates = [_]Root.Candidate{
         .{ .target = .input, .widget = self.app_input.composer.widget() },
-        .{ .target = .back, .widget = self.chrome.facts.back.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .model, .widget = self.chrome.facts.model.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .effort, .widget = self.chrome.facts.effort.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .info, .widget = self.chrome.info.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .latest, .widget = self.chrome.marker.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .details, .widget = self.chrome.details.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .needs, .widget = self.chrome.status.key.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .stop, .widget = self.chrome.status.stop.widget(), .activate = @import("Chip.zig").activate },
+        .{ .target = .back, .widget = self.chrome.focusWidget(.back).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .model, .widget = self.chrome.focusWidget(.model).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .effort, .widget = self.chrome.focusWidget(.effort).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .info, .widget = self.chrome.focusWidget(.info).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .latest, .widget = self.chrome.focusWidget(.latest).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .details, .widget = self.chrome.focusWidget(.details).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .needs, .widget = self.chrome.focusWidget(.needs).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .stop, .widget = self.chrome.focusWidget(.stop).?, .activate = @import("Chip.zig").activate },
     };
     @memcpy(items[0..candidates.len], &candidates);
     return .{ .len = candidates.len, .modal = self.info_open or self.app_info.standaloneOpen() };
@@ -1245,7 +1245,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const quiet = style.of(caps, .{ .colour = .quiet });
     const attention = style.of(caps, .{ .colour = .attention });
     const failure = style.of(caps, .{ .colour = .failure });
-    const facts_style = quiet;
     self.app_screen.style = normal;
     self.app_card.present(caps);
     self.app_preview.present(.{ .caps = caps, .document = &screen.browsing });
@@ -1290,36 +1289,30 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         line.* = queued_line.local(self.submission.messageText().?, self.submission.messageHasImage());
         break :preview .{ .line = line.slice(), .count = 1 };
     } else null;
-    chrome.activity.present(.{
-        .live = self.live.view,
-        .work = if (self.app_consent.request != null) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
-        .queued = self.queueWaiting(presentation.durable),
-        .local_queued = local_waiting,
-        .queued_note = if (local_preview) message_note else null,
-        .method = caps.width,
-        .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
-    });
     self.app_content.present(.{
         .caps = caps,
         .welcome = self.line.read != null and self.line.folder != null and self.line.first == null and self.submission.messageText() == null,
         .message_note = if (message_note) |note| .{ .key = self.submission.messageKey().?, .say = note } else null,
-        .tail = chrome.activity.widget(),
+        .tail = chrome.activityWidget(),
         .latest_ending = self.live.latest_ending,
         .retry_actionable = self.retryable() != null,
     });
-    chrome.status.method = caps.width;
-    chrome.status.quiet = quiet;
-    chrome.status.attention = attention;
-    chrome.facts.method = caps.width;
-    chrome.facts.style = facts_style;
-    chrome.facts.selected = style.of(caps, .{ .colour = .normal, .background = .selection });
-    chrome.facts.focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null;
-    chrome.marker.method = caps.width;
-    chrome.marker.style = .{ .reverse = true };
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     const list_visible = self.app_hooks.root.listVisible();
     self.app_screen.content_gutter = if (list_visible) 2 else 1;
     var chrome_view: SessionChrome.View = .{
+        .caps = caps,
+        .footer_focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null,
+        .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input),
+        .activity = .{
+            .live = self.live.view,
+            .work = if (self.app_consent.request != null) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
+            .queued = self.queueWaiting(presentation.durable),
+            .local_queued = local_waiting,
+            .queued_note = if (local_preview) message_note else null,
+            .method = caps.width,
+            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
+        },
         .list_visible = list_visible,
         .choice = if (!self.app_info.standaloneOpen()) .closed else if (self.app_info.hasChoice()) .pick else if (self.app_info.standaloneUnconfirmed()) .edit else .retry,
         .browsing = browsing,
@@ -1348,15 +1341,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
     self.app_info.narrow = !list_visible;
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
-    const focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input);
-    self.chrome.facts.back.focused = focused == .back;
-    self.chrome.info.focused = focused == .info;
-    self.chrome.marker.focused = focused == .latest;
-    self.chrome.details.focused = focused == .details;
-    self.chrome.status.key.focused = focused == .needs;
-    self.chrome.status.stop.focused = focused == .stop;
     var surface = try self.app_screen.widget().draw(ctx);
-    if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.activity.noteVisible() or browsing)) {
+    if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.noteVisible() or browsing)) {
         if (self.heldOriginal()) |original| if (session_notice.key(original) != null) {
             chrome_view.notice_priority = .recovery;
             chrome_view.notice = Say.quiet(session_notice.presentation(false, false, original).recovery_notice);

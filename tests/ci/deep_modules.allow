@@ -34,12 +34,6 @@ field-leak Root.Root.session_keys
 field-leak Root.Root.settings_page
 field-leak ScratchBudget.ScratchBudget.reclaim_context
 field-leak ScratchBudget.ScratchBudget.reclaim_fn
-field-leak SessionChrome.SessionChrome.activity
-field-leak SessionChrome.SessionChrome.details
-field-leak SessionChrome.SessionChrome.facts
-field-leak SessionChrome.SessionChrome.info
-field-leak SessionChrome.SessionChrome.marker
-field-leak SessionChrome.SessionChrome.status
 field-leak SessionInput.SessionInput.editors
 field-leak SessionScreen.SessionScreen.anchor
 field-leak SessionScreen.SessionScreen.browsing
