@@ -60,7 +60,8 @@ def seed(bundle, compiler):
         isolated = root / "global"
         working = root / "work"
         working.mkdir()
-        environ = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(isolated), ZIG_LOCAL_CACHE_DIR=str(root / "local"))
+        environ = dict(os.environ, ZIG_GLOBAL_CACHE_DIR=str(isolated),
+                       ZIG_LOCAL_CACHE_DIR=str(root / "local"), ZIG_LOCAL_PKG_DIR=str(root / "packages"))
         environ.pop("ZIG_DEBUG_CMD", None)
         subprocess.run([str(compiler.resolve()), "fetch", "--help"], cwd=working, env=environ,
                        check=True, stdout=subprocess.DEVNULL)

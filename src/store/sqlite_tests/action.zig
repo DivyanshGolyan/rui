@@ -1074,3 +1074,59 @@ test "SH-180 the tool-fulfillment rule answers every small world as SQLite does"
     try std.testing.expect(fallback_yes > 0);
     try std.testing.expectEqual(@as(usize, 738), worlds);
 }
+
+// SH-180: the CASE rule, over one outer row with three nullable columns; an absent row is unknown for both wrappers.
+
+/// a, b and c: NULL, 0, 1, 2 or 3, so the first arm, its unknown fall-through and the ELSE all occur.
+const case_domain = [_]?i64{ null, 0, 1, 2, 3 };
+const case_domains = [_][]const ?i64{ &case_domain, &case_domain, &case_domain };
+
+const CaseOuter = StopRelation("outer_case", &.{ "a", "b", "c" });
+
+const CaseWorld = struct {
+    outer: CaseOuter,
+
+    fn open(database: *c.sqlite3) !CaseWorld {
+        return .{ .outer = try CaseOuter.open(database) };
+    }
+
+    fn close(self: *CaseWorld) void {
+        self.outer.close();
+    }
+
+    fn tables(self: *const CaseWorld) [1]evaluator.Table {
+        return .{self.outer.table()};
+    }
+
+    fn dump(self: *const CaseWorld) void {
+        self.outer.dump();
+        std.debug.print("\n", .{});
+    }
+};
+
+test "SH-180 a CASE rule answers every small world as SQLite does" {
+    var raw: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    defer _ = c.sqlite3_close(database);
+    var world = try CaseWorld.open(database);
+    defer world.close();
+    const rule = comptime rules.of("CASE WHEN o.a=1 THEN o.b WHEN o.a IS NULL THEN 0 ELSE o.c END>1", .{});
+    const Probe = StopProbe("outer_case o", rule);
+    var probe = try Probe.open(database);
+    defer probe.close();
+
+    // 5 x 5 x 5 rows of the outer table, or no row: 126 worlds.
+    const row_count = cellCount(&case_domains) + 1;
+    var family = [3]usize{ 0, 0, 0 };
+    var worlds: usize = 0;
+    for (0..row_count) |index| {
+        try world.outer.set(optionalCellsOver(&case_domains, index));
+        const answer = try probe.answer(&world, null, false);
+        family[@backingInt(answer)] += 1;
+        worlds += 1;
+    }
+    try expectSplit(family);
+    try std.testing.expect(family[@backingInt(StopAnswer.unknown)] > 0);
+    try std.testing.expectEqual(@as(usize, 126), worlds);
+}
