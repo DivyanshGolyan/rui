@@ -19,7 +19,7 @@ def row_of(frame, label):
 
 
 def draft(screen, text):
-    screen.wait(lambda _: screen.capture.draft(text, len(text) + 2), f"composer draft {text!r}")
+    screen.wait(lambda _: screen.capture.draft(text, len(text)), f"composer draft {text!r}")
 
 
 def cases():
@@ -50,7 +50,7 @@ def keyboard_activation():
                 screen.keys(b"first draft")
                 draft(screen, "first draft")
                 screen.keys(ALT_LEFT + b"_")
-                screen.wait(lambda _: screen.capture.draft("first _draft", 9), "Option+Left edits by word")
+                screen.wait(lambda _: screen.capture.draft("first _draft", 7), "Option+Left edits by word")
                 screen.keys(ALT_RIGHT + b"!")
                 draft(screen, "first _draft!")
 

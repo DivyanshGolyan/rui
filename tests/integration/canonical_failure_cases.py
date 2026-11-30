@@ -3,7 +3,7 @@ import json
 import os
 import pty
 from terminal_process import close_pty, COLUMNS, ROWS, open_pty, spawn
-from terminal_screen import ScreenCapture, shown
+from terminal_screen import BOX_TOP_RIGHT, ScreenCapture, shown
 import select
 import shutil
 import socketserver
@@ -315,7 +315,7 @@ def interactive_cases(state, binding=False, null_code=False):
                         proposal += human.action_ready(ready_read, master)
                         proposal += human.pick_deny(master)
                     else:
-                        human.read_terminal(master, "› ")
+                        human.read_terminal(master)
                         if route == "/v1/activity-page":
                             proxy = ReplyProxy(host, "/v1/message", lambda response: response)
                         else:
@@ -378,8 +378,8 @@ def interactive_cases(state, binding=False, null_code=False):
                             if "denied tool saved" not in output:
                                 output += human.read_terminal(master, "denied tool saved",
                                     timeout=deadline - time.monotonic(), composer=True)
-                            elif "› " not in output.split("denied tool saved", 1)[1]:
-                                output += human.read_terminal(master, "› ", timeout=deadline - time.monotonic())
+                            else:
+                                output += human.read_terminal(master, timeout=deadline - time.monotonic())
                         os.write(master, b"\x1bd")
                         diagnostic = human.read_terminal(master, f"Last submission error: {reason}", composer=True)
                         assert key in diagnostic and "Ctrl-R retries this exact original" in diagnostic, diagnostic
@@ -435,7 +435,7 @@ def interactive_cases(state, binding=False, null_code=False):
                     assert f"Message accepted; do not resubmit it. Use rui request read-result {accepted_key} for the same Message's answer." in errors, errors
                     assert "outcome unconfirmed" not in errors and "Ctrl-R" not in errors, errors
                     assert "Original reserved request:" not in output and "Not confirmed" not in output, output
-                    assert "› " not in output, "fatal Activity read resumed the composer"
+                    assert BOX_TOP_RIGHT not in output, "fatal Activity read resumed the composer"
                     assert proxy.mutations == [("/v1/message", accepted_request)], "fatal read retransmitted Message"
                     assert {
                         path.name: path.read_bytes()

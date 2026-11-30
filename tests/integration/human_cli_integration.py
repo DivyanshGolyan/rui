@@ -63,8 +63,9 @@ import model_fixture as fixture
 from session_list_fixture import session_values
 import codex_fixture
 import os_semantics
-from terminal_screen import footer_text
-from human_cli_fixture import composer_bounds, chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, composer_ready, chat_footer_row, conversation_text, current_screen, draining, drop_spent_readiness, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
+from terminal_screen import (composer_bounds, composer_box, composer_drawing, composer_ready,
+                             composer_text, footer_text)
+from human_cli_fixture import chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
 
 def terminal_safe_json(text):
@@ -87,7 +88,8 @@ def json_strings(value):
 
 def permission_row(frame, mode):
     value = "run without asking" if mode == "bypass" else "ask first"
-    return f"Permissions {value} Allowed tools" in " ".join(frame.split())
+    # Chat info draws inside the composer box, so its rows are read without the box's side.
+    return f"Permissions {value} Allowed tools" in " ".join((composer_text(frame) or frame).split())
 
 
 def home_path(home, path):
@@ -102,7 +104,7 @@ def folder_row(home, path):
 
 
 def status_row(page, label, following):
-    flat = " ".join(page.split())
+    flat = " ".join((composer_text(page) or page).split())
     return flat.split(f" {label} ", 1)[1].split(f" {following} ", 1)[0]
 
 
@@ -413,8 +415,8 @@ def command_wait_oracles():
     command = "/setup --model new"
 
     def frame(page, draft=""):
-        composer = " ›" + (" " + draft if draft else "")
-        return terminal_frame([*page, composer], (len(page) + 1, len(composer) + 2))
+        # The cursor sits after the draft on the box's one typing row.
+        return terminal_frame([*page, *composer_drawing(30, [draft])], (len(page) + 2, len(draft) + 1))
 
     old, new = ["Saved.", "Model: old"], ["Saved.", "Model: new"]
     for accept, refused in ((lambda shown: "Saved." in shown, True), (lambda shown: "new" in shown, False)):
@@ -455,7 +457,7 @@ def command_wait_oracles():
                 assert events == ["command"], events
             else:
                 assert not refused, "a wait the shown page satisfies was accepted"
-                assert reply.split("\n")[:3] == [*new, " ›"] and events == ["command", "Enter"], (reply, events)
+                assert reply.split("\n")[:2] == new and composer_text(reply) == "" and events == ["command", "Enter"], (reply, events)
         finally:
             dispose_all(lambda: os.write(stop_write, b"x"), lambda: peer.join(timeout=5) if peer.ident else None,
                         lambda: os.close(stop_read), lambda: os.close(stop_write),
@@ -468,9 +470,11 @@ def conversation_wait_oracles():
     marker = "edited 2"
     for wide in (False, True):
         def rows(answer, draft="", listed=marker):
-            chat = ["", answer, "◝ Waiting" if answer != marker else "", "› " + draft]
-            return ([f"{left:40}│ {right}" for left, right in zip(
-                ("+ New chat", listed, "", ""), chat)] if wide else [" " + row for row in chat])
+            chat = ["", answer, "◝ Waiting" if answer != marker else "", *composer_drawing(30, [draft])]
+            lines = ([f"{left:40}│ {right}" for left, right in zip(
+                ("+ New chat", listed) + ("",) * (len(chat) - 2), chat)] if wide else [" " + row for row in chat])
+            # The cursor sits after the draft on the box's one typing row.
+            return terminal_frame(lines, (len(lines) - 1, (43 if wide else 2) + len(draft)))
 
         pending, complete = rows("edited 1"), rows(marker)
         for mode in ("shown", "fresh", "await"):
@@ -479,13 +483,13 @@ def conversation_wait_oracles():
                 capture = terminal_capture(reader)
                 capture.feed(b"\x1b[?1049h")
                 if mode != "fresh":
-                    capture.feed(terminal_frame(pending))
-                os.write(writer, terminal_frame(complete))
+                    capture.feed(pending)
+                os.write(writer, complete)
                 if mode == "await":
                     observed = await_screen(reader, marker)
                 else:
                     observed = read_terminal(reader, marker, fresh=mode == "fresh",
-                        initial=terminal_frame(pending) if mode == "fresh" else b"")
+                        initial=pending if mode == "fresh" else b"")
                 assert "\nedited 2" in conversation_text(observed), (wide, mode, observed)
             finally:
                 dispose_all(lambda: _captures.pop(reader, None), lambda: os.close(reader), lambda: os.close(writer))
@@ -493,8 +497,7 @@ def conversation_wait_oracles():
         reader, writer = socket.socketpair()
         master = reader.fileno()
         try:
-            writer.sendall(terminal_frame(rows("edited 1", "send", listed="edited 1"))
-                + terminal_frame(pending) + terminal_frame(complete))
+            writer.sendall(rows("edited 1", "send", listed="edited 1") + pending + complete)
             observed = terminal_step(master, "send", marker, composer=True)
             assert "\nedited 2" in conversation_text(observed), (wide, "command", observed)
         finally:
@@ -657,7 +660,7 @@ def clipboard_paste_case(*, protocol_only=False):
             reply = capture.reply
             capture.reply = lambda data: None if b"[?5522;" in data or b"]5522;" in data else reply(data)
             raw_output(master, b"\x1b[?5522$p")
-            read_terminal(master, "› ")
+            read_terminal(master)
             if not protocol_only:
                 os.write(master, b"\x16")
                 raw_output(master, lambda screen: "No supported clipboard image" in screen)
@@ -739,7 +742,7 @@ def clipboard_paste_case(*, protocol_only=False):
             assert caller.wait(timeout=5) == 0
         with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store), session],
                 env={**os.environ, "HOME": str(home), "SSH_CONNECTION": "clipboard-fixture"}, cwd=state) as (caller, master):
-            read_terminal(master, "› ")
+            read_terminal(master)
             os.write(master, b"recovered")
             read_terminal(master, "recovered", composer=True)
             os.write(master, b"\x03")
@@ -779,7 +782,7 @@ def persistent_copy_case():
             "--workspace", state, "--connection", "codex", "--model", "gpt-6-sol")
         with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store), session],
                 env={**os.environ, "HOME": str(home)}, cwd=here) as (caller, master):
-            read_terminal(master, "› ")
+            read_terminal(master)
             capture = terminal_capture(master)
             terminal_step(master, "/copy", "No answer to copy", composer=True)
             terminal_step(master, "/copy code", "No answer to copy", composer=True)
@@ -890,7 +893,7 @@ def reuse_chatgpt(master):
     os.write(master, b"\r")
 
 
-def terminal_bulk(master, command, marker="› ", *, submit=True, draft=None, caret=None, timeout=15):
+def terminal_bulk(master, command, marker=None, *, submit=True, draft=None, caret=None, timeout=15):
     fixture.wait_for(lambda: not termios.tcgetattr(master)[3] & termios.ICANON,
         "noncanonical terminal input")
     def send():
@@ -1059,7 +1062,7 @@ int fsync(int fd) {
     with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store),
         session], env={**os.environ, "HOME": str(home)},
     ) as (entered, master):
-        read_terminal(master, "› ")
+        read_terminal(master)
         listing = terminal_step(master, "/requests", "Local recovery handles", composer=True)
         assert handle in listing and failed_notice in listing and f"{stopped} (session_stop)" in listing, listing
         assert invalid not in listing and all(handle not in listing for handle in rejected_handles), listing
@@ -1087,7 +1090,7 @@ def silent_read_edit_cases():
             try:
                 caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store), reference],
                     env={**os.environ, "HOME": str(home)}, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-                read_terminal(master, "› ")
+                read_terminal(master)
                 def hold(response):
                     held.set()
                     assert release.wait(15), "silent read was not released"
@@ -1095,7 +1098,7 @@ def silent_read_edit_cases():
                 proxy = canonical.ReplyProxy(host, route, hold)
                 terminal_gate(caller, master, held, ("silent observation", route))
                 os.write(master, "visible café!\x1b[D\x1b[DX".encode())
-                output = read_terminal(master, "› visible cafXé!", timeout=5)
+                output = keyed_frame(master, b"", lambda screen, x, y: composer_text(screen) == "visible cafXé!", timeout=5)
                 assert not release.is_set() and "Run Bash:" not in output
                 release.set()
                 before = set((home / ".config/rui/requests").glob("*.json"))
@@ -1345,7 +1348,7 @@ def renderer_cases():
             terminal = Terminal(master, slave, caller)
             terminal.capture.resize(columns, rows)
             if opening:
-                terminal.wait(predicate=lambda: terminal.capture.draft("", 2))
+                terminal.wait(predicate=lambda: terminal.capture.draft("", 0))
             yield terminal
             assert caller.poll() is not None, "case did not retire its renderer"
             actual, expected = termios.tcgetattr(slave), list(original)
@@ -1381,7 +1384,7 @@ def renderer_cases():
 
     def joined(tty):
         tty.send("\x1bi", "Copy last answer")
-        tty.send("\x1b", predicate=lambda: tty.capture.draft("", 2))
+        tty.send("\x1b", predicate=lambda: tty.capture.draft("", 0))
 
     try:
         master, writer = os.pipe()
@@ -1389,11 +1392,11 @@ def renderer_cases():
             tty = Terminal(master, None, None)
             frames = tty.every_frame()
             listener = tty.capture.listener
-            os.write(writer, ("\x1b[?1049h\x1b[?2026h\x1b[2J\x1b[H" + "m" * 40 +
-                "\r\n› \x1b[?2026l\x1b[?2026h\x1b[2J\x1b[HREPLY-04399\r\n› \x1b[?2026l").encode())
+            os.write(writer, b"\x1b[?1049h" + terminal_frame(["m" * 40, *composer_drawing(20)], (3, 1))
+                     + terminal_frame(["REPLY-04399", *composer_drawing(20)], (3, 1)))
             os.close(writer)
             writer = None
-            observed = tty.wait(predicate=lambda: tty.capture.draft("", 2) and "m" * 40 in tty.capture.completed,
+            observed = tty.wait(predicate=lambda: tty.capture.draft("", 0) and "m" * 40 in tty.capture.completed,
                 after=0)
             assert "m" * 40 in observed and "REPLY-04399" not in observed, observed
             assert len(frames) == 2 and "m" * 40 in frames[0] and "REPLY-04399" in frames[1], frames
@@ -1405,7 +1408,7 @@ def renderer_cases():
             tty = Terminal(master, None, None)
             sidebar = ("   + New chat".ljust(40), "    edited 2".ljust(40), " " * 40)
             os.write(writer, terminal_frame([f"{sidebar[0]}│", f"{sidebar[1]}│ edited 1", f"{sidebar[2]}│ ◝ Waiting"])
-                + terminal_frame([f"{sidebar[0]}│", f"{sidebar[1]}│ edited 2", f"{sidebar[2]}│ ›"]))
+                + terminal_frame([f"{sidebar[0]}│", f"{sidebar[1]}│ edited 2", f"{sidebar[2]}│"]))
             observed = tty.wait("edited 2", after=0)
             assert "\nedited 2" in conversation_text(observed), observed
         finally:
@@ -1445,8 +1448,8 @@ def renderer_cases():
             submitted("X" * 5000)
             joined(tty)
             tty.resize(80)
-            for index, (draft, caret) in enumerate((("a" + "\u0301" * 2048, 3),
-                    ("A中e\u0301\tB", 8), ("e" + "\u0301" * 1024, 3))):
+            for index, (draft, caret) in enumerate((("a" + "\u0301" * 2048, 1),
+                    ("A中e\u0301\tB", 6), ("e" + "\u0301" * 1024, 1))):
                 before = len(endpoint.requests)
                 records = set((home / ".config/rui/requests").glob("*.json"))
                 drawn = "A中é B" if index == 1 else drawn_cluster(draft)
@@ -1459,10 +1462,10 @@ def renderer_cases():
             multiline = "first café\nsecond 中"
             before = len(endpoint.requests)
             tty.send("\x1b[200~" + multiline + "\x1b[201~",
-                predicate=lambda: "   second 中" in tty.capture.completed)
-            screen = tty.capture.screen
-            assert screen.display[screen.cursor.y - 1].rstrip() == " › first café"
-            assert screen.display[screen.cursor.y].rstrip() == "   second 中" and screen.cursor.x == 12
+                predicate=lambda: composer_text(tty.capture.completed) == "first café\nsecond 中")
+            cursor, box = tty.capture.screen.cursor, composer_box(tty.capture.completed)
+            assert box.row(cursor.y - 1) == "first café" and box.row(cursor.y) == "second 中", tty.capture.completed
+            assert cursor.x - box.column == 9, (cursor, box)
             assert len(endpoint.requests) == before
             tty.send("\r", answer("multiline"))
             submitted(multiline)
@@ -1502,30 +1505,30 @@ def renderer_cases():
         ready_read, ready_write = os.pipe()
         try:
             with terminal(consent_session, ready_write) as tty:
-                tty.send("propose renderer action\r\x1b[200~a\x1b[201~", predicate=lambda: tty.capture.draft("a", 3))
+                tty.send("propose renderer action\r\x1b[200~a\x1b[201~", predicate=lambda: tty.capture.draft("a", 1))
                 release.set()
                 opened = tty.wait(CHOICE)
                 tty.ready(ready_read)
                 assert highlighted(tty.capture) == "Allow once", opened
                 assert opened.count("● Renderer consent") == 1 and "$ # exact command line 0" in opened, opened
-                assert "printf approved > renderer-effect" not in opened and "› a" not in opened, opened
+                assert "printf approved > renderer-effect" not in opened, opened
+                assert "a" not in (composer_text(opened) or "").split("\n"), ("the card hides the draft", opened)
                 assert "Workspace" not in opened and "Time limit" not in opened and "Run Bash" not in opened, opened
                 records = set((home / ".config/rui/requests").glob("*.json"))
                 current = fixture.command("session", "inspect", "--store", store, "--session", consent_session)
                 action = current["actionable_permissions"][0]["action"]
                 exact = json.loads(run(home, "action", "inspect", "--store", store, "--session", consent_session, "--action", action))
                 assert exact["arguments"] == arguments
-                drafting = tty.send("\x12\x1b\ry", predicate=lambda: tty.capture.draft("ay", 4))
+                drafting = tty.send("\x12\x1b\ry", predicate=lambda: tty.capture.draft("ay", 2))
                 assert "● Renderer consent" in drafting and highlighted(tty.capture) is None, drafting
                 tty.send("\r", "Not sent: this Action needs a decision")
                 tty.send("\x1b", predicate=lambda: highlighted(tty.capture) == "Allow once")
 
                 def pasted_draft():
-                    screen = tty.capture.screen
-                    return (not tty.capture.synchronized and screen.cursor.y > 0
-                            and screen.display[screen.cursor.y - 1].rstrip() == " › aypasted"
-                            and screen.display[screen.cursor.y].rstrip() == "   text"
-                            and screen.cursor.x == 7)
+                    cursor, box = tty.capture.screen.cursor, composer_box(tty.capture.completed)
+                    return (not tty.capture.synchronized and box is not None
+                            and box.row(cursor.y - 1) == "aypasted" and box.row(cursor.y) == "text"
+                            and cursor.x - box.column == 4)
 
                 drafting = tty.send("\x1b[200~pasted\r\ntext\x1b[201~", predicate=pasted_draft)
                 assert "● Renderer consent" in drafting and highlighted(tty.capture) is None, drafting
@@ -1585,18 +1588,18 @@ def renderer_cases():
             with terminal(session) as tty:
                 tty.send("propose an Action decided elsewhere\r", CHOICE)
                 action = fixture.command("session", "inspect", "--store", store, "--session", session)["actionable_permissions"][0]["action"]
-                tty.send("x", predicate=lambda: tty.capture.draft("x", 3))
+                tty.send("x", predicate=lambda: tty.capture.draft("x", 1))
                 generation = tty.capture.generation
                 run(home, "action", decision, "--store", store, "--session", session, "--action", action)
-                shown = tty.wait(predicate=lambda: marker in conversation_text(tty.capture.completed) and tty.capture.draft("x", 3), after=generation)
+                shown = tty.wait(predicate=lambda: marker in conversation_text(tty.capture.completed) and tty.capture.draft("x", 1), after=generation)
                 for pending in ("Allow once", "● Decided elsewhere"):
                     assert pending not in shown, (decision, shown)
                 assert effect.exists() == (decision == "allow"), decision
                 requests = len(endpoint.requests)
-                tty.send("\x7f", predicate=lambda: tty.capture.draft("", 2))
+                tty.send("\x7f", predicate=lambda: tty.capture.draft("", 0))
                 tty.send("\x1bi", "Copy last answer")
                 assert len(endpoint.requests) == requests, endpoint.requests
-                tty.send("\x1b", predicate=lambda: tty.capture.draft("", 2))
+                tty.send("\x1b", predicate=lambda: tty.capture.draft("", 0))
                 assert CHOICE not in tty.capture.completed, tty.capture.completed
                 tty.caller.send_signal(signal.SIGINT)
                 tty.finish()
@@ -2094,7 +2097,7 @@ def main(selected="all"):
         with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store),
             "--", session], env={**os.environ, "HOME": str(preferences_home)},
         ) as (entered, master):
-            assert "Session:" not in read_terminal(master, "› ")
+            assert "Session:" not in read_terminal(master)
             assert "Copy last answer" in chat_info_frame(master)
             terminal_step(master, "\x03", "Your chats keep working")
             assert entered.wait(timeout=5) == 0
@@ -2262,7 +2265,7 @@ def main(selected="all"):
             with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store), "--", warning_ref],
                 env={**os.environ, "HOME": str(preferences_home)},
             ) as (caller, master):
-                welcome = read_terminal(master, "› ")
+                welcome = read_terminal(master)
                 assert "Permission:" not in welcome, welcome
                 assert "Bash runs without" not in welcome, ("bypass is quiet", welcome)
                 assert "Bash commands can run without asking you" not in welcome, welcome
@@ -2431,13 +2434,13 @@ def main(selected="all"):
         finally:
             dispose_all(lambda: os.close(ready_write))
         try:
-            greeting = read_terminal(master, "› ")
+            greeting = read_terminal(master)
             assert all(noise not in greeting for noise in ("Session:", "Workspace:", "Provider:", "Model:", "Permission:", "Store:", queued)), greeting
             assert "\n  › first input" in conversation_text(greeting) and "\nfirst answer" in conversation_text(greeting), greeting
             binding = chat_info_frame(master)
             bound_session = fixture.command("session", "inspect", "--store", store, "--session", session)["session"]
             assert bound_session["workspace"] == str(workspace.resolve()) and bound_session["connection"] == "codex", bound_session
-            folder = next(row.split("Folder", 1)[1].strip() for row in binding.split("\n")
+            folder = next(row.split("Folder", 1)[1].strip() for row in composer_text(binding).split("\n")
                           if row.strip().startswith("Folder"))
             assert folder.endswith(workspace.resolve().name), binding
             assert folder.startswith(("…/", "~/", "/")), binding
@@ -2625,7 +2628,7 @@ def main(selected="all"):
         with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store),
             "--", failure_session], env={**os.environ, "HOME": str(home)},
         ) as (entered, master):
-            read_terminal(master, "› ")
+            read_terminal(master)
             failed = terminal_step(master, f"/result {failed_key}", "result: failed", composer=True)
             assert "result: failed" in failed, failed
             assert "code: provider_http_422" in failed and "successor done" not in failed, failed
@@ -2806,11 +2809,11 @@ def main(selected="all"):
         with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store),
             "--", control_session], env={**os.environ, "HOME": str(home)},
         ) as (entered, master):
-            greeting = read_terminal(master, "› ")
+            greeting = read_terminal(master)
             assert "Session:" not in greeting, greeting
             assert "\x1b[2J" not in greeting and "\u202e" not in greeting, greeting
             status = chat_info_frame(master)
-            assert shown(folder_row(home, escaped_workspace) + "\n", status), status
+            assert shown(folder_row(home, escaped_workspace) + "\n", composer_text(status) + "\n"), status
             assert "\x1b[2J" not in status and "\u202e" not in status, status
             farewell = terminal_step(master, "\x03", "Resume: ")
             assert entered.wait(timeout=5) == 0
@@ -2826,9 +2829,9 @@ def main(selected="all"):
             env={**os.environ, "HOME": str(home),
                  "PATH": str(resume_bin) + os.pathsep + os.environ["PATH"]},
         ) as (entered, master):
-            read_terminal(master, "› ")
+            read_terminal(master)
             resumed = chat_info_frame(master)
-            assert shown(folder_row(home, escaped_workspace) + "\n", resumed), resumed
+            assert shown(folder_row(home, escaped_workspace) + "\n", composer_text(resumed) + "\n"), resumed
             terminal_step(master, "\x03", "Resume: ")
             assert entered.wait(timeout=5) == 0
             defaults(home, "--store", store)
@@ -2851,7 +2854,7 @@ def main(selected="all"):
             with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store),
                 "--", unsafe_session], env={**os.environ, "HOME": str(home)},
             ) as (entered, master):
-                read_terminal(master, "› ")
+                read_terminal(master)
                 status = chat_info_frame(master)
                 assert "\x1b[2J" not in status and "\u202e" not in status, status
                 assert "Your chats keep working" in terminal_step(master, "\x03", "Your chats keep working")
@@ -2864,7 +2867,7 @@ def main(selected="all"):
         with terminal_process([str(fixture.RUI), "session", "resume", "--store", str(store),
             "--", unsafe_session], env={**os.environ, "HOME": str(home)},
         ) as (entered, master):
-            greeting = read_terminal(master, "› ")
+            greeting = read_terminal(master)
             assert "Session:" not in greeting and "\nsafe result" in conversation_text(greeting), greeting
             status = chat_info_frame(master)
             assert "Copy last answer" in status, status
@@ -2904,7 +2907,7 @@ def main(selected="all"):
             "--", editor_session], env={**os.environ, "HOME": str(home)},
             stdin=slave, stdout=slave, stderr=slave)
         try:
-            read_terminal(master, "› ")
+            read_terminal(master)
             pasted = "a" * 4095 + "\n" + "b" * 4091 + " word"
             started = time.monotonic()
             terminal_bulk(master, "\x1b[200~" + pasted + "\x1b[201~\x1b\x7f", "paste accepted", timeout=60)
@@ -2925,7 +2928,7 @@ def main(selected="all"):
             "--", empty_session], env={**os.environ, "HOME": str(fresh_home)},
             stdin=slave, stdout=slave, stderr=slave)
         try:
-            assert "Recent messages" not in read_terminal(master, "› ")
+            assert "Recent messages" not in read_terminal(master)
             fixture.wait_for(lambda: not termios.tcgetattr(master)[3] & termios.ICANON,
                 "terminal ready for Ctrl+C")
             os.write(master, b"\x03")
@@ -2944,7 +2947,7 @@ def main(selected="all"):
                 "--", empty_session], env={**os.environ, "HOME": str(fresh_home)},
                 stdin=slave, stdout=slave, stderr=subprocess.PIPE)
             try:
-                read_terminal(master, "› ")
+                read_terminal(master)
                 os.write(master, b"\x03")
                 output, errors = terminal_exit(entered, master)
                 assert entered.returncode == 0, errors
@@ -2967,7 +2970,7 @@ def main(selected="all"):
             stdin=slave, stdout=slave, stderr=subprocess.PIPE)
         proxy = None
         try:
-            read_terminal(master, "› ")
+            read_terminal(master)
             chat_info_frame(master)
             before = set(json.loads(run(home, "request", "list")))
             def hold_observation(response):
@@ -3005,10 +3008,10 @@ def main(selected="all"):
             assert "TruncatedResponse" not in stopped and "Not confirmed" not in stopped and "rui host start" not in stopped, stopped
             assert entered.poll() is None, "the Host's stop ended the TUI"
             chat_info_open(master)
-            panel_frame(master, lambda frame: any(row.strip() == "r" for row in frame.split("\n")),
+            panel_frame(master, lambda frame: any(row.strip() == "r" for row in (composer_text(frame) or "").split("\n")),
                         b"\x1b[B\x1b[B\x1b[B\x1b[B\r\x01\x0br")
             panel_frame(master, lambda frame: "Copy last answer" in frame
-                        and not any(row.strip() == "r" for row in frame.split("\n")), b"\x1b")
+                        and not any(row.strip() == "r" for row in (composer_text(frame) or "").split("\n")), b"\x1b")
             model_choice_frame(master, b"\x1b[A\r", query="")
             model_choice_frame(master, b"r", query="r")
             panel_frame(master, lambda frame: not model_choice_shown(frame) and "Copy last answer" in frame, b"\x1b")
@@ -3043,7 +3046,7 @@ def main(selected="all"):
                 stdin=slave, stdout=slave, stderr=subprocess.PIPE)
             served, host = host, None
             try:
-                read_terminal(master, "› ")
+                read_terminal(master)
                 served.send_signal(stop_signal)
                 assert served.wait(timeout=10) >= 0, (stop_signal, served.returncode)
                 stopped = read_terminal(master, "Host stopped · r start")

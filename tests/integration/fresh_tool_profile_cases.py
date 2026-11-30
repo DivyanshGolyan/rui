@@ -8,6 +8,7 @@ from human_cli_fixture import keyed_frame, read_terminal
 from tool_profile_fixture import profile_worlds
 from product_defaults import DEFAULTS, compaction_trigger, start_effort
 from terminal_process import terminal_process
+from terminal_screen import composer_ready
 
 
 PEER_PREFIX = (pathlib.Path(__file__).resolve().parents[2] / "src" / "peer_message.txt").read_text().split("{}")[0]
@@ -89,7 +90,7 @@ def fresh_callers(world, engine):
                     screen.wait(lambda frame: "+ New chat" in frame and "Settings" in frame
                                 and "What shall we work on?" not in frame, "narrow overview ready")
                     screen.keys(b"\x1b[H\r")
-                screen.wait(lambda frame: "What shall we work on?" in frame and screen.capture.draft("", 2),
+                screen.wait(lambda frame: "What shall we work on?" in frame and screen.capture.draft("", 0),
                             "fresh chat composer")
                 session, = references(w) - known
                 profile(w, session, allowed, loaded)
@@ -97,7 +98,7 @@ def fresh_callers(world, engine):
                 assert report["recent_messages"] == [] and report["selected_message"] is None, report
                 assert requests_for(w, session) == []
                 screen.keys(name)
-                screen.wait(lambda frame: screen.capture.draft(name, len(name) + 2), "first task draft")
+                screen.wait(lambda frame: screen.capture.draft(name, len(name)), "first task draft")
                 screen.keys(b"\r")
                 screen.contains(name + " answered")
                 first_request(w, session, loaded)
@@ -138,7 +139,7 @@ def restrictions_and_resume(world, engine):
             assert int(revised["revision"]) == int(original["revision"]) + 1, revised
             with terminal_process([str(fixture.RUI), "session", "resume", "--", session],
                                   env=w.env, cwd=w.workspace) as (caller, master):
-                keyed_frame(master, b"", lambda screen, x, y: "› " in screen)
+                keyed_frame(master, b"", composer_ready)
                 profile(w, session, allowed, loaded, "ask")
                 os.write(master, b"\x03")
                 read_terminal(master, "Your chats keep working while you are away.")

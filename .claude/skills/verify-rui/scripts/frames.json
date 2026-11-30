@@ -956,7 +956,7 @@
         }
       ],
       "expect": [
-        "› What shall we work on?",
+        "What shall we work on?",
         "gpt-6.1-sol"
       ],
       "absent": [
@@ -966,7 +966,7 @@
         "alt+i info"
       ],
       "expect_background": {
-        "› What shall we work on?": "#121933"
+        "What shall we work on?": "#121933"
       },
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
@@ -1108,7 +1108,7 @@
         }
       ],
       "expect": [
-        "› What shall we work on?",
+        "What shall we work on?",
         "gpt-6.1-sol"
       ],
       "absent": [
@@ -1118,7 +1118,7 @@
         "alt+i info"
       ],
       "expect_background": {
-        "› What shall we work on?": "#f3eee2"
+        "What shall we work on?": "#f3eee2"
       },
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
@@ -1465,7 +1465,7 @@
         }
       ],
       "expect": [
-        "› /review this change"
+        "/review this change"
       ],
       "absent": [
         "Unknown command",
@@ -2200,7 +2200,7 @@
         "gpt-6.1-sol"
       ],
       "absent": [
-        "› /effort",
+        "/effort",
         "enter pick",
         "alt+i info"
       ],
@@ -4496,7 +4496,7 @@
         },
         {
           "text": "/help",
-          "within": "\u203a /help",
+          "draft": true,
           "foreground": "#a9b6ec"
         },
         {
@@ -4560,7 +4560,7 @@
         },
         {
           "text": "/verify",
-          "within": "\u203a /verify",
+          "draft": true,
           "foreground": "#d4cebf"
         },
         {
@@ -4609,7 +4609,7 @@
       "expect_style": [
         {
           "text": "/new",
-          "within": "› /new",
+          "draft": true,
           "foreground": "#a9b6ec"
         },
         {
@@ -4678,7 +4678,7 @@
         },
         {
           "text": "/help",
-          "within": "\u203a /help",
+          "draft": true,
           "foreground": "#1f2d6b"
         },
         {
@@ -4743,7 +4743,7 @@
         },
         {
           "text": "/verify",
-          "within": "\u203a /verify",
+          "draft": true,
           "foreground": "#2f2b25"
         },
         {
@@ -4793,7 +4793,7 @@
       "expect_style": [
         {
           "text": "/new",
-          "within": "› /new",
+          "draft": true,
           "foreground": "#1f2d6b"
         },
         {
@@ -4880,7 +4880,7 @@
         "~/code/rui",
         "Backoff stays within time left.",
         "The retry draft is ready.",
-        "› keep this retry draft"
+        "keep this retry draft"
       ],
       "expect_regex": [
         "Context +[0-9,]+ of [0-9,]+"
@@ -4946,7 +4946,7 @@
         "✓",
         "Backoff stays within time left.",
         "The retry draft is ready.",
-        "› keep this retry draft"
+        "keep this retry draft"
       ],
       "expect_regex": [
         "Context +[0-9,]+ of [0-9,]+"
@@ -5690,7 +5690,7 @@
     },
     {
       "name": "focus-chat",
-      "note": "Comparison screen: chat input focused with bright prompt and caret, list selection inactive.",
+      "note": "Comparison screen: chat input focused with bright box edge and caret, list selection inactive.",
       "open": "Focus navigation audit",
       "steps": [
         {
@@ -5699,7 +5699,7 @@
       ],
       "expect": [
         "Focus navigation audit",
-        "›"
+        "─╮"
       ],
       "absent": [
         "Opening…"
@@ -5751,7 +5751,7 @@
     },
     {
       "name": "focus-list-A",
-      "note": "Ship A: focused list row, no chat caret, quiet prompt, unchanged feed.",
+      "note": "Ship A: focused list row, no chat caret, quiet box edge, unchanged feed.",
       "sizes": [
         "140x40"
       ],
@@ -5772,7 +5772,7 @@
       "expect": [
         "Focus navigation audit",
         "The retry draft is ready.",
-        "›"
+        "─╮"
       ],
       "absent": [
         "Opening…"
@@ -6420,7 +6420,7 @@
         "The deadline check now runs"
       ],
       "absent": [
-        "\u203a /new unexpected"
+        "/new unexpected"
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
@@ -6764,7 +6764,7 @@
         "~/code/rui",
         "Backoff stays within time left.",
         "The retry draft is ready.",
-        "› keep this retry draft"
+        "keep this retry draft"
       ],
       "absent": [
         "unknown of",

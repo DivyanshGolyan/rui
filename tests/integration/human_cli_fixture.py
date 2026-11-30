@@ -1,5 +1,5 @@
-from terminal_screen import (VERTICAL_DIVIDER, chat_footer_row, composer_bounds, composer_line,
-                             names_chat, pane_content, split_pane_row)
+from terminal_screen import (VERTICAL_DIVIDER, chat_footer_row, composer_box, composer_empty,
+                             composer_ready, composer_shown, footer_text, names_chat, pane_content, split_pane_row)
 import errno
 import fcntl
 import json
@@ -161,17 +161,6 @@ def dialog_content(row):
     return row[edges[0] + inset:edges[-1]].rstrip()
 
 
-def composer_empty(screen, y):
-    return composer_line(screen, y) in (" ›", " >", " › What shall we work on?", " > What shall we work on?")
-
-
-def composer_ready(screen, x, y):
-    if "Opening…" in screen:
-        return False
-    line = composer_line(screen, y)
-    return x >= 3 and any(line == " " + mark or line.startswith(" " + mark + " ") for mark in ("›", ">"))
-
-
 def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
     capture = terminal_capture(master)
     found = []
@@ -215,8 +204,7 @@ def overview_title(frame):
 
 def overview_frame(master, accept, keys=b"", timeout=15, *, ready=True):
     return keyed_frame(master, keys, lambda screen, x, y: accept(screen) and overview_title(screen)
-                       and not any(re.match(r"\s*[›>](?: |$)", pane_content(row))
-                                   for row in screen.split("\n")), timeout)
+                       and not composer_shown(screen), timeout)
 
 
 def open_new_chat(master, timeout=15):
@@ -229,23 +217,31 @@ def panel_frame(master, accept, keys=b"", timeout=15):
     return keyed_frame(master, keys, lambda screen, x, y: accept(screen), timeout)
 
 
+def chat_info_rows(screen):
+    """The chat info panel inside the composer box: screen rows of its Effort field, its actions and the typing row below."""
+    box = composer_box(screen)
+    assert box is not None, ("composer rules", screen)
+    rows = list(enumerate(box.rows, box.top + 1))
+    effort = next(index for index, row in rows if row.startswith("   Effort"))
+    actions = [index for index, row in rows if row.strip().startswith(("Rename", "Archive", "Copy last answer"))]
+    assert actions, ("chat actions inside the composer", screen)
+    # The typing row is the first drawn row below the actions; an empty draft without a placeholder is the last row.
+    typing = next((index for index, row in rows if index > actions[-1] and row.strip()), box.bottom - 1)
+    assert box.top < effort <= actions[-1] < typing < box.bottom, ("panel above the input", screen)
+    return box, effort, actions, typing
+
+
 def assert_chat_info_layout(screen, *, context=None):
-    rows = screen.split("\n")
-    contents = [pane_content(row) for row in rows]
-    footers = [index for index, row in enumerate(contents) if re.search(r"(?:^|\s)esc$", row)]
-    assert footers == [chat_footer_row(screen)], ("one plain panel footer after the input", screen)
+    contents = [pane_content(row) for row in screen.split("\n")]
+    box, _, actions, _ = chat_info_rows(screen)
+    # The footer row ends in esc; no other row does, inside the box (its side dropped) or outside it.
+    others = [*contents[:box.top], *box.rows, *contents[box.bottom + 1:]]
+    assert re.search(r"(?:^|\s)esc$", footer_text(screen)) and not any(
+        re.search(r"(?:^|\s)esc$", row.rstrip()) for row in others), ("one plain panel footer after the input", screen)
     assert " · info" not in screen and "esc close" not in screen, screen
     assert "alt+i info" not in screen, ("live chat footer must be substituted", screen)
-    bounds = composer_bounds(screen)
-    assert bounds is not None, ("composer rules", screen)
-    prompts = [index for index in range(bounds[0] + 1, bounds[1])
-               if contents[index].strip() in ("›", ">") or contents[index].lstrip().startswith(("› ", "> "))]
-    assert prompts and max(prompts) < footers[0], ("info footer follows input", screen)
-    effort = next(index for index in range(bounds[0] + 1, bounds[1]) if contents[index].startswith("   Effort"))
-    assert bounds[0] < effort < min(prompts), ("panel inside input rules", screen)
-    assert not any(any(char in row for char in ("┌┐└┘" + VERTICAL_DIVIDER)) for row in contents[bounds[0] + 1:bounds[1]]), screen
-    actions = next(index for index in range(bounds[0] + 1, bounds[1]) if "Rename" in contents[index])
-    assert not contents[actions - 1].strip(), ("blank row before chat actions", screen)
+    assert not any(any(char in row for char in ("┌┐└┘" + VERTICAL_DIVIDER)) for row in box.rows), screen
+    assert not box.row(actions[0] - 1).strip(), ("blank row before chat actions", screen)
     assert not any(row.strip().startswith("Context") and "unknown" in row for row in contents), screen
     if context is not None:
         assert any(row.strip().startswith("Context") for row in contents) == context, screen
@@ -254,16 +250,9 @@ def assert_chat_info_layout(screen, *, context=None):
 
 def chat_info_geometry(screen):
     content = [pane_content(row) for row in screen.split("\n")]
-    bounds = composer_bounds(screen)
-    assert bounds is not None, ("composer rules", screen)
-    panel_rows = range(bounds[0] + 1, bounds[1])
-    effort = next(index for index in panel_rows if content[index].startswith("   Effort"))
-    composer = next(index for index in panel_rows if content[index].rstrip() in (" ›", " >") or content[index].startswith((" › ", " > ")))
-    actions = [index for index in panel_rows
-               if content[index].strip().startswith(("Rename", "Archive", "Copy last answer"))]
-    assert actions and bounds[0] < effort <= actions[-1] < composer < bounds[1], screen
-    return {"top": bounds[0], "input": composer, "footer": chat_footer_row(screen),
-            "feed": content[:bounds[0]], "rows": content}
+    box, _, _, typing = chat_info_rows(screen)
+    return {"top": box.top, "input": typing, "footer": chat_footer_row(screen),
+            "feed": content[:box.top], "rows": content}
 
 
 
@@ -298,7 +287,10 @@ def app_settings_open(master):
 
 
 def model_choice_details(screen):
-    rows = [dialog_content(row) for row in screen.split("\n")]
+    # The chat-info panel draws inside the composer box: read its rows from the box's edge, without the side.
+    box = composer_box(screen)
+    rows = [dialog_content(row) if box is None or box.row(y) is None else box.row(y)
+            for y, row in enumerate(screen.split("\n"))]
     field = next((index for index, row in enumerate(rows) if row.startswith("   Model")), None)
     matches = []
     more = None
@@ -379,13 +371,14 @@ def app_model_open(master, query=b"", *, catalog=None):
     return shown
 
 
-def read_terminal(master, marker, timeout=15, preserve_colour=False, *, composer=False, redraw=False, initial=b"", fresh=False):
+def read_terminal(master, marker=None, timeout=15, preserve_colour=False, *, composer=False, redraw=False, initial=b"", fresh=False):
     del preserve_colour, redraw
     capture = terminal_capture(master)
     limit = 1024 * 1024
-    assert len(marker.encode()) < limit, "terminal marker exceeds retained output bound"
+    # Without a marker the wait is for the chat to take typing: the composer drawn with the cursor in it.
+    assert marker is None or len(marker.encode()) < limit, "terminal marker exceeds retained output bound"
     frames = []
-    state = {"marker": marker == "› ", "ready": False, "retained": 0}
+    state = {"marker": marker is None, "ready": False, "retained": 0}
     received = 0
     raw = bytearray()
 
@@ -401,7 +394,7 @@ def read_terminal(master, marker, timeout=15, preserve_colour=False, *, composer
             state["ready"] = True
 
     def reached():
-        return state["marker"] and (state["ready"] or (not composer and marker != "› "))
+        return state["marker"] and (state["ready"] or (not composer and marker is not None))
 
     capture.listener = observe
     plain_start = capture.plain_total
@@ -410,7 +403,7 @@ def read_terminal(master, marker, timeout=15, preserve_colour=False, *, composer
         return capture.plain_since(plain_start)
 
     def reached_plain():
-        if marker != "› " and not composer and marker in plain():
+        if marker is not None and not composer and marker in plain():
             state["marker"] = True
         return reached()
 
@@ -439,7 +432,7 @@ def read_terminal(master, marker, timeout=15, preserve_colour=False, *, composer
             deadline += time.monotonic() - before
     except AssertionError as error:
         error.terminal_metadata = {"received_bytes": received, "frames": len(frames),
-            "marker_bytes": len(marker.encode()), "composer": composer, "tail": bytes(raw[-4096:])}
+            "marker_bytes": len((marker or "").encode()), "composer": composer, "tail": bytes(raw[-4096:])}
         raise
     finally:
         capture.listener = None

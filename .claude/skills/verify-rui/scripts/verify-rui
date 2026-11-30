@@ -38,7 +38,8 @@ SCRATCH_PARENT = pathlib.Path("/private/tmp" if sys.platform == "darwin" else "/
 HERE = pathlib.Path(__file__).resolve()
 if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_screen.py").is_file():
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
-    from terminal_screen import DIVIDER_GLYPHS, DIVIDER_PATTERN, RULE_GLYPHS, RULE_PATTERN, split_pane_row
+    from terminal_screen import (DIVIDER_GLYPHS, DIVIDER_PATTERN, RULE_GLYPHS, RULE_PATTERN, box_rule, composer_box,
+                                 composer_ready as composer_takes_typing, footer_text, split_pane_row, PANE_COLUMN)
 REPO_URL = "https://github.com/DivyanshGolyan/rui.git"
 
 
@@ -1260,12 +1261,13 @@ def frames(run, name):
 
 
 def composer_ready(screen, cursor):
-    lines = screen.split("\n")
-    x, y = cursor
-    if "Opening…" in screen or y >= len(lines):
-        return False
-    line = lines[y]
-    return x >= 2 and (line in ("›", " ›", " >") or line.startswith(("› ", " › ", " > ")))
+    return composer_takes_typing(screen, *cursor)
+
+
+def composer_row(screen, cursor):
+    """The composer's text on the cursor's row, from the box's left edge, or None off the composer."""
+    box = composer_box(screen)
+    return None if box is None else box.row(cursor[1])
 
 
 def cmd_wait(args):
@@ -1407,7 +1409,7 @@ def cmd_journey(args):
     before_captures = run.rui_cmd("request", "list").stdout
     try:
         helper("term", str(run.root), name, "--surface", args.surface, "--session", "demo", "--size", args.size)
-        opened = helper("wait", str(run.root), name, "--marker", "›", "--composer", "--timeout", "20")
+        opened = helper("wait", str(run.root), name, "--composer", "--timeout", "20")
         gen = json.loads(opened.stdout.splitlines()[0])["gen"]
         step("open: composer ready", True, gen=gen)
         helper("screen", str(run.root), name, "--label", "01-opened")
@@ -1415,11 +1417,12 @@ def cmd_journey(args):
         step("no input received before first injection", not initial_input or not [i for i in initial_input if not i["text"].startswith("\x1b[")],
              received=[i["text"] for i in initial_input])
         helper("send", str(run.root), name, "--text", text)
-        drafted = helper("wait", str(run.root), name, "--marker", "› " + text, "--after", str(gen), "--timeout", "10")
+        drafted = helper("wait", str(run.root), name, "--marker", text, "--composer", "--after", str(gen), "--timeout", "10")
         frame = json.loads(drafted.stdout.splitlines()[0])
-        draft_line = drafted.stdout.splitlines()[1:][frame["cursor"][1]]
-        step("draft cells show exactly the typed text at the caret row", draft_line == "› " + text and frame["cursor"][0] == 2 + len(text),
-             line=draft_line, cursor=frame["cursor"])
+        screen = "\n".join(drafted.stdout.splitlines()[1:])
+        draft_line, box = composer_row(screen, frame["cursor"]), composer_box(screen)
+        step("draft cells show exactly the typed text at the caret row",
+             draft_line == text and frame["cursor"][0] - box.column == len(text), line=draft_line, cursor=frame["cursor"])
         helper("screen", str(run.root), name, "--label", "02-draft")
         helper("send", str(run.root), name, "--keys", "Enter")
         answered = helper("wait", str(run.root), name, "--marker", "Fixture answer", "--composer", "--after", str(frame["gen"]), "--timeout", "20")
@@ -1478,7 +1481,7 @@ def cmd_replay(args):
         die("source terminal received no input")
     subprocess.run([sys.executable, str(HERE), "term", str(run.root), args.name, "--surface", "pty",
                     "--session", args.session, "--size", args.size], check=True, capture_output=True)
-    subprocess.run([sys.executable, str(HERE), "wait", str(run.root), args.name, "--marker", "›", "--composer",
+    subprocess.run([sys.executable, str(HERE), "wait", str(run.root), args.name, "--composer",
                     "--timeout", "20"], check=True, capture_output=True)
     start, origin = time.monotonic_ns(), chunks[0]["t_ns"]
     for chunk in chunks:
@@ -1520,7 +1523,7 @@ PHYSICAL_STEPS = [
     ("pgup", "Press  Page Up  twice  (laptop: fn + Up arrow).", "pgup", 40),
     ("ctrl-g", "Press  Control-G  (back to the latest messages).", "ctrl_g", 30),
     ("wheel-up", "Over the Rui window, scroll the mouse wheel or trackpad UP a few notches.", "wheel_up", 40),
-    ("wheel-down", "Scroll DOWN until you are back at the bottom (the  ›  prompt is live).", "wheel_down", 40),
+    ("wheel-down", "Scroll DOWN until you are back at the bottom (the input box is live).", "wheel_down", 40),
     ("arrows", "Press  Up arrow  three times, then  Down arrow  three times.", "arrows", 40),
     ("esc", "Press  Page Up  once, then  Esc.", "esc", 40),
     ("consent", "TYPE:  consent check   then press  Enter.", "consent_shown", 60),
@@ -1582,8 +1585,7 @@ class Grader:
     def type(self):
         chunks, data = self.received()
         typed = [c for c in chunks if not c["text"].startswith("\x1b")]
-        shown = any("› hello physical" in f["screen"].split("\n")[f["cursor"][1]] for f in self.new_frames()
-                    if f["cursor"][1] < len(f["screen"].split("\n")))
+        shown = any(composer_row(f["screen"], f["cursor"]) == "hello physical" for f in self.new_frames())
         return (b"hello physical" in data and shown and len(typed) >= 5 and b"\x1b[200~" not in data,
                 {"typed_chunks": len(typed), "paste_marker": b"\x1b[200~" in data, "draft_shown": shown,
                  "non_key_bytes": [c["text"] for c in chunks if c["text"].startswith("\x1b")]})
@@ -1825,7 +1827,7 @@ def cmd_physical(args):
                 time.sleep(0.1)
             if (physical / "coach-view.pid").exists():
                 run.own("coach-view", int((physical / "coach-view.pid").read_text()))
-        subprocess.run([sys.executable, str(HERE), "wait", str(run.root), "phys", "--marker", "›", "--composer", "--timeout", "30"],
+        subprocess.run([sys.executable, str(HERE), "wait", str(run.root), "phys", "--composer", "--timeout", "30"],
                        check=True, capture_output=True)
         if args.smoke:
             subprocess.run([sys.executable, str(HERE), "screen", str(run.root), "phys", "--label", "smoke-composer"], capture_output=True)
@@ -1849,7 +1851,7 @@ def cmd_physical(args):
             if not args.rehearse:
                 subprocess.run([sys.executable, str(HERE), "gui", str(run.root), "phys-tmux", "--open", "--app", args.app],
                                check=True, capture_output=True)
-            subprocess.run([sys.executable, str(HERE), "wait", str(run.root), "phys-tmux", "--marker", "›", "--composer", "--timeout", "30"],
+            subprocess.run([sys.executable, str(HERE), "wait", str(run.root), "phys-tmux", "--composer", "--timeout", "30"],
                            check=True, capture_output=True)
             run_steps("phys-tmux", TMUX_STEPS, "client")
     finally:
@@ -2243,14 +2245,15 @@ def validate_scenario(data, sizes=None):
                 for rule in styles), f"{name}: expect_dim requires text, dim and optional positive min_columns")
         spans = state.get("expect_style", [])
         require(isinstance(spans, list) and all(isinstance(rule, dict)
-                and set(rule) <= {"text", "within", "bold", "foreground"} and bool({"bold", "foreground"} & set(rule))
+                and set(rule) <= {"text", "within", "draft", "bold", "foreground"} and bool({"bold", "foreground"} & set(rule))
+                and type(rule.get("draft", False)) is bool
                 and isinstance(rule.get("text"), str) and rule["text"] and "\n" not in rule["text"]
                 and isinstance(rule.get("within", rule["text"]), str) and rule["text"] in rule.get("within", rule["text"])
                 and "\n" not in rule.get("within", "")
                 and type(rule.get("bold", False)) is bool
                 and ("foreground" not in rule or isinstance(rule["foreground"], str)
                      and re.fullmatch(r"#[0-9a-fA-F]{6}", rule["foreground"]) is not None)
-                for rule in spans), f"{name}: expect_style requires text, optional within holding it, and bold or #rrggbb foreground")
+                for rule in spans), f"{name}: expect_style requires text, optional within holding it, optional boolean draft, and bold or #rrggbb foreground")
         adjacent = state.get("expect_next", {})
         require(isinstance(adjacent, dict) and all(isinstance(row, str) and row and "\n" not in row
                 and isinstance(detail, str) and detail and "\n" not in detail for row, detail in adjacent.items()),
@@ -2754,10 +2757,14 @@ def frame_split_row(line, column=None):
         if char in DIVIDER_GLYPHS:
             right = line[index + 1:].strip()
             left = line[:index]
-            if (left and any(set(left) <= {glyph} for glyph in RULE_GLYPHS)) or (right and any(set(right) <= {glyph} for glyph in RULE_GLYPHS)):
+            if (left and any(set(left) <= {glyph} for glyph in RULE_GLYPHS)) or (right and any(set(right) <= {glyph} for glyph in RULE_GLYPHS)) \
+                    or box_rule(right):
                 return split_pane_row(line, frame_cell_width(left))
         elif char in "┼┤+":
             left, right = line[:index], line[index + 1:]
+            # An ASCII composer box's rule also ends in +; a sidebar junction sits on the pane column or leads on.
+            if char == "+" and not right and frame_cell_width(left) != PANE_COLUMN:
+                continue
             if left and any(set(left) <= {glyph} for glyph in RULE_GLYPHS):
                 return split_pane_row(line, frame_cell_width(left))
     return "", "", line
@@ -2809,17 +2816,7 @@ def frame_wait(run, terminal, text, absent=False, timeout=20, allow_exit=False, 
             return False
         if not empty_composer:
             return True
-        lines = capture.completed.split("\n")
-        x, y = capture.frame.cursor
-        if y >= len(lines):
-            return False
-        column = frame_divider_column(lines)
-        if column is None and x > 40:
-            column = 40
-        line = frame_split_row(lines[y], column)[2].strip()
-        if column is None:
-            line = re.split(DIVIDER_PATTERN, line)[-1].strip()
-        return capture.frame.visible and line in ("›", ">")
+        return capture.frame.visible and composer_row(capture.completed, capture.frame.cursor) == ""
     terminal.wait(ready,
                   f"{'absence of ' if absent else ''}{text!r}", timeout, allow_exit)
 
@@ -3010,7 +3007,7 @@ def frame_initial_ready(terminal, first_wait=None, allow_exit=False):
                           for label in ("ChatGPT", "API key"))
                   and any(re.search(side + re.escape(close) + r"(?: {2,}\S|" + end + ")", text, re.M)
                           for close in frame_wording("Close")))
-        return (("›" in text or ("Settings" in text and frame_wording_contains("+ New chat", text)) or guided)
+        return ((composer_box(text) is not None or ("Settings" in text and frame_wording_contains("+ New chat", text)) or guided)
                 and "Opening…" not in text and (not first_wait or frame_wording_contains(first_wait, text)))
 
     terminal.wait(ready, "initial screen ready" + (f" with {first_wait!r}" if first_wait else ""),
@@ -3064,8 +3061,9 @@ def frame_row_failure(state, plain):
     return None
 
 
-def frame_marker_cells(frame, text, compatible=False):
-    for row in frame.cells:
+def frame_marker_cells(frame, text, compatible=False, *, draft=False):
+    # With draft, only the cursor's row: the composer row the user is typing on, not a list drawn above it.
+    for row in (frame.cells[frame.cursor.y:frame.cursor.y + 1] if draft else frame.cells):
         plain = "".join(cell.data for cell in row)
         markers = (text, *sorted(frame_wording(text) - {text})) if compatible else (text,)
         for marker in markers:
@@ -3098,9 +3096,9 @@ def frame_dim_failure(state, frame):
 def frame_style_failure(state, frame):
     for rule in state.get("expect_style", []):
         text, within = rule["text"], rule.get("within", rule["text"])
-        cells = frame_marker_cells(frame, within)
+        cells = frame_marker_cells(frame, within, draft=rule.get("draft", False))
         if cells is None:
-            return f"missing style specimen {within!r}"
+            return f"missing style specimen {within!r}" + (" in the draft" if rule.get("draft") else "")
         start, offset, span = within.index(text), 0, []
         for cell in cells:
             end = offset + len(cell.data)
@@ -3338,50 +3336,19 @@ def frame_upgrade_viewport(run, terminal, state):
 def frame_chat_ready(plain, witness=None, empty=False):
     if any(marker in plain for marker in ("Opening…", "Reading this chat", "Reading this Session", "Host paused", "Notifications")):
         return False
+    box = composer_box(plain)
+    if box is None or (empty and box.rows not in {("",), *((text,) for text in frame_wording("What shall we work on?"))}):
+        return False
+    if not footer_text(plain).strip():
+        return False
     lines = plain.splitlines()
+    column = frame_divider_column(lines)
 
-    def is_rule(line):
-        line = line.strip()
-        return bool(line) and any(set(line) == {glyph} for glyph in RULE_GLYPHS)
+    def pane(line):
+        _, found, text = frame_split_row(line, column)
+        return text if found or column is None else ""
 
-    for index in range(max(1, len(lines) - 6), len(lines) - 1):
-        left, divider, right = frame_split_row(lines[index])
-        if divider:
-            if not is_rule(right):
-                continue
-            column = frame_cell_width(left)
-        elif is_rule(lines[index]):
-            column = None
-        else:
-            continue
-
-        def pane(line):
-            if column is None:
-                return line
-            _, found, text = frame_split_row(line, column)
-            return text if found else ""
-
-        top = next((i for i in range(index - 1, -1, -1) if is_rule(pane(lines[i]))), None)
-        if top is None or top + 1 >= index:
-            continue
-        prompt = pane(lines[top + 1])
-        if re.match(r"^\s*[›>](?:\s|$)", prompt) is None:
-            continue
-        if empty and (top + 2 != index or not any(
-                re.fullmatch(r"\s*[›>]\s+" + re.escape(placeholder) + r"\s*", prompt)
-                for placeholder in frame_wording("What shall we work on?"))):
-            continue
-        footer = []
-        for line in lines[index + 1:index + 4]:
-            text = pane(line)
-            if is_rule(text):
-                break
-            footer.append(text)
-        if not any(line.strip() for line in footer):
-            continue
-        if witness is None or any(witness in pane(line) for line in lines[:top]):
-            return True
-    return False
+    return witness is None or any(witness in pane(line) for line in lines[:box.top])
 
 
 def frame_failure_settled(terminal, before):
@@ -4435,7 +4402,7 @@ def main():
     p.add_argument("run"); p.add_argument("name"); p.add_argument("signal", choices=["INT", "TERM", "HUP"])
     p.set_defaults(func=cmd_signal)
     p = sub.add_parser("wait", help="wait for a committed frame containing MARKER")
-    p.add_argument("run"); p.add_argument("name"); p.add_argument("--marker", required=True)
+    p.add_argument("run"); p.add_argument("name"); p.add_argument("--marker", default="")
     p.add_argument("--absent"); p.add_argument("--composer", action="store_true"); p.add_argument("--after", type=int)
     p.add_argument("--timeout", type=float, default=15); p.add_argument("--allow-exit", action="store_true")
     p.set_defaults(func=cmd_wait)

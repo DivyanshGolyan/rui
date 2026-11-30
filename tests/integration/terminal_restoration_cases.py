@@ -25,6 +25,7 @@ from host_process import HostStartError, READY_TRANSPORT, canonical_fixture_root
 import os_semantics
 from product_defaults import DEFAULTS
 from terminal_restoration_fixture import assert_file_flags, preserve_renderer_comparison, stop_receipt_case
+from terminal_screen import composer_text
 
 
 PROBE = r"""
@@ -1023,7 +1024,7 @@ def consent_boundary_cases(state):
                 "--", session], stdin=slave, stdout=slave, stderr=subprocess.PIPE,
                 env={**os.environ, "HOME": str(home), "NO_COLOR": "1",
                     "RUI_TEST_ACTION_READY_FD": str(write_ready)}, pass_fds=(write_ready,))
-            human.read_terminal(master, "› ")
+            human.read_terminal(master)
             records = home / ".config/rui/requests"
             os.write(master, b"propose command\r")
             human.read_terminal(master, human.CHOICE)
@@ -1031,7 +1032,7 @@ def consent_boundary_cases(state):
             before = set(records.glob("*.json"))
             if case == "paste":
                 human.keyed_frame(master, b"\x1b[200~pasted\r\ntext\x1b[201~",
-                    lambda screen, x, y: " › pasted" in screen and "   text" in screen and human.CHOICE not in screen)
+                    lambda screen, x, y: composer_text(screen) == "pasted\ntext" and human.CHOICE not in screen)
                 assert set(records.glob("*.json")) == before, "paste at the choice captured a decision"
                 assert not (root / "effect").exists(), "paste at the choice ran Bash"
                 human.keyed_frame(master, b"\x1b",
@@ -1193,7 +1194,7 @@ def decision_reporting_cases(state):
                 caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store), session],
                     env={**os.environ, "HOME": str(home), "RUI_TEST_ACTION_READY_FD": str(write_ready)},
                     pass_fds=(write_ready,), stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-                human.read_terminal(master, "› ")
+                human.read_terminal(master)
 
                 def hold(response):
                     received.set()

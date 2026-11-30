@@ -1,4 +1,5 @@
-from terminal_screen import BOX_BOTTOM_RIGHT, HORIZONTAL_RULE, VERTICAL_DIVIDER, footer_text
+from terminal_screen import (BOX_BOTTOM_RIGHT, HORIZONTAL_RULE, PLACEHOLDER, VERTICAL_DIVIDER, chat_footer_row,
+                             cell_width, composer_box, composer_bounds, composer_line, footer_text)
 import json
 import os
 import select
@@ -18,9 +19,6 @@ from human_cli_fixture import (
     chat_info_geometry,
     footer_click,
     assert_model_choice,
-    composer_line,
-    composer_bounds,
-    chat_footer_row,
     conversation_text,
     keyed_frame,
     model_choice_frame,
@@ -146,23 +144,14 @@ class Chrome:
 
 
 def composing(screen, draft):
-    """The composer's one text row reads `› draft` (or the placeholder) between the rules, with the │ at its right edge."""
-    bounds = composer_bounds(screen)
-    if bounds is None or bounds[1] != bounds[0] + 2:
-        return False
-    text = composer_line(screen, bounds[0] + 1).rstrip().removesuffix(VERTICAL_DIVIDER).strip()
-    expected = {("› " + draft).strip()}
-    if not draft:
-        expected.add("› What shall we work on?")
-    return text in expected
+    """The composer box holds one row reading `draft`, or the placeholder when the draft is empty."""
+    box = composer_box(screen)
+    return box is not None and box.boxed and box.rows in {(draft,), (draft or PLACEHOLDER,)}
 
 
 def composing_lines(screen, first, second):
-    bounds = composer_bounds(screen)
-    if bounds is None:
-        return False
-    lines = [composer_line(screen, index).strip() for index in range(bounds[0] + 1, bounds[1])]
-    return len(lines) >= 2 and lines[0] in ("› " + first, "> " + first) and lines[1] == second
+    box = composer_box(screen)
+    return box is not None and box.boxed and box.rows[:2] == (first, second)
 
 
 def latest(screen, text):
@@ -494,17 +483,16 @@ def assert_plain_panel(master, screen, *, left=None):
     capture = terminal_capture(master)
     frame = capture.frame
     assert frame.text == screen, (frame.text, screen)
-    def pane_cells(index):
-        cells = frame.cells[index]
-        divider = next((column for column, cell in enumerate(cells) if cell.data == VERTICAL_DIVIDER), None)
-        return cells[divider + 1:] if divider is not None else cells
-
-    bounds = composer_bounds(screen)
-    if bounds is None:
+    box = composer_box(screen)
+    if box is None:
         return
-    prompt = next(index for index in range(bounds[0] + 1, bounds[1])
-                  if composer_line(screen, index).startswith((" ›", " >")))
-    assert prompt > bounds[0] + 1, ("panel between lifted rule and draft", screen)
+
+    def pane_cells(index):
+        return frame.cells[index][box.column:]
+
+    # The draft is one line, so it is the box's last row; the panel takes the rows above it.
+    prompt = box.bottom - 1
+    assert prompt > box.top + 1 and box.row(prompt).strip(), ("panel between lifted rule and draft", screen)
     plain = frame.colors(pane_cells(prompt)[-1])[1]
     if left is not None:
         assert footer(screen).split() == left.split() + ["esc"], screen
@@ -512,9 +500,8 @@ def assert_plain_panel(master, screen, *, left=None):
             # The bottom rule keeps the rule colour; only the footer's text takes the plain style.
             assert cell.data in (HORIZONTAL_RULE, BOX_BOTTOM_RIGHT, " ") or frame.colors(cell)[1] == plain, screen
     backgrounds = set()
-    for index in range(bounds[0] + 1, prompt):
-        line = composer_line(screen, index)
-        assert not any(char in line for char in ("┌┐└┘" + VERTICAL_DIVIDER)), screen
+    for index in range(box.top + 1, prompt):
+        assert not any(char in box.row(index) for char in ("┌┐└┘" + VERTICAL_DIVIDER)), screen
         for cell in pane_cells(index):
             backgrounds.add(frame.colors(cell)[1])
     assert plain in backgrounds and len(backgrounds) <= 2, ("plain panel plus selection bar", backgrounds, screen)
@@ -567,7 +554,7 @@ def pages_case():
             release.set()
             chrome.frame(master, b"", lambda screen: "◝ Held call · " in screen)
             working = chat_info_open(master)
-            assert rows(working)[-1].endswith("esc"), working
+            assert footer(working).endswith("esc"), working
             returned = chrome.frame(master, b"\x1b", lambda screen:
                                     "◝ Held call · " in screen and marker(screen) is None
                                     and footer(screen).endswith("▪ stop")
@@ -600,8 +587,7 @@ def info_natural_height_case():
             chrome.frame(master, b"", lambda screen: "FEED-24" in screen and "Opening…" not in screen)
             live = chrome.frame(master, b"kept draft", lambda screen:
                                 "FEED-24" in screen and "kept draft" in screen)
-            draft_row = next(index for index in range(height)
-                             if composer_line(live, index).rstrip() == " › kept draft")
+            draft_row = next(index for index in range(height) if composer_box(live).row(index) == "kept draft")
             for field, marker in (("Model", "gpt-6-sol"), ("Effort", "low")):
                 choice = chrome.frame(master, footer_click(live, marker=marker),
                                       lambda screen, field=field: field in conversation_text(screen)
@@ -612,7 +598,8 @@ def info_natural_height_case():
                 live = chrome.frame(master, b"\x1b", lambda screen:
                                     "✓" not in conversation_text(screen) and "FEED-24" in screen and "kept draft" in screen)
             assert "alt+i info" not in live, live
-            columns = [width - 1]
+            # The info chip is the footer's last cell, just inside the bottom rule's closing "─╯".
+            columns = [cell_width(live.split("\n")[chat_footer_row(live)].rstrip()) - 3]
             opened = None
             for column in columns:
                 opened = chrome.frame(master, footer_click(live, column=column),
@@ -791,7 +778,8 @@ def configure_refresh_case():
 
 def configure_receipt_case():
     def draft_visible(frame):
-        return any(composer_line(frame, index).rstrip() == " › next draft" for index in range(len(rows(frame))))
+        box = composer_box(frame)
+        return box is not None and "next draft" in box.rows
     for b_unknown in (False, True):
         responses = [fixture.sse_answer("seed-a", "r1", "m1", "SEED A")[0],
                      fixture.sse_answer("seed-b", "r2", "m2", "SEED B")[0]]
