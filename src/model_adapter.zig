@@ -32,8 +32,7 @@ pub fn remembered(memos: *HistoryMemos) store.HistoricalStart.Remembered {
 
 fn rememberedOf(context: *anyopaque, session: []const u8) ?store.HistoricalResume {
     const memos: *const HistoryMemos = @ptrCast(@alignCast(context));
-    const slot = history_memo.sessionSlot(memos.entries, session) orelse return null;
-    const memo = &memos.entries[slot].memo.?;
+    const memo = memos.held(session) orelse return null;
     return .{
         .after_position = memo.history_position,
         .group_cursor = memo.tool_group_cursor,
@@ -4654,7 +4653,7 @@ test "find_tools declares a found tool on the next request without losing the me
     defer arena.deinit();
     const find = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     const found = try @import("find_tools.zig").read(&setup.storage, arena.allocator(), &find);
-    try @import("find_tools.zig").settle(&setup.storage, &find, &found, arena.allocator(), .{});
+    try @import("find_tools.zig").settle(&setup.storage, &find, &found, null, arena.allocator(), .{});
     admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     binding = try admitted.permit.consume();
     try std.testing.expectEqual(covered, try expectMemoRebuildEqual(&setup, binding, &memos, .{}));
