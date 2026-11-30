@@ -1614,6 +1614,26 @@ test "one link keeps its address across plain quiet and ink labels without stori
     }
 }
 
+fn prepareAtEverySplit(comptime limit: usize, input: []const u8, reference: *Sized(limit, true)) !void {
+    for (0..input.len + 1) |split| {
+        errdefer std.debug.print("transcript split {d}/{d}\n", .{ split, input.len });
+        var view: Sized(limit, true) = .{ .bytes = @splat(0), .styles = @splat(0), .control = @splat(0) };
+        try view.append(input[0..split]);
+        try view.append(input[split..]);
+        try view.prepare();
+
+        // Compare the entire prepared document with unused buffer space zeroed.
+        @memset(view.bytes[view.length..], 0);
+        @memset(view.styles[view.length..], 0);
+        @memset(view.control[view.control_length..], 0);
+        if (split == 0) {
+            reference.* = view;
+        } else {
+            try std.testing.expectEqualDeep(reference.*, view);
+        }
+    }
+}
+
 test "wrapped code keeps its own indent across widths clipping and scripts without line metadata" {
     const Renderer = @import("AnswerRenderer.zig");
     const content = "abcdefghijkl";
@@ -1627,37 +1647,33 @@ test "wrapped code keeps its own indent across widths clipping and scripts witho
         try renderer.feed(prefix);
         try renderer.feed(content ++ "\n\n```\nafter\n");
         try renderer.finish();
-        for (0..output.written().len + 1) |split| {
-            var view: Sized(256, true) = .{};
-            try view.append(output.written()[0..split]);
-            try view.append(output.written()[split..]);
-            try view.prepare();
-            try std.testing.expectEqual(2 * @sizeOf(@TypeOf(view.bytes)), @sizeOf(@TypeOf(view.styles)));
-            for (1..21) |width_value| {
-                const width: u16 = @intCast(width_value);
-                const indent = @min(if (std.mem.indexOfScalar(u8, prefix, '\t') != null) prefix.len * 8 else prefix.len, width - 1);
-                const body_width = width - indent;
-                const wrapped = (content.len + body_width - 1) / body_width;
-                for ([_]bool{ false, true }) |colour| for (0..wrapped) |skip| {
-                    var screen: TestScreen = undefined;
-                    const window = screen.window(width, 14);
-                    window.fill(.{ .style = plain });
-                    const drawn = view.draw(window, .{ .row = @intCast(skip) }, true, colour, plain, colours);
-                    const measured = view.measure(.{ .width = width, .method = .unicode }, .{ .row = @intCast(skip) }, 14);
-                    try std.testing.expectEqual(measured.rows, drawn.rows);
-                    for (0..wrapped - skip) |row| {
-                        for (0..indent) |col| try std.testing.expectEqualStrings(" ", screen.screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
-                        const from = (row + skip) * body_width;
-                        for (0..@min(body_width, content.len - from)) |col| {
-                            try std.testing.expectEqualStrings(content[from + col ..][0..1], screen.screen.readCell(@intCast(col + indent), @intCast(row)).?.char.grapheme);
-                        }
+        var view: Sized(256, true) = undefined;
+        try prepareAtEverySplit(256, output.written(), &view);
+        try std.testing.expectEqual(2 * @sizeOf(@TypeOf(view.bytes)), @sizeOf(@TypeOf(view.styles)));
+        for (1..21) |width_value| {
+            const width: u16 = @intCast(width_value);
+            const indent = @min(if (std.mem.indexOfScalar(u8, prefix, '\t') != null) prefix.len * 8 else prefix.len, width - 1);
+            const body_width = width - indent;
+            const wrapped = (content.len + body_width - 1) / body_width;
+            for ([_]bool{ false, true }) |colour| for (0..wrapped) |skip| {
+                var screen: TestScreen = undefined;
+                const window = screen.window(width, 14);
+                window.fill(.{ .style = plain });
+                const drawn = view.draw(window, .{ .row = @intCast(skip) }, true, colour, plain, colours);
+                const measured = view.measure(.{ .width = width, .method = .unicode }, .{ .row = @intCast(skip) }, 14);
+                try std.testing.expectEqual(measured.rows, drawn.rows);
+                for (0..wrapped - skip) |row| {
+                    for (0..indent) |col| try std.testing.expectEqualStrings(" ", screen.screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
+                    const from = (row + skip) * body_width;
+                    for (0..@min(body_width, content.len - from)) |col| {
+                        try std.testing.expectEqualStrings(content[from + col ..][0..1], screen.screen.readCell(@intCast(col + indent), @intCast(row)).?.char.grapheme);
                     }
-                    for (0..wrapped - skip + 1) |row| for (0..width) |col| {
-                        try std.testing.expectEqual(if (colour) colours.band else plain.bg, screen.screen.readCell(@intCast(col), @intCast(row)).?.style.bg);
-                    };
-                    try std.testing.expectEqual(plain.bg, screen.screen.readCell(0, @intCast(wrapped - skip + 1)).?.style.bg);
+                }
+                for (0..wrapped - skip + 1) |row| for (0..width) |col| {
+                    try std.testing.expectEqual(if (colour) colours.band else plain.bg, screen.screen.readCell(@intCast(col), @intCast(row)).?.style.bg);
                 };
-            }
+                try std.testing.expectEqual(plain.bg, screen.screen.readCell(0, @intCast(wrapped - skip + 1)).?.style.bg);
+            };
         }
     }
 }
@@ -1677,34 +1693,30 @@ test "one line band owner covers adjacent code, selected tool, output and plain 
     try input.feed(tool_fold.heading_marker ++ "✓ B\nafter\n");
     const plain: vaxis.Style = .{ .fg = .{ .index = 255 }, .bg = .{ .index = 19 } };
     const colours: Colours = .{ .band = .{ .index = 61 }, .selection = .{ .index = 62 }, .quiet = .{ .index = 63 } };
-    for (0..input.length + 1) |split| {
-        var view: Sized(1024, true) = .{};
-        try view.append(input.bytes[0..split]);
-        try view.append(input.bytes[split..input.length]);
-        try view.prepare();
-        for (8..18) |width_value| {
-            const width: u16 = @intCast(width_value);
-            const code_rows = (12 + width_value - 3) / (width_value - 2);
-            const selected = 2 + code_rows;
-            const plain_start = selected + 4;
-            for ([_]bool{ false, true }) |colour| {
-                var screen: TestScreen = undefined;
-                const window = screen.window(width, 14);
-                window.fill(.{ .style = plain });
-                _ = view.draw(window, .{}, true, colour, plain, colours);
-                for (0..14) |row| for (0..width) |column| {
-                    const cell = screen.screen.readCell(@intCast(column), @intCast(row)).?;
-                    const band = row > 0 and row < plain_start;
-                    const expected = if (!colour or !band) plain.bg else if (row == selected) colours.selection else colours.band;
-                    try std.testing.expectEqual(expected, cell.style.bg);
-                    if (view.cellOffset(cell) != null) {
-                        const quiet = colour and (row > selected and row <= selected + 3);
-                        try std.testing.expectEqual(if (quiet) colours.quiet else plain.fg, cell.style.fg);
-                    }
-                };
-                try std.testing.expectEqualStrings("✓", screen.screen.readCell(0, @intCast(selected)).?.char.grapheme);
-                try std.testing.expectEqualStrings("✓", screen.screen.readCell(0, @intCast(plain_start)).?.char.grapheme);
-            }
+    var view: Sized(1024, true) = undefined;
+    try prepareAtEverySplit(1024, input.bytes[0..input.length], &view);
+    for (8..18) |width_value| {
+        const width: u16 = @intCast(width_value);
+        const code_rows = (12 + width_value - 3) / (width_value - 2);
+        const selected = 2 + code_rows;
+        const plain_start = selected + 4;
+        for ([_]bool{ false, true }) |colour| {
+            var screen: TestScreen = undefined;
+            const window = screen.window(width, 14);
+            window.fill(.{ .style = plain });
+            _ = view.draw(window, .{}, true, colour, plain, colours);
+            for (0..14) |row| for (0..width) |column| {
+                const cell = screen.screen.readCell(@intCast(column), @intCast(row)).?;
+                const band = row > 0 and row < plain_start;
+                const expected = if (!colour or !band) plain.bg else if (row == selected) colours.selection else colours.band;
+                try std.testing.expectEqual(expected, cell.style.bg);
+                if (view.cellOffset(cell) != null) {
+                    const quiet = colour and (row > selected and row <= selected + 3);
+                    try std.testing.expectEqual(if (quiet) colours.quiet else plain.fg, cell.style.fg);
+                }
+            };
+            try std.testing.expectEqualStrings("✓", screen.screen.readCell(0, @intCast(selected)).?.char.grapheme);
+            try std.testing.expectEqualStrings("✓", screen.screen.readCell(0, @intCast(plain_start)).?.char.grapheme);
         }
     }
 }
