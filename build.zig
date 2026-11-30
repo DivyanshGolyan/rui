@@ -558,7 +558,7 @@ pub fn build(b: *std.Build) void {
 
     const full_check_step = b.step(
         "check-full",
-        "Run routine native tests and process integrations serially (long witnesses are separate)",
+        "Run routine native tests and process integrations (long witnesses are separate)",
     );
     const check_part = b.option(unit_module.Part, "check-part", "Isolated full-check part (default all)") orelse .all;
     const full_execution = b.option(enum { all, units, processes }, "full-execution", "Run one part of full execution") orelse .all;
@@ -575,7 +575,10 @@ pub fn build(b: *std.Build) void {
     process_integrations.addFileArg(ci.path(session_list_client));
     process_integrations.addFileArg(ci.path(activity_client));
     process_integrations.addFileArg(ci.path(preference_policy_actor));
-    process_integrations.addArg(@tagName(check_part));
+    process_integrations.addArg(if (full_execution == .processes)
+        darwin.processOnlyCheckPart(target)
+    else
+        @tagName(check_part));
     process_integrations.addFileArg(ci.path(terminal_notice));
     process_integrations.addFileArg(ci.path(mysql_launch_admin));
     process_integrations.step.dependOn(&format.step);
