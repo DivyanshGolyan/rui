@@ -18,10 +18,64 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'footprint' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  refresh:
+    if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
+    name: Observe ChatGPT refresh with the previously qualified product on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: linux-x86_64
+            executable_sha256: 24c69b92cc1668c8f8668ba03bed288c82a88e5eeabea90eeed6d88dd8a0070b
+          - runner: macos-15
+            target: darwin-arm64
+            executable_sha256: 1d96354138e56cf9f989be8df1d9664f3b3413fe3451b271c72ded224cd3bc7a
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 20
+      - name: Replay both fixtures on the same verified release executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TARGET: ${{ matrix.target }}
+          RELEASE_EXECUTABLE_SHA: ${{ matrix.executable_sha256 }}
+          RELEASE_SOURCE_SHA: e0981a6452b849373878285bab07faf48b7725f5
+          RELEASE_RUN: '46382731737'
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/fixture-python"
+          python="$RUNNER_TEMP/fixture-python/bin/python"
+          "$python" -m pip install -r tests/integration/requirements.txt
+          product=$(PYTHONPATH=tests/ci "$python" -B - <<'PY_INNER'
+          from hashlib import file_digest
+          import os
+          from pathlib import Path
+          from release_under_test import fetch
+          env = os.environ
+          product = fetch(env["RELEASE_RUN"], env["GITHUB_REPOSITORY"], env["RELEASE_TARGET"],
+                          None, env["RELEASE_SOURCE_SHA"], Path(env["RUNNER_TEMP"]) / "qualified-product")
+          with product.open("rb") as stream:
+              digest = file_digest(stream, "sha256").hexdigest()
+          assert digest == env["RELEASE_EXECUTABLE_SHA"], digest
+          print(product)
+          PY_INNER
+          )
+          "$product" --version
+          git show "$RELEASE_SOURCE_SHA:tests/integration/chatgpt_plan_integration.py" > "$RUNNER_TEMP/original_fixture.py"
+          status=0
+          PYTHONPATH="$PWD/tests/integration" "$python" -B "$RUNNER_TEMP/original_fixture.py" "$product" > "$RUNNER_TEMP/control.log" 2>&1 || status=$?
+          cat "$RUNNER_TEMP/control.log"
+          test "$status" -eq 1
+          grep -F 'timed out waiting for catalog fallback after 500' "$RUNNER_TEMP/control.log"
+          "$python" -B tests/integration/chatgpt_plan_integration.py "$product"
