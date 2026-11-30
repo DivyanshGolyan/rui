@@ -517,7 +517,7 @@ test "a Current report takes its reads' dependency depth in rounds, not its rows
             try std.testing.expectEqual(@as(u32, 6), try reportRoundsForTesting(case, .idle));
             try std.testing.expectEqual(@as(u32, 6), try reportRoundsForTesting(case, .finished));
             try std.testing.expectEqual(@as(u32, 8), try reportRoundsForTesting(case, .stopped));
-            try std.testing.expectEqual(@as(u32, 7), try reportRoundsForTesting(case, .awaiting));
+            try std.testing.expectEqual(@as(u32, 4), try reportRoundsForTesting(case, .awaiting));
         }
     }.run);
 }

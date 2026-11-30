@@ -462,42 +462,91 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     };
     try watched.call("current", .{ profile, &values });
     const all = std.math.maxInt(u64);
-    try readList(a, .recent_messages, recent_messages, .{ .session = session_ref }, 10, true, recentRow, watched);
-    try readList(a, .unresolved_actions, unresolved_actions, .{ .session = session_ref }, all, counted.actions != 0, unresolvedRow, watched);
-    try readList(a, .resolved_actions, resolved_actions, .{ .session = session_ref }, all, counted.actions != 0, resolvedRow, watched);
-    try readList(a, .rejected_calls, rejected_calls, .{ .session = session_ref }, all, counted.rejected != 0, rejectedRow, watched);
-    try readList(a, .actionable_permissions, actionable_permissions, .{ .session = session_ref }, all, counted.actions != 0, actionableRow, watched);
-    try readList(a, .background_actions, background_actions, .{ .session = session_ref }, all, true, backgroundRow, watched);
+    try readLists(a, watched, .{
+        listOf(.recent_messages, recent_messages, recentRow, 10, true),
+        listOf(.unresolved_actions, unresolved_actions, unresolvedRow, all, counted.actions != 0),
+        listOf(.resolved_actions, resolved_actions, resolvedRow, all, counted.actions != 0),
+        listOf(.rejected_calls, rejected_calls, rejectedRow, all, counted.rejected != 0),
+        listOf(.actionable_permissions, actionable_permissions, actionableRow, all, counted.actions != 0),
+        listOf(.background_actions, background_actions, backgroundRow, all, counted.actions != 0),
+    }, .{ .session = session_ref });
     try watched.call("end", .{});
 }
 
-fn readList(
-    a: *ReadAccess,
+fn List(comptime list: session_report.List, comptime S: type, comptime values: fn (*const S.Row) ValuesError!session_report.Row) type {
+    return struct {
+        pub const tag = list;
+        pub const Statement = S;
+        pub const value = values;
+        limit: u64,
+        read: bool,
+    };
+}
+
+fn listOf(
     comptime list: session_report.List,
     comptime S: type,
-    args: S.Args,
+    comptime values: fn (*const S.Row) ValuesError!session_report.Row,
     limit: u64,
     read: bool,
-    comptime values: fn (*const S.Row) ValuesError!session_report.Row,
-    watched: anytype,
-) !void {
-    try watched.call("open", .{list});
-    if (!read) return;
-    var rows: ListRead(S.Row, values, @TypeOf(watched)) = .{ .watched = watched };
-    a.readEach(S, args, limit, &rows);
+) List(list, S, values) {
+    return .{ .limit = limit, .read = read };
+}
+
+/// Reads every list in one round, since none depends on another, and opens each list in order as the first row
+/// that follows it arrives, so the report still writes the lists one after another.
+fn readLists(a: *ReadAccess, watched: anytype, lists: anytype, args: struct { session: []const u8 }) !void {
+    const Watcher = @TypeOf(watched);
+    const Lists = @TypeOf(lists);
+    const count = @typeInfo(Lists).@"struct".field_types.len;
+    const tags = comptime tags: {
+        var tags: [count]session_report.List = undefined;
+        for (@typeInfo(Lists).@"struct".field_types, 0..) |L, index| tags[index] = L.tag;
+        break :tags tags;
+    };
+    var opener: ListOpener(Watcher) = .{ .watched = watched, .lists = &tags };
+    var reads: ListReads(Watcher, Lists) = undefined;
+    inline for (0..count) |index| {
+        const L = @TypeOf(lists[index]);
+        reads[index] = .{ .opener = &opener, .index = index };
+        if (lists[index].read) a.readEach(L.Statement, .{ .session = args.session }, lists[index].limit, &reads[index]);
+    }
     const ran = runCurrent(a);
-    if (rows.failure) |err| return err;
+    inline for (0..count) |index| if (reads[index].failure) |err| return err;
     try ran;
+    try opener.through(count);
+}
+
+fn ListReads(comptime Watcher: type, comptime Lists: type) type {
+    const types = @typeInfo(Lists).@"struct".field_types;
+    var reads: [types.len]type = undefined;
+    for (types, 0..) |L, index| reads[index] = ListRead(L.Statement.Row, L.value, Watcher);
+    return @Tuple(&reads);
+}
+
+fn ListOpener(comptime Watcher: type) type {
+    return struct {
+        watched: Watcher,
+        lists: []const session_report.List,
+        opened: usize = 0,
+
+        /// Opens every list before `end` not yet opened.
+        fn through(opener: *@This(), end: usize) !void {
+            while (opener.opened < end) : (opener.opened += 1) try opener.watched.call("open", .{opener.lists[opener.opened]});
+        }
+    };
 }
 
 const ValuesError = error{CorruptStore};
 
 fn ListRead(comptime Row: type, comptime values: anytype, comptime Watcher: type) type {
-    const VisitError = @typeInfo(@typeInfo(Watcher).pointer.child.Result("row")).error_union.error_set;
+    const Errors = @typeInfo(@typeInfo(Watcher).pointer.child.Result("row")).error_union.error_set ||
+        @typeInfo(@typeInfo(Watcher).pointer.child.Result("open")).error_union.error_set;
     return struct {
-        watched: Watcher,
+        opener: *ListOpener(Watcher),
+        index: usize,
         decoded: Row = undefined,
-        failure: ?(ValuesError || VisitError) = null,
+        failure: ?(ValuesError || Errors) = null,
 
         pub fn visit(read: *@This(), row: *const Row) bool {
             read.visitOne(row) catch |err| {
@@ -507,9 +556,10 @@ fn ListRead(comptime Row: type, comptime values: anytype, comptime Watcher: type
             return true;
         }
 
-        fn visitOne(read: *@This(), row: *const Row) (ValuesError || VisitError)!void {
+        fn visitOne(read: *@This(), row: *const Row) (ValuesError || Errors)!void {
             const value = try values(row);
-            try read.watched.call("row", .{&value});
+            try read.opener.through(read.index + 1);
+            try read.opener.watched.call("row", .{&value});
         }
     };
 }
