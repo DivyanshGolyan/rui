@@ -185,6 +185,21 @@ pub const Connection = struct {
         return self.writer.end -| self.headLen();
     }
 
+    /// Drops the unsent batch; the next `batch()` starts again from the settings head.
+    pub fn discardBatch(self: *Connection) void {
+        self.writer.end = 0;
+    }
+
+    /// Drops the batch bytes written after `mark`, a batch end an earlier write recorded.
+    pub fn dropBatchTail(self: *Connection, mark: usize) void {
+        self.writer.end = mark;
+    }
+
+    /// A copy of the batch bytes from `from` to `to`, or null when memory is short.
+    pub fn copySent(self: *const Connection, allocator: std.mem.Allocator, from: usize, to: usize) ?[]u8 {
+        return allocator.dupe(u8, self.send_buffer[from..to]) catch null;
+    }
+
     pub fn batch(self: *Connection) *std.Io.Writer {
         std.debug.assert(self.isReady() and self.stream_left == null);
         if (self.writer.end == 0) {
@@ -888,4 +903,20 @@ test "launch password is erased even when MySQL login options are refused" {
     }, &refusal.writer));
     for (password) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
     for (connection.handshake) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
+}
+
+test "a batch copy takes the bytes between two marks, and a discarded batch leaves none" {
+    const connection = try std.testing.allocator.create(Connection);
+    defer std.testing.allocator.destroy(connection);
+    connection.writer = .{ .vtable = &.{ .drain = Connection.drain }, .buffer = &connection.send_buffer };
+    connection.writer.end = 0;
+    try connection.writer.writeAll("SELECT 1;SELECT 2;");
+    try std.testing.expectEqual(@as(usize, 18), connection.writer.end);
+    const copy = connection.copySent(std.testing.allocator, 9, 18).?;
+    defer std.testing.allocator.free(copy);
+    try std.testing.expectEqualStrings("SELECT 2;", copy);
+    connection.dropBatchTail(9);
+    try std.testing.expectEqual(@as(usize, 9), connection.writer.end);
+    connection.discardBatch();
+    try std.testing.expectEqual(@as(usize, 0), connection.writer.end);
 }

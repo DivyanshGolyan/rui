@@ -13,7 +13,6 @@ const outcome_code = @import("../../outcome_code.zig");
 const session_report = @import("../../session_report.zig");
 const tool_name = @import("../../tool_name.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
-const saved_label = @import("../../saved_label.zig");
 const tool_proposal = @import("../../tool_proposal.zig");
 const tool_defs = @import("../../tool_record.zig");
 const turn_policy = @import("../../turn_policy.zig");
@@ -100,8 +99,7 @@ fn readHeadWithPressure(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         try watched.call("missing", .{profile});
         return false;
     }
-    try configuration_domain.checkSaved(&current);
-    current.label = saved_label.labelWords(current.label);
+    try current.checkForReport();
     try readCurrent(a, session_ref, profile, &current, watched, pressure);
     return true;
 }

@@ -406,7 +406,7 @@ pub fn discardBatch(self: *Mysql) Failure!void {
     };
     if (self.state.replacement == .buffered) self.state.replacement = .pending;
     if (self.state.begin == .buffered) self.state.begin = .pending;
-    self.state.connection.writer.end = 0;
+    self.state.connection.discardBatch();
     self.state.unguarded = false;
     self.state.long_query = false;
     self.state.prefix_results = 0;
@@ -569,7 +569,7 @@ pub fn appendCommit(self: *Mysql) bool {
 pub fn dropTail(self: *Mysql) void {
     const s = self.state;
     std.debug.assert(s.inline_commit == .buffered and !s.long_query);
-    s.connection.writer.end = s.commit_end;
+    s.connection.dropBatchTail(s.commit_end);
 }
 
 pub fn stepCommit(self: *Mysql) Failure!void {
@@ -597,8 +597,7 @@ pub fn settleCommit(self: *Mysql) Failure!void {
 
 fn settleLostCommit(self: *Mysql) Failure!void {
     const s = self.state;
-    const sent = s.connection.send_buffer[s.commit_end..s.batch_end];
-    const reads: ?[]const u8 = if (sent.len == 0) "" else allocator.dupe(u8, sent) catch null;
+    const reads: ?[]const u8 = s.connection.copySent(allocator, s.commit_end, s.batch_end);
     defer if (reads) |text| allocator.free(text);
     const owner = self.reconnect() catch return error.CommitOutcomeUnknown;
     s.endTransaction();
