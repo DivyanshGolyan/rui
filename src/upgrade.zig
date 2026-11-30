@@ -176,21 +176,21 @@ fn releaseEndpoint(init: std.process.Init, allocator: std.mem.Allocator) !Endpoi
     return .{ .owned = owned, .url = owned };
 }
 
-fn fetchRelease(init: std.process.Init, allocator: std.mem.Allocator, cancellation: ?*client.Cancellation, diagnostic: *Download) !release.ReleaseCandidate {
+fn fetchRelease(init: std.process.Init, allocator: std.mem.Allocator, cancellation: ?*const client.Cancellation, diagnostic: *Download) !release.ReleaseCandidate {
     try process.check(cancellation);
     const endpoint = try releaseEndpoint(init, allocator);
     defer endpoint.deinit(allocator);
     return release.discover(allocator, init.io, endpoint.url, cancellation, diagnostic);
 }
 
-pub fn latestVersion(init: std.process.Init, allocator: std.mem.Allocator, cancellation: ?*client.Cancellation, diagnostic: *Download) !release.Version {
+pub fn latestVersion(init: std.process.Init, allocator: std.mem.Allocator, cancellation: ?*const client.Cancellation, diagnostic: *Download) !release.Version {
     try process.check(cancellation);
     const endpoint = try releaseEndpoint(init, allocator);
     defer endpoint.deinit(allocator);
     return release.latestVersion(allocator, init.io, endpoint.url, cancellation, diagnostic);
 }
 
-pub fn check(init: std.process.Init, allocator: std.mem.Allocator, store: []const u8, cancellation: ?*client.Cancellation, diagnostic: *Download) !Check {
+pub fn check(init: std.process.Init, allocator: std.mem.Allocator, store: []const u8, cancellation: ?*const client.Cancellation, diagnostic: *Download) !Check {
     try process.check(cancellation);
     const home = init.environ_map.get("HOME") orelse return error.HomeUnavailable;
     var facts: upgrade_run.Facts = .{ .mode = .check };
@@ -249,7 +249,7 @@ const ActivationProgress = struct {
     }
 };
 
-pub fn install(init: std.process.Init, allocator: std.mem.Allocator, checked: *const Check, cancellation: ?*client.Cancellation, progress: ?Progress, cleanup: *CleanupReceipts, diagnostic: *Download) !Result {
+pub fn install(init: std.process.Init, allocator: std.mem.Allocator, checked: *const Check, cancellation: ?*const client.Cancellation, progress: ?Progress, cleanup: *CleanupReceipts, diagnostic: *Download) !Result {
     try process.check(cancellation);
     var facts = checked.facts(.install);
     facts.resumed = true;
@@ -318,7 +318,7 @@ pub fn install(init: std.process.Init, allocator: std.mem.Allocator, checked: *c
     return .{ .installation = installation.?, .hosts = hosts, .store = store };
 }
 
-fn pinTarget(init: std.process.Init, allocator: std.mem.Allocator, home: []const u8, receipt: Installation.Receipt, cancellation: ?*client.Cancellation, target: *?restart_all.Target) !void {
+fn pinTarget(init: std.process.Init, allocator: std.mem.Allocator, home: []const u8, receipt: Installation.Receipt, cancellation: ?*const client.Cancellation, target: *?restart_all.Target) !void {
     try waitAfterPublication(init, cancellation);
     const pinned = try restart_all.Target.init(init, allocator, home, receipt.selected_after, cancellation);
     target.* = pinned;

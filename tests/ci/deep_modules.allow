@@ -15,10 +15,6 @@ field-leak Chip.Chip.hover
 field-leak Chip.Chip.label
 field-leak Chip.Chip.method
 field-leak Chip.Chip.style
-field-leak ClientTask.ClientTask.cancellation
-field-leak ClientTask.ClientTask.io
-field-leak ClientTask.ClientTask.mutex
-field-leak ClientTask.ClientTask.read_failure
 field-leak Composer.Composer.max_rows
 field-leak Composer.Composer.panel
 field-leak DraftEditor.DraftEditor.area
