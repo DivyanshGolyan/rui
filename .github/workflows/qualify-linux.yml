@@ -18,7 +18,7 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private && inputs.suite != 'resources' }}
+    if: ${{ !github.event.repository.private && inputs.suite == 'native' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
@@ -26,7 +26,7 @@ jobs:
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
   early_units:
-    if: ${{ !github.event.repository.private && inputs.suite == 'resources' }}
+    if: ${{ !github.event.repository.private && contains(fromJSON('["resources", "all"]'), inputs.suite) }}
     name: Full execution units before the release archive
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -76,3 +76,147 @@ jobs:
           time -p zig build check-full -Dcheck-part=execution -Dtrial-full-execution=units \
             "-Drui-under-test=$missing" -Dcpu=baseline --summary all
           python3 -B tests/ci/live_engine_step.py verify mysql
+  linux_archive:
+    if: ${{ !github.event.repository.private && contains(fromJSON('["footprint", "all"]'), inputs.suite) }}
+    name: Cold Linux release archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      TARGET: x86_64-linux-gnu.2.34
+      VERSION: 0.999.0
+      PLATFORM: linux-x86_64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          cold: 'true'
+      - name: Build and package the normal portable executable
+        run: |
+          set -euo pipefail
+          git tag "v$VERSION" "$GITHUB_SHA"
+          name="rui-$VERSION-$PLATFORM"
+          time -p zig build -Doptimize=ReleaseSafe "-Dtarget=$TARGET" --prefix "$RUNNER_TEMP/$name" --summary all
+          mkdir -p dist "$RUNNER_TEMP/debug/$name/bin"
+          debug_file="$RUNNER_TEMP/debug/$name/bin/rui.debug"
+          objcopy --only-keep-debug "$RUNNER_TEMP/$name/bin/rui" "$debug_file"
+          objcopy --strip-all "--add-gnu-debuglink=$debug_file" "$RUNNER_TEMP/$name/bin/rui"
+          test "$("$RUNNER_TEMP/$name/bin/rui" --version)" = "rui $VERSION ($GITHUB_SHA)"
+          ldd "$RUNNER_TEMP/$name/bin/rui"
+          sha256sum "$RUNNER_TEMP/$name/bin/rui"
+          tar -czf "dist/$name-debug.tar.gz" -C "$RUNNER_TEMP/debug" "$name"
+          tar -czf "dist/$name.tar.gz" -C "$RUNNER_TEMP" "$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rui-linux-x86_64
+          path: dist/*.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+  execution_aux:
+    if: ${{ !github.event.repository.private && contains(fromJSON('["footprint", "all"]'), inputs.suite) }}
+    name: Compile process qualification fixtures without the release executable
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    outputs:
+      artifact: ${{ steps.publish.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          check-part: compiled
+          targets: '["check-full"]'
+      - name: Compile and verify the fixture-only output
+        env:
+          PYTHONPATH: tests/ci
+        run: |
+          set -euo pipefail
+          time -p python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          import subprocess
+          import build_artifact
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          prefix = temp / "execution-aux"
+          placeholder = temp / "unavailable-release" / "bin" / "rui"
+          targets = ["check-full"]
+          command = build_artifact.compile_command(targets)
+          subprocess.run([*command, "-Dcheck-part=execution", "-Dtrial-full-execution=processes",
+                          f"-Drui-under-test={placeholder}", "--prefix", str(prefix), "--summary", "all"], check=True)
+          binaries = prefix / "bin"
+          assert not placeholder.exists()
+          assert not (binaries / build_artifact.RELEASE_EXECUTABLE).exists()
+          build_artifact.package(targets, temp / "execution-aux-artifact", binaries)
+          PY
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: publish
+        with:
+          name: execution-aux
+          path: ${{ runner.temp }}/execution-aux-artifact
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+  execution_processes:
+    if: ${{ !github.event.repository.private && contains(fromJSON('["footprint", "all"]'), inputs.suite) }}
+    name: Run process qualification against the exact portable archive
+    needs: [linux_archive, execution_aux]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          compiled: 'true'
+          check-part: execution
+          targets: '["check-full"]'
+      - name: Verify the fixture receipt and exact release binary with its debug companion
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT: ${{ needs.execution_aux.outputs.artifact }}
+          PYTHONPATH: tests/ci
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          import build_artifact
+          import release_under_test
+
+          build_artifact.clear()
+          build_artifact.verify([build_artifact.fetch(os.environ["ARTIFACT"], ["check-full"])])
+          actor = release_under_test.fetch(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REPOSITORY"],
+                                           "linux-x86_64", "0.999.0", os.environ["GITHUB_SHA"],
+                                           Path(os.environ["RUNNER_TEMP"]) / "release-under-test")
+          release_under_test.linux_debug_file(actor)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"rui={actor}", file=output)
+          PY
+      - uses: ./.github/actions/darwin-tmpdir
+      - name: Execute the process closure
+        env:
+          RUI_UNDER_TEST: ${{ steps.files.outputs.rui }}
+        run: |
+          set -euo pipefail
+          test -x "$RUI_UNDER_TEST"
+          sha256sum "$RUI_UNDER_TEST"
+          time -p zig build check-full -Dcheck-part=execution -Dtrial-full-execution=processes \
+            "-Drui-under-test=$RUI_UNDER_TEST" -Dci-artifacts=.zig-cache/o/ci-compiled -Dcpu=baseline --summary all
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ failure() }}
+        with:
+          name: exact-archive-process-failures
+          path: ${{ runner.temp }}/rui-failure-artifacts
+          retention-days: 3
+          if-no-files-found: ignore
