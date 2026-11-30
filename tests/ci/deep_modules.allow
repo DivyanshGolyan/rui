@@ -149,7 +149,6 @@ field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
 field-leak word_search.Matcher.hits
 hand-set-flag Overview.Overview.lent_failed
-hand-set-flag SessionFrontend.SessionFrontend.dirty
 hand-set-flag SignIn.SignIn.shown_pending
 hand-set-flag UpgradeJob.UpgradeJob.finished
 hand-set-flag activity_facts.Page.not_modified
