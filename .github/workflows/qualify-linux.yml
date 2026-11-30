@@ -57,9 +57,9 @@ jobs:
             mkdir -p "$root/cache" "$root/global" "$root/companion"
             echo "$variant source SHA $sha, compiler $(zig version)"
             output="$root/rui-0.999.0-linux-x86_64"
-            cache=(--cache-dir "$root/cache" --global-cache-dir "$root/global")
-            time -p zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu.2.34 \
-              -Dtrial-x86-link=true "${cache[@]}" --prefix "$output" --summary all
+            time -p env ZIG_LOCAL_CACHE_DIR="$root/cache" ZIG_GLOBAL_CACHE_DIR="$root/global" \
+              zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu.2.34 \
+              -Dtrial-x86-link=true --prefix "$output" --summary all
             exe="$output/bin/rui"
             debug="$root/companion/rui.debug"
             size -A "$exe" | tee "$RUNNER_TEMP/release-trial/$variant-sections.txt"
