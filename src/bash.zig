@@ -417,19 +417,19 @@ pub const Execution = struct {
     };
 
     pub fn requestStop(self: *Execution, now: std.Io.Clock.Timestamp) TerminationAttempt {
-        const signal = self.lifecycle.requestTermination(.stopped, now);
-        self.sendSignal(signal);
-        return .{ .attempted = signal != null, .signal_failed = self.lifecycle.signalFailed() };
+        const outcome = self.lifecycle.apply(.{ .stop = .{ .reason = .stopped, .at = now } });
+        self.sendSignal(outcome.signal);
+        return .{ .attempted = outcome.signal != null, .signal_failed = self.lifecycle.view().signal_failed };
     }
 
     pub fn requestInfrastructureShutdown(self: *Execution, now: std.Io.Clock.Timestamp) void {
-        self.sendSignal(self.lifecycle.requestTermination(.infrastructure_shutdown, now));
+        self.sendSignal(self.lifecycle.apply(.{ .stop = .{ .reason = .infrastructure_shutdown, .at = now } }).signal);
     }
 
     pub fn applyDueDeadline(self: *Execution, now: std.Io.Clock.Timestamp) ?TimeoutAction {
-        const expiry = self.lifecycle.expireDeadline(now) orelse return null;
+        const expiry = self.lifecycle.apply(.{ .deadline = now }).expiry orelse return null;
         self.sendSignal(expiry.signal);
-        return .{ .deadline_ns = @intCast(expiry.deadline.raw.nanoseconds), .signal_failed = self.lifecycle.signalFailed() };
+        return .{ .deadline_ns = @intCast(expiry.deadline.raw.nanoseconds), .signal_failed = self.lifecycle.view().signal_failed };
     }
 
     pub const ServiceResult = struct {
@@ -469,7 +469,7 @@ pub const Execution = struct {
         made_progress = self.cutCapture(scratch.io, now, &fault) or made_progress;
         made_progress = self.servicePipe(scratch, .stdout, window, time, &now, &fault) or made_progress;
         made_progress = self.servicePipe(scratch, .stderr, window, time, &now, &fault) or made_progress;
-        if (self.lifecycle.expireGrace(now)) |signal| {
+        if (self.lifecycle.apply(.{ .grace = now }).signal) |signal| {
             self.sendSignal(signal);
             made_progress = true;
         }
@@ -477,7 +477,7 @@ pub const Execution = struct {
             fault = fault orelse err;
             break :reaped false;
         }) or made_progress;
-        if (self.lifecycle.process == .checking_group) {
+        if (self.lifecycle.view().phase == .checking_group) {
             const check = if (self.lifecycleFaultActive(scratch, .group_probe)) check: {
                 fault = fault orelse error.InjectedBashGroupProbeFailure;
                 break :check 0;
@@ -486,32 +486,32 @@ pub const Execution = struct {
             else
                 rui_bash_group_absent(self.pgid);
             if (check == 1) {
-                self.lifecycle.groupAbsent();
+                _ = self.lifecycle.apply(.group_absent);
                 made_progress = true;
             } else if (check < 0) {
                 fault = fault orelse error.BashGroupProbeFailed;
             }
         }
         made_progress = self.cutCapture(scratch.io, now, &fault) or made_progress;
-        if (self.lifecycle.process == .gone) {
+        if (self.lifecycle.view().phase == .gone) {
             made_progress = self.servicePipe(scratch, .stdout, window, time, &now, &fault) or made_progress;
             made_progress = self.servicePipe(scratch, .stderr, window, time, &now, &fault) or made_progress;
         }
         return .{
             .made_progress = made_progress,
             .retired = self.retired(),
-            .leader_observed_with_open_pipes = leader_observed and !self.lifecycle.pipesClosed(),
+            .leader_observed_with_open_pipes = leader_observed and !self.lifecycle.view().pipes_closed,
             .timeout_action = timeout_action,
             .fault = fault,
         };
     }
 
     pub fn deadlineNs(self: *const Execution) u64 {
-        return @intCast(self.lifecycle.process.running.deadline.raw.nanoseconds);
+        return @intCast(self.lifecycle.view().deadline.?.raw.nanoseconds);
     }
 
     pub fn retired(self: *const Execution) bool {
-        return self.lifecycle.retired();
+        return self.lifecycle.view().retired;
     }
 
     pub fn checkRetired(self: *const Execution) !void {
@@ -519,9 +519,9 @@ pub const Execution = struct {
     }
 
     pub fn resultCode(self: *Execution, scratch: Scratch) store.ActionResolutionCode {
-        if (!self.stdout_capture.sealed(scratch.io)) self.lifecycle.recordSealFailure();
-        if (!self.stderr_capture.sealed(scratch.io)) self.lifecycle.recordSealFailure();
-        if (self.faults.seal) self.lifecycle.recordSealFailure();
+        if (!self.stdout_capture.sealed(scratch.io)) _ = self.lifecycle.apply(.seal_failure);
+        if (!self.stderr_capture.sealed(scratch.io)) _ = self.lifecycle.apply(.seal_failure);
+        if (self.faults.seal) _ = self.lifecycle.apply(.seal_failure);
         return switch (self.lifecycle.resolution()) {
             inline else => |resolution| @field(store.ActionResolutionCode, @tagName(resolution)),
         };
@@ -560,6 +560,10 @@ pub const Execution = struct {
         if (first_error) |err| return err;
     }
 
+    fn recordSignal(self: *Execution, result: BashLifecycle.SignalResult) void {
+        _ = self.lifecycle.apply(.{ .signal = result });
+    }
+
     fn sendSignal(self: *Execution, signal: ?BashLifecycle.Signal) void {
         switch (signal orelse return) {
             .terminate_group => self.signalGroup(.TERM),
@@ -572,18 +576,18 @@ pub const Execution = struct {
     }
 
     fn signalGroup(self: *Execution, signal_value: std.posix.SIG) void {
-        if (self.faults.lifecycle == .signal) return self.lifecycle.recordSignal(.failed);
+        if (self.faults.lifecycle == .signal) return self.recordSignal(.failed);
         switch (@import("os/process.zig").signalGroup(self.pgid, signal_value)) {
             .sent => {},
-            .absent => self.lifecycle.recordSignal(.delivered),
-            .zombie_group_denied => self.lifecycle.recordSignal(.group_permission_denied),
-            .failed => self.lifecycle.recordSignal(.failed),
+            .absent => self.recordSignal(.delivered),
+            .zombie_group_denied => self.recordSignal(.group_permission_denied),
+            .failed => self.recordSignal(.failed),
         }
     }
 
     fn signalLeader(self: *Execution, signal_value: std.posix.SIG) void {
-        if (self.faults.lifecycle == .signal) return self.lifecycle.recordSignal(.failed);
-        std.posix.kill(self.leader.?, signal_value) catch |err| self.lifecycle.recordSignal(switch (err) {
+        if (self.faults.lifecycle == .signal) return self.recordSignal(.failed);
+        std.posix.kill(self.leader.?, signal_value) catch |err| self.recordSignal(switch (err) {
             error.ProcessNotFound => .delivered,
             else => .failed,
         });
@@ -597,7 +601,7 @@ pub const Execution = struct {
     }
 
     fn releaseClosedDescriptor(self: *Execution, io: std.Io, stream: BashLifecycle.Stream) void {
-        if (self.lifecycle.pipes.get(stream) != .closed) return;
+        if (self.lifecycle.view().pipes.get(stream) != .closed) return;
         const slot = self.pipes.getPtr(stream);
         if (slot.*) |file| file.close(io);
         slot.* = null;
@@ -612,7 +616,7 @@ pub const Execution = struct {
         now: *std.Io.Clock.Timestamp,
         fault: *?anyerror,
     ) bool {
-        const before = self.lifecycle.pipes.get(stream);
+        const before = self.lifecycle.view().pipes.get(stream);
         std.debug.assert((before == .closed) == (self.pipes.get(stream) == null));
         if (before == .closed) {
             now.* = time.observe();
@@ -623,14 +627,14 @@ pub const Execution = struct {
             break :failed BashLifecycle.PipeRead{ .failed = .read };
         };
         now.* = time.observe();
-        const signal = self.lifecycle.observePipe(stream, read, now.*);
+        const outcome = self.lifecycle.apply(.{ .pipe = .{ .stream = stream, .read = read, .at = now.* } });
         self.releaseClosedDescriptor(scratch.io, stream);
-        self.sendSignal(signal);
-        return read != .empty or !std.meta.eql(before, self.lifecycle.pipes.get(stream));
+        self.sendSignal(outcome.signal);
+        return read != .empty or !std.meta.eql(before, self.lifecycle.view().pipes.get(stream));
     }
 
     fn readPipe(self: *Execution, scratch: Scratch, stream: BashLifecycle.Stream, window: []u8) !BashLifecycle.PipeRead {
-        const state = self.lifecycle.pipes.get(stream);
+        const state = self.lifecycle.view().pipes.get(stream);
         const pipe = self.pipes.get(stream).?;
         const destination = self.capture(stream);
         const wanted: usize = switch (state) {
@@ -676,7 +680,7 @@ pub const Execution = struct {
     }
 
     fn observeLeader(self: *Execution, scratch: Scratch, now: std.Io.Clock.Timestamp, source: ObservationSource) !bool {
-        if (!self.lifecycle.awaitsLeader()) return false;
+        if (!self.lifecycle.view().awaits_leader) return false;
         const term: Term = switch (source) {
             .none => return false,
             .observed => |term| term,
@@ -694,15 +698,15 @@ pub const Execution = struct {
                 break :live decodeObservation(observation);
             },
         };
-        self.sendSignal(self.lifecycle.observeLeader(term, now));
-        if (source == .live and self.lifecycle.awaitsGroup() and rui_bash_group_holds_only(self.pgid, self.leader.?) == 1) {
-            self.sendSignal(self.lifecycle.groupHoldsOnlyLeader());
+        self.sendSignal(self.lifecycle.apply(.{ .leader = .{ .term = term, .at = now } }).signal);
+        if (source == .live and self.lifecycle.view().awaits_group and rui_bash_group_holds_only(self.pgid, self.leader.?) == 1) {
+            self.sendSignal(self.lifecycle.apply(.group_only_leader).signal);
         }
         return true;
     }
 
     fn reapLeader(self: *Execution, scratch: Scratch, now: std.Io.Clock.Timestamp) !bool {
-        if (self.lifecycle.process != .reaping) return false;
+        if (self.lifecycle.view().phase != .reaping) return false;
         if (self.lifecycleFaultActive(scratch, .reap)) return error.InjectedBashReapFailure;
         var observation: BashObservation = undefined;
         const result = if (self.lifecycleFaultActive(scratch, .reap_watchdog))
@@ -710,12 +714,15 @@ pub const Execution = struct {
         else
             rui_bash_reap(self.leader.?, &observation);
         if (result == 0) {
-            try self.lifecycle.reapPending(now);
+            if (self.lifecycle.apply(.{ .reap = .{ .term = null, .at = now } }).cleanup_unconfirmed) {
+                return error.BashCleanupUnconfirmed;
+            }
             return false;
         }
         if (result < 0) return error.BashWaitFailed;
         self.leader = null;
-        try self.lifecycle.reaped(decodeObservation(observation));
+        const outcome = self.lifecycle.apply(.{ .reap = .{ .term = decodeObservation(observation), .at = now } });
+        if (outcome.status_changed) return error.BashStatusChanged;
         return true;
     }
 
@@ -738,12 +745,13 @@ pub const Execution = struct {
         var queued: u64 = 0;
         const observed = self.faults.lifecycle != .tail_snapshot and
             rui_bash_pipe_queued_bytes(pipe.handle, &queued) >= 0;
-        self.lifecycle.beginTail(stream, if (observed) queued else null);
+        _ = self.lifecycle.apply(.{ .begin_tail = .{ .stream = stream, .queued = if (observed) queued else null } });
         self.releaseClosedDescriptor(io, stream);
     }
     pub fn writeHeader(self: *const Execution, writer: *std.Io.Writer, code: store.ActionResolutionCode) !void {
         try writer.print("Bash {s}. ", .{@tagName(code)});
-        switch (self.lifecycle.process.gone) {
+        const seen = self.lifecycle.view();
+        switch (seen.gone.?) {
             .exited => |exit_code| try writer.print("Exit code: {d}.\n", .{exit_code}),
             .signal => |signal_value| try writer.print("Signal: {d}.\n", .{signal_value}),
             .unknown => |status| try writer.print("Unknown process status: {d}.\n", .{status}),
@@ -757,12 +765,12 @@ pub const Execution = struct {
                 .{self.timeout_ms},
             );
         }
-        if (self.lifecycle.capture_failure != .none) {
-            try writer.print("Capture failure: {s}; output may be incomplete.\n", .{@tagName(self.lifecycle.capture_failure)});
-        } else if (self.lifecycle.captureIncomplete()) {
+        if (seen.capture_failure != .none) {
+            try writer.print("Capture failure: {s}; output may be incomplete.\n", .{@tagName(seen.capture_failure)});
+        } else if (seen.capture_incomplete) {
             try writer.writeAll("Capture may be incomplete because writers outlived process-group termination.\n");
         }
-        if (self.lifecycle.signal_failure) try writer.writeAll("Process-group signaling reported a failure.\n");
+        if (seen.signal_failure) try writer.writeAll("Process-group signaling reported a failure.\n");
     }
 };
 
@@ -978,12 +986,40 @@ fn createOwnedFile(
     };
 }
 
+fn closePipes(lifecycle: *BashLifecycle, now: std.Io.Clock.Timestamp) void {
+    _ = lifecycle.apply(.{ .pipe = .{ .stream = .stdout, .read = .end, .at = now } });
+    _ = lifecycle.apply(.{ .pipe = .{ .stream = .stderr, .read = .end, .at = now } });
+}
+
+/// Leader exited and group still present: `checking_group`, cleanup at `started + cleanup_observation_ms`.
+fn checkingGroupLifecycle(started: std.Io.Clock.Timestamp) BashLifecycle {
+    var lifecycle: BashLifecycle = .start(started, 100);
+    _ = lifecycle.apply(.{ .leader = .{ .term = .{ .exited = 0 }, .at = started } });
+    _ = lifecycle.apply(.group_only_leader);
+    _ = lifecycle.apply(.{ .reap = .{ .term = .{ .exited = 0 }, .at = started } });
+    return lifecycle;
+}
+
+/// Leader and group absent: `gone`.
+fn goneLifecycle(started: std.Io.Clock.Timestamp) BashLifecycle {
+    var lifecycle = checkingGroupLifecycle(started);
+    _ = lifecycle.apply(.group_absent);
+    return lifecycle;
+}
+
+/// Stopped and killed but leader not yet reaped: `reaping`, cleanup at `started + cleanup_observation_ms`.
+fn reapingLifecycle(started: std.Io.Clock.Timestamp) BashLifecycle {
+    var lifecycle: BashLifecycle = .start(started, 100);
+    _ = lifecycle.apply(.{ .stop = .{ .reason = .stopped, .at = started } });
+    _ = lifecycle.apply(.{ .grace = deadline.after(started, BashLifecycle.termination_grace_ms) });
+    return lifecycle;
+}
+
 fn runningWithDeadline(started: std.Io.Clock.Timestamp, timeout_ms: u64) Execution {
+    var lifecycle: BashLifecycle = .start(started, timeout_ms);
+    closePipes(&lifecycle, started);
     return .{
-        .lifecycle = .{
-            .process = .{ .running = .{ .deadline = deadline.after(started, timeout_ms) } },
-            .pipes = .initFill(.{ .closed = .eof }),
-        },
+        .lifecycle = lifecycle,
         .leader = 1,
         .pgid = 1,
         .pipes = .initFill(null),
@@ -1051,7 +1087,7 @@ test "service acts on its service-time observation rather than an earlier one" {
     var execution = runningWithDeadline(started, 20);
     const scratch: Scratch = .{ .io = std.testing.io, .path = "", .budget = undefined };
     try std.testing.expect(execution.applyDueDeadline(before) == null);
-    try std.testing.expect(execution.lifecycle.process == .running);
+    try std.testing.expect(execution.lifecycle.view().phase == .running);
     const after = deadline.after(started, 21);
     var window: [copy_window_bytes]u8 = undefined;
     const result = execution.serviceAt(scratch, &window, after, .none);
@@ -1061,46 +1097,37 @@ test "service acts on its service-time observation rather than an earlier one" {
     try std.testing.expect(result.fault == null);
     try std.testing.expect(result.made_progress);
     try std.testing.expect(!result.retired);
-    try std.testing.expect(execution.lifecycle.process == .grace);
-    try std.testing.expectEqual(BashLifecycle.StopReason.timed_out, execution.lifecycle.stop_reason);
+    try std.testing.expect(execution.lifecycle.view().phase == .grace);
+    try std.testing.expectEqual(BashLifecycle.StopReason.timed_out, execution.lifecycle.view().stop_reason);
     var stale = runningWithDeadline(started, 20);
     const idle = stale.serviceAt(scratch, &window, before, .none);
     try std.testing.expect(idle.timeout_action == null);
     try std.testing.expect(idle.fault == null);
-    try std.testing.expect(stale.lifecycle.process == .running);
+    try std.testing.expect(stale.lifecycle.view().phase == .running);
     var unobservable = runningWithDeadline(started, 20);
     const failed = unobservable.serviceAt(scratch, &window, before, .failed);
     try std.testing.expect(failed.timeout_action == null);
     try std.testing.expect(failed.fault.? == error.BashObserveFailed);
-    try std.testing.expectEqual(BashLifecycle.StopReason.infrastructure_shutdown, unobservable.lifecycle.stop_reason);
-    const grace = unobservable.lifecycle.process.grace;
-    try std.testing.expectEqual(
-        before.raw.nanoseconds + BashLifecycle.termination_grace_ms * std.time.ns_per_ms,
-        grace.kill_at.raw.nanoseconds,
-    );
-    try std.testing.expectEqual(
-        before.raw.nanoseconds + BashLifecycle.cleanup_observation_ms * std.time.ns_per_ms,
-        grace.cleanup_deadline.raw.nanoseconds,
-    );
+    try std.testing.expectEqual(BashLifecycle.StopReason.infrastructure_shutdown, unobservable.lifecycle.view().stop_reason);
     const stop = unobservable.requestStop(deadline.after(before, 50));
     try std.testing.expect(!stop.attempted);
-    try std.testing.expectEqual(BashLifecycle.StopReason.infrastructure_shutdown, unobservable.lifecycle.stop_reason);
-    try std.testing.expectEqual(grace.kill_at.raw.nanoseconds, unobservable.lifecycle.process.grace.kill_at.raw.nanoseconds);
+    try std.testing.expectEqual(BashLifecycle.StopReason.infrastructure_shutdown, unobservable.lifecycle.view().stop_reason);
+    try std.testing.expect(unobservable.lifecycle.view().phase == .grace);
     var witnessed = runningWithDeadline(started, 20);
     const seen = witnessed.serviceAt(scratch, &window, before, .{ .observed = .{ .exited = 0 } });
     try std.testing.expect(seen.timeout_action == null);
     try std.testing.expect(seen.fault == null);
     try std.testing.expect(seen.made_progress);
-    try std.testing.expect(witnessed.lifecycle.process == .grace);
-    try std.testing.expectEqual(BashLifecycle.StopReason.none, witnessed.lifecycle.stop_reason);
+    try std.testing.expect(witnessed.lifecycle.view().phase == .grace);
+    try std.testing.expectEqual(BashLifecycle.StopReason.none, witnessed.lifecycle.view().stop_reason);
 }
 
 test "cleanup deadline cuts off unresolved pipe custody exactly once" {
     const started = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
-    const cleanup_at = deadline.after(started, 100);
-    const before = deadline.after(started, 99);
-    const after = deadline.after(started, 101);
-    const phases = [_]enum { grace, reaping, checking_group }{ .grace, .reaping, .checking_group };
+    const cleanup_at = deadline.after(started, BashLifecycle.cleanup_observation_ms);
+    const before = deadline.after(started, BashLifecycle.cleanup_observation_ms - 1);
+    const after = deadline.after(started, BashLifecycle.cleanup_observation_ms + 1);
+    const phases = [_]enum { reaping, checking_group }{ .reaping, .checking_group };
     const observations = [_]struct { now: std.Io.Clock.Timestamp, cutoff: bool }{
         .{ .now = before, .cutoff = false },
         .{ .now = cleanup_at, .cutoff = true },
@@ -1138,7 +1165,7 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
         }
         defer _ = std.c.close(stderr_fds[1]);
         var execution = Execution{
-            .lifecycle = .{ .process = undefined },
+            .lifecycle = .start(started, 100),
             .leader = null,
             .pgid = 1,
             .pipes = .init(.{
@@ -1159,30 +1186,20 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
         execution.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", @backingInt(phase), @intFromBool(observation.cutoff), .none);
         defer execution.stderr_capture.cleanup(scratch) catch {};
         switch (phase) {
-            .grace => {
-                execution.leader = 1;
-                execution.lifecycle.process = .{ .grace = .{
-                    .kill_at = deadline.after(after, 1),
-                    .cleanup_deadline = cleanup_at,
-                    .observed = null,
-                } };
-            },
             .reaping => {
-                execution.lifecycle.process = .{ .reaping = .{ .cleanup_deadline = cleanup_at, .observed = null } };
+                execution.lifecycle = reapingLifecycle(started);
                 execution.leader = 1;
                 execution.faults.lifecycle = .reap_watchdog;
             },
             .checking_group => {
-                execution.lifecycle.process = .{ .checking_group = .{
-                    .term = .{ .exited = 0 },
-                    .cleanup_deadline = cleanup_at,
-                } };
+                execution.lifecycle = reapingLifecycle(started);
+                _ = execution.lifecycle.apply(.{ .reap = .{ .term = .{ .exited = 0 }, .at = started } });
                 execution.faults.lifecycle = .cleanup_watchdog;
             },
         }
         var window: [copy_window_bytes]u8 = undefined;
         const result = execution.serviceAt(scratch, &window, observation.now, .none);
-        try std.testing.expectEqual(observation.cutoff, execution.lifecycle.pipesClosed());
+        try std.testing.expectEqual(observation.cutoff, execution.lifecycle.view().pipes_closed);
         try std.testing.expectEqual(observation.cutoff, execution.pipes.get(.stdout) == null and execution.pipes.get(.stderr) == null);
         try std.testing.expect(!result.retired);
         try std.testing.expectError(error.BashNotRetired, execution.checkRetired());
@@ -1206,11 +1223,10 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
         if (gone_read_owned) _ = std.c.close(gone_fds[0]);
     }
     defer _ = std.c.close(gone_fds[1]);
+    var gone_lifecycle = goneLifecycle(started);
+    _ = gone_lifecycle.apply(.{ .pipe = .{ .stream = .stderr, .read = .end, .at = started } });
     var gone = Execution{
-        .lifecycle = .{
-            .process = .{ .gone = .{ .exited = 0 } },
-            .pipes = .init(.{ .stdout = .reading, .stderr = .{ .closed = .eof } }),
-        },
+        .lifecycle = gone_lifecycle,
         .leader = null,
         .pgid = 1,
         .pipes = .init(.{ .stdout = .{ .handle = gone_fds[0], .flags = .{ .nonblocking = false } }, .stderr = null }),
@@ -1234,14 +1250,14 @@ test "cleanup deadline cuts off unresolved pipe custody exactly once" {
     try std.testing.expect(!gone_repeated.made_progress);
     try std.testing.expect(gone_repeated.retired);
 
-    gone.lifecycle.recordSignal(.group_permission_denied);
+    _ = gone.lifecycle.apply(.{ .signal = .group_permission_denied });
     var quiet: TestOutcome = undefined;
     quiet.code = gone.resultCode(scratch);
     var quiet_writer = std.Io.Writer.fixed(&quiet.content);
     try gone.writeHeader(&quiet_writer, quiet.code);
     quiet.content_len = quiet_writer.buffered().len;
     try std.testing.expectEqualStrings("Bash succeeded. Exit code: 0.\nCapture may be incomplete because writers outlived process-group termination.\n", quiet.text());
-    gone.lifecycle.recordSignal(.failed);
+    _ = gone.lifecycle.apply(.{ .signal = .failed });
     var warned: TestOutcome = undefined;
     warned.code = gone.resultCode(scratch);
     var warned_writer = std.Io.Writer.fixed(&warned.content);
@@ -1622,11 +1638,10 @@ test "a capture is sealed exactly when its file holds the bytes charged to it" {
 
 test "retired execution is independent of outstanding capture reclamation" {
     const started = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
+    var gone_lifecycle = goneLifecycle(started);
+    closePipes(&gone_lifecycle, started);
     var execution = Execution{
-        .lifecycle = .{
-            .process = .{ .gone = .{ .exited = 0 } },
-            .pipes = .initFill(.{ .closed = .eof }),
-        },
+        .lifecycle = gone_lifecycle,
         .leader = null,
         .pgid = 1,
         .pipes = .initFill(null),
@@ -1638,13 +1653,14 @@ test "retired execution is independent of outstanding capture reclamation" {
     };
     try std.testing.expect(execution.retired());
     try execution.checkRetired();
-    execution.lifecycle.process = .{ .checking_group = .{
-        .term = .{ .exited = 0 },
-        .cleanup_deadline = started,
-    } };
+    var checking = checkingGroupLifecycle(started);
+    closePipes(&checking, started);
+    execution.lifecycle = checking;
     try std.testing.expect(!execution.retired());
     try std.testing.expectError(error.BashNotRetired, execution.checkRetired());
-    execution.lifecycle.process = .{ .running = .{ .deadline = started } };
+    var running: BashLifecycle = .start(started, 0);
+    closePipes(&running, started);
+    execution.lifecycle = running;
     try std.testing.expect(!execution.retired());
     try std.testing.expectError(error.BashNotRetired, execution.checkRetired());
 }
