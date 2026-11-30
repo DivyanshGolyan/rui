@@ -13,7 +13,7 @@ A report may lag and has no global cross-Session revision.
 The one exception is Session listing's `since` token: an opaque, in-memory, Host-opening hint of which Sessions may have changed.
 It is not a revision any read can be asked to be "as of", is never stored and is void after a Host restart.
 
-Reports have exactly two closed profiles. **Current**, the default, is the Session's effective settings, current execution state and work, latest relevant outcome, pending-message count, every unresolved Action and actionable permission, accepted call outcomes still in the active Turn, the selected work's original Message key, and the ten most recent applied Messages from terminal Turns.
+Reports have exactly two closed profiles. **Current**, the default, is the Session's effective settings, current execution state and work, latest relevant outcome, pending-message count, every unresolved Action and actionable permission, every unresolved background Action whatever Turn proposed it (with its attempt and background times, its published value count and its latest value's ordinal, time and content reference), accepted call outcomes still in the active Turn, the selected work's original Message key, and the ten most recent applied Messages from terminal Turns.
 **Full** is Current plus a closed inventory: every Session Context Revision; admitted Message with its binding, application or exclusion and outcome; canonical Conversation entry; Turn; model or Action Operation with its public Resolution; Tool Call and ordered Tool Result, including bounded call rejection; Permission Request, Decision and Authorization; and committed Session stop or Model Interruption with its outcome.
 Adding a public historical collection requires changing this inventory.
 Physical Attempts, private provider continuation, credentials and storage rows are never report collections.
@@ -101,6 +101,7 @@ Instruction and skill text are public; a private or inconsistent entry fences li
 Every Message row carries one `origin`, built once from the saved source kind so a Message cannot name a Session and an Action at once: `{"person":{}}`, `{"peer":{session,label}}`, `{"action":"ID"}` or `{"server_event":{}}` (input the Host would admit itself; nothing writes one yet).
 A `received` row's origin is never a person's and an `admission` row's always is.
 A background Action's final or published value is a sourced input: Activity lists it as `received` (and as a `user` row once applied) with that Action as origin; values add no public Conversation rows.
+`action read` pages an Action's published values by ordinal, each with its key, the Host second it was saved (`published_at`) and its text; the background list reads only live Actions through partial indexes, so its cost follows what is running, not the Session's history.
 What a screen draws is decided in the view, never by what Activity holds.
 
 Admission, stop and every terminal outcome claim the existing Session sequence in their owning transaction; there is no copied log or second frontier.
