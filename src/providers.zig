@@ -44,7 +44,7 @@ pub const Connected = struct {
         fixture: bool = false,
     };
 
-    pub const SignInKind = enum { plan, device };
+    pub const SignInKind = connection.SignIn;
     pub const max_record_path_bytes = 1024;
 
     pub const Presentation = struct {
@@ -225,13 +225,7 @@ pub const Credential = union(enum) {
     pub fn routingOwner(self: Credential, lease: ?*const Lease) turn_states.TurnStates.Owner {
         return switch (self) {
             .none, .key_file => @splat(0),
-            .chatgpt_device, .chatgpt_plan => owner: {
-                const record = &lease.?.record;
-                var hash = std.crypto.hash.sha2.Sha256.init(.{});
-                hash.update(&.{@intFromBool(record.fedramp)});
-                hash.update(record.account_id.slice());
-                break :owner hash.finalResult();
-            },
+            .chatgpt_device, .chatgpt_plan => lease.?.routingOwner(),
         };
     }
 

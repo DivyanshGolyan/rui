@@ -62,7 +62,8 @@ pub const Pool = struct {
         leftover: []const u8,
         use: line_wire.Use,
         now_ms: u64,
-    ) error{ LinesFull, OutOfMemory, ProtocolError }!usize {
+        newest: u64,
+    ) error{ LinesFull, OutOfMemory, ProtocolError }!void {
         if (!self.admits(use)) return error.LinesFull;
         self.allocator = allocator;
         if (self.slots.len == 0) {
@@ -75,7 +76,7 @@ pub const Pool = struct {
         if (self.view == null) self.view = try allocator.create(change_ring.Ring.View);
         const created = try allocator.create(line.Line);
         errdefer allocator.destroy(created);
-        created.init(self.next_token, 0, now_ms);
+        created.init(self.next_token, newest, now_ms);
         created.begin(instance, now_ms);
         if (leftover.len != 0) {
             const room = created.inputRoom();
@@ -86,7 +87,7 @@ pub const Pool = struct {
         self.next_token += 1;
         self.slots[index] = .{ .line = created, .fd = fd };
         self.count += 1;
-        return index;
+        self.syncOpen();
     }
 
     /// A background line leaves the last capacity / 4 free slots to interactive clients.
@@ -98,11 +99,6 @@ pub const Pool = struct {
         return self.count + reserve < self.capacity;
     }
 
-    pub fn admit(self: *Pool, index: usize, newest: u64) void {
-        self.slots[index].?.line.seen = newest;
-        self.syncOpen();
-    }
-
     pub fn capture(self: *Pool, ring: *const change_ring.Ring) void {
         self.captures += 1;
         self.view.?.capture(ring);
@@ -112,13 +108,7 @@ pub const Pool = struct {
         const view = self.view orelse return;
         for (self.slots) |maybe| {
             const slot = maybe orelse continue;
-            if (!view.covers(slot.line.seen)) {
-                slot.line.wrap(view.newest);
-                continue;
-            }
-            var walk = view.newer(slot.line.seen);
-            while (walk.next()) |entry| slot.line.absorb(entry.session);
-            slot.line.advance(view.newest);
+            slot.line.catchUp(view);
         }
     }
 
@@ -287,8 +277,7 @@ fn expectOneFrame(fd: std.posix.fd_t, payload: []const u8) !void {
 const test_capacity = 16;
 
 fn openLine(pool: *Pool, ring: *const change_ring.Ring, fd: std.posix.fd_t, leftover: []const u8, now_ms: u64) !void {
-    const index = try pool.open(std.testing.allocator, @splat(0xab), fd, leftover, .interactive, now_ms);
-    pool.admit(index, ring.newest);
+    try pool.open(std.testing.allocator, @splat(0xab), fd, leftover, .interactive, now_ms, ring.newest);
 }
 
 fn record(ring: *change_ring.Ring, generation: u64, session: []const u8) void {
@@ -361,7 +350,7 @@ test "the pool refuses a line past its capacity and leaves the open lines alone"
         try openLine(&pool, &ring, pair[0], "", @intCast(index));
     }
     try std.testing.expectEqual(@as(usize, test_capacity), pool.count);
-    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[test_capacity][0], "", .interactive, 0));
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[test_capacity][0], "", .interactive, 0, 0));
     try std.testing.expectEqual(@as(usize, test_capacity), pool.count);
     _ = std.c.close(pairs[test_capacity][0]);
 }
@@ -404,23 +393,23 @@ test "a released slot is admitted again under the same reserve, in any arrival o
         _ = std.c.close(pair[1]);
     };
     // Interactive first, then background: background stops one short of full.
-    _ = try pool.open(allocator, @splat(1), pairs[0][0], "", .interactive, 0);
-    _ = try pool.open(allocator, @splat(2), pairs[1][0], "", .background, 0);
-    _ = try pool.open(allocator, @splat(3), pairs[2][0], "", .background, 0);
-    _ = try pool.open(allocator, @splat(4), pairs[3][0], "", .background, 0);
-    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0));
-    _ = try pool.open(allocator, @splat(5), pairs[4][0], "", .interactive, 0);
-    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .interactive, 0));
+    try pool.open(allocator, @splat(1), pairs[0][0], "", .interactive, 0, 0);
+    try pool.open(allocator, @splat(2), pairs[1][0], "", .background, 0, 0);
+    try pool.open(allocator, @splat(3), pairs[2][0], "", .background, 0, 0);
+    try pool.open(allocator, @splat(4), pairs[3][0], "", .background, 0, 0);
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0, 0));
+    try pool.open(allocator, @splat(5), pairs[4][0], "", .interactive, 0, 0);
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .interactive, 0, 0));
     // One release leaves only the reserved slot: background stays out, interactive gets it.
     pool.close(&pool.slots[1]);
-    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0));
-    _ = try pool.open(allocator, @splat(6), pairs[5][0], "", .interactive, 0);
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0, 0));
+    try pool.open(allocator, @splat(6), pairs[5][0], "", .interactive, 0, 0);
     // Two releases free a slot beyond the reserve, so background is admitted again.
     pool.close(&pool.slots[2]);
     pool.close(&pool.slots[3]);
-    _ = try pool.open(allocator, @splat(7), pairs[6][0], "", .background, 0);
+    try pool.open(allocator, @splat(7), pairs[6][0], "", .background, 0, 0);
     try std.testing.expectEqual(@as(usize, 4), pool.count);
-    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0));
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0, 0));
     _ = std.c.close(pairs[7][0]);
 }
 

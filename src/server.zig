@@ -192,10 +192,11 @@ const Intake = struct {
         }
         if (self.store.isFenced()) return error.CanonicalStoreFailure;
         if (self.lifecycle.stopping()) return error.HostStopping;
-        const index = try self.lines.open(self.facts.allocator, self.facts.instance, exchange.fd, leftover, exchange.header.line_use, nowNs(self.facts.io) / std.time.ns_per_ms);
-        self.store.lockChanges();
-        self.lines.admit(index, self.store.changes.newest);
-        self.store.unlockChanges();
+        {
+            self.store.lockChanges();
+            defer self.store.unlockChanges();
+            try self.lines.open(self.facts.allocator, self.facts.instance, exchange.fd, leftover, exchange.header.line_use, nowNs(self.facts.io) / std.time.ns_per_ms, self.store.changes.newest);
+        }
         exchange.fd = -1;
         exchange.apply(.upgraded);
     }

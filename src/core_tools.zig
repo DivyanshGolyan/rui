@@ -124,6 +124,26 @@ pub const ReadTranscript = struct {
     full: ?TranscriptAddress = null,
     query: ?protocol.Bounded(256) = null,
     offset: u64 = 0,
+
+    pub fn writeContinuation(self: *const ReadTranscript, out: *std.Io.Writer, session: []const u8, position: u64, ordinal: u64) !void {
+        try out.print("More: call read_transcript with {{\"id\":\"{s}\"", .{session});
+        if (self.query) |query| {
+            try out.writeAll(",\"query\":");
+            try std.json.Stringify.value(query.slice(), .{}, out);
+        }
+        if (!self.kinds.eql(.full)) {
+            try out.writeAll(",\"kinds\":[");
+            var kinds = self.kinds.iterator();
+            var first = true;
+            while (kinds.next()) |kind| {
+                try out.print("{s}\"{s}\"", .{ if (first) "" else ",", @tagName(kind) });
+                first = false;
+            }
+            try out.writeAll("]");
+        }
+        if (self.limit != protocol.ActivityPage.items) try out.print(",\"limit\":{d}", .{self.limit});
+        try out.print(",\"before\":\"{d}.{d}\"}}.\n", .{ position, ordinal });
+    }
 };
 
 pub fn transcriptAddress(text: []const u8, require_ordinal: bool) ?TranscriptAddress {
@@ -846,6 +866,29 @@ test "read_transcript query accepts UTF-8 byte bounds" {
     try std.testing.expect(try checkReadTranscript(arena, args, &read) == .accepted);
     try std.testing.expectEqualStrings(multibyte, read.query.?.slice());
     try std.testing.expect(try checkReadTranscript(arena, "{\"query\":\"\xff\"}", &read) == .rejected);
+}
+
+test "read_transcript continuation names the session, query, kinds, limit and next address" {
+    var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer output.deinit();
+
+    const plain: ReadTranscript = .{};
+    try plain.writeContinuation(&output.writer, "k7m2qx", 3, 1);
+    try std.testing.expectEqualStrings("More: call read_transcript with {\"id\":\"k7m2qx\",\"before\":\"3.1\"}.\n", output.written());
+
+    output.clearRetainingCapacity();
+    var word: protocol.Bounded(256) = .{};
+    try word.set("word");
+    const filtered: ReadTranscript = .{
+        .query = word,
+        .kinds = protocol.ActivityPage.Kinds.initMany(&.{ .assistant, .user }),
+        .limit = 1,
+    };
+    try filtered.writeContinuation(&output.writer, "k7m2qx", 42, 0);
+    try std.testing.expectEqualStrings(
+        "More: call read_transcript with {\"id\":\"k7m2qx\",\"query\":\"word\",\"kinds\":[\"user\",\"assistant\"],\"limit\":1,\"before\":\"42.0\"}.\n",
+        output.written(),
+    );
 }
 
 test "find_tools checks words at execution time" {

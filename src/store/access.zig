@@ -5,6 +5,7 @@ const store_core = @import("Store.zig");
 const Store = store_core.Store;
 const rsql = @import("rsql.zig");
 const engine = @import("engine.zig");
+const forward = @import("domain/forward.zig");
 const sqlite = @import("sqlite.zig");
 const pass_plan = @import("pass_plan.zig");
 const app_tools = @import("../tool_record.zig").app_tools;
@@ -23,6 +24,11 @@ pub const Positions = struct {
         if (count > std.math.maxInt(i64) - first) return error.SessionPositionExhausted;
         self.taken += count;
         return first;
+    }
+
+    /// Queue the ending forward for a Turn of this Session. Queued statements read the session ref in place, so the ref must stay in this Positions.
+    pub fn queueEnding(self: *Positions, a: anytype, turn_id: u64) !void {
+        try forward.queue(a, &self.head.ref, &self.head.ref, .ending, turn_id);
     }
 };
 
@@ -780,4 +786,39 @@ fn NamedErrors(comptime named: anytype) type {
     comptime var set: type = error{};
     inline for (named) |pair| set = set || @TypeOf(pair[1]);
     return set;
+}
+
+test "a Positions ending queues its forward from the session ref to the Turn" {
+    const Recorder = struct {
+        forward_id: u64 = 0,
+        child: []const u8 = "",
+        kind: u8 = 0,
+        source_id: u64 = 0,
+        from: []const u8 = "",
+
+        pub fn identity(self: *@This(), comptime column: anytype) !u64 {
+            _ = self;
+            _ = column;
+            return 7;
+        }
+
+        pub fn write(self: *@This(), comptime S: type, args: S.Args) void {
+            self.forward_id = args.forward_id;
+            self.child = args.child;
+            self.kind = args.kind;
+            self.source_id = args.source_id;
+            self.from = args.from;
+        }
+    };
+
+    var positions: Positions = .{ .head = .{ .ref = "abc123".*, .workspace_key = .of(1), .next_position = .of(1) } };
+    var recorder: Recorder = .{};
+    try positions.queueEnding(&recorder, 42);
+
+    try std.testing.expectEqual(@as(u64, 7), recorder.forward_id);
+    try std.testing.expectEqualStrings("abc123", recorder.child);
+    try std.testing.expectEqualStrings("abc123", recorder.from);
+    try std.testing.expectEqual(@as(u8, 2), recorder.kind);
+    try std.testing.expectEqual(@as(u64, 42), recorder.source_id);
+    try std.testing.expectEqual(@as([*]const u8, &positions.head.ref), recorder.from.ptr);
 }
