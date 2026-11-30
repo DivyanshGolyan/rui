@@ -12,6 +12,7 @@ const keymap = @import("keymap.zig");
 const keypress = @import("keypress.zig");
 const panel_editor = @import("panel_editor.zig");
 const Panel = @import("widgets/Panel.zig");
+const cell_line = @import("widgets/cell_line.zig");
 const Hover = @import("widgets/Hover.zig");
 const Self = @This();
 const RowInset = @import("widgets/RowInset.zig");
@@ -140,15 +141,11 @@ fn drawInput(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const tail = try Panel.displayText(ctx.arena, self.failure orelse if (self.no_match) " · no matches" else "", self.props.unicode);
     const tail_width: u16 = @intCast(@min(ctx.stringWidth(tail), size.width));
     const edit_width = size.width - tail_width;
-    var start: usize = 0;
-    var iter = ctx.graphemeIterator(bytes);
-    while (ctx.stringWidth(bytes[start..cursor]) >= edit_width and start < cursor) {
-        start += (iter.next() orelse break).len;
-    }
-    paint(ctx, surface, bytes[start..], 0, 0, edit_width, self.props.ground);
+    const edit = cell_line.viewport(ctx, bytes, cursor, edit_width, .grapheme);
+    paint(ctx, surface, edit.text, 0, 0, edit_width, self.props.ground);
     paint(ctx, surface, tail, 0, edit_width, size.width, self.props.quiet);
     self.filter_drawn = edit_width > 0;
-    if (edit_width > 0 and self.focus == .filter) surface.cursor = .{ .row = 0, .col = @intCast(ctx.stringWidth(bytes[start..cursor])) };
+    if (edit_width > 0 and self.focus == .filter) surface.cursor = .{ .row = 0, .col = edit.caret };
     return surface;
 }
 

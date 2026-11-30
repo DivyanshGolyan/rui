@@ -39,6 +39,7 @@ fn collect(comptime expr: anytype, comptime names: *[]const []const u8) void {
             names.* = names.* ++ &[_][]const u8{c.name};
         },
         .int, .text, .null_value => {},
+        .param => @compileError("rule: a CHECK rule reads the checked row, not a statement's parameters"),
         .cmp => |c| {
             collect(c.left.*, names);
             collect(c.right.*, names);

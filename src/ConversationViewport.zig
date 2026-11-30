@@ -122,22 +122,42 @@ pub fn cellStyle(value: RetainedStyle, colour: bool) CellStyle {
 
 pub const Summaries = struct { count: usize = 0, last: ?usize = null };
 
+const LinkEvent = union(enum) { open, close: struct { empty: bool }, reset };
+
+const Link = enum {
+    none,
+    address,
+    text,
+
+    fn next(link: Link, event: LinkEvent) Link {
+        return switch (event) {
+            .open => .address,
+            .close => |close| {
+                std.debug.assert(link == .address);
+                return if (close.empty) .none else .text;
+            },
+            .reset => .none,
+        };
+    }
+};
+
 pub fn Sized(comptime limit: usize, comptime styled: bool) type {
     return struct {
         const Self = @This();
+        const Mark = struct { origin: u64 = 0, length: usize = 0, replacements: u32 = 0, width_method: gwidth.Method = .wcwidth };
         bytes: [limit]u8 = undefined,
         styles: [if (styled) limit else 0]RetainedStyle = undefined,
         style: RetainedStyle = 0,
         user_start_pending: bool = false,
         control: [8]u8 = undefined,
         control_length: usize = 0,
-        link: enum { none, address, text } = .none,
+        link: Link = .none,
         address_length: usize = 0,
         length: usize = 0,
         origin: u64 = 0,
         top: ?Position = null,
         width_method: gwidth.Method = .wcwidth,
-        dirty: bool = true,
+        escaped: ?Mark = null,
         sidenotes: bool = false,
         quotes: bool = false,
         replacements: u32 = 0,
@@ -176,12 +196,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                         }
                         self.control_length = 0;
                     } else if (std.mem.eql(u8, self.control[0..self.control_length], TerminalText.link_open)) {
-                        self.link = .address;
+                        self.link = self.link.next(.open);
                         self.address_length = 0;
                         self.control_length = 0;
                     } else if (std.mem.eql(u8, self.control[0..self.control_length], TerminalText.link_end)) {
-                        std.debug.assert(self.link == .address);
-                        self.link = if (self.address_length == 0) .none else .text;
+                        self.link = self.link.next(.{ .close = .{ .empty = self.address_length == 0 } });
                         self.control_length = 0;
                     }
                     start = index + 1;
@@ -220,7 +239,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 self.length += count;
                 position += count;
             }
-            self.dirty = true;
         }
 
         fn cellValue(self: *const Self) RetainedStyle {
@@ -320,9 +338,20 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             self.top = null;
             self.style = 0;
             self.user_start_pending = false;
+            self.dropPartialControl();
+        }
+
+        fn dropPartialControl(self: *Self) void {
             self.control_length = 0;
-            self.link = .none;
-            self.dirty = true;
+            self.link = self.link.next(.reset);
+        }
+
+        fn currentMark(self: *const Self) Mark {
+            return .{ .origin = self.origin, .length = self.length, .replacements = self.replacements, .width_method = self.width_method };
+        }
+
+        pub fn escapeOwed(self: *const Self) bool {
+            return !std.meta.eql(self.escaped, self.currentMark());
         }
 
         pub fn text(self: *const Self) []const u8 {
@@ -330,8 +359,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn prepare(self: *Self) !void {
-            if (self.dirty) try self.escape();
-            self.dirty = false;
+            if (self.escapeOwed()) try self.escape();
+            self.escaped = self.currentMark();
         }
 
         fn escape(self: *Self) !void {
@@ -349,7 +378,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 defer self.style = saved_style;
                 const saved_link = self.link;
                 const saved_address = self.address_length;
-                self.link = .none;
+                self.link = self.link.next(.reset);
                 defer {
                     self.link = saved_link;
                     self.address_length = saved_address;
@@ -827,7 +856,51 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             self.length -= count;
             self.origin += count;
             self.top = null;
-            self.dirty = true;
+        }
+
+        /// Sets the width method the text is escaped under. The text is then owed an escape pass, which the next prepare runs.
+        pub fn setWidthMethod(self: *Self, method: gwidth.Method) void {
+            self.width_method = method;
+        }
+
+        /// Adopts a width method for text that its sources already escaped under it, so the text stays valid without a pass.
+        pub fn adoptWidthMethod(self: *Self, method: gwidth.Method) void {
+            std.debug.assert(!self.escapeOwed());
+            self.width_method = method;
+            self.escaped = self.currentMark();
+        }
+
+        /// Retains the resident bytes [start, end), moved to the front. The text was escaped before, and a cut that keeps whole
+        /// clusters leaves it escaped, so the mark is recorded without a pass.
+        pub fn retain(self: *Self, start: usize, end: usize) void {
+            std.debug.assert(!self.escapeOwed());
+            std.debug.assert(start <= end and end <= self.length);
+            std.mem.copyForwards(u8, &self.bytes, self.bytes[start..end]);
+            if (styled) std.mem.copyForwards(RetainedStyle, &self.styles, self.styles[start..end]);
+            self.length = end - start;
+            self.escaped = self.currentMark();
+        }
+
+        /// Replaces the resident span [start, end) with `added` bytes. The tail moves, then `fill` writes the opened gap with
+        /// text its source already escaped, so the mark is recorded without a pass.
+        pub fn splice(self: *Self, start: usize, end: usize, added: usize, context: anytype, comptime fill: fn (@TypeOf(context), []u8, []RetainedStyle) void) void {
+            comptime std.debug.assert(styled);
+            std.debug.assert(!self.escapeOwed());
+            std.debug.assert(start <= end and end <= self.length);
+            const new_end = start + added;
+            const tail = self.length - end;
+            const length = new_end + tail;
+            std.debug.assert(length <= limit);
+            if (new_end > end) {
+                std.mem.copyBackwards(u8, self.bytes[new_end..][0..tail], self.bytes[end..][0..tail]);
+                std.mem.copyBackwards(RetainedStyle, self.styles[new_end..][0..tail], self.styles[end..][0..tail]);
+            } else {
+                std.mem.copyForwards(u8, self.bytes[new_end..][0..tail], self.bytes[end..][0..tail]);
+                std.mem.copyForwards(RetainedStyle, self.styles[new_end..][0..tail], self.styles[end..][0..tail]);
+            }
+            self.length = length;
+            fill(context, self.bytes[start..new_end], self.styles[start..new_end]);
+            self.escaped = self.currentMark();
         }
 
         pub fn prepend(self: *Self, older: anytype, layout: Layout, height: usize) !bool {
@@ -847,15 +920,33 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 @memcpy(self.styles[0..older.length], older.styles[0..older.length]);
             }
             self.length = older.length + keep;
-            if (trimmed) {
-                self.control_length = 0;
-                self.link = .none;
-            }
+            if (trimmed) self.dropPartialControl();
             self.origin = older.origin;
-            self.dirty = true;
+            self.escaped = null;
             try self.prepare();
             self.top = .{ .offset = anchor.offset + older.length, .row = anchor.row };
             return trimmed;
+        }
+
+        pub fn copyLine(self: *Self, source: anytype, start: usize, end: usize, tail: []const []const u8) void {
+            std.debug.assert(!source.escapeOwed());
+            const head = end - start;
+            var count = head;
+            for (tail) |piece| count += piece.len;
+            std.debug.assert(count < limit);
+            @memcpy(self.bytes[0..head], source.bytes[start..end]);
+            if (styled) @memcpy(self.styles[0..head], source.styles[start..end]);
+            var at = head;
+            for (tail) |piece| {
+                @memcpy(self.bytes[at..][0..piece.len], piece);
+                if (styled) @memset(self.styles[at..][0..piece.len], 0);
+                at += piece.len;
+            }
+            self.bytes[at] = '\n';
+            if (styled) self.styles[at] = 0;
+            self.length = at + 1;
+            self.width_method = source.width_method;
+            self.escaped = self.currentMark();
         }
     };
 }
@@ -1470,6 +1561,105 @@ test "a link keeps its address through wrapping, escaping, older pages and evict
     try expectLinks(&evicted, .{}, 16, &.{ "-", "-", "-", "-" });
 }
 
+test "SUI-213 a document escapes again exactly when its text, origin, replacements or width changed since the last escape" {
+    const Action = enum { none, append, clear, discard_none, discard_partial, discard_all, prepend_trimmed, prepend_untrimmed, width, prepare_again };
+    for (std.meta.tags(Action)) |action| {
+        var view: Sized(64, true) = .{};
+        try view.append("one\ntwo\n");
+        try view.prepare();
+        try std.testing.expect(!view.escapeOwed());
+        var older: Sized(64, true) = .{};
+        const older_text: []const u8 = if (action == .prepend_trimmed) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" else "x\n";
+        try older.append(older_text);
+        try older.prepare();
+        switch (action) {
+            .none, .discard_none => {},
+            .append => try view.append("four\n"),
+            .clear => view.clear(),
+            .discard_partial => view.discardFront(4),
+            .discard_all => view.discardFront(1000),
+            .prepend_trimmed, .prepend_untrimmed => _ = try view.prepend(&older, .{ .width = 16, .method = .unicode }, 2),
+            .width => view.width_method = .unicode,
+            .prepare_again => try view.prepare(),
+        }
+        const owed = switch (action) {
+            .none, .discard_none, .prepend_trimmed, .prepend_untrimmed, .prepare_again => false,
+            .append, .clear, .discard_partial, .discard_all, .width => true,
+        };
+        errdefer std.debug.print("action={s}\n", .{@tagName(action)});
+        try std.testing.expectEqual(owed, view.escapeOwed());
+        try view.prepare();
+        try std.testing.expect(!view.escapeOwed());
+        try view.prepare();
+        try std.testing.expect(!view.escapeOwed());
+    }
+    var full: Sized(64, true) = .{};
+    for (0..32) |_| try full.append("x\n");
+    try full.prepare();
+    try full.append("abcdefgh");
+    try std.testing.expectEqual(@as(usize, 64), full.length);
+    try std.testing.expectEqual(@as(u64, 8), full.origin);
+    try std.testing.expect(full.escapeOwed());
+    try full.prepare();
+    try std.testing.expect(!full.escapeOwed());
+    var linked: Sized(64, true) = .{};
+    try linked.append(comptime linkBytes("https://a.dev", "link") ++ TerminalText.link_open ++ "https://b.dev");
+    try linked.prepare();
+    linked.clear();
+    try linked.append("plain");
+    try std.testing.expect(linked.escapeOwed());
+    try linked.prepare();
+    try std.testing.expect(!linked.escapeOwed());
+    try expectLinks(&linked, .{}, 8, &.{ "-", "-", "-", "-", "-" });
+    var empty: Sized(64, true) = .{};
+    try empty.prepare();
+    empty.clear();
+    try std.testing.expect(empty.escapeOwed());
+    var shifted: Sized(8, false) = .{};
+    try shifted.append("xxxxxx");
+    try shifted.prepare();
+    var older: Sized(8, false) = .{};
+    try older.append("\u{301}abcd");
+    _ = try shifted.prepend(&older, .{ .width = 16, .method = .unicode }, 2);
+    var fresh: Sized(8, false) = .{};
+    try fresh.append("\u{301}abcd");
+    try fresh.prepare();
+    try std.testing.expect(!std.mem.eql(u8, fresh.text(), "\u{301}abcd"));
+    try std.testing.expectEqualStrings(fresh.text(), shifted.text());
+    try std.testing.expect(!shifted.escapeOwed());
+}
+
+test "resident text edited by splice, retain and width adoption stays escape-valid for copyLine" {
+    const Fill = struct {
+        text: []const u8,
+        fn write(self: @This(), bytes: []u8, styles: []RetainedStyle) void {
+            @memcpy(bytes, self.text);
+            @memset(styles, 0);
+        }
+    };
+    var document: Sized(64, true) = .{ .escaped = .{}, .sidenotes = true, .quotes = true };
+    try std.testing.expect(!document.escapeOwed());
+    document.splice(0, 0, 8, Fill{ .text = "one\ntwo\n" }, Fill.write);
+    try std.testing.expectEqualStrings("one\ntwo\n", document.text());
+    try std.testing.expect(!document.escapeOwed());
+    document.splice(4, 8, 6, Fill{ .text = "three\n" }, Fill.write);
+    try std.testing.expectEqualStrings("one\nthree\n", document.text());
+    try std.testing.expect(!document.escapeOwed());
+    document.retain(4, 10);
+    try std.testing.expectEqualStrings("three\n", document.text());
+    try std.testing.expect(!document.escapeOwed());
+    document.splice(document.length, document.length, 3, Fill{ .text = "go\n" }, Fill.write);
+    try std.testing.expectEqualStrings("three\ngo\n", document.text());
+    try std.testing.expect(!document.escapeOwed());
+    document.adoptWidthMethod(.unicode);
+    try std.testing.expect(!document.escapeOwed());
+    var line: Sized(512, true) = .{ .sidenotes = true, .quotes = true };
+    line.copyLine(&document, 0, 5, &.{"!"});
+    try std.testing.expectEqualStrings("three!\n", line.text());
+    try std.testing.expectEqual(gwidth.Method.unicode, line.width_method);
+    try std.testing.expect(!line.escapeOwed());
+}
+
 test "rendered local path cells carry the file URI but the sentence semicolon does not" {
     const prefix = "The report is at ";
     const path = "~/code/personal/rui-implicit-state-machines.md";
@@ -1614,6 +1804,26 @@ test "one link keeps its address across plain quiet and ink labels without stori
     }
 }
 
+fn prepareAtEverySplit(comptime limit: usize, input: []const u8, reference: *Sized(limit, true)) !void {
+    for (0..input.len + 1) |split| {
+        errdefer std.debug.print("transcript split {d}/{d}\n", .{ split, input.len });
+        var view: Sized(limit, true) = .{ .bytes = @splat(0), .styles = @splat(0), .control = @splat(0) };
+        try view.append(input[0..split]);
+        try view.append(input[split..]);
+        try view.prepare();
+
+        // Compare the entire prepared document with unused buffer space zeroed.
+        @memset(view.bytes[view.length..], 0);
+        @memset(view.styles[view.length..], 0);
+        @memset(view.control[view.control_length..], 0);
+        if (split == 0) {
+            reference.* = view;
+        } else {
+            try std.testing.expectEqualDeep(reference.*, view);
+        }
+    }
+}
+
 test "wrapped code keeps its own indent across widths clipping and scripts without line metadata" {
     const Renderer = @import("AnswerRenderer.zig");
     const content = "abcdefghijkl";
@@ -1627,37 +1837,33 @@ test "wrapped code keeps its own indent across widths clipping and scripts witho
         try renderer.feed(prefix);
         try renderer.feed(content ++ "\n\n```\nafter\n");
         try renderer.finish();
-        for (0..output.written().len + 1) |split| {
-            var view: Sized(256, true) = .{};
-            try view.append(output.written()[0..split]);
-            try view.append(output.written()[split..]);
-            try view.prepare();
-            try std.testing.expectEqual(2 * @sizeOf(@TypeOf(view.bytes)), @sizeOf(@TypeOf(view.styles)));
-            for (1..21) |width_value| {
-                const width: u16 = @intCast(width_value);
-                const indent = @min(if (std.mem.indexOfScalar(u8, prefix, '\t') != null) prefix.len * 8 else prefix.len, width - 1);
-                const body_width = width - indent;
-                const wrapped = (content.len + body_width - 1) / body_width;
-                for ([_]bool{ false, true }) |colour| for (0..wrapped) |skip| {
-                    var screen: TestScreen = undefined;
-                    const window = screen.window(width, 14);
-                    window.fill(.{ .style = plain });
-                    const drawn = view.draw(window, .{ .row = @intCast(skip) }, true, colour, plain, colours);
-                    const measured = view.measure(.{ .width = width, .method = .unicode }, .{ .row = @intCast(skip) }, 14);
-                    try std.testing.expectEqual(measured.rows, drawn.rows);
-                    for (0..wrapped - skip) |row| {
-                        for (0..indent) |col| try std.testing.expectEqualStrings(" ", screen.screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
-                        const from = (row + skip) * body_width;
-                        for (0..@min(body_width, content.len - from)) |col| {
-                            try std.testing.expectEqualStrings(content[from + col ..][0..1], screen.screen.readCell(@intCast(col + indent), @intCast(row)).?.char.grapheme);
-                        }
+        var view: Sized(256, true) = undefined;
+        try prepareAtEverySplit(256, output.written(), &view);
+        try std.testing.expectEqual(2 * @sizeOf(@TypeOf(view.bytes)), @sizeOf(@TypeOf(view.styles)));
+        for (1..21) |width_value| {
+            const width: u16 = @intCast(width_value);
+            const indent = @min(if (std.mem.indexOfScalar(u8, prefix, '\t') != null) prefix.len * 8 else prefix.len, width - 1);
+            const body_width = width - indent;
+            const wrapped = (content.len + body_width - 1) / body_width;
+            for ([_]bool{ false, true }) |colour| for (0..wrapped) |skip| {
+                var screen: TestScreen = undefined;
+                const window = screen.window(width, 14);
+                window.fill(.{ .style = plain });
+                const drawn = view.draw(window, .{ .row = @intCast(skip) }, true, colour, plain, colours);
+                const measured = view.measure(.{ .width = width, .method = .unicode }, .{ .row = @intCast(skip) }, 14);
+                try std.testing.expectEqual(measured.rows, drawn.rows);
+                for (0..wrapped - skip) |row| {
+                    for (0..indent) |col| try std.testing.expectEqualStrings(" ", screen.screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
+                    const from = (row + skip) * body_width;
+                    for (0..@min(body_width, content.len - from)) |col| {
+                        try std.testing.expectEqualStrings(content[from + col ..][0..1], screen.screen.readCell(@intCast(col + indent), @intCast(row)).?.char.grapheme);
                     }
-                    for (0..wrapped - skip + 1) |row| for (0..width) |col| {
-                        try std.testing.expectEqual(if (colour) colours.band else plain.bg, screen.screen.readCell(@intCast(col), @intCast(row)).?.style.bg);
-                    };
-                    try std.testing.expectEqual(plain.bg, screen.screen.readCell(0, @intCast(wrapped - skip + 1)).?.style.bg);
+                }
+                for (0..wrapped - skip + 1) |row| for (0..width) |col| {
+                    try std.testing.expectEqual(if (colour) colours.band else plain.bg, screen.screen.readCell(@intCast(col), @intCast(row)).?.style.bg);
                 };
-            }
+                try std.testing.expectEqual(plain.bg, screen.screen.readCell(0, @intCast(wrapped - skip + 1)).?.style.bg);
+            };
         }
     }
 }
@@ -1677,34 +1883,30 @@ test "one line band owner covers adjacent code, selected tool, output and plain 
     try input.feed(tool_fold.heading_marker ++ "✓ B\nafter\n");
     const plain: vaxis.Style = .{ .fg = .{ .index = 255 }, .bg = .{ .index = 19 } };
     const colours: Colours = .{ .band = .{ .index = 61 }, .selection = .{ .index = 62 }, .quiet = .{ .index = 63 } };
-    for (0..input.length + 1) |split| {
-        var view: Sized(1024, true) = .{};
-        try view.append(input.bytes[0..split]);
-        try view.append(input.bytes[split..input.length]);
-        try view.prepare();
-        for (8..18) |width_value| {
-            const width: u16 = @intCast(width_value);
-            const code_rows = (12 + width_value - 3) / (width_value - 2);
-            const selected = 2 + code_rows;
-            const plain_start = selected + 4;
-            for ([_]bool{ false, true }) |colour| {
-                var screen: TestScreen = undefined;
-                const window = screen.window(width, 14);
-                window.fill(.{ .style = plain });
-                _ = view.draw(window, .{}, true, colour, plain, colours);
-                for (0..14) |row| for (0..width) |column| {
-                    const cell = screen.screen.readCell(@intCast(column), @intCast(row)).?;
-                    const band = row > 0 and row < plain_start;
-                    const expected = if (!colour or !band) plain.bg else if (row == selected) colours.selection else colours.band;
-                    try std.testing.expectEqual(expected, cell.style.bg);
-                    if (view.cellOffset(cell) != null) {
-                        const quiet = colour and (row > selected and row <= selected + 3);
-                        try std.testing.expectEqual(if (quiet) colours.quiet else plain.fg, cell.style.fg);
-                    }
-                };
-                try std.testing.expectEqualStrings("✓", screen.screen.readCell(0, @intCast(selected)).?.char.grapheme);
-                try std.testing.expectEqualStrings("✓", screen.screen.readCell(0, @intCast(plain_start)).?.char.grapheme);
-            }
+    var view: Sized(1024, true) = undefined;
+    try prepareAtEverySplit(1024, input.bytes[0..input.length], &view);
+    for (8..18) |width_value| {
+        const width: u16 = @intCast(width_value);
+        const code_rows = (12 + width_value - 3) / (width_value - 2);
+        const selected = 2 + code_rows;
+        const plain_start = selected + 4;
+        for ([_]bool{ false, true }) |colour| {
+            var screen: TestScreen = undefined;
+            const window = screen.window(width, 14);
+            window.fill(.{ .style = plain });
+            _ = view.draw(window, .{}, true, colour, plain, colours);
+            for (0..14) |row| for (0..width) |column| {
+                const cell = screen.screen.readCell(@intCast(column), @intCast(row)).?;
+                const band = row > 0 and row < plain_start;
+                const expected = if (!colour or !band) plain.bg else if (row == selected) colours.selection else colours.band;
+                try std.testing.expectEqual(expected, cell.style.bg);
+                if (view.cellOffset(cell) != null) {
+                    const quiet = colour and (row > selected and row <= selected + 3);
+                    try std.testing.expectEqual(if (quiet) colours.quiet else plain.fg, cell.style.fg);
+                }
+            };
+            try std.testing.expectEqualStrings("✓", screen.screen.readCell(0, @intCast(selected)).?.char.grapheme);
+            try std.testing.expectEqualStrings("✓", screen.screen.readCell(0, @intCast(plain_start)).?.char.grapheme);
         }
     }
 }

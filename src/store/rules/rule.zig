@@ -20,6 +20,7 @@ pub const Expr = union(enum) {
     in_list: InList,
     group: *const Expr,
     call: Call,
+    param: u8,
 
     pub const Between = struct { value: *const Expr, low: *const Expr, high: *const Expr };
     pub const InList = struct { value: *const Expr, items: []const Expr };
@@ -82,6 +83,12 @@ pub fn literal(comptime value: anytype) Expr {
     };
 }
 pub const null_value: Expr = .null_value;
+
+/// The `n`th bound parameter of the statement the rule is spliced into (`?n`), counted from 1.
+pub fn param(comptime n: u8) Expr {
+    if (n == 0) @compileError("rule: parameters are counted from 1");
+    return .{ .param = n };
+}
 
 pub fn compare(comptime op: Expr.Op, comptime left: Expr, comptime right: Expr) Expr {
     return .{ .cmp = .{ .op = op, .left = &left, .right = &right } };
@@ -159,6 +166,7 @@ pub fn render(comptime expr: Expr) []const u8 {
                 break :blk "'" ++ value ++ "'";
             },
             .null_value => "NULL",
+            .param => |n| std.fmt.comptimePrint("?{d}", .{n}),
             .cmp => |c| operand(c.left.*) ++ symbol(c.op) ++ operand(c.right.*),
             .is_null => |value| operand(value.*) ++ " IS NULL",
             .is_not_null => |value| operand(value.*) ++ " IS NOT NULL",
@@ -180,7 +188,7 @@ pub fn render(comptime expr: Expr) []const u8 {
 
 fn operand(comptime expr: Expr) []const u8 {
     return switch (expr) {
-        .col, .int, .text, .null_value, .coalesce, .count, .exists, .call, .group => render(expr),
+        .col, .int, .text, .null_value, .param, .coalesce, .count, .exists, .call, .group => render(expr),
         .all, .any, .not, .cmp, .is_null, .is_not_null, .one_of, .not_exists, .between, .in_list => "(" ++ render(expr) ++ ")",
     };
 }
@@ -289,4 +297,9 @@ test "SH-181 a conjunction inside a disjunction needs a group to keep its parent
     try std.testing.expectEqualStrings("(t.a=1 AND t.a=2) OR t.a=3", comptime render(any(&.{ group(both), compare(.eq, x, literal(3)) })));
     try std.testing.expectEqualStrings("@same(t.a,'x')", comptime render(call(.same, &.{ x, literal("x") })));
     try std.testing.expectEqualStrings("@initial(t.a,'a-z')", comptime render(call(.initial, &.{ x, literal("a-z") })));
+}
+
+test "a bound parameter renders as its placeholder and needs no parentheses" {
+    try std.testing.expectEqualStrings("?3 IS NULL", comptime render(isNull(param(3))));
+    try std.testing.expectEqualStrings("t.a<=?3 AND ?3 IS NOT NULL", comptime render(all(&.{ compare(.le, col("t", "a"), param(3)), isNotNull(param(3)) })));
 }
