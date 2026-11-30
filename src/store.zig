@@ -166,6 +166,7 @@ test {
     _ = @import("store/tests/model_settlement.zig");
     _ = @import("store/tests/obligation.zig");
     _ = @import("store/tests/observation.zig");
+    _ = @import("store/tests/session_list_read.zig");
     _ = @import("store/tests/preset.zig");
     _ = @import("store/tests/public_parts.zig");
     _ = @import("store/tests/report.zig");
