@@ -234,6 +234,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         self.details.label = "";
     }
     const keys = [_]*Chip{ primary, secondary, &self.details, &self.status.key, &self.status.stop };
+    const lead_cells = 2;
     const prefix = if (self.list_visible) "── " else "── ‹ ";
     const key_room: usize = @as(usize, ctx.max.width.?) -| ctx.stringWidth(prefix);
     const repair_details = self.repair_details and self.keys.other_actions;
@@ -275,7 +276,9 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const room = right_col -| gap -| @as(u16, @intCast(ctx.stringWidth(prefix)));
     const buffer = try ctx.arena.create([chrome.facts_bytes]u8);
     const spans = self.facts.identity.spans(buffer, room, self.facts.method);
-    footer.left = try std.fmt.allocPrint(ctx.arena, "{s}{s} ", .{ prefix, spans.text });
+    // The lead's two rule cells are the footer's fill, so they take the rule's colour, not the text's.
+    footer.left_inset = lead_cells;
+    footer.left = try std.fmt.allocPrint(ctx.arena, "{s}{s} ", .{ prefix["──".len..], spans.text });
     var surface = try footer.widget().draw(ctx);
     surface.widget = .{ .userdata = self, .drawFn = drawFooter, .eventHandler = footerEvent };
     if (surface.size.width == 0 or surface.size.height == 0) return surface;
@@ -679,12 +682,15 @@ test "SessionChrome footer right side shows stop, else context, on the bottom ed
         try std.testing.expect(session_line.cells(shown, .unicode) <= width);
         try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+x") == null);
         if (width >= 40) {
-            const prefix = if (list_visible) "── " else "── ‹ ";
+            const rule = self.facts.fill.char.grapheme;
+            const prefix = try std.fmt.allocPrint(arena.allocator(), "{s}{s} {s}", .{ rule, rule, if (list_visible) "" else "‹ " });
             try std.testing.expect(std.mem.startsWith(u8, shown, try std.fmt.allocPrint(arena.allocator(), "{s}model · high", .{prefix})));
             // A gap between the identity and the right side shows the bottom edge glyph in the edge's own style.
             const edge = widget_style.frame(caps, .horizontal, false);
             const gap = footer.readCell(19, 0);
             try std.testing.expectEqualStrings(edge.char.grapheme, gap.char.grapheme);
+            // The lead before the identity is the same rule, in the same style.
+            try std.testing.expectEqualDeep(self.facts.fill, footer.readCell(0, 0));
             try std.testing.expectEqualDeep(edge.style, gap.style);
         }
         if (stop_shown) {
@@ -754,6 +760,7 @@ test "SessionChrome footer keeps the input gutter beside the visible list" {
     var self: Self = .init(recorder.actions());
     self.list_visible = true;
     self.facts.identity = .{ .current = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(100) } };
+    self.facts.fill = widget_style.frame(.{ .unicode = true, .width = .unicode }, .horizontal, false);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const footer = try drawFooter(&self, .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 99, .height = 1 }, .cell_size = .{} });
@@ -769,6 +776,8 @@ test "SessionChrome footer identity covers list visibility context threshold and
         var self: Self = .init(recorder.actions());
         self.list_visible = list_visible;
         self.facts.identity = .{ .current = .{ .model = "model", .effort = .high, .context = session_line.Context.atLeft(left) } };
+        self.facts.fill = widget_style.frame(.{ .unicode = true, .width = .unicode }, .horizontal, false);
+
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const footer = try drawFooter(&self, .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
@@ -805,6 +814,8 @@ test "SessionChrome footer with no facts still draws one clickable row at both l
         var self: Self = .init(recorder.actions());
         self.list_visible = list_visible;
         self.facts.identity = .{};
+        self.facts.fill = widget_style.frame(.{ .unicode = true, .width = .unicode }, .horizontal, false);
+
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const footer = try drawFooter(&self, .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
@@ -812,7 +823,7 @@ test "SessionChrome footer with no facts still draws one clickable row at both l
         try std.testing.expectEqual(width, footer.size.width);
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
         for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
-        try std.testing.expectEqualStrings(if (list_visible) "──" else "── ‹", std.mem.trim(u8, text.written(), " "));
+        try std.testing.expect(std.mem.startsWith(u8, text.written(), if (list_visible) "── " else "── ‹ "));
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         defer ctx.cmds.deinit(arena.allocator());
         const info_before = recorder.clicked.get(.status_page);
