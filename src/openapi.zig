@@ -1892,7 +1892,7 @@ test "action read replies conform to the published schema" {
         action.values.next = if (populated) 17 else 0;
         action.values.more = populated;
         if (populated) {
-            action.values.items[0] = .{ .ordinal = 17, .key = .{}, .start = 0, .length = 3 };
+            action.values.items[0] = .{ .ordinal = 17, .key = .{}, .published_at = 1_700_000_000, .start = 0, .length = 3 };
             try action.values.items[0].key.set("key");
             @memcpy(action.values.bytes[0..3], "雪");
             action.values.length = 3;
