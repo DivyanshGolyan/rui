@@ -152,7 +152,7 @@ def conversation_text(frame):
                      for _, divider, content in rows)
 
 
-DIALOG_EDGES = "\u2506|"
+DIALOG_EDGES = "\u2595\u258f\u2506|"
 
 
 def dialog_content(row):
