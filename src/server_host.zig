@@ -144,6 +144,10 @@ pub const Hooks = struct {
         }
         self.failures.insert(fromOptionName(Failure, name) orelse return error.UnknownFault);
     }
+
+    pub fn fails(self: *const Hooks, failure: Failure) bool {
+        return self.failures.contains(failure);
+    }
 };
 
 pub const Tuning = struct {
@@ -428,8 +432,7 @@ pub const Lifecycle = struct {
         return .{ .event = &self.dispatch_wake, .io = self.io };
     }
 
-    pub fn connectDispatchWake(self: *Lifecycle, reactor: ?*provider.Reactor, store: *store_module.Store) void {
-        if (reactor) |active| active.wake = &self.dispatch_wake;
+    pub fn connectDispatchWake(self: *Lifecycle, store: *store_module.Store) void {
         store.commitWake().store(&self.dispatch_wake, .release);
     }
 
@@ -496,7 +499,7 @@ pub const Probes = struct {
     }
 
     pub fn fails(self: *const Probes, failure: Hooks.Failure) bool {
-        return self.hooks.failures.contains(failure);
+        return self.hooks.fails(failure);
     }
 
     pub fn contentFaults(self: *const Probes) wire_request.ContentFaults {
@@ -1229,7 +1232,8 @@ test "every --fault name reaches its own hook and nothing else" {
         _ = std.mem.replace(u8, @tagName(failure), "_", "-", name);
         var hooks: Hooks = .{};
         try hooks.inject(name);
-        try std.testing.expect(hooks.failures.eql(.initOne(failure)));
+        for (std.enums.values(Hooks.Failure)) |other|
+            try std.testing.expectEqual(other == failure, hooks.fails(other));
         try std.testing.expectEqual(bash.LifecycleFault.none, hooks.bash_lifecycle);
     }
     const lifecycles = [_]struct { []const u8, bash.LifecycleFault }{
@@ -1245,7 +1249,7 @@ test "every --fault name reaches its own hook and nothing else" {
         var hooks: Hooks = .{};
         try hooks.inject(case[0]);
         try std.testing.expectEqual(case[1], hooks.bash_lifecycle);
-        try std.testing.expect(hooks.failures.eql(.empty));
+        for (std.enums.values(Hooks.Failure)) |failure| try std.testing.expect(!hooks.fails(failure));
     }
     var hooks: Hooks = .{};
     for ([_][]const u8{ "bash-none", "none", "retention-removal", "content_acquire", "content-acquire-", "" }) |name|

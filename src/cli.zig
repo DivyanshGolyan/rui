@@ -1,5 +1,6 @@
 const credential_location = @import("credential_location.zig");
 const std = @import("std");
+const terminal = @import("terminal.zig");
 const provider_route = @import("provider_route.zig");
 const host_endpoint = @import("host_endpoint.zig");
 const utf8_validation = @import("utf8_validation.zig");
@@ -365,7 +366,7 @@ fn postCommandHoldDescriptors(ready: std.posix.fd_t, release: std.posix.fd_t) !v
 
 fn signInPath(init: std.process.Init, comptime provider: protocol.Provider, buffer: []u8) ![]const u8 {
     return credential_location.default(init.environ_map, provider, buffer) catch |err| {
-        if (err == error.HomeRequired) return homeRequired("the " ++ (comptime provider.shown()) ++ " credential is HOME/.config/rui/" ++ @tagName(provider) ++ ".json unless " ++ comptime credential_location.variable(provider) ++ " names it");
+        if (err == error.HomeRequired) return homeRequired("the " ++ (comptime provider.facts().shown) ++ " credential is HOME/.config/rui/" ++ @tagName(provider) ++ ".json unless " ++ comptime credential_location.variable(provider) ++ " names it");
         return err;
     };
 }
@@ -460,8 +461,8 @@ fn accountDetails(init: std.process.Init, shown: *codex_auth.Shown) ?defaults_re
 fn signInNames() defaults_report.Names {
     var names: defaults_report.Names = .{ .shown = undefined, .login = undefined, .choices = comptime joinedProviders("|") };
     for (std.enums.values(protocol.Provider)) |provider| {
-        names.shown[@backingInt(provider)] = provider.shown();
-        names.login[@backingInt(provider)] = provider.login() orelse "";
+        names.shown[@backingInt(provider)] = provider.facts().shown;
+        names.login[@backingInt(provider)] = provider.facts().login orelse "";
     }
     return names;
 }
@@ -498,7 +499,7 @@ fn planLogin(init: std.process.Init, record: credential_location.Record, fixture
 fn crossKind(record: credential_location.Record) error{InvalidArguments} {
     const name = switch (record) {
         .connection => |named| named,
-        .provider => |provider| provider.shown(),
+        .provider => |provider| provider.facts().shown,
     };
     stderr.diagnostic("rui auth login: {s} already holds the other kind of ChatGPT sign-in (browser or device code); run rui auth logout chatgpt --connection {s} first. Nothing was changed.\n", .{ name, name });
     return usage();
@@ -1425,8 +1426,8 @@ test "auth login reads its provider and --device-code as one of the two ways int
 
 fn login(init: std.process.Init, name: []const u8, device_code: bool, connection_name: ?[]const u8, fixture_endpoint: ?[]const u8, comptime exchange: anytype) !void {
     const provider = loginProvider(name, device_code) orelse return usage();
-    if (provider.login() == null) {
-        stderr.diagnostic("rui auth login: {s} has no terminal sign-in yet; nothing was changed.\n", .{provider.shown()});
+    if (provider.facts().login == null) {
+        stderr.diagnostic("rui auth login: {s} has no terminal sign-in yet; nothing was changed.\n", .{provider.facts().shown});
         return usage();
     }
     const record: credential_location.Record = if (connection_name) |given| named: {
@@ -1496,7 +1497,7 @@ fn finishLogin(init: std.process.Init, provider: protocol.Provider, receipt: []c
     try stdout.writeStreamingAll(init.io, receipt);
     const settled = default_outcome catch |err| {
         var buffer: [256]u8 = undefined;
-        try stdout.writeStreamingAll(init.io, try std.fmt.bufPrint(&buffer, "Rui: {s} may not be saved as the default for new Sessions ({s}). Check with: rui defaults inspect\n", .{ provider.shown(), preferences.loginDefaultFailureReason(err) }));
+        try stdout.writeStreamingAll(init.io, try std.fmt.bufPrint(&buffer, "Rui: {s} may not be saved as the default for new Sessions ({s}). Check with: rui defaults inspect\n", .{ provider.facts().shown, preferences.loginDefaultFailureReason(err) }));
         return null;
     };
     var buffer: [256]u8 = undefined;
@@ -1509,7 +1510,7 @@ fn loginDefaultReceipt(buffer: []u8, provider: protocol.Provider, outcome: prefe
         .filled => "Rui: New Sessions will use this sign-in.\n",
         .replaced => "Rui: New Sessions will use this sign-in; Sessions already open keep theirs.\n",
         .already => "Rui: Your default provider for new Sessions is unchanged.\n",
-        .kept => try std.fmt.bufPrint(buffer, "Rui: Your default provider for new Sessions is unchanged. To use {s} instead: rui defaults configure --connection {s}\n", .{ provider.shown(), @tagName(provider) }),
+        .kept => try std.fmt.bufPrint(buffer, "Rui: Your default provider for new Sessions is unchanged. To use {s} instead: rui defaults configure --connection {s}\n", .{ provider.facts().shown, @tagName(provider) }),
     };
 }
 
@@ -1543,7 +1544,7 @@ const device_login_guidance =
     \\code authorization for Codex in your ChatGPT security settings, or ask your
     \\workspace admin to allow it. Then run
     \\
-++ protocol.Provider.codex.login().? ++ " again.\n";
+++ protocol.Provider.codex.facts().login.? ++ " again.\n";
 
 const LoginState = enum(u8) { cancellable, cancelled, publishing };
 var login_state = std.atomic.Value(LoginState).init(.cancellable);
@@ -1869,7 +1870,7 @@ fn requireInteractiveTerminal(init: std.process.Init, purpose: []const u8) !void
         stderr.diagnostic("rui needs terminal input and output {s}; scripts and agents use rui session start or rui session send --session ID, with Message text on stdin. No Host or Session changed. [terminal_required]\n", .{purpose});
         return error.InteractiveTerminalRequired;
     }
-    if (std.mem.eql(u8, init.environ_map.get("TERM") orelse "", "dumb")) {
+    if (!terminal.Environment.read(init.environ_map).interactive()) {
         stderr.diagnostic("rui needs a terminal that supports cursor addressing {s}; TERM=dumb does not. Set TERM for your terminal or use explicit one-shot commands. No Host or Session changed. [terminal_required]\n", .{purpose});
         return error.InteractiveTerminalRequired;
     }
@@ -4561,8 +4562,7 @@ fn showResult(init: std.process.Init, requester: client.Requests, saved: *const 
     var read_buffer: client.ReplyBuffer = .{};
     var output_buffer: [protocol.content_window_bytes]u8 = undefined;
     var output = std.Io.File.stdout().writerStreaming(init.io, &output_buffer);
-    const no_colour: []const u8 = init.environ_map.get("NO_COLOR") orelse "";
-    var renderer: AnswerRenderer = .{ .out = &output.interface, .home = init.environ_map.get("HOME") orelse "", .colour = no_colour.len == 0 };
+    var renderer: AnswerRenderer = .{ .out = &output.interface, .home = init.environ_map.get("HOME") orelse "", .colour = terminal.Environment.read(init.environ_map).colour() };
     const answer = blk: {
         errdefer _ = std.c.write(1, "\x1b[0m", 4);
         const answer = requester.readResultStream(saved.store.slice(), saved.key.slice(), &renderer, &read_buffer) catch |err| return readTransportFailure(init.io, saved.store.slice(), err);

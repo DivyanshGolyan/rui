@@ -39,14 +39,14 @@ pub const rejection_suffix = " · " ++ keyWords(.discard);
 pub const too_large: Say = .attention("Environment too large; nothing sent · " ++ keyWords(.status));
 
 pub fn writeUnserved(writer: *std.Io.Writer, provider: ?@import("connection.zig").Name) !void {
-    const shown = if (provider) |name| if (@import("provider_route.zig").builtInOf(name)) |built_in| built_in.shown() else name.slice() else "This Session's provider";
+    const shown = if (provider) |name| if (@import("provider_route.zig").builtInOf(name)) |built_in| built_in.facts().shown else name.slice() else "This Session's provider";
     try writer.print("{s}{s}", .{ shown, unserved_advice });
 }
 
 const unserved_advice = " isn't served by this Host. Check rui host settings, then rui host pause and rui host start.";
 pub const unserved_capacity = blk: {
     var longest: usize = "This Session's provider".len;
-    for (std.meta.tags(protocol.Provider)) |provider| longest = @max(longest, provider.shown().len);
+    for (std.meta.tags(protocol.Provider)) |provider| longest = @max(longest, provider.facts().shown.len);
     longest = @max(longest, @import("connection.zig").max_name_bytes);
     break :blk longest + unserved_advice.len;
 };

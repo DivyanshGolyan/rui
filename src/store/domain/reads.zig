@@ -15,6 +15,7 @@ const workspace_path = @import("../../workspace_path.zig");
 const outcome_code = @import("../../outcome_code.zig");
 const content_string = @import("../../content_string.zig");
 const action_domain = @import("action.zig");
+const rules = @import("../rules/rule.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
 const saved_label = @import("../../saved_label.zig");
 const tool_line = @import("../../tool_line.zig");
@@ -497,6 +498,14 @@ fn resolutionActionSql(comptime call: []const u8, comptime action: []const u8) [
     return "CASE WHEN " ++ call ++ ".rejection_content_id IS NULL AND " ++ action ++ ".background_content_id IS NULL THEN " ++ action ++ ".action_id END";
 }
 
+fn timeSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
+    return "coalesce(" ++ action ++ ".background_at," ++ action ++ ".resolved_at," ++ operation ++ ".resolved_at)";
+}
+
+fn codeSql(comptime call: []const u8, comptime action: []const u8) []const u8 {
+    return "coalesce(" ++ call ++ ".rejection_code,CASE WHEN " ++ action ++ ".background_position IS NOT NULL THEN 'background' ELSE " ++ action ++ ".resolution_code END)";
+}
+
 const public_tool_result = rsql.Read(.{
     .sql = "WITH last AS (SELECT operation_id FROM model_tool_call @index(model_tool_call_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 " ++
         "UNION ALL SELECT parent_operation_id FROM action_operation @index(action_operation_acceptance) WHERE session_ref=?1 AND acceptance_position=?2 AND background_position IS NULL UNION ALL SELECT parent_operation_id FROM action_operation @index(action_operation_background) WHERE session_ref=?1 AND background_position=?2) " ++
@@ -508,7 +517,7 @@ const public_tool_result = rsql.Read(.{
         "WHERE linked.operation_id=op.operation_id AND CASE WHEN item.item_kind=3 AND item.session_ref=op.session_ref AND t.session_ref=op.session_ref " ++
         "AND item.attempt_ordinal=op.attempt_ordinal AND " ++
         "((linked.rejection_code IS NOT NULL AND a.action_id IS NULL AND rejection.private=0) OR (linked.rejection_code IS NULL AND a.action_id IS NOT NULL AND a.session_ref=op.session_ref AND result.private=0)) THEN 0 ELSE 1 END=1) AS consistent,op.operation_id," ++
-        "(SELECT " ++ tool_fulfillment.timeSql("a", "op") ++ " FROM model_tool_call c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal " ++
+        "(SELECT " ++ timeSql("a", "op") ++ " FROM model_tool_call c LEFT JOIN action_operation a ON a.parent_operation_id=c.operation_id AND a.call_ordinal=c.call_ordinal " ++
         "WHERE c.operation_id=op.operation_id ORDER BY " ++ tool_fulfillment.positionSql("c", "a") ++ " DESC LIMIT 1) AS at," ++
         resolutionActionSql("tool_call", "action") ++ " AS resolution_action " ++
         "FROM last CROSS JOIN model_operation op ON op.operation_id=last.operation_id " ++
@@ -596,7 +605,7 @@ fn publicConversationContent(a: *ReadAccess, session: []const u8, position: u64,
 }
 
 const stored_presentation = rsql.Read(.{
-    .sql = "SELECT " ++ call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++ tool_fulfillment.codeSql("tool_call", "a") ++ " AS code,a.authorized,item.session_ref,item.session_position," ++ outcome_columns ++ " " ++
+    .sql = "SELECT " ++ call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++ codeSql("tool_call", "a") ++ " AS code,a.authorized,item.session_ref,item.session_position," ++ outcome_columns ++ " " ++
         "FROM model_tool_call tool_call " ++ call_line_joins("JOIN", "tool_call", "call_name", "call_subject") ++ " LEFT JOIN action_operation a ON a.parent_operation_id=tool_call.operation_id AND a.call_ordinal=tool_call.call_ordinal " ++
         outcome_join ++ " " ++
         "LEFT JOIN model_output_item item ON item.operation_id=tool_call.operation_id AND item.item_ordinal=tool_call.item_ordinal " ++
@@ -1384,7 +1393,7 @@ const turn_outcome = rsql.Read(.{
 });
 
 const session_stop = rsql.Read(.{
-    .sql = "SELECT s.command_key,s.selected_turn_id,s.admission_cutoff," ++ action_domain.stopCompletedSql("s", "t", "?3") ++ " AS completed," ++
+    .sql = "SELECT s.command_key,s.selected_turn_id,s.admission_cutoff," ++ rules.render(action_domain.stopCompleted("s", "t", rules.of("?3", .{}))) ++ " AS completed," ++
         "(c.kind=3 OR (c.kind=6 AND EXISTS(SELECT 1 FROM session_archive_command archived WHERE archived.command_key=c.command_key AND archived.archived=1))) " ++
         "AND c.accepted=1 AND c.target=s.session_ref AND (s.selected_turn_id IS NULL OR t.session_ref=s.session_ref) AS consistent,s.stopped_at " ++
         "FROM session_stop s LEFT JOIN core_command c ON c.command_key=s.command_key LEFT JOIN turn t ON t.turn_id=s.selected_turn_id WHERE s.session_ref=?1 AND s.position=?2",

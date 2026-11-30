@@ -486,7 +486,7 @@ pub const Runner = enum {
         return switch (self) {
             .bash => @import("bash_action_text.zig").stopped_before_admission,
             .read_image, .github_pr_watch => @import("action_text.zig").stopped_before_admission,
-            .mcp => @import("mcp/action_text.zig").stopped_before_admission,
+            .mcp => @import("mcp_action_text.zig").stopped_before_admission,
             .app => @import("action_text.zig").stopped_before_admission,
             .core => @import("action_text.zig").stopped_before_admission,
             .provider => unreachable,
@@ -509,7 +509,7 @@ pub const Runner = enum {
             .bash => @import("bash_action_text.zig").indeterminate,
             .read_image => "The Host stopped before saving this image read result. The read may have completed; it was not automatically repeated.",
             .github_pr_watch => "The Host stopped while watching this pull request. The watch was not automatically repeated.",
-            .mcp => @import("mcp/action_text.zig").indeterminate,
+            .mcp => @import("mcp_action_text.zig").indeterminate,
             .app => "The Host stopped while this app call was running. The app may have run it; it was not automatically repeated.",
             .core, .provider => unreachable,
         };
@@ -963,7 +963,7 @@ test "all result profiles fit the shared excerpt maximum" {
 /// Every Store and Host path that accepts `appTools` calls `app_tools.parse`; no other path reads the document.
 /// It lives with the records it builds, so the declaration adds no module beside the record owner.
 pub const app_tools = struct {
-    const shape = @import("mcp/shape.zig");
+    const shape = @import("tool_schema.zig");
 
     /// Declared records per lane root. The Store's round budget for one configure is sized to this.
     pub const max_records = tool_name.max_app_records;

@@ -18,7 +18,40 @@ const Style = packed struct {
 };
 const InlineKind = enum { none, emphasis, strong, code };
 const InlineRetention = enum { candidate, literal };
-const Link = enum { none, text, text_closed, target, bare, local, local_literal };
+const InlineState = struct { kind: InlineKind, retention: InlineRetention };
+/// What the handler observed; `count` is the run count before this byte, `full` whether the span is at its limit.
+/// `opener` is a marker byte outside a run, `end` closes a run that renders, `flush` closes a run as literal text.
+const InlineInput = union(enum) {
+    opener: u8,
+    byte: struct { value: u8, count: u3, full: bool },
+    end,
+    flush,
+};
+/// `render` is performed by the handler before the state is applied; the others are performed by `applyInline`.
+const InlineEffect = enum { open, promote, append, literal, overflow, unsupported_run, render, reset };
+const InlineOutcome = struct { state: InlineState, effect: InlineEffect };
+const LinkEvent = enum { start_text, start_local, start_bare, close_text, open_target, local_literal, end };
+const Link = enum {
+    none,
+    text,
+    text_closed,
+    target,
+    bare,
+    local,
+    local_literal,
+
+    fn next(link: Link, event: LinkEvent) ?Link {
+        return switch (event) {
+            .start_text => if (link == .none) .text else null,
+            .start_local => if (link == .none) .local else null,
+            .start_bare => if (link == .none) .bare else null,
+            .close_text => if (link == .text) .text_closed else null,
+            .open_target => if (link == .text_closed) .target else null,
+            .local_literal => if (link == .local) .local_literal else null,
+            .end => .none,
+        };
+    }
+};
 const Boundary = enum { word, prose, other };
 
 pub const Destination = display_text.Target;
@@ -126,11 +159,10 @@ fn markdownByte(self: *Renderer, byte: u8) !void {
             self.prefix[self.prefix_len] = byte;
             self.prefix_len += 1;
             if (self.prefix_len < 10 or (self.prefix_len < prefix_limit and fenceCandidate(self.prefix[0..self.prefix_len]))) return;
-            if (self.prefix_len == prefix_limit and fenceCandidate(self.prefix[0..self.prefix_len])) self.literal_line = true;
-            try self.flushPrefix();
+            try self.flushPrefix(.held);
             return;
         }
-        try self.flushPrefix();
+        try self.flushPrefix(.line_end);
     }
     if (byte == '\n') {
         try self.endLink();
@@ -159,8 +191,7 @@ pub fn finish(self: *Renderer) !void {
     if ((self.table_literal or self.fence_literal) and self.destination == .viewport) try self.out.writeAll(TerminalText.full_width_off);
     if (self.table_len != 0) try self.flushTable();
     if (self.line_start and self.prefix_len != 0) {
-        if (fenceCandidate(self.prefix[0..self.prefix_len])) self.literal_line = true;
-        try self.flushPrefix();
+        try self.flushPrefix(.held);
     }
     if (self.fence_pending and !self.fence_literal) {
         if (closingFence(self.held[self.fence_line_start..self.fence_len])) {
@@ -173,11 +204,14 @@ pub fn finish(self: *Renderer) !void {
     try self.terminal_text.finish(self.out);
 }
 
-fn flushPrefix(self: *Renderer) !void {
+/// `.held`: the prefix is a fence candidate that the input stopped holding back, so it is literal.
+/// `.line_end`: the line ended before the prefix filled, so an opening fence still opens.
+fn flushPrefix(self: *Renderer, cause: enum { held, line_end }) !void {
     if (!self.line_start) return;
     self.line_start = false;
     const prefix = self.prefix[0..self.prefix_len];
     self.prefix_len = 0;
+    if (cause == .held and fenceCandidate(prefix)) self.literal_line = true;
     var fence_indent: usize = 0;
     while (fence_indent < prefix.len and fence_indent < 3 and prefix[fence_indent] == ' ') : (fence_indent += 1) {}
     if (std.mem.startsWith(u8, prefix[fence_indent..], "```")) {
@@ -562,25 +596,14 @@ fn proseWithLocal(self: *Renderer, byte: u8, local: bool) (std.Io.Writer.Error |
         if (byte == marker) return self.safe(byte);
         self.literal_run = null;
     }
-    if (self.inline_kind == .none and self.escape_next) {
-        self.escape_next = false;
-        return self.safe(byte);
-    }
-    if (self.inline_kind == .none and byte == '\\') {
-        self.escape_next = true;
-        return self.safe(byte);
-    }
     if (self.inline_kind == .none) {
+        if (self.escapedBy(byte, true) or byte == '\\') return self.safe(byte);
         if (byte == '*' or byte == '`') {
-            self.inline_kind = if (byte == '*') .emphasis else .code;
-            self.inline_retention = .candidate;
-            self.span_len = 0;
-            self.inline_count = 0;
-            try self.retainInline(byte);
+            try self.applyInline(inlineNext(self.inlineState(), .{ .opener = byte }), byte);
         } else if (!self.in_link and (byte == '[' or (before != .word and (byte == 'h' or byte == 'H')) or
             (local and before == .prose and (byte == '/' or byte == '~'))))
         {
-            self.link = if (byte == '[') .text else if (byte == '/' or byte == '~') .local else .bare;
+            self.moveLink(if (byte == '[') .start_text else if (byte == '/' or byte == '~') .start_local else .start_bare);
             self.held[0] = byte;
             self.link_len = 1;
             self.link_depth = 0;
@@ -591,6 +614,13 @@ fn proseWithLocal(self: *Renderer, byte: u8, local: bool) (std.Io.Writer.Error |
     try self.inlineByte(byte);
 }
 
+/// Whether `byte` is escaped; an unescaped backslash escapes the next byte while `active`.
+fn escapedBy(self: *Renderer, byte: u8, active: bool) bool {
+    const was = active and self.escape_next;
+    self.escape_next = active and !was and byte == '\\';
+    return was;
+}
+
 fn inlineByte(self: *Renderer, byte: u8) !void {
     if (self.inline_kind == .code and (self.inline_count == 1 or self.code_closer) and byte == '`') {
         try self.flushLiteralSpan();
@@ -598,21 +628,15 @@ fn inlineByte(self: *Renderer, byte: u8) !void {
         return self.safe(byte);
     }
     const syntax_escapes = (self.inline_kind == .emphasis or self.inline_kind == .strong) and !self.code_open;
-    const escaped = syntax_escapes and self.escape_next;
-    self.escape_next = false;
-    if (!escaped and syntax_escapes and byte == '\\') self.escape_next = true;
+    const escaped = self.escapedBy(byte, syntax_escapes);
     if (escaped) self.star_run = 0;
 
-    if (self.inline_retention == .candidate and self.inline_kind == .emphasis and self.inline_count == 1 and byte == '*') {
-        try self.retainInline(byte);
-        self.inline_kind = .strong;
-        return;
-    }
-    if (self.inline_retention == .candidate and self.inline_kind == .strong and self.inline_count == 2 and byte == '*') {
-        try self.flushSpan();
-        self.literal_run = '*';
-        return self.safe(byte);
-    }
+    const outcome = inlineNext(self.inlineState(), .{ .byte = .{
+        .value = byte,
+        .count = self.inline_count,
+        .full = self.span_len == span_limit,
+    } });
+    if (outcome.effect == .promote or outcome.effect == .unsupported_run) return self.applyInline(outcome, byte);
 
     if (!escaped) switch (self.inline_kind) {
         .none => unreachable,
@@ -643,7 +667,7 @@ fn inlineByte(self: *Renderer, byte: u8) !void {
     };
 
     const index = self.span_len;
-    try self.retainInline(byte);
+    try self.applyInline(outcome, byte);
     if (self.inline_retention == .candidate and (self.inline_kind == .emphasis or self.inline_kind == .strong)) {
         if (!escaped and byte == '`') {
             setBit(&self.syntax_bytes, index, self.code_open or self.code_has_content);
@@ -651,25 +675,13 @@ fn inlineByte(self: *Renderer, byte: u8) !void {
     }
 }
 
-fn retainInline(self: *Renderer, byte: u8) !void {
-    if (self.inline_count < 4) self.inline_count += 1;
-    if (self.inline_retention == .literal) {
-        try self.safe(byte);
-        return;
-    }
-    if (self.span_len == span_limit) {
-        try self.safeSlice(self.span[0..self.span_len]);
-        self.span_len = 0;
-        self.inline_retention = .literal;
-        try self.safe(byte);
-        return;
-    }
-    self.span[self.span_len] = byte;
-    self.span_len += 1;
+fn renderInline(self: *Renderer) !void {
+    const outcome = inlineNext(self.inlineState(), .end);
+    if (outcome.effect == .render) try self.renderSpan();
+    try self.applyInline(outcome, 0);
 }
 
-fn renderInline(self: *Renderer) !void {
-    if (self.inline_retention == .literal) return self.resetInline();
+fn renderSpan(self: *Renderer) !void {
     const marker_len: usize = if (self.inline_kind == .strong) 2 else 1;
     const parent = self.base();
     const outer: Style = if (self.inline_kind == .code)
@@ -689,7 +701,6 @@ fn renderInline(self: *Renderer) !void {
         try self.safe(self.span[i]);
     }
     try self.transition(parent);
-    self.resetInline();
 }
 
 fn base(self: *const Renderer) Style {
@@ -720,14 +731,13 @@ fn linkByte(self: *Renderer, byte: u8) !void {
             if ((self.link_len == 1 and ((self.held[0] == '~' and byte != '/') or
                 (self.held[0] == '/' and byte == '/'))) or self.link_len == TerminalText.max_link_bytes)
             {
-                try self.literalLocal();
-                self.link = .local_literal;
+                try self.literalLocal(.local_literal);
                 return self.safe(byte);
             }
         },
         .local_literal => {
             if (localEnds(byte)) {
-                self.link = .none;
+                self.moveLink(.end);
                 self.boundary = .other;
                 return self.prose(byte);
             }
@@ -740,13 +750,13 @@ fn linkByte(self: *Renderer, byte: u8) !void {
             '[' => return self.dropLink(byte),
             ']' => {
                 if (self.link_len == 1) return self.dropLink(byte);
-                self.link = .text_closed;
+                self.moveLink(.close_text);
                 self.link_text_end = self.link_len;
             },
             else => {},
         },
         .text_closed => if (byte == '(') {
-            self.link = .target;
+            self.moveLink(.open_target);
         } else return self.dropLink(byte),
         .target => switch (byte) {
             '(' => self.link_depth += 1,
@@ -771,10 +781,19 @@ fn endLink(self: *Renderer) !void {
         switch (self.link) {
             .bare => try self.showBare(),
             .local => try self.showLocal(),
-            .local_literal => self.link = .none,
+            .local_literal => self.moveLink(.end),
             else => try self.dropHeld(),
         }
     }
+}
+
+fn moveLink(self: *Renderer, event: LinkEvent) void {
+    self.link = self.link.next(event).?;
+}
+
+fn releaseHeld(self: *Renderer, event: LinkEvent) void {
+    self.moveLink(event);
+    self.link_len = 0;
 }
 
 fn dropLink(self: *Renderer, byte: u8) !void {
@@ -784,8 +803,7 @@ fn dropLink(self: *Renderer, byte: u8) !void {
 
 fn dropHeld(self: *Renderer) !void {
     const length = self.link_len;
-    self.link = .none;
-    self.link_len = 0;
+    self.releaseHeld(.end);
     try self.safe(self.held[0]);
     self.boundary = boundaryAfter(self.held[0]);
     for (1..length) |index| {
@@ -799,9 +817,8 @@ fn showBare(self: *Renderer) !void {
     const address = self.held[0..end];
     if (!TerminalText.linkTarget(address)) return self.dropHeld();
     const length = self.link_len;
-    self.link = .none;
-    self.link_len = 0;
-    try self.openLink(address);
+    self.releaseHeld(.end);
+    try self.openTarget(.{ .address = address });
     try self.safeSlice(address);
     try self.closeLink();
     for (self.held[end..length]) |byte| try self.prose(byte);
@@ -821,10 +838,9 @@ fn trimmedEnd(bytes: []const u8, minimum: usize, punctuation: []const u8) usize 
     return end;
 }
 
-fn literalLocal(self: *Renderer) !void {
+fn literalLocal(self: *Renderer, event: LinkEvent) !void {
     const length = self.link_len;
-    self.link = .none;
-    self.link_len = 0;
+    self.releaseHeld(event);
     try self.safeSlice(self.held[0..length]);
     self.boundary = boundaryAfter(self.held[length - 1]);
 }
@@ -833,10 +849,9 @@ fn showLocal(self: *Renderer) !void {
     const length = self.link_len;
     const end = trimmedEnd(self.held[0..length], 1, ".,:;!?'\"]");
     const path = self.held[0..end];
-    const parts = self.localParts(path) orelse return self.literalLocal();
-    self.link = .none;
-    self.link_len = 0;
-    try self.openLocal(parts);
+    const parts = self.localParts(path) orelse return self.literalLocal(.end);
+    self.releaseHeld(.end);
+    try self.openTarget(.{ .local = parts });
     try self.safeSlice(path);
     try self.closeLink();
     for (self.held[end..length]) |byte| try self.prose(byte);
@@ -918,30 +933,30 @@ fn localEnds(byte: u8) bool {
 fn showText(self: *Renderer) !void {
     const text_end = self.link_text_end;
     const length = self.link_len;
-    self.link = .none;
-    self.link_len = 0;
+    self.releaseHeld(.end);
     const target = self.held[text_end + 2 .. length];
     if (self.markdownLocalParts(target)) |parts| {
-        try self.openLocal(parts);
-    } else try self.openLink(target);
+        try self.openTarget(.{ .local = parts });
+    } else try self.openTarget(.{ .address = target });
     for (self.held[1..text_end]) |byte| try self.prose(byte);
     try self.closeLink();
 }
 
-fn openLocal(self: *Renderer, parts: LocalParts) !void {
-    try self.terminal_text.finish(self.out);
-    try self.out.writeAll(TerminalText.link_open ++ "file://");
-    try writeEncoded(self.out, parts.home);
-    try writeEncoded(self.out, parts.tail);
-    try self.out.writeAll(TerminalText.link_end);
-    self.in_link = true;
-    try self.transition(self.base());
-}
+const Target = union(enum) { local: LocalParts, address: []const u8 };
 
-fn openLink(self: *Renderer, address: []const u8) !void {
+fn openTarget(self: *Renderer, target: Target) !void {
     try self.terminal_text.finish(self.out);
-    try self.out.writeAll(TerminalText.link_open);
-    try self.out.writeAll(address);
+    switch (target) {
+        .local => |parts| {
+            try self.out.writeAll(TerminalText.link_open ++ "file://");
+            try writeEncoded(self.out, parts.home);
+            try writeEncoded(self.out, parts.tail);
+        },
+        .address => |address| {
+            try self.out.writeAll(TerminalText.link_open);
+            try self.out.writeAll(address);
+        },
+    }
     try self.out.writeAll(TerminalText.link_end);
     self.in_link = true;
     try self.transition(self.base());
@@ -990,7 +1005,76 @@ fn setBit(bits: *[span_limit / 8]u8, index: usize, value: bool) void {
     if (value) bits[index / 8] |= mask else bits[index / 8] &= ~mask;
 }
 
-fn resetInline(self: *Renderer) void {
+/// The one decision table for an inline run. Handlers observe, call this, then `applyInline`.
+fn inlineNext(state: InlineState, input: InlineInput) InlineOutcome {
+    const ended: InlineState = .{ .kind = .none, .retention = .candidate };
+    switch (input) {
+        .opener => |byte| return .{
+            .state = .{ .kind = if (byte == '*') .emphasis else .code, .retention = .candidate },
+            .effect = .open,
+        },
+        .end => return .{ .state = ended, .effect = if (state.retention == .literal) .reset else .render },
+        .flush => return .{ .state = ended, .effect = .reset },
+        .byte => |b| {
+            if (state.retention == .candidate and state.kind == .emphasis and b.count == 1 and b.value == '*')
+                return .{ .state = .{ .kind = .strong, .retention = .candidate }, .effect = .promote };
+            if (state.retention == .candidate and state.kind == .strong and b.count == 2 and b.value == '*')
+                return .{ .state = state, .effect = .unsupported_run };
+            if (state.retention == .literal) return .{ .state = state, .effect = .literal };
+            if (b.full) return .{ .state = .{ .kind = state.kind, .retention = .literal }, .effect = .overflow };
+            return .{ .state = state, .effect = .append };
+        },
+    }
+}
+
+/// Stores the outcome's state, then performs its effect on `byte`. `render` is performed by the caller before this.
+fn applyInline(self: *Renderer, outcome: InlineOutcome, byte: u8) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
+    self.inline_kind = outcome.state.kind;
+    self.inline_retention = outcome.state.retention;
+    switch (outcome.effect) {
+        .open => {
+            self.span_len = 0;
+            self.inline_count = 0;
+            self.countRun();
+            self.spanAppend(byte);
+        },
+        .promote, .append => {
+            self.countRun();
+            self.spanAppend(byte);
+        },
+        .literal => {
+            self.countRun();
+            try self.safe(byte);
+        },
+        .overflow => {
+            self.countRun();
+            try self.safeSlice(self.span[0..self.span_len]);
+            self.span_len = 0;
+            try self.safe(byte);
+        },
+        .unsupported_run => {
+            try self.flushSpan();
+            self.literal_run = '*';
+            try self.safe(byte);
+        },
+        .render, .reset => self.clearInlineRun(),
+    }
+}
+
+fn inlineState(self: *const Renderer) InlineState {
+    return .{ .kind = self.inline_kind, .retention = self.inline_retention };
+}
+
+fn countRun(self: *Renderer) void {
+    if (self.inline_count < 4) self.inline_count += 1;
+}
+
+fn spanAppend(self: *Renderer, byte: u8) void {
+    self.span[self.span_len] = byte;
+    self.span_len += 1;
+}
+
+fn clearInlineRun(self: *Renderer) void {
     self.span_len = 0;
     self.inline_count = 0;
     self.inline_kind = .none;
@@ -1016,7 +1100,7 @@ fn starWidth(self: *const Renderer) u2 {
 
 fn flushLiteralSpan(self: *Renderer) !void {
     try self.safeSlice(self.span[0..self.span_len]);
-    self.resetInline();
+    try self.applyInline(inlineNext(self.inlineState(), .flush), 0);
 }
 
 fn safeSlice(self: *Renderer, bytes: []const u8) !void {
@@ -1081,79 +1165,6 @@ test "streaming literal outer code owns double closer before independent code" {
         try renderer.feed(input[split..]);
         try renderer.finish();
         try std.testing.expectEqualStrings(&expected, output.written());
-    }
-}
-
-test "single opener with double closer recovers before independent code" {
-    const input = "`value`` then `ok`";
-    for (0..input.len + 1) |split| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        try renderer.feed(input[0..split]);
-        try renderer.feed(input[split..]);
-        try renderer.finish();
-        try std.testing.expectEqualStrings("`value`` then \x1b[94mok\x1b[0m", output.written());
-    }
-}
-
-test "multi-tick opener recovers locally before independent code" {
-    const input = "``value`` then `ok`";
-    for (0..input.len + 1) |split| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        try renderer.feed(input[0..split]);
-        for (input[split..]) |byte| try renderer.feed(&.{byte});
-        try renderer.finish();
-        try std.testing.expectEqualStrings("``value`` then \x1b[94mok\x1b[0m", output.written());
-    }
-}
-
-test "overwide star closers stay literal before independent supported spans" {
-    inline for (.{
-        .{ "**value*** then **ok**", "**value*** then \x1b[1mok\x1b[0m" },
-        .{ "*value** then *ok*", "*value** then \x1b[3mok\x1b[0m" },
-    }) |case| {
-        for (0..case[0].len + 1) |split| {
-            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer output.deinit();
-            var renderer: Renderer = .{ .out = &output.writer };
-            try renderer.feed(case[0][0..split]);
-            for (case[0][split..]) |byte| try renderer.feed(&.{byte});
-            try renderer.finish();
-            try std.testing.expectEqualStrings(case[1], output.written());
-        }
-    }
-}
-
-test "provisional closers finalize at boundaries and leave lookahead to prose" {
-    inline for (.{
-        .{ "*v*", "\x1b[3mv\x1b[0m" },
-        .{ "**v**\n", "\x1b[1mv\x1b[0m\n" },
-        .{ "*v**", "*v**" },
-        .{ "**v***\n", "**v***\n" },
-        .{ "**a*b**", "\x1b[1ma*b\x1b[0m" },
-        .{ "*v*`ok`", "\x1b[3mv\x1b[0m\x1b[94mok\x1b[0m" },
-        .{ "**v**\\*literal*", "\x1b[1mv\x1b[0m\\*literal*" },
-        .{ "**v**\x1b\xe2\x82", "\x1b[1mv\x1b[0m\\x1b\\xe2\\x82" },
-        .{ "# **v*** then **ok**\n", "\x1b[1m**v*** then ok\x1b[0m\n" },
-        .{ "``\n`ok`", "``\n\x1b[94mok\x1b[0m" },
-        .{ "``*ok*", "``\x1b[3mok\x1b[0m" },
-        .{ "**a ``**", "\x1b[1ma ``\x1b[0m" },
-        .{ "**`a``b`**", "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m\x1b[0m\x1b[1m\x1b[94mb\x1b[0m\x1b[1m\x1b[0m" },
-        .{ "**`a```**", "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m``\x1b[0m" },
-        .{ "**a\\***", "\x1b[1ma\\*\x1b[0m" },
-    }) |case| {
-        for (0..case[0].len + 1) |split| {
-            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer output.deinit();
-            var renderer: Renderer = .{ .out = &output.writer };
-            try renderer.feed(case[0][0..split]);
-            for (case[0][split..]) |byte| try renderer.feed(&.{byte});
-            try renderer.finish();
-            try std.testing.expectEqualStrings(case[1], output.written());
-        }
     }
 }
 
@@ -1335,78 +1346,6 @@ test "payload overflow does not turn its closer into an opener" {
     }
 }
 
-test "outer code preserves literal backslashes across every feed split and finish" {
-    const cases = .{
-        .{ "`C:\\`", "\x1b[94mC:\\\x1b[0m" },
-        .{ "`C:\\` tail\n", "\x1b[94mC:\\\x1b[0m tail\n" },
-        .{ "`C:\\tmp` then *ok*", "\x1b[94mC:\\tmp\x1b[0m then \x1b[3mok\x1b[0m" },
-        .{ "`C:\\", "`C:\\" },
-    };
-    inline for (cases) |case| {
-        for (0..case[0].len + 2) |split| {
-            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer output.deinit();
-            var renderer: Renderer = .{ .out = &output.writer };
-            if (split <= case[0].len) {
-                try renderer.feed(case[0][0..split]);
-                try renderer.feed(case[0][split..]);
-            } else {
-                for (case[0]) |byte| try renderer.feed(&.{byte});
-            }
-            try renderer.finish();
-            try std.testing.expectEqualStrings(case[1], output.written());
-        }
-    }
-}
-
-test "escaped star cannot close a strong candidate" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("**a\\**\n**a\\***\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("**a\\**\n\x1b[1ma\\*\x1b[0m\n", output.written());
-}
-
-test "unsupported consecutive star runs stay literal before later strong markup" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("foo *****\n***value*** then **ok**\nfoo***bar***baz\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("foo *****\n***value*** then \x1b[1mok\x1b[0m\nfoo***bar***baz\n", output.written());
-}
-
-test "nested code composes with strong and heading without exposing delimiters" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("- **`README.md`** — after\n# **before `a**b` after** tail\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[1m-\x1b[0m \x1b[1m\x1b[0m\x1b[1m\x1b[94mREADME.md\x1b[0m\x1b[1m\x1b[0m — after\n" ++
-        "\x1b[1mbefore \x1b[0m\x1b[1m\x1b[94ma**b\x1b[0m\x1b[1m after tail\x1b[0m\n", output.written());
-}
-
-test "unsupported asterisk runs preserve bytes and later supported markup" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("foo *****\n***x*** then **ok**\nfoo***bar***baz\nfoo **\\***\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("foo *****\n***x*** then \x1b[1mok\x1b[0m\n" ++
-        "foo***bar***baz\nfoo \x1b[1m\\*\x1b[0m\n", output.written());
-}
-
-test "italic code restores parent style and flushes incomplete UTF-8 at transitions" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("*before `x**y` after*\n**bad \xe2\x82`code` good**\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[3mbefore \x1b[0m\x1b[3m\x1b[94mx**y\x1b[0m\x1b[3m after\x1b[0m\n" ++
-        "\x1b[1mbad \\xe2\\x82\x1b[0m\x1b[1m\x1b[94mcode\x1b[0m\x1b[1m good\x1b[0m\n", output.written());
-}
-
 test "unclosed nested code and full candidate retain every original byte" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -1453,38 +1392,6 @@ test "overflow before nested opener preserves both abandoned delimiter pairs" {
     try std.testing.expectEqualStrings(&expected, output.written());
 }
 
-test "empty nested backticks remain literal within styled text" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("**a `` b** and *x `` y*\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[1ma `` b\x1b[0m and \x1b[3mx `` y\x1b[0m\n", output.written());
-}
-
-test "empty nested backticks beside the outer closer stay literal across chunk splits" {
-    const input = "**a ``** then *ok*\n";
-    const expected = "\x1b[1ma ``\x1b[0m then \x1b[3mok\x1b[0m\n";
-    for (0..input.len + 1) |split| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        try renderer.feed(input[0..split]);
-        try renderer.feed(input[split..]);
-        try renderer.finish();
-        try std.testing.expectEqualStrings(expected, output.written());
-    }
-}
-
-test "escaped star interrupts a strong closer and backslash in code does not escape its tick" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    try renderer.feed("**a*\\**\n**`a\\`b**\n");
-    try renderer.finish();
-    try std.testing.expectEqualStrings("**a*\\**\n\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\\\x1b[0m\x1b[1mb\x1b[0m\n", output.written());
-}
-
 test "overflow recovery requires adjacent unescaped strong closer" {
     const suffix = "*\\*** then **ok**";
     var input: [span_limit + suffix.len]u8 = undefined;
@@ -1504,26 +1411,6 @@ test "overflow recovery requires adjacent unescaped strong closer" {
         try renderer.finish();
         try std.testing.expectEqualStrings(&expected, output.written());
     }
-}
-
-test "adjacent nonempty nested code spans close and reopen" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("**`a``b`**\n*`x``y`*\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m\x1b[0m\x1b[1m\x1b[94mb\x1b[0m\x1b[1m\x1b[0m\n" ++
-        "\x1b[3m\x1b[0m\x1b[3m\x1b[94mx\x1b[0m\x1b[3m\x1b[0m\x1b[3m\x1b[94my\x1b[0m\x1b[3m\x1b[0m\n", output.written());
-}
-
-test "empty pair after nonempty nested code stays in the outer style" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("**`a```**\n*`b```*\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m``\x1b[0m\n" ++
-        "\x1b[3m\x1b[0m\x1b[3m\x1b[94mb\x1b[0m\x1b[3m``\x1b[0m\n", output.written());
 }
 
 test "indented fences render code without marker lines or reverse video" {
@@ -1579,14 +1466,7 @@ test "empty assistant content and empty fence add no text" {
     try std.testing.expectEqualStrings("", fenced.written());
 }
 
-test "unclosed and oversized fences remain literal and later headings still render" {
-    var unclosed = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer unclosed.deinit();
-    var first: Renderer = .{ .out = &unclosed.writer };
-    for ("```sh\n  echo hi\n") |byte| try first.feed(&.{byte});
-    try first.finish();
-    try std.testing.expectEqualStrings("```sh\n  echo hi\n", unclosed.written());
-
+test "oversized fences remain literal and later headings still render" {
     var overflow = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer overflow.deinit();
     var second: Renderer = .{ .out = &overflow.writer };
@@ -2092,7 +1972,6 @@ test "plain fenced code never emits a background with or without colour at every
     const cases = .{
         .{ "before\n```zig\nbody\n\n  indented\n```\nafter\n", "before\n  body\n  \n    indented\nafter\n" },
         .{ "```\n" ++ long ++ "\n```", "  " ++ long ++ "\n" },
-        .{ "```sh\n\x1b[40mnot a marker\n```\n", "  \\x1b[40mnot a marker\n" },
         .{ "```\n```\n", "" },
     };
     inline for (cases) |case| for ([_]bool{ false, true }) |colour| {
@@ -2116,4 +1995,95 @@ test "terminal table padding measures emitted safe text without viewport-only es
     try renderer.feed("| A | X |\n| --- | --- |\n| \u{200b} | X |\n| 雪 | X |\n| \x01 | X |\n");
     try renderer.finish();
     try std.testing.expectEqualStrings("  A     X\n  \u{200b}      X\n  雪    X\n  \\x01  X\n", output.written());
+}
+
+fn expectSplitRendering(input: []const u8, expected: []const u8) !void {
+    for (0..input.len + 1) |split| {
+        inline for (.{ false, true }) |bytewise| {
+            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+            defer output.deinit();
+            var renderer: Renderer = .{ .out = &output.writer };
+            try renderer.feed(input[0..split]);
+            if (bytewise) {
+                for (input[split..]) |byte| try renderer.feed(&.{byte});
+            } else try renderer.feed(input[split..]);
+            try renderer.finish();
+            try std.testing.expectEqualStrings(expected, output.written());
+        }
+    }
+}
+
+test "SUI-214 escapes, inline spans, links and fence-like lines render the same at every feed split" {
+    var fence_at_limit: [129]u8 = undefined;
+    @memcpy(fence_at_limit[0..3], "```");
+    @memset(fence_at_limit[3..128], 'x');
+    fence_at_limit[128] = '\n';
+    var overflow_emphasis: [303]u8 = undefined;
+    overflow_emphasis[0] = '*';
+    @memset(overflow_emphasis[1..301], 'x');
+    @memcpy(overflow_emphasis[301..303], "*\n");
+    var overflow_strong: [305]u8 = undefined;
+    @memcpy(overflow_strong[0..2], "**");
+    @memset(overflow_strong[2..302], 'x');
+    @memcpy(overflow_strong[302..305], "**\n");
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "\\*\n", .expected = "\\*\n" },
+        .{ .input = "\\\\*\n", .expected = "\\\\*\n" },
+        .{ .input = "*a\\*b*\n", .expected = "\x1b[3ma\\*b\x1b[0m\n" },
+        .{ .input = "**v**\n", .expected = "\x1b[1mv\x1b[0m\n" },
+        .{ .input = "\\\\*a*\n", .expected = "\\\\\x1b[3ma\x1b[0m\n" },
+        .{ .input = "`\\`\n", .expected = "\x1b[94m\\\x1b[0m\n" },
+        .{ .input = "see https://x.y.\n", .expected = "see \x1b]8;;https://x.y\x1b\\\x1b[4mhttps://x.y\x1b[0m\x1b]8;;\x1b\\.\n" },
+        .{ .input = "[t](u)\n", .expected = "[t](u)\n" },
+        .{ .input = "[t](\n", .expected = "[t](\n" },
+        .{ .input = "/tmp/x\n", .expected = "\x1b]8;;file:///tmp/x\x1b\\\x1b[4m/tmp/x\x1b[0m\x1b]8;;\x1b\\\n" },
+        .{ .input = "~x\n", .expected = "~x\n" },
+        .{ .input = &fence_at_limit, .expected = &fence_at_limit },
+        .{ .input = "```", .expected = "```" },
+        .{ .input = "````x\n", .expected = "````x\n" },
+        .{ .input = "```sh\n  echo hi\n", .expected = "```sh\n  echo hi\n" },
+        .{ .input = "```sh\n\x1b[40mnot a marker\n```\n", .expected = "  \\x1b[40mnot a marker\n" },
+        .{ .input = "`value`` then `ok`", .expected = "`value`` then \x1b[94mok\x1b[0m" },
+        .{ .input = "``value`` then `ok`", .expected = "``value`` then \x1b[94mok\x1b[0m" },
+        .{ .input = "**value*** then **ok**", .expected = "**value*** then \x1b[1mok\x1b[0m" },
+        .{ .input = "*value** then *ok*", .expected = "*value** then \x1b[3mok\x1b[0m" },
+        .{ .input = "*v*", .expected = "\x1b[3mv\x1b[0m" },
+        .{ .input = "**v**\n", .expected = "\x1b[1mv\x1b[0m\n" },
+        .{ .input = "*v**", .expected = "*v**" },
+        .{ .input = "**v***\n", .expected = "**v***\n" },
+        .{ .input = "**a*b**", .expected = "\x1b[1ma*b\x1b[0m" },
+        .{ .input = "*v*`ok`", .expected = "\x1b[3mv\x1b[0m\x1b[94mok\x1b[0m" },
+        .{ .input = "**v**\\*literal*", .expected = "\x1b[1mv\x1b[0m\\*literal*" },
+        .{ .input = "**v**\x1b\xe2\x82", .expected = "\x1b[1mv\x1b[0m\\x1b\\xe2\\x82" },
+        .{ .input = "# **v*** then **ok**\n", .expected = "\x1b[1m**v*** then ok\x1b[0m\n" },
+        .{ .input = "``\n`ok`", .expected = "``\n\x1b[94mok\x1b[0m" },
+        .{ .input = "``*ok*", .expected = "``\x1b[3mok\x1b[0m" },
+        .{ .input = "**a ``**", .expected = "\x1b[1ma ``\x1b[0m" },
+        .{ .input = "**`a``b`**", .expected = "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m\x1b[0m\x1b[1m\x1b[94mb\x1b[0m\x1b[1m\x1b[0m" },
+        .{ .input = "**`a```**", .expected = "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m``\x1b[0m" },
+        .{ .input = "**a\\***", .expected = "\x1b[1ma\\*\x1b[0m" },
+        .{ .input = "`C:\\`", .expected = "\x1b[94mC:\\\x1b[0m" },
+        .{ .input = "`C:\\` tail\n", .expected = "\x1b[94mC:\\\x1b[0m tail\n" },
+        .{ .input = "`C:\\tmp` then *ok*", .expected = "\x1b[94mC:\\tmp\x1b[0m then \x1b[3mok\x1b[0m" },
+        .{ .input = "`C:\\", .expected = "`C:\\" },
+        .{ .input = "**a\\**\n**a\\***\n", .expected = "**a\\**\n\x1b[1ma\\*\x1b[0m\n" },
+        .{ .input = "foo *****\n***value*** then **ok**\nfoo***bar***baz\n", .expected = "foo *****\n***value*** then \x1b[1mok\x1b[0m\nfoo***bar***baz\n" },
+        .{ .input = "- **`README.md`** — after\n# **before `a**b` after** tail\n", .expected = "\x1b[1m-\x1b[0m \x1b[1m\x1b[0m\x1b[1m\x1b[94mREADME.md\x1b[0m\x1b[1m\x1b[0m — after\n" ++
+            "\x1b[1mbefore \x1b[0m\x1b[1m\x1b[94ma**b\x1b[0m\x1b[1m after tail\x1b[0m\n" },
+        .{ .input = "foo *****\n***x*** then **ok**\nfoo***bar***baz\nfoo **\\***\n", .expected = "foo *****\n***x*** then \x1b[1mok\x1b[0m\n" ++
+            "foo***bar***baz\nfoo \x1b[1m\\*\x1b[0m\n" },
+        .{ .input = "*before `x**y` after*\n**bad \xe2\x82`code` good**\n", .expected = "\x1b[3mbefore \x1b[0m\x1b[3m\x1b[94mx**y\x1b[0m\x1b[3m after\x1b[0m\n" ++
+            "\x1b[1mbad \\xe2\\x82\x1b[0m\x1b[1m\x1b[94mcode\x1b[0m\x1b[1m good\x1b[0m\n" },
+        .{ .input = "**a `` b** and *x `` y*\n", .expected = "\x1b[1ma `` b\x1b[0m and \x1b[3mx `` y\x1b[0m\n" },
+        .{ .input = "**a ``** then *ok*\n", .expected = "\x1b[1ma ``\x1b[0m then \x1b[3mok\x1b[0m\n" },
+        .{ .input = "**a*\\**\n**`a\\`b**\n", .expected = "**a*\\**\n\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\\\x1b[0m\x1b[1mb\x1b[0m\n" },
+        .{ .input = "**`a``b`**\n*`x``y`*\n", .expected = "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m\x1b[0m\x1b[1m\x1b[94mb\x1b[0m\x1b[1m\x1b[0m\n" ++
+            "\x1b[3m\x1b[0m\x1b[3m\x1b[94mx\x1b[0m\x1b[3m\x1b[0m\x1b[3m\x1b[94my\x1b[0m\x1b[3m\x1b[0m\n" },
+        .{ .input = "**`a```**\n*`b```*\n", .expected = "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m``\x1b[0m\n" ++
+            "\x1b[3m\x1b[0m\x1b[3m\x1b[94mb\x1b[0m\x1b[3m``\x1b[0m\n" },
+        .{ .input = "***a* b**\n", .expected = "***a* b**\n" },
+        .{ .input = &overflow_emphasis, .expected = &overflow_emphasis },
+        .{ .input = &overflow_strong, .expected = &overflow_strong },
+    };
+    for (cases) |case| try expectSplitRendering(case.input, case.expected);
 }

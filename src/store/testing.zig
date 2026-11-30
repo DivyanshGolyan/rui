@@ -1509,7 +1509,7 @@ pub fn settleAnswerTestTurn(
     const root_length = try tmp.dir.realPath(std.testing.io, &root_buffer);
     var metadata_used: std.atomic.Value(u64) = .init(0);
     var retained: ?named_scratch.Owner = null;
-    var metadata = try OutputMetadataWriter.init(std.testing.io, root_buffer[0..root_length], name ++ "-metadata", .{ .used = &metadata_used, .limit = 1 << 20 }, false, &retained);
+    var metadata = try OutputMetadataWriter.init(std.testing.io, root_buffer[0..root_length], name ++ "-metadata", .{ .used = &metadata_used, .limit = 1 << 20 }, .{}, &retained);
     defer metadata.deinit();
     _ = try output_decode.recordItemForTesting(&metadata, source, 0, bytes.len, 0, .assistant_response);
     try metadata.sealForRead();
@@ -1549,7 +1549,7 @@ pub fn settleCompactionForTesting(storage: *Store, tmp: *std.testing.TmpDir, bin
     const root_length = try tmp.dir.realPath(std.testing.io, &root);
     var used: std.atomic.Value(u64) = .init(0);
     var retained: ?named_scratch.Owner = null;
-    var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "compaction-metadata", .{ .used = &used, .limit = 4096 }, false, &retained);
+    var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "compaction-metadata", .{ .used = &used, .limit = 4096 }, .{}, &retained);
     defer metadata.deinit();
     var offset: u64 = 0;
     var calls: u64 = 0;
@@ -1607,7 +1607,7 @@ fn settleSelectedItemsAndUsageForTesting(storage: *Store, tmp: *std.testing.TmpD
     const root_length = try tmp.dir.realPath(std.testing.io, &root);
     var used: std.atomic.Value(u64) = .init(0);
     var retained: ?named_scratch.Owner = null;
-    var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "items-metadata", .{ .used = &used, .limit = 1 << 20 }, false, &retained);
+    var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "items-metadata", .{ .used = &used, .limit = 1 << 20 }, .{}, &retained);
     defer metadata.deinit();
     var offset: u64 = 0;
     var answer_item: ?u64 = null;

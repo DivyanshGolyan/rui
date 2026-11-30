@@ -1,33 +1,20 @@
 const std = @import("std");
 const session_id = @import("session_id.zig");
+const line_wire = @import("line_wire.zig");
 
-pub const Id = [session_id.bytes]u8;
+const Id = line_wire.Id;
+const max_watched = line_wire.max_watched;
 const DirtySet = std.bit_set.StaticBitSet(max_watched);
 
 pub const capacity = 16;
-pub const max_watched = 256;
-pub const max_frame_bytes = 16 * 1024;
 pub const ping_interval_ms = 20_000;
 pub const close_grace_ms = 1_000;
 pub const out_bytes = 8 * 1024;
 
 const reserve_bytes = 256;
 const max_dirty_any = 32;
-const max_payload_bytes = 256;
-const frame_prefix = 4;
 
-pub const switching_protocols = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: rui-line/1\r\nConnection: Upgrade\r\n\r\n";
-
-pub const Failure = enum {
-    store_failed,
-    host_stopping,
-
-    pub fn code(self: Failure) []const u8 {
-        return @tagName(self);
-    }
-};
-
-pub const Watch = union(enum) { all, sessions: usize };
+pub const switching_protocols = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\nConnection: Upgrade\r\n\r\n";
 
 pub const Line = struct {
     token: u64 = 0,
@@ -40,14 +27,14 @@ pub const Line = struct {
     resync_owed: bool = false,
     seen: u64 = 0,
     last_frame_ms: u64 = 0,
-    failure_owed: ?Failure = null,
+    failure_owed: ?line_wire.Failure = null,
     closing: bool = false,
     close_by_ms: u64 = 0,
     out_start: u16 = 0,
     out_end: u16 = 0,
     out: [out_bytes]u8 = undefined,
     in_len: u16 = 0,
-    in: [max_frame_bytes + frame_prefix]u8 = undefined,
+    in: [line_wire.max_frame_bytes + line_wire.prefix_bytes]u8 = undefined,
 
     pub fn init(self: *Line, token: u64, seen: u64, now_ms: u64) void {
         self.token = token;
@@ -70,10 +57,8 @@ pub const Line = struct {
         std.debug.assert(self.out_start == 0 and self.out_end == 0);
         @memcpy(self.out[0..switching_protocols.len], switching_protocols);
         self.out_end = switching_protocols.len;
-        const hex = std.fmt.bytesToHex(instance, .lower);
-        var payload: [max_payload_bytes]u8 = undefined;
-        const text = std.fmt.bufPrint(&payload, "{{\"type\":\"hello\",\"line\":{d},\"instance\":\"{s}\"}}", .{ self.token, &hex }) catch unreachable;
-        self.frame(text);
+        var payload: [line_wire.max_payload_bytes]u8 = undefined;
+        self.frame(line_wire.formatServer(.{ .hello = .{ .line = self.token, .instance = instance } }, &payload));
         self.last_frame_ms = now_ms;
     }
 
@@ -85,14 +70,9 @@ pub const Line = struct {
         std.debug.assert(count <= self.in.len - self.in_len);
         self.in_len += @intCast(count);
         var start: usize = 0;
-        while (true) {
-            const available = self.in_len - start;
-            if (available < frame_prefix) break;
-            const length = std.mem.readInt(u32, self.in[start..][0..frame_prefix], .big);
-            if (length == 0 or length > max_frame_bytes) return error.ProtocolError;
-            if (available < frame_prefix + length) break;
-            try self.apply(self.in[start + frame_prefix ..][0..length]);
-            start += frame_prefix + length;
+        while (try line_wire.nextFrame(self.in[start..self.in_len])) |next| {
+            try self.apply(next.payload);
+            start += next.consumed;
         }
         const rest = self.in_len - start;
         std.mem.copyForwards(u8, self.in[0..rest], self.in[start..self.in_len]);
@@ -128,38 +108,27 @@ pub const Line = struct {
     }
 
     pub fn pump(self: *Line, now_ms: u64) void {
+        var payload: [line_wire.max_payload_bytes]u8 = undefined;
         if (self.failure_owed) |why| {
-            var payload: [max_payload_bytes]u8 = undefined;
-            const text = std.fmt.bufPrint(&payload, "{{\"type\":\"failed\",\"code\":\"{s}\"}}", .{why.code()}) catch unreachable;
-            if (!self.roomFor(frame_prefix + text.len, 0)) return;
-            self.frame(text);
-            self.last_frame_ms = now_ms;
+            if (!self.frameIfRoom(line_wire.formatServer(.{ .failed = why }, &payload), 0, now_ms)) return;
             self.failure_owed = null;
             return;
         }
         if (self.closing) return;
         if (self.resync_owed) {
-            if (!self.roomFor(frame_prefix + resync_payload.len, reserve_bytes)) return;
-            self.frame(resync_payload);
-            self.last_frame_ms = now_ms;
+            if (!self.frameIfRoom(line_wire.formatServer(.resync, &payload), reserve_bytes, now_ms)) return;
             self.resync_owed = false;
         }
         while (self.firstDirty()) |session| {
-            var payload: [max_payload_bytes]u8 = undefined;
-            const text = std.fmt.bufPrint(&payload, "{{\"type\":\"changed\",\"session\":\"{s}\"}}", .{&session}) catch unreachable;
-            if (!self.roomFor(frame_prefix + text.len, reserve_bytes)) break;
-            self.frame(text);
-            self.last_frame_ms = now_ms;
+            if (!self.frameIfRoom(line_wire.formatServer(.{ .changed = session }, &payload), reserve_bytes, now_ms)) break;
             self.dropFirstDirty();
         }
         if (self.out_start == self.out_end and now_ms -| self.last_frame_ms >= ping_interval_ms) {
-            if (!self.roomFor(frame_prefix + ping_payload.len, reserve_bytes)) return;
-            self.frame(ping_payload);
-            self.last_frame_ms = now_ms;
+            _ = self.frameIfRoom(line_wire.formatServer(.ping, &payload), reserve_bytes, now_ms);
         }
     }
 
-    pub fn fail(self: *Line, why: Failure, now_ms: u64) void {
+    pub fn fail(self: *Line, why: line_wire.Failure, now_ms: u64) void {
         if (self.closing) return;
         self.closing = true;
         self.failure_owed = why;
@@ -201,13 +170,17 @@ pub const Line = struct {
         return self.last_frame_ms + ping_interval_ms;
     }
 
-    const resync_payload = "{\"type\":\"resync\"}";
-    const ping_payload = "{\"type\":\"ping\"}";
-
     fn roomFor(self: *Line, bytes: usize, reserve: usize) bool {
         if (@as(usize, self.out_end) + bytes + reserve <= out_bytes) return true;
         self.compact();
         return @as(usize, self.out_end) + bytes + reserve <= out_bytes;
+    }
+
+    fn frameIfRoom(self: *Line, payload: []const u8, reserve: usize, now_ms: u64) bool {
+        if (!self.roomFor(line_wire.prefix_bytes + payload.len, reserve)) return false;
+        self.frame(payload);
+        self.last_frame_ms = now_ms;
+        return true;
     }
 
     fn compact(self: *Line) void {
@@ -219,10 +192,7 @@ pub const Line = struct {
     }
 
     fn frame(self: *Line, payload: []const u8) void {
-        const end: usize = self.out_end;
-        std.mem.writeInt(u32, self.out[end..][0..frame_prefix], @intCast(payload.len), .big);
-        @memcpy(self.out[end + frame_prefix ..][0..payload.len], payload);
-        self.out_end = @intCast(end + frame_prefix + payload.len);
+        self.out_end += @intCast(line_wire.writeFrame(self.out[self.out_end..], payload));
     }
 
     fn firstDirty(self: *const Line) ?Id {
@@ -257,7 +227,7 @@ pub const Line = struct {
     }
 
     fn apply(self: *Line, payload: []const u8) error{ProtocolError}!void {
-        const watch = try parseWatch(payload, &self.watched);
+        const watch = try line_wire.parseWatch(payload, &self.watched);
         switch (watch) {
             .all => {
                 self.watch_all = true;
@@ -288,96 +258,18 @@ pub const Line = struct {
     }
 };
 
-pub fn parseWatch(payload: []const u8, sessions: *[max_watched]Id) error{ProtocolError}!Watch {
-    var cursor: Cursor = .{ .bytes = payload };
-    try cursor.expect("{");
-    try cursor.expect("\"type\"");
-    try cursor.expect(":");
-    try cursor.expect("\"watch\"");
-    try cursor.expect(",");
-    try cursor.expect("\"sessions\"");
-    try cursor.expect(":");
-    cursor.skipSpace();
-    if (cursor.consume("\"all\"")) {
-        cursor.skipSpace();
-        try cursor.expect("}");
-        try cursor.end();
-        return .all;
-    }
-    try cursor.expect("[");
-    var count: usize = 0;
-    cursor.skipSpace();
-    if (!cursor.consume("]")) while (true) {
-        cursor.skipSpace();
-        if (count == max_watched) return error.ProtocolError;
-        try cursor.expect("\"");
-        const start = cursor.index;
-        while (cursor.index < cursor.bytes.len and cursor.bytes[cursor.index] != '"') : (cursor.index += 1) {
-            if (cursor.bytes[cursor.index] == '\\') return error.ProtocolError;
-        }
-        const text = cursor.bytes[start..cursor.index];
-        if (!session_id.valid(text)) return error.ProtocolError;
-        sessions[count] = text[0..session_id.bytes].*;
-        count += 1;
-        try cursor.expect("\"");
-        cursor.skipSpace();
-        if (cursor.consume("]")) break;
-        try cursor.expect(",");
-    };
-    cursor.skipSpace();
-    try cursor.expect("}");
-    try cursor.end();
-    return .{ .sessions = count };
-}
-
-const Cursor = struct {
-    bytes: []const u8,
-    index: usize = 0,
-
-    fn skipSpace(self: *Cursor) void {
-        while (self.index < self.bytes.len) : (self.index += 1) switch (self.bytes[self.index]) {
-            ' ', '\t', '\r', '\n' => {},
-            else => return,
-        };
-    }
-
-    fn consume(self: *Cursor, literal: []const u8) bool {
-        if (!std.mem.startsWith(u8, self.bytes[self.index..], literal)) return false;
-        self.index += literal.len;
-        return true;
-    }
-
-    fn expect(self: *Cursor, literal: []const u8) error{ProtocolError}!void {
-        self.skipSpace();
-        if (!self.consume(literal)) return error.ProtocolError;
-    }
-
-    fn end(self: *Cursor) error{ProtocolError}!void {
-        self.skipSpace();
-        if (self.index != self.bytes.len) return error.ProtocolError;
-    }
-};
-
 fn watchSessions(line: *Line, sessions: []const []const u8, now_ms: u64) !void {
-    var payload: [max_frame_bytes]u8 = undefined;
-    var length: usize = 0;
-    for (sessions, 0..) |session, index| {
-        if (index != 0) length += (std.fmt.bufPrint(payload[length..], ",", .{}) catch unreachable).len;
-        length += (std.fmt.bufPrint(payload[length..], "\"{s}\"", .{session}) catch unreachable).len;
-    }
-    var text: [max_frame_bytes]u8 = undefined;
-    const body = try std.fmt.bufPrint(&text, "{{\"type\":\"watch\",\"sessions\":[{s}]}}", .{payload[0..length]});
+    var ids: [max_watched]Id = undefined;
+    for (sessions, 0..) |session, index| ids[index] = session[0..session_id.bytes].*;
+    var text: [line_wire.max_frame_bytes]u8 = undefined;
+    const body = line_wire.formatWatch(.{ .sessions = sessions.len }, ids[0..sessions.len], &text);
     try pushFrame(line, body, now_ms);
 }
 
 fn pushFrame(line: *Line, body: []const u8, now_ms: u64) !void {
-    var prefix: [4]u8 = undefined;
-    std.mem.writeInt(u32, &prefix, @intCast(body.len), .big);
     const room = line.inputRoom();
-    try std.testing.expect(room.len >= 4 + body.len);
-    @memcpy(room[0..4], &prefix);
-    @memcpy(room[4..][0..body.len], body);
-    try line.received(4 + body.len);
+    try std.testing.expect(room.len >= line_wire.prefix_bytes + body.len);
+    try line.received(line_wire.writeFrame(room, body));
     _ = now_ms;
 }
 
@@ -385,56 +277,17 @@ fn expectFrames(line: *Line, expected: []const []const u8) !void {
     const bytes = line.pending();
     var index: usize = 0;
     var position: usize = 0;
-    while (position < bytes.len) : (index += 1) {
+    while (try line_wire.nextFrame(bytes[position..])) |frame| : (index += 1) {
         try std.testing.expect(index < expected.len);
-        const length = std.mem.readInt(u32, bytes[position..][0..4], .big);
-        try std.testing.expectEqualStrings(expected[index], bytes[position + 4 ..][0..length]);
-        position += 4 + length;
+        try std.testing.expectEqualStrings(expected[index], frame.payload);
+        position += frame.consumed;
     }
+    try std.testing.expectEqual(bytes.len, position);
     try std.testing.expectEqual(expected.len, index);
     line.consumed(bytes.len);
 }
-
 fn skipUpgrade(line: *Line) void {
     line.consumed(switching_protocols.len);
-}
-
-test "a watch frame accepts only the documented shapes" {
-    var sessions: [max_watched]Id = undefined;
-    try std.testing.expectEqual(Watch.all, try parseWatch("{\"type\":\"watch\",\"sessions\":\"all\"}", &sessions));
-    try std.testing.expectEqual(Watch.all, try parseWatch(" { \"type\" : \"watch\" , \"sessions\" : \"all\" } ", &sessions));
-    try std.testing.expectEqual(@as(usize, 0), (try parseWatch("{\"type\":\"watch\",\"sessions\":[]}", &sessions)).sessions);
-    const two = try parseWatch("{\"type\":\"watch\",\"sessions\":[\"k7m2qx\", \"a00000\"]}", &sessions);
-    try std.testing.expectEqual(@as(usize, 2), two.sessions);
-    try std.testing.expectEqualStrings("k7m2qx", &sessions[0]);
-    try std.testing.expectEqualStrings("a00000", &sessions[1]);
-    const refused = [_][]const u8{
-        "",
-        "{}",
-        "{\"type\":\"serve\",\"sessions\":\"all\"}",
-        "{\"sessions\":\"all\",\"type\":\"watch\"}",
-        "{\"type\":\"watch\",\"sessions\":\"ALL\"}",
-        "{\"type\":\"watch\",\"sessions\":\"all\"} x",
-        "{\"type\":\"watch\",\"sessions\":\"all\",}",
-        "{\"type\":\"watch\",\"sessions\":[\"k7m2q\"]}",
-        "{\"type\":\"watch\",\"sessions\":[\"K7M2QX\"]}",
-        "{\"type\":\"watch\",\"sessions\":[\"k7m2qi\"]}",
-        "{\"type\":\"watch\",\"sessions\":[\"k7m\\u0032x\"]}",
-        "{\"type\":\"watch\",\"sessions\":[\"k7m2qx\"",
-        "{\"type\":\"watch\",\"sessions\":[\"k7m2qx\" \"a00000\"]}",
-        "{\"type\":\"watch\",\"sessions\":[,]}",
-        "{\"type\":\"watch\",\"sessions\":null}",
-    };
-    for (refused) |payload| try std.testing.expectError(error.ProtocolError, parseWatch(payload, &sessions));
-    var too_many: [4096]u8 = undefined;
-    var length: usize = 0;
-    length += (try std.fmt.bufPrint(too_many[length..], "{{\"type\":\"watch\",\"sessions\":[", .{})).len;
-    for (0..max_watched + 1) |index| {
-        if (index != 0) length += (try std.fmt.bufPrint(too_many[length..], ",", .{})).len;
-        length += (try std.fmt.bufPrint(too_many[length..], "\"{s}\"", .{"k7m2qx"})).len;
-    }
-    length += (try std.fmt.bufPrint(too_many[length..], "]}}", .{})).len;
-    try std.testing.expectError(error.ProtocolError, parseWatch(too_many[0..length], &sessions));
 }
 
 test "a line's hello names its token and instance, after the upgrade reply" {

@@ -2,7 +2,6 @@
 #   zig build deep-modules -- --update-allow tests/ci/deep_modules.allow
 # An entry whose diagnostic is gone is stale and fails; a diagnostic not listed here fails.
 # The policy ratchet tests/ci/deep_modules_allowance.py fails any growth past trusted main.
-module-cycle call_classification,command_reply,host_settings,mcp,message_agent_arguments,mysql_url_value,protocol,server_mcp_settings,session_list_reply,session_report_reply,store,tool_record
 module-cycle store/Store,store/access,store/domain,store/engine,store/mysql_testing,store/testing,store/tests,store/transition,store/write_batch
 module-cycle store/domain/action,store/domain/action_control,store/domain/action_stop,store/domain/archive_membership,store/domain/command,store/domain/configuration,store/domain/historical,store/domain/model_admission,store/domain/model_settlement,store/domain/reads,store/domain/report,store/domain/skills,store/domain/sourced_input,store/domain/turn
 module-cycle store/mysql_literal,store/rsql,store/schema,store/sqlite
@@ -118,21 +117,15 @@ field-leak host_restart_report.OptionalOutput.writer
 field-leak host_start.ConnectionInfo.endpoint
 field-leak json_ascii.Escaping.writer
 field-leak line.Line.seen
-field-leak line_intake.Pool.subscriber
 field-leak model_adapter.Preparation.page
 field-leak model_adapter.Preparation.request
 field-leak model_adapter.Preparation.settings
 field-leak model_choice.model_choice.props
 field-leak model_picker.Menu.entries
-field-leak mysql_url.mysql_url.database
 field-leak output_format.OutputMetadataReader.length
 field-leak output_format.OutputMetadataReader.offset
-field-leak output_format.OutputMetadataWriter.fail_writes
 field-leak protocol_reply.SessionListPage.rows
-field-leak provider.Reactor.credentials
-field-leak provider.Reactor.wake
 field-leak result_layout.Layout.run_open
-field-leak server_host.Hooks.failures
 field-leak slash_menu.Menu.shown
 field-leak store/Store.Store.engine
 field-leak store/Store.Store.instance
@@ -145,18 +138,13 @@ field-leak store/domain/session_list_read.RetryCrossings.touched
 field-leak store/domain/session_report_read.Pressure.read
 field-leak store/domain/tool_set.SavedSelection.names
 field-leak store/domain/tool_set.Selection.app_set
-field-leak store/queue.Queue.deferring
 field-leak store/wire/mysql_connection.Connection.send_buffer
 field-leak store/wire/mysql_connection.Connection.writer
 field-leak testing/app_events.Events.pasting
 field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
 field-leak word_search.Matcher.hits
-hand-set-flag AnswerRenderer.AnswerRenderer.escape_next
-hand-set-flag AnswerRenderer.AnswerRenderer.in_link
-hand-set-flag AnswerRenderer.AnswerRenderer.literal_line
 hand-set-flag Overview.Overview.lent_failed
-hand-set-flag SessionFrontend.SessionFrontend.dirty
 hand-set-flag SignIn.SignIn.shown_pending
 hand-set-flag UpgradeJob.UpgradeJob.finished
 hand-set-flag activity_facts.Page.not_modified
@@ -164,7 +152,6 @@ hand-set-flag bash.OwnedFile.published
 hand-set-flag call_classification.BashParser.has_description
 hand-set-flag change_ring.Touched.everything
 hand-set-flag codec_abi.Normalized.whole
-hand-set-flag codecs/responses.Encoder.tool_comma
 hand-set-flag h2/Connection.Connection.protocol_failure
 hand-set-flag h2/Connection.Connection.tls_wants_write
 hand-set-flag line.Line.resync_owed
@@ -178,9 +165,6 @@ hand-set-flag store/engine/Mysql.State.statement_done
 hand-set-flag store/wire/mysql_connection.Connection.lost
 hand-set-flag upgrade_run.Facts.resumed
 hand-set-flag wire_request.ContentCapture.transferred
-scattered-transition AnswerRenderer.AnswerRenderer.inline_kind
-scattered-transition AnswerRenderer.AnswerRenderer.inline_retention
-scattered-transition AnswerRenderer.AnswerRenderer.link
 scattered-transition BashLifecycle.BashLifecycle.capture_failure
 scattered-transition BashLifecycle.BashLifecycle.process
 scattered-transition Overview.Overview.defaults_save
@@ -196,13 +180,6 @@ scattered-transition app_input.State.layer
 scattered-transition call_classification.BashParser.phase
 scattered-transition clipboard_paste.Transaction.Read.outcome
 scattered-transition clipboard_paste.Transaction.phase
-scattered-transition codecs/json.Reader.digits
-scattered-transition codecs/json.Reader.state
-scattered-transition codecs/messages.Carry.messages
-scattered-transition codecs/messages.Stream.block
-scattered-transition codecs/messages.Stream.phase
-scattered-transition codecs/responses.Carry.input
-scattered-transition codex_credential_policy.Record.state
 scattered-transition command_input.ToolsField.state
 scattered-transition h2/Connection.Connection.state
 scattered-transition h2/job.Job.state
@@ -246,21 +223,19 @@ shallow-module SessionInput
 shallow-module SessionSubmission
 shallow-module app_input
 shallow-module cli_grammar
+shallow-module codecs/json_document
 shallow-module codex_credential_policy
 shallow-module execution
 shallow-module feed_window
 shallow-module history_memo
 shallow-module host_reply
-shallow-module mcp/document
 shallow-module output_format
 shallow-module platform
-shallow-module provider_name
 shallow-module providers
 shallow-module server_host
 shallow-module session_chrome
 shallow-module stderr
 shallow-module store/domain/content
-shallow-module store/domain/tool_fulfillment
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record

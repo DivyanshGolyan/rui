@@ -1,5 +1,6 @@
 const std = @import("std");
 const line = @import("line.zig");
+const line_wire = @import("line_wire.zig");
 const change_ring = @import("change_ring.zig");
 const store = @import("store.zig");
 const socket_flags = @import("os").socket.send_flags;
@@ -36,6 +37,14 @@ pub const Pool = struct {
     pub fn attach(self: *Pool, pipe: std.posix.fd_t) void {
         self.waker.pipe = pipe;
         self.subscriber = .{ .context = &self.waker, .notify = Waker.notifyContext };
+    }
+
+    pub fn subscribe(self: *Pool, slot: *std.atomic.Value(?*const store.CommitSubscriber)) void {
+        slot.store(&self.subscriber, .release);
+    }
+
+    pub fn unsubscribe(slot: *std.atomic.Value(?*const store.CommitSubscriber)) void {
+        slot.store(null, .release);
     }
 
     pub fn rearm(self: *Pool) void {
@@ -95,7 +104,7 @@ pub const Pool = struct {
         }
     }
 
-    pub fn failAll(self: *Pool, why: line.Failure, now_ms: u64) void {
+    pub fn failAll(self: *Pool, why: line_wire.Failure, now_ms: u64) void {
         for (self.slots) |maybe| {
             const slot = maybe orelse continue;
             slot.line.fail(why, now_ms);
@@ -369,7 +378,7 @@ test "a fence and a drain each send one failed frame, then close the line" {
     var ring: change_ring.Ring = .{};
     var polls: std.ArrayList(std.c.pollfd) = .empty;
     defer polls.deinit(allocator);
-    for ([_]line.Failure{ .store_failed, .host_stopping }) |why| {
+    for ([_]line_wire.Failure{ .store_failed, .host_stopping }) |why| {
         const pair = try socketPair();
         defer _ = std.c.close(pair[1]);
         try openLine(&pool, &ring, pair[0], "", 0);
@@ -408,4 +417,29 @@ test "an idle line pings at twenty seconds of fake time, and a zero length frame
     try std.testing.expectEqual(@as(isize, 4), std.c.write(pair[1], &[4]u8{ 0, 0, 0, 0 }, 4));
     try step(&pool, &polls, 1000 + line.ping_interval_ms);
     try std.testing.expectEqual(@as(usize, 0), pool.count);
+}
+
+test "a commit slot holds the pool's waker only between subscribe and unsubscribe" {
+    const wake = try socketPair();
+    defer for (wake) |fd| {
+        _ = std.c.close(fd);
+    };
+    const pair = try socketPair();
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    var pool: Pool = .{};
+    pool.attach(wake[1]);
+    defer pool.deinit();
+    var ring: change_ring.Ring = .{};
+    try openLine(&pool, &ring, pair[0], "", 0);
+    var slot: std.atomic.Value(?*const store.CommitSubscriber) = .init(null);
+
+    pool.subscribe(&slot);
+    const subscriber = slot.load(.acquire) orelse return error.NotSubscribed;
+    subscriber.notify(subscriber.context);
+    try std.testing.expectEqual(@as(usize, 1), wakeBytes(wake[0]));
+
+    Pool.unsubscribe(&slot);
+    try std.testing.expect(slot.load(.acquire) == null);
 }

@@ -1,4 +1,6 @@
 const std = @import("std");
+const terminal = @import("terminal.zig");
+const Caps = terminal.Caps;
 const provider_route = @import("provider_route.zig");
 const session_list = @import("session_list.zig");
 const model_catalog = @import("model_catalog.zig");
@@ -365,7 +367,7 @@ hooks: Hooks,
 ops: Operations,
 state: view.State,
 defaults_save: AppSettings.SaveState = .idle,
-caps: view.Caps,
+caps: Caps,
 animation_time_ms: ?*const u64 = null,
 app: ?*TerminalApp = null,
 attention: *TerminalApp.Attention = undefined,
@@ -489,8 +491,7 @@ fn stopApp(self: *Self) void {
 }
 
 fn initScreen(self: *Self, screen: *SessionScreen) !void {
-    const no_colour: []const u8 = self.init.environ_map.get("NO_COLOR") orelse "";
-    try screen.init(self.init.io, self.init.environ_map, no_colour.len == 0);
+    try screen.init(self.init.io, self.init.environ_map, self.caps.depth != .none);
     self.screen_ready = true;
 }
 
@@ -1032,7 +1033,7 @@ fn restoreRelaunch(self: *Self) !void {
 const SessionRows = struct {
     state: *const view.State,
     width: u16,
-    caps: view.Caps,
+    caps: Caps,
     frame: u64,
 
     fn find(raw: *const anyopaque, target: view.Click) ?u32 {
@@ -1068,7 +1069,7 @@ const SessionRows = struct {
     }
 };
 
-fn rich(ctx: vxfw.DrawContext, caps: view.Caps, segments: []const view.Segment) !vxfw.Widget {
+fn rich(ctx: vxfw.DrawContext, caps: Caps, segments: []const view.Segment) !vxfw.Widget {
     const spans = try @import("widget_style.zig").segments(ctx.arena, caps, segments, null);
     const text = try ctx.arena.create(vxfw.RichText);
     text.* = .{ .text = spans, .softwrap = false, .width_basis = .parent };
@@ -1243,7 +1244,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .hooks = hooks,
         .ops = ops,
         .state = undefined,
-        .caps = .of(.{ .lc_all = init.environ_map.get("LC_ALL"), .lc_ctype = init.environ_map.get("LC_CTYPE"), .lang = init.environ_map.get("LANG"), .no_color = init.environ_map.get("NO_COLOR"), .colorterm = init.environ_map.get("COLORTERM"), .wt_session = init.environ_map.get("WT_SESSION") }),
+        .caps = terminal.Environment.read(init.environ_map).caps(),
         .interrupted = interrupted,
     };
     self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
@@ -1352,7 +1353,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
         fn signIn(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
             try owner(raw).openSignIn(ctx);
         }
-        fn caps(raw: *anyopaque) view.Caps {
+        fn caps(raw: *anyopaque) Caps {
             return owner(raw).caps;
         }
         fn seconds(raw: *anyopaque) u64 {
@@ -2546,7 +2547,7 @@ fn overviewGround() !void {
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests", .provider = "codex", .model = "gpt-5.5", .selectors = .{ .provider = "codex", .model = "gpt-5.5" } }, fake_operations, &cancellation);
     defer rig.close();
-    for ([_]struct { caps: view.Caps, ground: vaxis.Color }{
+    for ([_]struct { caps: Caps, ground: vaxis.Color }{
         .{ .caps = .{}, .ground = .{ .rgb = .{ 0x1b, 0x21, 0x36 } } },
         .{ .caps = .{ .background = .{ 255, 255, 255 } }, .ground = .{ .rgb = .{ 0xf3, 0xee, 0xe2 } } },
         .{ .caps = .{ .depth = .indexed }, .ground = .{ .index = 235 } },
@@ -2621,12 +2622,12 @@ test "App cursor contrasts with the painted ground, and the terminal background 
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
     defer rig.close();
-    for ([_]view.Caps.Depth{ .direct, .indexed }) |depth| {
-        for ([_][3]u8{ .{ 255, 255, 255 }, .{ 0, 0, 0 } }) |terminal| {
+    for ([_]Caps.Depth{ .direct, .indexed }) |depth| {
+        for ([_][3]u8{ .{ 255, 255, 255 }, .{ 0, 0, 0 } }) |terminal_ground| {
             rig.overview.caps.depth = depth;
             var ctx = rig.context();
             defer ctx.cmds.deinit(std.testing.allocator);
-            try appEvent(rig.overview, &ctx, .{ .color_report = .{ .kind = .bg, .value = terminal } });
+            try appEvent(rig.overview, &ctx, .{ .color_report = .{ .kind = .bg, .value = terminal_ground } });
             const emitted = rig.signalled();
             const prefix = "\x1b]12;rgb:";
             const start = std.mem.indexOf(u8, emitted, prefix) orelse return error.TestUnexpectedResult;
@@ -4532,7 +4533,7 @@ test "Footer notice domain uses production clipping sanitization and colour" {
     };
     const rig = try openListed();
     defer rig.close();
-    for ([_]view.Caps.Depth{ .direct, .indexed, .none }) |depth| for ([_]view.Colour{ .quiet, .attention }) |colour| for (cases) |case| for ([_]u16{ 40, 46, 99, 140 }) |width| {
+    for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| for ([_]view.Colour{ .quiet, .attention }) |colour| for (cases) |case| for ([_]u16{ 40, 46, 99, 140 }) |width| {
         errdefer std.debug.print("depth={s}, colour={s}, width={d}, notice={s}\n", .{ @tagName(depth), @tagName(colour), width, case.raw });
         rig.overview.caps.depth = depth;
         var notice: view.Notice = .{ .colour = colour, .len = case.raw.len };
@@ -6978,7 +6979,7 @@ fn sui4Hover() !void {
 }
 
 test "Overview mouse Host start and retry hover preserve foreground selection and focus and click invokes the action" {
-    for ([_]bool{ false, true }) |retry| for ([_]view.Caps.Depth{ .none, .direct }) |depth| {
+    for ([_]bool{ false, true }) |retry| for ([_]Caps.Depth{ .none, .direct }) |depth| {
         const ops = HostRecovery.operations();
         HostRecovery.availability = .stopped;
         var cancellation: client.Cancellation = .{};
@@ -8552,7 +8553,7 @@ test "App overview list activation resumes the open chat without closing its pre
 test "Overview Settings live memory frame uses quiet role in day and night" {
     const rig = try openListed();
     defer rig.close();
-    for ([_]view.Caps{ .{}, .{ .background = .{ 255, 255, 255 } } }) |caps| {
+    for ([_]Caps{ .{}, .{ .background = .{ 255, 255, 255 } } }) |caps| {
         rig.overview.caps = caps;
         var before = try rig.shown(80, 24);
         defer before.deinit();

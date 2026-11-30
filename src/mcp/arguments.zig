@@ -1,6 +1,6 @@
 const std = @import("std");
-const document = @import("document.zig");
-const shape = @import("shape.zig");
+const document = @import("../codecs/json_document.zig");
+const shape = @import("../tool_schema.zig");
 const json = @import("../codecs/json.zig");
 const codec_abi = @import("../codec_abi.zig");
 

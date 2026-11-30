@@ -1550,19 +1550,20 @@ comptime {
 
 const mysql_migration_metadata = "UPDATE store_meta SET meta_value='" ++ format_text ++ "' WHERE meta_key='format';\n";
 
+const MysqlMigrations = struct {
+    script: [:0]const u8,
+    starts: [schema_version - migration_baseline + 1]usize,
+};
+
 pub fn mysqlMigration(comptime from: u32) [:0]const u8 {
     return comptime blk: {
         if (from < migration_baseline or from - migration_baseline >= migrations.len)
             @compileError(std.fmt.comptimePrint("migrations: no step moves a Store from {d}", .{from}));
         const index = from - migration_baseline;
         if (rsql.generatedSchema()) |generated| {
-            const text = generated.mysql_migrations[index];
-            const suffix = if (index + 1 == generated.mysql_migrations.len - 1)
-                mysql_migration_metadata
-            else
-                generated.mysql_migrations[index + 1];
-            if (suffix.len > text.len) @compileError("generated MySQL migration suffix is too long");
-            const terminated = text[0 .. text.len - suffix.len] ++ "\x00";
+            const starts = generated.mysql_migration_starts;
+            const end = if (index + 1 == starts.len - 1) starts[index + 1] - mysql_migration_metadata.len else starts[index + 1];
+            const terminated = generated.mysql_migration[starts[index]..end] ++ "\x00";
             break :blk terminated[0 .. terminated.len - 1 :0];
         }
         var text: []const u8 = "";
@@ -1573,25 +1574,31 @@ pub fn mysqlMigration(comptime from: u32) [:0]const u8 {
 }
 
 pub fn mysqlMigrationFrom(from: u64) ?[:0]const u8 {
-    const texts = comptime mysqlMigrationTexts();
     if (from < migration_baseline or from > schema_version) return null;
-    return texts[@intCast(from - migration_baseline)];
+    const migration = comptime mysqlMigrations();
+    const start = migration.starts[@intCast(from - migration_baseline)];
+    std.debug.assert(start <= migration.script.len);
+    // Zig's x86 backend mischecks the terminator when reslicing a sentinel
+    // slice with a runtime start. The checked pointer range includes it.
+    return migration.script.ptr[start..migration.script.len :0];
 }
 
-fn mysqlMigrationTexts() [schema_version - migration_baseline + 1][:0]const u8 {
+fn mysqlMigrations() MysqlMigrations {
     return comptime blk: {
-        if (rsql.generatedSchema()) |generated| break :blk generated.mysql_migrations;
-        var result: [schema_version - migration_baseline + 1][:0]const u8 = undefined;
-        result[result.len - 1] = "";
-        var index = result.len - 1;
-        while (index > 0) {
-            index -= 1;
-            const text = mysqlMigration(migration_baseline + index) ++
-                (if (index + 1 == result.len - 1) mysql_migration_metadata else result[index + 1]);
-            const terminated = text ++ "\x00";
-            result[index] = terminated[0..text.len :0];
+        if (rsql.generatedSchema()) |generated| break :blk .{
+            .script = generated.mysql_migration,
+            .starts = generated.mysql_migration_starts,
+        };
+        var starts: [schema_version - migration_baseline + 1]usize = undefined;
+        var script: []const u8 = "";
+        for (migrations, starts[0..migrations.len]) |step, *start| {
+            start.* = script.len;
+            script = script ++ mysqlMigration(step.from);
         }
-        break :blk result;
+        if (migrations.len != 0) script = script ++ mysql_migration_metadata;
+        starts[migrations.len] = script.len;
+        const terminated = script ++ "\x00";
+        break :blk .{ .script = terminated[0..script.len :0], .starts = starts };
     };
 }
 
@@ -2059,6 +2066,10 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
             for (keys_of) |key| if (mysqlKeyError(all, all_indexes, table, key)) |message| return .{ .refused = message };
             lines = lines ++ .{" PRIMARY KEY(" ++ list(table.primary_key) ++ ")"};
             for (table.uniques) |unique| lines = lines ++ .{" UNIQUE(" ++ list(unique) ++ ")"};
+            // A strict Store migrated to plain keeps these after DROP FOREIGN KEY, so a fresh plain one creates them.
+            if (form == .plain) for (implicitForeignKeyIndexes(all_indexes, table)) |columns| {
+                lines = lines ++ .{" KEY(" ++ list(columns) ++ ")"};
+            };
             if (form == .strict) for (table.foreign_keys) |key| {
                 const clause = "FOREIGN KEY(" ++ list(key.columns) ++ ") " ++ referenceClause(key);
                 if (tablePosition(all, key.references) <= position) {
@@ -2128,6 +2139,57 @@ comptime {
     if (catalogDigest(.strict) == catalogDigest(.plain)) @compileError("strict and plain MySQL catalogs must differ");
 }
 
+/// The key column lists the catalog holds for a table before any foreign key: primary key, uniques, then explicit indexes,
+/// each part named as the MySQL catalog names it.
+fn catalogKeyParts(comptime all_indexes: []const Index, comptime table: Table) []const []const []const u8 {
+    comptime {
+        @setEvalBranchQuota(50_000 * (all_indexes.len + 1));
+        var parts: []const []const []const u8 = &.{table.primary_key};
+        for (table.uniques) |unique| parts = parts ++ .{unique};
+        for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name)) {
+            var names: []const []const u8 = &.{};
+            for (index.columns, 0..) |column, position| {
+                const part = indexColumn(column);
+                const order = if (part.order.len == 0) "" else " desc";
+                names = names ++ .{switch (mysqlIndexForm(index) orelse MysqlIndexForm.plain_unique) {
+                    .plain_unique => part.name ++ order,
+                    .leading => (if (position == 0) leadingColumn(index) else part.name) ++ order,
+                    .unique_when => "*" ++ order,
+                }};
+            }
+            parts = parts ++ .{names};
+        };
+        return parts;
+    }
+}
+
+/// The column lists of the implicit indexes MySQL makes for a table's foreign keys that the catalog keeps: a key an
+/// earlier key or explicit key leads with is led, and a key that is a prefix of a longer implicit key is covered.
+fn implicitForeignKeyIndexes(comptime all_indexes: []const Index, comptime table: Table) []const []const []const u8 {
+    comptime {
+        @setEvalBranchQuota(50_000 * (all_indexes.len + 1));
+        var parts = catalogKeyParts(all_indexes, table);
+        var implicit: []const []const []const u8 = &.{};
+        for (table.foreign_keys) |key| {
+            const led = for (parts) |index_parts| {
+                if (index_parts.len >= key.columns.len and eqlList(index_parts[0..key.columns.len], key.columns)) break true;
+            } else false;
+            if (!led) {
+                parts = parts ++ .{key.columns};
+                implicit = implicit ++ .{key.columns};
+            }
+        }
+        var kept: []const []const []const u8 = &.{};
+        for (implicit) |index_parts| {
+            const covered = for (implicit) |other| {
+                if (other.len > index_parts.len and eqlList(other[0..index_parts.len], index_parts)) break true;
+            } else false;
+            if (!covered) kept = kept ++ .{index_parts};
+        }
+        return kept;
+    }
+}
+
 fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Index, comptime form: Form) []const []const u8 {
     comptime {
         @setEvalBranchQuota(50_000 * (every.len + all_indexes.len));
@@ -2143,8 +2205,10 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
                 if (columnCheck(column) != null) checks += 1;
             }
             if (checks != 0 and form == .strict) lines = lines ++ .{std.fmt.comptimePrint("k {s} {d}", .{ table.name, checks })};
-            var parts: []const []const []const u8 = &.{table.primary_key};
-            for (table.uniques) |unique| parts = parts ++ .{unique};
+            for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name) and mysqlIndexForm(index) == .leading) {
+                const found = mysqlColumnType(all, all_indexes, table, columnNamed(table, indexColumn(index.columns[0]).name)).type;
+                lines = lines ++ .{"c " ++ table.name ++ " " ++ leadingColumn(index) ++ " " ++ catalogType(found.name) ++ " YES " ++ catalogCollation(found.name) ++ " generated"};
+            };
             var flags: []const bool = &.{true};
             var forced_names: []const []const u8 = &.{""};
             for (table.uniques) |_| {
@@ -2152,43 +2216,17 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
                 forced_names = forced_names ++ .{""};
             }
             for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name)) {
-                var names: []const []const u8 = &.{};
-                for (index.columns, 0..) |column, position| {
-                    const part = indexColumn(column);
-                    const order = if (part.order.len == 0) "" else " desc";
-                    names = names ++ .{switch (mysqlIndexForm(index) orelse MysqlIndexForm.plain_unique) {
-                        .plain_unique => part.name ++ order,
-                        .leading => (if (position == 0) leadingColumn(index) else part.name) ++ order,
-                        .unique_when => "*" ++ order,
-                    }};
-                    if (mysqlIndexForm(index) == .leading and position == 0) {
-                        const found = mysqlColumnType(all, all_indexes, table, columnNamed(table, part.name)).type;
-                        lines = lines ++ .{"c " ++ table.name ++ " " ++ leadingColumn(index) ++ " " ++ catalogType(found.name) ++ " YES " ++ catalogCollation(found.name) ++ " generated"};
-                    }
-                }
-                parts = parts ++ .{names};
                 flags = flags ++ .{index.unique};
                 forced_names = forced_names ++ .{if (canForceMysqlIndex(every, all_indexes, index.name)) " " ++ index.name else ""};
             };
-            var added: usize = 0;
-            for (table.foreign_keys) |key| {
-                if (form == .strict) lines = lines ++ .{"f " ++ table.name ++ " " ++ list(key.columns) ++ " " ++ key.references ++ " " ++ list(key.referenced)};
-                const led = for (parts) |index_parts| {
-                    if (index_parts.len >= key.columns.len and eqlList(index_parts[0..key.columns.len], key.columns)) break true;
-                } else false;
-                if (!led) {
-                    parts = parts ++ .{key.columns};
-                    flags = flags ++ .{false};
-                    forced_names = forced_names ++ .{""};
-                    added += 1;
-                }
+            for (table.foreign_keys) |key| if (form == .strict) {
+                lines = lines ++ .{"f " ++ table.name ++ " " ++ list(key.columns) ++ " " ++ key.references ++ " " ++ list(key.referenced)};
+            };
+            for (catalogKeyParts(all_indexes, table), flags, forced_names) |index_parts, unique, forced_name| {
+                lines = lines ++ .{"i " ++ table.name ++ (if (unique) " u " else " n ") ++ list(index_parts) ++ " BTREE YES" ++ forced_name};
             }
-            for (parts, flags, forced_names, 0..) |index_parts, unique, forced_name, position| {
-                const implicit = parts[parts.len - added ..];
-                const covered = position >= parts.len - added and for (implicit) |other| {
-                    if (other.len > index_parts.len and eqlList(other[0..index_parts.len], index_parts)) break true;
-                } else false;
-                if (!covered) lines = lines ++ .{"i " ++ table.name ++ (if (unique) " u " else " n ") ++ list(index_parts) ++ " BTREE YES" ++ forced_name};
+            for (implicitForeignKeyIndexes(all_indexes, table)) |index_parts| {
+                lines = lines ++ .{"i " ++ table.name ++ " n " ++ list(index_parts) ++ " BTREE YES"};
             }
         }
         return lines;
@@ -2509,10 +2547,11 @@ fn eqlList(comptime a: []const []const u8, comptime b: []const []const u8) bool 
     return true;
 }
 
-pub const stored_form: Form = .strict;
+/// Tests create strict Stores so every CHECK and FOREIGN KEY guards the Host in CI; production creates plain ones, which a database team can hold.
+pub const created_form: Form = if (@import("builtin").is_test) .strict else .plain;
 
 pub fn bootstrap(database: *c.sqlite3, selector: []const u8) !void {
-    try bootstrapIn(database, selector, stored_form);
+    try bootstrapIn(database, selector, created_form);
 }
 
 pub fn bootstrapIn(database: *c.sqlite3, selector: []const u8, comptime form: Form) !void {
@@ -2649,12 +2688,12 @@ fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !voi
 }
 
 fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch) !void {
-    validateObjects(database, stored_form, false) catch |first| {
+    validateObjects(database, created_form, false) catch |first| {
         if (first != error.WrongStoreSchema) return first;
-        const other: Form = if (stored_form == .strict) .plain else .strict;
+        const other: Form = if (created_form == .strict) .plain else .strict;
         validateObjects(database, other, false) catch |second| {
             if (second != error.WrongStoreSchema) return second;
-            return validateObjects(database, stored_form, true);
+            return validateObjects(database, created_form, true);
         };
     };
     if (!try metaEquals(database, "format", format_text)) return error.WrongStoreVersion;
@@ -2706,7 +2745,7 @@ const mysql_test_label: Table = .{
     .columns = &.{
         .{ .name = "label", .type = .{ .text = .{ .min = 1, .max = 8 } } },
         .{ .name = "note", .type = .{ .text = .{ .max = 100 } }, .nullable = true },
-        .{ .name = "body", .type = .{ .bytes = null }, .check = rules.compare(.lt, rules.call(.length, &.{rules.field("body")}), rules.literal(10)) },
+        .{ .name = "body", .type = .{ .bytes = null }, .check = rules.of("length(body)<10", .{}) },
         .{ .name = "first_turn", .type = .int },
     },
     .primary_key = &.{"label"},
@@ -2804,6 +2843,73 @@ test "a leading index's MySQL table computes its first column" {
     try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX action_operation_indeterminate ON action_operation(action_operation_indeterminate_lead,parent_operation_id,call_ordinal);") != null);
     try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX action_operation_indeterminate ON action_operation(session_ref,parent_operation_id,call_ordinal) WHERE resolution_code='indeterminate';") != null);
     try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX session_stop_unpositioned ON session_stop(session_ref) WHERE position IS NULL;") != null);
+}
+
+const mysql_plain_slot: Table = .{
+    .name = "slot",
+    .columns = &.{
+        .{ .name = "p", .type = .int },
+        .{ .name = "q", .type = .int },
+    },
+    .primary_key = &.{ "p", "q" },
+};
+const mysql_plain_loan: Table = .{
+    .name = "loan",
+    .columns = &.{
+        .{ .name = "owner", .type = .int },
+        .{ .name = "made", .type = .int },
+        .{ .name = "x", .type = .int },
+        .{ .name = "y", .type = .int },
+        .{ .name = "z", .type = .int },
+    },
+    .primary_key = &.{ "owner", "made" },
+    .foreign_keys = &.{
+        references("owner", "slot", &.{"p"}),
+        references("z", "slot", &.{"q"}),
+        references("x", "slot", &.{"p"}),
+        .{ .columns = &.{ "x", "y" }, .references = "slot", .referenced = &.{ "p", "q" } },
+    },
+};
+const mysql_plain_hold: Table = .{
+    .name = "hold",
+    .columns = &.{
+        .{ .name = "id", .type = .int },
+        .{ .name = "owner", .type = .int },
+        .{ .name = "made", .type = .int },
+        .{ .name = "note", .type = .{ .text = .{ .max = 8 } }, .nullable = true },
+    },
+    .primary_key = &.{"id"},
+    .foreign_keys = &.{references("owner", "slot", &.{"p"})},
+};
+
+test "a plain MySQL table keys each foreign key no existing key leads, once" {
+    const rendered = comptime mysqlObjects(
+        &[_]Table{ mysql_plain_slot, mysql_plain_loan, mysql_plain_hold },
+        &.{.{ .name = "by_owner", .table = "hold", .columns = &.{ "owner", "made" } }},
+        .plain,
+    ).objects;
+    try std.testing.expectEqual(4, rendered.len);
+    // slot: no foreign key, so no KEY line.
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE slot(\n p BIGINT NOT NULL,\n q BIGINT NOT NULL,\n PRIMARY KEY(p,q)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        rendered[0].sql,
+    );
+    // loan: owner is a leading prefix of the primary key (no KEY); z is uncovered (KEY(z)); x is a prefix of (x,y),
+    // so only KEY(x,y) remains.
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE loan(\n owner BIGINT NOT NULL,\n made BIGINT NOT NULL,\n x BIGINT NOT NULL,\n y BIGINT NOT NULL,\n z BIGINT NOT NULL,\n" ++
+            " PRIMARY KEY(owner,made),\n KEY(z),\n KEY(x,y)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        rendered[1].sql,
+    );
+    // hold: owner leads the explicit index by_owner (no KEY); the index renders as its own CREATE INDEX object.
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE hold(\n id BIGINT NOT NULL,\n owner BIGINT NOT NULL,\n made BIGINT NOT NULL,\n note TEXT,\n PRIMARY KEY(id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        rendered[2].sql,
+    );
+    try std.testing.expectEqualStrings("CREATE INDEX by_owner ON hold(owner,made)", rendered[3].sql);
+    const plain = comptime ddlIn(.mysql, .plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "FOREIGN KEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, " CHECK(") == null);
 }
 
 test "a catalog line names each table, column, index, foreign key and CHECK count MySQL keeps" {
@@ -3715,10 +3821,11 @@ comptime {
                 rsql.collectSchema(prefix ++ "_ddl", ddlIn(dialect, form));
             }
         }
-        const texts = mysqlMigrationTexts();
-        for (texts, 0..) |text, index| {
-            rsql.collectSchema(std.fmt.comptimePrint("mysql_migrations_{d}", .{index}), text);
-        }
+        const migration = mysqlMigrations();
+        var starts: [migration.starts.len][]const u8 = undefined;
+        for (migration.starts, &starts) |offset, *start| start.* = std.fmt.comptimePrint("{d}", .{offset});
+        rsql.collectSchema("mysql_migration", migration.script);
+        rsql.collectSchema("mysql_migration_starts", joined(&starts, ","));
         rsql.collectSchema("digest", std.fmt.comptimePrint("{d}", .{digest()}));
     }
 }

@@ -3,8 +3,8 @@ const http1 = @import("../http1/request.zig");
 const Request = @import("Request.zig");
 const post = @import("post.zig");
 const reply = @import("reply.zig");
-const shape = @import("shape.zig");
-const document = @import("document.zig");
+const shape = @import("../tool_schema.zig");
+const document = @import("../codecs/json_document.zig");
 const stderr = @import("../stderr.zig");
 
 const Listing = @This();

@@ -141,7 +141,6 @@ pub fn eval(expr: *const Expr, scope: Scope) Error!Value {
         },
         .call => |c| return callValue(c, scope),
         .exists => |query| return Value.flag(try matches(query, scope, true) > 0),
-        .not_exists => |query| return Value.flag(try matches(query, scope, true) == 0),
         .count => |query| return .{ .int = @intCast(try matches(query, scope, false)) },
     }
 }
@@ -220,7 +219,7 @@ fn joined(query: *const Select, scope: Scope, at: usize, first_only: bool) Error
         found += try joined(query, next, at + 1, first_only);
         if (first_only and found > 0) return found;
     }
-    if (!any_match) {
+    if (!any_match and join.kind == .left) {
         const next = try scope.with(.{ .alias = join.alias, .columns = table.columns, .row = null });
         found += try joined(query, next, at + 1, first_only);
     }
@@ -232,8 +231,6 @@ fn find(world: World, name: []const u8) Error!Table {
     return error.UnknownTable;
 }
 
-const col = rule.col;
-const int = rule.literal;
 const n: Value = .null;
 
 fn i(value: i64) Value {
@@ -246,20 +243,20 @@ fn checks(comptime expr: Expr, columns: []const []const u8, row: []const Value) 
 
 test "SH-180 a comparison with NULL is unknown, and unknown joins AND and OR as SQL says" {
     const cols = [_][]const u8{ "a", "b" };
-    const a_is_1 = comptime rule.compare(.eq, col("t", "a"), int(1));
-    const b_is_2 = comptime rule.compare(.eq, col("t", "b"), int(2));
-    const both = comptime rule.all(&.{ a_is_1, b_is_2 });
-    const either = comptime rule.any(&.{ a_is_1, b_is_2 });
+    const a_is_1 = comptime rule.of("t.a=1", .{});
+    const b_is_2 = comptime rule.of("t.b=2", .{});
+    const both = comptime rule.of("{a_is_1} AND {b_is_2}", .{ .a_is_1 = a_is_1, .b_is_2 = b_is_2 });
+    const either = comptime rule.of("{a_is_1} OR {b_is_2}", .{ .a_is_1 = a_is_1, .b_is_2 = b_is_2 });
     try std.testing.expectEqual(n, try checks(both, &cols, &.{ i(1), n }));
     try std.testing.expectEqual(i(1), try checks(either, &cols, &.{ i(1), n }));
     try std.testing.expectEqual(i(0), try checks(both, &cols, &.{ i(0), n }));
     try std.testing.expectEqual(n, try checks(either, &cols, &.{ i(0), n }));
-    try std.testing.expectEqual(n, try checks(comptime rule.not(a_is_1), &cols, &.{ n, n }));
+    try std.testing.expectEqual(n, try checks(comptime rule.Expr{ .not = &a_is_1 }, &cols, &.{ n, n }));
 }
 
 test "a boolean equality of two null tests is the both-or-neither rule" {
     const cols = [_][]const u8{ "outcome_code", "outcome_at" };
-    const both_or_neither = comptime rule.compare(.eq, rule.isNull(col("t", "outcome_code")), rule.isNull(col("t", "outcome_at")));
+    const both_or_neither = comptime rule.of("(t.outcome_code IS NULL)=(t.outcome_at IS NULL)", .{});
     try std.testing.expect((try checks(both_or_neither, &cols, &.{ n, n })).isTrue());
     try std.testing.expect((try checks(both_or_neither, &cols, &.{ .{ .text = "x" }, i(5) })).isTrue());
     try std.testing.expect(!(try checks(both_or_neither, &cols, &.{ .{ .text = "x" }, n })).isTrue());
@@ -267,7 +264,7 @@ test "a boolean equality of two null tests is the both-or-neither rule" {
 
 test "a set matches a text exactly and is unknown for NULL" {
     const cols = [_][]const u8{"code"};
-    const in_set = comptime rule.oneOf(col("t", "code"), &.{ "a", "b", "c" });
+    const in_set = comptime rule.of("t.code IN {set}", .{ .set = &[_][]const u8{ "a", "b", "c" } });
     try std.testing.expectEqual(i(1), try checks(in_set, &cols, &.{.{ .text = "b" }}));
     try std.testing.expectEqual(i(0), try checks(in_set, &cols, &.{.{ .text = "z" }}));
     try std.testing.expectEqual(n, try checks(in_set, &cols, &.{n}));
@@ -280,47 +277,47 @@ test "SH-180 exists, not exists and count read correlated rows, and a LEFT JOIN 
         .{ .name = "parent", .columns = &parent_cols, .rows = &.{ &.{i(1)}, &.{i(2)} } },
         .{ .name = "child", .columns = &child_cols, .rows = &.{ &.{ i(1), i(1) }, &.{ i(1), n }, &.{ i(2), i(1) } } },
     } };
-    const children = comptime rule.Select{ .table = "child", .alias = "c", .where = rule.compare(.eq, col("c", "parent"), col("p", "id")) };
+    const children = comptime rule.Select{ .table = "child", .alias = "c", .where = rule.of("c.parent=p.id", .{}) };
     const open_child = comptime rule.Select{
         .table = "parent",
         .alias = "q",
-        .joins = &.{.{ .table = "child", .alias = "c", .on = rule.compare(.eq, col("c", "parent"), col("q", "id")) }},
-        .where = rule.all(&.{ rule.compare(.eq, col("q", "id"), col("p", "id")), rule.isNull(col("c", "done")) }),
+        .joins = &.{.{ .table = "child", .alias = "c", .on = rule.of("c.parent=q.id", .{}) }},
+        .where = rule.of("q.id=p.id AND c.done IS NULL", .{}),
     };
     const first = Scope.ofRow(world, "p", &parent_cols, &.{i(1)});
     const second = Scope.ofRow(world, "p", &parent_cols, &.{i(2)});
-    try std.testing.expectEqual(i(2), try eval(&comptime rule.count(children), first));
-    try std.testing.expectEqual(i(1), try eval(&comptime rule.count(children), second));
-    try std.testing.expectEqual(i(1), try eval(&comptime rule.exists(open_child), first));
-    try std.testing.expectEqual(i(0), try eval(&comptime rule.exists(open_child), second));
-    try std.testing.expectEqual(i(1), try eval(&comptime rule.notExists(open_child), second));
+    try std.testing.expectEqual(i(2), try eval(&comptime rule.Expr{ .count = &children }, first));
+    try std.testing.expectEqual(i(1), try eval(&comptime rule.Expr{ .count = &children }, second));
+    try std.testing.expectEqual(i(1), try eval(&comptime rule.Expr{ .exists = &open_child }, first));
+    try std.testing.expectEqual(i(0), try eval(&comptime rule.Expr{ .exists = &open_child }, second));
+    try std.testing.expectEqual(i(1), try eval(&comptime rule.Expr{ .not = &rule.Expr{ .exists = &open_child } }, second));
 }
 
 test "an unknown column or table is an error, never a quiet false" {
     const cols = [_][]const u8{"a"};
-    try std.testing.expectError(error.UnknownColumn, checks(comptime rule.compare(.eq, col("t", "zz"), int(1)), &cols, &.{i(1)}));
-    const missing = comptime rule.Select{ .table = "nope", .alias = "x", .where = int(1) };
-    try std.testing.expectError(error.UnknownTable, checks(comptime rule.exists(missing), &cols, &.{i(1)}));
+    try std.testing.expectError(error.UnknownColumn, checks(comptime rule.of("t.zz=1", .{}), &cols, &.{i(1)}));
+    const missing = comptime rule.Select{ .table = "nope", .alias = "x", .where = rule.of("1", .{}) };
+    try std.testing.expectError(error.UnknownTable, checks(comptime rule.Expr{ .exists = &missing }, &cols, &.{i(1)}));
 }
 
 test "SH-180 between, in-list, length and the rsql macros follow SQL's answers for NULL" {
     const cols = [_][]const u8{ "n", "s" };
-    const in_range = comptime rule.between(rule.field("n"), int(1), int(3));
-    const listed = comptime rule.inList(rule.field("n"), &.{ int(1), int(2), rule.null_value });
+    const in_range = comptime rule.of("n BETWEEN 1 AND 3", .{});
+    const listed = comptime rule.of("n IN (1,2,NULL)", .{});
     try std.testing.expectEqual(i(1), try evalRow(in_range, &cols, &.{ i(3), n }));
     try std.testing.expectEqual(i(0), try evalRow(in_range, &cols, &.{ i(4), n }));
     try std.testing.expectEqual(n, try evalRow(in_range, &cols, &.{ n, n }));
     try std.testing.expectEqual(i(1), try evalRow(listed, &cols, &.{ i(2), n }));
     try std.testing.expectEqual(n, try evalRow(listed, &cols, &.{ i(5), n }));
-    const same = comptime rule.call(.same, &.{ rule.field("n"), rule.null_value });
-    const distinct = comptime rule.call(.distinct, &.{ rule.field("s"), rule.literal("x") });
+    const same = comptime rule.of("@same(n,NULL)", .{});
+    const distinct = comptime rule.of("@distinct(s,'x')", .{});
     try std.testing.expectEqual(i(1), try evalRow(same, &cols, &.{ n, n }));
     try std.testing.expectEqual(i(0), try evalRow(same, &cols, &.{ i(1), n }));
     try std.testing.expectEqual(i(1), try evalRow(distinct, &cols, &.{ n, n }));
     try std.testing.expectEqual(i(0), try evalRow(distinct, &cols, &.{ n, .{ .text = "x" } }));
-    const octets = comptime rule.compare(.eq, rule.call(.octets, &.{rule.field("s")}), int(2));
+    const octets = comptime rule.of("@octets(s)=2", .{});
     try std.testing.expectEqual(i(1), try evalRow(octets, &cols, &.{ n, .{ .text = "\xc3\xa9" } }));
-    const shape = comptime rule.all(&.{ rule.call(.initial, &.{ rule.field("s"), rule.literal("a-z") }), rule.call(.charset, &.{ rule.field("s"), rule.literal("a-z0-9") }) });
+    const shape = comptime rule.of("@initial(s,'a-z') AND @charset(s,'a-z0-9')", .{});
     try std.testing.expectEqual(i(1), try evalRow(shape, &cols, &.{ n, .{ .text = "ab1" } }));
     try std.testing.expectEqual(i(0), try evalRow(shape, &cols, &.{ n, .{ .text = "1ab" } }));
 }
@@ -331,9 +328,9 @@ fn evalRow(comptime expr: Expr, columns: []const []const u8, row: []const Value)
 
 test "SH-180 an integer against a text is refused, never answered one engine's way" {
     const cols = [_][]const u8{ "a", "s" };
-    try std.testing.expectError(error.TypeMismatch, checks(comptime rule.compare(.eq, col("t", "a"), rule.literal("x")), &cols, &.{ i(1), n }));
-    try std.testing.expectError(error.TypeMismatch, checks(comptime rule.oneOf(col("t", "a"), &.{"x"}), &cols, &.{ i(1), n }));
-    try std.testing.expectEqual(n, try checks(comptime rule.compare(.eq, col("t", "a"), rule.literal("x")), &cols, &.{ n, n }));
+    try std.testing.expectError(error.TypeMismatch, checks(comptime rule.of("t.a='x'", .{}), &cols, &.{ i(1), n }));
+    try std.testing.expectError(error.TypeMismatch, checks(comptime rule.of("t.a IN {set}", .{ .set = &[_][]const u8{"x"} }), &cols, &.{ i(1), n }));
+    try std.testing.expectEqual(n, try checks(comptime rule.of("t.a='x'", .{}), &cols, &.{ n, n }));
 }
 
 test "SH-180 an inner alias shadows an outer one, a later join reads an earlier miss, and a count sees every joined row" {
@@ -343,48 +340,48 @@ test "SH-180 an inner alias shadows an outer one, a later join reads an earlier 
         .{ .name = "owner", .columns = &owner_cols, .rows = &.{ &.{i(1)}, &.{i(2)} } },
         .{ .name = "part", .columns = &part_cols, .rows = &.{ &.{ i(1), i(7) }, &.{ i(1), i(7) }, &.{ i(1), i(8) } } },
     } };
-    const inner = comptime rule.Select{ .table = "owner", .alias = "o", .where = rule.compare(.eq, col("o", "id"), int(2)) };
+    const inner = comptime rule.Select{ .table = "owner", .alias = "o", .where = rule.of("o.id=2", .{}) };
     const outer_row = Scope.ofRow(world, "o", &owner_cols, &.{i(1)});
-    try std.testing.expectEqual(i(1), try eval(&comptime rule.exists(inner), outer_row));
+    try std.testing.expectEqual(i(1), try eval(&comptime rule.Expr{ .exists = &inner }, outer_row));
     const chain = comptime rule.Select{
         .table = "owner",
         .alias = "w",
         .joins = &.{
-            .{ .table = "part", .alias = "p", .on = rule.compare(.eq, col("p", "owner"), col("w", "id")) },
-            .{ .table = "part", .alias = "q", .on = rule.compare(.eq, col("q", "owner"), col("p", "owner")) },
+            .{ .table = "part", .alias = "p", .on = rule.of("p.owner=w.id", .{}) },
+            .{ .table = "part", .alias = "q", .on = rule.of("q.owner=p.owner", .{}) },
         },
-        .where = rule.all(&.{ rule.compare(.eq, col("w", "id"), int(2)), rule.isNull(col("p", "kind")), rule.isNull(col("q", "kind")) }),
+        .where = rule.of("w.id=2 AND p.kind IS NULL AND q.kind IS NULL", .{}),
     };
-    try std.testing.expectEqual(i(1), try eval(&comptime rule.count(chain), outer_row));
+    try std.testing.expectEqual(i(1), try eval(&comptime rule.Expr{ .count = &chain }, outer_row));
     const fan = comptime rule.Select{
         .table = "owner",
         .alias = "w",
         .joins = &.{
-            .{ .table = "part", .alias = "p", .on = rule.compare(.eq, col("p", "owner"), col("w", "id")) },
-            .{ .table = "part", .alias = "q", .on = rule.compare(.eq, col("q", "owner"), col("p", "owner")) },
+            .{ .table = "part", .alias = "p", .on = rule.of("p.owner=w.id", .{}) },
+            .{ .table = "part", .alias = "q", .on = rule.of("q.owner=p.owner", .{}) },
         },
-        .where = rule.compare(.eq, col("w", "id"), int(1)),
+        .where = rule.of("w.id=1", .{}),
     };
-    try std.testing.expectEqual(i(9), try eval(&comptime rule.count(fan), outer_row));
+    try std.testing.expectEqual(i(9), try eval(&comptime rule.Expr{ .count = &fan }, outer_row));
 }
 
 test "SH-180 NOT, a set and coalesce answer unknown for NULL and nothing else" {
     const cols = [_][]const u8{ "a", "s" };
-    const negated = comptime rule.not(rule.compare(.eq, col("t", "a"), int(1)));
-    const first = comptime rule.coalesce(&.{ col("t", "a"), rule.literal(9) });
+    const negated = comptime rule.of("NOT (t.a=1)", .{});
+    const first = comptime rule.of("coalesce(t.a,9)", .{});
     try std.testing.expectEqual(n, try checks(negated, &cols, &.{ n, n }));
     try std.testing.expectEqual(i(1), try checks(negated, &cols, &.{ i(2), n }));
     try std.testing.expectEqual(i(0), try checks(negated, &cols, &.{ i(1), n }));
     try std.testing.expectEqual(i(9), try checks(first, &cols, &.{ n, n }));
     try std.testing.expectEqual(i(4), try checks(first, &cols, &.{ i(4), n }));
-    try std.testing.expectEqual(n, try checks(comptime rule.oneOf(col("t", "s"), &.{ "x", "y", "z" }), &cols, &.{ n, n }));
+    try std.testing.expectEqual(n, try checks(comptime rule.of("t.s IN {set}", .{ .set = &[_][]const u8{ "x", "y", "z" } }), &cols, &.{ n, n }));
 }
 
 test "SH-180 a bound parameter answers its value, and one the statement did not bind is an error" {
     var cols = [_][]const u8{"n"};
     var row = [_]Value{i(2)};
     var scope = Scope.ofRow(.{}, "", &cols, &row);
-    const within = comptime rule.compare(.le, rule.field("n"), rule.param(1));
+    const within = comptime rule.of("n<=?1", .{});
     var params = [_]Value{i(2)};
     scope.params = &params;
     try std.testing.expectEqual(i(1), try eval(&within, scope));
@@ -392,4 +389,48 @@ test "SH-180 a bound parameter answers its value, and one the statement did not 
     try std.testing.expectEqual(Value.null, try eval(&within, scope));
     scope.params = &.{};
     try std.testing.expectError(error.UnboundParameter, eval(&within, scope));
+}
+
+test "SH-181 an inner JOIN with no matching row answers false and 0, a LEFT JOIN keeps the base row NULL-extended, and a match answers the same" {
+    const parent_cols = [_][]const u8{"id"};
+    const child_cols = [_][]const u8{"parent"};
+    const unmatched: World = .{ .tables = &.{
+        .{ .name = "parent", .columns = &parent_cols, .rows = &.{&.{i(1)}} },
+        .{ .name = "child", .columns = &child_cols, .rows = &.{} },
+    } };
+    const matched: World = .{ .tables = &.{
+        .{ .name = "parent", .columns = &parent_cols, .rows = &.{&.{i(1)}} },
+        .{ .name = "child", .columns = &child_cols, .rows = &.{&.{i(1)}} },
+    } };
+    const inner_exists = comptime rule.of("EXISTS(SELECT 1 FROM parent p JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    const left_exists = comptime rule.of("EXISTS(SELECT 1 FROM parent p LEFT JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    const inner_count = comptime rule.of("(SELECT count(*) FROM parent p JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    const left_count = comptime rule.of("(SELECT count(*) FROM parent p LEFT JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    try std.testing.expectEqual(i(0), try eval(&inner_exists, .{ .world = unmatched }));
+    try std.testing.expectEqual(i(0), try eval(&inner_count, .{ .world = unmatched }));
+    try std.testing.expectEqual(i(1), try eval(&left_exists, .{ .world = unmatched }));
+    try std.testing.expectEqual(i(1), try eval(&left_count, .{ .world = unmatched }));
+    try std.testing.expectEqual(i(1), try eval(&inner_exists, .{ .world = matched }));
+    try std.testing.expectEqual(i(1), try eval(&inner_count, .{ .world = matched }));
+    try std.testing.expectEqual(i(1), try eval(&left_exists, .{ .world = matched }));
+    try std.testing.expectEqual(i(1), try eval(&left_count, .{ .world = matched }));
+}
+
+test "SH-181 an index hint is read by no rule: a hinted select answers as the unhinted one" {
+    const parent_cols = [_][]const u8{"id"};
+    const child_cols = [_][]const u8{"parent"};
+    const unmatched: World = .{ .tables = &.{
+        .{ .name = "parent", .columns = &parent_cols, .rows = &.{&.{i(1)}} },
+        .{ .name = "child", .columns = &child_cols, .rows = &.{} },
+    } };
+    const matched: World = .{ .tables = &.{
+        .{ .name = "parent", .columns = &parent_cols, .rows = &.{&.{i(1)}} },
+        .{ .name = "child", .columns = &child_cols, .rows = &.{&.{i(1)}} },
+    } };
+    const hinted = comptime rule.of("(SELECT count(*) FROM parent p @index(parent_by_id) JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    const plain = comptime rule.of("(SELECT count(*) FROM parent p JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    try std.testing.expectEqual(i(0), try eval(&hinted, .{ .world = unmatched }));
+    try std.testing.expectEqual(try eval(&plain, .{ .world = unmatched }), try eval(&hinted, .{ .world = unmatched }));
+    try std.testing.expectEqual(i(1), try eval(&hinted, .{ .world = matched }));
+    try std.testing.expectEqual(try eval(&plain, .{ .world = matched }), try eval(&hinted, .{ .world = matched }));
 }

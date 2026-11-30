@@ -43,7 +43,7 @@ LINK_TABLE = "build/link_table.json"
 DEPENDENCY_MANIFEST = "build.zig.zon"
 
 MODULES = {
-    "url": "src/url.zig", "os": "src/os/os.zig",
+    "url": "src/url.zig", "mysql_limits": "src/mysql_limits.zig", "os": "src/os/os.zig",
     "test_poll": "src/testing/poll.zig", "h2": "src/h2/h2.zig", "tls_client": "src/tls_client/tls_client.zig", "rui_client": CALLER, "client": CALLER,
     "mysql_connection": "src/store/wire/mysql_connection.zig", "preferences": "src/preferences.zig",
     "codex_credentials": "src/codex_credentials.zig", "AnswerRenderer": "src/AnswerRenderer.zig",
@@ -687,6 +687,10 @@ def execution_batches(targets, check_part="all", *, parallel_clock_witnesses=Fal
     if check_part == "both":
         return [*execution_batches(targets, "execution", parallel_clock_witnesses=parallel_clock_witnesses),
                 ["check-full", "-Dcheck-part=callers"]]
+    if check_part in {"units", "processes"}:
+        if targets != ["check-full"]:
+            raise ValueError("An isolated execution part requires only check-full")
+        return [["check-full", "-Dcheck-part=execution", f"-Dfull-execution={check_part}"]]
     if check_part == "execution":
         return [["check-full", "-Dcheck-part=execution"],
                 *execution_batches([target for target in targets if target != "check-full"],

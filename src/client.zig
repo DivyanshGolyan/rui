@@ -4,6 +4,7 @@ const socket_os = @import("os").socket;
 const platform = @import("platform.zig");
 const host_endpoint = @import("host_endpoint.zig");
 const protocol = @import("protocol.zig");
+const line_wire = @import("line_wire.zig");
 const Bounded = @import("bounded.zig").Bounded;
 const content_value = @import("content_value.zig");
 pub const activity_reply = @import("activity_reply.zig");
@@ -1284,7 +1285,7 @@ fn readHostControlAt(io: std.Io, paths: *const platform.Paths, deadline: ?i128, 
     const pid = try @import("host_identity.zig").peer(fd);
     try uploadHostInfoRequest(requests, fd, paths.store_identity.slice(), until);
     var reply_buffer: ReplyBuffer = .{};
-    const envelope = try readResponseEnvelopeUntil(requests, fd, .{}, until);
+    const envelope = try readResponseEnvelopeUntil(requests, fd, .{}, until, parseResponseEnvelope);
     if (!envelope.wire_matches and mode == .strict) return error.WrongWireVersion;
     const head = envelope.head;
     if (head.kind != .command_json) return error.InvalidResponse;
@@ -3492,7 +3493,7 @@ fn readResponseHeadWithInactivity(fd: std.posix.fd_t, inactivity_ms: i32) !Respo
 }
 
 fn readResponseHeadUntil(requests: Requests, fd: std.posix.fd_t, timing: ResponseTiming, until: ?i128) !ResponseHead {
-    const envelope = try readResponseEnvelopeUntil(requests, fd, timing, until);
+    const envelope = try readResponseEnvelopeUntil(requests, fd, timing, until, parseResponseEnvelope);
     if (!envelope.wire_matches) return error.WrongWireVersion;
     return envelope.head;
 }
@@ -3503,7 +3504,16 @@ const ResponseEnvelope = struct {
     wire: protocol.Bounded(8) = .{},
 };
 
-fn readResponseEnvelopeUntil(requests: Requests, fd: std.posix.fd_t, timing: ResponseTiming, until: ?i128) !ResponseEnvelope {
+/// Reads the response head byte by byte, so no byte after its blank line is consumed, then
+/// hands the head to `parse`. The caller picks the parser: the strict envelope for JSON replies,
+/// the lenient fields for the Host's 101 head.
+fn readResponseEnvelopeUntil(
+    requests: Requests,
+    fd: std.posix.fd_t,
+    timing: ResponseTiming,
+    until: ?i128,
+    comptime parse: anytype,
+) !@typeInfo(@typeInfo(@TypeOf(parse)).@"fn".return_type.?).error_union.payload {
     var header_buffer: [protocol.max_header_bytes]u8 = undefined;
     const first_deadline = timing.deadline(std.Io.Clock.Timestamp.now(requests.io, .awake).raw.nanoseconds, until, false);
     const first_count = try readRequest(requests, fd, header_buffer[0..1], first_deadline);
@@ -3516,7 +3526,7 @@ fn readResponseEnvelopeUntil(requests: Requests, fd: std.posix.fd_t, timing: Res
         if (count == 0) return requests.transportFailure(error.TruncatedResponse);
         used += count;
     } else return error.ResponseHeaderTooLarge;
-    return parseResponseEnvelope(header_buffer[0..used]);
+    return parse(header_buffer[0..used]);
 }
 
 fn parseResponseHead(bytes: []const u8) !ResponseHead {
@@ -3525,7 +3535,19 @@ fn parseResponseHead(bytes: []const u8) !ResponseHead {
     return envelope.head;
 }
 
-fn parseResponseEnvelope(bytes: []const u8) !ResponseEnvelope {
+/// Every field a response head can carry, presence unchecked: the Host's 101 head carries only `Upgrade`.
+const ResponseFields = struct {
+    status: u16,
+    length: ?u64,
+    wire_ok: ?bool,
+    wire: protocol.Bounded(8),
+    kind: ?ResponseKind,
+    total: ?u64,
+    next: ?u64,
+    upgrade: ?protocol.Bounded(16),
+};
+
+fn parseResponseFields(bytes: []const u8) !ResponseFields {
     if (!std.mem.endsWith(u8, bytes, "\r\n\r\n")) return error.InvalidResponse;
     var lines = std.mem.splitSequence(u8, bytes[0 .. bytes.len - 4], "\r\n");
     const status_line = lines.next() orelse return error.InvalidResponse;
@@ -3541,6 +3563,7 @@ fn parseResponseEnvelope(bytes: []const u8) !ResponseEnvelope {
     var kind: ?ResponseKind = null;
     var total: ?u64 = null;
     var next: ?u64 = null;
+    var upgrade: ?protocol.Bounded(16) = null;
     while (lines.next()) |line| {
         if (line.len == 0) return error.InvalidResponse;
         const colon = std.mem.indexOfScalar(u8, line, ':') orelse return error.InvalidResponse;
@@ -3569,6 +3592,10 @@ fn parseResponseEnvelope(bytes: []const u8) !ResponseEnvelope {
         } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Next-Offset")) {
             if (next != null) return error.InvalidResponse;
             next = try std.fmt.parseInt(u64, value, 10);
+        } else if (std.ascii.eqlIgnoreCase(name, "Upgrade")) {
+            if (upgrade != null) return error.InvalidResponse;
+            upgrade = .{};
+            upgrade.?.set(value) catch {};
         } else if (std.ascii.eqlIgnoreCase(name, "Content-Type")) {
             if (kind != null) return error.InvalidResponse;
             kind = if (std.ascii.eqlIgnoreCase(value, "application/json"))
@@ -3585,14 +3612,33 @@ fn parseResponseEnvelope(bytes: []const u8) !ResponseEnvelope {
             return error.InvalidResponse;
         }
     }
-    const head: ResponseHead = .{
+    return .{
         .status = status,
-        .content_length = length orelse return error.InvalidResponse,
-        .kind = kind orelse return error.InvalidResponse,
+        .length = length,
+        .wire_ok = wire_ok,
+        .wire = wire,
+        .kind = kind,
         .total = total,
         .next = next,
+        .upgrade = upgrade,
     };
-    return .{ .head = head, .wire_matches = wire_ok orelse return error.InvalidResponse, .wire = wire };
+}
+
+fn parseResponseEnvelope(bytes: []const u8) !ResponseEnvelope {
+    return envelopeOf(try parseResponseFields(bytes));
+}
+
+/// The strict envelope every JSON reply and refusal carries; an `Upgrade` header is never part of one.
+fn envelopeOf(fields: ResponseFields) !ResponseEnvelope {
+    if (fields.upgrade != null) return error.InvalidResponse;
+    const head: ResponseHead = .{
+        .status = fields.status,
+        .content_length = fields.length orelse return error.InvalidResponse,
+        .kind = fields.kind orelse return error.InvalidResponse,
+        .total = fields.total,
+        .next = fields.next,
+    };
+    return .{ .head = head, .wire_matches = fields.wire_ok orelse return error.InvalidResponse, .wire = fields.wire };
 }
 
 fn readCommandResponse(fd: std.posix.fd_t, reply_buffer: *ReplyBuffer) !protocol_reply.CommandReply {
@@ -3604,6 +3650,60 @@ fn readCommandResponseRequest(requests: Requests, fd: std.posix.fd_t, reply_buff
     const head = try readResponseHeadUntil(requests, fd, timing, until);
     if (head.kind != .command_json) return error.InvalidResponse;
     return readCommandBodyUntil(requests, fd, head, reply_buffer, timing, until);
+}
+
+pub const LineUpgrade = union(enum) {
+    switched,
+    refused: protocol_reply.ReadFailure,
+};
+
+fn lineRequests() Requests {
+    return .{ .io = std.Io.Threaded.global_single_threaded.io() };
+}
+
+pub fn connectLine(socket: []const u8) !std.posix.fd_t {
+    const address = try std.Io.net.UnixAddress.init(socket);
+    return connectRequest(lineRequests(), address, null);
+}
+
+pub fn sendLineUpgrade(fd: std.posix.fd_t, instance: ?*const protocol.InstanceId) !void {
+    var header_buffer: [512]u8 = undefined;
+    var used = (try std.fmt.bufPrint(&header_buffer, "GET /v1/line HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{})).len;
+    if (instance) |id| {
+        used += (try std.fmt.bufPrint(header_buffer[used..], "X-Rui-Host-Instance: {s}\r\n", .{std.fmt.bytesToHex(id.*, .lower)})).len;
+    }
+    used += (try std.fmt.bufPrint(header_buffer[used..], "\r\n", .{})).len;
+    try writeAll(fd, header_buffer[0..used]);
+}
+
+/// A 101 head carries no envelope; any other answer must be a refusal in the strict envelope.
+pub fn readLineUpgrade(fd: std.posix.fd_t) !LineUpgrade {
+    const requests = lineRequests();
+    const fields = try readResponseEnvelopeUntil(requests, fd, .{}, null, parseResponseFields);
+    if (fields.status == 101) {
+        const upgrade = fields.upgrade orelse return error.InvalidResponse;
+        if (!upgrade.eql(line_wire.upgrade_token)) return error.InvalidResponse;
+        return .switched;
+    }
+    if (fields.status < 400) return error.InvalidResponse;
+    const envelope = try envelopeOf(fields);
+    if (!envelope.wire_matches) return error.WrongWireVersion;
+    if (envelope.head.kind != .command_json) return error.InvalidResponse;
+    var reply_buffer: ReplyBuffer = .{};
+    const reply = try readCommandBodyUntil(requests, fd, envelope.head, &reply_buffer, .{}, null);
+    return .{ .refused = try protocol_reply.decodeReadFailure(reply, false) };
+}
+
+pub fn closeLine(fd: std.posix.fd_t) void {
+    closeSocket(lineRequests().io, fd);
+}
+
+pub fn writeLine(fd: std.posix.fd_t, bytes: []const u8) !void {
+    return writeAll(fd, bytes);
+}
+
+pub fn readLine(fd: std.posix.fd_t, buffer: []u8) !usize {
+    return readRequest(lineRequests(), fd, buffer, null);
 }
 
 fn readResultResponse(

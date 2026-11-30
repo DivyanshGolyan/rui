@@ -15,7 +15,8 @@ INFRA_STEPS = frozenset({
     "Check out the previous known installed build",
     "Restore the pinned previous release's compilation",
 })
-INFRA_ACTIONS = ("actions/checkout", "actions/setup-node", "actions/upload-artifact", "./.github/actions/setup")
+INFRA_ACTIONS = ("actions/checkout", "actions/setup-node", "actions/upload-artifact", "./.github/actions/setup",
+                 "./.github/actions/linux-live-engines")
 NETWORK = re.compile(
     r"returned error: 5\d\d|HTTP 5\d\d|\b5\d\d (?:Internal Server Error|Bad Gateway|Service Unavailable|"
     r"Gateway Time-?out)|error: connection-failed|Could not resolve host|Temporary failure in name resolution|"

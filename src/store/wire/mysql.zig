@@ -3,9 +3,11 @@ const std = @import("std");
 pub const receive_buffer_min = 16 * 1024;
 pub const send_buffer_min = 2048;
 
-pub const max_user_bytes = 32 * 4;
+const mysql_limits = @import("mysql_limits");
+
+pub const max_user_bytes = mysql_limits.max_user_bytes;
 pub const max_database_bytes = 64 * 4;
-pub const max_password_bytes = 1024;
+pub const max_password_bytes = mysql_limits.max_password_bytes;
 
 pub const Transport = enum {
     tcp_tls,
