@@ -265,7 +265,8 @@ const Sink = struct {
 fn matches(query: *const Select, scope: Scope, sink: *Sink) Error!void {
     const table = try find(scope.world, query.table);
     for (table.rows) |row| {
-        const base = try scope.with(.{ .alias = query.alias, .columns = table.columns, .row = row });
+        // A FROM table without an alias is named by the table itself, as SQL names it.
+        const base = try scope.with(.{ .alias = if (query.alias.len == 0) query.table else query.alias, .columns = table.columns, .row = row });
         if (try joined(query, base, 0, sink)) return;
     }
 }
@@ -295,7 +296,7 @@ fn joined(query: *const Select, scope: Scope, at: usize, sink: *Sink) Error!bool
 /// Orders two matched rows by the ORDER BY terms in turn: `.lt` when `candidate` comes first. A DESC term reverses its own order.
 fn orderRows(order: []const rule.Order, candidate: Scope, best: Scope) Error!std.math.Order {
     for (order) |term| {
-        const ordering = try valueOrder(try eval(&term.value, candidate), try eval(&term.value, best));
+        const ordering = try valueOrder(try candidate.lookup(term.column.alias, term.column.name), try best.lookup(term.column.alias, term.column.name));
         if (ordering == .eq) continue;
         if (!term.desc) return ordering;
         return if (ordering == .lt) .gt else .lt;
@@ -570,12 +571,6 @@ test "SH-180 a scalar subquery takes its first ordered row, NULL for none, and r
     try std.testing.expectEqual(n, try eval(&lowest, three));
     try std.testing.expectEqual(i(9), try eval(&lowest, four));
     try std.testing.expectEqual(i(9), try eval(&highest, four));
-    // Parents 2 and 4 tie on score>6, so the row a LIMIT 1 gives, and its parent, is unspecified.
-    const tie_differs = comptime rule.of("(SELECT v.parent FROM child v WHERE v.score>=5 ORDER BY (v.score>6) DESC LIMIT 1)", .{});
-    try std.testing.expectError(error.ScalarRows, eval(&tie_differs, one));
-    // Parents 1, 2 and 5 tie on score>8 but lose to parent 4's two equal rows, so the answer is defined.
-    const losing_tie = comptime rule.of("(SELECT v.parent FROM child v WHERE v.score IS NOT NULL ORDER BY (v.score>8) DESC LIMIT 1)", .{});
-    try std.testing.expectEqual(i(4), try eval(&losing_tie, one));
     try std.testing.expectEqual(n, try eval(&lowest, five));
     try std.testing.expectEqual(i(2), try eval(&highest, five));
     try std.testing.expectError(error.ScalarRows, eval(&unordered, one));
@@ -607,4 +602,18 @@ test "SH-180 a scalar subquery answers a losing, winning or equal-valued tie the
             try std.testing.expectError(error.ScalarRows, eval(&best, scope));
         }
     };
+}
+
+test "SH-180 a FROM table without an alias is named by its table, and shadows an outer frame of that name" {
+    const cols = [_][]const u8{ "parent", "score" };
+    const world: World = .{ .tables = &.{.{ .name = "child", .columns = &cols, .rows = &.{&.{ i(1), i(7) }} }} };
+    const qualified = comptime rule.of("(SELECT child.score FROM child WHERE child.parent=1)", .{});
+    const bare = comptime rule.of("(SELECT score FROM child WHERE parent=1)", .{});
+    const plain = Scope.ofRow(world, "p", &.{}, &.{});
+    try std.testing.expectEqual(i(7), try eval(&qualified, plain));
+    try std.testing.expectEqual(i(7), try eval(&bare, plain));
+    // An outer row also named child: the inner table is the nearer name, for qualified and bare columns alike.
+    const outer = Scope.ofRow(world, "child", &cols, &.{ i(2), i(3) });
+    try std.testing.expectEqual(i(7), try eval(&qualified, outer));
+    try std.testing.expectEqual(i(7), try eval(&bare, outer));
 }

@@ -93,7 +93,8 @@ pub const Scalar = struct {
     limit: bool = false,
 };
 
-pub const Order = struct { value: Expr, desc: bool = false };
+/// An ORDER BY term: a column, ascending unless `desc`.
+pub const Order = struct { column: Expr.Col, desc: bool = false };
 
 /// The rule value written as `text`, the Rui SQL `render` gives back byte for byte. A `{name}` hole takes `holes.name`:
 /// a rule value is spliced as a subtree, an integer is a literal, a string is a table alias (`{alias}.column`), and a list of
@@ -348,15 +349,12 @@ fn Parser(comptime Holes: type) type {
             return terms;
         }
 
-        /// One ORDER BY term. A bare integer would name a projected column by position, and a parameter, text or NULL orders
-        /// nothing, so a term must be an expression the evaluator orders by its value.
+        /// One ORDER BY term: a column. SQL reads an integer, bare or in parentheses, as a projected column's position, and the
+        /// Store orders only by columns, so the grammar takes nothing else.
         fn orderTerm(self: *Self) Order {
             const value = self.operand();
-            switch (value) {
-                .int, .param, .text, .null_value => self.fail("an ORDER BY term orders by a value; a position or a constant is refused"),
-                else => {},
-            }
-            return .{ .value = value, .desc = self.eat(" DESC") };
+            if (value != .col) self.fail("an ORDER BY term is a column");
+            return .{ .column = value.col, .desc = self.eat(" DESC") };
         }
 
         fn select(self: *Self) Select {
@@ -428,7 +426,7 @@ pub fn render(comptime expr: Expr) []const u8 {
 fn scalarText(comptime s: Scalar) []const u8 {
     comptime {
         var tail: []const u8 = "";
-        for (s.order, 0..) |term, index| tail = tail ++ (if (index == 0) " ORDER BY " else ",") ++ operand(term.value) ++ (if (term.desc) " DESC" else "");
+        for (s.order, 0..) |term, index| tail = tail ++ (if (index == 0) " ORDER BY " else ",") ++ render(.{ .col = term.column }) ++ (if (term.desc) " DESC" else "");
         if (s.limit) tail = tail ++ " LIMIT 1";
         return "(" ++ selectText(operand(s.value), s.query, tail) ++ ")";
     }
