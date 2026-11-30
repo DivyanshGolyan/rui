@@ -18,7 +18,7 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private && inputs.suite != 'resources' }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'resources' && inputs.suite != 'footprint' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
@@ -26,14 +26,14 @@ jobs:
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
   store_projection:
-    if: ${{ !github.event.repository.private && inputs.suite == 'resources' }}
+    if: ${{ !github.event.repository.private && (inputs.suite == 'resources' || inputs.suite == 'footprint') }}
     name: Store reconciliation (${{ matrix.projection }})
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        projection: [control, candidate]
+        projection: ${{ fromJSON(inputs.suite == 'footprint' && '["candidate"]' || '["control", "candidate"]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

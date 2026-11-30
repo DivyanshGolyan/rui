@@ -54,6 +54,7 @@ const ancestors = rsql.Read(.{
 // checked write metadata for the same decision.
 pub fn mayChangeInputs(comptime S: type) bool {
     comptime {
+        @setEvalBranchQuota(10_000);
         if (@TypeOf(S.made_from) != rsql.WriteSpec) return false;
         const sql = S.made_from.sql;
         const prefixes = .{ "UPDATE ", "INSERT INTO ", "DELETE FROM " };
@@ -64,10 +65,10 @@ pub fn mayChangeInputs(comptime S: type) bool {
             const table = rest[0..end];
             const is_update = std.mem.eql(u8, prefix, "UPDATE ");
             if (is_update and (std.mem.eql(u8, table, "session") or std.mem.eql(u8, table, "model_operation"))) {
-                const where = std.mem.indexOf(u8, rest, " WHERE ") orelse return true;
+                const where = std.mem.findPosLinear(u8, rest, end, " WHERE ") orelse return true;
                 const assignments = rest[end..where];
                 for (.{ "session_ref", "parent_ref", "obligation_since", "operation_id", "turn_id" }) |column| {
-                    if (std.mem.indexOf(u8, assignments, column) != null) return true;
+                    if (std.mem.findPosLinear(u8, assignments, 0, column) != null) return true;
                 }
                 return false;
             }
