@@ -385,13 +385,11 @@ pub const Replies = struct {
         defer self.allocator.free(bytes);
         const count = try command.text.file.?.readPositionalAll(self.io, bytes, 0);
         if (count != bytes.len) return error.UnexpectedEndOfFile;
-        const result = self.store.publishActionValue(command.handle.slice(), command.key.slice(), bytes) catch |err| {
-            self.lifecycle.fenceDispatch("action value publication", err);
-            return refuse(fd, 500, .invocation_error, "canonical_store_failure");
-        };
-        switch (result) {
-            .accepted => |receipt| try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.action_publish_reply), renderActionValueReceipt, .{receipt}),
+        const publisher: @import("action_publication.zig").Publisher = .{ .store = self.store, .lifecycle = self.lifecycle, .handle = command.handle.slice() };
+        switch (publisher.publish(command.key.slice(), bytes)) {
+            .delivered, .held => |receipt| try replyJson(fd, 200, comptime protocol.shapeBytes(protocol.action_publish_reply), renderActionValueReceipt, .{receipt}),
             .refused => |reason| return refuse(fd, 409, .invocation_error, @tagName(reason)),
+            .fenced => return refuse(fd, 500, .invocation_error, "canonical_store_failure"),
         }
     }
 

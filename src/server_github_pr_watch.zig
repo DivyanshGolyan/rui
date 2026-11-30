@@ -5,6 +5,7 @@ const action_attempt = @import("action_attempt.zig");
 const server_host = @import("server_host.zig");
 const tool_record = @import("tool_record.zig");
 const watch = @import("github_pr_watch.zig");
+const action_publication = @import("action_publication.zig");
 const descriptor = @import("github_pr_watch_descriptor.zig");
 const transport = @import("github_transport.zig");
 const fetch = @import("github_observation_fetch.zig");
@@ -38,6 +39,8 @@ const Worker = struct {
     io: std.Io,
     allocator: std.mem.Allocator = std.heap.page_allocator,
     wake: *server_host.Lifecycle,
+    publisher: action_publication.Publisher,
+    reports: u64 = 0,
     environment: ?*const std.process.Environ.Map,
     gh: []const u8,
     url: Bounded(descriptor.max_url_bytes),
@@ -120,13 +123,36 @@ const Worker = struct {
 
     fn poll(self: *Worker, login: []const u8, secret: *const transport.Secret) error{Cancelled}!void {
         const pr = watch.parseUrl(self.url.slice()) catch return self.end(.pr_inaccessible, null, null);
+        var decision = try self.pollOnce(secret, login, pr);
         while (true) {
             if (self.cancel.load(.acquire)) return error.Cancelled;
-            switch (try self.pollOnce(secret, login, pr)) {
-                .wait_ms => |milliseconds| try self.wait(milliseconds),
+            decision = switch (decision) {
+                .wait_ms => |milliseconds| next: {
+                    try self.wait(milliseconds);
+                    break :next try self.pollOnce(secret, login, pr);
+                },
+                .report => |latest| self.watch_state.step(.{ .reported = try self.report(latest) }),
                 .end => |ending| return self.end(ending.outcome, ending.latest, ending.retry_at),
-            }
+            };
         }
+    }
+
+    /// Publishes one change as a value of this call. A refusal other than a full backlog means the call is
+    /// stopping or already settled, so the worker stops and the dispatch side settles it.
+    fn report(self: *Worker, latest: watch.Latest) error{Cancelled}!watch.Watch.Report {
+        comptime std.debug.assert(watch.max_resolution_bytes <= @import("action_value_limits.zig").max_value_bytes);
+        var text: [watch.max_resolution_bytes]u8 = undefined;
+        var key: [32]u8 = undefined;
+        self.reports += 1;
+        return switch (self.publisher.publish(
+            std.fmt.bufPrint(&key, "change-{d}", .{self.reports}) catch unreachable,
+            watch.encodeOutcome(&text, .changed, latest, null) catch unreachable,
+        )) {
+            .delivered => .delivered,
+            .held => .held,
+            .refused => |reason| if (reason == .backlog_full) .deferred else error.Cancelled,
+            .fenced => error.Cancelled,
+        };
     }
 
     fn pollOnce(self: *Worker, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey) error{Cancelled}!watch.Watch.Decision {
@@ -250,6 +276,7 @@ const Active = struct {
         self.worker = .{
             .io = results.io,
             .wake = parts.lifecycle,
+            .publisher = self.attempt.publisher(&self.input),
             .environment = setup.environment,
             .gh = setup.gh,
             .url = arguments.url,
@@ -443,10 +470,13 @@ const Github = struct {
     pull_status: u16 = 200,
     first: View = .{},
     later: View = .{},
+    final_after: u32 = std.math.maxInt(u32),
+    final: View = .{},
 
     const View = struct { head: u8 = 1, state: []const u8 = "open", merged: bool = false, passing: bool = false, draft: bool = false, requested: bool = false };
 
     fn view(self: *const Github) View {
+        if (self.pull_reads > self.final_after) return self.final;
         return if (self.pull_reads > self.switch_after) self.later else self.first;
     }
 
@@ -497,6 +527,7 @@ const Case = struct {
     discovery: enum { listed, exits, garbage } = .listed,
     gh_blocks: bool = false,
     ending: enum { natural, stop, stop_while_binding, shutdown } = .natural,
+    background: bool = false,
     github: *Github,
 };
 
@@ -507,6 +538,8 @@ const Finished = struct {
     authorizations: []const []const u8,
     requests: usize,
     action: u64,
+    /// Each published value's text, in order, and whether it was delivered to the Session.
+    values: []const struct { text: []const u8, delivered: bool },
 };
 
 fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
@@ -604,6 +637,7 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     try std.testing.expect(calls.any() and calls.contains(selected.action_id));
     try std.testing.expectEqual(@as(usize, 1), parts.custody.occupied());
 
+    if (case.background) try std.testing.expect(storage.backgroundAction(.{ .live_action = selected.action_id }, .{}) == .accepted);
     try std.testing.expectEqual(Admission.retry_later, calls.admit(parts, results, selected));
     try std.testing.expectEqual(@as(usize, 1), parts.custody.occupied());
 
@@ -641,19 +675,22 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     var authorizations: std.ArrayList([]const u8) = .empty;
     for (peer.streams.items) |stream| try authorizations.append(arena, try arena.dupe(u8, stream.authorization.items));
     const gh_calls: []const u8 = tmp.dir.readFileAlloc(io, "bin/calls.log", arena, .limited(4096)) catch "";
-    var finished: Finished = .{ .code = null, .text = "", .gh_calls = gh_calls, .authorizations = authorizations.items, .requests = peer.streams.items.len, .action = selected.action_id };
+    const value_count = try testing.queryU64(&storage, "SELECT count(*) FROM action_value WHERE action_id=?1", .{selected.action_id});
+    const values = try arena.alloc(@typeInfo(@FieldType(Finished, "values")).pointer.child, @intCast(value_count));
+    for (values, 1..) |*value, ordinal| {
+        const id = try testing.queryU64(&storage, "SELECT content_id FROM action_value WHERE action_id=?1 AND ordinal=?2", .{ selected.action_id, ordinal });
+        value.* = .{
+            .text = try readContent(arena, &storage, id),
+            .delivered = try testing.queryU64(&storage, "SELECT count(*) FROM action_value WHERE action_id=?1 AND ordinal=?2 AND admission_id IS NOT NULL", .{ selected.action_id, ordinal }) == 1,
+        };
+    }
+    var finished: Finished = .{ .code = null, .text = "", .gh_calls = gh_calls, .authorizations = authorizations.items, .requests = peer.streams.items.len, .action = selected.action_id, .values = values };
     inline for (.{ "succeeded", "failed", "cancelled" }) |code| {
         if (try testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code=?2", .{ selected.action_id, code }) == 1) finished.code = code;
     }
     if (finished.code) |_| {
         const id = try testing.queryU64(&storage, "SELECT resolution_content_id FROM action_operation WHERE action_id=?1", .{selected.action_id});
-        const reference = try store.testingContentReference(&storage, id);
-        const bytes = try arena.alloc(u8, @intCast(reference.length));
-        var reader: store.ContentReader = undefined;
-        reader.open(try storage.openContent(reference));
-        defer reader.close();
-        try std.testing.expectEqual(bytes.len, try reader.readRange(0, bytes));
-        finished.text = bytes;
+        finished.text = try readContent(arena, &storage, id);
     } else {
         try std.testing.expect(!parts.lifecycle.launchAllowed());
         try storage.close();
@@ -665,6 +702,16 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     }
     try std.testing.expect(try storage.nextAction(.github_pr_watch, .{ .free_credit = .one, .mcp_open = true }) == null);
     return finished;
+}
+
+fn readContent(arena: std.mem.Allocator, storage: *store.Store, content_id: u64) ![]const u8 {
+    const reference = try store.testingContentReference(storage, content_id);
+    const bytes = try arena.alloc(u8, @intCast(reference.length));
+    var reader: store.ContentReader = undefined;
+    reader.open(try storage.openContent(reference));
+    defer reader.close();
+    try std.testing.expectEqual(bytes.len, try reader.readRange(0, bytes));
+    return bytes;
 }
 
 fn expectJson(allocator: std.mem.Allocator, text: []const u8) !std.json.Parsed(std.json.Value) {
@@ -689,7 +736,31 @@ fn newGithub() Github {
     return .{ .arena = .init(std.testing.allocator) };
 }
 
-test "PRW-64 a watch baselines then ends with the typed snapshot of the change" {
+test "PRW-83 a background watch publishes each change as a value and keeps watching until the pull request merges" {
+    if (!os.supported) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var github = newGithub();
+    defer github.arena.deinit();
+    github.switch_after = 4;
+    github.later = .{ .head = 2 };
+    github.final_after = 8;
+    github.final = .{ .head = 2, .state = "closed", .merged = true };
+    const finished = try runWatch(arena, .{ .github = &github, .background = true });
+    try std.testing.expectEqual(@as(usize, 1), finished.values.len);
+    try std.testing.expect(finished.values[0].delivered);
+    const change = try expectJson(std.testing.allocator, finished.values[0].text);
+    defer change.deinit();
+    try std.testing.expectEqualStrings("changed", change.value.object.get("outcome").?.string);
+    try std.testing.expectEqualStrings("2222222222222222222222222222222222222222", change.value.object.get("snapshot").?.object.get("head_sha").?.string);
+    try expectChanged(change.value, &.{"head"});
+    const parsed = try expectOutcome(finished, "succeeded", "merged");
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("merged", parsed.value.object.get("snapshot").?.object.get("lifecycle").?.string);
+}
+
+test "PRW-64 a foreground watch baselines then ends with the typed snapshot of the change, which it also saves undelivered" {
     if (!os.supported) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -699,6 +770,9 @@ test "PRW-64 a watch baselines then ends with the typed snapshot of the change" 
     github.switch_after = 4;
     github.later = .{ .head = 2 };
     const finished = try runWatch(arena, .{ .github = &github });
+    try std.testing.expectEqual(@as(usize, 1), finished.values.len);
+    try std.testing.expect(!finished.values[0].delivered);
+    try std.testing.expectEqualStrings(finished.text, finished.values[0].text);
     const parsed = try expectOutcome(finished, "succeeded", "changed");
     defer parsed.deinit();
     const snapshot = parsed.value.object.get("snapshot").?.object;
@@ -935,6 +1009,7 @@ test "PRW-81 a cancelled worker holds no Resolution and a finished one always do
     var worker: Worker = .{
         .io = std.testing.io,
         .wake = undefined,
+        .publisher = undefined,
         .environment = &environment,
         .gh = "/nonexistent/gh",
         .url = try .from("https://github.com/org/repo/pull/42"),

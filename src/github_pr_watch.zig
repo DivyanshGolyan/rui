@@ -90,6 +90,14 @@ pub const Changes = packed struct {
     lifecycle: bool = false,
     checks: bool = false,
     reviews: bool = false,
+
+    pub fn any(self: Changes) bool {
+        return self.head or self.lifecycle or self.checks or self.reviews;
+    }
+
+    pub fn with(self: Changes, other: Changes) Changes {
+        return .{ .head = self.head or other.head, .lifecycle = self.lifecycle or other.lifecycle, .checks = self.checks or other.checks, .reviews = self.reviews or other.reviews };
+    }
 };
 pub const Reduction = struct {
     snapshot: Snapshot,
@@ -105,6 +113,14 @@ pub fn changesBetween(previous: ?Snapshot, current: Snapshot) Changes {
         .checks = old.checks != current.checks and old.checks != .incomplete and current.checks != .incomplete,
         .reviews = old.reviews != current.reviews and old.reviews != .incomplete and current.reviews != .incomplete,
     };
+}
+
+/// The baseline after a change was reported: the current values, keeping the old ones it could not read.
+pub fn advance(baseline: Snapshot, current: Snapshot) Snapshot {
+    var next = current;
+    if (current.checks == .incomplete) next.checks = baseline.checks;
+    if (current.reviews == .incomplete) next.reviews = baseline.reviews;
+    return next;
 }
 
 pub fn rebase(baseline: Snapshot, current: Snapshot) Snapshot {
@@ -243,6 +259,8 @@ pub const Watch = struct {
     seed: u64,
     baseline: ?Snapshot = null,
     latest: ?Latest = null,
+    /// Changes a report could not deliver yet; the next report carries them.
+    owed: Changes = .{},
     failures: u8 = 0,
     // One worker retains at most 8,000 bytes of pending Check Run IDs.
     pending_check_runs: [max_check_runs]u64 = undefined,
@@ -256,27 +274,52 @@ pub const Watch = struct {
         transient,
     };
 
+    /// What became of a reported change.
+    pub const Report = enum {
+        /// The owning Session was told; keep watching from this snapshot.
+        delivered,
+        /// Nobody was told because the call is still in the foreground; its caller hears it as the result.
+        held,
+        /// The Session's backlog is full; report it again with the next poll's changes.
+        deferred,
+    };
+
     pub const Event = union(enum) {
         expired,
+        reported: Report,
         observed: struct { observation: Observation, seen_at: i64, remaining_ms: u64 },
         failed: struct { fault: Fault, retry_at: ?i64 = null, seen_at: i64, remaining_ms: u64 },
     };
 
     pub const End = struct { outcome: Outcome, latest: ?Latest = null, retry_at: ?i64 = null };
-    pub const Decision = union(enum) { wait_ms: u64, end: End };
+    pub const Decision = union(enum) { wait_ms: u64, report: Latest, end: End };
 
     pub fn init(self: *Watch, pacing: Pacing, seed: u64) void {
         self.pacing = pacing;
         self.seed = seed;
         self.baseline = null;
         self.latest = null;
+        self.owed = .{};
         self.failures = 0;
         self.pending_check_run_count = 0;
     }
 
     pub fn step(self: *Watch, event: Event) Decision {
         switch (event) {
-            .expired => return self.ended(.no_change, null),
+            .expired => return self.ended(if (self.owed.any()) .changed else .no_change, null),
+            .reported => |report| switch (report) {
+                .held => return self.ended(.changed, null),
+                .delivered => {
+                    const latest = self.latest.?;
+                    self.baseline = advance(self.baseline.?, latest.snapshot);
+                    self.owed = .{};
+                    return self.polled();
+                },
+                .deferred => {
+                    self.owed = self.owed.with(self.latest.?.changed);
+                    return self.polled();
+                },
+            },
             .observed => |event_observed| {
                 const observed = reduce(null, event_observed.observation) catch return self.step(.{ .failed = .{
                     .fault = .transient,
@@ -288,12 +331,15 @@ pub const Watch = struct {
                 const newly_failed = !changed.head and observed.snapshot.checks != .incomplete and
                     self.observeCheckRuns(event_observed.observation.checks);
                 changed.checks = changed.checks or newly_failed;
+                const owed = self.owed.any();
+                changed = changed.with(self.owed);
                 self.latest = .{ .snapshot = observed.snapshot, .changed = changed, .coverage = observed.coverage };
                 self.baseline = rebase(first, observed.snapshot);
-                if (endingOutcome(first, observed.snapshot)) |outcome| return self.ended(outcome, null);
-                if (newly_failed) return self.ended(.changed, null);
                 self.failures = 0;
-                return .{ .wait_ms = self.pacing.poll_ms + self.jitter(self.pacing.poll_jitter_ms) };
+                const ending = endingOutcome(first, observed.snapshot);
+                if (ending) |outcome| if (outcome != .changed) return self.ended(outcome, null);
+                if (ending != null or newly_failed or owed) return .{ .report = self.latest.? };
+                return self.polled();
             },
             .failed => |failed| switch (failed.fault) {
                 .revoked => return self.ended(.revoked, null),
@@ -332,6 +378,10 @@ pub const Watch = struct {
             }
         }
         return false;
+    }
+
+    fn polled(self: *const Watch) Decision {
+        return .{ .wait_ms = self.pacing.poll_ms + self.jitter(self.pacing.poll_jitter_ms) };
     }
 
     fn ended(self: *const Watch, outcome: Outcome, retry_at: ?i64) Decision {
@@ -634,13 +684,18 @@ fn expectWait(expected_ms: u64, decision: Watch.Decision) !void {
     try std.testing.expectEqual(Watch.Decision{ .wait_ms = expected_ms }, decision);
 }
 
+fn expectReport(decision: Watch.Decision) !Latest {
+    try std.testing.expect(decision == .report);
+    return decision.report;
+}
+
 fn expectEnd(outcome: Outcome, retry_at: ?i64, decision: Watch.Decision) !void {
     try std.testing.expect(decision == .end);
     try std.testing.expectEqual(outcome, decision.end.outcome);
     try std.testing.expectEqual(retry_at, decision.end.retry_at);
 }
 
-test "PRW-75 a watch polls until a real change, and a partial page neither ends it nor blinds it" {
+test "PRW-75 a watch polls until a real change, and a partial page neither reports nor blinds it" {
     var state: Watch = .{ .pacing = .{ .poll_ms = 1000, .poll_jitter_ms = 100 }, .seed = 7 };
     try expectWait(1007, state.step(seen(testSnapshot(.open, .pending, .none), .complete)));
     try expectWait(1007, state.step(seen(testSnapshot(.open, .pending, .none), .complete)));
@@ -652,9 +707,9 @@ test "PRW-75 a watch polls until a real change, and a partial page neither ends 
     var moved = testSnapshot(.open, .pending, .none);
     moved.head = @splat(0xcd);
     const ended = state.step(seen(moved, .complete));
-    try expectEnd(.changed, null, ended);
-    try std.testing.expectEqual(Changes{ .head = true }, ended.end.latest.?.changed);
-    try std.testing.expectEqualSlices(u8, &moved.head, &ended.end.latest.?.snapshot.head);
+    const reported = try expectReport(ended);
+    try std.testing.expectEqual(Changes{ .head = true }, reported.changed);
+    try std.testing.expectEqualSlices(u8, &moved.head, &reported.snapshot.head);
 
     var partial_first: Watch = .{ .pacing = .{}, .seed = 0 };
     _ = partial_first.step(seen(testSnapshot(.open, .incomplete, .none), .partial));
@@ -663,7 +718,7 @@ test "PRW-75 a watch polls until a real change, and a partial page neither ends 
     try std.testing.expectEqual(CheckState.pending, later.observed.observation.checks[0].state);
     try std.testing.expect(partial_first.step(passing) == .wait_ms);
     try std.testing.expectEqual(Checks.passing, partial_first.baseline.?.checks);
-    try expectEnd(.changed, null, partial_first.step(seen(testSnapshot(.open, .failing, .none), .complete)));
+    _ = try expectReport(partial_first.step(seen(testSnapshot(.open, .failing, .none), .complete)));
 
     var closed: Watch = .{ .pacing = .{}, .seed = 0 };
     try expectEnd(.closed, null, closed.step(seen(testSnapshot(.closed, .pending, .none), .complete)));
@@ -729,6 +784,45 @@ test "PRW-77 pacing, revocation, inaccessibility and the deadline" {
     }
 }
 
+test "PRW-82 a reported change keeps the watch going once delivered, ends it while held, and rides the next poll while deferred" {
+    const base = testSnapshot(.open, .pending, .none);
+    const settled = testSnapshot(.open, .passing, .none);
+    var moved = settled;
+    moved.head = @splat(0xcd);
+    for (std.enums.values(Watch.Report)) |report| {
+        var state: Watch = .{ .pacing = .{ .poll_ms = 1000, .poll_jitter_ms = 0 }, .seed = 0 };
+        try expectWait(1000, state.step(seen(base, .complete)));
+        try std.testing.expectEqual(Changes{ .checks = true }, (try expectReport(state.step(seen(settled, .complete)))).changed);
+        const after = state.step(.{ .reported = report });
+        switch (report) {
+            .held => {
+                try expectEnd(.changed, null, after);
+                try std.testing.expectEqual(Changes{ .checks = true }, after.end.latest.?.changed);
+                continue;
+            },
+            .delivered => {
+                try expectWait(1000, after);
+                try expectWait(1000, state.step(seen(settled, .complete)));
+                try std.testing.expectEqual(Changes{ .head = true }, (try expectReport(state.step(seen(moved, .complete)))).changed);
+            },
+            .deferred => {
+                try expectWait(1000, after);
+                try std.testing.expectEqual(Changes{ .checks = true }, (try expectReport(state.step(seen(settled, .complete)))).changed);
+                try expectWait(1000, state.step(.{ .reported = .deferred }));
+                try std.testing.expectEqual(Changes{ .head = true, .checks = true }, (try expectReport(state.step(seen(moved, .complete)))).changed);
+                try expectWait(1000, state.step(.{ .reported = .deferred }));
+                try expectEnd(.changed, null, state.step(.expired));
+                continue;
+            },
+        }
+        try expectWait(1000, state.step(.{ .reported = .delivered }));
+        try expectEnd(.no_change, null, state.step(.expired));
+        var merged = moved;
+        merged.lifecycle = .merged;
+        try expectEnd(.merged, null, state.step(seen(merged, .complete)));
+    }
+}
+
 test "PRW-62 a Resolution holds only typed values" {
     var buffer: [max_resolution_bytes]u8 = undefined;
     const latest: Latest = .{ .snapshot = testSnapshot(.open, .passing, .approved), .changed = .{ .head = true, .checks = true }, .coverage = .partial };
@@ -778,7 +872,7 @@ fn observeChecks(state: *Watch, head: Digest, lifecycle: Lifecycle, coverage: Co
     return state.step(event);
 }
 
-test "a pending Check Run failing ends a same-head watch whose checks were already failing" {
+test "a pending Check Run failing reports a change on a same-head watch whose checks were already failing" {
     const head: Digest = @splat(0xab);
     const historical = checkRun(1, .failure);
     const pending = checkRun(2, .pending);
@@ -789,9 +883,9 @@ test "a pending Check Run failing ends a same-head watch whose checks were alrea
     }
     try std.testing.expect((try observeChecks(&state, head, .open, .partial, &.{ historical, failed })) == .wait_ms);
     const ended = try observeChecks(&state, head, .open, .complete, &.{ historical, failed });
-    try expectEnd(.changed, null, ended);
+    const reported = try expectReport(ended);
     var buffer: [max_resolution_bytes]u8 = undefined;
-    const text = try encodeOutcome(&buffer, ended.end.outcome, ended.end.latest, ended.end.retry_at);
+    const text = try encodeOutcome(&buffer, .changed, reported, null);
     try std.testing.expectEqualStrings(
         "{\"outcome\":\"changed\",\"snapshot\":{\"observed_at\":7,\"head_sha\":\"abababababababababababababababababababab\",\"lifecycle\":\"open\",\"checks\":\"failing\",\"reviews\":\"none\"},\"changed\":[\"checks\"],\"coverage\":\"complete\"}",
         text,
@@ -813,7 +907,7 @@ test "only a previously pending Check Run ID counts as a new failure" {
     try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, rerun_failed })) == .wait_ms);
     const next_run = checkRun(4, .pending);
     try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, next_run })) == .wait_ms);
-    try expectEnd(.changed, null, try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure) }));
+    _ = try expectReport(try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure) }));
 }
 
 test "a failed Check Run wakes only after the same ID was pending on the current head" {
@@ -874,9 +968,9 @@ test "a failed Check Run wakes only after the same ID was pending on the current
         event.observed.observation.reviews_coverage = scenario.reviews;
         const decision = state.step(event);
         if (scenario.changed) |changed| {
-            try expectEnd(.changed, null, decision);
-            try std.testing.expectEqual(changed, decision.end.latest.?.changed);
-            try std.testing.expectEqual(scenario.reviews, decision.end.latest.?.coverage);
+            const reported = try expectReport(decision);
+            try std.testing.expectEqual(changed, reported.changed);
+            try std.testing.expectEqual(scenario.reviews, reported.coverage);
         } else {
             try std.testing.expect(decision == .wait_ms);
         }
