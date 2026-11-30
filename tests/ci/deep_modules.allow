@@ -62,9 +62,6 @@ field-leak SessionScreen.SessionScreen.feed
 field-leak SessionScreen.SessionScreen.height
 field-leak SessionScreen.SessionScreen.staging
 field-leak SessionScreen.SessionScreen.vx
-field-leak SessionSubmission.SessionSubmission.retain_message
-field-leak SessionSubmission.SessionSubmission.retry
-field-leak SessionSubmission.SessionSubmission.task
 field-leak SignIn.SignIn.selectors
 field-leak SignIn.SignIn.target
 field-leak SignIn.SignIn.unicode

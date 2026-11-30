@@ -353,7 +353,7 @@ pub const Outcome = departure.Outcome;
 pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []const u8, directory: []const u8, files: Files, command: Command, requests: Requests, status: Status, screen: *Screen, interrupted: *client.Cancellation, lender: Lender) void {
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender, .colour = screen.colour };
     self.startInput();
-    self.submission = .{ .io = init.io, .store = store, .session = session, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map } };
+    self.submission = .{ .io = init.io, .store = store, .session = session, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = &self.input.editors[self.input.active] } };
     self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
@@ -2513,9 +2513,8 @@ pub fn atRest(self: *const Self) bool {
 fn quiesceUpgrade(self: *Self) !void {
     std.debug.assert(!self.inspectionQueued());
     self.upgrade_stale = true;
-    self.submission.retry = null;
-    self.submission.cancel();
-    if (self.submission.task.thread != null and self.submission.task.completed()) {
+    self.submission.quiesce();
+    if (self.submission.finished()) {
         const end = self.submission.join();
         try self.followAdmission(end);
         if (end.failure()) |err| if (err != error.Cancelled) return err;
@@ -3153,7 +3152,6 @@ fn beginSubmission(self: *Self, intent: Submission.Intent) !bool {
         self.notice = session_upgrade.refusal(phase);
         return false;
     }
-    self.submission.retain_message = true;
     const before = if (self.queuedRow() != null) self.queueFacts() else null;
     try self.submission.begin(intent, before);
     return true;
@@ -5890,11 +5888,14 @@ test "app settings starts the overview's run and keeps the original submission; 
     self.submission.retry = @splat('K');
     for ([_]session_upgrade.After{ .open, .blocked }) |after| {
         overview.state.upgrade = .{ .after = after };
+        self.submission.retry = @splat('K');
         _ = try overview_view.step(&overview.state, .start_upgrade);
         try std.testing.expect(overview.state.upgrade.run.? == .checking);
         try std.testing.expectEqualStrings("", self.input.composition().bytes);
         try std.testing.expect(self.input.queuedCommand() == null);
         try std.testing.expectEqual(session_upgrade.Phase.quiescing, self.upgradePhase());
+        try held.settle();
+        try std.testing.expect(self.submission.retry == null);
         const said = self.lender.line(self.lender.context, false);
         try std.testing.expect(said.notice == null);
         _ = try overview_view.step(&overview.state, .start_upgrade);
