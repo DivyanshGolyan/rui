@@ -53,6 +53,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.candidate-ref || github.sha }}
+          fetch-depth: 0
+          filter: blob:none
           persist-credentials: false
       - name: Verify checked-out candidate
         env:
@@ -62,24 +64,28 @@ jobs:
         with:
           publish-caches: 'false'
           targets: '["host-launch-integration"]'
-      # Prepare the previous release before any check runs, so every check, and
-      # every promotion replay of one, finds it whatever failed before.
+          reuse-screen-observer: 'true'
+      - name: Restore the installed historical source build
+        id: historical
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tests/ci/historical_upgrade_artifact.py "$RUNNER_TEMP/historical-restored"
+      # The checkout still supplies the historical source format and notices.
       - name: Check out the previous known installed build
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Prior known serving build, not inferred Store-creation provenance.
-          # Cache maintenance publishes its build under the same pinned SHA.
-          ref: 0e4b2225d106dd63fa9c38801188facb5e9c6335
+          ref: ${{ steps.historical.outputs.source }}
           path: .amp/previous-release
           persist-credentials: false
       - run: mv .amp/previous-release "$RUNNER_TEMP/previous-release"
       - name: Restore the pinned previous release's compilation
+        if: ${{ steps.historical.outputs.rui == '' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ runner.temp }}/previous-release/.zig-cache
             ${{ runner.temp }}/previous-release/zig-pkg
-          key: rui-previous-release-${{ runner.os }}-${{ runner.arch }}-0.17.1-0e4b2225d106dd63fa9c38801188facb5e9c6335
+          key: rui-previous-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.historical.outputs.compiler }}-${{ steps.historical.outputs.source }}
       # Setup's restat ran before this restore and only over the candidate's
       # caches. Without it Zig 0.17.1 misses every restored input
       # (tests/ci/zig_cache_restat.c) and rebuilds the pinned release whole.
@@ -88,6 +94,7 @@ jobs:
       # content-addressed, so the candidate's restored copies of any shared
       # hash (translate-c, aro, ...) serve the previous release unchanged.
       - name: Seed the previous release's packages from the candidate's
+        if: ${{ steps.historical.outputs.rui == '' }}
         run: |
           set -euo pipefail
           previous="$RUNNER_TEMP/previous-release/zig-pkg"
@@ -99,6 +106,7 @@ jobs:
             [ -e "$previous/${package##*/}" ] || cp -R "$package" "$previous/"
           done
       - name: Reuse the restored previous-release compilation at new inodes
+        if: ${{ steps.historical.outputs.rui == '' }}
         run: |
           set -euo pipefail
           previous="$RUNNER_TEMP/previous-release"
@@ -144,25 +152,45 @@ jobs:
           # A standalone assignment, so a failed fetch fails this step instead of leaving rui empty.
           rui=$(python3 -B tests/ci/release_under_test.py "$VERSION" "$SHA" "$RUNNER_TEMP/release-under-test")
           echo "rui=$rui" >> "$GITHUB_OUTPUT"
+      - name: Record the ordinary upgrade temporary directory
+        if: ${{ inputs.batch-base != '' && runner.os == 'Linux' }}
+        run: echo "RUI_UPGRADE_TMPDIR=${TMPDIR:-}" >> "$GITHUB_ENV"
+      - name: Keep Linux startup's macOS-shaped temporary path coverage
+        if: ${{ inputs.batch-base != '' && runner.os == 'Linux' }}
+        uses: ./.github/actions/darwin-tmpdir
       - name: Start detached, then install, save real work, reinstall and restart the same Store
         # Each check's only copy; steps.py records the failed ones for a promotion to replay.
         timeout-minutes: 45
         env:
-          # A promotion tests its release executable instead of compiling rui twice more.
-          # Only this step sees it.
+          # A promotion tests its own release executable when the source installer need not run.
           RUI_UNDER_TEST: ${{ steps.release.outputs.rui }}
+          PREVIOUS_SOURCE_BUILD: ${{ steps.historical.outputs.rui }}
+          BATCH_BASE: ${{ inputs.batch-base }}
         run: |
           set -euo pipefail
           uname -sm
           git rev-parse HEAD
           zig version
-          # Repeat host-launch-integration on the shipped build, which costs a second LLVM compile.
+          # Use the exact release for stopped Stores unless this batch changes
+          # the source installer or the build inputs it reads.
+          if [ "$RUNNER_OS" = Linux ] && [ -n "$BATCH_BASE" ]; then
+            export RUI_STARTUP_TMPDIR="$TMPDIR"
+            unset TMPDIR
+            if [ -n "$RUI_UPGRADE_TMPDIR" ]; then export TMPDIR="$RUI_UPGRADE_TMPDIR"; fi
+          fi
+          export STOPPED_RELEASE=""
+          if [ -n "$RUI_UNDER_TEST" ] && [ -n "$BATCH_BASE" ] &&
+            git diff --quiet "$BATCH_BASE" HEAD -- install.sh release/publish.sh \
+              build.zig build.zig.zon build 'src/build_*' src/fetch_dependencies.sh \
+              src/Installation.zig src/installation_path.zig; then
+            STOPPED_RELEASE="$RUI_UNDER_TEST"
+          fi
           python3 -B tests/ci/steps.py --output-root "$RUNNER_TEMP/rui-upgrade-data" \
-            'startup=RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts" zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"}' \
-            'current-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py . .' \
+            'startup=RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts" env ${RUI_STARTUP_TMPDIR:+"TMPDIR=$RUI_STARTUP_TMPDIR"} zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"} ${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration "-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}' \
+            'current-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} . .' \
             'running-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
             'plain-start-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host --plain-start ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
-            'previous-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py "$RUNNER_TEMP/previous-release" .'
+            'previous-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} ${PREVIOUS_SOURCE_BUILD:+--previous-source-build "$PREVIOUS_SOURCE_BUILD"} "$RUNNER_TEMP/previous-release" .'
       - name: Retain bounded failed-fixture diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

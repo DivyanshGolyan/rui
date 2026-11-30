@@ -486,6 +486,10 @@ pub const ConfigurationReads = struct {
     parent_apps: Bounded(tool_set.max_app_names_bytes) = .{},
     fresh: struct { row: fresh_selection_read.Row = undefined, found: store_access.Found = .missing, checked: bool = false } = .{},
 
+    pub fn missingTool(reads: *const ConfigurationReads, code: anytype) ?tool_defs.HostToolSet.MissingTool {
+        return missingToolMessage(&reads.lane_tools, code, reads.configuration.tools);
+    }
+
     fn instructionsValue(reads: *ConfigurationReads, configuration: *const content_custody.Configuration) *content_domain.Import {
         return if (configuration.instructions.state == .value) &reads.instructions else &reads.empty;
     }

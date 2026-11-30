@@ -524,36 +524,50 @@ test "a Current report takes its reads' dependency depth in rounds, not its rows
 
 test "Current report work is independent of terminal tool history, in rounds" {
     try store_testing.forEachEngine(struct {
-        fn run(case: *store_testing.Case) !void {
-            try std.testing.expectEqual(try measure(case, 16), try measure(case, 64));
-        }
+        const calls = [_]TestingCall{.{ .item_id = "current-cost-item", .name = "unknown", .encoded_call_id = "current-cost-call", .decoded_call_id = "current-cost-call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
 
-        fn measure(engine: *store_testing.Case, group_count: usize) !u16 {
+        fn run(engine: *store_testing.Case) !void {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
             var storage: Store = undefined;
             try store_testing.testingStore(engine, &storage, &tmp, std.testing.io);
             defer storage.close() catch unreachable;
             const session = try configureTestSession(&storage, "current-cost-config");
-            const calls = [_]TestingCall{.{ .item_id = "current-cost-item", .name = "unknown", .encoded_call_id = "current-cost-call", .decoded_call_id = "current-cost-call", .encoded_arguments = "{}", .decoded_arguments = "{}" }};
-            for (0..group_count) |index| {
+            try appendCompletedGroups(&storage, &tmp, session.slice(), 0, 16);
+            const baseline = baseline: {
+                var fork_tmp = std.testing.tmpDir(.{});
+                defer fork_tmp.cleanup();
+                var fork: Store = undefined;
+                try store_testing.StoreFork.openCurrent(engine, &storage, &tmp, &fork, &fork_tmp);
+                defer fork.close() catch unreachable;
+                break :baseline try measure(&fork, &fork_tmp, session.slice());
+            };
+            try appendCompletedGroups(&storage, &tmp, session.slice(), 16, 64);
+            try std.testing.expectEqual(baseline, try measure(&storage, &tmp, session.slice()));
+        }
+
+        fn appendCompletedGroups(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, first: usize, last: usize) !void {
+            for (first..last) |index| {
                 var file_buffer: [64]u8 = undefined;
                 var key_buffer: [64]u8 = undefined;
                 var metadata_buffer: [64]u8 = undefined;
-                try submitTestMessage(&storage, &tmp, try std.fmt.bufPrint(&file_buffer, "current-cost-file-{d}", .{index}), try std.fmt.bufPrint(&key_buffer, "current-cost-message-{d}", .{index}), session.slice(), "call");
+                try submitTestMessage(storage, tmp, try std.fmt.bufPrint(&file_buffer, "current-cost-file-{d}", .{index}), try std.fmt.bufPrint(&key_buffer, "current-cost-message-{d}", .{index}), session, "call");
                 const source = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                try settleCallsForTesting(&storage, &tmp, source, try std.fmt.bufPrint(&metadata_buffer, "current-cost-metadata-{d}", .{index}), &calls);
+                try settleCallsForTesting(storage, tmp, source, try std.fmt.bufPrint(&metadata_buffer, "current-cost-metadata-{d}", .{index}), &calls);
                 const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
                 try storage.settleModelAttemptFailure(continuation, .{ .uncorrelated = "provider_http_422" }, .ordinary, .{});
             }
-            try submitTestMessage(&storage, &tmp, "current-cost-active-file", "current-cost-active-message", session.slice(), "active");
+        }
+
+        fn measure(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8) !u16 {
+            try submitTestMessage(storage, tmp, "current-cost-active-file", "current-cost-active-message", session, "active");
             const active = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-            try settleCallsForTestingWithFaults(&storage, &tmp, active, "current-cost-active-metadata", &calls, .{}, "{\"input_tokens\":10,\"output_tokens\":0}");
+            try settleCallsForTestingWithFaults(storage, tmp, active, "current-cost-active-metadata", &calls, .{}, "{\"input_tokens\":10,\"output_tokens\":0}");
             var root: [protocol.max_store_bytes]u8 = undefined;
             const root_length = try tmp.dir.realPath(std.testing.io, &root);
             var used = std.atomic.Value(u64).init(0);
-            const counter = TwinRounds.start(&storage);
-            var report = try testingCaptureSessionReport(&storage, session.slice(), .{
+            const counter = TwinRounds.start(storage);
+            var report = try testingCaptureSessionReport(storage, session, .{
                 .scratch_path = root[0..root_length],
                 .scratch_budget = .{ .used = &used, .limit = 1024 * 1024 },
                 .request_number = 1,

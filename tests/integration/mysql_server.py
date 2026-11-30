@@ -10,9 +10,9 @@ for the unit binary's live dialect check:
   mysql_server.py wait NAME STATUS_FILE
       fails when `start` failed, else blocks until the server is ready.
 
-The server runs the image's own settings, durability included, apart from
-how it keeps optimizer statistics (UNIT_SERVER_COMMAND). Its Unix
-socket is SOCKET_DIR/mysqld.sock, a directory shared with the host.
+The unit server keeps the image's durability settings. Its optimizer
+statistics and table cache partition count are set by UNIT_SERVER_COMMAND.
+Its Unix socket is SOCKET_DIR/mysqld.sock, a directory shared with the host.
 
 It also holds the one pinned ProxySQL image, which `start_proxy` runs in
 front of a server through that same directory (store_rounds_cases.py).
@@ -25,7 +25,10 @@ import host_process
 import live_engines
 
 UNIT_SERVER = ("--tmpfs", "/var/lib/mysql")
-UNIT_SERVER_COMMAND = ("--innodb-stats-persistent=OFF",)
+# Store tests use up to four shards. Connection churn spread the same tables
+# over sixteen cache instances and evicted handles even in one shard. Keep the
+# default total table cache capacity and give each instance more room.
+UNIT_SERVER_COMMAND = ("--innodb-stats-persistent=OFF", "--table-open-cache-instances=4")
 IMAGE = "mysql:8.4.13@sha256:a0225d1ea6631c8bc2385dc4c2faba17bbf1834ecf369e1659a9a382bd8d5dd7"
 READY_SECONDS = 180
 PROXY_IMAGE = "proxysql/proxysql:3.0.11@sha256:a504b3624312497f493a37426329af8efa044373906b8f9733c111b510285844"

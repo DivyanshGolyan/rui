@@ -19,17 +19,19 @@ runs:
       shell: bash
       env:
         TARGETS: ${{ inputs.targets }}
+        CHECK_PART: ${{ inputs.check-part }}
       run: |
         python3 - <<'PY'
         import json, os, sys
         sys.path.insert(0, 'tests/ci')
         from select_tests import setup_requirements
+        compile_only = os.environ['CHECK_PART'] in ('compiled', 'compiled-unit')
         with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
-            for name, required in setup_requirements(json.loads(os.environ['TARGETS'])).items():
+            for name, required in setup_requirements(json.loads(os.environ['TARGETS']), compile_only=compile_only).items():
                 print(f'{name}={str(required).lower()}', file=output)
         PY
     - name: Install tmux for upgrade integration
-      if: ${{ steps.requirements.outputs.tmux == 'true' && inputs.check-part != 'compiled' }}
+      if: ${{ steps.requirements.outputs.tmux == 'true' }}
       shell: bash
       run: |
         set -euo pipefail

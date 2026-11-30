@@ -5,7 +5,7 @@
 ## Landing cadence
 
 `main` is the integration branch; `stable` and the latest release are what users run.
-PRs open as drafts and become ready once Codex is clean, so selected CI runs once per reviewed head; [scheduled promotion](#scheduled-promotion) runs the expensive tier on `main` every three hours and publishes a green HEAD to users, and a manual promotion publishes a qualified commit.
+PRs open as drafts and become ready once Codex is clean. On a draft run, `admission` refuses the draft before checkout. A ready run plans and executes selected CI. [Scheduled promotion](#scheduled-promotion) runs the expensive tier on `main` every three hours and publishes a green HEAD to users, and a manual promotion publishes a qualified commit.
 GitHub must require pull requests and the GitHub Actions `admission` check on `main`, with no bypass; it does not require an up-to-date base.
 Use squash merges under linear history.
 A PR's checks qualify its merge with the base they ran on, so a green PR merges without rerunning after `main` moves.
@@ -13,6 +13,7 @@ Nothing runs on `main` per merge.
 Two PRs that pass alone but break `main` together, by compilation or by a test, and a break the PR tier does not select, are caught by [scheduled promotion](#scheduled-promotion) within one three-hour tick, which names the batch commits suspected of each failed step and publishes nothing while HEAD is red.
 The owner accepted, on 18 Nov 2026, that the fast PR tier lets more breaks reach `main` and that they are found there within hours.
 A changed head requires current candidate checks before merge.
+When GitHub's merge preview still uses an older base, Selected checks can build the candidate from the verified main and PR commits. Linux and admission verify and import the exact candidate bundle from that plan, including on an admission-only rerun.
 
 Before admission, a Store schema edit compiles every native and Store unit partition unfiltered on the exact candidate.
 A branch that merged main gets only what its candidate's own diff selects; Scheduled and manual promotions compile every partition on main, so a merge that breaks only a unit partition is found there.
@@ -29,13 +30,15 @@ Promotion selects them over its whole batch: native Mac runs its core targets pl
 Scheduled promotion applies that selection to each batch since `stable`, so every merge that touches compile inputs is type-checked for macOS within hours.
 Darwin-only linking and settings live in `build/darwin.zig`, a Mac path.
 The [previous installed-release upgrade](../../.github/workflows/previous-release-upgrade.yml) runs on both systems in every promotion.
+The startup check restores the verified baseline screen observer on hosted runners and builds the observer locally on a cache miss.
 In the same job and suite, `--running-host` starts the pinned v0.88.0 release on a private Store, saves a completed provider answer and Session configuration, and leaves the Host running while the candidate's rendered `release/install.sh` runs.
 In a promotion the candidate is that promotion's own release executable; elsewhere it is the existing `upgrade-fixture` production actor with a synthetic numeric release identity (ordinary untagged source builds report `unreleased`). Archive transport is local, but checksum verification, extraction, publication and restart use the real release installer.
 The installer must exit 0 and name that Store's restart; without any subsequent start/restart command, status must report a new instance and the socket peer's executable must be the selected candidate and report its release version.
 The saved answer, request binding and configuration must survive without another provider request.
 The pinned v0.88.0 Host speaks wire 22, so this also gates observation of a Host on another wire through its own executable (`host status`) and authenticated socket-probe discovery before exact-instance pause/replacement.
 Startup, install, observation and cleanup are bounded; failures stop both the known previous child and any candidate Host, retain private diagnostics only in the job's artifact directory, and otherwise remove the fixture root after confirmed lease release.
-The historical source pin still tests stopped-Store unsupported-format refusal separately.
+The stopped-Store checks cover a same-format reinstall and unsupported-format refusal from a historical source pin. Promotion tests the exact archive executable in both cases. For the same-format reinstall it uses the native source publication operation so that equal release versions still replace the installation. Batches that change the source installer, native installer or build inputs exercise `./install.sh` and its source build in those cases. Manual runs also exercise the source build.
+For unsupported-format refusal, the upgrade check reuses the installed historical fixture from trusted main after verifying its source revision and executable digest. Without a verified cache it builds the same pinned source checkout.
 For a Store format change, run `python3 tests/ci/schema_number.py --check` and `python3 tests/ci/schema_rules.py check`, exercise the affected migrations with `-Dtest-filter`, and remove the new step's statements as a negative control. Ready CI supplies the unfiltered compile described above. Existing main digest rows and steps stay unchanged. Format 70's wire-label tests cover the exact one-statement step on both dialects and populated wire-13 SQLite reopen; its live MySQL witness requires a configured server. Format 74's tests cover the label's deletion on both dialects, a new Store without one, reopening without one, a populated format-73 SQLite Store whatever its label reads, and older formats still migrating; the MySQL witnesses require a configured server. Format 75's pin migration tests preserve populated Commands and stop references, create empty canonical pin objects, accept the new kind, retain nullable current pointers, and reopen through production SQLite admission. Its MySQL witnesses cover both a fresh format-74 shape and historical upgrades, plus absent and ambiguous kind-CHECK refusal before DDL. Run with a configured MySQL server; a skip is not proof.
 The documentation lane skips heavyweight policy, product builds and suites.
 It requires a successful plan with canonical empty product outputs and a successful Linux aggregate that verifies all product producers were skipped.
@@ -43,9 +46,7 @@ The allowlist reads committed Git paths and modes against the selector's resolve
 Reference and consistency checks remain reviewed evidence, not automated link validation.
 The `admission` aggregate, which runs on every PR run that is not cancelled, requires the exact results for the declared change kind; on a PR the Mac and cache-execution jobs must be skipped.
 Failed, cancelled, missing or unexpectedly skipped required jobs do not qualify a candidate, and an unselected Mac job must be skipped.
-A draft PR runs only the plan (candidate, `git diff --check` and selection summary) and cheap aggregates; policy, builds and suites are skipped.
-The plan owns draft routing without changing the diff's documentation/normal classification; readiness computes a fresh full selection.
-Draft checks never satisfy `admission`.
+On a draft, `admission` reports the draft status before checkout. Marking the PR ready computes a fresh candidate, checks `git diff --check`, and selects its verification gates.
 Local `prepush.py` supplies cheap feedback only; [landing](../agents/landing.md#publish-and-merge) keeps current-candidate admission and clean Codex evidence as merge gates.
 Correctness failures are fixed on the PR before it reaches `main`.
 
@@ -101,7 +102,7 @@ Issues filed before this change carry no escape label, so repeats start counting
 A red promotion publishes nothing and leaves `stable` where it is; fix forward on `main` through ordinary PRs and promote again.
 A suspect list never turns a promotion green, and a promotion never merges or reverts.
 From the start, beside the suites, [Release build](../../.github/workflows/release-build.yml) numbers the release and builds the cold versioned archives of main HEAD; it publishes nothing.
-The upgrade check and renderer contracts test those release executables instead of compiling their own ReleaseSafe Rui (`-Drui-under-test` and the upgrade's `--candidate-release`); the upgrade check's source install still compiles the candidate, and a manual bisect of a selected target compiles each commit's own Rui.
+The upgrade check and renderer contracts consume those release executables through `-Drui-under-test` or the upgrade's `--candidate-release`. A manual bisect of a selected target compiles each commit's own Rui.
 A failed release build fails the promotion.
 Only when every tier passes, here or in the run that qualified the commit, does it call [Release](../../.github/workflows/release.yml) with the qualified SHA, the planned version and the run holding the archives, to publish them; it never rebuilds.
 The owner accepted, on 18 Nov 2026, that a release build now runs before qualification decides and that a release-only failure surfacing in the tested executable is named by its suspects, with source builds to check them.
@@ -127,9 +128,9 @@ Only verified publication advances the `stable` pointer.
 To recover an interrupted publication, rerun the promotion's failed jobs: `gh run rerun <promotion run id> --failed`.
 When every failure of a promotion's first attempt was infrastructure, such as a macOS job GitHub never gave a runner, [Retry infrastructure failures](gates.md#ci-artifacts-and-caches) does this once automatically.
 
-After publishing, Release rechecks the [wire-version gate](../../tests/ci/test_wire_version.py) on open wire-changing PRs: [recheck_wire_prs.py](../../tests/ci/recheck_wire_prs.py) reruns `admission` alone (seconds, not the policy job), on each open, non-draft PR based on main that touches `openapi.json` or `src/wire_version.zig` and whose latest `admission` started before publication. `admission` fetches origin/main and every v0 tag when it starts, and fails rather than skips when either is missing; a run that started `admission` after publication already read the new release.
+On a ready PR that changes the wire files, the plan checks compatibility before starting Linux. Admission checks it again against the release it sees when it starts. After publishing, [recheck_wire_prs.py](../../tests/ci/recheck_wire_prs.py) reruns the failed preflight and its dependents, or reruns `admission` alone when the preflight passed. It checks open, non-draft PRs based on main that touch `openapi.json` or `src/wire_version.zig` and whose applicable check started before publication. Both checks require origin/main and a compatible v0 release tag.
 A red recheck step means the release did ship; its error names each PR it could not recheck and why.
-Do not rerun the promotion for it: push to each named PR, or rerun that PR's `admission` job; a PR whose run is past GitHub's 30-day rerun limit needs a push.
+Do not rerun the promotion for it: push to each named PR, or rerun that PR's failed wire preflight in `plan` (or `admission` if the preflight passed); a PR whose run is past GitHub's 30-day rerun limit needs a push.
 
 [release.py](../../tests/ci/release.py) skips a SHA only when a verified public release already includes it, and can repair a missed pointer update without rebuilding.
 Drafts and orphan tags reserve a version for their exact SHA; recovery reuses that identity rather than skipping incomplete publication.

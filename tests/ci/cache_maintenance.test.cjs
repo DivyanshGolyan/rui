@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
-const {existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
+const {existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync} = require('node:fs');
 const {tmpdir} = require('node:os');
 const {join} = require('node:path');
 const {test} = require('node:test');
@@ -130,6 +130,7 @@ test('build restores keep each part apart and seed parts without snapshots from 
   assert.deepEqual(order, ['prefix-deps', 'prefix-part', 'prefix-seed']);
   const workflows = `${root}/.github/workflows`;
   const parts = new Set(['all']);
+  const prCacheChoice = "${{ needs.plan.outputs.pr_unit_cache == 'true' && 'compiled-unit' || 'compiled' }}";
   for (const file of readdirSync(workflows).filter(file => file.endsWith('.yml'))) {
     for (const [, part] of readFileSync(`${workflows}/${file}`, 'utf8').matchAll(/^\s+(?:check|cache)-part: (.*?)\s*$/gm)) {
       if (part === '${{ matrix.part }}') {
@@ -139,6 +140,11 @@ test('build restores keep each part apart and seed parts without snapshots from 
           assert.match(value, /^[a-z][a-z0-9-]*$/);
           parts.add(value);
         }
+        continue;
+      }
+      if (file === 'check.yml' && part === prCacheChoice) {
+        parts.add('compiled');
+        parts.add('compiled-unit');
         continue;
       }
       assert.match(part, /^[a-z][a-z0-9-]*$/, `${file} names check part ${part}`);
@@ -154,19 +160,28 @@ test('build restores keep each part apart and seed parts without snapshots from 
   const producer = setupOf(job('linux_build'));
   assert.match(producer, /^ +check-part: compiled$/m);
   assert.match(producer, /^ +publish-caches: \$\{\{ github\.ref == 'refs\/heads\/main' && /m);
+  assert.equal(prPart, prCacheChoice);
+  const policyOnly = "${{ needs.plan.outputs.linux_compile_targets == '[]' }}";
+  for (const input of ['cold', 'compiled']) {
+    assert.equal(prSetup.match(new RegExp(`^ +${input}: (.*)$`, 'm'))[1], policyOnly);
+  }
+  assert.match(setupOf(job('linux_build_unit')), /^ +check-part: compiled-unit$/m);
   const v2 = `rui-build-v2-Linux-X64-0.17.1-${'a'.repeat(64)}-`;
-  const prKeys = nameKeys(prPart, 'd'.repeat(64), 'b'.repeat(64));
-  assert.deepEqual(order.map(output => prKeys[output]).filter(key => key !== ''), [
-    `rui-build-v4-Linux-X64-0.17.1-${'a'.repeat(64)}-compiled.${'d'.repeat(64)}-`,
-    `rui-build-v4-Linux-X64-0.17.1-${'a'.repeat(64)}-compiled.`,
-    `${v2}baseline.${'d'.repeat(64)}-`,
-  ], 'linux pr restores main\'s compiled producer snapshot');
+  const v4 = v2.replace('v2', 'v4');
+  for (const [part, prefix] of [['compiled', v4], ['compiled-unit', v2]]) {
+    const keys = nameKeys(part, 'd'.repeat(64), 'b'.repeat(64));
+    assert.deepEqual(order.map(output => keys[output]).filter(key => key !== ''), [
+      `${prefix}${part}.${'d'.repeat(64)}-`,
+      `${prefix}${part}.`,
+      `${v2}baseline.${'d'.repeat(64)}-`,
+    ], `linux PR can restore main's ${part} producer`);
+  }
   assert.match(prSetup, /^ +publish-caches: 'false'$/m);
   const setupAction = readFileSync(`${root}/.github/actions/setup/action.yml`, 'utf8');
   assert.match(setupAction, /- uses: \.\/\.github\/actions\/setup\/caches\n +id: caches\n +with:\n +check-part: \$\{\{ inputs\.cache-part \|\| inputs\.check-part \}\}\n/,
                'setup restores cache-part when a job names one');
   const cacheAction = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
-  assert.match(cacheAction, /packages-hit:\n +description: [^\n]+\n +value: \$\{\{ steps\.packages-cache\.outputs\.cache-hit \}\}/);
+  assert.match(cacheAction, /packages-hit:\n +description: [^\n]+\n +value: \$\{\{ steps\.build-packages\.outputs\.present == 'true' \|\| steps\.packages-cache\.outputs\.cache-hit == 'true' \}\}/);
   assert.match(cacheAction, /id: packages-cache\n[\s\S]*?path: zig-pkg\n +key: rui-packages-v1-\$\{\{ hashFiles\('build\.zig\.zon'\) \}\}\n +restore-keys: rui-packages-v1-/);
   const guard = setupAction.match(/- name: Fetch the existing pinned dependency graph\n +if: \$\{\{ (.*?) \}\}/)[1];
   const decideFetch = values => {
@@ -247,6 +262,30 @@ test('build restores keep each part apart and seed parts without snapshots from 
     [{glibcPackage: '0ubuntu8.12', gcc: '6ubuntu2~24.04.1', binutils: '4ubuntu2.6'}, true],
     [{perl: 'v5.40.0'}, false], [{glibc: '2.41'}, false],
   ]) assert.equal(identity({...image, ...change}) === base, same, JSON.stringify(change));
+});
+
+test('only a reader with the current pins skips the separate packages archive', () => {
+  const cacheAction = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
+  const step = cacheAction.split('id: build-packages\n')[1].split('    - uses: actions/cache/restore')[0];
+  assert.match(step, /inputs\.publish-caches != 'true'/);
+  assert.match(cacheAction, /id: packages-cache\n +if: .*steps\.build-packages\.outputs\.present != 'true'/);
+  const script = step.match(/^      run: \|\n((?: {8}.*\n)+)/m)[1].replace(/^ {8}/gm, '');
+  const cwd = mkdtempSync(join(tmpdir(), 'rui-pins-from-snapshot-'));
+  try {
+    const output = join(cwd, 'output');
+    const run = (matched, current, baseline) => {
+      writeFileSync(output, '');
+      execFileSync('bash', ['-c', script], {cwd, env: {...process.env, MATCHED: matched,
+        CURRENT: current, BASELINE: baseline, GITHUB_OUTPUT: output}});
+      return readFileSync(output, 'utf8').trim();
+    };
+    assert.equal(run('compiled.current-source', 'compiled.current-', 'baseline.current-'), '');
+    mkdirSync(join(cwd, 'zig-pkg'));
+    assert.equal(run('compiled.current-source', 'compiled.current-', 'baseline.current-'), 'present=true');
+    assert.equal(run('baseline.current-source', 'compiled.current-', 'baseline.current-'), 'present=true');
+    assert.equal(run('compiled.previous-source', 'compiled.current-', 'baseline.current-'), '');
+    assert.equal(run('compiled.previous-source', 'compiled.current-', ''), '');
+  } finally { rmSync(cwd, {recursive: true, force: true}); }
 });
 
 test('compiled restores its v4 snapshot, then seeds from the v2 baseline', () => {
@@ -439,6 +478,14 @@ test('cleanup follows every cache producer, including failed workflows with succ
     assert.match(jobs[name], /github\.event_name != 'workflow_run'/, name);
   }
   assert.match(jobs.workflow_run, /types: \[completed\]/);
+  assert.match(jobs.workflow_run, /branches: \[main\]/);
+  assert.match(jobs.workflow_run, /workflows: \[Selected checks, Promote, Renderer contracts\]/);
+  assert.match(jobs.prune, /github\.event\.workflow_run\.event != 'pull_request'/);
+  assert.match(workflow, /^  workflow_dispatch:$/m);
+  assert.doesNotMatch(jobs.push, /'build\.zig\*?'/);
+  for (const pin of ['build.zig.zon', 'screen-emulator/build.zig.zon', 'src/build_*']) {
+    assert.ok(jobs.push.includes(`'${pin}'`), `${pin} must trigger compilation warming`);
+  }
   for (const file of readdirSync(directory).filter(file => file.endsWith('.yml') && file !== 'cache-maintenance.yml')) {
     const producer = readFileSync(`${directory}/${file}`, 'utf8');
     if (!/uses: (?:\.\/\.github\/actions\/setup|actions\/cache(?:\/save)?@)/.test(producer)) continue;
@@ -519,7 +566,9 @@ test('publishers save after work without capping setup or shard recovery', () =>
       const save = steps.findIndex(step => /save-only: 'true'/.test(step));
       const label = `${file}/${name}`;
       assert.ok(save > setup, `${label} must save after setup and work`);
-      assert.match(steps[save], name === 'previous_release' ? /if: \$\{\{ success\(\) \}\}/ : /if: \$\{\{ always\(\) \}\}/, label);
+      assert.match(steps[save], name === 'previous_release'
+        ? /if: \$\{\{ success\(\) && steps\.setup\.outcome == 'success' \}\}/
+        : /if: \$\{\{ always\(\) \}\}/, label);
       assert.match(steps[save], /uses: \.\/\.github\/actions\/setup\/caches\n/, label);
       assert.doesNotMatch(steps[save], /timeout-minutes:/, `${label} uploads retain the save window`);
       assert.doesNotMatch(steps[setup], /timeout-minutes:/, `${label} must not cap cold setup`);
@@ -540,7 +589,12 @@ test('publishers save after work without capping setup or shard recovery', () =>
       for (const [index, step] of steps.entries()) {
         if (index === compile || !step.includes('timeout-minutes:')) continue;
         if (/name: Run (?:selected targets|required native targets)/.test(step)) {
-          assert.match(step, name === 'macos_suites' ? /timeout-minutes: 45\n/ : /timeout-minutes: 35\n/, label);
+          if (name === 'linux_suites') {
+            assert.match(step, /timeout-minutes: \$\{\{ matrix\.groups && 160 \|\| 35 \}\}\n/, label);
+            assert.match(step, /timeout --kill-after=15s 35m python3 -B tests\/ci\/run_selected\.py/, label);
+          } else {
+            assert.match(step, name === 'macos_suites' ? /timeout-minutes: 45\n/ : /timeout-minutes: 35\n/, label);
+          }
         } else {
           assert.match(step, /name: Bisect .*promotion batch/, `${label} introduced an unrelated step cap`);
           assert.match(step, /timeout-minutes: 240\n/, label);
@@ -642,13 +696,37 @@ test('a bad compaction bridge response suppresses only the build publication', (
   try {
     for (const report of reports) {
       assert.deepEqual(publicationKeys(env, () => report),
-        {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner'});
+        {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner', screen: ''});
     }
     assert.deepEqual(publicationKeys(env, () => { throw new Error('child failed'); }),
-      {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner'});
+      {compiler: 'compiler', build: '', packages: 'packages', runner: 'runner', screen: ''});
   } finally { console.log = originalLog; }
   assert.equal(messages.length, reports.length + 1);
   assert.ok(messages.every(line => line.startsWith('Build cache publication declined: ')));
+});
+
+test('the shared cache policy publishes an observer only from eligible complete work', () => {
+  const key = 'exact-screen-key';
+  for (const source of ['refs/heads/main', 'refs/pull/42/merge']) {
+    for (const publish of ['true', 'false']) {
+      for (const hit of ['true', 'false', '']) {
+        for (const setup of ['success', 'failure']) {
+          for (const work of ['success', 'failure', 'cancelled', 'skipped']) {
+            const env = {...publisherEnv(work), GITHUB_REF: source, SETUP_OUTCOME: setup,
+              RUI_CACHE_SCREEN_KEY: key, RUI_CACHE_SCREEN_HIT: hit, RUI_CACHE_SCREEN_PUBLISH: publish};
+            const allowed = source === 'refs/heads/main' && publish === 'true' && hit !== 'true' &&
+              setup === 'success' && work === 'success';
+            assert.equal(publicationKeys(env, () => ({key: ''})).screen, allowed ? key : '');
+          }
+        }
+      }
+    }
+  }
+  const publisher = readFileSync(`${__dirname}/../../.github/actions/setup/caches/action.yml`, 'utf8');
+  assert.match(publisher, /publication-key: \$\{\{ steps.save-keys.outputs.screen-key \}\}/);
+  const observer = readFileSync(`${__dirname}/../../.github/actions/setup/screen-cache/action.yml`, 'utf8');
+  assert.match(observer, /key: \$\{\{ inputs.publication-key \}\}/);
+  assert.doesNotMatch(observer, /^\s+restore-keys:/m);
 });
 
 test('real publication bridge declines untrimmed Linux partials and complete candidates without qualified work', () => {
@@ -676,40 +754,51 @@ function saveGuard(step, values, successful) {
   });
 }
 
+test('historical executable publishes only after its pinned build succeeds', () => {
+  const root = `${__dirname}/../..`;
+  const maintenance = workflowJobs(readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8'));
+  const steps = workflowSteps(maintenance.previous_release);
+  const compile = steps.findIndex(step => step.includes('id: compile'));
+  const publish = steps.findIndex(step => step.includes('uses: actions/upload-artifact@'));
+  assert.ok(compile >= 0 && publish > compile);
+  assert.match(maintenance.previous_release, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(steps[compile], /steps\.historical\.outputs\.rui == ''/);
+  assert.match(steps[compile], /-Doptimize=ReleaseSafe -Dcpu=baseline/);
+  assert.match(steps[publish], /success\(\) && steps\.compile\.outcome == 'success'/);
+  assert.match(steps[publish], /retention-days: 30/);
+  assert.match(steps[publish], /if-no-files-found: error/);
+  assert.doesNotMatch(maintenance.previous_release, /actions\/cache\/save@/);
+});
+
 test('every saved cache x work outcome x restore state chooses exact, partial, or none', () => {
   const root = `${__dirname}/../..`;
   const action = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
   const saves = Object.fromEntries(action.split(/(?=^    - uses: actions\/cache\/save@)/m).slice(1)
     .map(step => [step.match(/key: \$\{\{ steps.save-keys.outputs.([a-z]+)-key \}\}/)[1], step]));
   const maintenance = workflowJobs(readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8'));
-  const external = {
-    'previous-release': workflowSteps(maintenance.previous_release).find(step => step.includes('name: Publish the previous-release compilation')),
-    actionlint: workflowSteps(maintenance.baseline).find(step => step.includes('uses: actions/cache/save@')),
-  };
-  for (const [kind, step] of Object.entries(external)) {
-    assert.doesNotMatch(step, /always\(\)/, `${kind} remains save-on-success`);
-    assert.match(step, /success\(\)/);
-    assert.match(step, /outcome == 'success'/, `${kind} must finish its own work`);
-    assert.match(step, /key: \$\{\{ steps\.(?:restore|actionlint-cache).outputs.cache-primary-key \}\}/);
-  }
-  const kinds = ['compiler', 'build', 'packages', 'runner', 'previous-release', 'actionlint'];
+  const actionlint = workflowSteps(maintenance.baseline).find(step => step.includes('uses: actions/cache/save@'));
+  assert.doesNotMatch(actionlint, /always\(\)/, 'actionlint remains save-on-success');
+  assert.match(actionlint, /success\(\)/);
+  assert.match(actionlint, /steps\.actionlint-install\.outcome == 'success'/);
+  assert.match(actionlint, /key: \$\{\{ steps\.actionlint-cache.outputs.cache-primary-key \}\}/);
+  const kinds = ['compiler', 'build', 'packages', 'runner', 'actionlint'];
   const outcomes = [
     {name: 'setup/install failed', setupOutcome: 'failure', workOutcome: 'skipped', compilerReady: false, successful: false,
-      expected: ['none', 'none', 'none', 'none', 'none', 'none']},
+      expected: ['none', 'none', 'none', 'none', 'none']},
     {name: 'fetch failed after verified compiler', setupOutcome: 'failure', workOutcome: 'skipped', compilerReady: true, successful: false,
-      expected: ['exact', 'none', 'none', 'none', 'none', 'none']},
+      expected: ['exact', 'none', 'none', 'none', 'none']},
     {name: 'compile failed', setupOutcome: 'success', workOutcome: 'failure', compilerReady: true, successful: false,
-      expected: ['exact', 'partial', 'none', 'partial', 'none', 'none']},
+      expected: ['exact', 'partial', 'none', 'partial', 'none']},
     {name: 'compile step timed out', setupOutcome: 'success', workOutcome: 'failure', compilerReady: true, successful: false,
-      expected: ['exact', 'partial', 'none', 'partial', 'none', 'none']},
+      expected: ['exact', 'partial', 'none', 'partial', 'none']},
     {name: 'compile cancelled', setupOutcome: 'success', workOutcome: 'cancelled', compilerReady: true, successful: false,
-      expected: ['exact', 'partial', 'none', 'partial', 'none', 'none']},
+      expected: ['exact', 'partial', 'none', 'partial', 'none']},
     {name: 'success', setupOutcome: 'success', workOutcome: 'success', compilerReady: true, successful: true,
-      expected: ['exact', 'exact', 'exact', 'exact', 'exact', 'exact']},
+      expected: ['exact', 'exact', 'exact', 'exact', 'exact']},
     {name: 'later unrelated failure', setupOutcome: 'success', workOutcome: 'success', compilerReady: true, successful: false,
-      expected: ['exact', 'exact', 'none', 'exact', 'none', 'none']},
+      expected: ['exact', 'exact', 'none', 'exact', 'none']},
     {name: 'compile skipped', setupOutcome: 'success', workOutcome: 'skipped', compilerReady: true, successful: true,
-      expected: ['exact', 'none', 'exact', 'none', 'none', 'none']},
+      expected: ['exact', 'none', 'exact', 'none', 'none']},
   ];
   for (const outcome of outcomes) {
     for (const restore of ['exact hit', 'prefix hit', 'miss']) {
@@ -737,14 +826,13 @@ test('every saved cache x work outcome x restore state chooses exact, partial, o
             const values = {'inputs.save-only': 'true', [`steps.save-keys.outputs.${kind}-key`]: value};
             actual = saveGuard(saves[kind], values, outcome.successful) ? value : '';
           } else {
-            const prefix = kind === 'actionlint' ? 'actionlint-cache' : 'restore';
             const values = {
-              'runner.os': 'Linux', 'steps.compile.outcome': outcome.workOutcome,
+              'runner.os': 'Linux',
               'steps.actionlint-install.outcome': outcome.workOutcome,
-              [`steps.${prefix}.outputs.cache-hit`]: exactHit ? 'true' : restore === 'prefix hit' ? 'false' : '',
-              [`steps.${prefix}.outputs.cache-primary-key`]: keys[kind],
+              'steps.actionlint-cache.outputs.cache-hit': exactHit ? 'true' : restore === 'prefix hit' ? 'false' : '',
+              'steps.actionlint-cache.outputs.cache-primary-key': keys[kind],
             };
-            actual = saveGuard(external[kind], values, outcome.successful) ? keys[kind] : '';
+            actual = saveGuard(actionlint, values, outcome.successful) ? keys[kind] : '';
           }
           assert.equal(actual, expected, label);
         }
@@ -770,8 +858,25 @@ test('partial compilation restores by existing prefixes without claiming an exac
     assert.notEqual(saveKey({kind, key, setupOutcome: 'success', workOutcome: 'failure', runId: '123', runAttempt: '2'}), partial);
   }
   const setup = readFileSync(`${__dirname}/../../.github/actions/setup/action.yml`, 'utf8');
-  assert.match(setup, /- name: Fetch the screen observer's pinned package graph\n +if: .*steps\.caches\.outputs\.build-hit != 'true'/,
-    'the separate screen graph still fetches on a partial build snapshot');
+  const restore = setup.split("- name: Fetch the screen observer's pinned package graph\n")[1];
+  assert.match(restore, /if: \$\{\{ inputs\.compiled != 'true' \}\}/);
+  const script = restore.match(/^      run: \|\n((?: {8}.*\n)+)/m)[1].replace(/^ {8}/gm, '');
+  const cwd = mkdtempSync(join(tmpdir(), 'rui-screen-restore-'));
+  try {
+    mkdirSync(join(cwd, 'src'));
+    writeFileSync(join(cwd, 'src/fetch_screen_dependencies.sh'), 'echo fetched\n');
+    for (const profile of ['true', 'false']) {
+      for (const screen of ['true', 'false']) {
+        for (const restored of ['true', 'false', '']) {
+          const output = execFileSync('bash', ['-c', script], {cwd, encoding: 'utf8', env: {...process.env,
+            PROFILE_SOURCES: profile, SCREEN_NEEDED: screen, OBSERVER_RESTORED: restored}}).trim();
+          assert.equal(output, profile === 'true' || (screen === 'true' && restored !== 'true') ? 'fetched' : '');
+        }
+      }
+    }
+  } finally { rmSync(cwd, {recursive: true, force: true}); }
+  const check = readFileSync(`${__dirname}/../../.github/workflows/check.yml`, 'utf8');
+  assert.match(check, /screen-sources: \$\{\{ github\.event_name == 'workflow_dispatch' && inputs\.cache_profile \}\}/);
 });
 
 test('prune retains newest partial per build or CPU prefix independently of complete snapshots', async () => {

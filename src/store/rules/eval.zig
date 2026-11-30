@@ -29,7 +29,7 @@ pub const World = struct { tables: []const Table = &.{} };
 
 /// `TypeMismatch`: an integer compared with a text. SQLite and MySQL answer that differently (a number against a string coerces on MySQL),
 /// so a rule that does it is refused rather than answered one engine's way.
-pub const Error = error{ UnknownColumn, UnknownTable, ScopeTooDeep, MismatchedRow, BadCall, TypeMismatch };
+pub const Error = error{ UnknownColumn, UnknownTable, ScopeTooDeep, MismatchedRow, BadCall, TypeMismatch, UnboundParameter };
 
 const max_frames = 16;
 
@@ -43,6 +43,8 @@ pub const Scope = struct {
     world: World = .{},
     frames: [max_frames]Frame = undefined,
     len: usize = 0,
+    /// The values of the statement's `?n` placeholders, in order; a rule that names one beyond them is an error, never NULL.
+    params: []const Value = &.{},
 
     pub fn ofRow(world: World, alias: []const u8, columns: []const []const u8, row: []const Value) Scope {
         var scope: Scope = .{ .world = world };
@@ -83,6 +85,7 @@ pub fn eval(expr: *const Expr, scope: Scope) Error!Value {
         .int => |value| return .{ .int = value },
         .text => |value| return .{ .text = value },
         .null_value => return .null,
+        .param => |at| return if (at <= scope.params.len) scope.params[at - 1] else error.UnboundParameter,
         .cmp => |c| return try compare(c.op, try eval(c.left, scope), try eval(c.right, scope)),
         .is_null => |value| return Value.flag((try eval(value, scope)) == .null),
         .is_not_null => |value| return Value.flag((try eval(value, scope)) != .null),
@@ -375,4 +378,18 @@ test "SH-180 NOT, a set and coalesce answer unknown for NULL and nothing else" {
     try std.testing.expectEqual(i(9), try checks(first, &cols, &.{ n, n }));
     try std.testing.expectEqual(i(4), try checks(first, &cols, &.{ i(4), n }));
     try std.testing.expectEqual(n, try checks(comptime rule.oneOf(col("t", "s"), &.{ "x", "y", "z" }), &cols, &.{ n, n }));
+}
+
+test "SH-180 a bound parameter answers its value, and one the statement did not bind is an error" {
+    var cols = [_][]const u8{"n"};
+    var row = [_]Value{i(2)};
+    var scope = Scope.ofRow(.{}, "", &cols, &row);
+    const within = comptime rule.compare(.le, rule.field("n"), rule.param(1));
+    var params = [_]Value{i(2)};
+    scope.params = &params;
+    try std.testing.expectEqual(i(1), try eval(&within, scope));
+    params[0] = .null;
+    try std.testing.expectEqual(Value.null, try eval(&within, scope));
+    scope.params = &.{};
+    try std.testing.expectError(error.UnboundParameter, eval(&within, scope));
 }

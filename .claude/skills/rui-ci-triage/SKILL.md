@@ -51,8 +51,10 @@ Before blaming the commit under test or calling it a stale base, look up the sig
   Linux job budgets are unchanged; macOS is one producer (90-minute job) and one suites job (60 minutes, 45-minute step). A work-step timeout is job budget minus the documented cold-setup allowance and save reserve, only where it exceeds the recorded green duration by at least two minutes. Setup and shard restore/rebuild remain uncapped by new step deadlines; short-budget jobs retain only their job deadline. Pruning keeps the newest partial separately from the newest complete snapshot. Check the explicit save step and its upload result: step failure can save, but a job timeout, runner loss, forced cancellation or upload failure can still prevent saving. A compiler installation must finish verification before publication.
   Suspect the diff only after these are ruled out.
 - **Broken main** when the failing file or fixture is not in the PR's diff.
-  Reproduce on main HEAD before routing it to the PR's owner: `gh workflow run check.yml --ref main -f base=$(git rev-parse origin/stable)`.
+  Reproduce on main HEAD before routing it to the PR's owner: `gh workflow run check.yml --ref main -f base=$(git rev-parse origin/stable) -f full_selection=true`.
   Selection covers `base..main`, so a base at the last promoted commit selects every Linux check the merged batch touched.
+  For a failure isolated to `test-store`, run `gh workflow run check.yml --ref main -f base=$(git rev-parse origin/stable) -f 'linux_targets=["test-store"]'`.
+  For a failing `check-full` shard, use `check-full` as the target, and the two Linux partitions run.
   That dispatch runs no native macOS targets and no upgrade gate, so reproduce those on their own workflow at main HEAD instead: a native Mac failure with `gh workflow run qualify-macos.yml -f ref=main -f suite=native`, and an upgrade failure with `gh workflow run previous-release-upgrade.yml --ref main`.
   A green run that skipped the failing check proves nothing about `main`.
   If main is red, find the merged pair that crossed (two PRs green alone, broken together, or a release that shipped between a wire PR's green run and its merge), name them, and route one main fix or a revert of the later PR.

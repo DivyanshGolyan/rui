@@ -59,6 +59,7 @@ jobs:
     with:
       base: ${{ inputs.base }}
       promotion: true
+      upgrade-owns-startup: true
     # Only the runner-status token, so the caller's Mac routing can see rui-mac.
     secrets:
       MAC_RUNNER_STATUS_TOKEN: ${{ secrets.MAC_RUNNER_STATUS_TOKEN }}

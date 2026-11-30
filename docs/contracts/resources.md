@@ -82,6 +82,7 @@ On Linux with glibc, the execution loop calls `malloc_trim(0)` once each time it
 | Provider inactivity | Startup default 5 min awaiting the first body and between chunks; body bytes and heartbeats reset it; no total deadline on a progressing stream. |
 | Bash | Startup default 5 min from process start, output does not reset it; per-call positive finite override, no policy maximum. |
 | Tool excerpt | Startup default 20,000 UTF-8 bytes across the whole Bash Tool Result, no line quota; omission and path metadata are additional. |
+| PR watch pending checks | Up to 1,000 numeric Check Run IDs (8,000 bytes in the heap-owned worker per active watch), bounded by ten pages of 100 runs. Partial or truncated checks observations do not compare or replace them. |
 | Edit copy window | Reusable 16 KiB; not an expected-text, line, replacement or file limit. |
 | Diagnostics | Startup default 128 MiB, at most 16 files of floor(cap/16), 4 KiB encoded record; exports consume scratch. [Failed-response records](diagnostics.md#diagnostic-records-and-export) are separate: first 16 MiB per capture, 64 MiB and 256 records per Store, oldest first. |
 | Qualification acceptance targets | [Verification's Host qualification targets](#resources-and-accepted-host-qualification-targets) are workload acceptance targets, not runtime admission limits or per-module quotas. |

@@ -6,7 +6,7 @@ These standards own engineering methods, not runtime behavior or qualification r
 ## Contract maintenance
 
 Each requirement has one home.
-[Architecture](ARCHITECTURE.md) owns shared guarantees, terminology, and the source map.
+[Architecture](ARCHITECTURE.md) owns shared guarantees and terminology.
 The accepted-contract sections in its linked subsystem references own behavior, decisions, and rationale.
 [Verification](VERIFICATION.md) owns global evidence rules and gates; the required-evidence sections in its linked subsystem references own the cases.
 GitHub issues hold unresolved decisions and research.

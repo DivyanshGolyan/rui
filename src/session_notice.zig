@@ -159,14 +159,6 @@ pub fn follow(held: ?submission.State, published: bool, draft_empty: bool, actio
     return close(held, published, draft_empty);
 }
 
-test "a Session link leaves only where Esc would, and never past a waiting Action or command" {
-    try std.testing.expectEqual(Close.leave, follow(null, false, true, false, false));
-    try std.testing.expectEqualStrings("Esc returns to the overview once the draft is empty.", follow(null, false, false, false, false).stay);
-    try std.testing.expectEqualStrings("Esc returns to the overview once the original is confirmed.", follow(.submitting, false, true, false, false).stay);
-    try std.testing.expectEqualStrings("Links open once the Action is decided.", follow(null, false, true, true, true).stay);
-    try std.testing.expectEqualStrings("Links open once the command ends.", follow(null, false, true, false, true).stay);
-}
-
 test "SUI-14 a held original fixes its slot, action, details and in-flight over every kind and state, and opening or waiting supersedes it" {
     try std.testing.expectEqualDeep(Presentation{}, presentation(false, false, null));
     for ([_]submission.Kind{ .message, .decision }) |kind| {

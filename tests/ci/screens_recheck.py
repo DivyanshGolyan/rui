@@ -8,6 +8,7 @@ from recheck_wire_prs import check_runs, latest_run
 
 POLL_SECONDS = 5
 WAIT_SECONDS = 420
+PLAN_SCREEN_CHECK = "Require screen evidence before starting Linux"
 
 
 def current_run(api, repo, pr):
@@ -27,13 +28,22 @@ def decide(pr, repo, number, head, run, jobs, events, expired):
         return "stop", "No current PR run; its future admission will read the screens"
     ready = max((event["created_at"] for event in events if event.get("event") == "ready_for_review"), default="")
     plan = next((job for job in jobs if job["name"] == "plan"), {})
+    if plan.get("conclusion") == "skipped":
+        return "stop", "The draft run skipped planning. The next ready run will read the screens."
     triggers = {step["name"] for step in plan.get("steps", [])
                 if step["name"].startswith("PR admission trigger ")}
     associated = {str(item["number"]) for item in run.get("pull_requests", [])}
     provenance = (triggers == {f"PR admission trigger {number} ready"} and run["created_at"] >= ready
                   if triggers else associated == {str(number)} and run["created_at"] > ready)
     if not provenance:
-        return "stop", "::warning::Cannot confirm the PR or ready transition for this run; verify the current admission and rerun it if needed"
+        return "stop", "::warning::Cannot confirm the PR or ready transition for this run; check the current plan and admission, then rerun the failed screen gate if needed"
+    screen = next((step for step in plan.get("steps", []) if step["name"] == PLAN_SCREEN_CHECK), {})
+    if screen.get("conclusion") == "failure" and plan["status"] == "completed" and run["status"] == "completed":
+        return "rerun", plan["id"]
+    if screen.get("status") == "in_progress" or screen.get("conclusion") == "failure":
+        if expired:
+            return "stop", "::warning::Screen preflight did not finish; rerun the plan if it missed the published screens"
+        return "wait", None
     admission = next((job for job in jobs if job["name"] == "admission"), None)
     if admission is None or admission["status"] in ("queued", "waiting", "pending", "requested"):
         return "stop", "Admission has not started; it will read the screens"
@@ -76,7 +86,8 @@ def recheck(api, repo, number, head, *, sleep=time.sleep, clock=time.monotonic):
         if (fresh_action, fresh_value) != ("rerun", value):
             continue
         api("POST", f"repos/{repo}/actions/jobs/{value}/rerun")
-        return f"Rerun admission in run {run['id']}"
+        name = next(job["name"] for job in fresh_jobs if job.get("id") == value)
+        return f"Rerun {name} in run {run['id']}"
 
 
 if __name__ == "__main__":

@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import hashlib
 import http.server
 import io
@@ -19,15 +20,36 @@ class Gate:
         wait_for(self.release.is_set, "fixture release gate", timeout=45)
 
 
-class Releases:
+@dataclass(frozen=True)
+class ReleaseArchive:
+    version: str
+    name: str
+    archive: bytes
+    digest: str
 
-    def __init__(self, binary, version):
+    @classmethod
+    def build(cls, binary, version):
         target = os_semantics.native_release_target()
         assert target is not None, "Upgrade supports darwin-arm64, linux-x86_64 and linux-arm64"
-        self.version = version
-        self.name = f"rui-{version}-{target}.tar.gz"
-        self.archive = self.make_archive(binary)
-        self.digest = hashlib.sha256(self.archive).hexdigest()
+        root = f"rui-{version}-{target}"
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w:gz") as archive:
+            archive.add(binary, arcname=f"{root}/bin/rui", recursive=False)
+            notices = b"Synthetic Upgrade fixture notices; native executable supplied by caller.\n"
+            entry = tarfile.TarInfo(f"{root}/THIRD_PARTY_NOTICES.md")
+            entry.mode, entry.size = 0o644, len(notices)
+            archive.addfile(entry, io.BytesIO(notices))
+        data = output.getvalue()
+        return cls(version, root + ".tar.gz", data, hashlib.sha256(data).hexdigest())
+
+
+class Releases:
+
+    def __init__(self, payload):
+        self.version = payload.version
+        self.name = payload.name
+        self.archive = payload.archive
+        self.digest = payload.digest
         self.requests = []
         self.gates = {}
         self.status = {}
@@ -77,27 +99,10 @@ class Releases:
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.daemon_threads = False
         self.origin = f"http://127.0.0.1:{self.server.server_port}"
-        self.archive_path = f"/releases/download/v{version}/{self.name}"
-        self.sums_path = f"/releases/download/v{version}/SHA256SUMS"
+        self.archive_path = f"/releases/download/v{self.version}/{self.name}"
+        self.sums_path = f"/releases/download/v{self.version}/SHA256SUMS"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-
-    def make_archive(self, binary, *, invalid=False):
-        output = io.BytesIO()
-        root = self.name.removesuffix(".tar.gz")
-        with tarfile.open(fileobj=output, mode="w:gz") as archive:
-            if invalid:
-                data = b"not an executable\n"
-                entry = tarfile.TarInfo(f"{root}/bin/rui")
-                entry.mode, entry.size = 0o755, len(data)
-                archive.addfile(entry, io.BytesIO(data))
-            else:
-                archive.add(binary, arcname=f"{root}/bin/rui", recursive=False)
-            notices = b"Synthetic Upgrade fixture notices; native executable supplied by caller.\n"
-            entry = tarfile.TarInfo(f"{root}/THIRD_PARTY_NOTICES.md")
-            entry.mode, entry.size = 0o644, len(notices)
-            archive.addfile(entry, io.BytesIO(notices))
-        return output.getvalue()
 
     def gate_archive(self):
         gate = self.gates[self.archive_path] = Gate()

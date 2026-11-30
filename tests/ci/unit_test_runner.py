@@ -5,7 +5,14 @@ from pathlib import Path
 import sys
 
 
-def generate(source, times=None):
+def timing_source(name, times):
+    rows = "".join(
+        "    .{ .name = " + json.dumps(test, ensure_ascii=False) + ", .seconds = " + repr(seconds) + " },\n"
+        for test, seconds in sorted((times or {}).items()))
+    return "\nconst " + name + " = [_]@import(\"unit_test_partition\").Timing{\n" + rows + "};\n"
+
+
+def generate(source, times=None, mysql_times=None):
     needle = "builtin.test_functions"
     if needle not in source:
         raise ValueError("Zig's test runner changed: review unit root ownership")
@@ -14,9 +21,7 @@ def generate(source, times=None):
         raise ValueError("Zig's test runner changed: review unit environment initialization")
     source = source.replace(signature,
                             "pub fn main(init: std.process.Init.Minimal) void {\n    unit_environ = init.environ;")
-    timings = "\nconst unit_test_times = [_]@import(\"unit_test_partition\").Timing{\n" + "".join(
-        "    .{ .name = " + json.dumps(name, ensure_ascii=False) + ", .seconds = " + repr(seconds) + " },\n"
-        for name, seconds in sorted((times or {}).items())) + "};\n"
+    timings = timing_source("unit_test_times", times) + timing_source("mysql_test_times", mysql_times)
     return source.replace(needle, "unitTests()").rstrip() + timings + r'''
 
 var unit_environ: std.process.Environ = undefined;
@@ -63,7 +68,11 @@ fn unitTests() []const std.builtin.TestFn {
             const names = std.heap.page_allocator.alloc([]const u8, count) catch @panic("OOM");
             defer std.heap.page_allocator.free(names);
             for (selected[0..count], names) |test_fn, *name| name.* = test_fn.name;
-            const owned_times = partition.ownedTimings(std.heap.page_allocator, &unit_test_times, root) catch @panic("OOM");
+            const times: []const partition.Timing = if (mysql_test_times.len != 0 and environ.get("RUI_TEST_MYSQL_SOCKET") != null)
+                &mysql_test_times
+            else
+                &unit_test_times;
+            const owned_times = partition.ownedTimings(std.heap.page_allocator, times, root) catch @panic("OOM");
             defer std.heap.page_allocator.free(owned_times);
             const placement = partition.assign(std.heap.page_allocator, names, owned_times, shard.count) catch @panic("unit shard assignment failed");
             defer std.heap.page_allocator.free(placement);
@@ -111,14 +120,22 @@ fn filteredTests() []const std.builtin.TestFn {
 '''
 
 
+def read_times(path):
+    times = json.loads(Path(path).read_text())
+    if not isinstance(times, dict) or any(not isinstance(name, str) or not isinstance(seconds, (int, float))
+                                          or not math.isfinite(seconds) or seconds < 0
+                                          for name, seconds in times.items()):
+        raise ValueError("test times must map names to finite nonnegative seconds")
+    return times
+
+
 if __name__ == "__main__":
     arguments = sys.argv[1:]
     filtered = arguments[:1] == ["--filtered"]
     arguments = arguments[1:] if filtered else arguments
     source, output = map(Path, arguments[:2])
-    times = json.loads(Path(arguments[2]).read_text()) if len(arguments) == 3 else {}
-    if not isinstance(times, dict) or any(not isinstance(name, str) or not isinstance(seconds, (int, float))
-                                          or not math.isfinite(seconds) or seconds < 0
-                                          for name, seconds in times.items()):
-        raise ValueError("test times must map names to finite nonnegative seconds")
-    output.write_text(generate_filtered(source.read_text()) if filtered else generate(source.read_text(), times))
+    if filtered:
+        runner = generate_filtered(source.read_text())
+    else:
+        runner = generate(source.read_text(), *map(read_times, arguments[2:]))
+    output.write_text(runner)

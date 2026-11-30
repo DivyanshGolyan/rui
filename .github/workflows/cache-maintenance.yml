@@ -2,17 +2,23 @@ name: Maintain shared build caches
 on:
   push:
     branches: [main]
-    # Refresh when compatibility inputs change, not on ordinary source edits.
+    # Refresh toolchain and native dependency caches when their inputs change.
     paths:
-      - 'build.zig*'
+      - 'build.zig.zon'
+      - 'build/*.patch'
+      - 'screen-emulator/build.zig.zon'
       - 'src/build_*'
       - 'src/*.patch'
       - '.github/actions/setup/**'
       - '.github/workflows/cache-maintenance.yml'
+      - 'tests/ci/historical_upgrade_artifact.py'
       - '.github/scripts/prune-caches.cjs'
       - '.github/scripts/install-actionlint.sh'
+  workflow_dispatch:
   workflow_run:
-    workflows: [Selected checks, On-demand macOS qualification, Renderer contracts]
+    # Pull request jobs and on-demand macOS qualification only restore caches.
+    workflows: [Selected checks, Promote, Renderer contracts]
+    branches: [main]
     types: [completed]
 
 permissions:
@@ -35,7 +41,7 @@ jobs:
     needs: [baseline, compiled, runner, previous_release]
     # Job completion includes explicit failure-safe saves. workflow_run
     # skips warming but still reconciles snapshots from failed producers.
-    if: ${{ always() && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    if: ${{ always() && !github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -74,7 +80,7 @@ jobs:
         id: setup
         with:
           check-part: baseline
-      - name: Warm production compilation, not test acceptance
+      - name: Warm pinned native dependencies for the CI baseline CPU
         id: compile
         # Cache timing: green 568 s, run 43433947643; minimum margin 120 s.
         # No measured save window fits; keep the existing job deadline only.
@@ -83,8 +89,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = "$EXPECTED_ARCH"
-          zig build -Doptimize=ReleaseSafe --summary all
-          echo "Compilation cache baseline for $(git rev-parse HEAD) on $(uname -s)/$(uname -m). No test acceptance or release qualification." >> "$GITHUB_STEP_SUMMARY"
+          zig build ci-dependency-seed -Dcpu=baseline --summary all
+          echo "Native dependency cache baseline for $(git rev-parse HEAD) on $(uname -s)/$EXPECTED_ARCH." >> "$GITHUB_STEP_SUMMARY"
       - name: Save reusable caches even after failure
         if: ${{ always() }}
         uses: ./.github/actions/setup/caches
@@ -179,6 +185,7 @@ jobs:
         id: setup
         with:
           compiled: 'true'
+          publish-maker: 'true'
       # Shards get packages from the producer artifact; this has none.
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -204,8 +211,11 @@ jobs:
           setup-outcome: ${{ steps.setup.outcome == 'success' && steps.fetch.outcome == 'success' && 'success' || 'failure' }}
           work-outcome: ${{ steps.compile.outcome }}
   previous_release:
-    # The upgrade check restores this; requested refs cannot publish caches.
+    # Only trusted main publishes this historical fixture executable.
     if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -217,49 +227,53 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Find an unexpired historical executable
+        id: historical
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tests/ci/historical_upgrade_artifact.py "$RUNNER_TEMP/historical-restored" --min-days 7
       - uses: ./.github/actions/setup
         id: setup
+        if: ${{ steps.historical.outputs.rui == '' }}
         with:
           check-part: previous-release
       - name: Check out the pinned previous release
+        if: ${{ steps.historical.outputs.rui == '' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Keep in step with previous-release-upgrade.yml.
-          ref: 0e4b2225d106dd63fa9c38801188facb5e9c6335
+          ref: ${{ steps.historical.outputs.source }}
           path: .amp/previous-release
           persist-credentials: false
       - run: mv .amp/previous-release "$RUNNER_TEMP/previous-release"
-      - name: Restore the existing previous-release compilation
-        id: restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: |
-            ${{ runner.temp }}/previous-release/.zig-cache
-            ${{ runner.temp }}/previous-release/zig-pkg
-          key: rui-previous-release-${{ runner.os }}-${{ runner.arch }}-0.17.1-0e4b2225d106dd63fa9c38801188facb5e9c6335
+        if: ${{ steps.historical.outputs.rui == '' }}
       - name: Build the previous release as its installer does
         id: compile
         # Cache timing: green 354 s, run 43381025988; minimum margin 120 s.
         # Limit = job budget - cold setup allowance - save reserve.
         timeout-minutes: 17
-        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
+        if: ${{ steps.historical.outputs.rui == '' }}
         working-directory: ${{ runner.temp }}/previous-release
+        env:
+          HISTORICAL_SOURCE: ${{ steps.historical.outputs.source }}
+          HISTORICAL_COMPILER: ${{ steps.historical.outputs.compiler }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HISTORICAL_SOURCE"
+          test "$(zig version)" = "$HISTORICAL_COMPILER"
           bash src/fetch_dependencies.sh
-          zig build -Doptimize=ReleaseSafe --prefix "$RUNNER_TEMP/previous-install" --summary all
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix "$RUNNER_TEMP/previous-install" --summary all
       - name: Save completed setup caches
-        if: ${{ success() }}
+        if: ${{ success() && steps.setup.outcome == 'success' }}
         uses: ./.github/actions/setup/caches
         with:
           save-only: 'true'
           setup-outcome: ${{ steps.setup.outcome }}
           work-outcome: ${{ steps.compile.outcome }}
-      - name: Publish the previous-release compilation
-        if: ${{ success() && steps.compile.outcome == 'success' && steps.restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-primary-key != '' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Publish the previous-release executable
+        if: ${{ success() && steps.compile.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: |
-            ${{ runner.temp }}/previous-release/.zig-cache
-            ${{ runner.temp }}/previous-release/zig-pkg
-          key: ${{ steps.restore.outputs.cache-primary-key }}
+          name: ${{ steps.historical.outputs.name }}
+          path: ${{ runner.temp }}/previous-install/bin/rui
+          retention-days: 30
+          if-no-files-found: error

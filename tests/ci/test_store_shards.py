@@ -92,13 +92,16 @@ class LauncherTest(unittest.TestCase):
             names = list(dict.fromkeys(re.findall(r"(?:store\.test\.|test\.)[a-z]+", text)))
         if names == "exclusive":
             inventory = "    i = int(os.environ.get('RUI_UNIT_SHARD', '0/1').split('/')[0])\n    names = (['store.test.exclusive'] if i == 0 else []) + ['store.test.normal' + str(i)]\n"
+        elif names == "wide":
+            inventory = ("    index,count = map(int, os.environ['RUI_UNIT_SHARD'].split('/'))\n"
+                         "    names = ['store.test.case' + str(i) for i in range(160) if i % count == index]\n")
         else:
             inventory = "    names = ['store.test.' + os.environ['RUI_UNIT_SHARD'].split('/')[0]]\n" if names == "shard" else f"    names = {names!r}\n"
         preamble = (
             "import sys, os, struct\n"
             "if '--listen=-' in sys.argv:\n"
             + inventory +
-            ("    if os.environ.get('RUI_UNIT_EXCLUSIVE'): names = ['store.test.exclusive']\n" if names == "exclusive" else "    if os.environ.get('RUI_UNIT_EXCLUSIVE'): names = []\n") +
+            ("    if 'RUI_UNIT_EXCLUSIVE' in os.environ: names = ['store.test.exclusive']\n" if names == "exclusive" else "    if 'RUI_UNIT_EXCLUSIVE' in os.environ: names = []\n") +
             "    strings = b'\\0'; offsets = []\n"
             "    for name in names:\n"
             "        offsets.append(len(strings)); strings += name.encode() + b'\\0'\n"
@@ -137,6 +140,87 @@ class LauncherTest(unittest.TestCase):
         self.assertEqual(shards.live_engines.parse_record(Path(shards.live_engines.accepted(str(record))).read_text()),
                          {"prepares": shards.SHARD_COUNT, "migrations": 1, "conformance": shards.SHARD_COUNT})
 
+    def test_cli_runs_all_sqlite_shards_and_only_selected_live_mysql_tests(self):
+        events = self.directory / "events"
+        record = self.directory / "record"
+        gates = [self.directory / f"gate-{name}" for name in ("0", "1", "2", "3", "mysql")]
+        for gate in gates:
+            os.mkfifo(gate)
+        self.script(
+            "from pathlib import Path\n"
+            "assert 'RUI_STORE_MYSQL_ONLY' not in os.environ\n"
+            "assert 'RUI_TEST_UNRELATED_ENV' not in os.environ\n"
+            "shard = os.environ['RUI_UNIT_SHARD']\n"
+            f"directory = Path({str(self.directory)!r})\n"
+            "name = 'mysql' if os.environ.get('RUI_TEST_MYSQL_SOCKET') else shard.split('/')[0]\n"
+            "(directory / ('ready-' + name)).touch()\n"
+            "with open(directory / ('gate-' + name)) as gate: gate.read()\n"
+            "if name == 'mysql':\n"
+            "    selected = os.environ['RUI_UNIT_ONLY']\n"
+            "    event = 'mysql ' + selected + ' ' + shard\n"
+            "    Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=1 migrations=1 conformance=1\\n')\n"
+            "else:\n"
+            "    assert 'RUI_UNIT_ONLY' not in os.environ\n"
+            "    assert 'RUI_TEST_MYSQL_RECORD' not in os.environ\n"
+            "    event = 'sqlite ' + shard\n"
+            f"with open({str(events)!r}, 'a') as stream: stream.write(event + '\\n')\n"
+            "print('1/1 store.test.' + shard.split('/')[0] + '...OK', flush=True)\n", names="shard")
+        with self.release_gates(lambda: all((self.directory / gate.name.replace("gate-", "ready-")).exists()
+                                            for gate in gates), gates):
+            result = subprocess.run(
+                [sys.executable, "-B", str(ROOT / "tests/ci/store_shards.py"), "run", str(self.binary), "--timeout", "30"],
+                env=dict(os.environ, RUI_UNIT_SHARD_COUNT="4", RUI_TEST_UNRELATED_ENV="unset in fixture",
+                         RUI_TEST_REQUIRE_ENGINES="sqlite,mysql", RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"),
+                         RUI_TEST_MYSQL_RECORD=str(record), RUI_STORE_MYSQL_ONLY="store.test.0"),
+                capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        launches = events.read_text().splitlines()
+        self.assertCountEqual(launches, [*(f"sqlite {index}/4" for index in range(4)), "mysql store.test.0 0/1"])
+        self.assertEqual(shards.live_engines.parse_record(Path(shards.live_engines.accepted(str(record))).read_text()),
+                         {"prepares": 1, "migrations": 1, "conformance": 1})
+
+    def test_scoped_sqlite_failure_clears_the_previous_mysql_proof(self):
+        record = self.directory / "record"
+        proof = Path(shards.live_engines.accepted(str(record)))
+        proof.write_text("prepares=1 migrations=1 conformance=1\n")
+        self.script(
+            "from pathlib import Path\n"
+            "index = os.environ['RUI_UNIT_SHARD'].split('/')[0]\n"
+            "if os.environ.get('RUI_TEST_MYSQL_SOCKET'):\n"
+            "    Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=1 migrations=1 conformance=1\\n')\n"
+            "    print('1/1 store.test.' + index + '...OK', flush=True)\n"
+            "else:\n"
+            "    print('1/1 store.test.' + index + '...FAIL (Expected)', flush=True)\n"
+            "    raise SystemExit(1)\n", names="shard")
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tests/ci/store_shards.py"), "run", str(self.binary), "--timeout", "30"],
+            env=dict(os.environ, RUI_TEST_REQUIRE_ENGINES="sqlite,mysql",
+                     RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"),
+                     RUI_TEST_MYSQL_RECORD=str(record), RUI_STORE_MYSQL_ONLY="store.test.0"),
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertFalse(proof.exists())
+
+    def test_large_scoped_selection_uses_all_balanced_workers_and_joins_their_evidence(self):
+        record = self.directory / "record"
+        workers = self.directory / "workers"
+        self.script(
+            "from pathlib import Path\n"
+            "index,count = map(int, os.environ['RUI_UNIT_SHARD'].split('/'))\n"
+            f"with open({str(workers)!r}, 'a') as log: log.write(f'{{index}}/{{count}}\\n')\n"
+            "if index == 0:\n"
+            "    Path(os.environ['RUI_TEST_MYSQL_RECORD']).write_text('prepares=1 migrations=1 conformance=1\\n')\n"
+            "cases = [i for i in range(160) if i % count == index]\n"
+            "for j, case in enumerate(cases, 1): print(f'{j}/{len(cases)} store.test.case{case}...OK', flush=True)\n",
+            names="wide")
+        env = dict(os.environ, RUI_UNIT_ONLY="store.test.", RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"),
+                   RUI_TEST_MYSQL_RECORD=str(record))
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(shards.run(self.binary, [], 60, "run", env), 0)
+        self.assertCountEqual(workers.read_text().splitlines(), [f"{index}/4" for index in range(4)])
+        self.assertEqual(shards.live_engines.parse_record(Path(shards.live_engines.accepted(str(record))).read_text()),
+                         {"prepares": 1, "migrations": 1, "conformance": 1})
+
     def test_shard_zero_finishes_global_mutations_before_peers_start(self):
         gate = self.directory / "global gate"
         ready = self.directory / "global ready"
@@ -154,7 +238,7 @@ class LauncherTest(unittest.TestCase):
             "else:\n"
             f"    assert Path({str(done)!r}).exists(), 'peer overlapped SET GLOBAL'\n"
             "    print('1/1 store.test.normal' + str(i) + '...OK', flush=True)\n", names="exclusive")
-        environ = dict(os.environ)
+        environ = dict(os.environ, RUI_TEST_MYSQL_SOCKET=str(self.directory / "mysql.sock"))
         environ.pop(shards.live_engines.MYSQL_RECORD, None)
         with self.release_gates(ready.exists, [gate]):
             with redirect_stdout(io.StringIO()):
@@ -594,16 +678,20 @@ class CompilerShardTest(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("RUI_TEST_STORE_BINARY"), "set RUI_TEST_STORE_BINARY for the complete compiled Store inventory")
 class StoreInventoryTest(unittest.TestCase):
-    def test_exclusive_prelude_contains_histories_and_handler_comparison_for_k_1_through_8(self):
+    def test_exclusive_prelude_contains_server_globals_and_isolated_load_cases_for_k_1_through_8(self):
         binary = os.environ["RUI_TEST_STORE_BINARY"]
         with patch.dict(os.environ, RUI_UNIT_EXCLUSIVE="1"):
             exclusive = inventories.query(binary)
-        isolated = {
+        histories = {
             "store.tests.model_admission.test.model admission work excludes accepted compaction base history, in rounds",
             "store.tests.model_admission.test.model admission work excludes usage-covered accepted tool and instruction history, in rounds",
+        }
+        isolated = {
             "store.mysql_testing.test.store.mysql obligation reconciliation reads stay flat in completed Turn history",
+            "store.tests.session_list.test.SL-1: Session list rolls up eligible descendants beyond the page",
         }
         self.assertTrue(isolated.issubset(exclusive))
+        self.assertTrue(histories.isdisjoint(exclusive))
         self.assertEqual(len(exclusive), 7 + len(isolated))
         self.assertEqual(len(exclusive), len(set(exclusive)))
         for count in range(1, 9):

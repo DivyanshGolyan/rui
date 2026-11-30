@@ -14,8 +14,14 @@ pub fn build(b: *std.Build) void {
     const pr_ci = b.option(bool, "pr-ci", "Use the Linux x86_64 PR-only integration artifact") orelse false;
     const ci_targets = b.option([]const u8, "ci-targets", "Comma-separated CI targets to compile");
     const ci_part = b.option(ci_module.CiPart, "ci-part", "Which selected CI compiles this producer emits") orelse .all;
-    const ci: ci_module.CiArtifacts = .{ .b = b, .directory = b.option([]const u8, "ci-artifacts", "Verified native CI executables") };
+    const ci: ci_module.CiArtifacts = .{
+        .b = b,
+        .directory = b.option([]const u8, "ci-artifacts", "Verified native CI executables"),
+        .fresh_tests = b.option(bool, "ci-fresh-tests", "Run every Zig test in the in-place CI graph") orelse false,
+    };
+    const ci_screen_observer = b.option([]const u8, "ci-screen-observer", "Verified baseline CI screen observer");
     const ci_mode = ci_targets != null or ci.directory != null;
+    if (ci_screen_observer != null and ci_targets == null) @panic("A cached screen observer is only used by CI producers");
     const ci_query: std.Target.Query = .{ .cpu_model = .baseline };
     const target = b.standardTargetOptions(.{ .default_target = if (ci_mode) ci_query else .{} });
     const optimize = b.standardOptimizeOption(.{});
@@ -28,6 +34,7 @@ pub fn build(b: *std.Build) void {
     // CPU. The check above makes CI's target the native platform with the baseline CPU. Dependencies share
     // graph.host, so this must come before any b.dependency call.
     if (ci_mode) b.graph.host = target;
+    product.addTranslationContract(b);
     const ci_cpu = std.json.Stringify.valueAlloc(b.allocator, .{
         .policy = "baseline",
         .arch = @tagName(target.result.cpu.arch),
@@ -42,6 +49,7 @@ pub fn build(b: *std.Build) void {
         if (!std.mem.eql(u8, recorded, ci_cpu)) @panic("CI CPU identity mismatch");
     }
     const pinned_transport = product.addPinnedTransport(b, target);
+    product.addDependencyCacheSeed(b, target, pinned_transport);
 
     const test_pauses = b.option(bool, "test-pauses", "Enable test pause points in the product executable") orelse false;
     const rui = if (test_pauses) product.addPauseRui(b, target, optimize, "rui", pinned_transport) else product.addRui(b, target, optimize, "rui", pinned_transport);
@@ -51,9 +59,17 @@ pub fn build(b: *std.Build) void {
     const test_filters = b.option([]const []const u8, "test-filter", "Run tests whose names contain this text (repeatable)") orelse &.{};
     if (ci.directory != null and test_filters.len != 0) @panic("CI artifacts contain unfiltered tests");
     const model_queue_output = b.option([]const u8, "model-queue-output", "Write model-queue qualification JSON to this path");
-    const units = unit_module.add(b, ci, target, pinned_transport, test_filters, pr_ci);
+    const units = unit_module.add(b, ci, target, pinned_transport, test_filters, pr_ci, ci_mode);
     const ci_names = ci_module.nameTests(b, ci, target, optimize);
-    if (test_filters.len == 0) b.top_level_steps.get("test-logic").?.step.dependOn(ci_names);
+    if (test_filters.len == 0) {
+        const logic = &b.top_level_steps.get("test-logic").?.step;
+        logic.dependOn(ci_names);
+        const modes = b.addSystemCommand(&.{ "python3", "-B" });
+        modes.addFileArg(b.path("tests/ci/product_build_modes.py"));
+        modes.addArg(b.graph.zig_exe);
+        modes.has_side_effects = true;
+        logic.dependOn(&modes.step);
+    }
     @import("build/vaxis_clipboard.zig").add(b, ci, target, optimize, ci_names);
     var unit_runs = units.runs;
 
@@ -125,12 +141,26 @@ pub fn build(b: *std.Build) void {
     product.configureTerminalEditor(b, terminal_notice);
 
     const production_safe = product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport);
-    const release_safe_compile = if (pr_ci) product.addIntegrationRui(b, target, "rui-pr-check", pinned_transport, pr_ci, product.buildIdentity(b)) else production_safe;
+    const pr_actor_core: ?*std.Build.Step.Compile = shared: {
+        if (!pr_ci) break :shared null;
+        var selected = std.mem.splitScalar(u8, ci_targets orelse break :shared null, ',');
+        while (selected.next()) |name| {
+            if (std.mem.eql(u8, name, "upgrade-integration"))
+                break :shared product.addPrActorCore(b, target, pinned_transport);
+        }
+        break :shared null;
+    };
+    const release_safe_compile = if (pr_actor_core) |core|
+        product.linkPrActor(b, core, "rui-pr-check", product.buildIdentity(b))
+    else if (pr_ci)
+        product.addIntegrationRui(b, target, "rui-pr-check", pinned_transport, pr_ci, product.buildIdentity(b))
+    else
+        production_safe;
     // Promotion tests the release archive's own executable instead of compiling a second ReleaseSafe rui.
     const rui_under_test = b.option([]const u8, "rui-under-test", "Run ReleaseSafe integrations against this prebuilt rui instead of compiling one");
     const release_safe: std.Build.LazyPath = if (rui_under_test) |path| .{ .cwd_relative = path } else ci.path(release_safe_compile);
     const debug = product.addRui(b, target, .Debug, "rui-debug-check", pinned_transport);
-    const pause_rui = product.addPauseIntegrationRui(b, target, "rui-pause-check", pinned_transport, pr_ci);
+    const pause_rui = product.addPauseIntegrationRui(b, target, "rui-pause-check", pinned_transport, pr_ci, ci_mode);
     const pause_fixture = b.addExecutable(.{
         .name = "pause-socket-fixture",
         .root_module = b.createModule(.{
@@ -142,7 +172,7 @@ pub fn build(b: *std.Build) void {
     });
     product.configurePauses(b, pause_fixture, true);
     _ = product.useOs(b, pause_fixture.root_module);
-    const screen_emulator = screen_module.addScreenEmulator(b, ci, ci_mode);
+    const screen_emulator = screen_module.addScreenEmulator(b, ci, ci_mode, ci_screen_observer);
     const screen = screen_emulator.library;
     const screen_emulator_step = b.step("screen-emulator", "Install the PTY screen observer's libghostty-vt, for harnesses outside build steps");
     screen_emulator_step.dependOn(&b.addInstallLibFile(screen_emulator.library, screen_emulator.name).step);
@@ -187,7 +217,7 @@ pub fn build(b: *std.Build) void {
         .root_module = b.createModule(.{ .root_source_file = b.path("src/tests.zig"), .target = target, .optimize = .ReleaseSafe }),
         .filters = &.{"seed CLI mixed parts fixture"},
     });
-    product.configureUnitRoot(b, public_parts_seed, target, pinned_transport);
+    product.configureUnitRoot(b, public_parts_seed, target, pinned_transport, null);
     const public_parts_integration = b.addSystemCommand(&.{ "python3", "-B" });
     public_parts_integration.addFileArg(b.path("tests/integration/public_parts_integration.py"));
     public_parts_integration.addFileArg(release_safe);
@@ -372,10 +402,12 @@ pub fn build(b: *std.Build) void {
     const host_status_step = b.step("host-status-integration", "Run native Host information and lease observation cases");
     host_status_step.dependOn(&host_status_integration.step);
 
-    const upgrade_release = product.addIntegrationRui(b, target, "rui-upgrade-release-fixture", pinned_transport, pr_ci, .{
-        .version = b.fmt("0.{d}.10000", .{product.schemaVersion(b)}),
-        .revision = product.buildIdentity(b).revision,
-    });
+    var upgrade_identity = product.buildIdentity(b);
+    upgrade_identity.version = b.fmt("0.{d}.10000", .{product.schemaVersion(b)});
+    const upgrade_release = if (pr_actor_core) |core|
+        product.linkPrActor(b, core, "rui-upgrade-release-fixture", upgrade_identity)
+    else
+        product.addIntegrationRui(b, target, "rui-upgrade-release-fixture", pinned_transport, pr_ci, upgrade_identity);
     // Keep PR archive work representative of stripped Linux release payloads.
     if (pr_ci) upgrade_release.root_module.strip = true;
     const upgrade_fixture_step = b.step("upgrade-fixture", "Build the same-source native actor with synthetic release identity for upgrade evidence");
@@ -384,7 +416,7 @@ pub fn build(b: *std.Build) void {
     upgrade_integration.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
     upgrade_integration.addArg("python3");
     upgrade_integration.addFileArg(b.path("tests/integration/upgrade_integration.py"));
-    upgrade_integration.addFileArg(ci.path(upgrade_release));
+    upgrade_integration.addFileArg(if (rui_under_test != null) release_safe else ci.path(upgrade_release));
     const upgrade_step = b.step("upgrade-integration", "Run isolated release publication and exact Host upgrade lifecycle cases");
     upgrade_step.dependOn(&upgrade_integration.step);
 
@@ -469,7 +501,7 @@ pub fn build(b: *std.Build) void {
     format.addDirectoryArg(b.path("build"));
     format.addDirectoryArg(b.path("src"));
     format.addDirectoryArg(b.path("tests/ci/deep_modules"));
-    const release_small = product.addRui(b, target, .ReleaseSmall, "rui-release-small-check", pinned_transport);
+    const release_small = product.addRuiBuildCheck(b, target, .ReleaseSmall, "rui-release-small-check", pinned_transport);
     const fast_integrations = screen_module.screenCommand(b, screen, &.{"env"});
     fast_integrations.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
     fast_integrations.addPrefixedFileArg("RUI_TEST_PAUSE_BINARY=", ci.path(pause_rui));
@@ -547,7 +579,9 @@ pub fn build(b: *std.Build) void {
         native_gate.dependOn(&units.run_renderer_allocation.step);
         native_gate.dependOn(&units.run_os_tests.step);
     }
-    if (!pr_ci) process_integrations.addFileInput(ci.path(release_small));
+    // A prebuilt ReleaseSafe executable is the product under test. Keep the
+    // extra compile-mode check in the local graph and CI's source fallback.
+    if (!pr_ci and rui_under_test == null) process_integrations.addFileInput(ci.path(release_small));
     full_check_step.dependOn(&process_integrations.step);
 
     const sqlite_shell = measurement_module.addCheck(b, ci, target, release_safe);

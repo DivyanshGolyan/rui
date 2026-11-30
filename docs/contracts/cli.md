@@ -251,10 +251,7 @@ A catalog entry accepts exactly its listed efforts; an unlisted model accepts ev
 A provider refusal of an effort update follows [effort inside the history](model-io.md#effort-inside-the-history), not a configuration rejection.
 
 Omitted fresh effort resolves from the applicable saved preference, then `low` if accepted, otherwise the lowest listed effort, otherwise none; an explicit effort or reset wins.
-The `codex` and `chatgpt` connections use a 244,800-token provider trigger.
-Every connection is also capped at 90% of the selected catalog window and at 90% of the model's listed price step (272,000 tokens for `gpt-6.1-sol`, `gpt-6.1-terra` and `gpt-6.2-sol`, so 244,800).
-`gpt-5.3-codex-spark` therefore defaults to 115,200.
-Resetting compactAt applies the same rule, omitted updates preserve settings and frozen Operations never change.
+See [model request compaction](model-io.md#model-requests-continuation-and-compaction) for threshold policy.
 
 Live model lists (a Host's OpenAI key list and ChatGPT plan list behind [`/v1/model-list`](inspection.md#public-session-activity)) supply IDs only: windows and efforts always come from the selected catalog.
 ChatGPT device sign-in uses the selected catalog's OpenAI IDs because its backend publishes no list.

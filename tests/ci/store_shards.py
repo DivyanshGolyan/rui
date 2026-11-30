@@ -276,15 +276,56 @@ def split_mysql(environ):
     return sqlite, mysql
 
 
-def run(binary, arguments, timeout, mode, environ, output=None):
+def run_scoped_engines(binary, arguments, timeout, sqlite, mysql, output):
+    record = mysql.get(live_engines.MYSQL_RECORD)
+    if record:
+        Path(live_engines.accepted(record)).unlink(missing_ok=True)
+    stop = threading.Event()
+
+    def engine(env):
+        try:
+            code = run(binary, arguments, timeout, "run", env, output, stop=stop)
+        except BaseException:
+            stop.set()
+            raise
+        if code:
+            stop.set()
+        return code
+
+    print(f"Store root: every test on SQLite alongside MySQL selection {mysql['RUI_UNIT_ONLY']}", flush=True)
+    with tempfile.TemporaryDirectory(prefix="rui-store-engines-", dir=Path(record).parent if record else None) as directory:
+        if record:
+            mysql[live_engines.MYSQL_RECORD] = str(Path(directory) / "mysql")
+        with cancellation(stop) as caught, ThreadPoolExecutor(max_workers=2) as pool:
+            running = [pool.submit(engine, env) for env in (sqlite, mysql)]
+            statuses = [worker.result() for worker in as_completed(running)]
+        if caught:
+            return 128 + caught[0]
+        if any(statuses):
+            return next((status for status in statuses if status not in (0, 130)), 130)
+        if record:
+            proof = Path(live_engines.accepted(mysql[live_engines.MYSQL_RECORD]))
+            proof.replace(live_engines.accepted(record))
+    return 0
+
+
+def run(binary, arguments, timeout, mode, environ, output=None, *, stop=None):
     if mode == "run" and (split := split_mysql(environ)):
-        sqlite, mysql = split
-        print(f"Store root: every test on SQLite, then on MySQL only {mysql['RUI_UNIT_ONLY']}", flush=True)
-        return run(binary, arguments, timeout, mode, sqlite, output) or run(binary, arguments, timeout, mode, mysql, output)
+        return run_scoped_engines(binary, arguments, timeout, *split, output)
     started = time.monotonic()
     record = environ.get(live_engines.MYSQL_RECORD)
-    count = 1 if environ.get("RUI_UNIT_ONLY") else SHARD_COUNT if mode in ("run", "native") else 1
-    stop = threading.Event()
+    scoped = bool(environ.get("RUI_UNIT_ONLY"))
+    scoped_mysql = scoped and mode == "run" and bool(environ.get(live_engines.MYSQL_SOCKET))
+    count = 1 if scoped else SHARD_COUNT if mode in ("run", "native") else 1
+    if scoped_mysql:
+        inventory_env = dict(environ, RUI_UNIT_SHARD="0/1")
+        inventory_env.pop("RUI_UNIT_EXCLUSIVE", None)
+        selected = metadata.query(binary, timeout=min(30, timeout), environ=inventory_env)
+        # Avoid starting several database fixtures for a narrow witness. A
+        # broad selection can use the same balanced workers as the full root.
+        count = min(SHARD_COUNT, max(1, len(selected) // 32))
+    if stop is None:
+        stop = threading.Event()
     test_timeout = duration(environ["RUI_UNIT_TEST_TIMEOUT"]) if environ.get("RUI_UNIT_TEST_TIMEOUT") else None
     with tempfile.TemporaryDirectory(prefix="rui-store-shards-") as directory:
         jobs = []
@@ -315,8 +356,11 @@ def run(binary, arguments, timeout, mode, environ, output=None):
         results = []
         with cancellation(stop) as caught, live_engines.mysql_lease(environ, exclusive=mode != "native", timeout=timeout, stop=stop) as lock, ThreadPoolExecutor(max_workers=count) as pool:
             released = threading.Event()
-            exclusive_count = len(metadata.query(binary, timeout=min(30, timeout),
-                                  environ=dict(jobs[0][0], RUI_UNIT_EXCLUSIVE="1"))) if mode == "run" else 0
+            # Without the live MySQL server, these tests have no shared state.
+            exclusive_count = None
+            if mode == "run" and lock is not None:
+                exclusive_count = len(metadata.query(binary, timeout=min(30, timeout),
+                                      environ=dict(jobs[0][0], RUI_UNIT_EXCLUSIVE="1")))
             def release():
                 if not released.is_set():
                     if lock is not None:
@@ -327,7 +371,7 @@ def run(binary, arguments, timeout, mode, environ, output=None):
             def first():
                 try:
                     result = execute(binary, arguments, jobs[0][0], timeout, jobs[0][1], stop, test_timeout,
-                                     exclusive_count if mode == "run" else None, release if mode == "run" else None)
+                                     exclusive_count, release if exclusive_count is not None else None)
                     if result.status:
                         stop.set()
                     return result
@@ -364,13 +408,20 @@ def run(binary, arguments, timeout, mode, environ, output=None):
             for name, seconds in top:
                 print(f"{seconds:.3f}s {name}")
         if record and mode == "run":
+            if scoped_mysql and count > 1:
+                # Some scoped shards may contain only SQLite-only checks.
+                # Their runnable inventory still passed, and at least one
+                # shard must have produced the live-engine proof.
+                records = [path for path in records if Path(path).is_file()]
+                if not records:
+                    raise ValueError("no scoped shard recorded a live MySQL check")
             merge_records(records, live_engines.accepted(record))
         print(f"{'Store root' if mode == 'run' else mode} wall: {time.monotonic() - started:.3f}s; "
               f"{sum(len(result.tests) for result in results)} tests across {count} processes", flush=True)
     return 0
 
 
-def main(argv=None):
+def main(argv=None, *, mysql_only=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("mode", choices=("run", "native", "aggregate", "measure"))
     parser.add_argument("binary")
@@ -381,13 +432,19 @@ def main(argv=None):
         parser.error("timeout must be finite and positive")
     if args.mode == "measure" and "mysql" not in os.environ.get(live_engines.REQUIRE, "").split(","):
         parser.error("measurement requires live MySQL in RUI_TEST_REQUIRE_ENGINES")
+    environ = os.environ
+    if args.mode == "run" and mysql_only and environ.get(live_engines.MYSQL_SOCKET):
+        environ = dict(environ, **{MYSQL_ONLY: mysql_only})
     try:
-        return run(args.binary, arguments, args.timeout, args.mode, os.environ, args.output)
+        return run(args.binary, arguments, args.timeout, args.mode, environ, args.output)
     except (OSError, ValueError) as error:
         print(f"unit root gate failed: {Path(args.binary).name}: {error}", file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
+    # Only this launcher needs the selection. Keep fixture sanitization at
+    # the process boundary and pass the selection directly to its owner.
+    mysql_only = os.environ.get(MYSQL_ONLY)
     host_process.enter()
-    sys.exit(main())
+    sys.exit(main(mysql_only=mysql_only))

@@ -18,7 +18,7 @@ pub const UnitRoot = struct {
 
 pub const roots = [_]UnitRoot{
     .{ .id = .native, .name = "unit-native", .source = "src/tests.zig", .target = "test-native", .partition = "native" },
-    .{ .id = .store, .name = "unit-store", .source = "src/tests.zig", .target = "test-store", .partition = "store" },
+    .{ .id = .store, .name = "unit-store", .source = "src/store_tests.zig", .target = "test-store", .partition = "store" },
     .{ .id = .filtered, .name = "test", .source = "src/tests.zig", .target = "test", .filtered_only = true },
     .{ .id = .deadline, .name = "deadline-witness", .source = "src/tests.zig", .target = "test-full", .filter = "Host processing wait does not consume response transfer inactivity" },
     .{ .id = .logic, .name = "test", .source = "src/logic_tests.zig", .target = "test-logic-only" },
@@ -133,7 +133,7 @@ pub const Units = struct {
     run_os_tests: *std.Build.Step.Run,
 };
 
-pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pinned_transport: ?product.PinnedTransport, test_filters: []const []const u8, pr_ci: bool) Units {
+pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pinned_transport: ?product.PinnedTransport, test_filters: []const []const u8, pr_ci: bool, ci_mode: bool) Units {
     const native_group = group(.native_pair);
     if (native_group.roots.len == 0) @panic("Native group must contain a unit root");
     const identities = b.allocator.alloc(UnitRoot.Id, if (test_filters.len == 0) unit_partition.roots.len else 1) catch @panic("OOM");
@@ -141,14 +141,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     const tests = b.allocator.alloc(*std.Build.Step.Compile, identities.len) catch @panic("OOM");
     var runs: Runs = .initFill(null);
     const unit_filters = if (test_filters.len == 0) unitFilters(b) else undefined;
-    const unit_runner: ?std.Build.LazyPath = if (test_filters.len == 0) runner: {
-        const generate = b.addSystemCommand(&.{ "python3", "-B" });
-        generate.addFileArg(b.path("tests/ci/unit_test_runner.py"));
-        generate.addFileArg(std.Build.LazyPath.zig_lib.path(b, "compiler/test_runner.zig"));
-        const output = generate.addOutputFileArg("unit_test_runner.zig");
-        generate.addFileArg(b.path("tests/ci/unit_test_times.json"));
-        break :runner output;
-    } else null;
+    const debug_macos_units = darwin.useDebugUnitRoots(ci_mode, test_filters.len, target);
     const filtered_runner: ?std.Build.Step.Compile.TestRunner = if (test_filters.len != 0) runner: {
         const generate = b.addSystemCommand(&.{ "python3", "-B" });
         generate.addFileArg(b.path("tests/ci/unit_test_runner.py"));
@@ -159,18 +152,30 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     const native_step = b.step(root(.native).target, "Run non-Store unit tests");
     const store_step = b.step(root(.store).target, "Run Store unit tests");
     for (tests, identities) |*entry, identity| {
+        const unit_runner: ?std.Build.LazyPath = if (test_filters.len == 0) runner: {
+            const generate = b.addSystemCommand(&.{ "python3", "-B" });
+            generate.addFileArg(b.path("tests/ci/unit_test_runner.py"));
+            generate.addFileArg(std.Build.LazyPath.zig_lib.path(b, "compiler/test_runner.zig"));
+            const output = generate.addOutputFileArg("unit_test_runner.zig");
+            generate.addFileArg(b.path("tests/ci/unit_test_times.json"));
+            if (identity == .store) generate.addFileArg(b.path("tests/ci/unit_store_mysql_times.json"));
+            break :runner output;
+        } else null;
         const definition = root(identity);
         const partition = if (definition.filtered_only) unit_partition.roots[0] else std.meta.stringToEnum(unit_partition.Root, definition.partition.?) orelse @panic("Unknown unit registry partition");
+        const collecting_store = identity == .store and product.rsqlCollect(b);
         const compile = b.addTest(.{
             .name = definition.name,
             .max_rss = darwin.unitMaxRss(test_filters.len, target),
             // Zig 0.17.1's x86-64 backend crashes (SIGSEGV) on the Store root of a collect build,
             // so that one compile takes the default backend; rsql_table.py reads only its exports.
-            .use_llvm = if (target.result.cpu.arch == .x86_64 and !(identity == .store and product.rsqlCollect(b))) false else null,
+            .use_llvm = if (target.result.cpu.arch == .x86_64 and !collecting_store) false else null,
             .root_module = b.createModule(.{
                 .root_source_file = b.path(definition.source),
                 .target = target,
-                .optimize = .ReleaseSafe,
+                // The RSQL collector only exports data. Native Mac CI executes
+                // these unit roots separately from the optimized product actors.
+                .optimize = if (collecting_store or debug_macos_units) .Debug else .ReleaseSafe,
                 .strip = darwin.unitStrip(test_filters.len, target),
             }),
             .filters = if (definition.filtered_only) test_filters else unit_filters[@backingInt(partition)],
@@ -187,7 +192,8 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
                 .optimize = .ReleaseSafe,
             }));
         }
-        product.configureUnitRoot(b, compile, target, pinned_transport);
+        const sqlite_optimize: ?std.builtin.OptimizeMode = if (debug_macos_units and !collecting_store) .ReleaseSafe else null;
+        product.configureUnitRoot(b, compile, target, pinned_transport, sqlite_optimize);
     }
     const native = nativeGroup(b, ci, identities, tests, test_filters.len != 0, &runs);
     runs.set(.native_pair, native.final);
@@ -217,7 +223,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
         .filters = if (test_filters.len != 0) test_filters else &.{root(.deadline).filter.?},
         .test_runner = filtered_runner,
     });
-    product.configureUnitRoot(b, deadline_witness, target, pinned_transport);
+    product.configureUnitRoot(b, deadline_witness, target, pinned_transport, null);
     const run_full_tests = ci.run(deadline_witness);
     run_full_tests.has_side_effects = true;
     run_full_tests.setEnvironmentVariable("RUI_TEST_EXACT_INACTIVITY", "1");

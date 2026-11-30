@@ -156,6 +156,10 @@ class ScreensRecheckTest(unittest.TestCase):
         self.execute(api)
         self.assertEqual(api.posts, [])
 
+        api = FakeGitHub([run(1)], {1: [{"name": "plan", "conclusion": "skipped"}, job(11)]})
+        self.assertIn("draft run skipped planning", self.execute(api))
+        self.assertEqual(api.posts, [])
+
     def case_same_second_transition_uses_run_trigger_state(self):
         for marker, expected in (("PR admission trigger 42 ready", 1),
                                  ("PR admission trigger 42 draft", 0), (None, 0)):
@@ -186,6 +190,26 @@ class ScreensRecheckTest(unittest.TestCase):
         result = self.execute(api, clock=lambda: next(ticks))
         self.assertIn("::warning::", result)
         self.assertEqual(api.posts, [])
+
+    def test_published_screens_resume_a_plan_that_missed_them(self):
+        for conclusion, expected in (("failure", [f"repos/{REPO}/actions/jobs/12/rerun"]), ("success", [])):
+            with self.subTest(conclusion=conclusion):
+                current = run(1, status="in_progress")
+                screen = {"name": screens_recheck.PLAN_SCREEN_CHECK, "status": "in_progress", "conclusion": None}
+                plan = {"id": 12, "name": "plan", "status": "in_progress", "steps": [
+                    {"name": "PR admission trigger 42 ready"}, screen,
+                ]}
+                api = FakeGitHub([current], {1: [plan]})
+
+                def finish(_):
+                    screen.update(status="completed", conclusion=conclusion)
+                    plan.update(status="completed", conclusion=conclusion)
+                    current["status"] = "completed"
+
+                result = self.execute(api, sleep=finish)
+                self.assertEqual(api.posts, expected)
+                if expected:
+                    self.assertEqual(result, "Rerun plan in run 1")
 
 
 if __name__ == "__main__":

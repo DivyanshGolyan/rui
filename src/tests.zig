@@ -158,6 +158,7 @@ test {
     _ = @import("providers.zig");
     _ = @import("turn_states.zig");
     _ = @import("preferences.zig");
+    _ = @import("codecs_tests.zig");
     _ = @import("output_decode.zig");
     _ = @import("output_format.zig");
     _ = @import("request_encoding.zig");
@@ -183,7 +184,6 @@ test {
     _ = @import("Overview.zig");
     _ = @import("session_reads.zig");
     _ = @import("SessionScreen.zig");
-    _ = @import("session_history.zig");
     _ = @import("session_view.zig");
     _ = @import("value_reads.zig");
     _ = @import("session_view_store_tests.zig");

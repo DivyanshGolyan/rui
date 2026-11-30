@@ -57,7 +57,7 @@ PACKAGES = {"std", "builtin", "vaxis", "terminal_width", "terminal_unicode", "h2
 UNIT_ROOTS = {
     "test-native": ("src/tests.zig", "src/unit_test_partition.zig", "src/signal_stack_probe.zig",
                     "tests/integration/answer_renderer_allocation.zig"),
-    "test-store": ("src/store.zig", "src/unit_test_partition.zig"),
+    "test-store": ("src/store_tests.zig", "src/unit_test_partition.zig"),
     "test-logic": (FUNCTIONAL_CORES, "tests/integration/answer_renderer_allocation.zig"),
     "test-h2": ("src/h2/h2.zig",),
     "test-pg": ("src/store/wire/pg.zig",),
@@ -371,7 +371,8 @@ UPGRADE_CHECK_PATHS = (UPGRADE, "src/Installation.zig", "src/installation_path.z
                        "src/HostLifecycle.zig", "src/host_activation.zig", "src/host_identity.*", "src/host_launch.c",
                        "src/host_endpoint.zig", "src/host_restart_all.zig",
                        "src/store/migration_*", "install.sh", "release/*", "build.zig", "build.zig.zon",
-                       "tests/integration/previous_release_upgrade.py", ".github/workflows/previous-release-upgrade.yml")
+                       "tests/integration/previous_release_upgrade.py", "tests/ci/historical_upgrade_artifact.py",
+                       ".github/workflows/previous-release-upgrade.yml")
 
 
 def store_format(source):
@@ -601,6 +602,7 @@ BUILD_MODULES = {
     "build/vaxis_clipboard.zig": VAXIS_CLIPBOARD_TARGETS,
     ".github/actions/setup/caches/action.yml": ("test-logic",),
     ".github/actions/setup/caches/save-keys.cjs": ("test-logic",),
+    ".github/actions/setup/screen-cache/action.yml": ("terminal-restoration-integration",),
     ".github/actions/setup/fixtures/action.yml":
         ("dispatch-integration", "measurement-check", "ts-client", "upgrade-integration"),
 }
@@ -611,6 +613,9 @@ UNIT_HARNESS = ("tests/ci/unit_test_runner.py", "tests/ci/store_shards.py", "tes
                 "tests/ci/unit_test_names.py")
 RULES += ((UNIT_HARNESS, ("test-native", "test-store"), ("test-native", "test-store"),
            "Unit harness: the generated test runner and shard launcher of the sharded unit roots"),)
+STORE_MYSQL_TIMES = "tests/ci/unit_store_mysql_times.json"
+RULES += (((STORE_MYSQL_TIMES,), ("test-store",), (),
+           "Live MySQL Store shard timing profile"),)
 RULES += ((("tests/ci/vaxis_test_owners.json", "tests/ci/verify_vaxis_test_owners.py"),
            VAXIS_CLIPBOARD_TARGETS, VAXIS_CLIPBOARD_TARGETS,
            "Pinned Vaxis invariant owners: verify the external source and reader tests"),)
@@ -669,27 +674,39 @@ SCREEN_TARGETS = frozenset({"check", "check-full", "terminal-restoration-integra
                             "peer-integration"})
 
 
-def setup_requirements(targets):
-    return {"go": bool(({"measurement-check"} | set(RESOURCES)).intersection(targets)), "node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": bool(SCREEN_TARGETS.intersection(targets)), "tmux": "upgrade-integration" in targets}
+def setup_requirements(targets, *, compile_only=False):
+    screen = bool(SCREEN_TARGETS.intersection(targets))
+    if compile_only:
+        return {"go": False, "node": False, "python": False, "screen": screen, "tmux": False}
+    return {"go": bool(({"measurement-check"} | set(RESOURCES)).intersection(targets)), "node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": screen, "tmux": "upgrade-integration" in targets}
 
 
-def execution_batches(targets, check_part="all"):
+def execution_batches(targets, check_part="all", *, parallel_clock_witnesses=False):
     if check_part != "all" and "check-full" not in targets:
         raise ValueError("A full-check part requires check-full in the selection")
     if check_part == "both":
-        return [*execution_batches(targets, "execution"), ["check-full", "-Dcheck-part=callers"]]
+        return [*execution_batches(targets, "execution", parallel_clock_witnesses=parallel_clock_witnesses),
+                ["check-full", "-Dcheck-part=callers"]]
     if check_part == "execution":
         return [["check-full", "-Dcheck-part=execution"],
-                *execution_batches([target for target in targets if target != "check-full"])]
+                *execution_batches([target for target in targets if target != "check-full"],
+                                   parallel_clock_witnesses=parallel_clock_witnesses)]
     if check_part not in {"all", "callers"}:
         raise ValueError(f"Unknown full-check part: {check_part}")
     isolated = {"check", "check-full", "admission-debug-integration", "test-full",
                 "host-launch-integration", "server-delivery-integration",
                 "transport-h2-integration", "codex-h2-integration", "upgrade-integration"}
     shared = [target for target in targets if target not in isolated]
-    return (([shared] if shared else [])
-            + [[target, "-Dcheck-part=callers"] if target == "check-full" and check_part == "callers"
-               else [target] for target in targets if target in isolated])
+    batches = ([shared] if shared else []) + [
+        [target, "-Dcheck-part=callers"] if target == "check-full" and check_part == "callers" else [target]
+        for target in targets if target in isolated
+    ]
+    if parallel_clock_witnesses:
+        clocks = (["server-delivery-integration"], ["test-full"])
+        if all(witness in batches for witness in clocks):
+            first, second = sorted(batches.index(witness) for witness in clocks)
+            batches[first].extend(batches.pop(second))
+    return batches
 
 
 def matches(path, patterns):
@@ -740,11 +757,11 @@ PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-h2",
 
 CI_RUNNABLE = frozenset(PR_UNIT_ROOTS | CHECK_COVERS | {covered for cases in FIXTURE_COVERS.values() for covered in cases}
                         | set(FIXTURE_COVERS) | {"test-vaxis-clipboard"})
-STORE_PATHS = ("src/store.zig", "src/store/*", *UNIT_HARNESS)
+STORE_PATHS = ("src/store.zig", "src/store/*", STORE_MYSQL_TIMES, *UNIT_HARNESS)
 
 
 PR_OWN_FILE_TARGETS = frozenset({"mysql-wire-integration", "measurement-check"})
-PR_SELECTED_TARGETS = frozenset({"deep-modules", "deep-modules-test", "test-vaxis-clipboard"})
+PR_SELECTED_TARGETS = frozenset({"deep-modules", "deep-modules-test", "test-vaxis-clipboard", "test-build-translator"})
 PROMOTION_CORE_TARGETS = frozenset({"check-full", "test-logic", "admission-debug-integration"})
 PROMOTION_EXTRA_TARGETS = frozenset({"deep-modules", "mysql-wire-integration"})
 PR_NEVER_TARGETS = PROMOTION_EXTRA_TARGETS - PR_OWN_FILE_TARGETS - PR_SELECTED_TARGETS
@@ -883,6 +900,10 @@ def select(paths, phase, available, graph=None, contents=None, fixture_literals=
                        if any(matches(path, patterns) and (path not in contents or changed(path, *contents[path]))
                               for path in paths)}
     targets, native_targets, reasons = set(), set(), set()
+    if BUILD_HUB in paths:
+        targets.add("test-build-translator")
+        native_targets.add("test-build-translator")
+        reasons.add("C translation: verify the build-host backend and preserve the bindings target")
     live_targets, live_reasons = set(), set()
     unclassified = False
     live_needs = set()
@@ -1080,7 +1101,7 @@ def revision_text(commit, path):
     return shown.stdout if shown.returncode == 0 else None
 
 
-MYSQL_LEG = re.compile(r"\bforEachEngine\(|@import\(\"(?:[./]*store/)?mysql_testing\.zig\"\)")
+MYSQL_LEG = re.compile(r"\bforEachEngine(?:With)?\(|@import\(\"(?:[./]*store/)?mysql_testing\.zig\"\)")
 
 
 MYSQL_ALWAYS = ("store.mysql_dialect_check.", "store.tests.session.")
@@ -1163,6 +1184,7 @@ def main():
     parser.add_argument("--base", required=True)
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--phase", choices=("development", "review"), default="review")
+    parser.add_argument("--pr-screens", action="store_true", help="also classify screen evidence for this checkout")
     args = parser.parse_args()
     available = set(build_files.steps())
     paths, base = changed_paths(args.base, args.head)
@@ -1170,6 +1192,9 @@ def main():
     result = select(paths, args.phase, available, contents=revision_contents(paths, base, head))
     result["base"] = base
     result["head"] = head
+    if args.pr_screens:
+        from pr_shape import screens_required
+        result["screens_required"] = screens_required(paths, base=base, graph=tree_graph())
     print(json.dumps(result, indent=2))
 
 

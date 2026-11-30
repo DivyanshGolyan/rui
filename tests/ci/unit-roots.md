@@ -60,24 +60,24 @@ binary exposes its complete root, preserving unsharded measurements and
 inventory comparisons. Explicit `-Dtest-filter` runs retain one process.
 
 Seven MySQL tests change server-global admission settings or packet limits.
-Two history-construction fixtures also need this window: their 190-second and
-134-second unsharded costs grow under concurrent MySQL service, and the longer
-one exceeded the unchanged 300-second test deadline in CI. The partition owner
-also isolates the native obligation and creator rollup Handler-read comparisons: they
-read `SHOW SESSION STATUS` on the Store connection, but those counters include
+The partition owner also isolates the native obligation and creator rollup read comparisons. The
+obligation test requires equal reads separately on `turn` and `message_admission`,
+the tables it grows. It observes the private schema through `performance_schema`
+on a separate fixture connection and calibrates each counter with a primary-index
+scan. The creator rollup test
+uses `SHOW SESSION STATUS` on the Store connection. Its counters include
 internal data-dictionary reads, which peer fixture DDL can induce through shared
-metadata-cache churn. It pins these eleven tests to shard zero and places them first
+metadata-cache churn. The owner pins these nine tests to shard zero and places them first
 in that process. The launcher holds an exclusive lease on the shared MySQL socket
 until the stock runner starts shard zero's first ordinary test, after the settings
-are restored, both history fixtures finish, and the Handler comparisons return. It then starts the other three shards and
+are restored and the Handler comparisons return. It then starts the other three shards and
 downgrades to a shared lease. Native, the TypeScript settings process tests and the live settings/Host-status fixtures
 also hold that shared lease, so they can overlap all ordinary Store tests.
 A source-domain test checks that every server-global mutator belongs to this
-prelude; the compiled-inventory domain also checks both long histories and the
-Handler comparisons belong to it exactly once, before ordinary work for K=1..8.
-Their assertions, history populations, replay coverage and timeout remain
-unchanged. The Handler test keeps its existing session-scoped counter, warm-up
-and strict equality; serialization removes peer DDL from its measurement window. No extra Store test process or binary is needed.
+prelude. The compiled inventory checks both Handler comparisons run first, and
+balances the two pooled history fixtures with ordinary work for K=1..8.
+The read tests compare the small and large populations with strict equality
+after a warm-up. No extra Store test process or binary is needed.
 
 The launcher's process-specific MySQL namespaces isolate dialect-check schemas
 between native and every Store shard. The fixed-name MySQL session tests stay together on Store shard zero; dialect and migration tests use the process namespace and participate in balancing;
@@ -118,10 +118,13 @@ its separate aggregate/default witness and `RUI_TEST_EXACT_INACTIVITY=1`; normal
 unit/check runs force `0`. The complete aggregate also remains the macOS
 semantic/type-check root.
 
-Only unfiltered **Mac unit roots** omit DWARF. ReleaseSafe optimization and
-runtime safety checks are unchanged. This reduces LLVM memory; filtered
-reproduction retains source-resolved diagnostics. Production artifacts, stack
-trace/codegen probes, logic tests and the deadline witness are not stripped.
+Unfiltered **Mac unit roots** omit DWARF. The native CI producer compiles these
+two Zig unit roots in Debug with runtime safety checks. Both link the ReleaseSafe
+SQLite library for the Store fixtures. Local and
+filtered runs retain ReleaseSafe, and filtered reproduction includes DWARF.
+The ReleaseSafe product actors still run the native process and release suites.
+Stack trace/codegen probes, logic tests and the deadline witness keep their
+existing modes and symbols.
 Each Mac root reserves 3 GiB in Zig's scheduler. The existing separate macOS
 unit producer and all PR/stable/qualification target names remain unchanged.
 Artifact receipts validate both independently named executables.
@@ -134,7 +137,7 @@ measured separately; `measure` replaces only that root's entries and keeps the
 other root's, so a removed test drops out of its own root only:
 
 ```sh
-python3 tests/ci/store_shards.py measure PATH/TO/unit-store-tests \
+python3 tests/ci/store_shards.py measure PATH/TO/unit-store-store_tests \
   --timeout 1800 --output tests/ci/unit_test_times.json
 python3 tests/ci/store_shards.py measure PATH/TO/unit-native \
   --timeout 1800 --output tests/ci/unit_test_times.json
@@ -218,7 +221,7 @@ Recheck full inventories (including anonymous/nested names and multiplicities):
 
 ```sh
 python3 -B tests/ci/unit_test_names.py BEFORE/test-tests \
-  AFTER/unit-native-tests AFTER/unit-store-tests
+  AFTER/unit-native-tests AFTER/unit-store-store_tests
 ```
 
 `--dump` exports raw names. The comparison uses counters, rejecting drops,

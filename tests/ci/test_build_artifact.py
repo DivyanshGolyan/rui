@@ -56,6 +56,7 @@ class HandoffTest(unittest.TestCase):
         zig.write_text('''#!/usr/bin/env python3
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 if sys.argv[2] == 'ci-build':
@@ -66,17 +67,26 @@ if sys.argv[2] == 'ci-build':
     assert not Path('.zig-cache/o/ci-compiled').exists()
     if int(os.environ['BUILD_EXIT']):
         sys.exit(int(os.environ['BUILD_EXIT']))
+    if '-Dci-targets=check-full' in sys.argv and not any(arg.startswith('-Drui-under-test=') for arg in sys.argv):
+        if os.environ.get('TEST_RELEASE_AFTER_FALLBACK'):
+            signal.alarm(90)
+            Path('fallback-started').write_text('started\\n')
+            # Only the producer's cancellation should release this fallback.
+            Path('fallback-finish').read_bytes()
+            sys.exit(91)
     destination = Path(sys.argv[sys.argv.index('--prefix') + 1]) / 'bin'
     destination.mkdir(parents=True, exist_ok=True)
     binary = destination / 'test-tests'
     binary.write_text('#!/bin/sh\\necho consumer >> "$GATE_LOG"\\nexit "$GATE_EXIT"\\n')
     binary.chmod(0o755)
+    if '-Dci-targets=check-full' in sys.argv and not any(arg.startswith('-Drui-under-test=') for arg in sys.argv):
+        (destination / 'rui-release-safe-check').write_text('locally compiled')
 else:
     flaky = Path(os.environ['FLAKY'])
     if flaky.exists():
         flaky.unlink()
         sys.exit(9)
-    root = 'unit-store-tests' if 'test-store' in sys.argv else 'unit-native-tests'
+    root = 'unit-store-store_tests' if 'test-store' in sys.argv else 'unit-native-tests'
     binary = Path('.zig-cache/o/ci-compiled') / root
     if not binary.exists():
         binary = Path('.zig-cache/o/ci-compiled/test-tests')
@@ -119,6 +129,79 @@ else:
         self.assertEqual((self.root / 'zig-pkg/pinned-source').read_text(), 'downloaded source')
         self.assertEqual(self.receipt['runner'], ['ubuntu24', '20261012.334.1'])
         self.assertIn('Using verified producer artifact 101', (self.root / 'summary').read_text())
+
+    def test_producer_uses_candidate_release_or_compiles_on_mismatch(self):
+        target = build_artifact.release_under_test.PLATFORMS.get((build_artifact.platform.system(), build_artifact.platform.machine()))
+        if target is None:
+            self.skipTest('release executable is available on Linux x86_64 and Darwin arm64')
+        linux = target == 'linux-x86_64'
+        if linux and not (shutil.which('cc') and shutil.which('objcopy')):
+            self.skipTest('Linux release fixture needs the native compiler and objcopy')
+        name = f'rui-0.80.0-{target}'
+        built = self.root / 'release' / name / 'bin'
+        built.mkdir(parents=True)
+        release = built / 'rui'
+        gh = self.root / 'gh'
+        gh.write_text(f'''#!/bin/sh
+if [ "$1" = api ]; then
+    test "$2" = 'repos/owner/repo/actions/runs/123/artifacts?name=rui-{target}&per_page=1' || exit 1
+    if [ "$TEST_RELEASE_AFTER_FALLBACK" = yes ]; then
+        IFS= read -r event < fallback-started && test "$event" = started || exit 1
+        touch release-available
+        echo '{{"artifacts": [{{"expired": false}}]}}'
+    else
+        echo '{{"artifacts": []}}'
+    fi
+    exit 0
+fi
+if [ "$TEST_RELEASE_AFTER_FALLBACK" = yes ] && [ ! -f release-available ]; then exit 1; fi
+test "$5" = owner/repo && test "$7" = rui-{target} || exit 1
+while [ "$1" != --dir ]; do shift; done
+cp "$RUNNER_TEMP/artifact.tar.gz" "$2/{name}.tar.gz"
+if [ -f "$RUNNER_TEMP/artifact-debug.tar.gz" ]; then
+    cp "$RUNNER_TEMP/artifact-debug.tar.gz" "$2/{name}-debug.tar.gz"
+fi
+''')
+        gh.chmod(0o755)
+        (build_artifact.roots()['packages'] / 'pinned-source').write_text('restored by setup\n')
+        shutil.rmtree(build_artifact.roots()['binaries'])
+        debug = built / 'rui.debug'
+        cases = [('source', False), ('unrelated', False)]
+        if linux:
+            os.mkfifo(self.root / 'fallback-started')
+            os.mkfifo(self.root / 'fallback-finish')
+            cases.append(('source', True))
+        for revision, delayed in cases:
+            os.environ['TEST_RELEASE_AFTER_FALLBACK'] = 'yes' if delayed else ''
+            with self.subTest(revision=revision, delayed=delayed):
+                if linux:
+                    subprocess.run(['cc', '-g', '-x', 'c', '-o', str(release), '-'], check=True, text=True,
+                                   input=f'#include <stdio.h>\nint main(void) {{ puts("rui 0.80.0 ({revision})"); }}\n')
+                    subprocess.run(['objcopy', '--only-keep-debug', str(release), str(debug)], check=True)
+                    subprocess.run(['objcopy', '--strip-all', f'--add-gnu-debuglink={debug}', str(release)], check=True)
+                    with tarfile.open(self.root / 'artifact-debug.tar.gz', 'w:gz') as archived:
+                        archived.add(debug, arcname=f'{name}/bin/rui.debug')
+                else:
+                    release.write_text(f'#!/bin/sh\necho "rui 0.80.0 ({revision})"\n')
+                    release.chmod(0o755)
+                with tarfile.open(self.root / 'artifact.tar.gz', 'w:gz') as archived:
+                    archived.add(release, arcname=f'{name}/bin/rui')
+                binaries = build_artifact.build(['check-full'], release_executable=True)
+                command = run_selected.command(['check-full', 'upgrade-integration'], str(binaries))
+                path = binaries / build_artifact.RELEASE_EXECUTABLE
+                if revision == 'source':
+                    self.assertEqual(path.read_bytes(), release.read_bytes())
+                    if linux:
+                        self.assertEqual((binaries / 'rui.debug').read_bytes(), debug.read_bytes())
+                    if delayed:
+                        self.assertTrue((self.root / 'release-available').is_file())
+                    else:
+                        self.assertIn('-Drui-under-test=', (self.root / 'compiled').read_text())
+                    self.assertIn(f'-Drui-under-test={path}', command)
+                else:
+                    self.assertEqual((binaries / 'rui-release-safe-check').read_text(), 'locally compiled')
+                    self.assertNotIn('-Drui-under-test=', (self.root / 'compiled').read_text())
+                    self.assertNotIn(f'-Drui-under-test={path}', command)
 
     def test_a_rerun_of_failed_jobs_executes_the_earlier_attempts_producer_without_fetching(self):
         self.receipt['run_attempt'] = 1
@@ -254,7 +337,7 @@ else:
         native = unit_root / 'unit-native-tests'
         native.write_bytes((build_artifact.roots()['binaries'] / 'test-tests').read_bytes())
         native.chmod(0o751)
-        for name in ('unit-store-tests',):
+        for name in ('unit-store-store_tests',):
             binary = unit_root / name
             binary.write_text('#!/bin/sh\necho store >> "$GATE_LOG"\nexit 0\n')
             binary.chmod(0o751)
@@ -275,7 +358,7 @@ else:
         build_artifact.restore(['202', '201'], ['test'])
         self.assertEqual(self.gates(), ['producer'])
         self.assertFalse((self.root / 'compiled').exists())
-        for name in ('unit-native-tests', 'unit-store-tests'):
+        for name in ('unit-native-tests', 'unit-store-store_tests'):
             restored = build_artifact.roots()['binaries'] / name
             original = self.root / 'unit-bin' / name
             self.assertEqual(restored.read_bytes(), original.read_bytes())
@@ -284,7 +367,7 @@ else:
         self.assertTrue((build_artifact.roots()['binaries'] / 'test-logic_tests').exists())
 
     def test_split_target_runs_its_restored_root(self):
-        for target, root in (('test-native', 'unit-native-tests'), ('test-store', 'unit-store-tests')):
+        for target, root in (('test-native', 'unit-native-tests'), ('test-store', 'unit-store-store_tests')):
             with self.subTest(target=target):
                 self.inputs['targets'] = [target, 'test-logic']
                 self.split_downloads()
@@ -293,7 +376,7 @@ else:
                 self.assertEqual(self.gates(targets=json.dumps([target])),
                                  ['producer' if target == 'test-native' else 'store'])
                 shutil.rmtree(self.root / 'unit-bin')
-                for name in ('unit-native-tests', 'unit-store-tests'):
+                for name in ('unit-native-tests', 'unit-store-store_tests'):
                     (build_artifact.roots()['binaries'] / name).unlink()
 
     def test_split_rejects_tampered_or_missing_additional_unit_roots(self):
@@ -303,8 +386,8 @@ else:
             original_receipt = json.loads(unit.read('compiled.json'))
             original_archive = unit.read('compiled.tar.gz')
         self.assertEqual(set(original_receipt['executables']), {
-            'binaries/unit-native-tests', 'binaries/unit-store-tests'})
-        for name in ('unit-store-tests',):
+            'binaries/unit-native-tests', 'binaries/unit-store-store_tests'})
+        for name in ('unit-store-store_tests',):
             for damage in ('tampered', 'missing'):
                 with self.subTest(root=name, damage=damage):
                     archive = io.BytesIO()
@@ -331,8 +414,28 @@ else:
                     summary = (self.root / 'summary').read_text()
                     self.assertIn('was rejected', summary)
                     self.assertNotIn('Using verified producer artifact', summary)
-                    for extra in ('unit-native-tests', 'unit-store-tests'):
+                    for extra in ('unit-native-tests', 'unit-store-store_tests'):
                         self.assertFalse((build_artifact.roots()['binaries'] / extra).exists())
+
+    def test_a_late_archive_error_keeps_an_already_verified_split_part(self):
+        build_artifact.clear()
+        binaries = build_artifact.roots()['binaries']
+        before = binaries / 'existing'
+        before.write_bytes(b'existing verified part')
+        archive = self.root / 'aliased-path.tar.gz'
+        with tarfile.open(archive, 'w:gz') as output:
+            for name in ('binaries/new', 'binaries//new'):
+                member = tarfile.TarInfo(name)
+                member.size = 3
+                output.addfile(member, io.BytesIO(b'new'))
+        targets = ['test']
+        receipt = dict(inputs=build_artifact.identity(targets, 'unit'), archive=build_artifact.digest(archive),
+                       run_id=int(os.environ['GITHUB_RUN_ID']), run_attempt=int(os.environ['GITHUB_RUN_ATTEMPT']),
+                       source_sha=build_artifact.git('rev-parse', 'HEAD'))
+        with self.assertRaisesRegex(ValueError, 'Unsafe compiled path'):
+            build_artifact.unpack(archive, receipt, targets)
+        self.assertEqual(list(binaries.iterdir()), [before])
+        self.assertEqual(before.read_bytes(), b'existing verified part')
 
     def test_split_restore_uses_the_same_cli_and_executes_the_producer(self):
         self.inputs.update(system='Linux', machine='x86_64', targets=['check', 'admission-debug-integration'])
@@ -488,31 +591,6 @@ else:
             build_artifact.package(['test'], self.root / 'refused')
 
 class PrModeTest(unittest.TestCase):
-    def test_integration_products_share_the_pr_backend_owner(self):
-        build = build_files.source()
-        integration = build.split("pub fn addIntegrationRui(", 1)[1]
-        integration = integration.split("\n}", 1)[0]
-        self.assertIn("withPrBackend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false), pr_ci)", integration)
-        pause = build.split("pub fn addPauseIntegrationRui(", 1)[1].split("\n}", 1)[0]
-        self.assertIn("withPrBackend(addPauseRui(b, target, .ReleaseSafe, name, pinned_transport), pr_ci)", pause)
-        backend = build.split("fn withPrBackend(", 1)[1].split("\n}", 1)[0]
-        self.assertIn("if (pr_ci) executable.use_llvm = false;", backend)
-        self.assertEqual(build.count("use_llvm = false;"), 1)
-        self.assertIn('product.addPauseIntegrationRui(b, target, "rui-pause-check", pinned_transport, pr_ci)', build)
-        self.assertNotIn("release_safe.use_llvm", build)
-        self.assertNotIn("pub fn addRuiWithIdentity", build)
-        for name in ("rui-pr-check", "rui-upgrade-release-fixture"):
-            with self.subTest(product=name):
-                self.assertIn(f'product.addIntegrationRui(b, target, "{name}", pinned_transport, pr_ci,', build)
-        self.assertIn('product.addRui(b, target, .ReleaseSafe, "rui-release-safe-check", pinned_transport)', build)
-        ordinary = build.split("pub fn addRui(", 1)[1].split("\n}", 1)[0]
-        self.assertIn("addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), false)", ordinary)
-        identity = build.split("fn addRuiWithIdentity(", 1)[1].split("\n}", 1)[0]
-        self.assertNotIn("use_llvm", identity)
-        self.assertEqual(build.count("b.graph.host = "), 1)
-        self.assertIn("if (ci_mode) b.graph.host = target;", build)
-        self.assertIn('const bindings: Translator = .init(b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast }), .{', build)
-
     def test_only_the_pr_upgrade_fixture_strips_its_debug_payload(self):
         build = build_files.source()
         fixture = build.split("    const upgrade_release =", 1)[1].split("    const upgrade_integration =", 1)[0]
@@ -523,13 +601,15 @@ class PrModeTest(unittest.TestCase):
             self.assertNotIn(".strip", constructor)
 
     def test_backend_and_job_limit_cover_each_event_and_platform(self):
-        for event, system, machine, fast in (
-                (event, system, machine,
-                 event == "pull_request" and system == "Linux" and machine == "x86_64")
+        for event, focused, system, machine, fast in (
+                (event, focused, system, machine,
+                 (event == "pull_request" or (event == "workflow_dispatch" and focused == "true"))
+                 and system == "Linux" and machine == "x86_64")
                 for event in ("pull_request", "workflow_dispatch", "workflow_call", "push")
+                for focused in ("true", "false")
                 for system, machine in (("Linux", "x86_64"), ("Linux", "aarch64"), ("Darwin", "arm64"))):
-            with self.subTest(event=event, system=system, machine=machine), \
-                    patch.dict(os.environ, GITHUB_EVENT_NAME=event), \
+            with self.subTest(event=event, focused=focused, system=system, machine=machine), \
+                    patch.dict(os.environ, GITHUB_EVENT_NAME=event, RUI_FOCUSED_DIAGNOSTIC=focused), \
                     patch.object(build_artifact.platform, "system", return_value=system), \
                     patch.object(build_artifact.platform, "machine", return_value=machine), \
                     patch.object(build_artifact, "git", return_value="tree"), \

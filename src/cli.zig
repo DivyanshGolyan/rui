@@ -134,7 +134,7 @@ fn run(init: std.process.Init) !void {
     while (true) switch (cli_invocation.next(facts, init.arena.allocator())) {
         .host_coordinator => return @import("host_coordinator.zig").run(init, allocator),
         .root_help => return std.Io.File.stdout().writeStreamingAll(init.io, usage_text),
-        .version => return std.Io.File.stdout().writeStreamingAll(init.io, version_text),
+        .version => return std.Io.File.stdout().writeStreamingAll(init.io, @import("build_identity.zig").versionLine()),
         .upgrade => |tail| return runUpgrade(init, tail),
         .publish_install => |tail| return publishInstall(init, tail),
         .installation => |kind| switch (kind) {
@@ -4801,8 +4801,6 @@ const usage_text =
     \\
 ;
 
-const version_text = "rui " ++ @import("transport_options").version ++ " (" ++ @import("transport_options").revision ++ ")\n";
-
 fn usage() error{InvalidArguments} {
     return error.InvalidArguments;
 }
@@ -5484,7 +5482,6 @@ test "host status and start classify a Host's reply however late it comes" {
         failure: ?anyerror = null,
 
         fn run(self: *@This()) void {
-            defer self.listener.deinit(std.testing.io);
             for (self.replies) |reply| self.answer(reply) catch |err| {
                 self.failure = err;
                 return;
@@ -6065,7 +6062,7 @@ test "Host selection round trips every Store placement and interface through def
             var lease_paths = paths;
             lease_paths.host_directory.len = 0;
             lease_paths.store_identity = result.outcome.ready.facts.store;
-            lease_paths.retainReachableDirectory(io, dir);
+            platform.retainReachableDirectory(&lease_paths, io, dir);
             try std.testing.expectEqualStrings(dir, lease_paths.selector());
             var binding: new_session_selection.Binding = .{};
             try binding.provider.set("openai");

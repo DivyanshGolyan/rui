@@ -3,6 +3,7 @@ const connection_names = @import("connection_names.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Panel = @import("widgets/Panel.zig");
+const cell_line = @import("widgets/cell_line.zig");
 const provider_route = @import("provider_route.zig");
 const Footer = @import("widgets/Footer.zig");
 const status = @import("status_page.zig");
@@ -666,21 +667,16 @@ fn drawTitle(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxf
     const original = if (self.renaming) self.rename_editor.text() else self.panel.props.title;
     const bytes = try Panel.displayText(ctx.arena, original, self.panel.props.unicode);
     const cursor = if (self.renaming) (try Panel.displayText(ctx.arena, original[0..self.rename_editor.cursor()], self.panel.props.unicode)).len else 0;
-    var start: usize = 0;
-    var iter = ctx.graphemeIterator(bytes);
-    while (ctx.stringWidth(bytes[start..cursor]) >= edit_width and start < cursor) {
-        const part = iter.next() orelse break;
-        start += part.len;
-    }
+    const edit = cell_line.viewport(ctx, bytes, cursor, edit_width, .grapheme);
     const children = try ctx.arena.alloc(vxfw.SubSurface, 2);
-    const text: vxfw.Text = .{ .text = bytes[start..], .style = self.panel.style().title, .softwrap = false, .width_basis = .parent };
+    const text: vxfw.Text = .{ .text = edit.text, .style = self.panel.style().title, .softwrap = false, .width_basis = .parent };
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = try text.widget().draw(ctx.withConstraints(.{}, .{ .width = edit_width, .height = 1 })) };
     children[0].surface.widget = self.widget();
     const tail: vxfw.Text = .{ .text = failure, .style = self.panel.style().quiet, .softwrap = false, .width_basis = .parent };
     children[1] = .{ .origin = .{ .row = 0, .col = edit_width }, .surface = try tail.widget().draw(ctx.withConstraints(.{}, .{ .width = tail_width, .height = 1 })) };
     children[1].surface.widget = self.widget();
     surface.children = children;
-    if (self.renaming and edit_width > 0) surface.cursor = .{ .row = 0, .col = @intCast(@min(ctx.stringWidth(bytes[start..cursor]), edit_width - 1)) };
+    if (self.renaming and edit_width > 0) surface.cursor = .{ .row = 0, .col = edit.caret };
     return surface;
 }
 

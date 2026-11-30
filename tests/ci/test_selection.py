@@ -1533,6 +1533,22 @@ class SelectionTest(unittest.TestCase):
         pinned = {line.split("==")[0] for line in (Path(__file__).parents[1] / "integration/requirements.txt").read_text().split()}
         self.assertLessEqual(imported, pinned)
 
+    def test_artifact_producers_keep_the_screen_source_but_install_no_runtime_tools(self):
+        action = Path(".github/actions/setup/fixtures/action.yml").read_text()
+        selection = action.split("      run: |\n", 1)[1].split("    - name:", 1)[0]
+        targets = json.dumps(["check-full", "measurement-check", "ts-client", "upgrade-integration"])
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "requirements"
+            for part in ("compiled", "compiled-unit", "execution", "all"):
+                with self.subTest(part=part):
+                    output.write_text("")
+                    result = subprocess.run(["bash", "-c", dedent(selection)], capture_output=True, text=True,
+                                            env=dict(os.environ, TARGETS=targets, CHECK_PART=part, GITHUB_OUTPUT=str(output)))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    expected = str(part not in ("compiled", "compiled-unit")).lower()
+                    self.assertEqual(dict(line.split("=") for line in output.read_text().splitlines()),
+                                     {"go": expected, "node": expected, "python": expected, "screen": "true", "tmux": expected})
+
     def test_screen_package_is_fetched_only_for_steps_that_run_the_observer(self):
         for targets in ([], ["test-logic"], ["installer-integration"], ["ts-client"]):
             with self.subTest(targets=targets):
@@ -1603,7 +1619,7 @@ class SelectionTest(unittest.TestCase):
     def test_tmux_setup_checks_and_installs_real_command(self):
         setup = Path(".github/actions/setup/fixtures/action.yml").read_text()
         step = setup.split("    - name: Install tmux for upgrade integration\n", 1)[1].split("    - uses:", 1)[0]
-        self.assertIn("steps.requirements.outputs.tmux == 'true' && inputs.check-part != 'compiled'", step)
+        self.assertIn("steps.requirements.outputs.tmux == 'true'", step)
         script = dedent(step.split("      run: |\n", 1)[1])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2837,6 +2853,11 @@ class MysqlTestModulesTest(unittest.TestCase):
 
 
 class UnitHarnessSelectionTest(unittest.TestCase):
+    def test_live_mysql_timings_select_only_store_on_the_pr(self):
+        result = select(["tests/ci/unit_store_mysql_times.json"], "review", AVAILABLE)
+        self.assertEqual(result["fast_targets"], ["test-store"])
+        self.assertEqual(result["native_targets"], [])
+
     def test_runner_and_launcher_changes_run_the_sharded_roots_on_the_pr(self):
         from select_tests import UNIT_HARNESS
         for path in UNIT_HARNESS:

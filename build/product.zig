@@ -64,15 +64,23 @@ pub fn rsqlCollect(b: *std.Build) bool {
     return rsqlTable(b).collect;
 }
 
-pub fn configureUnitRoot(b: *std.Build, compile: *std.Build.Step.Compile, target: std.Build.ResolvedTarget, pinned: ?PinnedTransport) void {
+pub fn configureUnitRoot(
+    b: *std.Build,
+    compile: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    pinned: ?PinnedTransport,
+    sqlite_optimize: ?std.builtin.OptimizeMode,
+) void {
     configurePauses(b, compile, true);
-    configureSqlite(b, compile);
+    configureSqlite(b, compile, sqlite_optimize orelse compile.root_module.optimize.?);
     configureYaml(b, compile);
     configureBashPlatform(b, compile);
     configureHostLaunch(b, compile);
     configureTerminalEditor(b, compile);
     darwin.configureClipboard(b, compile.root_module, target, if (pinned) |transport| transport.output else null);
-    configureTransport(b, compile, target, pinned);
+    // Unit executables never attest a Git revision. Keep their compiler input
+    // stable across commits, tags and native CI producers on every platform.
+    configureTransportWithIdentity(b, compile, target, pinned, .{ .version = "unreleased", .revision = "unit-test" });
     configureOpenApi(b, compile);
 }
 
@@ -89,11 +97,25 @@ pub fn addRui(
     name: []const u8,
     pinned_transport: ?PinnedTransport,
 ) *std.Build.Step.Compile {
-    return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), false);
+    return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), false, optimize);
+}
+
+pub fn addRuiBuildCheck(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.OptimizeMode,
+    name: []const u8,
+    pinned_transport: ?PinnedTransport,
+) *std.Build.Step.Compile {
+    // These compile-only targets exercise the product build configuration.
+    return addRuiWithIdentity(b, target, optimize, name, pinned_transport, .{
+        .version = "unreleased",
+        .revision = "compile-check",
+    }, false, optimize);
 }
 
 pub fn addPauseRui(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, name: []const u8, pinned_transport: ?PinnedTransport) *std.Build.Step.Compile {
-    return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true);
+    return addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true, optimize);
 }
 
 /// Integration products share the qualified PR backend; production builds keep Zig's default.
@@ -105,20 +127,82 @@ pub fn addIntegrationRui(
     pr_ci: bool,
     identity: BuildIdentity,
 ) *std.Build.Step.Compile {
-    return withPrBackend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false), pr_ci);
+    return withX86Backend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false, .ReleaseSafe), pr_ci);
 }
 
-/// The pause-enabled integration product, on the same PR backend as the other integration products.
-pub fn addPauseIntegrationRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, pinned_transport: ?PinnedTransport, pr_ci: bool) *std.Build.Step.Compile {
-    return withPrBackend(addPauseRui(b, target, .ReleaseSafe, name, pinned_transport), pr_ci);
+/// The pause-enabled fixture exercises named test cuts. Native CI uses Debug
+/// on Mac and the Zig x86 backend on Linux, with optimized SQLite on both.
+pub fn addPauseIntegrationRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, pinned_transport: ?PinnedTransport, pr_ci: bool, ci_mode: bool) *std.Build.Step.Compile {
+    const optimize = darwin.pauseIntegrationOptimize(ci_mode, target);
+    const linux_x86_ci = ci_mode and target.result.os.tag == .linux and target.result.cpu.arch == .x86_64;
+    return withX86Backend(addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true, .ReleaseSafe), pr_ci or linux_x86_ci);
 }
 
-fn withPrBackend(executable: *std.Build.Step.Compile, pr_ci: bool) *std.Build.Step.Compile {
-    if (pr_ci) executable.use_llvm = false;
+fn withX86Backend(executable: *std.Build.Step.Compile, selected: bool) *std.Build.Step.Compile {
+    if (selected) executable.use_llvm = false;
     return executable;
 }
 
-const BuildIdentity = struct { version: []const u8, revision: []const u8 };
+const BuildIdentity = struct {
+    version: []const u8,
+    revision: []const u8,
+    linked: bool = false,
+};
+
+/// Both Linux PR actors use the same runtime and build configuration. Keep
+/// their executable identity in the separate object that the final link receives.
+pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?PinnedTransport) *std.Build.Step.Compile {
+    const core = b.addObject(.{
+        .name = "rui-pr-core",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/cli.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+        }),
+    });
+    configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linked = true }, false, .ReleaseSafe);
+    return withX86Backend(core, true);
+}
+
+pub fn linkPrActor(
+    b: *std.Build,
+    core: *std.Build.Step.Compile,
+    name: []const u8,
+    identity: BuildIdentity,
+) *std.Build.Step.Compile {
+    const target = core.root_module.resolved_target.?;
+    const optimize = core.root_module.optimize.?;
+    const source = b.fmt(
+        \\fn bytes(comptime capacity: usize, comptime value: []const u8) [capacity]u8 {{
+        \\    if (value.len >= capacity) @compileError("identity does not fit");
+        \\    var result: [capacity]u8 = @splat(0);
+        \\    @memcpy(result[0..value.len], value);
+        \\    return result;
+        \\}}
+        \\export const rui_build_version = bytes(80, "{f}");
+        \\export const rui_version_line = bytes(160, "{f}");
+        \\export const rui_user_agent = bytes(80, "{f}");
+    , .{
+        std.zig.fmtString(identity.version),
+        std.zig.fmtString(b.fmt("rui {s} ({s})\n", .{ identity.version, identity.revision })),
+        std.zig.fmtString(b.fmt("rui/{s}", .{identity.revision})),
+    });
+    const stamp = b.addObject(.{
+        .name = "rui-identity",
+        .root_module = b.createModule(.{
+            .root_source_file = b.addWriteFiles().add("identity.zig", source),
+            .target = target,
+            .optimize = optimize,
+        }),
+    });
+    const final = b.addExecutable(.{
+        .name = name,
+        .root_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true }),
+    });
+    final.root_module.addObject(core);
+    final.root_module.addObject(stamp);
+    return withX86Backend(final, true);
+}
 
 var identity_memo: ?struct { owner: *std.Build, identity: BuildIdentity } = null;
 
@@ -137,6 +221,7 @@ fn addRuiWithIdentity(
     pinned_transport: ?PinnedTransport,
     identity: BuildIdentity,
     test_pauses: bool,
+    sqlite_optimize: std.builtin.OptimizeMode,
 ) *std.Build.Step.Compile {
     const executable = b.addExecutable(.{
         .name = name,
@@ -146,16 +231,28 @@ fn addRuiWithIdentity(
             .optimize = optimize,
         }),
     });
+    configureRui(b, executable, target, pinned_transport, identity, test_pauses, sqlite_optimize);
+    return executable;
+}
+
+fn configureRui(
+    b: *std.Build,
+    executable: *std.Build.Step.Compile,
+    target: std.Build.ResolvedTarget,
+    pinned_transport: ?PinnedTransport,
+    identity: BuildIdentity,
+    test_pauses: bool,
+    sqlite_optimize: std.builtin.OptimizeMode,
+) void {
     configurePauses(b, executable, test_pauses);
     executable.root_module.link_libc = true;
-    configureSqlite(b, executable);
+    configureSqlite(b, executable, sqlite_optimize);
     configureYaml(b, executable);
     configureBashPlatform(b, executable);
     configureHostLaunch(b, executable);
     configureTerminalEditor(b, executable);
     darwin.configureClipboard(b, executable.root_module, target, if (pinned_transport) |transport| transport.output else null);
     configureTransportWithIdentity(b, executable, target, pinned_transport, identity);
-    return executable;
 }
 
 pub const PinnedTransport = struct {
@@ -200,15 +297,6 @@ fn gitHead(b: *std.Build, query: []const []const u8) ?[]const u8 {
     };
 }
 
-fn configureTransport(
-    b: *std.Build,
-    compile: *std.Build.Step.Compile,
-    target: std.Build.ResolvedTarget,
-    maybe_pinned: ?PinnedTransport,
-) void {
-    configureTransportWithIdentity(b, compile, target, maybe_pinned, buildIdentity(b));
-}
-
 fn configureTransportWithIdentity(
     b: *std.Build,
     compile: *std.Build.Step.Compile,
@@ -218,6 +306,7 @@ fn configureTransportWithIdentity(
 ) void {
     const options = b.addOptions();
     options.addOption(bool, "enabled", transportEnabled(target));
+    options.addOption(bool, "linked_identity", identity.linked);
     options.addOption([]const u8, "revision", identity.revision);
     options.addOption([]const u8, "version", identity.version);
     compile.root_module.addOptions("transport_options", options);
@@ -426,6 +515,13 @@ pub fn yamlLibrary(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
     return componentLibrary(b, target, optimize, .yaml);
 }
 
+pub fn addDependencyCacheSeed(b: *std.Build, target: std.Build.ResolvedTarget, transport: PinnedTransport) void {
+    const seed = b.step("ci-dependency-seed", "Compile pinned native dependencies for the build cache");
+    seed.dependOn(&componentLibrary(b, target, .ReleaseSafe, .sqlite).step);
+    seed.dependOn(&yamlLibrary(b, target, .ReleaseSafe).step);
+    transport.output.addStepDependencies(seed);
+}
+
 fn sqliteMacros(module: *std.Build.Module) void {
     module.addCMacro("SQLITE_THREADSAFE", "1");
     module.addCMacro("SQLITE_DEFAULT_PAGE_SIZE", "4096");
@@ -459,7 +555,7 @@ fn configureYaml(b: *std.Build, compile: *std.Build.Step.Compile) void {
     module.linkLibrary(yamlLibrary(b, module.resolved_target.?, module.optimize.?));
 }
 
-fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile) void {
+fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile, optimize: std.builtin.OptimizeMode) void {
     const sqlite = b.dependency("sqlite", .{});
     const module = compile.root_module;
     if (module.root_source_file != null) {
@@ -468,7 +564,7 @@ fn configureSqlite(b: *std.Build, compile: *std.Build.Step.Compile) void {
     }
     module.link_libc = true;
     module.addIncludePath(sqlite.path("."));
-    module.linkLibrary(componentLibrary(b, module.resolved_target.?, module.optimize.?, .sqlite));
+    module.linkLibrary(componentLibrary(b, module.resolved_target.?, optimize, .sqlite));
 }
 
 fn configureBashPlatform(b: *std.Build, compile: *std.Build.Step.Compile) void {
@@ -505,8 +601,23 @@ fn configureVaxis(b: *std.Build, module: *std.Build.Module) void {
     module.addImport("vaxis", dependency.module("vaxis"));
 }
 
+const TranslationHost = struct {
+    os: std.Target.Os.Tag,
+    arch: std.Target.Cpu.Arch,
+};
+
 fn addBindings(b: *std.Build, module: *std.Build.Module, name: []const u8, header: []const u8) Translator {
-    const bindings: Translator = .init(b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast }), .{
+    const host = @import("builtin");
+    return addBindingsForHost(b, module, name, header, .{ .os = host.os.tag, .arch = host.cpu.arch });
+}
+
+fn addBindingsForHost(b: *std.Build, module: *std.Build.Module, name: []const u8, header: []const u8, host: TranslationHost) Translator {
+    // This executable runs on the build host, even for cross-compiled bindings.
+    const dependency = if (host.os == .linux and host.arch == .x86_64)
+        b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast, .llvm = false })
+    else
+        b.dependency("translate_c", .{ .optimize = std.builtin.OptimizeMode.ReleaseFast });
+    const bindings: Translator = .init(dependency, .{
         .name = name,
         .c_source_file = b.addWriteFiles().add(b.fmt("{s}.h", .{name}), header),
         .target = module.resolved_target.?,
@@ -514,6 +625,48 @@ fn addBindings(b: *std.Build, module: *std.Build.Module, name: []const u8, heade
     });
     module.addImport(name, bindings.mod);
     return bindings;
+}
+
+pub fn addTranslationContract(b: *std.Build) void {
+    const contract = b.step("test-build-translator", "Verify the build host and binding target of the C translator");
+    const artifacts = b.addWriteFiles();
+    const actual_host = @import("builtin");
+    const hosts = [_]struct { name: []const u8, host: ?[]const u8, backend: []const u8 }{
+        .{ .name = "actual", .host = null, .backend = if (actual_host.os.tag == .linux and actual_host.cpu.arch == .x86_64) "native" else "default" },
+        .{ .name = "linux-x86", .host = "x86_64-linux-gnu", .backend = "native" },
+        .{ .name = "linux-arm", .host = "aarch64-linux-gnu", .backend = "default" },
+        .{ .name = "macos-arm", .host = "aarch64-macos", .backend = "default" },
+        .{ .name = "macos-x86", .host = "x86_64-macos", .backend = "default" },
+    };
+    for ([_]std.Target.Query{
+        .{ .os_tag = .macos, .cpu_arch = .aarch64 },
+        .{ .os_tag = .linux, .cpu_arch = .aarch64, .abi = .gnu },
+    }) |query| {
+        const target = b.resolveTargetQuery(query);
+        const triple = query.zigTriple(b.allocator) catch @panic("OOM");
+        const target_arg = b.fmt("--target={s}", .{triple});
+        for (hosts) |case| {
+            const name = b.fmt("translator-{s}-{s}", .{ case.name, triple });
+            const module = b.createModule(.{ .target = target, .optimize = .ReleaseSafe });
+            const bindings = if (case.host) |host_triple| simulated: {
+                const host = std.Target.Query.parse(.{ .arch_os_abi = host_triple }) catch @panic("Invalid translator contract host");
+                break :simulated addBindingsForHost(b, module, name, "typedef int sample;", .{ .os = host.os_tag.?, .arch = host.cpu_arch.? });
+            } else addBindings(b, module, name, "typedef int sample;");
+            const executable = bindings.run.argv.items[0].artifact.artifact;
+            const backend = if (executable.use_llvm) |llvm| (if (llvm) "llvm" else "native") else "default";
+            const binding_target = bindings.mod.resolved_target.?.query.zigTriple(b.allocator) catch @panic("OOM");
+            var command_target: []const u8 = "";
+            for (bindings.run.argv.items) |arg| {
+                if (arg == .bytes and std.mem.startsWith(u8, arg.bytes, "--target=")) command_target = arg.bytes;
+            }
+            const observed = b.fmt("{s}\n{s}\n{s}\n", .{ backend, binding_target, command_target });
+            const expected = b.fmt("{s}\n{s}\n{s}\n", .{ case.backend, triple, target_arg });
+            const report = artifacts.add(b.fmt("{s}.txt", .{name}), observed);
+            const check = b.addCheckFile(report, .{ .expected_exact = expected });
+            check.setName(name);
+            contract.dependOn(&check.step);
+        }
+    }
 }
 
 pub fn configurePosix(b: *std.Build, module: *std.Build.Module) void {
@@ -547,7 +700,7 @@ pub fn addSqliteShell(
             .optimize = optimize,
         }),
     });
-    configureSqlite(b, executable);
+    configureSqlite(b, executable, optimize);
     sqliteMacros(executable.root_module);
     executable.root_module.addCSourceFile(.{
         .file = sqlite.path("shell.c"),

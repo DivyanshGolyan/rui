@@ -595,7 +595,7 @@ fn rowQueries(comptime name: []const u8) []const []const u8 {
     return queries;
 }
 
-fn expectCatalog(comptime name: []const u8) !void {
+fn expectCatalog(comptime name: []const u8, comptime form: schema.Form) !void {
     var lines: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer lines.deinit();
     try writeResultNamed(comptime schema.catalogSql("'" ++ name ++ "'"), &lines.writer);
@@ -606,8 +606,8 @@ fn expectCatalog(comptime name: []const u8) !void {
         const colon = std.mem.indexOfScalar(u8, row, ':') orelse return error.MysqlCatalogRow;
         sum +%= schema.catalogLineDigest(row[colon + 1 ..]);
     }
-    if (sum == schema.catalogDigest()) return;
-    const expected = comptime schema.catalogLinesForTesting();
+    if (sum == schema.catalogDigest(form)) return;
+    const expected = comptime schema.catalogLinesForTesting(form);
     rows = std.mem.splitScalar(u8, lines.written(), '\n');
     while (rows.next()) |row| {
         if (row.len == 0) continue;
@@ -639,6 +639,16 @@ fn expectSameResults(comptime migrated: []const []const u8, comptime fresh: []co
             return err;
         };
     }
+}
+
+fn expectPlainOfStrict(comptime migrated: []const u8, comptime fresh: []const u8) !void {
+    const left = comptime shapeQueries(migrated);
+    const right = comptime shapeQueries(fresh);
+    try expectSameResults(comptime left[0..3], comptime right[0..3]);
+    const absent = "SELECT 1 FROM DUAL WHERE FALSE";
+    try expectSameResults(comptime &.{ left[3], left[4] }, comptime &.{ absent, absent });
+    try expectCatalog(fresh, .strict);
+    try expectCatalog(migrated, .plain);
 }
 
 pub const history_sql = "{[history]s}";
@@ -706,7 +716,26 @@ pub fn historyFrom(shape: Shape, selector: []const u8, fill: Fill) !void {
     try cloneInto(template, names.history, selector);
 }
 
-fn cloneInto(template: []const u8, target: []const u8, selector: []const u8) !void {
+pub fn cloneForTesting(source: []const u8, target: []const u8) !void {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    try cloneInto(source, target, null);
+}
+
+pub fn dropCloneForTesting(name: []const u8) !void {
+    const io = std.testing.io;
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = connection() orelse return error.MysqlUnavailable;
+    defer restoreNamed("USE " ++ database_sql);
+    var buffer: [160]u8 = undefined;
+    try setup(try std.fmt.bufPrint(&buffer, "DROP DATABASE IF EXISTS {s};DROP DATABASE IF EXISTS {s}_oracle", .{ name, name }));
+}
+
+fn cloneInto(template: []const u8, target: []const u8, selector: ?[]const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -727,7 +756,9 @@ fn cloneInto(template: []const u8, target: []const u8, selector: []const u8) !vo
         try loadIn(target, shown[1], true);
         try loadIn(target, try std.fmt.allocPrint(arena, "INSERT INTO `{s}` ({s}) SELECT {s} FROM `{s}`.`{s}`", .{ table, list.written(), list.written(), template, table }), true);
     }
-    try loadIn(target, try std.fmt.allocPrint(arena, "UPDATE store_meta SET meta_value='{s}' WHERE meta_key='store_selector'", .{selector}), false);
+    if (selector) |value| {
+        try loadIn(target, try std.fmt.allocPrint(arena, "UPDATE store_meta SET meta_value='{s}' WHERE meta_key='store_selector'", .{value}), false);
+    }
 }
 
 fn queryValues(arena: std.mem.Allocator, text: []const u8) ![]const []const u8 {
@@ -780,10 +811,8 @@ pub fn historyExpectUpgraded(selector: []const u8, compare_rows: bool) !void {
     const meta = try std.fmt.allocPrint(std.testing.allocator, "INSERT INTO store_meta(meta_key,meta_value) VALUES('format','{d}'),('store_selector','{s}')", .{ schema.schema_version, selector });
     defer std.testing.allocator.free(meta);
     try load(history_fresh_sql, meta, false);
-    try expectSameResults(comptime &shapeQueries(history_sql), comptime &shapeQueries(history_fresh_sql));
+    try expectPlainOfStrict(history_sql, history_fresh_sql);
     if (compare_rows) try expectSameResults(comptime rowQueries(history_sql), comptime rowQueries(history_fresh_sql));
-    try expectCatalog(history_fresh_sql);
-    try expectCatalog(history_sql);
 }
 
 test "a MySQL Store at the migration baseline with its rows takes every migration to the current schema's shape and rows" {
@@ -808,10 +837,8 @@ test "a MySQL Store at the migration baseline with its rows takes every migratio
         "INSERT INTO store_meta(meta_key,meta_value) VALUES('format','{d}'),('store_selector','{s}')",
         .{ schema.schema_version, selector },
     ), false);
-    try expectSameResults(comptime &shapeQueries(migrated_database_sql), comptime &shapeQueries(fresh_database_sql));
+    try expectPlainOfStrict(migrated_database_sql, fresh_database_sql);
     try expectSameResults(comptime rowQueries(migrated_database_sql), comptime rowQueries(fresh_database_sql));
-    try expectCatalog(fresh_database_sql);
-    try expectCatalog(migrated_database_sql);
 
     const config = (try configured()).?;
     const probe = try std.testing.allocator.create(mysql_connection.Connection);
@@ -861,7 +888,7 @@ test "schema 82 MySQL migration backfills input sources and preserves admissions
     const refusal = (try run("UPDATE message_admission SET source_kind=1 WHERE admission_id=1")) orelse return error.MissingSourceKindRefusal;
     try std.testing.expectEqual(@as(u16, 3819), refusal.code);
     try load(migrated_database_sql, schema.mysqlMigrationFrom(82).?, false);
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
     writeRecord();
 }
@@ -889,7 +916,7 @@ test "schema 86 MySQL tool record migration merges records that differed only in
         "(SELECT count(*) FROM tool_set_member WHERE tool_set_id=9000 AND ((ordinal=0 AND tool_record_id=900) OR (ordinal=1 AND tool_record_id=900) OR (ordinal=2 AND tool_record_id=902)))," ++
         "(SELECT count(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='tool_record' AND COLUMN_NAME='read_only')", &merged.writer);
     try std.testing.expectEqualStrings("\n 1:2 1:0 1:3 1:0", merged.written());
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
     writeRecord();
 }
@@ -914,7 +941,7 @@ test "schema 88 MySQL creator migration names the Session that sent each Session
         "(SELECT count(*) FROM session WHERE session_ref IN ('pers01','sefx01','empt01') AND creator_ref IS NULL)," ++
         "(SELECT count(*) FROM session WHERE session_ref IN ('peer01','pers01','sefx01','empt01','kept01') AND parent_ref IS NOT NULL)", &creators.writer);
     try std.testing.expectEqualStrings("\n 1:2 1:3 1:0", creators.written());
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
     writeRecord();
 }
@@ -946,7 +973,7 @@ test "model call timing MySQL format 68 migration preserves format 67 resolution
     try writeResult("SELECT count(*) FROM model_operation WHERE latency_ms IS NOT NULL OR first_event_ms IS NOT NULL", &timings.writer);
     try std.testing.expectEqualStrings("\n 1:0", timings.written());
     try load(migrated_database_sql, schema.mysqlMigrationFrom(68).?, false);
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
     writeRecord();
 }
@@ -969,7 +996,7 @@ test "schema 55 migrates recovery index and wire 8 together to the current schem
     defer result.deinit();
     try writeResult("SELECT meta_value FROM store_meta WHERE meta_key='wire_version'", &result.writer);
     try std.testing.expectEqualStrings("", result.written());
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
     writeRecord();
 }
@@ -1023,7 +1050,7 @@ test "skills schema 56 wire 9 MySQL migration preserves ordinary rows and reache
     defer provenance.deinit();
     try writeResult("SELECT count(*) FROM conversation_entry WHERE source_catalog_position IS NULL AND turn_id IS NOT NULL", &provenance.writer);
     try std.testing.expectEqualStrings("\n 1:3", provenance.written());
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
     writeRecord();
 }
@@ -1095,7 +1122,7 @@ test "skills schema 58 wire 10 MySQL migration preserves archive refusal and ord
     defer provenance.deinit();
     try writeResult("SELECT count(*) FROM conversation_entry WHERE source_catalog_position IS NULL AND turn_id IS NOT NULL", &provenance.writer);
     try std.testing.expectEqualStrings("\n 1:3", provenance.written());
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
     writeRecord();
 }
@@ -1181,7 +1208,7 @@ test "frozen context window schema 69 MySQL migration pins legacy policy and pre
         "SELECT 4",
         "SELECT 'NO',NULL",
     });
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
     writeRecord();
 }
@@ -1211,7 +1238,7 @@ test "schema 74 MySQL migration deletes the saved wire label, and the Store open
         "SELECT 1",
     });
     try load(migrated_database_sql, schema.mysqlMigrationFrom(73).?, false);
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     const config = (try configured()).?;
     const probe = try std.testing.allocator.create(mysql_connection.Connection);
     defer std.testing.allocator.destroy(probe);
@@ -1251,7 +1278,7 @@ test "schema 72 MySQL migration updates the saved wire label and preserves ordin
         "SELECT 1",
     });
     try load(migrated_database_sql, schema.mysqlMigrationFrom(71).?, false);
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
     writeRecord();
 }
@@ -1280,7 +1307,7 @@ test "schema 71 MySQL migration updates the saved wire label and preserves ordin
         "SELECT 1",
     });
     try load(migrated_database_sql, schema.mysqlMigrationFrom(70).?, false);
-    try expectCatalog(migrated_database_sql);
+    try expectCatalog(migrated_database_sql, .plain);
     done.migrations += 1;
     writeRecord();
 }
@@ -1313,7 +1340,7 @@ test "schema 70 MySQL migration updates the saved wire label and preserves ordin
             "SELECT 1",
         });
         try load(migrated_database_sql, schema.mysqlMigrationFrom(69).?, false);
-        try expectCatalog(migrated_database_sql);
+        try expectCatalog(migrated_database_sql, .plain);
         try setupNamed("DROP DATABASE IF EXISTS " ++ migrated_database_sql ++ "_oracle;CREATE DATABASE " ++ migrated_database_sql ++ "_oracle;CREATE TABLE " ++ migrated_database_sql ++ "_oracle.touched_oracle" ++ touch_oracle_definition);
         inline for (comptime sqlite.touchOracleTriggers(.mysql, migrated_database_sql ++ "_oracle.touched_oracle")) |text| try setupNamed(text);
         done.migrations += 1;
@@ -1463,7 +1490,7 @@ test "schema 75 MySQL pin migration handles fresh and historically upgraded kind
         inline for (schema.migrations) |step| {
             if (step.from >= 74) try load(history_sql, schema.mysqlMigration(step.from), false);
         }
-        try expectCatalog(history_sql);
+        try expectCatalog(history_sql, .plain);
         try expectSameResults(&.{
             "SELECT command_key,kind,target,input_digest,primary_content_id,secondary_content_id,accepted,code,revision,created,command_seq FROM core_command ORDER BY command_seq",
             "SELECT command_key,session_ref,selected_turn_id,position,admission_cutoff,stopped_at,parent_caused FROM session_stop ORDER BY command_key",

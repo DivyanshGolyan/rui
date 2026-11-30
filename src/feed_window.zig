@@ -26,7 +26,7 @@ pub const Text = struct {
     styles: []const viewport.RetainedStyle = &.{},
 
     pub fn fromDocument(document: anytype) Text {
-        std.debug.assert(!document.dirty);
+        std.debug.assert(!document.escapeOwed());
         const bytes = document.text();
         return .{ .bytes = bytes, .styles = document.styles[0..bytes.len] };
     }
@@ -89,7 +89,7 @@ const NoteLine = struct {
         const note = presentation.message_note orelse return false;
         const key = entry.message_key orelse return false;
         if (!std.mem.eql(u8, &key, &note.key) or window.document.lineEnd(offset) + 1 != entry.offset + entry.length) return false;
-        self.document.width_method = window.document.width_method;
+        self.document = .{ .width_method = window.document.width_method };
         self.document.append("\x1b[90m  ") catch unreachable;
         self.document.append(note.say.sign()) catch unreachable;
         self.document.append(note.say.words) catch unreachable;
@@ -102,7 +102,7 @@ const NoteLine = struct {
 const EndingLine = struct {
     key_start: usize = 0,
     key_end: usize = 0,
-    document: viewport.Sized(512, true) = .{ .dirty = false, .sidenotes = true, .quotes = true },
+    document: viewport.Sized(512, true) = .{ .sidenotes = true, .quotes = true },
 
     fn init(self: *EndingLine, window: *const Window, entry: Window.Stored, offset: usize, presentation: Presentation) bool {
         if (!presentation.retry_actionable) return false;
@@ -113,20 +113,9 @@ const EndingLine = struct {
         const end = window.document.lineEnd(offset);
         if (end + 1 != entry.offset + entry.length) return false;
         const suffix = " · ";
-        const length = end - offset + suffix.len + key.len;
-        std.debug.assert(length < self.document.bytes.len);
-        const head = end - offset;
-        self.key_start = head + suffix.len;
-        self.key_end = length;
-        @memcpy(self.document.bytes[0..head], window.document.bytes[offset..end]);
-        @memcpy(self.document.styles[0..head], window.document.styles[offset..end]);
-        @memcpy(self.document.bytes[head..][0..suffix.len], suffix);
-        @memcpy(self.document.bytes[head + suffix.len ..][0..key.len], key);
-        @memset(self.document.styles[head..length], 0);
-        self.document.bytes[length] = '\n';
-        self.document.styles[length] = 0;
-        self.document.length = length + 1;
-        self.document.width_method = window.document.width_method;
+        self.key_start = end - offset + suffix.len;
+        self.key_end = self.key_start + key.len;
+        self.document.copyLine(&window.document, offset, end, &.{ suffix, key });
         return true;
     }
 
@@ -161,7 +150,7 @@ pub const Window = struct {
         message_key: ?[36]u8 = null,
     };
 
-    document: Document = .{ .dirty = false, .sidenotes = true, .quotes = true },
+    document: Document = .{ .escaped = .{}, .sidenotes = true, .quotes = true },
     entries: [entry_capacity]Stored = undefined,
     count: usize = 0,
     revision: u64 = 0,
@@ -216,13 +205,10 @@ pub const Window = struct {
         const end = self.count - drop_back;
         const start_byte = if (drop_front < self.count) self.entries[drop_front].offset else self.document.length;
         const end_byte = if (end < self.count) self.entries[end].offset else self.document.length;
-        const length = end_byte - start_byte;
-        std.mem.copyForwards(u8, &self.document.bytes, self.document.bytes[start_byte..end_byte]);
-        std.mem.copyForwards(viewport.RetainedStyle, &self.document.styles, self.document.styles[start_byte..end_byte]);
+        self.document.retain(start_byte, end_byte);
         std.mem.copyForwards(Stored, &self.entries, self.entries[drop_front..end]);
         self.count = end - drop_front;
         for (self.entries[0..self.count]) |*entry| entry.offset -= start_byte;
-        self.document.length = length;
         if (drop_front != 0) {
             self.at_start = false;
             self.low = if (self.count != 0) self.entries[0].key else null;
@@ -257,7 +243,7 @@ pub const Window = struct {
     }
 
     pub fn heightsWith(self: *Window, layout: viewport.Layout, presentation: Presentation) []const Feed.Entry {
-        self.document.width_method = layout.method;
+        self.document.adoptWidthMethod(layout.method);
         var used: usize = 0;
         for (self.entries[0..self.count], 0..) |entry, i| {
             const start = used;
@@ -526,6 +512,32 @@ pub const Window = struct {
         return plan(entry.text);
     }
 
+    /// Writes the incoming entries' text into the gap a splice opens in the document.
+    const Fill = struct {
+        incoming: []const Entry,
+
+        fn write(self: Fill, bytes: []u8, styles: []viewport.RetainedStyle) void {
+            var offset: usize = 0;
+            for (self.incoming) |entry| {
+                const p = entryPlan(entry);
+                @memcpy(bytes[offset..][0..p.head], entry.text.bytes[0..p.head]);
+                if (entry.text.styles.len != 0) @memcpy(styles[offset..][0..p.head], entry.text.styles[0..p.head]) else @memset(styles[offset..][0..p.head], 0);
+                if (p.marker_length != 0) {
+                    @memcpy(bytes[offset + p.head ..][0..p.marker_length], p.marker[0..p.marker_length]);
+                    @memset(styles[offset + p.head ..][0..p.marker_length], 0);
+                } else if (p.length > p.head) {
+                    bytes[offset + p.head] = '\n';
+                    styles[offset + p.head] = 0;
+                }
+                if (p.length > 0) {
+                    const last = offset + p.length - 1;
+                    styles[last] = viewport.seamStyle(styles[last]);
+                }
+                offset += p.length;
+            }
+        }
+    };
+
     fn splice(self: *Window, first: usize, remove: usize, incoming: []const Entry) Error!void {
         const count = self.count - remove + incoming.len;
         if (count > entry_capacity) return error.WindowFull;
@@ -563,14 +575,6 @@ pub const Window = struct {
         }
         self.target_count = kept_targets;
         const new_end = old_start + added;
-        const tail = self.document.length - old_end;
-        if (new_end > old_end) {
-            std.mem.copyBackwards(u8, self.document.bytes[new_end..][0..tail], self.document.bytes[old_end..][0..tail]);
-            std.mem.copyBackwards(viewport.RetainedStyle, self.document.styles[new_end..][0..tail], self.document.styles[old_end..][0..tail]);
-        } else {
-            std.mem.copyForwards(u8, self.document.bytes[new_end..][0..tail], self.document.bytes[old_end..][0..tail]);
-            std.mem.copyForwards(viewport.RetainedStyle, self.document.styles[new_end..][0..tail], self.document.styles[old_end..][0..tail]);
-        }
         const rest = self.count - first - remove;
         if (incoming.len > remove) {
             std.mem.copyBackwards(Stored, self.entries[first + incoming.len ..][0..rest], self.entries[first + remove ..][0..rest]);
@@ -581,19 +585,6 @@ pub const Window = struct {
         var offset = old_start;
         for (incoming, 0..) |entry, i| {
             const p = entryPlan(entry);
-            @memcpy(self.document.bytes[offset..][0..p.head], entry.text.bytes[0..p.head]);
-            if (entry.text.styles.len != 0) @memcpy(self.document.styles[offset..][0..p.head], entry.text.styles[0..p.head]) else @memset(self.document.styles[offset..][0..p.head], 0);
-            if (p.marker_length != 0) {
-                @memcpy(self.document.bytes[offset + p.head ..][0..p.marker_length], p.marker[0..p.marker_length]);
-                @memset(self.document.styles[offset + p.head ..][0..p.marker_length], 0);
-            } else if (p.length > p.head) {
-                self.document.bytes[offset + p.head] = '\n';
-                self.document.styles[offset + p.head] = 0;
-            }
-            if (p.length > 0) {
-                const last = offset + p.length - 1;
-                self.document.styles[last] = viewport.seamStyle(self.document.styles[last]);
-            }
             self.entries[first + i] = .{ .key = entry.key, .offset = offset, .length = p.length, .tight = entry.tight, .provisional = entry.provisional, .message_key = entry.message_key };
             for (entry.messages) |target| {
                 if (target.offset >= p.head) continue;
@@ -602,7 +593,7 @@ pub const Window = struct {
             }
             offset += p.length;
         }
-        self.document.length = length;
+        self.document.splice(old_start, old_end, added, Fill{ .incoming = incoming }, Fill.write);
         self.count = count;
         self.revision +%= 1;
     }

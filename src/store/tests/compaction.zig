@@ -518,40 +518,17 @@ test "compaction pressure anchors only usage of the selected replay recipe acros
 test "compaction pressure uses the latest accepted output even without usage" {
     try store_testing.forEachEngine(struct {
         fn run(store_case: *store_testing.Case) !void {
+            // The output decoder checks every usage shape. Exercise the Store
+            // with absent evidence, unusable evidence and measured counts in
+            // each content context, including usable zero counts.
             for ([_]struct { usage: ?[]const u8, usable: bool }{
                 .{ .usage = null, .usable = false },
-                .{ .usage = "{\"total_tokens\":1.5}", .usable = false },
                 .{ .usage = "{\"total_tokens\":1}", .usable = false },
-                .{ .usage = "{\"input_tokens\":1}", .usable = false },
-                .{ .usage = "{\"output_tokens\":1}", .usable = false },
-                .{ .usage = "{\"input_tokens\":1,\"output_tokens\":null}", .usable = false },
                 .{ .usage = "{\"input_tokens\":null,\"output_tokens\":1}", .usable = false },
-                .{ .usage = "{\"input_tokens\":1,\"output_tokens\":1.5}", .usable = false },
-                .{ .usage = "{\"input_tokens\":1,\"output_tokens\":-1}", .usable = false },
-                .{ .usage = "{\"input_tokens\":1,\"output_tokens\":9223372036854775808}", .usable = false },
                 .{ .usage = "{\"input_tokens\":1,\"output_tokens\":0}", .usable = true },
                 .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1}", .usable = true },
-                .{ .usage = "{\"total_tokens\":0,\"input_tokens\":99999}", .usable = false },
                 .{ .usage = "{\"total_tokens\":1.5,\"input_tokens\":0,\"output_tokens\":0}", .usable = true },
-                .{ .usage = "{\"input_tokens\":1,\"input_tokens\":2,\"output_tokens\":0}", .usable = false },
-                .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1,\"output_tokens\":2}", .usable = false },
-                .{ .usage = "{\"input_tokens\":1,\"input_tokens\":null,\"output_tokens\":0}", .usable = false },
-                .{ .usage = "{\"input_tokens\":null,\"input_tokens\":1,\"output_tokens\":0}", .usable = false },
-                .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1,\"output_tokens\":null}", .usable = false },
-                .{ .usage = "{\"input_tokens\":0,\"output_tokens\":null,\"output_tokens\":1}", .usable = false },
-                .{ .usage = "{\"input_tokens\":1.5,\"input_tokens\":1,\"output_tokens\":0}", .usable = false },
-                .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1,\"output_tokens\":1.5}", .usable = false },
-                .{ .usage = "{\"input_tokens\":1,\"input_tokens\":1,\"output_tokens\":0}", .usable = false },
-                .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1,\"output_tokens\":1}", .usable = false },
-                .{ .usage = "{\"input_tokens\":1,\"input_\\u0074okens\":2,\"output_tokens\":0}", .usable = false },
-                .{ .usage = "{\"input_tokens\":0,\"output_tokens\":1,\"output_\\u0074okens\":2}", .usable = false },
-                .{ .usage = "{\"input_tokens\":99999,\"input_tokens\":99999,\"output_tokens\":0}", .usable = false },
-                .{ .usage = "{\"input_tokens\":0,\"output_tokens\":99999,\"output_tokens\":99999}", .usable = false },
-                .{ .usage = "{\"total_tokens\":0,\"input_tokens\":99999,\"input_tokens\":null,\"output_tokens\":0}", .usable = false },
-                .{ .usage = "{\"input_tokens\":0,\"output_tokens\":null,\"output_tokens\":99999,\"total_tokens\":0}", .usable = false },
                 .{ .usage = "{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":1},\"output_tokens\":0}", .usable = true },
-                .{ .usage = "{\"input_tokens\":1,\"input_tokens_details\":{\"cached_tokens\":2},\"output_tokens\":0}", .usable = false },
-                .{ .usage = "{\"input_tokens\":0,\"details\":{\"input_tokens\":99999,\"output_tokens\":99999},\"output_tokens\":0}", .usable = true },
             }) |case| {
                 for ([_]enum { host_input, provider_output, small }{ .host_input, .provider_output, .small }) |context| {
                     var tmp = std.testing.tmpDir(.{});

@@ -65,7 +65,8 @@ def documentation_env():
 def plan_sources():
     names = ['tests/ci/' + name for name in (
         'select_tests.py', 'ci_plan.py', 'docs_only.py', 'qualification.py', 'strict_paths.py', 'platform_boundary.py',
-        'import_architecture.py', 'build_files.py', 'release_numbers.py')]
+        'import_architecture.py', 'build_files.py', 'release_numbers.py', 'pr_shape.py', 'conflict_alert.py',
+        'screens_comment.py')]
     names += [path.relative_to(ROOT).as_posix() for path in build_files.files()]
     names += ['src/store/schema.zig']
     return {name: (ROOT / name).read_text() for name in names} | {
@@ -112,12 +113,14 @@ class PlanFixture:
         self.git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '--allow-empty', '-qm', 'fixture')
         return self.git('rev-parse', 'HEAD')
 
-    def run(self, base=None, candidate=None, event='pull_request', draft=False, promotion=False, compile_only=False, native_targets=None):
+    def run(self, base=None, candidate=None, event='pull_request', draft=False, promotion=False, compile_only=False,
+            native_targets=None, full_selection=False):
         self.output = self.root / 'output'
         self.output.write_text('')
         script = step_script(job(CHECK.read_text(), 'plan'), 'Select existing targets')
         env = dict(os.environ, PYTHONDONTWRITEBYTECODE='1', BASE=base or self.base, DRAFT=str(draft).lower(), EVENT_NAME=event,
                    PROMOTION=str(promotion).lower(), COMPILE_ONLY=str(compile_only).lower(),
+                   FULL_SELECTION=str(full_selection).lower(),
                    GITHUB_REF_NAME='5/merge', CANDIDATE_REF=candidate or self.git('rev-parse', 'HEAD'),
                    GITHUB_OUTPUT=str(self.output), GITHUB_STEP_SUMMARY=str(self.root / 'summary'),
                    NATIVE_TARGETS=json.dumps(native_targets) if native_targets is not None else '')
@@ -138,14 +141,21 @@ class AdmissionTest(unittest.TestCase):
         self.assertIn('screens_required: ${{ steps.shape.outputs.screens_required }}', plan)
         self.assertIn('- name: Require PR Shape\n        id: shape', plan)
         self.assertIn('python3 tests/ci/pr_shape.py "$BASE"', plan)
-        self.assertEqual(admission.count("if: ${{ needs.plan.outputs.screens_required == 'true' }}"), 1)
+        preflight_name = '- name: Require screen evidence before starting Linux'
+        preflight = plan.split(preflight_name, 1)[1].split('\n      - ', 1)[0]
+        self.assertIn("github.event_name == 'pull_request' && !github.event.pull_request.draft", preflight)
+        self.assertIn("steps.main_red.outputs.main_red == '' && steps.shape.outputs.screens_required == 'true'", preflight)
+        self.assertIn('run: python3 tests/ci/pr_shape.py --screens', preflight)
+        self.assertLess(plan.index('- name: Require PR Shape'), plan.index(preflight_name))
+        self.assertEqual(admission.count("if: ${{ needs.plan.result == 'success' && needs.plan.outputs.screens_required == 'true' }}"), 1)
         self.assertIn('sparse-checkout: |\n            tests/ci\n', admission)
-        self.assertIn('ref: ${{ needs.plan.outputs.candidate_ref }}', admission)
+        self.assertIn("ref: ${{ needs.plan.outputs.candidate_local != '' && github.sha || needs.plan.outputs.candidate_ref }}", admission)
         self.assertIn('run: python3 tests/ci/pr_shape.py --screens', admission)
         self.assertLess(admission.index('- name: Require screen evidence'),
                         admission.index('- name: Require candidate acceptance'))
+        screen_step = admission.split('- name: Require screen evidence', 1)[1].split('\n      - ', 1)[0]
         for name in ('PR_BODY', 'PR_NUMBER', 'GITHUB_REPOSITORY', 'GH_TOKEN'):
-            screen_step = admission.split('- name: Require screen evidence', 1)[1].split('\n      - ', 1)[0]
+            self.assertIn(name + ':', preflight)
             self.assertIn(name + ':', screen_step)
 
     def test_cold_native_compile_budget_does_not_extend_runtime_deadlines(self):
@@ -164,7 +174,9 @@ class AdmissionTest(unittest.TestCase):
         qualify = job((ROOT / '.github/workflows/qualify-macos.yml').read_text(), 'compile')
         self.assertIn("    timeout-minutes: ${{ needs.plan.outputs.platform == 'linux' && 15 || 60 }}", qualify)
         self.assertIn('    timeout-minutes: ${{ inputs.promotion && 300 || 35 }}', job(text, 'linux_suites'))
-        self.assertEqual(step_budget(job(text, 'linux_suites'), 'Run selected targets'), 35)
+        linux_suite = job(text, 'linux_suites')
+        self.assertIn('timeout-minutes: ${{ matrix.groups && 160 || 35 }}', linux_suite)
+        self.assertIn('timeout --kill-after=15s 35m python3 -B tests/ci/run_selected.py', linux_suite)
         self.assertIn('    timeout-minutes: ${{ inputs.promotion && 300 || 60 }}', job(text, 'macos_suites'))
         self.assertEqual(step_budget(job(text, 'macos_suites'), 'Run required native targets'), 45)
         upgrade = job(UPGRADE.read_text(), 'upgrade')
@@ -330,23 +342,36 @@ class AdmissionTest(unittest.TestCase):
         self.assertNotIn('paths-ignore', text)
 
     def test_policy_runs_live_client_locality_with_trusted_main_history(self):
-        for name in ('policy', 'pr_linux'):
-            self.assertIn('fetch-depth: 0', job(CHECK.read_text(), name))
-        self.assertIn('uses: ./.github/actions/policy\n', job(CHECK.read_text(), 'policy'))
+        workflow = CHECK.read_text()
+        standalone = job(workflow, 'policy')
+        self.assertIn('fetch-depth: 0', standalone)
+        self.assertIn('uses: ./.github/actions/policy\n', standalone)
+        pull_request = job(workflow, 'pr_linux')
+        self.assertIn("fetch-depth: ${{ github.event_name == 'pull_request' && '2' || '0' }}", pull_request)
+        self.assertIn('fetch-tags: true', pull_request)
+        self.assertLess(pull_request.index('run: git update-ref refs/remotes/origin/main HEAD^1'),
+                        pull_request.index('Compile only the binaries the selected targets need'))
         self.assertIn('      run: bash .github/actions/policy/checks.sh\n', POLICY.read_text())
 
-    def test_policy_beside_the_compile_keeps_its_status_and_fails_the_job_through_its_final_gate(self):
+    def test_policy_beside_the_compile_keeps_its_status_and_blocks_selected_tests(self):
         workflow = job(CHECK.read_text(), 'pr_linux')
         compile_step = step_script(workflow, 'Compile only the binaries the selected targets need')
-        gate = 'Fail for the policy or format checks that failed above'
+        gate = 'Require successful policy checks before testing'
         gate_script = step_script(workflow, gate)
+        self.assertLess(workflow.index(gate), workflow.index('Wait for MySQL 8.4\n'))
+        self.assertLess(workflow.index(gate), workflow.index('Run selected targets, stopping'))
+        self.assertNotIn('continue-on-error', workflow.split('- name: Check formatting\n', 1)[1].split('\n      - ', 1)[0])
         gate_if = re.search(r'(?m)^        if: \$\{\{ (.*) \}\}$',
                             workflow.split(f'      - name: {gate}\n', 1)[1].split('\n      - ', 1)[0])[1]
 
-        def gate_runs(policy):
-            expression = gate_if.replace('!cancelled()', 'True').replace('&&', ' and ').replace('||', ' or ')
+        def gate_runs(policy, compiled, fused=False):
+            expression = gate_if.replace('success()', repr(compiled)).replace('&&', ' and ')
             expression = expression.replace('steps.compile.outputs.policy', repr(policy))
-            return eval(expression.replace('steps.format.outcome', repr('success')), {})
+            expression = expression.replace('needs.plan.outputs.pr_fused', repr(str(fused).lower()))
+            return eval(expression, {})
+
+        self.assertTrue(gate_runs('', True))
+        self.assertFalse(gate_runs('', True, fused=True))
 
         plan = {'linux_compile_targets': '["test-logic"]', 'policy_skips': '["test_unchanged"]'}
         step_env = re.search(r'(?ms)^      - name: Compile only the binaries the selected targets need\n.*?^        run:',
@@ -384,10 +409,10 @@ class AdmissionTest(unittest.TestCase):
                 self.assertIn('policy log line', result.stdout)
                 self.assertIn('compile log line', result.stdout)
                 outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
-                self.assertEqual(gate_runs(outputs.get('policy', '')), policy != 'passes')
-                if policy != 'passes':
+                self.assertEqual(gate_runs(outputs.get('policy', ''), code == 0), code == 0 and policy != 'passes')
+                if code == 0 and policy != 'passes':
                     failed = subprocess.run(['bash', '-euc', gate_script], capture_output=True, text=True,
-                                            env=dict(POLICY=outputs['policy'], FORMAT='success'))
+                                            env=dict(POLICY=outputs['policy']))
                     self.assertNotEqual(failed.returncode, 0)
 
     def test_every_policy_check_runs_after_another_fails_and_any_failure_fails_the_suite(self):
@@ -482,6 +507,16 @@ class AdmissionTest(unittest.TestCase):
         self.assertNotIn('needs.linux.result', text)
         self.assertIn('${{ github.event.pull_request.draft }}', text)
 
+    def test_both_linux_pr_acceptance_paths_apply_the_quarantine_plan(self):
+        worker = job(CHECK.read_text(), 'pr_linux')
+        for name in (
+            'Run selected targets and compile their prerequisites in one Zig graph',
+            'Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)',
+        ):
+            self.assertIn('--quarantine "$QUARANTINE"', step_script(worker, name))
+            section = worker.split('- name: ' + name, 1)[1].split('      - name:', 1)[0]
+            self.assertIn('QUARANTINE: ${{ needs.plan.outputs.quarantine }}', section)
+
     def test_native_aggregate_requires_real_producers_and_every_suite(self):
         script = step_script(job(CHECK.read_text(), 'macos'), 'Require every selected Apple Silicon part')
         self.assertNotIn('UNIT', script)
@@ -493,6 +528,13 @@ class AdmissionTest(unittest.TestCase):
                     self.assertNotEqual(subprocess.run(['bash', '-euc', script],
                         env=dict(env, **{key: result})).returncode, 0)
 
+    def test_candidate_bundle_consumer_can_read_actions_artifacts(self):
+        workflow = CHECK.read_text()
+        worker = job(workflow, 'pr_linux')
+        permissions = worker.split('    permissions:\n', 1)[1].split('    steps:', 1)[0]
+        self.assertRegex(permissions, r'(?m)^      actions: read\b')
+        self.assertRegex(worker, r'fresh_candidate\.py --bundle [^\n]+ --restore')
+
     def test_all_selected_checkouts_use_the_immutable_candidate(self):
         text = CHECK.read_text()
         jobs = re.findall(r'(?m)^  ([a-z_]+):$', text.split('\njobs:', 1)[1])
@@ -502,6 +544,10 @@ class AdmissionTest(unittest.TestCase):
             for checkout in checkouts:
                 with self.subTest(job=name):
                     expected = '${{ github.sha }}' if name in ('plan', 'policy', 'mac_runner') else '${{ needs.plan.outputs.candidate_ref }}'
+                    if name in ('pr_linux', 'admission'):
+                        expected = "${{ needs.plan.outputs.candidate_local != '' && github.sha || needs.plan.outputs.candidate_ref }}"
+                        self.assertIn('CANDIDATE_ARTIFACT: ${{ needs.plan.outputs.candidate_artifact }}', body)
+                        self.assertIn('fresh_candidate.py --bundle "$RUNNER_TEMP/candidate.bundle" --restore', body)
                     self.assertIn('ref: ' + expected, checkout)
         self.assertIn('candidate_ref: ${{ steps.select.outputs.candidate_ref }}', job(text, 'plan'))
         self.assertIn('CANDIDATE_REF: ${{ steps.fresh.outputs.ref || github.sha }}', job(text, 'plan'))
@@ -519,7 +565,11 @@ class AdmissionTest(unittest.TestCase):
         upgrade = job(text, 'upgrade')
         self.assertIn('os: [ubuntu-24.04, macos-15]', upgrade)
         self.assertIn('ref: ${{ inputs.candidate-ref || github.sha }}', upgrade)
-        self.assertIn('python3 -B tests/integration/previous_release_upgrade.py "$RUNNER_TEMP/previous-release" .', upgrade)
+        stopped_option = '${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"}'
+        self.assertIn(f'previous_release_upgrade.py {stopped_option} . .', upgrade)
+        previous_option = '${PREVIOUS_SOURCE_BUILD:+--previous-source-build "$PREVIOUS_SOURCE_BUILD"}'
+        self.assertIn(f'previous_release_upgrade.py {stopped_option} {previous_option} "$RUNNER_TEMP/previous-release" .', upgrade)
+        self.assertIn('git diff --quiet "$BATCH_BASE" HEAD -- install.sh release/publish.sh', upgrade)
         script = step_script(upgrade, 'Validate immutable candidate')
         for value, success in (('a' * 40, True), ('refs/pull/5/merge', False), ('main', False), ('', False)):
             with self.subTest(candidate=value):
@@ -561,6 +611,7 @@ class CandidatePlanTest(unittest.TestCase):
         for path, required in (('src/store/schema.zig', True), ('src/upgrade_process.zig', True),
                                ('install.sh', True), ('build.zig', True),
                                ('.github/workflows/previous-release-upgrade.yml', True),
+                               ('tests/ci/historical_upgrade_artifact.py', True),
                                ('src/cli.zig', False), ('src/Overview.zig', False), ('src/store/Store.zig', False),
                                ('tests/ci/release.py', False), ('README.md', False)):
             with self.subTest(path=path):
@@ -619,7 +670,7 @@ class CandidatePlanTest(unittest.TestCase):
         'documentation': (['README.md'], set()),
         'tests/ci only': (['tests/ci/select_tests.py'], set()),
         'unreached source': (['src/future_owner.zig'], {'deep-modules', 'test-logic', 'test-native', 'test-store', 'test-h2', 'test-pg'}),
-        'build hub': (['build.zig'], {'deep-modules', 'test-logic'}),
+        'build hub': (['build.zig'], {'deep-modules', 'test-logic', 'test-build-translator'}),
         'compiler and cache setup': (['.github/actions/setup/action.yml'], {'test-logic'}),
         'CI artifact producer': (['tests/ci/build_artifact.py'], {'test-logic'}),
         'dependency pins': (['build.zig.zon', 'src/fetch_dependencies.sh'], {'deep-modules', 'test-logic', 'test-native', 'test-store'}),
@@ -682,16 +733,17 @@ class CandidatePlanTest(unittest.TestCase):
 
                 kind = ChangeKind.DOCUMENTATION if name == 'documentation' else ChangeKind.NORMAL
 
-                def run(event, draft=False, promotion=False):
+                def run(event, draft=False, promotion=False, full_selection=False):
                     return plan(selected, event_name=event, draft=draft, promotion=promotion,
-                                change_kind=kind).outputs
+                                change_kind=kind, full_selection=full_selection).outputs
                 ready = run('pull_request')
                 self.assertEqual(set(ready['targets']), expected)
                 self.assertFalse(set(ready['targets']) & self.PR_TIER_NEVER)
                 self.assertEqual(ready['pr_job'], name != 'documentation', 'every ready normal PR is one job')
                 self.assertEqual(ready['linux_matrix'], {'include': []})
                 self.assertEqual(run('pull_request', draft=True)['targets'], [])
-                self.assertEqual(run('workflow_dispatch')['targets'], selected['targets'])
+                self.assertEqual(run('workflow_dispatch')['targets'], selected['fast_targets'])
+                self.assertEqual(run('workflow_dispatch', full_selection=True)['targets'], selected['targets'])
                 promoted = set(run('workflow_dispatch', promotion=True)['targets'])
                 self.assertLessEqual({'check-full', 'test-logic', 'admission-debug-integration'}, promoted)
                 from select_tests import covers
@@ -784,18 +836,21 @@ class CandidatePlanTest(unittest.TestCase):
         with PlanFixture() as fixture:
             fixture.write('tests/ci/ci_plan.py', """from types import SimpleNamespace
 
-def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, main_red=False):
+def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, full_selection, main_red=False):
     return SimpleNamespace(outputs=dict(owner='called', event=event_name, draft=draft,
-        promotion=promotion, kind=change_kind.value, base=selection['base'], compile_only=compile_only),
+        promotion=promotion, kind=change_kind.value, base=selection['base'], compile_only=compile_only,
+        full_selection=full_selection),
         selection=dict(summary='from owner'))
 """)
             candidate = fixture.commit()
             output = fixture.plan(self, candidate=candidate, draft=True)
             self.assertEqual(output, dict(owner='called', event='pull_request', draft='true',
                 promotion='false', kind='normal', base=fixture.base, compile_only='false',
-                candidate_ref=candidate))
+                candidate_ref=candidate, full_selection='false'))
             built = fixture.plan(self, candidate=candidate, event='push', compile_only=True)
             self.assertEqual((built['event'], built['compile_only']), ('push', 'true'))
+            full = fixture.plan(self, candidate=candidate, event='workflow_dispatch', full_selection=True)
+            self.assertEqual(full['full_selection'], 'true')
             summary = (fixture.root / 'summary').read_text()
             self.assertIn('"summary": "from owner"', summary)
 
@@ -946,7 +1001,7 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
                              promotion=False, change_kind=ChangeKind.NORMAL).outputs
                 self.assertTrue(ready['pr_job'])
                 output = plan(source, event_name='workflow_dispatch', draft=False,
-                              promotion=False, change_kind=ChangeKind.NORMAL).outputs
+                              promotion=False, change_kind=ChangeKind.NORMAL, full_selection=True).outputs
                 encoded = {key: json.dumps(value) if not isinstance(value, str) else value
                            for key, value in output.items()}
                 for build in ('success', 'skipped', 'failure'):
@@ -1091,7 +1146,10 @@ class PromoteJobGraphTest(unittest.TestCase):
 class JobGraphTest(unittest.TestCase):
     def runs(self, fixture, event='pull_request', **kwargs):
         output = fixture.plan(self, event=event, **kwargs)
-        return jobs_running(CHECK.read_text(), output, event)
+        workflow = CHECK.read_text()
+        draft = event == 'pull_request' and kwargs.get('draft', False)
+        self.assertIn("github.event_name != 'pull_request' || !github.event.pull_request.draft", job(workflow, 'plan'))
+        return jobs_running(workflow, output, event, root_result='skipped' if draft else 'success')
 
     def test_a_pull_request_push_runs_only_the_linux_part_and_admission(self):
         macos = {'mac_runner', 'macos_build', 'macos_suites', 'macos', 'linux'}
@@ -1101,7 +1159,7 @@ class JobGraphTest(unittest.TestCase):
             ready = self.runs(fixture, candidate=candidate)
             self.assertEqual(ready, {'plan', 'pr_linux', 'admission'})
             draft = self.runs(fixture, candidate=candidate, draft=True)
-            self.assertEqual(draft, {'plan', 'admission'})
+            self.assertEqual(draft, {'admission'})
         with PlanFixture() as fixture:
             fixture.write('README.md', 'First sentence. Second sentence.\n')
             candidate = fixture.commit()
@@ -1118,6 +1176,8 @@ class JobGraphTest(unittest.TestCase):
                                    native_targets=['test-logic'])
             self.assertTrue({'mac_runner', 'macos_build', 'macos_suites', 'macos', 'linux'} <= dispatched)
             self.assertFalse({'admission', 'pr_linux'} & dispatched)
+            focused = self.runs(fixture, event='workflow_dispatch', candidate=candidate)
+            self.assertEqual(focused, {'mac_runner', 'plan', 'pr_linux', 'linux'})
             promoted = self.runs(fixture, event='workflow_call', candidate=candidate, promotion=True)
             self.assertTrue({'mac_runner', 'macos_build', 'macos_suites', 'linux'} <= promoted)
             self.assertFalse({'admission', 'pr_linux'} & promoted)
@@ -1361,16 +1421,44 @@ class ReleaseFlowTest(unittest.TestCase):
                 if '--output' in command:
                     self.assertIn('--output "$STEP_OUTPUT"', command)
 
+    def test_promotion_startup_runs_in_the_required_upgrade_tier(self):
+        tier = (ROOT / '.github/workflows/qualification-tier.yml').read_text()
+        upgrade = UPGRADE.read_text()
+        self.assertIn("upgrade-owns-startup: true", job(tier, "selected"))
+        self.assertIn("uses: ./.github/workflows/previous-release-upgrade.yml", job(tier, "upgrade"))
+        self.assertIn("upgrade", job_needs(job(tier, "qualified")))
+        checks = CHECK.read_text()
+        for worker in ("linux_suites", "macos_suites"):
+            self.assertIn("inputs.promotion && inputs.upgrade-owns-startup", job(checks, worker))
+        self.assertIn("uses: ./.github/actions/darwin-tmpdir", upgrade)
+        startup = next(line for line in upgrade.splitlines() if "'startup=" in line)
+        self.assertIn('env ${RUI_STARTUP_TMPDIR:+"TMPDIR=$RUI_STARTUP_TMPDIR"}', startup)
+
+    def test_standalone_upgrade_uses_the_verified_screen_observer_when_available(self):
+        setup = (ROOT / '.github/actions/setup/action.yml').read_text()
+        upgrade = UPGRADE.read_text()
+        restore = setup.split('- uses: ./.github/actions/setup/screen-cache', 1)[1].split('    - name:', 1)[0]
+        self.assertIn("inputs.reuse-screen-observer == 'true'", restore)
+        self.assertIn("inputs.cold != 'true'", restore)
+        self.assertIn("(inputs.cache-part || inputs.check-part) == 'compiled' && inputs.publish-caches", restore)
+        self.assertIn("reuse-screen-observer: 'true'", upgrade)
+        startup = next(line for line in upgrade.splitlines() if "'startup=" in line)
+        self.assertIn('${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration '
+                      '"-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}', startup)
+
     def test_upgrade_prepares_the_previous_release_before_any_check(self):
         body = job(UPGRADE.read_text(), 'upgrade')
         checks = body.index('tests/ci/steps.py')
-        for setup in ('ref: 0e4b2225d106dd63fa9c38801188facb5e9c6335',
+        for setup in ('tests/ci/historical_upgrade_artifact.py',
+                      'ref: ${{ steps.historical.outputs.source }}',
                       'mv .amp/previous-release "$RUNNER_TEMP/previous-release"',
                       'uses: actions/cache/restore@'):
             self.assertLess(body.index(setup), checks, setup)
         # Zig 0.17.1 misses a restored cache until its inputs are restatted, and
         # setup's restat ran before the restore, over the candidate's caches only.
         restat = '"$RUNNER_TEMP/zig-cache-restat" "$previous/.zig-cache/h"'
+        fallback = body[body.index("- name: Restore the pinned previous release's compilation"):]
+        self.assertIn("if: ${{ steps.historical.outputs.rui == '' }}", fallback.split('uses:', 1)[0])
         self.assertLess(body.index('uses: actions/cache/restore@'), body.index(restat))
         self.assertLess(body.index(restat), checks)
 

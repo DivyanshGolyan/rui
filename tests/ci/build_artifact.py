@@ -1,11 +1,13 @@
 """Same-run compiled-output handoff, never a test-acceptance receipt."""
 import argparse
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import platform
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -14,7 +16,11 @@ import tempfile
 import zipfile
 
 import git_command
+import release_under_test
 import rsql_table
+
+
+RELEASE_EXECUTABLE = "rui-release-under-test"
 
 
 class Mismatch(ValueError):
@@ -30,8 +36,8 @@ def git(*args):
     return git_command.git(*args, stderr=None)
 
 
-def api(path):
-    return json.loads(subprocess.check_output(["gh", "api", path], stderr=subprocess.PIPE, timeout=90))
+def api(path, *, timeout=90):
+    return json.loads(subprocess.check_output(["gh", "api", path], stderr=subprocess.PIPE, timeout=timeout))
 
 
 def roots():
@@ -40,8 +46,9 @@ def roots():
 
 
 def pr_ci():
-    return (os.environ.get("GITHUB_EVENT_NAME") == "pull_request"
-            and platform.system() == "Linux" and platform.machine() == "x86_64")
+    event = os.environ.get("GITHUB_EVENT_NAME")
+    focused = event == "workflow_dispatch" and os.environ.get("RUI_FOCUSED_DIAGNOSTIC") == "true"
+    return ((event == "pull_request" or focused) and platform.system() == "Linux" and platform.machine() == "x86_64")
 
 
 def identity(targets, part):
@@ -54,22 +61,111 @@ def runner():
     return [os.environ.get("ImageOS"), os.environ.get("ImageVersion")]
 
 
-def compile_command(targets, part="all", *, jobs=None, pr_mode=False):
+def compile_options(targets, part="all", *, jobs=None, pr_mode=False):
     mode = ["-Dpr-ci=true"] if pr_mode else []
     if jobs is None and platform.system() == "Linux" and platform.machine() == "x86_64":
         jobs = 8
     if jobs is not None:
         mode.append(f"-j{jobs}")
-    return ["zig", "build", "ci-build", *mode, "-Dci-targets=" + ",".join(targets), "-Dci-part=" + part]
+    if observer := os.environ.get("RUI_CI_SCREEN_OBSERVER"):
+        mode.append(f"-Dci-screen-observer={observer}")
+    return [*mode, "-Dci-targets=" + ",".join(targets), "-Dci-part=" + part]
 
 
-def build(targets, part="all"):
+def compile_command(targets, part="all", *, jobs=None, pr_mode=False):
+    return ["zig", "build", "ci-build", *compile_options(targets, part, jobs=jobs, pr_mode=pr_mode)]
+
+
+@contextmanager
+def competing_process(command, **options):
+    with subprocess.Popen(command, start_new_session=True, **options) as process:
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
+def install_release_actor(executable, prefix, linux):
+    binaries = prefix / "bin"
+    if linux:
+        debug = release_under_test.LINUX_DEBUG_FILE
+        shutil.copy2(executable.with_name(debug), binaries / debug)
+    staged = prefix / "staged-release"
+    shutil.copy2(executable, staged)
+    staged.replace(binaries / RELEASE_EXECUTABLE)
+
+
+def compile_or_reuse_linux(command, prefix, sha):
+    """Let a verified same-run upload replace the fallback while it is still compiling."""
+    binaries = prefix / "bin"
+    with tempfile.TemporaryDirectory(prefix="rui-late-release-", dir=prefix) as directory:
+        temporary = Path(directory)
+        local = temporary / "local"
+        fallback_command = list(command)
+        fallback_command[fallback_command.index("--prefix") + 1] = str(local)
+        fetch_command = [sys.executable, "-B", release_under_test.__file__, "", sha,
+                         str(temporary / "release"), "--wait-for-linux-actor"]
+        with competing_process(fallback_command) as fallback:
+            with competing_process(fetch_command, stdout=subprocess.PIPE, text=True) as fetch:
+                while fetch.poll() is None and fallback.poll() is None:
+                    try:
+                        fallback.wait(timeout=0.2)
+                    except subprocess.TimeoutExpired:
+                        pass
+                if fetch.poll() == 0:
+                    try:
+                        install_release_actor(Path(fetch.stdout.read().strip()), prefix, linux=True)
+                    except OSError as error:
+                        print(f"::warning::Cannot install the late release executable: {error}", flush=True)
+                    else:
+                        print("Using the same-run release executable uploaded during fallback compilation", flush=True)
+                        return binaries
+            if (status := fallback.wait()) != 0:
+                raise subprocess.CalledProcessError(status, fallback_command)
+        original = binaries.rename(temporary / "original-bin")
+        try:
+            (local / "bin").rename(binaries)
+        except OSError:
+            original.rename(binaries)
+            raise
+    return binaries
+
+
+def build(targets, part="all", *, release_executable=False):
     prefix = Path(os.environ["RUNNER_TEMP"]) / "rui-compiled-build"
     if prefix.exists():
         shutil.rmtree(prefix)
-    subprocess.run([*compile_command(targets, part, pr_mode=pr_ci()),
-                    "--prefix", str(prefix), "--summary", "all"], check=True)
-    return prefix / "bin"
+    command = [*compile_command(targets, part, pr_mode=pr_ci()), "--prefix", str(prefix), "--summary", "all"]
+    binaries = prefix / "bin"
+    if release_executable:
+        target = release_under_test.PLATFORMS[(platform.system(), platform.machine())]
+        linux = target == "linux-x86_64"
+        sha = git("rev-parse", "HEAD")
+        installed = binaries / RELEASE_EXECUTABLE
+        debug = binaries / release_under_test.LINUX_DEBUG_FILE
+        subprocess.run([*command, f"-Drui-under-test={installed}"], check=True)
+        try:
+            with tempfile.TemporaryDirectory(prefix="rui-ci-release-") as directory:
+                executable = release_under_test.fetch(os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_REPOSITORY"],
+                                                      target, None, sha, Path(directory),
+                                                      opportunistic=linux)
+                if linux:
+                    release_under_test.linux_debug_file(executable)
+                install_release_actor(executable, prefix, linux)
+            print("Using the same-run release executable for ReleaseSafe checks", flush=True)
+            return binaries
+        except (OSError, SystemExit, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
+            if linux:
+                debug.unlink(missing_ok=True)
+            print(f"::warning::Release executable unavailable ({error}); compiling it locally", flush=True)
+            if linux:
+                return compile_or_reuse_linux(command, prefix, sha)
+    subprocess.run(command, check=True)
+    return binaries
 
 
 def linked_package_file(root, link):
@@ -132,30 +228,38 @@ def unpack(archive, receipt, targets):
     if digest(archive) != receipt["archive"]:
         raise ValueError("Compiled archive digest mismatch")
     destinations = roots()
-    present = {str(PurePosixPath(label, path.relative_to(root)))
+    present = {PurePosixPath(label, path.relative_to(root))
                for label, root in destinations.items() for path in root.rglob("*") if path.is_file()}
-    seen = set()
-    with tarfile.open(archive, "r:gz") as source:
-        for member in source:
-            path = PurePosixPath(member.name)
-            if (path.is_absolute() or ".." in path.parts or len(path.parts) < 2
-                    or path.parts[0] not in destinations or member.name in seen or member.name in present):
-                raise ValueError("Unsafe compiled path")
-            seen.add(member.name)
-            if not member.isfile():
-                raise ValueError("Unsafe compiled file")
-        names = seen | present
-        for name in names:
-            if any(str(parent) in names for parent in PurePosixPath(name).parents):
-                raise ValueError("Compiled file used as parent")
-    with tarfile.open(archive, "r:gz") as source:
-        for member in source:
-            path = PurePosixPath(member.name)
+    directories = {parent for path in present for parent in path.parents}
+    # Stage while validating the stream. Failed archives leave the verified
+    # destination and any other split producer untouched.
+    with tempfile.TemporaryDirectory(prefix="rui-compiled-", dir=destinations["binaries"].parent) as scratch:
+        staged = []
+        with tarfile.open(archive, "r:gz") as source:
+            for member in source:
+                path = PurePosixPath(member.name)
+                if (path.is_absolute() or ".." in path.parts or len(path.parts) < 2
+                        or path.parts[0] not in destinations or path in present):
+                    raise ValueError("Unsafe compiled path")
+                if not member.isfile():
+                    raise ValueError("Unsafe compiled file")
+                if path in directories or any(parent in present for parent in path.parents):
+                    raise ValueError("Compiled file used as parent")
+                destination = destinations[path.parts[0]].joinpath(*path.parts[1:])
+                if destination.exists() or destination.is_symlink():
+                    raise ValueError("Unsafe compiled path")
+                present.add(path)
+                directories.update(path.parents)
+                output = Path(scratch).joinpath(*path.parts)
+                output.parent.mkdir(parents=True, exist_ok=True)
+                with source.extractfile(member) as incoming, output.open("wb") as outgoing:
+                    shutil.copyfileobj(incoming, outgoing)
+                output.chmod(member.mode & 0o777)
+                staged.append((path, output))
+        for path, output in staged:
             destination = destinations[path.parts[0]].joinpath(*path.parts[1:])
             destination.parent.mkdir(parents=True, exist_ok=True)
-            with source.extractfile(member) as incoming, destination.open("wb") as outgoing:
-                shutil.copyfileobj(incoming, outgoing)
-            destination.chmod(member.mode & 0o777)
+            shutil.move(output, destination)
 
 
 def clear():
@@ -188,23 +292,24 @@ def verify(receipts):
         raise ValueError("Compiled executable identity mismatch")
 
 
-def download_artifact(path, destination):
-    for attempt in range(2):
+def download_artifact(path, destination, *, opportunistic=False):
+    attempts, seconds = (1, 20) if opportunistic else (2, 90)
+    for attempt in range(attempts):
         try:
             with destination.open("wb") as output:
                 subprocess.run([
                     "curl", "--disable", "--fail", "--silent", "--show-error", "--location",
                     "--proto", "=https", "--proto-redir", "=https",
                     "--connect-timeout", "10", "--speed-limit", "1024", "--speed-time", "15",
-                    "--max-time", "90", "--header", "@-",
+                    "--max-time", str(seconds), "--header", "@-",
                     "--write-out", "%{stderr}Compiled artifact download: HTTP %{http_code}, "
                     "%{size_download} bytes in %{time_total}s\n",
                     f"{os.environ.get('GITHUB_API_URL', 'https://api.github.com')}/{path}",
                 ], input=f"Authorization: Bearer {os.environ['GH_TOKEN']}\n", text=True,
-                    stdout=output, check=True, timeout=100)
+                    stdout=output, check=True, timeout=seconds + 10)
             return
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            if attempt:
+            if attempt + 1 == attempts:
                 raise
             print(f"::warning::Compiled artifact download failed ({error}); retrying once.", flush=True)
 
@@ -284,13 +389,19 @@ def main():
     parser.add_argument("--part", choices=("all", "unit", "rest"), default="all")
     parser.add_argument("--artifact-id", action="append", default=[],
                         help="A producer artifact; an empty value (an unsplit build) is ignored")
+    parser.add_argument("--release-executable", action="store_true",
+                        help="use this Promote run's production executable for ReleaseSafe integration actors")
     args = parser.parse_args()
+    if args.release_executable and (args.operation != "build" or args.part == "unit" or
+                                    (platform.system(), platform.machine()) not in release_under_test.PLATFORMS):
+        parser.error("--release-executable requires a native ReleaseSafe producer")
     targets = json.loads(args.targets)
     if args.operation != "restore":
         refuse_stale_table()
     try:
         if args.operation == "build":
-            package(targets, Path(os.environ["RUNNER_TEMP"]) / "rui-compiled", build(targets, args.part), args.part)
+            package(targets, Path(os.environ["RUNNER_TEMP"]) / "rui-compiled",
+                    build(targets, args.part, release_executable=args.release_executable), args.part)
         elif args.operation == "compile":
             compile_here(targets)
             print("Compiled locally for this job's own gates; compiled only, acceptance not yet established", flush=True)

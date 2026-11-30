@@ -125,12 +125,12 @@ There is no separate compaction-attempt limit, aggregate Turn request allowance 
 The provider capability owns policy defaults; a Session stores only nullable overrides for `compaction_trigger` and `output_reservation` (heuristic headroom, not a provider output limit).
 An omitted update preserves an override and explicit `null` (CLI `default`) resets it.
 Policy resolves once before purpose selection and freezes on the admitted Operation, together with the model's effective context window, read in the same INSERT with no extra Store round.
-Only absence of a catalog source selects shipped facts; an authoritative saved generation with a missing model or null window uses the 128,000-token unlisted estimate, and a non-null window, zero included, is preserved.
+Only absence of a catalog source selects shipped facts; an authoritative saved generation with a missing model or null window uses the unlisted estimate, and a non-null window, zero included, is preserved.
 A retry keeps the original window; an overflowing compaction's settlement and successor admission derive escalation from that failed Operation's frozen window and reservation.
 Later settings or capability changes never change its purpose or retry policy.
 
 Default trigger: the connection's provider trigger, capped at 90% of the selected catalog window and at 90% of the model's listed price step (the input size above which the provider charges more).
-`codex` and `chatgpt` use 244,800 tokens (90% of 272K, where OpenAI doubles input price); an unlisted window gives at most 115,200, which is also the legacy null-threshold value.
+The provider triggers, known price steps and unlisted estimate live in [product defaults](../../src/product_defaults.zig).
 An explicit count above the exact model's known window is `compact_at_too_large`; an unlisted model has no known-window refusal (D166).
 Inspection's `context_estimate` is null unless the next call's purpose depends on it, so when shown it reaches the trigger exactly when a call admitted now compacts, which is what the footer's `0% context left` means.
 
@@ -531,7 +531,7 @@ Extend existing owners and gates, keeping capture, original-result, control, del
 | [Usage counts](#choosing-and-validating-compacted-context) | `"responses usage maps onto Rui's four counts"` | No live cached-token report |
 | [Session codec binding](store.md#store-format-and-upgrades) | `'a Session pinned to a codec this Host cannot build fences its settings'` | No second served provider yet |
 | [MCP image results](#operations-and-frozen-requests) and image model admission | `tool_result.zig`, `result_layout.zig`, `image_intake.zig`, `server_mcp_tests.zig`, `model_adapter.zig`, `read_image_integration.py mcp-mixed` | Reverting mutations must fail the relevant checks. No live provider vision is qualified |
-| Additive Responses image encoding under `/1`, `/2` and `/3` | `test_image_input_fixtures.py`, `codecs.zig`, `responses.zig`, `request_encoding.zig` | Six full-request goldens pin each codec's regular and compaction bytes. These checks alone do not qualify MCP image ingress or live model vision |
+| Additive Responses image encoding under `/1`, `/2` and `/3` | `test_image_input_fixtures.py`, `codecs_tests.zig`, `responses.zig`, `request_encoding.zig` | Six full-request goldens pin each codec's regular and compaction bytes. These checks alone do not qualify MCP image ingress or live model vision |
 | [Message text stored once](#retaining-accepted-output); [prefix seal](#prefix-seal) | `'replay fences part damage that keeps every digest'`, `'prefix seal'` in `model_adapter.zig` and `prefix_seal.zig` | A memo hit reads no part text, so it checks nothing. No upgrade between real Host versions |
 | [Codec encode contract](execution.md#effect-interfaces-and-evidence) and the append-only history span | `'request preparation'` goldens, `"request N+1 begins with request N's history span"`, `'CM-45 input boundary transitions cover each version and carry state'` | Only the built-in native codec |
 | `provider_codec_failed` | `server_execution.zig`, `model_adapter.zig` | `provider_codec_unavailable` is not reachable: the Store fences a Session pinned to a codec this Host cannot build |

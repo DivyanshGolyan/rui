@@ -57,6 +57,7 @@ SOURCE_POLICY = (
     ((".claude/skills/verify-rui/scripts/frames.json", ".claude/skills/verify-rui/features/*.md"),
      (("test_verify_rui_map.py", "*"),)),
     (("tests/integration/settings_fixture.py",), (("test_settings_fixture.py", "*"),)),
+    (("tests/ci/historical_upgrade_artifact.py",), (("test_historical_upgrade_artifact.py", "*"),)),
     (("tests/integration/previous_release_upgrade.py", "tests/integration/host_serve_dialect.py"),
      (("test_previous_release_upgrade.py", "*"),)),
     (("tests/integration/upgrade_integration.py",), (("test_upgrade_fixture.py", "*"),)),
@@ -204,7 +205,9 @@ def unit_target(targets, cause, graph, registry=None):
     selected = set(targets)
     candidates = [root for root in registry if selected.intersection(root["owners"])]
     if cause.zig_binary:
-        candidates = [root for root in candidates if cause.zig_binary in
+        # Accept failure logs captured before Store received its own source root.
+        binary = "unit-store" if cause.zig_binary == "unit-store-tests" else cause.zig_binary
+        candidates = [root for root in candidates if binary in
                       (root["name"], root["name"] + "-" + Path(root["source"]).stem)]
     else:
         candidates = [root for root in candidates if not root.get("filtered_only")
@@ -220,7 +223,9 @@ def unit_target(targets, cause, graph, registry=None):
 
 PR_JOB = "linux pr"
 PR_COMPILE_STEP = "Compile only the binaries the selected targets need"
-PR_RUN_STEP = "Run selected targets on SQLite, stopping at the first failure"
+PR_RUN_STEP = "Run selected targets, stopping at the first failure (SQLite; MySQL 8.4 when a migration step changed)"
+PR_FUSED_STEP = "Run selected targets and compile their prerequisites in one Zig graph"
+PR_RUN_STEPS = {PR_RUN_STEP, PR_FUSED_STEP, "Run selected targets on SQLite, stopping at the first failure"}
 
 
 def red_command(job, cause, available, *, compile_targets=(), graph=None):
@@ -238,7 +243,7 @@ def red_command(job, cause, available, *, compile_targets=(), graph=None):
         failed = {step["name"] for step in job.get("steps", ()) if step.get("conclusion") in ("failure", "cancelled")}
         if PR_COMPILE_STEP in failed:
             name = "linux_build"
-        elif PR_RUN_STEP not in failed:
+        elif not PR_RUN_STEPS & failed:
             compile_targets = ()
     if name == "linux_build":
         if not compile_targets or not set(compile_targets) <= available:

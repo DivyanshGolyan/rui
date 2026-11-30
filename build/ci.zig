@@ -75,6 +75,7 @@ test "CI-101 CI artifact names preserve root identity" {
 pub const CiArtifacts = struct {
     b: *std.Build,
     directory: ?[]const u8,
+    fresh_tests: bool,
 
     pub fn path(ci: CiArtifacts, compile: *std.Build.Step.Compile) std.Build.LazyPath {
         return if (ci.directory) |directory|
@@ -84,9 +85,11 @@ pub const CiArtifacts = struct {
     }
 
     pub fn run(ci: CiArtifacts, compile: *std.Build.Step.Compile) *std.Build.Step.Run {
-        if (ci.directory == null) return ci.b.addRunArtifact(compile);
-        const command = ci.b.addRunFile(ci.path(compile));
-        if (compile.kind == .@"test") command.enableTestRunnerMode();
+        const command = if (ci.directory == null) ci.b.addRunArtifact(compile) else ci.b.addRunFile(ci.path(compile));
+        if (compile.kind == .@"test") {
+            if (ci.directory != null) command.enableTestRunnerMode();
+            if (ci.fresh_tests) command.has_side_effects = true;
+        }
         return command;
     }
 };

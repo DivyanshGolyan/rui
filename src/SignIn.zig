@@ -950,19 +950,15 @@ const Row = struct { label: []const u8, value: []const u8 = "", control: ?core.C
 fn append(rows: *std.ArrayList(Row), alloc: std.mem.Allocator, label: []const u8, value: []const u8, control: ?core.Control, action: ?core.Action) !void {
     try rows.append(alloc, .{ .label = label, .value = value, .control = control, .action = action });
 }
-const EditView = struct { text: []const u8, caret: u16 = 0 };
-fn editView(ctx: vxfw.DrawContext, editor: *const Editor, masked: bool, width: u16) !EditView {
-    if (width == 0) return .{ .text = "" };
+fn editView(ctx: vxfw.DrawContext, editor: *const Editor, masked: bool, width: u16) !line.Viewport {
+    if (width == 0) return .{ .text = "", .caret = 0 };
     if (masked) {
         const start = editor.cursor() -| (width - 1);
         const text = try ctx.arena.alloc(u8, @min(editor.text().len - start, width));
         @memset(text, '*');
         return .{ .text = text, .caret = @intCast(@min(editor.cursor() - start, width - 1)) };
     }
-    const text = editor.text();
-    var start: usize = 0;
-    while (start < editor.cursor() and ctx.stringWidth(text[start..editor.cursor()]) >= width) start += std.unicode.utf8ByteSequenceLength(text[start]) catch 1;
-    return .{ .text = text[start..], .caret = @intCast(@min(ctx.stringWidth(text[start..editor.cursor()]), width - 1)) };
+    return line.viewport(ctx, editor.text(), editor.cursor(), width, .codepoint);
 }
 fn appendEditor(rows: *std.ArrayList(Row), ctx: vxfw.DrawContext, label: []const u8, editor: *const Editor, field: core.Field, width: u16, placeholder: []const u8) !void {
     const view = try editView(ctx, editor, field == .key, width);

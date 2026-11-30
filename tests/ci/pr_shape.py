@@ -116,22 +116,24 @@ def refusal(changed_paths, body, *, base=None) -> str | None:
     return None
 
 
-def screens_required(changed_paths, *, base=None) -> bool:
-    from select_tests import tree_graph
-
+def screens_required(changed_paths, *, base=None, graph=None) -> bool:
     paths = set(changed_paths)
-    if not any(path.startswith("src/") for path in paths) and ".claude/skills/verify-rui/scripts/frames.json" not in paths:
+    if ".claude/skills/verify-rui/scripts/frames.json" in paths:
+        return True
+    if not any(path.startswith("src/") for path in paths):
         return False
-    ui = ui_paths(tree_graph())
-    if base is not None and any(path.startswith("src/") for path in paths):
-        ui |= revision_ui_paths(base)
-    return bool(paths & (ui | {".claude/skills/verify-rui/scripts/frames.json"}))
+    if graph is None:
+        from select_tests import tree_graph
+        graph = tree_graph()
+    if paths & ui_paths(graph):
+        return True
+    return base is not None and bool(paths & revision_ui_paths(base))
 
 
 def screen_refusal(body) -> str | None:
     if not screen_evidence(body):
         return ("UI PRs need a visible user-attachments image/video line or a line 'No screen change: <reason>'. "
-                "Run verify-rui frames HEAD --before BASE, then verify-rui publish DIR --pr PR (gh 2.104.0+ and a classic PAT or gh OAuth token with push access); editing the body reruns admission.")
+                "Run verify-rui frames HEAD --before BASE, then verify-rui publish DIR --pr PR (gh 2.104.0+ and a classic PAT or gh OAuth token with push access). Editing the PR body reruns a failed screen preflight in plan, or admission when plan passed.")
     return None
 
 
@@ -195,6 +197,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("base", nargs="?", default=os.environ.get("BASE"))
     parser.add_argument("--screens", action="store_true")
+    parser.add_argument("--screens-required", choices=("true", "false"),
+                        help="screen scope already determined for this exact candidate and base")
     args = parser.parse_args()
     body = live_body(os.environ.get("PR_BODY", ""))
     if args.screens:
@@ -207,7 +211,8 @@ def main():
         from select_tests import changed_paths
 
         paths, base = changed_paths(args.base, "HEAD")
-        required = screens_required(paths, base=base)
+        required = (args.screens_required == "true" if args.screens_required is not None
+                    else screens_required(paths, base=base))
         if output := os.environ.get("GITHUB_OUTPUT"):
             with open(output, "a", encoding="utf-8") as f:
                 print(f"screens_required={str(required).lower()}", file=f)

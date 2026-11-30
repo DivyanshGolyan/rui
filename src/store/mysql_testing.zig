@@ -91,57 +91,86 @@ pub fn open(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: test
     var path_buffer: [protocol.max_store_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(io, &path_buffer);
     const path = path_buffer[0..length];
-    const name_buffer = name: {
+    const name = try acquireDatabase(path, io);
+    try openBuilt(storage, io, std.mem.sliceTo(&name, 0), options.identity orelse path, options);
+}
+
+fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    _ = try connection();
+    for (databases.items) |entry| {
+        if (std.mem.eql(u8, entry.path, path)) return entry.name;
+    }
+    const owned_path = try std.heap.page_allocator.dupe(u8, path);
+    errdefer std.heap.page_allocator.free(owned_path);
+    var buffer: [512]u8 = undefined;
+    for (databases.items) |*entry| {
+        if (entry.dirty) continue;
+        if (std.Io.Dir.cwd().access(io, entry.path, .{})) |_| {
+            continue;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        const database_name = std.mem.sliceTo(&entry.name, 0);
+        try root.query(try std.fmt.bufPrint(&buffer, "SELECT IS_USED_LOCK('{s}') IS NULL", .{database_name}));
+        if (try readU64(&root) == 0) continue;
+        entry.dirty = true;
+        try empty(database_name);
+        std.heap.page_allocator.free(entry.path);
+        entry.path = owned_path;
+        entry.dirty = false;
+        return entry.name;
+    }
+    try databases.ensureUnusedCapacity(std.heap.page_allocator, 1);
+    const hash = std.hash.Wyhash.hash(0, path);
+    var fresh_name: [40]u8 = @splat(0);
+    const name = try std.fmt.bufPrint(fresh_name[0..39], "rui_test_{x:0>16}", .{hash});
+    try run(try std.fmt.bufPrint(&buffer, "CREATE DATABASE IF NOT EXISTS {s};USE {s}", .{ name, name }));
+    try root.query("SHOW TABLES");
+    var exists = false;
+    while (!root.isReady()) switch (try root.next()) {
+        .row => exists = true,
+        .err => return error.MysqlFixtureFailed,
+        else => {},
+    };
+    if (!exists) {
+        for (comptime schema.objects(.mysql)) |object| try run(object.sql);
+        try installFixture(name);
+    }
+    databases.appendAssumeCapacity(.{ .name = fresh_name, .path = owned_path });
+    return fresh_name;
+}
+
+/// Copy a committed, current-schema fixture into an independent pooled database.
+pub fn forkCurrent(source: *Store, selector: []const u8, dest: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {
+    var path_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(io, &path_buffer);
+    const name_buffer = try acquireDatabase(path_buffer[0..length], io);
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    {
         mutex.lockUncancelable(io);
         defer mutex.unlock(io);
-        _ = try connection();
-        for (databases.items) |entry| {
-            if (std.mem.eql(u8, entry.path, path)) break :name entry.name;
-        }
-        const owned_path = try std.heap.page_allocator.dupe(u8, path);
-        errdefer std.heap.page_allocator.free(owned_path);
-        var buffer: [512]u8 = undefined;
-        for (databases.items) |*entry| {
-            if (entry.dirty) continue;
-            if (std.Io.Dir.cwd().access(io, entry.path, .{})) |_| {
-                continue;
-            } else |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
+        var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer text.deinit();
+        try text.writer.print("USE {s};SET foreign_key_checks=0;START TRANSACTION;", .{name});
+        for (schema.tables) |table| {
+            if (!table.engines.on(.mysql)) continue;
+            var columns: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer columns.deinit();
+            for (table.columns) |column| {
+                if (!column.engines.on(.mysql)) continue;
+                if (columns.written().len != 0) try columns.writer.writeByte(',');
+                try columns.writer.print("`{s}`", .{column.name});
             }
-            const database_name = std.mem.sliceTo(&entry.name, 0);
-            try root.query(try std.fmt.bufPrint(&buffer, "SELECT IS_USED_LOCK('{s}') IS NULL", .{database_name}));
-            if (try readU64(&root) == 0) continue;
-            entry.dirty = true;
-            try empty(database_name);
-            std.heap.page_allocator.free(entry.path);
-            entry.path = owned_path;
-            entry.dirty = false;
-            break :name entry.name;
+            try text.writer.print("INSERT INTO `{s}` ({s}) SELECT {s} FROM `{s}`.`{s}`;", .{ table.name, columns.written(), columns.written(), database(source), table.name });
         }
-        try databases.ensureUnusedCapacity(std.heap.page_allocator, 1);
-        const hash = std.hash.Wyhash.hash(0, path);
-        var fresh_name: [40]u8 = @splat(0);
-        const name = try std.fmt.bufPrint(fresh_name[0..39], "rui_test_{x:0>16}", .{hash});
-        try run(try std.fmt.bufPrint(&buffer, "CREATE DATABASE IF NOT EXISTS {s};USE {s}", .{ name, name }));
-        try root.query("SHOW TABLES");
-        var exists = false;
-        while (!root.isReady()) switch (try root.next()) {
-            .row => exists = true,
-            .err => return error.MysqlFixtureFailed,
-            else => {},
-        };
-        if (!exists) {
-            for (comptime schema.objects(.mysql)) |object| try run(object.sql);
-            try installFixture(name);
-        }
-        databases.appendAssumeCapacity(.{ .name = fresh_name, .path = owned_path });
-        break :name fresh_name;
-    };
-    const name = std.mem.sliceTo(&name_buffer, 0);
-    const config = (try dialect.rootConfig()).?;
-    try storage.openTarget(io, .{ .mysql = .{ .address = .{ .unix_socket = config.socket }, .user = config.conformance_user, .password = "rui_conformance", .database = name } }, options.identity orelse path, .{ .served = options.served, .host_tool_set = options.host_tool_set });
-    storage.engine.mysql.state.testing_database = name_buffer;
+        try text.writer.print("DELETE FROM {s}_oracle.touched_oracle;COMMIT;SET foreign_key_checks=1", .{name});
+        errdefer run("ROLLBACK;SET foreign_key_checks=1") catch @panic("could not restore the MySQL fixture session");
+        try run(text.written());
+    }
+    try openBuilt(dest, io, name, selector, .{});
 }
 
 fn installFixture(name: []const u8) !void {
@@ -184,12 +213,12 @@ pub fn openBuilt(storage: *Store, io: std.Io, name: []const u8, selector: []cons
 fn empty(name: []const u8) !void {
     var text: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer text.deinit();
-    try text.writer.print("USE {s};SET foreign_key_checks=0;", .{name});
+    try text.writer.print("USE {s};SET foreign_key_checks=0;START TRANSACTION;", .{name});
     for (comptime schema.objects(.mysql)) |object| {
         if (object.kind == .table) try text.writer.print("DELETE FROM {s};", .{object.name});
     }
-    try text.writer.print("DELETE FROM {s}_oracle.touched_oracle;SET foreign_key_checks=1", .{name});
-    errdefer run("SET foreign_key_checks=1") catch @panic("foreign keys stayed off");
+    try text.writer.print("DELETE FROM {s}_oracle.touched_oracle;COMMIT;SET foreign_key_checks=1", .{name});
+    errdefer run("ROLLBACK;SET foreign_key_checks=1") catch @panic("could not restore the MySQL fixture session");
     try run(text.written());
 }
 
@@ -510,6 +539,35 @@ fn refusesGlobal(comptime name: []const u8, bad: []const u8, expected: anyerror)
     try probe.open(.{ .address = .{ .unix_socket = config.socket }, .user = "root", .password = config.password, .database = "mysql" }, &refusal.writer);
     defer probe.close();
     try std.testing.expectError(expected, @import("engine/mysql_open.zig").open(probe, std.testing.io, .{ .database = "mysql" }, "/mysql-refusal-probe"));
+}
+
+test "a refused current-schema fixture copy rolls back its earlier rows and restores foreign key checking" {
+    const io = std.testing.io;
+    var source_tmp = std.testing.tmpDir(.{});
+    defer source_tmp.cleanup();
+    var source: Store = undefined;
+    try openLive(&source, &source_tmp);
+    defer source.close() catch unreachable;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path: [protocol.max_store_bytes]u8 = undefined;
+    const name_buffer = try acquireDatabase(path[0..try tmp.dir.realPath(io, &path)], io);
+    const name = std.mem.sliceTo(&name_buffer, 0);
+    try std.testing.expect(!std.mem.eql(u8, name, database(&source)));
+    // The metadata insert succeeds, then the already occupied owner key refuses the copy.
+    var sql: [256]u8 = undefined;
+    {
+        mutex.lockUncancelable(io);
+        defer mutex.unlock(io);
+        try run(try std.fmt.bufPrint(&sql, "INSERT INTO {s}.store_owner SELECT * FROM {s}.store_owner", .{ name, database(&source) }));
+    }
+    var dest: Store = undefined;
+    const selector = path[0..try source_tmp.dir.realPath(io, &path)];
+    try std.testing.expectError(error.MysqlFixtureFailed, forkCurrent(&source, selector, &dest, &tmp, io));
+    mutex.lockUncancelable(io);
+    defer mutex.unlock(io);
+    try root.query(try std.fmt.bufPrint(&sql, "SELECT @@foreign_key_checks=1 AND (SELECT COUNT(*) FROM {s}.store_meta)=0 AND (SELECT COUNT(*) FROM {s}.store_owner)=1", .{ name, name }));
+    try std.testing.expectEqual(@as(u64, 1), try readU64(&root));
 }
 
 test "store.mysql fixture disables binary logging only on its root session" {
@@ -932,10 +990,48 @@ pub fn handlerReads(storage: *Store) !u64 {
     return total;
 }
 
+const HistoryReads = struct {
+    turns: u64,
+    admissions: u64,
+
+    fn since(end: HistoryReads, start: HistoryReads) HistoryReads {
+        return .{ .turns = end.turns - start.turns, .admissions = end.admissions - start.admissions };
+    }
+};
+
+fn storeHistoryReads(storage: *Store) !HistoryReads {
+    mutex.lockUncancelable(std.testing.io);
+    defer mutex.unlock(std.testing.io);
+    const observer = try connection();
+    var buffer: [512]u8 = undefined;
+    // These are the two tables whose history grows between samples. The
+    // separate fixture connection observes them without reading Store rows.
+    try observer.query(try std.fmt.bufPrint(
+        &buffer,
+        "SELECT COALESCE(SUM(CASE WHEN OBJECT_NAME='turn' THEN COUNT_READ END),0) AS turns," ++
+            "COALESCE(SUM(CASE WHEN OBJECT_NAME='message_admission' THEN COUNT_READ END),0) AS admissions " ++
+            "FROM performance_schema.table_io_waits_summary_by_table WHERE OBJECT_SCHEMA='{s}' AND OBJECT_NAME IN ('turn','message_admission')",
+        .{database(storage)},
+    ));
+    var columns: rows.Columns(HistoryReads) = undefined;
+    var result: ?HistoryReads = null;
+    while (!observer.isReady()) switch (try observer.next()) {
+        .columns => |n| columns = try rows.readColumns(HistoryReads, observer, n),
+        .row => {
+            var row: HistoryReads = undefined;
+            try rows.decodeRow(HistoryReads, &columns, observer, &row);
+            result = row;
+        },
+        .err => return error.QueryFailed,
+        else => {},
+    };
+    return result orelse error.QueryFailed;
+}
+
 test "store.mysql obligation reconciliation reads stay flat in completed Turn history" {
     const fixtures = @import("tests.zig");
     for ([_]bool{ false, true }) |active| {
-        var costs: [2]u64 = undefined;
+        var costs: [2]HistoryReads = undefined;
         for ([_]usize{ 10, 10_000 }, &costs) |history, *cost| {
             var tmp = std.testing.tmpDir(.{});
             defer tmp.cleanup();
@@ -963,15 +1059,25 @@ test "store.mysql obligation reconciliation reads stay flat in completed Turn hi
             }
             try rawExec(&storage, "ANALYZE TABLE turn,message_admission,session");
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
-            const before = try handlerReads(&storage);
+            const before = try storeHistoryReads(&storage);
             try fixtures.refreshFrontierForTesting(&storage, child.slice());
-            cost.* = (try handlerReads(&storage)) - before;
+            cost.* = (try storeHistoryReads(&storage)).since(before);
+            // Both counters must observe a real scan of their full history.
+            const scan_before = try storeHistoryReads(&storage);
+            try rawExec(&storage, "SELECT SUM(turn_id) FROM turn FORCE INDEX(PRIMARY);" ++
+                "SELECT SUM(admission_id) FROM message_admission FORCE INDEX(PRIMARY)");
+            const scan = (try storeHistoryReads(&storage)).since(scan_before);
+            try std.testing.expect(scan.turns >= 2 * history);
+            try std.testing.expect(scan.admissions >= 2 * history);
             try std.testing.expectEqual(@as(u64, if (active) 2 else 0), try queryU64(&storage, "SELECT count(*) FROM session WHERE obligation_since IS NOT NULL", .{}));
             try std.testing.expect(!storage.isFenced());
         }
-        std.debug.print("MySQL obligation reconcile active={}: 10={d}, 10000={d} handler reads (child and ancestor)\n", .{ active, costs[0], costs[1] });
-        try std.testing.expect(costs[0] > 0);
-        try std.testing.expectEqual(costs[0], costs[1]);
+        std.debug.print("MySQL obligation reconcile active={}: 10={d} Turn/{d} Message reads, 10000={d} Turn/{d} Message reads (child and ancestor)\n", .{
+            active, costs[0].turns, costs[0].admissions, costs[1].turns, costs[1].admissions,
+        });
+        try std.testing.expect(costs[0].turns > 0);
+        try std.testing.expect(costs[0].admissions > 0);
+        try std.testing.expectEqualDeep(costs[0], costs[1]);
     }
 }
 

@@ -3,11 +3,15 @@ from dataclasses import dataclass
 import re
 
 from docs_only import ChangeKind
-from qualification import shards, split_build
+from qualification import pack_promotion_callers, shards, split_build
 
 
 _UNSET = object()
 from select_tests import PROMOTION_CORE_TARGETS, PROMOTION_EXTRA_TARGETS, live_mysql_suites, normalize
+
+# The unit producer installs only the native and Store partitions.
+MAIN_UNIT_CACHE_TARGETS = frozenset({"test", "test-native", "test-store"})
+FUSED_PR_TARGETS = ["human-cli-integration", "model-picker-integration", "overview-integration", "test-logic", "test-native"]
 
 
 @dataclass(frozen=True)
@@ -17,7 +21,8 @@ class Plan:
 
 
 def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
-         change_kind: ChangeKind, compile_only: bool = False, native_targets=_UNSET, main_red: bool = False) -> Plan:
+         change_kind: ChangeKind, compile_only: bool = False, linux_targets=_UNSET, native_targets=_UNSET,
+         main_red: bool = False, full_selection: bool = False) -> Plan:
     if promotion and compile_only:
         raise ValueError('A promotion runs its suites; a compile-only build runs none')
     p = dict(selection)
@@ -37,6 +42,7 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
     if event_name != 'pull_request' or promotion:
         p['policy_skips'] = []
     ready_pr = event_name == 'pull_request' and not draft_run
+    focused_diagnostic = event_name == 'workflow_dispatch' and not (full_selection or promotion or compile_only)
     quarantine = ('promotion' if promotion
                   else 'admission' if p['retry'] else 'off')
     if draft_run or kind == ChangeKind.DOCUMENTATION:
@@ -72,35 +78,53 @@ def plan(selection: dict, *, event_name: str, draft: bool, promotion: bool,
         p['retry'] = False
     else:
         p['native_targets'] = []
-    if native_targets is not _UNSET:
+        if focused_diagnostic:
+            p['targets'] = list(p['fast_targets'])
+            p['retry'] = False
+            quarantine = 'off'
+    for field, targets in (('targets', linux_targets), ('native_targets', native_targets)):
+        if targets is _UNSET:
+            continue
         if event_name != 'workflow_dispatch' or promotion or compile_only:
-            raise ValueError('Native diagnostic targets require a manual acceptance run')
-        if (not isinstance(native_targets, list) or not native_targets
+            raise ValueError('Diagnostic targets require a manual acceptance run')
+        if (not isinstance(targets, list) or not targets
                 or any(not isinstance(target, str) or not re.fullmatch(r'[a-z][a-z0-9-]*', target)
-                       for target in native_targets)
-                or len(set(native_targets)) != len(native_targets)):
-            raise ValueError('Native diagnostic targets must be a nonempty array of distinct target names')
-        p['native_targets'] = list(native_targets)
+                       for target in targets)
+                or len(set(targets)) != len(targets)):
+            raise ValueError('Diagnostic targets must be a nonempty array of distinct target names')
+        p[field] = list(targets)
         p['retry'] = False
         quarantine = 'off'
+    if focused_diagnostic or linux_targets is not _UNSET:
+        p['cache_execution_checks'] = False
+        p['typecheck_macos'] = False
+        p['linux_memory_checks'] = False
     p['native_required'] = bool(p['native_targets'])
+    pr_job = ((ready_pr and kind == ChangeKind.NORMAL)
+              or (focused_diagnostic and linux_targets is _UNSET and native_targets is _UNSET and bool(p['targets'])))
     compile_targets = list(p['targets'])
-    if ready_pr and kind == ChangeKind.NORMAL and p.get('unit_compile_required', False):
+    if pr_job and p.get('unit_compile_required', False):
         if not {'test', 'check', 'check-full'} & set(compile_targets):
             compile_targets = sorted(set(compile_targets) | {'test'})
     p['linux_compile_targets'] = compile_targets
-    pr_job = ready_pr and kind == ChangeKind.NORMAL
+    pr_fused = (ready_pr and pr_job and p['targets'] == FUSED_PR_TARGETS and compile_targets == p['targets']
+                and not p.get('mysql_migration', False))
+    linux_matrix = shards([] if pr_job else p['targets'], mysql_suites=p['mysql_suites'])
+    if promotion:
+        linux_matrix = pack_promotion_callers(linux_matrix)
     outputs = dict(
         pr_job=pr_job,
+        pr_fused=pr_fused,
         pr_mysql_migration=pr_job and bool(p.get('mysql_migration', False)),
         pr_mysql_tests=' '.join(p.get('mysql_tests', [])) if pr_job and p.get('mysql_migration', False) else '',
         pr_setup_targets=sorted(set(p['targets']) | set(compile_targets)) if pr_job else [],
+        pr_unit_cache=pr_job and bool(compile_targets) and set(compile_targets) <= MAIN_UNIT_CACHE_TARGETS,
         change_kind=kind.value,
         draft_run=draft_run,
         targets=p['targets'],
         linux_compile_targets=compile_targets,
         native_targets=p['native_targets'],
-        linux_matrix=shards([] if pr_job else p['targets'], mysql_suites=p['mysql_suites']),
+        linux_matrix=linux_matrix,
         linux_split=not pr_job and split_build(compile_targets),
         macos_matrix=shards(p['native_targets'], 'macos', mysql_suites=p['mysql_suites'],
                             split_native_full=promotion or native_targets is not _UNSET),
