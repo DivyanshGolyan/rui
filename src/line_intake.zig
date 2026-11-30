@@ -38,6 +38,14 @@ pub const Pool = struct {
         self.subscriber = .{ .context = &self.waker, .notify = Waker.notifyContext };
     }
 
+    pub fn subscribe(self: *Pool, slot: *std.atomic.Value(?*const store.CommitSubscriber)) void {
+        slot.store(&self.subscriber, .release);
+    }
+
+    pub fn unsubscribe(slot: *std.atomic.Value(?*const store.CommitSubscriber)) void {
+        slot.store(null, .release);
+    }
+
     pub fn rearm(self: *Pool) void {
         self.waker.armed.store(false, .seq_cst);
     }
@@ -408,4 +416,29 @@ test "an idle line pings at twenty seconds of fake time, and a zero length frame
     try std.testing.expectEqual(@as(isize, 4), std.c.write(pair[1], &[4]u8{ 0, 0, 0, 0 }, 4));
     try step(&pool, &polls, 1000 + line.ping_interval_ms);
     try std.testing.expectEqual(@as(usize, 0), pool.count);
+}
+
+test "a commit slot holds the pool's waker only between subscribe and unsubscribe" {
+    const wake = try socketPair();
+    defer for (wake) |fd| {
+        _ = std.c.close(fd);
+    };
+    const pair = try socketPair();
+    defer for (pair) |fd| {
+        _ = std.c.close(fd);
+    };
+    var pool: Pool = .{};
+    pool.attach(wake[1]);
+    defer pool.deinit();
+    var ring: change_ring.Ring = .{};
+    try openLine(&pool, &ring, pair[0], "", 0);
+    var slot: std.atomic.Value(?*const store.CommitSubscriber) = .init(null);
+
+    pool.subscribe(&slot);
+    const subscriber = slot.load(.acquire) orelse return error.NotSubscribed;
+    subscriber.notify(subscriber.context);
+    try std.testing.expectEqual(@as(usize, 1), wakeBytes(wake[0]));
+
+    Pool.unsubscribe(&slot);
+    try std.testing.expect(slot.load(.acquire) == null);
 }
