@@ -3812,7 +3812,7 @@ test "Host line and Settings tail show together without overlap at wide and narr
         try std.testing.expectEqual(at.host.end, at.settings.start);
         try std.testing.expectEqual(@as(u16, 1), at.host.len());
         try std.testing.expectEqual(at.host.end, at.input);
-        try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.settings.start), "┄"));
+        try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.settings.start), "─"));
         try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.settings.start + 1), "     Settings"));
         try std.testing.expect(std.mem.startsWith(u8, try shown.line(at.host.start), "▪ Host stopped ·"));
         if (at.input < height) try std.testing.expect(std.mem.indexOf(u8, try shown.line(at.input), "enter open") == null);
@@ -3853,7 +3853,7 @@ fn sidebarUpgradeStates() !void {
         try std.testing.expect(overview.root.session == null);
         const content_height = height - @as(u16, if (height <= 24) 0 else 1);
         try std.testing.expect(std.mem.startsWith(u8, try shown.line(content_height - 1), "     Settings"));
-        try std.testing.expectEqualStrings("┄", shown.screen.readCell(0, content_height - 2).?.char.grapheme);
+        try std.testing.expectEqualStrings("─", shown.screen.readCell(0, content_height - 2).?.char.grapheme);
         if (height > 24) try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(height - 1), " "));
         const at = view.layout(&overview.state);
         try std.testing.expectEqual(content_height - 2, at.settings.start);
@@ -4714,7 +4714,7 @@ test "Footer notice domain uses production clipping sanitization and colour" {
         const footer_row = view.layout(&rig.overview.state).settings.start - 1;
         const footer = try shown.line(footer_row);
         try std.testing.expectEqual(@as(u16, 22), footer_row + 1);
-        try std.testing.expectEqualStrings("┄", shown.screen.readCell(0, footer_row + 1).?.char.grapheme);
+        try std.testing.expectEqualStrings("─", shown.screen.readCell(0, footer_row + 1).?.char.grapheme);
         try std.testing.expectEqualStrings(visible, footer[footer.len - @min(footer.len, visible.len) ..]);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, try shown.text(), visible));
         try std.testing.expectEqual(@as(usize, 0), (try statusRowsShown(&shown, view.layout(&rig.overview.state).input, footer_row)).len);
@@ -5889,7 +5889,7 @@ test "App shell divider follows overview locale across layouts and screen select
     const session: vxfw.Text = .{ .text = "Session" };
     for ([_]struct { locale: []const u8, glyph: []const u8, unicode: bool }{
         .{ .locale = "C", .glyph = "|", .unicode = false },
-        .{ .locale = "en_US.UTF-8", .glyph = "┆", .unicode = true },
+        .{ .locale = "en_US.UTF-8", .glyph = "│", .unicode = true },
     }) |case| {
         try rig.environ.put("LC_ALL", case.locale);
         var cancellation: client.Cancellation = .{};
@@ -6580,10 +6580,10 @@ fn sidebarLateListing() !void {
             const last_content_row = height - @as(u16, if (height <= 24) 1 else 2);
             if (height > 24) try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(height - 1), " "));
             const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
-            try std.testing.expectEqualStrings(if (unicode) "┄" else "-", shown.screen.readCell(chat_column, last_content_row - 1).?.char.grapheme);
+            try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(chat_column, last_content_row - 1).?.char.grapheme);
             if (width >= Root.split_at) {
-                try std.testing.expectEqualStrings(if (unicode) "┄" else "-", shown.screen.readCell(0, last_content_row - 1).?.char.grapheme);
-                try std.testing.expectEqualStrings(if (unicode) "┆" else "|", shown.screen.readCell(Root.list_width, last_content_row - 1).?.char.grapheme);
+                try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(0, last_content_row - 1).?.char.grapheme);
+                try std.testing.expectEqualStrings(if (unicode) "│" else "|", shown.screen.readCell(Root.list_width, last_content_row - 1).?.char.grapheme);
                 try std.testing.expect(std.mem.startsWith(u8, try shown.line(last_content_row), "     Settings"));
             }
             try std.testing.expectEqualStrings(draft, frontend.input.composition().bytes);
@@ -6614,14 +6614,14 @@ fn sidebarLateListing() !void {
         const row: u16 = if (mode == .unconfirmed or mode == .rejected) 26 else 27;
         const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
         try std.testing.expectEqual(row, overview.root.bottom.rule.?);
-        try std.testing.expectEqualStrings("┄", shown.screen.readCell(chat_column, row).?.char.grapheme);
+        try std.testing.expectEqualStrings("─", shown.screen.readCell(chat_column, row).?.char.grapheme);
         if (mode == .notice) try std.testing.expect(std.mem.indexOf(u8, try shown.line(28), "Copied 3 lines") != null);
         if (mode == .unconfirmed) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Decision not confirmed") != null);
         if (mode == .rejected) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Rejected") != null);
         if (width >= Root.split_at) {
             try std.testing.expectEqual(row, view.layout(&overview.state).settings.start);
-            try std.testing.expectEqualStrings("┄", shown.screen.readCell(0, row).?.char.grapheme);
-            try std.testing.expectEqualStrings("┆", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
+            try std.testing.expectEqualStrings("─", shown.screen.readCell(0, row).?.char.grapheme);
+            try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
             try std.testing.expect(std.mem.startsWith(u8, try shown.line(row + 1), "     Settings"));
         }
     };
@@ -6635,11 +6635,11 @@ fn sidebarLateListing() !void {
         defer shown.deinit();
         const bottom = overview.root.bottom;
         if (bottom.rule) |row| {
-            try std.testing.expectEqualStrings("┄", shown.screen.readCell(Root.list_width + 1, row).?.char.grapheme);
-            try std.testing.expectEqualStrings("┄", shown.screen.readCell(0, row).?.char.grapheme);
-            try std.testing.expectEqualStrings("┆", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
+            try std.testing.expectEqualStrings("─", shown.screen.readCell(Root.list_width + 1, row).?.char.grapheme);
+            try std.testing.expectEqualStrings("─", shown.screen.readCell(0, row).?.char.grapheme);
+            try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
         } else {
-            for (0..height) |row| try std.testing.expectEqualStrings("┆", shown.screen.readCell(Root.list_width, @intCast(row)).?.char.grapheme);
+            for (0..height) |row| try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, @intCast(row)).?.char.grapheme);
         }
     };
     frontend.submission.intent = null;
@@ -6656,7 +6656,7 @@ fn sidebarLateListing() !void {
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Fix the flaky test") != null);
         try std.testing.expect(std.mem.startsWith(u8, try shown.line(28), "     Settings"));
-        try std.testing.expectEqualStrings("┄", shown.screen.readCell(0, 27).?.char.grapheme);
+        try std.testing.expectEqualStrings("─", shown.screen.readCell(0, 27).?.char.grapheme);
         try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(29), " "));
     }
 }
@@ -9121,7 +9121,7 @@ test "wide launch draws late listing after presentation deadline without flashin
         var split = try rig.shown(140, 40);
         defer split.deinit();
         const divider = split.screen.readCell(Root.list_width, 0).?.char.grapheme;
-        try std.testing.expect(std.mem.eql(u8, divider, "┆") or std.mem.eql(u8, divider, "|"));
+        try std.testing.expect(std.mem.eql(u8, divider, "│") or std.mem.eql(u8, divider, "|"));
         try std.testing.expect(std.mem.indexOf(u8, try split.text(), "+ New chat") != null);
         try std.testing.expect(std.mem.indexOf(u8, try split.text(), "enter open") == null);
     }
@@ -9296,7 +9296,7 @@ test "wide launch creates a focused empty chat and Escape returns to overview" {
     var split = try rig.shown(140, 40);
     defer split.deinit();
     const divider = split.screen.readCell(Root.list_width, 0).?.char.grapheme;
-    try std.testing.expect(std.mem.eql(u8, divider, "┆") or std.mem.eql(u8, divider, "|"));
+    try std.testing.expect(std.mem.eql(u8, divider, "│") or std.mem.eql(u8, divider, "|"));
     try std.testing.expect(std.mem.indexOf(u8, try split.text(), "enter open") == null);
     try std.testing.expect(try rig.press("\x1b[D") == null);
     try std.testing.expect(overview.root.input.listFocused());

@@ -1193,7 +1193,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 .selection = look.selection,
                 .quiet = look.quiet,
                 .title = look.title,
-                .rule = look.stitch(.horizontal),
+                .rule = look.rule(.horizontal),
             },
         },
         .selected = selected,
@@ -2935,8 +2935,10 @@ test "Sign-in draws its card in the app's current skin and depth, as the scrim b
         const drawn = try testingDraw(&page, arena.allocator(), 80, 24);
         const laid = drawn.children[1].surface;
         const raised = @import("widget_style.zig").of(caps, .{ .background = .raised });
-        try std.testing.expect(laid.readCell(0, 0).style.bg.eql(raised.bg));
-        try std.testing.expect(!raised.bg.eql(@import("widget_style.zig").backdrop(caps).bg));
+        const backdrop = @import("widget_style.zig").backdrop(caps);
+        try std.testing.expect(laid.readCell(1, 1).style.bg.eql(raised.bg));
+        try std.testing.expect(laid.readCell(0, 0).style.bg.eql(backdrop.bg));
+        try std.testing.expect(!raised.bg.eql(backdrop.bg));
     };
 }
 

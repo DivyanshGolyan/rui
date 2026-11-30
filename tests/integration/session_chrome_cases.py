@@ -836,7 +836,7 @@ def configure_receipt_case():
 
             def sidebar_click(frame, label):
                 for row, line in enumerate(frame.splitlines(), 1):
-                    left = line.split("┆", 1)[0]
+                    left = line.split("│", 1)[0]
                     if label in left:
                         col = left.index(label) + 1
                         return f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()
