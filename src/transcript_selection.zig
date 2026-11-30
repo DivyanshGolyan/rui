@@ -283,8 +283,8 @@ test "SUI-145 transcript projection leaves generated gutters and preserves autho
             };
             if (marker_column) |column| {
                 saw_marker = true;
-                // Hand-computed: with no sidenote gutter at 46 columns the column starts at 0, so the marker opens it.
-                try testing.expectEqual(@as(usize, 0), column);
+                // Hand-computed: with no sidenote gutter at 46 columns the column starts at 0, and a sent message's text sits tint_inset (2) inside it.
+                try testing.expectEqual(@as(usize, 2), column);
                 const marker_at = document.cellOffset(row_cells[column]) orelse return error.MissingMarkerOffset;
                 const space_at = document.cellOffset(row_cells[column + 1]) orelse return error.MissingMarkerSpaceOffset;
                 try testing.expect(document.inlineDecoration(marker_at));

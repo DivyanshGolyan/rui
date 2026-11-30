@@ -20,9 +20,9 @@ pub const Box = struct { band: Span, text: Span, note_x: u16 };
 const tint_inset: u16 = 2;
 
 /// One centred column of at most `column_width` cells, with `gutter` cells to its right for sidenotes.
-/// The band is the column plus the gutter. A tinted line's text starts `tint_inset` cells inside the band,
+/// The band is the column plus the gutter. A sent message's text (`tinted`) starts `tint_inset` cells inside the band,
 /// ends `tint_inset` cells before its right edge, and its sidenote time ends `tint_inset` cells inside that edge.
-/// An untinted line's text is the column itself and its time ends on the band's last column.
+/// Every other line's text is the column itself and its time ends on the band's last column.
 /// A gutter of `sidenote_margin` is only defined at widths >= `sidenote_width`; 0 otherwise.
 pub fn box(width: u16, gutter: u16, tinted: bool) Box {
     const w = @min(column_width, width -| gutter);
@@ -540,7 +540,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             }
             const body_row = row + @as(i17, @intFromBool(top));
             const can_colour = colour and !colours.no_depth;
-            const geometry = self.lineBox(window.width, kind.paintsBand(can_colour));
+            // Geometry depends on the line kind alone, so measuring, drawing and selection agree at every colour depth.
+            const geometry = self.lineBox(window.width, kind == .user_message);
             const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry);
             if (commit and kind == .user_message) {
                 if (top) paintCap(window, row, geometry.band, can_colour, base, colours);
@@ -2240,6 +2241,38 @@ pub fn testMessageLayout() !void {
     try bandProvenance();
     try bandLines();
     try legacyBandShape();
+}
+
+test "SUI-244 a line measures, draws and selects on one geometry at every colour depth" {
+    const code_text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    for ([_]bool{ false, true }) |colour| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .colour = colour, .destination = .{ .viewport = .unicode } };
+        try renderer.feed("```\n" ++ code_text ++ "\n```\n");
+        try renderer.finish();
+        var view: Sized(1024, true) = .{};
+        try view.append(TerminalText.body_on);
+        try view.append(output.written());
+        try view.append(TerminalText.body_off);
+        try view.prepare();
+        for ([_]u16{ 84, 160 }) |width| {
+            const layout: Layout = .{ .width = width, .method = .unicode };
+            var code: usize = 0;
+            while (std.mem.indexOf(u8, view.bytes[code..view.lineEnd(code)], "xxx") == null) code = view.nextLine(code).?;
+            // An 81-cell code line fits the 84-cell column in one row whether or not it is tinted.
+            try std.testing.expectEqual(@as(u16, 1), view.lineRows(layout, code));
+            var screen: TestScreen = undefined;
+            const window = screen.window(width, 12);
+            _ = view.draw(window, .{}, true, colour, .{}, .{});
+            var drawn: u16 = 0;
+            var row_buffer: [1024]u8 = undefined;
+            for (0..12) |row| {
+                if (std.mem.indexOf(u8, screen.row(@intCast(row), &row_buffer), "x") != null) drawn += 1;
+            }
+            try std.testing.expectEqual(@as(u16, 1), drawn);
+        }
+    }
 }
 
 test "SUI-31 answer prose, code and tables share the 84-column measure" {
