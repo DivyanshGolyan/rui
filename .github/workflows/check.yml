@@ -685,31 +685,6 @@ jobs:
           path: ${{ runner.temp }}/rui-failure-artifacts
           retention-days: 3
           if-no-files-found: ignore
-  measure_original_linux_producer:
-    name: Measure the original Linux producer on this candidate
-    needs: plan
-    if: ${{ !cancelled() && inputs.release-version != '' && needs.plan.result == 'success' && needs.plan.outputs.linux_compile_targets != '[]' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.plan.outputs.candidate_ref }}
-          persist-credentials: false
-      - uses: ./.github/actions/setup
-        with:
-          targets: ${{ needs.plan.outputs.linux_compile_targets }}
-          check-part: compiled
-          publish-caches: 'false'
-      - name: Run the original compile and release race without uploading its fixtures
-        timeout-minutes: 32
-        env:
-          TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
-          PART: ${{ needs.plan.outputs.linux_split == 'true' && 'rest' || 'all' }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          grep -m 1 'model name' /proc/cpuinfo
-          time -p python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART" --release-executable
   linux_build:
     needs: plan
     if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.linux_compile_targets != '' && needs.plan.outputs.linux_compile_targets != '[]' }}
