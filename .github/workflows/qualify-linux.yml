@@ -72,10 +72,11 @@ jobs:
           PY_INNER
           )
           "$product" --version
-          git show "$RELEASE_SOURCE_SHA:tests/integration/chatgpt_plan_integration.py" > "$RUNNER_TEMP/original_fixture.py"
+          cp tests/integration/chatgpt_plan_integration.py "$RUNNER_TEMP/candidate_fixture.py"
+          git switch --detach "$RELEASE_SOURCE_SHA"
           status=0
-          PYTHONPATH="$PWD/tests/integration" "$python" -B "$RUNNER_TEMP/original_fixture.py" "$product" > "$RUNNER_TEMP/control.log" 2>&1 || status=$?
+          "$python" -B tests/integration/chatgpt_plan_integration.py "$product" > "$RUNNER_TEMP/control.log" 2>&1 || status=$?
           cat "$RUNNER_TEMP/control.log"
           test "$status" -eq 1
           grep -F 'timed out waiting for catalog fallback after 500' "$RUNNER_TEMP/control.log"
-          "$python" -B tests/integration/chatgpt_plan_integration.py "$product"
+          PYTHONPATH="$PWD/tests/integration" "$python" -B "$RUNNER_TEMP/candidate_fixture.py" "$product"
