@@ -284,7 +284,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         self.body.height = 0;
         return surface;
     }
-    if (self.props.top_rule) for (0..size.width) |col| surface.writeCell(@intCast(col), 0, self.props.style.rule orelse @import("Stitch.zig").cell(self.props.unicode, .horizontal, .{}));
+    if (self.props.top_rule) for (0..size.width) |col| surface.writeCell(@intCast(col), 0, self.props.style.rule orelse @import("Rule.zig").cell(self.props.unicode, .horizontal, .{}));
     var children: std.array_list.Managed(vxfw.SubSurface) = .init(ctx.arena);
     if (self.props.show_title and size.height > title_row) {
         const title = try displayText(ctx.arena, self.props.title, self.props.unicode);

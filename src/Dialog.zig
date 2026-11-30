@@ -4,6 +4,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const view = @import("overview_view.zig");
 const widget_style = @import("widget_style.zig");
+const Rule = @import("widgets/Rule.zig");
 
 pub const max_width: u16 = 72;
 pub const min_framed: vxfw.Size = .{ .width = 40, .height = 10 };
@@ -30,7 +31,7 @@ pub const Look = struct {
     }
 
     pub fn stitch(self: Look, which: widget_style.Line) vaxis.Cell {
-        return @import("widgets/Stitch.zig").cell(self.caps.unicode, which, widget_style.of(self.caps, .{ .colour = .rule, .background = .raised }));
+        return Rule.cell(self.caps.unicode, which, widget_style.of(self.caps, .{ .colour = .rule, .background = .raised }));
     }
 };
 
@@ -65,20 +66,29 @@ fn card(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Siz
     const size: vxfw.Size = .{ .width = content.width + 2 * inset.width, .height = content.height + 2 * inset.height };
     var surface = try vxfw.Surface.init(ctx.cell_arena, owner, size);
     @memset(surface.buffer, .{ .style = look.ground });
-    const across = look.stitch(.horizontal);
-    const upright = look.stitch(.vertical);
-    for (1..size.width - 1) |col| {
-        surface.writeCell(@intCast(col), 1, across);
-        surface.writeCell(@intCast(col), size.height - 2, across);
-    }
-    for (2..size.height - 2) |row| {
-        surface.writeCell(1, @intCast(row), upright);
-        surface.writeCell(size.width - 2, @intCast(row), upright);
-    }
+    // The outermost ring is the edge: the same scrim as the backdrop, with an eighth
+    // block on each side hugging the raised fill inside it. Corners stay plain scrim.
+    const scrim = widget_style.backdrop(look.caps);
+    const last_row = size.height - 1;
+    const last_col = size.width - 1;
+    for (0..size.height) |row| for (0..size.width) |col| {
+        const on_row_edge = row == 0 or row == last_row;
+        const on_col_edge = col == 0 or col == last_col;
+        if (!on_row_edge and !on_col_edge) continue;
+        const cell: vaxis.Cell = if (on_row_edge and on_col_edge) .{ .style = scrim } else if (row == 0)
+            Rule.edge(look.caps.unicode, .top, scrim)
+        else if (row == last_row)
+            Rule.edge(look.caps.unicode, .bottom, scrim)
+        else if (col == 0)
+            Rule.edge(look.caps.unicode, .left, scrim)
+        else
+            Rule.edge(look.caps.unicode, .right, scrim);
+        surface.writeCell(@intCast(col), @intCast(row), cell);
+    };
     return surface;
 }
 
-test "A dialog lays its content centred above a stitched card when framed, and on a raised cover otherwise" {
+test "A dialog lays its content centred above a ruled card when framed, and on a raised cover otherwise" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -102,9 +112,17 @@ test "A dialog lays its content centred above a stitched card when framed, and o
         try std.testing.expect(edge.z_index < layer.children[0].z_index);
         try std.testing.expect(edge.origin.row >= 0 and edge.origin.col >= 0);
         try std.testing.expect(edge.origin.row + edge.surface.size.height <= height and edge.origin.col + edge.surface.size.width <= width);
-        const w = edge.surface.size.width;
-        try std.testing.expectEqualStrings(if (unicode) "┄" else "-", edge.surface.readCell(1, 1).char.grapheme);
-        try std.testing.expectEqualStrings(if (unicode) "┆" else "|", edge.surface.readCell(w - 2, 2).char.grapheme);
-        for (edge.surface.buffer) |cell| try std.testing.expect(cell.style.bg.eql(look.ground.bg));
+        const surface = edge.surface;
+        const w: usize = surface.size.width;
+        const h: usize = surface.size.height;
+        try std.testing.expectEqualStrings(if (unicode) "▁" else "-", surface.readCell(1, 0).char.grapheme);
+        try std.testing.expectEqualStrings(if (unicode) "▔" else "-", surface.readCell(1, @intCast(h - 1)).char.grapheme);
+        try std.testing.expectEqualStrings(if (unicode) "▕" else "|", surface.readCell(0, 2).char.grapheme);
+        try std.testing.expectEqualStrings(if (unicode) "▏" else "|", surface.readCell(@intCast(w - 1), 2).char.grapheme);
+        for (0..h) |row| for (0..w) |col| {
+            const ring = row == 0 or row == h - 1 or col == 0 or col == w - 1;
+            const expected = if (ring) widget_style.backdrop(look.caps).bg else look.ground.bg;
+            try std.testing.expect(surface.readCell(@intCast(col), @intCast(row)).style.bg.eql(expected));
+        };
     };
 }

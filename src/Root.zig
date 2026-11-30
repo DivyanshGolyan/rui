@@ -481,8 +481,8 @@ fn appendFocus(self: *Self, candidate: Candidate) void {
 fn expectDividerUnchanged(split_frame: vxfw.Surface) !void {
     const divider = split_frame.children[1].surface;
     for (divider.buffer) |cell| {
-        try std.testing.expectEqualStrings("┆", cell.char.grapheme);
-        try std.testing.expect(cell.style.eql(@import("widgets/Stitch.zig").cell(true, .vertical, .{}).style));
+        try std.testing.expectEqualStrings("│", cell.char.grapheme);
+        try std.testing.expect(cell.style.eql(@import("widgets/Rule.zig").cell(true, .vertical, .{}).style));
     }
 }
 

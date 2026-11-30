@@ -1317,7 +1317,7 @@ while True:
         run = types.SimpleNamespace(meta={"sha": "a" * 40})
         for size in ((140, 40), (46, 30)):
             for sid, age in (("9xt4vy", "now"), ("emged6", "7m"), ("000000", "3h"), ("zzzzzz", "12d"),
-                             ("9xt4vy", "now ┆"), ("emged6", "7m┆ Model")):
+                             ("9xt4vy", "now │"), ("emged6", "7m│ Model")):
                 with self.subTest(size=size, sid=sid, age=age), tempfile.TemporaryDirectory() as temp:
                     bad = f"{clean}\n ○ {sid}                  {age}"
 
@@ -1344,11 +1344,11 @@ while True:
                     " ○ 9xt4vy", "text mentions ○ 9xt4vy  2m"):
             with self.subTest(named_or_nonrow=row):
                 self.assertIsNone(self.helper["frame_row_failure"](state, clean + "\n" + row))
-        for row in (" ○ 9xt4vy  now ┆", " ○ emged6  now┆ Model", " ○ 000000  2m ┆chat text"):
+        for row in (" ○ 9xt4vy  now │", " ○ emged6  now│ Model", " ○ 000000  2m │chat text"):
             with self.subTest(raw_sidebar=row):
                 self.assertIsNotNone(self.helper["frame_row_failure"](state, row))
-        for row in (" ○ New chat  now ┆", " ○ New chat  now ┆Model",
-                    " ○ Existing 9xt4vy  2m ┆chat", " ○ 9xt4vy extra  2m ┆chat"):
+        for row in (" ○ New chat  now │", " ○ New chat  now │Model",
+                    " ○ Existing 9xt4vy  2m │chat", " ○ 9xt4vy extra  2m │chat"):
             with self.subTest(named_sidebar=row):
                 self.assertIsNone(self.helper["frame_row_failure"](state, row))
         self.assertIsNone(self.helper["frame_row_failure"]({"name": "unrelated"}, " ○ 9xt4vy  now"))
@@ -2090,9 +2090,9 @@ while True:
                 with self.subTest(title=title):
                     self.assertTrue(predicate(types.SimpleNamespace(completed=screen)))
                     self.assertFalse(predicate(types.SimpleNamespace(completed=screen.replace(close, ""))))
-                for side in ("┆", "|"):
-                    carded = "".join(f"  {side}  {row[1:]:<40}{side}\n" for row in screen.splitlines())
-                    with self.subTest(title=title, side=side):
+                for left, right in (("▕", "▏"), ("|", "|")):
+                    carded = "".join(f"  {left}  {row[1:]:<40}{right}\n" for row in screen.splitlines())
+                    with self.subTest(title=title, side=left):
                         self.assertTrue(predicate(types.SimpleNamespace(completed=carded)))
                         self.assertFalse(predicate(types.SimpleNamespace(completed=carded.replace(close, " " * len(close)))))
         self.helper["frame_initial_ready"](types.SimpleNamespace(wait=check))
@@ -2149,7 +2149,7 @@ while True:
 
     def test_initial_readiness_requires_complete_guided_account_controls(self):
         modal = (
-            '                                  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n'
+            '                                  ────────────────────────────────────────────────────────────────────────\n'
             '                                   Welcome to Rui\n'
             '                                     Sign in to begin. Your sign-in never enters a chat.\n'
             '                                     ChatGPT         Use your subscription\n'
@@ -2361,7 +2361,7 @@ while True:
     def test_background_assertion_checks_committed_marker_cells_at_both_widths(self):
         marker = "› What shall we work on?"
         for color, ground in (("e6ddc8", "f3eee2"), ("1a2246", "121933")):
-            for width, prefix in ((140, "sidebar ┆ "), (46, " ")):
+            for width, prefix in ((140, "sidebar │ "), (46, " ")):
                 for bad in (None, 0, len(marker) - 1):
                     with self.subTest(color=color, width=width, bad=bad), tempfile.TemporaryDirectory() as temp:
                         cells = tuple(Cell(char, None, False, bg=color if index != bad else ground)
@@ -2531,7 +2531,7 @@ while True:
                     footer = "\n" * (height - 2) + "gpt-6.1-sol · high"
                     self.assertIsNone(failure(state, footer + "\n"))
                     self.assertIsNotNone(failure(state, "\n" + footer))
-                    self.assertIsNotNone(failure(state, footer + "\n   Settings  ┆"))
+                    self.assertIsNotNone(failure(state, footer + "\n   Settings  │"))
                     self.assertIsNotNone(failure(state, footer + "\n\n"))
 
     def test_chat_footer_frames_hide_permanent_info_and_unused_context(self):
@@ -3165,7 +3165,7 @@ class UpgradeFramesTest(unittest.TestCase):
         reason = "Update failed"
         for before in (False, True):
             marker = "! Couldn't reach GitHub; nothing changed" if before else reason
-            chat = "  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n  › What shall we work on?\n  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n gpt-6.1-sol · low · ~/code/rui"
+            chat = "  ──────────────\n  › What shall we work on?\n  ──────────────\n gpt-6.1-sol · low · ~/code/rui"
             screens = [marker + "\nReading this chat…\n" + chat,
                        marker + "\nHost paused\n" + chat,
                        marker + "\nSettings\n gpt-6.1-sol · low",
@@ -3216,7 +3216,7 @@ class UpgradeFramesTest(unittest.TestCase):
     def test_chat_readiness_requires_settled_composer_and_footer_in_chat_pane(self):
         ready = self.helper["frame_chat_ready"]
         for split in (False, True):
-            for prompt, rule in (("›", "┄"), (">", "-")):
+            for prompt, rule in (("›", "─"), (">", "-")):
                 for model in ("gpt-6.1-sol", "gpt-5.5", "vendor/model-v2"):
                     with self.subTest(split=split, prompt=prompt, model=model):
                         prefix = " Upgrade witness " + ("│" if rule == "─" else "|") if split else ""
@@ -3316,7 +3316,7 @@ class UpgradeFramesTest(unittest.TestCase):
         drive = self.helper["frame_drive_upgrade"]
         marker = "Upgrade witness"
         def chat(witness=marker, stale=""):
-            return (f" {witness}\n ┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n › retained draft\n ┄┄┄┄┄┄┄┄┄┄┄┄┄┄\n"
+            return (f" {witness}\n ──────────────\n › retained draft\n ──────────────\n"
                     f" gpt-6.1-sol · low{stale}")
         for before in (False, True):
             version = "0.78.10000"
@@ -3384,7 +3384,7 @@ class UpgradeFramesTest(unittest.TestCase):
                     with self.subTest(side=side, placeholder=placeholder, upgrade=upgrade), tempfile.TemporaryDirectory() as directory:
                         chat = ("! Couldn't reach GitHub; nothing changed\n"
                                 "couldn't reach GitHub\nUpdate failed\n · publishing\nUpdating…\n"
-                                f"  ┄┄┄┄┄┄┄┄┄\n  › {placeholder}\n  ┄┄┄┄┄┄┄┄┄\n model · low")
+                                f"  ─────────\n  › {placeholder}\n  ─────────\n model · low")
                         seen = []
                         def wait(predicate, description, *_args, **_kwargs):
                             seen.append(description)

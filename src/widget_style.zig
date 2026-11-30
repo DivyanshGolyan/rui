@@ -5,22 +5,22 @@ const view = @import("overview_view.zig");
 const theme = @import("theme.zig");
 const viewport = @import("ConversationViewport.zig");
 
-const stitch = @import("widgets/Stitch.zig");
+const rule = @import("widgets/Rule.zig");
 
-pub const Line = stitch.Line;
+pub const Line = rule.Line;
 
 pub fn line(caps: Caps, which: Line) vaxis.Cell {
-    return stitch.cell(caps.unicode, which, of(caps, .{ .colour = .rule }));
+    return rule.cell(caps.unicode, which, of(caps, .{ .colour = .rule }));
 }
 
-test "line stitches use thread in every capability" {
+test "line rules are solid in the thread colour in every capability" {
     for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| {
         for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ false, true }) |unicode| for (std.enums.values(Line)) |which| {
             const caps: Caps = .{ .depth = depth, .unicode = unicode, .background = background };
             const cell = line(caps, which);
             const glyph = switch (which) {
-                .horizontal => if (unicode) "┄" else "-",
-                .vertical => if (unicode) "┆" else "|",
+                .horizontal => if (unicode) "─" else "-",
+                .vertical => if (unicode) "│" else "|",
             };
             try std.testing.expectEqualStrings(glyph, cell.char.grapheme);
             try std.testing.expectEqual(1, cell.char.width);
