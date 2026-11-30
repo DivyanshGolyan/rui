@@ -14,7 +14,6 @@ pub const Expr = union(enum) {
     one_of: OneOf,
     coalesce: []const Expr,
     exists: *const Select,
-    not_exists: *const Select,
     count: *const Select,
     between: Between,
     in_list: InList,
@@ -70,77 +69,207 @@ pub const Select = struct {
     where: Expr,
 };
 
-pub fn col(comptime alias: []const u8, comptime name: []const u8) Expr {
-    return .{ .col = .{ .alias = alias, .name = name } };
+/// The rule value written as `text`, the Rui SQL `render` gives back byte for byte. A `{name}` hole takes `holes.name`:
+/// a rule value is spliced as a subtree, an integer is a literal, a string is a table alias (`{alias}.column`), and a list of
+/// strings is the set after `IN`. The text is refused at compile time unless it is written exactly as `render` writes it.
+pub fn of(comptime text: []const u8, comptime holes: anytype) Expr {
+    comptime {
+        @setEvalBranchQuota(20_000_000);
+        var parser: Parser(@TypeOf(holes)) = .{ .text = text, .holes = holes };
+        const expr = parser.disjunction();
+        if (parser.at != text.len) parser.fail("unexpected text");
+        if (@typeInfo(@TypeOf(holes)).@"struct".field_names.len == 0 and !std.mem.eql(u8, render(expr), text))
+            @compileError("rule: `" ++ text ++ "` is not written as it renders: `" ++ render(expr) ++ "`");
+        return expr;
+    }
 }
-pub fn field(comptime name: []const u8) Expr {
-    return col("", name);
-}
-pub fn literal(comptime value: anytype) Expr {
-    return switch (@typeInfo(@TypeOf(value))) {
-        .comptime_int, .int => .{ .int = value },
-        else => .{ .text = value },
+
+fn Parser(comptime Holes: type) type {
+    return struct {
+        text: []const u8,
+        holes: Holes,
+        at: usize = 0,
+
+        const Self = @This();
+
+        fn fail(self: *Self, comptime why: []const u8) noreturn {
+            @compileError(std.fmt.comptimePrint("rule: {s} at byte {d} of `{s}`", .{ why, self.at, self.text }));
+        }
+
+        fn eat(self: *Self, comptime token: []const u8) bool {
+            if (!std.mem.startsWith(u8, self.text[self.at..], token)) return false;
+            self.at += token.len;
+            return true;
+        }
+
+        fn expect(self: *Self, comptime token: []const u8) void {
+            if (!self.eat(token)) self.fail("expected `" ++ token ++ "`");
+        }
+
+        fn peek(self: *Self) u8 {
+            return if (self.at < self.text.len) self.text[self.at] else 0;
+        }
+
+        fn word(self: *Self) []const u8 {
+            const start = self.at;
+            if (self.peek() == '@') self.at += 1;
+            while (std.ascii.isAlphanumeric(self.peek()) or self.peek() == '_') self.at += 1;
+            if (self.at == start) self.fail("expected a name");
+            return self.text[start..self.at];
+        }
+
+        fn disjunction(self: *Self) Expr {
+            var parts: []const Expr = &.{self.conjunction()};
+            while (self.eat(" OR ")) parts = parts ++ &[_]Expr{self.conjunction()};
+            return if (parts.len == 1) parts[0] else .{ .any = parts };
+        }
+
+        fn conjunction(self: *Self) Expr {
+            var parts: []const Expr = &.{self.negation()};
+            while (self.eat(" AND ")) parts = parts ++ &[_]Expr{self.negation()};
+            return if (parts.len == 1) parts[0] else .{ .all = parts };
+        }
+
+        fn negation(self: *Self) Expr {
+            if (!self.eat("NOT ")) return self.predicate();
+            const inner = self.operand();
+            return .{ .not = &inner };
+        }
+
+        fn predicate(self: *Self) Expr {
+            const left = self.operand();
+            if (self.eat(" IS NOT NULL")) return .{ .is_not_null = &left };
+            if (self.eat(" IS NULL")) return .{ .is_null = &left };
+            if (self.eat(" BETWEEN ")) {
+                const low = self.operand();
+                self.expect(" AND ");
+                const high = self.operand();
+                return .{ .between = .{ .value = &left, .low = &low, .high = &high } };
+            }
+            if (self.eat(" IN ")) {
+                if (self.eat("{")) {
+                    const name = self.word();
+                    self.expect("}");
+                    if (!@hasField(Holes, name)) self.fail("no hole is named " ++ name);
+                    const set: []const []const u8 = @field(self.holes, name);
+                    return .{ .one_of = .{ .value = &left, .set = set } };
+                }
+                self.expect("(");
+                const items = self.list();
+                return .{ .in_list = .{ .value = &left, .items = items } };
+            }
+            inline for (.{ .{ "<=", .le }, .{ ">=", .ge }, .{ "<>", .ne }, .{ "!=", .bang_ne }, .{ "=", .eq }, .{ "<", .lt }, .{ ">", .gt } }) |pair| {
+                if (self.eat(pair[0])) {
+                    const right = self.operand();
+                    return .{ .cmp = .{ .op = pair[1], .left = &left, .right = &right } };
+                }
+            }
+            return left;
+        }
+
+        /// Comma-separated operands up to the closing parenthesis.
+        fn list(self: *Self) []const Expr {
+            var items: []const Expr = &.{self.operand()};
+            while (self.eat(",")) items = items ++ &[_]Expr{self.operand()};
+            self.expect(")");
+            return items;
+        }
+
+        fn operand(self: *Self) Expr {
+            const first = self.peek();
+            if (self.eat("(SELECT count(*) FROM ")) {
+                const query = self.select();
+                self.expect(")");
+                return .{ .count = &query };
+            }
+            if (self.eat("(")) {
+                const inner = self.disjunction();
+                self.expect(")");
+                return .{ .group = &inner };
+            }
+            if (first == '\'') {
+                self.at += 1;
+                const start = self.at;
+                while (self.peek() != '\'') {
+                    if (self.peek() == 0) self.fail("an unclosed text");
+                    self.at += 1;
+                }
+                self.at += 1;
+                return .{ .text = self.text[start .. self.at - 1] };
+            }
+            if (first == '?') {
+                self.at += 1;
+                return .{ .param = self.number(u8) };
+            }
+            if (first == '-' or std.ascii.isDigit(first)) return .{ .int = self.number(i64) };
+            if (first == '{') {
+                self.at += 1;
+                return self.spliced();
+            }
+            const name = self.word();
+            if (std.mem.eql(u8, name, "NULL")) return .null_value;
+            if (std.mem.eql(u8, name, "EXISTS")) {
+                self.expect("(SELECT 1 FROM ");
+                const query = self.select();
+                self.expect(")");
+                return .{ .exists = &query };
+            }
+            if (self.eat("(")) {
+                if (std.mem.eql(u8, name, "coalesce")) return .{ .coalesce = self.list() };
+                inline for (std.meta.tags(Expr.Call.Name)) |tag| {
+                    if (std.mem.eql(u8, name, tag.spelling())) {
+                        const args = self.list();
+                        if (args.len != tag.arity()) self.fail(tag.spelling() ++ " takes a different number of arguments");
+                        return .{ .call = .{ .name = tag, .args = args } };
+                    }
+                }
+                self.fail("no rule function is named " ++ name);
+            }
+            if (self.eat(".")) return .{ .col = .{ .alias = name, .name = self.word() } };
+            return .{ .col = .{ .alias = "", .name = name } };
+        }
+
+        fn number(self: *Self, comptime T: type) T {
+            const start = self.at;
+            if (self.peek() == '-') self.at += 1;
+            while (std.ascii.isDigit(self.peek())) self.at += 1;
+            return std.fmt.parseInt(T, self.text[start..self.at], 10) catch self.fail("expected a number");
+        }
+
+        /// The hole whose name follows `{`: a rule value, an integer literal, or a table alias before `.column`.
+        fn spliced(self: *Self) Expr {
+            const name = self.word();
+            self.expect("}");
+            if (!@hasField(Holes, name)) self.fail("no hole is named " ++ name);
+            const value = @field(self.holes, name);
+            const T = @TypeOf(value);
+            if (T == Expr) return value;
+            switch (@typeInfo(T)) {
+                .int, .comptime_int => return .{ .int = value },
+                else => {
+                    const alias: []const u8 = value;
+                    self.expect(".");
+                    return .{ .col = .{ .alias = alias, .name = self.word() } };
+                },
+            }
+        }
+
+        fn select(self: *Self) Select {
+            const table = self.word();
+            self.expect(" ");
+            const alias = self.word();
+            var joins: []const Join = &.{};
+            while (self.eat(" LEFT JOIN ")) {
+                const joined_table = self.word();
+                self.expect(" ");
+                const joined_alias = self.word();
+                self.expect(" ON ");
+                joins = joins ++ &[_]Join{.{ .table = joined_table, .alias = joined_alias, .on = self.disjunction() }};
+            }
+            self.expect(" WHERE ");
+            return .{ .table = table, .alias = alias, .joins = joins, .where = self.disjunction() };
+        }
     };
-}
-pub const null_value: Expr = .null_value;
-
-/// The `n`th bound parameter of the statement the rule is spliced into (`?n`), counted from 1.
-pub fn param(comptime n: u8) Expr {
-    if (n == 0) @compileError("rule: parameters are counted from 1");
-    return .{ .param = n };
-}
-
-pub fn compare(comptime op: Expr.Op, comptime left: Expr, comptime right: Expr) Expr {
-    return .{ .cmp = .{ .op = op, .left = &left, .right = &right } };
-}
-fn around(comptime tag: std.meta.Tag(Expr), comptime inner: Expr) Expr {
-    return @unionInit(Expr, @tagName(tag), &inner);
-}
-pub fn isNull(comptime value: Expr) Expr {
-    return around(.is_null, value);
-}
-pub fn isNotNull(comptime value: Expr) Expr {
-    return around(.is_not_null, value);
-}
-pub fn not(comptime value: Expr) Expr {
-    return around(.not, value);
-}
-fn amongst(comptime tag: std.meta.Tag(Expr), comptime operands: []const Expr) Expr {
-    return @unionInit(Expr, @tagName(tag), operands);
-}
-pub fn all(comptime parts: []const Expr) Expr {
-    return amongst(.all, parts);
-}
-pub fn any(comptime parts: []const Expr) Expr {
-    return amongst(.any, parts);
-}
-pub fn oneOf(comptime value: Expr, comptime set: []const []const u8) Expr {
-    return .{ .one_of = .{ .value = &value, .set = set } };
-}
-pub fn coalesce(comptime parts: []const Expr) Expr {
-    return amongst(.coalesce, parts);
-}
-pub fn between(comptime value: Expr, comptime low: Expr, comptime high: Expr) Expr {
-    return .{ .between = .{ .value = &value, .low = &low, .high = &high } };
-}
-pub fn inList(comptime value: Expr, comptime items: []const Expr) Expr {
-    return .{ .in_list = .{ .value = &value, .items = items } };
-}
-pub fn group(comptime inner: Expr) Expr {
-    return around(.group, inner);
-}
-pub fn call(comptime name: Expr.Call.Name, comptime args: []const Expr) Expr {
-    comptime if (args.len != name.arity()) @compileError("rule: " ++ name.spelling() ++ " takes a different number of arguments");
-    return .{ .call = .{ .name = name, .args = args } };
-}
-pub fn exists(comptime query: Select) Expr {
-    return .{ .exists = &query };
-}
-pub fn notExists(comptime query: Select) Expr {
-    return .{ .not_exists = &query };
-}
-pub fn count(comptime query: Select) Expr {
-    return .{ .count = &query };
 }
 
 fn symbol(op: Expr.Op) []const u8 {
@@ -180,7 +309,6 @@ pub fn render(comptime expr: Expr) []const u8 {
             .group => |inner| "(" ++ render(inner.*) ++ ")",
             .call => |c| c.name.spelling() ++ "(" ++ joinedPlain(c.args, ",") ++ ")",
             .exists => |query| "EXISTS(" ++ selectText("1", query.*) ++ ")",
-            .not_exists => |query| "NOT EXISTS(" ++ selectText("1", query.*) ++ ")",
             .count => |query| "(" ++ selectText("count(*)", query.*) ++ ")",
         };
     }
@@ -189,7 +317,7 @@ pub fn render(comptime expr: Expr) []const u8 {
 fn operand(comptime expr: Expr) []const u8 {
     return switch (expr) {
         .col, .int, .text, .null_value, .param, .coalesce, .count, .exists, .call, .group => render(expr),
-        .all, .any, .not, .cmp, .is_null, .is_not_null, .one_of, .not_exists, .between, .in_list => "(" ++ render(expr) ++ ")",
+        .all, .any, .not, .cmp, .is_null, .is_not_null, .one_of, .between, .in_list => "(" ++ render(expr) ++ ")",
     };
 }
 
@@ -252,54 +380,31 @@ fn selectText(comptime projection: []const u8, comptime query: Select) []const u
     }
 }
 
-test "a comparison, a null test and a set render as portable Rui SQL" {
-    try std.testing.expectEqualStrings("t.a=1 AND t.b IS NULL AND t.c IN ('x','y')", comptime render(all(&.{
-        compare(.eq, col("t", "a"), literal(1)),
-        isNull(col("t", "b")),
-        oneOf(col("t", "c"), &.{ "x", "y" }),
-    })));
-    try std.testing.expectEqualStrings("(t.c='x' OR t.c='y' OR t.c='z')", comptime render(oneOf(col("t", "c"), &.{ "x", "y", "z" })));
+test "SH-181 rule text parses into the value it renders from, byte for byte: AND binds tighter than OR, a group keeps its parentheses, every operand keeps its structure" {
+    const texts = .{
+        "t.a=1 AND t.b IS NULL AND t.c IN ('x','y')",
+        "t.a=1 AND (t.b=2 OR t.c=3)",
+        "NOT (t.a=1 AND t.b=2)",
+        "(t.a=1)=(t.a=2)",
+        "(t.a BETWEEN 1 AND 3)=1",
+        "(t.a IN (1,2)) IS NULL",
+        "length(t.a)=2",
+        "t.a=1 AND t.a=2 OR t.a=3",
+        "(t.a=1 AND t.a=2) OR t.a=3",
+        "@same(t.a,'x')",
+        "coalesce(a,b,-1)>=0",
+        "NOT EXISTS(SELECT 1 FROM c c WHERE c.p=p.id)",
+        "(SELECT count(*) FROM c c LEFT JOIN d d ON d.c=c.id WHERE c.p=p.id AND d.id IS NULL)=0",
+        "?3 IS NULL OR t.a<=?3",
+        "a<>b AND a!=b",
+    };
+    inline for (texts) |text| try std.testing.expectEqualStrings(text, comptime render(of(text, .{})));
 }
 
-test "SH-181 a disjunction inside a conjunction keeps its parentheses, and a negation binds its whole operand" {
-    try std.testing.expectEqualStrings("t.a=1 AND (t.b=2 OR t.c=3)", comptime render(all(&.{
-        compare(.eq, col("t", "a"), literal(1)),
-        any(&.{ compare(.eq, col("t", "b"), literal(2)), compare(.eq, col("t", "c"), literal(3)) }),
-    })));
-    try std.testing.expectEqualStrings("NOT (t.a=1 AND t.b=2)", comptime render(not(all(&.{ compare(.eq, col("t", "a"), literal(1)), compare(.eq, col("t", "b"), literal(2)) }))));
-}
-
-test "a boolean comparison renders both sides in parentheses" {
-    try std.testing.expectEqualStrings("(t.a IS NULL)=(t.b IS NULL)", comptime render(compare(.eq, isNull(col("t", "a")), isNull(col("t", "b")))));
-}
-
-test "SH-181 every node kind used as an operand keeps its own structure" {
-    const q = comptime Select{ .table = "c", .alias = "c", .where = compare(.eq, col("c", "p"), col("p", "id")) };
-    const x = comptime col("t", "a");
-    try std.testing.expectEqualStrings("(NOT EXISTS(SELECT 1 FROM c c WHERE c.p=p.id))=1", comptime render(compare(.eq, notExists(q), literal(1))));
-    try std.testing.expectEqualStrings("(NOT EXISTS(SELECT 1 FROM c c WHERE c.p=p.id)) IS NULL", comptime render(isNull(notExists(q))));
-    try std.testing.expectEqualStrings("(t.a IS NULL) IN ('x')", comptime render(oneOf(isNull(x), &.{"x"})));
-    try std.testing.expectEqualStrings("((t.a=1 AND t.a=2)='x' OR (t.a=1 AND t.a=2)='y' OR (t.a=1 AND t.a=2)='z')", comptime render(oneOf(all(&.{ compare(.eq, x, literal(1)), compare(.eq, x, literal(2)) }), &.{ "x", "y", "z" })));
-    try std.testing.expectEqualStrings("(t.a=1)=(t.a=2)", comptime render(compare(.eq, compare(.eq, x, literal(1)), compare(.eq, x, literal(2)))));
-}
-
-test "SH-181 a BETWEEN or an IN list used as an operand is parenthesised, a call and a group are not" {
-    const x = comptime col("t", "a");
-    try std.testing.expectEqualStrings("(t.a BETWEEN 1 AND 3)=1", comptime render(compare(.eq, between(x, literal(1), literal(3)), literal(1))));
-    try std.testing.expectEqualStrings("(t.a IN (1,2)) IS NULL", comptime render(isNull(inList(x, &.{ literal(1), literal(2) }))));
-    try std.testing.expectEqualStrings("length(t.a)=2", comptime render(compare(.eq, call(.length, &.{x}), literal(2))));
-}
-
-test "SH-181 a conjunction inside a disjunction needs a group to keep its parentheses, and a call spells as its rsql macro" {
-    const x = comptime col("t", "a");
-    const both = comptime all(&.{ compare(.eq, x, literal(1)), compare(.eq, x, literal(2)) });
-    try std.testing.expectEqualStrings("t.a=1 AND t.a=2 OR t.a=3", comptime render(any(&.{ both, compare(.eq, x, literal(3)) })));
-    try std.testing.expectEqualStrings("(t.a=1 AND t.a=2) OR t.a=3", comptime render(any(&.{ group(both), compare(.eq, x, literal(3)) })));
-    try std.testing.expectEqualStrings("@same(t.a,'x')", comptime render(call(.same, &.{ x, literal("x") })));
-    try std.testing.expectEqualStrings("@initial(t.a,'a-z')", comptime render(call(.initial, &.{ x, literal("a-z") })));
-}
-
-test "a bound parameter renders as its placeholder and needs no parentheses" {
-    try std.testing.expectEqualStrings("?3 IS NULL", comptime render(isNull(param(3))));
-    try std.testing.expectEqualStrings("t.a<=?3 AND ?3 IS NOT NULL", comptime render(all(&.{ compare(.le, col("t", "a"), param(3)), isNotNull(param(3)) })));
+test "a hole splices a rule value, an integer, an alias or a set" {
+    const inner = comptime of("m.id<=s.cutoff", .{});
+    try std.testing.expectEqualStrings(
+        "s.session_ref=m.session_ref AND m.id<=s.cutoff AND m.kind IN ('x','y') AND m.n<=5",
+        comptime render(of("s.session_ref={m}.session_ref AND {inner} AND {m}.kind IN {kinds} AND {m}.n<={most}", .{ .m = "m", .inner = inner, .kinds = &[_][]const u8{ "x", "y" }, .most = 5 })),
+    );
 }

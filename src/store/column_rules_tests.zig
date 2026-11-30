@@ -306,11 +306,11 @@ test "SH-180 every CHECK rule value answers over a row as SQLite does, and never
 
 test "SH-180 a call with the wrong shape is an error whatever the row holds" {
     const n: evaluator.Value = .null;
-    const bad_arity = comptime rules.Expr{ .call = .{ .name = .initial, .args = &.{rules.field("s")} } };
+    const bad_arity = comptime rules.Expr{ .call = .{ .name = .initial, .args = &.{rules.of("s", .{})} } };
     try std.testing.expectError(error.BadCall, evaluator.eval(&bad_arity, evaluator.Scope.ofRow(.{}, "", &.{"s"}, &.{n})));
-    const not_a_set = comptime rules.call(.charset, &.{ rules.field("s"), rules.field("s") });
+    const not_a_set = comptime rules.of("@charset(s,s)", .{});
     try std.testing.expectError(error.BadCall, evaluator.eval(&not_a_set, evaluator.Scope.ofRow(.{}, "", &.{"s"}, &.{n})));
-    const length_of_int = comptime rules.call(.length, &.{rules.field("s")});
+    const length_of_int = comptime rules.of("length(s)", .{});
     try std.testing.expectError(error.BadCall, evaluator.eval(&length_of_int, evaluator.Scope.ofRow(.{}, "", &.{"s"}, &.{.{ .int = 1 }})));
 }
 
