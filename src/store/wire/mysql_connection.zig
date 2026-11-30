@@ -57,6 +57,10 @@ pub const Connection = struct {
     handshake: [mysql.send_buffer_min]u8,
     send_buffer: [prefix_len + batch_bytes]u8,
     writer: std.Io.Writer,
+    /// Where the COMMIT ends in the batch, recorded by `markCommit`.
+    commit_mark: usize = 0,
+    /// Where the last sent batch ended, recorded by `markSent` or `markSentAtCommit`.
+    sent_mark: usize = 0,
     stream_left: ?usize,
     batch_limit: usize,
     settings: []const u8,
@@ -190,14 +194,29 @@ pub const Connection = struct {
         self.writer.end = 0;
     }
 
-    /// Drops the batch bytes written after `mark`, a batch end an earlier write recorded.
-    pub fn dropBatchTail(self: *Connection, mark: usize) void {
-        self.writer.end = mark;
+    /// Records that the COMMIT ends at the current batch end.
+    pub fn markCommit(self: *Connection) void {
+        self.commit_mark = self.writer.end;
     }
 
-    /// A copy of the batch bytes from `from` to `to`, or null when memory is short.
-    pub fn copySent(self: *const Connection, allocator: std.mem.Allocator, from: usize, to: usize) ?[]u8 {
-        return allocator.dupe(u8, self.send_buffer[from..to]) catch null;
+    /// Records that the batch about to be sent ends at the current batch end.
+    pub fn markSent(self: *Connection) void {
+        self.sent_mark = self.writer.end;
+    }
+
+    /// Records that the sent batch ended at the COMMIT, so nothing after it was sent.
+    pub fn markSentAtCommit(self: *Connection) void {
+        self.sent_mark = self.commit_mark;
+    }
+
+    /// Drops the batch bytes written after the COMMIT.
+    pub fn dropCommitTail(self: *Connection) void {
+        self.writer.end = self.commit_mark;
+    }
+
+    /// A copy of the sent bytes after the COMMIT, or null when memory is short.
+    pub fn copyCommitTail(self: *const Connection, allocator: std.mem.Allocator) ?[]u8 {
+        return allocator.dupe(u8, self.send_buffer[self.commit_mark..self.sent_mark]) catch null;
     }
 
     pub fn batch(self: *Connection) *std.Io.Writer {
@@ -905,18 +924,26 @@ test "launch password is erased even when MySQL login options are refused" {
     for (connection.handshake) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 }
 
-test "a batch copy takes the bytes between two marks, and a discarded batch leaves none" {
+test "a batch copy takes the bytes after the COMMIT, and a discarded batch leaves none" {
     const connection = try std.testing.allocator.create(Connection);
     defer std.testing.allocator.destroy(connection);
+    connection.settings = "";
     connection.writer = .{ .vtable = &.{ .drain = Connection.drain }, .buffer = &connection.send_buffer };
-    connection.writer.end = 0;
-    try connection.writer.writeAll("SELECT 1;SELECT 2;");
-    try std.testing.expectEqual(@as(usize, 18), connection.writer.end);
-    const copy = connection.copySent(std.testing.allocator, 9, 18).?;
+    connection.writer.end = connection.headLen();
+    try connection.writer.writeAll("SELECT 1;");
+    connection.markCommit();
+    try connection.writer.writeAll("SELECT 2;");
+    try std.testing.expectEqual(@as(usize, 18), connection.batchLen());
+    connection.markSent();
+    const copy = connection.copyCommitTail(std.testing.allocator).?;
     defer std.testing.allocator.free(copy);
     try std.testing.expectEqualStrings("SELECT 2;", copy);
-    connection.dropBatchTail(9);
-    try std.testing.expectEqual(@as(usize, 9), connection.writer.end);
+    connection.dropCommitTail();
+    try std.testing.expectEqual(@as(usize, 9), connection.batchLen());
+    connection.markSentAtCommit();
+    const none = connection.copyCommitTail(std.testing.allocator).?;
+    defer std.testing.allocator.free(none);
+    try std.testing.expectEqual(@as(usize, 0), none.len);
     connection.discardBatch();
-    try std.testing.expectEqual(@as(usize, 0), connection.writer.end);
+    try std.testing.expectEqual(@as(usize, 0), connection.batchLen());
 }

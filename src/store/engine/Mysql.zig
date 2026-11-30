@@ -44,8 +44,6 @@ pub const State = struct {
     prefix_results: u8 = 0,
     committing: bool = false,
     commit_result: u8 = 0,
-    commit_end: usize = 0,
-    batch_end: usize = 0,
     inline_commit: enum { none, buffered, sent } = .none,
     unguarded: bool = false,
     sink: content.SinkState = .{},
@@ -330,7 +328,7 @@ fn sendPass(self: *Mysql) Failure!void {
         self.state.connection.disconnect();
     }
     if (!self.state.long_query and self.state.connection.batchLen() != 0) {
-        self.state.batch_end = self.state.connection.writer.end;
+        self.state.connection.markSent();
         self.state.connection.sendBatch() catch return self.lost();
         if (self.state.inline_commit == .buffered) self.state.inline_commit = .sent;
         if (is_test and self.state.inline_commit == .sent and self.state.testing_drop == .after_commit) {
@@ -543,7 +541,7 @@ pub fn queueCommit(self: *Mysql) Failure!void {
     }
     try self.appendControls();
     self.state.connection.batch().writeAll("COMMIT;") catch return error.BindFailed;
-    self.state.commit_end = self.state.connection.writer.end;
+    self.state.connection.markCommit();
     self.state.prefix_results += 1;
     self.state.commit_result = self.state.prefix_results;
     self.state.committing = true;
@@ -560,7 +558,7 @@ pub fn appendCommit(self: *Mysql) bool {
     if (s.failure != null or s.long_query or s.unguarded or s.commit_result != 0) return false;
     if (s.begin == .none or s.begin == .pending or 8 > s.connection.batchRoom()) return false;
     s.connection.batch().writeAll("COMMIT;") catch return false;
-    s.commit_end = s.connection.writer.end;
+    s.connection.markCommit();
     s.committing = true;
     s.inline_commit = .buffered;
     return true;
@@ -569,7 +567,7 @@ pub fn appendCommit(self: *Mysql) bool {
 pub fn dropTail(self: *Mysql) void {
     const s = self.state;
     std.debug.assert(s.inline_commit == .buffered and !s.long_query);
-    s.connection.dropBatchTail(s.commit_end);
+    s.connection.dropCommitTail();
 }
 
 pub fn stepCommit(self: *Mysql) Failure!void {
@@ -586,7 +584,7 @@ pub fn settleCommit(self: *Mysql) Failure!void {
     if (state == .none) return;
     if (s.failure) |err| {
         if (err != error.CommitOutcomeUnknown) return err;
-        s.batch_end = s.commit_end;
+        s.connection.markSentAtCommit();
         return self.settleLostCommit();
     }
     s.committing = false;
@@ -597,7 +595,7 @@ pub fn settleCommit(self: *Mysql) Failure!void {
 
 fn settleLostCommit(self: *Mysql) Failure!void {
     const s = self.state;
-    const reads: ?[]const u8 = s.connection.copySent(allocator, s.commit_end, s.batch_end);
+    const reads: ?[]const u8 = s.connection.copyCommitTail(allocator);
     defer if (reads) |text| allocator.free(text);
     const owner = self.reconnect() catch return error.CommitOutcomeUnknown;
     s.endTransaction();
@@ -813,13 +811,15 @@ test "MySQL discarding an unsent replacement savepoint does not rollback an olde
     const state = try std.testing.allocator.create(State);
     defer std.testing.allocator.destroy(state);
     state.* = .{ .connection = undefined, .begin = .{ .sent = .{ .savepoint = true } }, .replacement = .buffered };
+    state.connection.settings = "";
     state.connection.writer.end = 20;
     var mysql: Mysql = .{ .state = state };
+    try std.testing.expectEqual(@as(usize, 15), state.connection.batchLen());
     try mysql.discardBatch();
     try std.testing.expect(state.replacement == .pending);
     try mysql.control(.rollback_to);
     try std.testing.expect(mysql.inTransaction());
-    try std.testing.expectEqual(@as(usize, 0), state.connection.writer.end);
+    try std.testing.expectEqual(@as(usize, 0), state.connection.batchLen());
 }
 
 test "MySQL discarding a sent long query propagates and latches connection loss" {
