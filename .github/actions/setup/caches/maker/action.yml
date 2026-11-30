@@ -13,9 +13,31 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        compiler=$(sha256sum "$RUNNER_TEMP/rui-zig/zig" | cut -d ' ' -f 1)
-        cpu=$(sed -n '1,/^$/p' /proc/cpuinfo | awk -F: '/^(vendor_id|cpu family|model[[:space:]]|flags)[[:space:]]*:/{print $2}' | sha256sum | cut -c1-24)
-        echo "key=rui-stock-maker-v1-Linux-X64-$compiler-$cpu" >> "$GITHUB_OUTPUT"
+        compiler=$(shasum -a 256 "$RUNNER_TEMP/rui-zig/zig" | cut -d ' ' -f 1)
+        platform="$RUNNER_OS-$RUNNER_ARCH"
+        case "$platform" in
+          Linux-X64)
+            prefix=rui-stock-maker-v1
+            cpu=$(sed -n '1,/^$/p' /proc/cpuinfo | awk -F: '/^(vendor_id|cpu family|model[[:space:]]|flags)[[:space:]]*:/{print $2}')
+            ;;
+          Linux-ARM64)
+            prefix=rui-stock-maker-v2
+            cpu=$(sed -n '1,/^$/p' /proc/cpuinfo | awk -F: '/^(Features|CPU (implementer|architecture|variant|part|revision))[[:space:]]*:/{print $0}')
+            ;;
+          macOS-ARM64)
+            prefix=rui-stock-maker-v2
+            cpu=$(
+              sysctl -n machdep.cpu.brand_string
+              sysctl hw.optional
+              sw_vers -productVersion
+              xcrun --sdk macosx --show-sdk-build-version
+            )
+            ;;
+          *) exit 0 ;;
+        esac
+        test -n "$cpu"
+        host=$(printf '%s\n' "$cpu" | shasum -a 256 | cut -c1-24)
+        echo "key=$prefix-$platform-$compiler-$host" >> "$GITHUB_OUTPUT"
     - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       id: maker-cache
       if: ${{ steps.maker-key.outputs.key != '' }}

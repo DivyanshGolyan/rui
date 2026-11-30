@@ -1807,6 +1807,12 @@ fi
                     self.assertEqual(bisect.count("publish-caches: 'false'"), 1)
                     self.assertEqual(bisect.count('uses: ./.github/actions/setup'), 1)
                     workflow = workflow.replace(bisect, bisect.replace("publish-caches: 'false'", ''), 1)
+                if path.name == 'cache-maintenance.yml':
+                    stock = re.search(r'(?ms)^  stock_maker_arm:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
+                    self.assertEqual(stock.count("publish-caches: 'false'"), 1)
+                    self.assertIn("publish-maker: 'true'", stock)
+                    self.assertNotIn("save-only:", stock)
+                    workflow = workflow.replace(stock, stock.replace("publish-caches: 'false'", ''), 1)
                 self.assertNotIn('publish-caches', workflow, f'{path.name} native checks must keep publishing')
         self.assertNotIn('actions/cache', Path('.github/actions/setup/action.yml').read_text())
         setup = Path('.github/actions/setup/caches/action.yml').read_text()
