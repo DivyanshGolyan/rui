@@ -2,13 +2,15 @@
 
 src/model_instructions/codex/ holds each template exactly as Codex publishes it at CODEX_COMMIT.
 src/model_instructions/codex_edits.txt lists every line Rui changes. The shipped assets in
-src/model_instructions/ are those two combined; the policy tests prove it, and that the copy
-matches Codex.
+src/model_instructions/ are those two combined. Policy tests prove that offline, and that each
+vendored template still has the SHA-256 Codex published at CODEX_COMMIT; `verify` re-downloads it.
 
   python3 tests/ci/codex_instructions.py write          # rebuild the shipped assets after editing codex_edits.txt
-  python3 tests/ci/codex_instructions.py sync COMMIT    # vendor another Codex commit, then update CODEX_COMMIT
+  python3 tests/ci/codex_instructions.py verify         # compare codex/ with Codex at CODEX_COMMIT (network)
+  python3 tests/ci/codex_instructions.py sync COMMIT    # vendor another Codex commit; prints the pins to update
 """
 
+import hashlib
 import json
 import pathlib
 import sys
@@ -27,6 +29,14 @@ TEMPLATES = {
     "terra-astra": ("gpt-6.1-terra", "gpt-6-astra"),
     "sol": ("gpt-6.1-sol",),
     "sol-astra-62": ("gpt-6.2-sol", "gpt-6.2-astra"),
+}
+
+# SHA-256 of each template's UTF-8 bytes in Codex's models.json at CODEX_COMMIT.
+PINNED_SHA256 = {
+    "luna": "e52174f354e3970ad8de5935fff8d04ddf2890a35659283d163befb56490198c",
+    "terra-astra": "4ddce5803b638f01342f657002289d1307634c677df840eeefdd4bc5b451276d",
+    "sol": "d12e6dbdfd4a4ddb26a1f6048b69a32b8b32f74e4add9791d1dff7f4cac0b032",
+    "sol-astra-62": "aa47d2dee261594c4944241b646088730d74d87afa4da8d2da0554540a5e7623",
 }
 
 
@@ -84,6 +94,10 @@ def shipped(name):
     return (DIRECTORY / f"{name}.txt").read_bytes().decode("utf-8")
 
 
+def sha256(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def built(name):
     return apply(name, vendored(name), parse_edits(EDITS.read_text(encoding="utf-8")))
 
@@ -108,10 +122,17 @@ def main(arguments):
         for name in TEMPLATES:
             (DIRECTORY / f"{name}.txt").write_bytes(built(name).encode("utf-8"))
         return 0
+    if arguments == ["verify"]:
+        upstream = upstream_templates(CODEX_COMMIT)
+        different = [name for name in TEMPLATES if upstream[name] != vendored(name)]
+        print("codex/ differs from Codex at " + CODEX_COMMIT + ": " + ", ".join(different) if different
+              else "codex/ matches Codex at " + CODEX_COMMIT)
+        return 1 if different else 0
     if len(arguments) == 2 and arguments[0] == "sync":
         for name, text in upstream_templates(arguments[1]).items():
             (DIRECTORY / "codex" / f"{name}.txt").write_bytes(text.encode("utf-8"))
-        print(f"Vendored {arguments[1]}. Set CODEX_COMMIT and CODEX_RELEASE, fix codex_edits.txt, then run write.")
+            print(f'    "{name}": "{sha256(text)}",')
+        print(f"Vendored {arguments[1]}. Set CODEX_COMMIT, CODEX_RELEASE and PINNED_SHA256, fix codex_edits.txt, then run write.")
         return 0
     print(__doc__, file=sys.stderr)
     return 2
