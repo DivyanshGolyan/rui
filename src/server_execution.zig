@@ -781,8 +781,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     };
     run.shared.lifecycle.connectDispatchWake(reactor, run.shared.store);
     defer run.shared.store.commitWake().store(null, .release);
-    run.shared.store.queue().deferring.store(std.Thread.getCurrentId(), .monotonic);
-    defer run.shared.store.queue().deferring.store(0, .monotonic);
+    const deferral = run.shared.store.queue().deferOnThisThread();
+    defer deferral.end();
     const child_wake: child_exit_wake.Wake = run.shared.lifecycle.childExitWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
