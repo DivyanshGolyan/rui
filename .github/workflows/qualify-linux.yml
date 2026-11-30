@@ -18,10 +18,81 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'footprint' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  warmup_actors:
+    if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
+    name: Attribute maintenance warmup on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            part: rest
+            targets: '["check-full","test-logic","admission-debug-integration","deep-modules"]'
+          - runner: macos-15
+            part: all
+            targets: '["check-full","test-logic","admission-debug-integration"]'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        id: setup
+        with:
+          targets: ${{ matrix.targets }}
+          check-part: compiled
+          publish-caches: 'false'
+      - name: Measure fixture warmup and the remaining stock executable work
+        env:
+          TARGETS: ${{ matrix.targets }}
+          PART: ${{ matrix.part }}
+          CACHE_MATCH: ${{ steps.setup.outputs.build-match }}
+        run: |
+          set -euo pipefail
+          printf 'source=%s cache=%s\n' "$(git rev-parse HEAD)" "$CACHE_MATCH"
+          if [ "$(uname -s)" = Darwin ]; then sysctl -n machdep.cpu.brand_string; else grep -m1 'model name' /proc/cpuinfo; fi
+          for arm in fixtures full; do
+            echo "::group::$arm"
+            args=(build "$TARGETS" --part "$PART")
+            if [ "$arm" = fixtures ]; then args+=(--external-release); fi
+            started=$SECONDS
+            time -p python3 -B tests/ci/build_artifact.py "${args[@]}"
+            echo "$arm wall_seconds=$((SECONDS - started))"
+            python3 -B - "$arm" <<'PY_INNER'
+          from hashlib import file_digest
+          import json
+          import os
+          from pathlib import Path
+          import sys
+          root = Path(os.environ["RUNNER_TEMP"])
+          binaries = root / "rui-compiled-build" / "bin"
+          objects = {}
+          for path in sorted(binaries.rglob("*")):
+              if path.is_file():
+                  with path.open("rb") as handle:
+                      objects[str(path.relative_to(binaries))] = file_digest(handle, "sha256").hexdigest()
+          (root / f"warmup-{sys.argv[1]}.json").write_text(json.dumps(objects, sort_keys=True))
+          PY_INNER
+            echo "::endgroup::"
+          done
+          python3 -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          root = Path(os.environ["RUNNER_TEMP"])
+          fixtures = json.loads((root / "warmup-fixtures.json").read_text())
+          full = json.loads((root / "warmup-full.json").read_text())
+          changed = [name for name, value in fixtures.items() if full.get(name) != value]
+          print(f"Restored fixture inventory: {len(fixtures)} files")
+          print(f"Additional full-warmup files: {sorted(full.keys() - fixtures.keys())}")
+          if changed:
+              raise ValueError(f"Fixture hashes differ: {changed}")
+          PY
