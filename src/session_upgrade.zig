@@ -4,7 +4,31 @@ const state_marks = @import("marks.zig");
 
 pub const Outcome = upgrade_status.Outcome;
 
-pub const After = enum { open, reobserving, blocked };
+pub const After = enum {
+    open,
+    reobserving,
+    blocked,
+
+    pub const Event = union(enum) {
+        run_ended: Outcome,
+        blocked,
+        reobserved,
+    };
+
+    /// A blocked Upgrade stays blocked through an unchanged run: only another
+    /// Upgrade or a changed Rui lifts a block, and a listing does not.
+    pub fn next(self: After, event: Event) After {
+        return switch (event) {
+            .run_ended => |outcome| switch (outcome) {
+                .unchanged => if (self == .blocked) .blocked else .reobserving,
+                .compatible => .reobserving,
+                .incompatible => .blocked,
+            },
+            .blocked => .blocked,
+            .reobserved => if (self == .reobserving) .open else self,
+        };
+    }
+};
 
 pub const Phase = enum {
     quiescing,
@@ -59,19 +83,15 @@ pub const Upgrade = struct {
     pub fn stand(self: *Upgrade, run: upgrade_status.Run) void {
         std.debug.assert(self.going());
         self.run = run;
-        if (run == .ended) self.after = switch (run.ended.outcome) {
-            .unchanged => if (self.after == .blocked) .blocked else .reobserving,
-            .compatible => .reobserving,
-            .incompatible => .blocked,
-        };
+        if (run == .ended) self.after = self.after.next(.{ .run_ended = run.ended.outcome });
     }
 
     pub fn block(self: *Upgrade) void {
-        self.after = .blocked;
+        self.after = self.after.next(.blocked);
     }
 
     pub fn reobserved(self: *Upgrade) void {
-        if (self.after == .reobserving) self.after = .open;
+        self.after = self.after.next(.reobserved);
     }
 
     pub fn phase(self: Upgrade, stale: bool) Phase {
@@ -137,6 +157,27 @@ test "an incompatible outcome always relaunches and a compatible one only withou
     for (std.enums.values(Outcome)) |outcome| {
         for ([_]bool{ false, true }) |guidance| {
             try std.testing.expectEqual(outcome == .incompatible or (outcome == .compatible and !guidance), relaunch(outcome, guidance));
+        }
+    }
+}
+
+test "an After takes only the allowed run, block and reobserve transitions" {
+    const events = [_]After.Event{
+        .{ .run_ended = .unchanged },
+        .{ .run_ended = .compatible },
+        .{ .run_ended = .incompatible },
+        .blocked,
+        .reobserved,
+    };
+    const expected = [_][5]After{
+        .{ .reobserving, .reobserving, .blocked, .blocked, .open },
+        .{ .reobserving, .reobserving, .blocked, .blocked, .open },
+        .{ .blocked, .reobserving, .blocked, .blocked, .blocked },
+    };
+    const froms = [_]After{ .open, .reobserving, .blocked };
+    for (froms, expected) |from, row| {
+        for (events, row) |event, to| {
+            try std.testing.expectEqual(to, from.next(event));
         }
     }
 }
