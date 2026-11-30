@@ -348,6 +348,10 @@ fn onHolds(state: *State, out: *Effects) void {
         .open, .dialing => dropLine(state, out, true),
         else => {},
     }
+    // Custody is itself the Host's state: a probe sent before it is stale, and on release
+    // host_restart.decide must see a change from held, not a stop recorded during custody.
+    state.tickets.supersede(.host_read);
+    state.seen = .held;
     state.link = .held;
 }
 
@@ -905,5 +909,29 @@ test "a probe's answer starts the Host only while something is still watched, an
         const watched = then != .removed;
         try std.testing.expectEqual(@as(usize, if (watched) 1 else 0), countOf(answered, .start_host));
         try std.testing.expectEqual(if (watched) host_restart.Allowance.spent else host_restart.Allowance.unspent, state.allowance);
+    }
+}
+
+test "Upgrade custody retires an outstanding probe, and after release a crash still starts the Host once" {
+    const stopped: host_restart.Seen = .{ .stopped = .unasked };
+    const Answer = enum { before_custody, during_custody, after_release };
+    for (std.enums.values(Answer)) |answer| {
+        var state: State = .{};
+        const dial = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
+        var host = readHostTicket(step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .unreachable_host } }, 0)) orelse return error.TestUnexpectedResult;
+        if (answer == .before_custody) {
+            const started = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = null, .start_available = true } }, 1);
+            try std.testing.expectEqual(@as(usize, 1), countOf(started, .start_host));
+            continue;
+        }
+        _ = step(&state, .{ .upgrade = .holds }, 1);
+        const during = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = null, .start_available = true } }, 2);
+        try std.testing.expectEqual(@as(usize, 0), countOf(during, .start_host));
+        try std.testing.expectEqual(host_restart.Allowance.unspent, state.allowance);
+        if (answer == .during_custody) continue;
+        host = readHostTicket(step(&state, .{ .upgrade = .released }, 3)) orelse return error.TestUnexpectedResult;
+        const after = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = null, .start_available = true } }, 4);
+        try std.testing.expectEqual(@as(usize, 1), countOf(after, .start_host));
+        try std.testing.expectEqual(host_restart.Allowance.spent, state.allowance);
     }
 }
