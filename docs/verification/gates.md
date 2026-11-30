@@ -181,7 +181,7 @@ A build partition restores its own newest snapshot, for the current dependencies
 It also compiles the build runner on six Linux slots and one Mac, so test shards on the CPU models those slots drew restore it from main.
 Cleanup keeps main's newest complete snapshot per platform, partition and native-tool identity, per build-runner CPU model, of each platform's compiler and of the package set, and removes every PR cache; these are targets, not a quota. It separately keeps at most the newest partial compilation snapshot per platform/partition/identity or runner CPU prefix, so a partial cannot evict the retained complete snapshot.
 Warm compilation snapshots are not test acceptance. Cleanup waits for all maintenance publishers, including the previous-release warmer.
-Maintenance also builds the pinned previous release per platform for the read-only upgrade check.
+Maintenance also publishes the pinned historical executable per platform as a 30-day Actions artifact for the read-only upgrade check. When maintenance runs, it refreshes the executable if a verified artifact has fewer than seven days left. Upgrade checks verify the trusted main workflow, platform and source identity, and the archive digest before reuse. An unavailable or rejected artifact falls back to compilation from the pinned source. The install and compatibility checks still run on each platform.
 The API-only cleanup job runs trusted main code with cache-deletion permission and consumes no producer code, caches or artifacts.
 Completion-triggered cleanup follows main's cache producers. Pull request checks and on-demand macOS qualification restore caches without starting cleanup.
 

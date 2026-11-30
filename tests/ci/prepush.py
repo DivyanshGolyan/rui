@@ -57,6 +57,7 @@ SOURCE_POLICY = (
     ((".claude/skills/verify-rui/scripts/frames.json", ".claude/skills/verify-rui/features/*.md"),
      (("test_verify_rui_map.py", "*"),)),
     (("tests/integration/settings_fixture.py",), (("test_settings_fixture.py", "*"),)),
+    (("tests/ci/historical_upgrade_artifact.py",), (("test_historical_upgrade_artifact.py", "*"),)),
     (("tests/integration/previous_release_upgrade.py", "tests/integration/host_serve_dialect.py"),
      (("test_previous_release_upgrade.py", "*"),)),
     (("tests/integration/upgrade_integration.py",), (("test_upgrade_fixture.py", "*"),)),

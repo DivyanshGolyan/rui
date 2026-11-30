@@ -11,6 +11,7 @@ on:
       - 'src/*.patch'
       - '.github/actions/setup/**'
       - '.github/workflows/cache-maintenance.yml'
+      - 'tests/ci/historical_upgrade_artifact.py'
       - '.github/scripts/prune-caches.cjs'
       - '.github/scripts/install-actionlint.sh'
   workflow_dispatch:
@@ -210,8 +211,11 @@ jobs:
           setup-outcome: ${{ steps.setup.outcome == 'success' && steps.fetch.outcome == 'success' && 'success' || 'failure' }}
           work-outcome: ${{ steps.compile.outcome }}
   previous_release:
-    # Only trusted main publishes this exact historical fixture executable.
+    # Only trusted main publishes this historical fixture executable.
     if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+      actions: read
     strategy:
       fail-fast: false
       matrix:
@@ -219,47 +223,45 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
-      - name: Look up the installed previous-release build
-        id: restore
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/previous-install
-          key: rui-previous-install-v1-${{ runner.os }}-${{ runner.arch }}-0.17.1-0e4b2225d106dd63fa9c38801188facb5e9c6335
-          lookup-only: true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Find an unexpired historical executable
+        id: historical
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tests/ci/historical_upgrade_artifact.py "$RUNNER_TEMP/historical-restored" --min-days 7
       - uses: ./.github/actions/setup
         id: setup
-        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
+        if: ${{ steps.historical.outputs.rui == '' }}
         with:
           check-part: previous-release
       - name: Check out the pinned previous release
-        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
+        if: ${{ steps.historical.outputs.rui == '' }}
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Keep in step with previous-release-upgrade.yml.
-          ref: 0e4b2225d106dd63fa9c38801188facb5e9c6335
+          ref: ${{ steps.historical.outputs.source }}
           path: .amp/previous-release
           persist-credentials: false
       - run: mv .amp/previous-release "$RUNNER_TEMP/previous-release"
-        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
+        if: ${{ steps.historical.outputs.rui == '' }}
       - name: Build the previous release as its installer does
         id: compile
         # Cache timing: green 354 s, run 43381025988; minimum margin 120 s.
         # Limit = job budget - cold setup allowance - save reserve.
         timeout-minutes: 17
-        if: ${{ steps.restore.outputs.cache-hit != 'true' }}
+        if: ${{ steps.historical.outputs.rui == '' }}
         working-directory: ${{ runner.temp }}/previous-release
+        env:
+          HISTORICAL_SOURCE: ${{ steps.historical.outputs.source }}
+          HISTORICAL_COMPILER: ${{ steps.historical.outputs.compiler }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HISTORICAL_SOURCE"
+          test "$(zig version)" = "$HISTORICAL_COMPILER"
           bash src/fetch_dependencies.sh
           zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix "$RUNNER_TEMP/previous-install" --summary all
-          git rev-parse HEAD > "$RUNNER_TEMP/previous-install/source"
-          cd "$RUNNER_TEMP/previous-install"
-          shasum -a 256 bin/rui > SHA256SUMS
       - name: Save completed setup caches
         if: ${{ success() && steps.setup.outcome == 'success' }}
         uses: ./.github/actions/setup/caches
@@ -267,9 +269,11 @@ jobs:
           save-only: 'true'
           setup-outcome: ${{ steps.setup.outcome }}
           work-outcome: ${{ steps.compile.outcome }}
-      - name: Publish the previous-release compilation
-        if: ${{ success() && steps.compile.outcome == 'success' && steps.restore.outputs.cache-hit != 'true' && steps.restore.outputs.cache-primary-key != '' }}
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Publish the previous-release executable
+        if: ${{ success() && steps.compile.outcome == 'success' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          path: ${{ runner.temp }}/previous-install
-          key: ${{ steps.restore.outputs.cache-primary-key }}
+          name: ${{ steps.historical.outputs.name }}
+          path: ${{ runner.temp }}/previous-install/bin/rui
+          retention-days: 30
+          if-no-files-found: error

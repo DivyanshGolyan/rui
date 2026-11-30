@@ -65,35 +65,19 @@ jobs:
           publish-caches: 'false'
           targets: '["host-launch-integration"]'
           reuse-screen-observer: 'true'
-      # Prepare the previous release before any check runs, so every check, and
-      # every promotion replay of one, finds it whatever failed before.
+      - name: Restore the installed historical source build
+        id: historical
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tests/ci/historical_upgrade_artifact.py "$RUNNER_TEMP/historical-restored"
+      # The checkout still supplies the historical source format and notices.
       - name: Check out the previous known installed build
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Prior known serving build, not inferred Store-creation provenance.
-          # Cache maintenance publishes its build under the same pinned SHA.
-          ref: 0e4b2225d106dd63fa9c38801188facb5e9c6335
+          ref: ${{ steps.historical.outputs.source }}
           path: .amp/previous-release
           persist-credentials: false
       - run: mv .amp/previous-release "$RUNNER_TEMP/previous-release"
-      - name: Restore the installed historical source build
-        id: previous
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ runner.temp }}/previous-install
-          key: rui-previous-install-v1-${{ runner.os }}-${{ runner.arch }}-0.17.1-0e4b2225d106dd63fa9c38801188facb5e9c6335
-      - name: Verify cached historical executable
-        id: historical
-        if: ${{ steps.previous.outputs.cache-hit == 'true' }}
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP/previous-install"
-          if [ "$(cat source)" = "$(git -C "$RUNNER_TEMP/previous-release" rev-parse HEAD)" ] &&
-            [ -x bin/rui ] && [ "$(shasum -a 256 bin/rui)" = "$(cat SHA256SUMS)" ]; then
-            echo "rui=$PWD/bin/rui" >> "$GITHUB_OUTPUT"
-          else
-            echo '::warning::Historical binary cache did not verify. Building from pinned source.'
-          fi
       - name: Restore the pinned previous release's compilation
         if: ${{ steps.historical.outputs.rui == '' }}
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -101,7 +85,7 @@ jobs:
           path: |
             ${{ runner.temp }}/previous-release/.zig-cache
             ${{ runner.temp }}/previous-release/zig-pkg
-          key: rui-previous-release-${{ runner.os }}-${{ runner.arch }}-0.17.1-0e4b2225d106dd63fa9c38801188facb5e9c6335
+          key: rui-previous-release-${{ runner.os }}-${{ runner.arch }}-${{ steps.historical.outputs.compiler }}-${{ steps.historical.outputs.source }}
       # Setup's restat ran before this restore and only over the candidate's
       # caches. Without it Zig 0.17.1 misses every restored input
       # (tests/ci/zig_cache_restat.c) and rebuilds the pinned release whole.

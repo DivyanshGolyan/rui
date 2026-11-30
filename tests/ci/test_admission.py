@@ -611,6 +611,7 @@ class CandidatePlanTest(unittest.TestCase):
         for path, required in (('src/store/schema.zig', True), ('src/upgrade_process.zig', True),
                                ('install.sh', True), ('build.zig', True),
                                ('.github/workflows/previous-release-upgrade.yml', True),
+                               ('tests/ci/historical_upgrade_artifact.py', True),
                                ('src/cli.zig', False), ('src/Overview.zig', False), ('src/store/Store.zig', False),
                                ('tests/ci/release.py', False), ('README.md', False)):
             with self.subTest(path=path):
@@ -1448,13 +1449,16 @@ class ReleaseFlowTest(unittest.TestCase):
     def test_upgrade_prepares_the_previous_release_before_any_check(self):
         body = job(UPGRADE.read_text(), 'upgrade')
         checks = body.index('tests/ci/steps.py')
-        for setup in ('ref: 0e4b2225d106dd63fa9c38801188facb5e9c6335',
+        for setup in ('tests/ci/historical_upgrade_artifact.py',
+                      'ref: ${{ steps.historical.outputs.source }}',
                       'mv .amp/previous-release "$RUNNER_TEMP/previous-release"',
                       'uses: actions/cache/restore@'):
             self.assertLess(body.index(setup), checks, setup)
         # Zig 0.17.1 misses a restored cache until its inputs are restatted, and
         # setup's restat ran before the restore, over the candidate's caches only.
         restat = '"$RUNNER_TEMP/zig-cache-restat" "$previous/.zig-cache/h"'
+        fallback = body[body.index("- name: Restore the pinned previous release's compilation"):]
+        self.assertIn("if: ${{ steps.historical.outputs.rui == '' }}", fallback.split('uses:', 1)[0])
         self.assertLess(body.index('uses: actions/cache/restore@'), body.index(restat))
         self.assertLess(body.index(restat), checks)
 

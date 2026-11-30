@@ -754,40 +754,51 @@ function saveGuard(step, values, successful) {
   });
 }
 
+test('historical executable publishes only after its pinned build succeeds', () => {
+  const root = `${__dirname}/../..`;
+  const maintenance = workflowJobs(readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8'));
+  const steps = workflowSteps(maintenance.previous_release);
+  const compile = steps.findIndex(step => step.includes('id: compile'));
+  const publish = steps.findIndex(step => step.includes('uses: actions/upload-artifact@'));
+  assert.ok(compile >= 0 && publish > compile);
+  assert.match(maintenance.previous_release, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(steps[compile], /steps\.historical\.outputs\.rui == ''/);
+  assert.match(steps[compile], /-Doptimize=ReleaseSafe -Dcpu=baseline/);
+  assert.match(steps[publish], /success\(\) && steps\.compile\.outcome == 'success'/);
+  assert.match(steps[publish], /retention-days: 30/);
+  assert.match(steps[publish], /if-no-files-found: error/);
+  assert.doesNotMatch(maintenance.previous_release, /actions\/cache\/save@/);
+});
+
 test('every saved cache x work outcome x restore state chooses exact, partial, or none', () => {
   const root = `${__dirname}/../..`;
   const action = readFileSync(`${root}/.github/actions/setup/caches/action.yml`, 'utf8');
   const saves = Object.fromEntries(action.split(/(?=^    - uses: actions\/cache\/save@)/m).slice(1)
     .map(step => [step.match(/key: \$\{\{ steps.save-keys.outputs.([a-z]+)-key \}\}/)[1], step]));
   const maintenance = workflowJobs(readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8'));
-  const external = {
-    'previous-release': workflowSteps(maintenance.previous_release).find(step => step.includes('name: Publish the previous-release compilation')),
-    actionlint: workflowSteps(maintenance.baseline).find(step => step.includes('uses: actions/cache/save@')),
-  };
-  for (const [kind, step] of Object.entries(external)) {
-    assert.doesNotMatch(step, /always\(\)/, `${kind} remains save-on-success`);
-    assert.match(step, /success\(\)/);
-    assert.match(step, /outcome == 'success'/, `${kind} must finish its own work`);
-    assert.match(step, /key: \$\{\{ steps\.(?:restore|actionlint-cache).outputs.cache-primary-key \}\}/);
-  }
-  const kinds = ['compiler', 'build', 'packages', 'runner', 'previous-release', 'actionlint'];
+  const actionlint = workflowSteps(maintenance.baseline).find(step => step.includes('uses: actions/cache/save@'));
+  assert.doesNotMatch(actionlint, /always\(\)/, 'actionlint remains save-on-success');
+  assert.match(actionlint, /success\(\)/);
+  assert.match(actionlint, /steps\.actionlint-install\.outcome == 'success'/);
+  assert.match(actionlint, /key: \$\{\{ steps\.actionlint-cache.outputs.cache-primary-key \}\}/);
+  const kinds = ['compiler', 'build', 'packages', 'runner', 'actionlint'];
   const outcomes = [
     {name: 'setup/install failed', setupOutcome: 'failure', workOutcome: 'skipped', compilerReady: false, successful: false,
-      expected: ['none', 'none', 'none', 'none', 'none', 'none']},
+      expected: ['none', 'none', 'none', 'none', 'none']},
     {name: 'fetch failed after verified compiler', setupOutcome: 'failure', workOutcome: 'skipped', compilerReady: true, successful: false,
-      expected: ['exact', 'none', 'none', 'none', 'none', 'none']},
+      expected: ['exact', 'none', 'none', 'none', 'none']},
     {name: 'compile failed', setupOutcome: 'success', workOutcome: 'failure', compilerReady: true, successful: false,
-      expected: ['exact', 'partial', 'none', 'partial', 'none', 'none']},
+      expected: ['exact', 'partial', 'none', 'partial', 'none']},
     {name: 'compile step timed out', setupOutcome: 'success', workOutcome: 'failure', compilerReady: true, successful: false,
-      expected: ['exact', 'partial', 'none', 'partial', 'none', 'none']},
+      expected: ['exact', 'partial', 'none', 'partial', 'none']},
     {name: 'compile cancelled', setupOutcome: 'success', workOutcome: 'cancelled', compilerReady: true, successful: false,
-      expected: ['exact', 'partial', 'none', 'partial', 'none', 'none']},
+      expected: ['exact', 'partial', 'none', 'partial', 'none']},
     {name: 'success', setupOutcome: 'success', workOutcome: 'success', compilerReady: true, successful: true,
-      expected: ['exact', 'exact', 'exact', 'exact', 'exact', 'exact']},
+      expected: ['exact', 'exact', 'exact', 'exact', 'exact']},
     {name: 'later unrelated failure', setupOutcome: 'success', workOutcome: 'success', compilerReady: true, successful: false,
-      expected: ['exact', 'exact', 'none', 'exact', 'none', 'none']},
+      expected: ['exact', 'exact', 'none', 'exact', 'none']},
     {name: 'compile skipped', setupOutcome: 'success', workOutcome: 'skipped', compilerReady: true, successful: true,
-      expected: ['exact', 'none', 'exact', 'none', 'none', 'none']},
+      expected: ['exact', 'none', 'exact', 'none', 'none']},
   ];
   for (const outcome of outcomes) {
     for (const restore of ['exact hit', 'prefix hit', 'miss']) {
@@ -815,14 +826,13 @@ test('every saved cache x work outcome x restore state chooses exact, partial, o
             const values = {'inputs.save-only': 'true', [`steps.save-keys.outputs.${kind}-key`]: value};
             actual = saveGuard(saves[kind], values, outcome.successful) ? value : '';
           } else {
-            const prefix = kind === 'actionlint' ? 'actionlint-cache' : 'restore';
             const values = {
-              'runner.os': 'Linux', 'steps.compile.outcome': outcome.workOutcome,
+              'runner.os': 'Linux',
               'steps.actionlint-install.outcome': outcome.workOutcome,
-              [`steps.${prefix}.outputs.cache-hit`]: exactHit ? 'true' : restore === 'prefix hit' ? 'false' : '',
-              [`steps.${prefix}.outputs.cache-primary-key`]: keys[kind],
+              'steps.actionlint-cache.outputs.cache-hit': exactHit ? 'true' : restore === 'prefix hit' ? 'false' : '',
+              'steps.actionlint-cache.outputs.cache-primary-key': keys[kind],
             };
-            actual = saveGuard(external[kind], values, outcome.successful) ? keys[kind] : '';
+            actual = saveGuard(actionlint, values, outcome.successful) ? keys[kind] : '';
           }
           assert.equal(actual, expected, label);
         }
