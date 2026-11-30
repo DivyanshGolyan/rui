@@ -183,13 +183,7 @@ pub const Result = struct {
         self.run_len += (try excerpt.footer(items[0..count], true, self.run[self.run_len..])).len;
     }
 
-    /// Runs one reply's rendering: `write` receives the text writer and writes the reply through it,
-    /// and this Result keeps the bytes it accepts.
-    pub fn renderText(self: *Result, context: anytype, comptime write: fn (@TypeOf(context), *std.Io.Writer) anyerror!void) anyerror!void {
-        try write(context, &self.writer);
-    }
-
-    fn text(self: *Result) *std.Io.Writer {
+    pub fn text(self: *Result) *std.Io.Writer {
         return &self.writer;
     }
 

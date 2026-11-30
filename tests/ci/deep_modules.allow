@@ -56,6 +56,7 @@ field-leak store/domain/tool_set.SavedSelection.names
 field-leak store/wire/mysql_connection.Connection.send_buffer
 field-leak store/wire/mysql_connection.Connection.writer
 field-leak testing/app_events.Events.pasting
+field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
 hand-set-flag Overview.Overview.lent_failed
 hand-set-flag UpgradeJob.UpgradeJob.finished
