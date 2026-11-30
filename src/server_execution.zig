@@ -162,6 +162,8 @@ const Run = struct {
     turn_states: turn_states_module.PerConnection = undefined,
     history_memos: model_adapter.HistoryMemos = .{},
     bash_work: []BashWork = &.{},
+    /// What each running Bash command names, by custody token, from launch to settlement.
+    bash_places: []bash_paths.Places = &.{},
     slot_changes: u64 = 0,
 };
 
@@ -490,6 +492,9 @@ fn testBashAttempt(shared: Shared, custody: *execution.CustodyPool, token: execu
     return testAttempt(shared, custody, token, try custody.attach(token, permit));
 }
 
+/// Where launches under test leave the places their commands name.
+var test_places: bash_paths.Places = undefined;
+
 test "execution slots change only through attachSlot and moveSlot" {
     const source = @embedFile("server_execution.zig");
     var production: std.ArrayList(u8) = .empty;
@@ -723,6 +728,15 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer {
         run.bash_work = &.{};
         unmapZeroed(bash_work);
+    }
+    const bash_places = mapZeroed(bash_paths.Places, slots.len) catch |err| {
+        run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
+        return;
+    };
+    run.bash_places = bash_places;
+    defer {
+        run.bash_places = &.{};
+        unmapZeroed(bash_places);
     }
     const budget = run.shared.retention.sharedBudget().narrowed(
         if (run.shared.probes.fails(.request_scratch_acquire)) 0 else run.settings.limits.request_scratch_limit_bytes,
@@ -2060,6 +2074,7 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         .bash_facts = run.settings.bash_facts,
         .prepared = prepared,
         .work = work,
+        .places = &run.bash_places[token.index],
         .refused = &refused,
     }, startBash)) {
         .started => {},
@@ -2093,7 +2108,7 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
 }
 
 fn startBash(context: anytype) !void {
-    context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused) };
+    context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.places) };
 }
 
 fn stopSupersededBash(
@@ -2157,7 +2172,7 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const value = materialized.value;
     var reached_memory: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer reached_memory.deinit();
-    const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution);
+    const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution.session.slice(), &run.bash_places[active.attempt.token.index]);
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
     const delivered = active.attempt.settle(.{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached } });
@@ -2170,12 +2185,12 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
 
 /// The AGENTS.md files the places a finished command names reach, read after it exits so a place it made counts. Best
 /// effort: a draining Host or any failure reads none, and the call's result settles either way.
-fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, finished: *const bash.Execution) []const store_module.AgentsMdCandidate {
-    var named: [bash_paths.max_paths][]const u8 = undefined;
-    const places = finished.places.list(&named);
+fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Places) []const store_module.AgentsMdCandidate {
+    var out: [bash_paths.max_paths][]const u8 = undefined;
+    const places = named.list(&out);
     if (places.len == 0 or !run.shared.lifecycle.launchAllowed()) return &.{};
     const io = run.shared.io;
-    return (agents_md.unshown(arena, io, run.shared.store, finished.session.slice(), places, agents_md.bashLimits(io)) catch null) orelse &.{};
+    return (agents_md.unshown(arena, io, run.shared.store, session, places, agents_md.bashLimits(io)) catch null) orelse &.{};
 }
 
 const MaterializedBashResult = struct {
@@ -3995,7 +4010,7 @@ test "cleanup publication follows complete execution retirement" {
         .clock = .awake,
     });
     var refused: bash.ArgumentSizes = .{};
-    var bash_execution = try prepared.launch(bash.default_facts, null, &refused);
+    var bash_execution = try prepared.launch(bash.default_facts, null, &refused, &test_places);
     slot = .{ .bash = .{ .attempt = testAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, binding), .execution = &bash_execution, .delivery = .{ .closed = .{ .closing = .{ .custody = &execution_state.custody, .token = token }, .reclaim_at = deadline } } } };
     var window: [bash.copy_window_bytes]u8 = undefined;
     const service = .{ .execution = slot.bash.execution, .scratch = scratch, .window = &window };
@@ -4082,6 +4097,7 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &host.scratch_used, .limit = 1024 * 1024 }, &entries);
         defer retention.cleanupAll();
         run.shared.retention = &retention;
+        run.bash_places = (&test_places)[0..1];
         const token = execution_state.custody.reserve().?;
         var slot: ExecutionSlot = .free;
         slot = .{ .bash_preparing = .{ .attempt = try testBashAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, &admission.permit) } };
@@ -4121,7 +4137,7 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         }
         defer prepared.cleanup() catch unreachable;
         var refused: bash.ArgumentSizes = .{};
-        var bash_execution = try prepared.launch(bash.default_facts, null, &refused);
+        var bash_execution = try prepared.launch(bash.default_facts, null, &refused, &test_places);
         moveSlot(&run, &slot, .bash, .{ .attempt = slot.bash_preparing.attempt, .execution = &bash_execution });
         var window: [bash.copy_window_bytes]u8 = undefined;
         const service = .{ .execution = &bash_execution, .scratch = scratch, .window = &window };
@@ -5502,6 +5518,8 @@ test "Host fences discard prepared Bash without settling and retain failed clean
             } }};
             var work: [1]BashWork = undefined;
             run.bash_work = &work;
+            var places: [1]bash_paths.Places = undefined;
+            run.bash_places = &places;
             _ = host.lifecycle.advance(phase);
             launchPreparedBash(&run, &slots[0], &prepared);
             try std.testing.expect(prepared.stdout_capture == null);

@@ -6,51 +6,64 @@ pub const max_paths = 32;
 /// The Host's Workspace limit: a longer path cannot name a Workspace directory.
 const max_path_bytes = 4096;
 
-/// The places `command` names, absolute and lexically normalized, in command order, each once, at most `max_paths`.
-/// Words that contain `/` or start with `~` or `.` name places; a word's text after its last `=` counts
-/// (`--manifest-path=a/x`). Best effort: the lexer does not parse the shell, so a place that only an expansion
-/// produces is missed, and variables, globs and URLs are dropped.
-pub fn scan(command: []const u8, workspace: []const u8, home: ?[]const u8) Places {
-    var places: Places = .{};
-    var word: Word = .{};
-    var quote: enum { none, single, double } = .none;
-    var index: usize = 0;
-    while (index < command.len and places.count < max_paths) {
-        const byte = command[index];
-        index += 1;
-        if (quote == .single) {
-            if (byte == '\'') quote = .none else word.add(byte);
-        } else if (byte == '\\') {
-            if (index < command.len) {
-                word.add(command[index]);
-                index += 1;
-            }
-        } else if (byte == '$' and index < command.len and command[index] == '(') {
-            places.keepWord(&word, workspace, home);
-            index += 1;
-            quote = .none;
-        } else if (quote == .double) {
-            if (byte == '"') quote = .none else word.add(byte);
-        } else switch (byte) {
-            '\'' => quote = .single,
-            '"' => quote = .double,
-            ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')', '<', '>', '`' => places.keepWord(&word, workspace, home),
-            else => word.add(byte),
-        }
-    }
-    places.keepWord(&word, workspace, home);
-    return places;
-}
-
-/// Places kept in a fixed buffer, so a running command holds them from launch, which frees its text, to settlement.
-/// A place that does not fit is dropped: loading is best effort.
+/// The places a command names, kept in a fixed buffer with the scanner's scratch, so a running command holds them from
+/// launch, which frees its text, to settlement, and the scan needs no stack. A place that does not fit is dropped:
+/// loading is best effort.
 pub const Places = struct {
     count: u8 = 0,
     used: u16 = 0,
     ends: [max_paths]u16 = undefined,
     bytes: [capacity]u8 = undefined,
+    word: Word = undefined,
+    resolved: Resolved = undefined,
 
     pub const capacity = 8 * 1024;
+
+    /// Fills `places` with what `command` names: absolute and lexically normalized, in command order, each once, at most
+    /// `max_paths`. Words that contain `/` or start with `~` or `.` name places; a word's text after its last `=` counts
+    /// (`--manifest-path=a/x`). Best effort: the lexer does not parse the shell, so variables, globs, URLs and words
+    /// joined to a command substitution are dropped.
+    pub fn scan(places: *Places, command: []const u8, workspace: []const u8, home: ?[]const u8) void {
+        places.count = 0;
+        places.used = 0;
+        places.word = .{ .len = 0 };
+        var quote: Quote = .none;
+        var enclosing: [max_nesting]Quote = undefined;
+        var depth: usize = 0;
+        var index: usize = 0;
+        while (index < command.len and places.count < max_paths) {
+            const byte = command[index];
+            index += 1;
+            if (quote == .single) {
+                if (byte == '\'') quote = .none else places.word.add(byte);
+            } else if (byte == '\\') {
+                if (index < command.len) {
+                    places.word.add(command[index]);
+                    index += 1;
+                }
+            } else if (byte == '$' and index < command.len and command[index] == '(') {
+                // The text before a substitution joins its output, so it names no fixed place.
+                places.word = .{ .len = 0 };
+                index += 1;
+                if (depth < max_nesting) enclosing[depth] = quote;
+                depth += 1;
+                quote = .none;
+            } else if (quote == .double) {
+                if (byte == '"') quote = .none else places.word.add(byte);
+            } else if (byte == ')' and depth > 0) {
+                places.keepWord(workspace, home);
+                depth -= 1;
+                quote = if (depth < max_nesting) enclosing[depth] else .none;
+                places.word.expanded = true;
+            } else switch (byte) {
+                '\'' => quote = .single,
+                '"' => quote = .double,
+                ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')', '<', '>', '`' => places.keepWord(workspace, home),
+                else => places.word.add(byte),
+            }
+        }
+        places.keepWord(workspace, home);
+    }
 
     pub fn list(places: *const Places, out: *[max_paths][]const u8) []const []const u8 {
         var start: usize = 0;
@@ -61,18 +74,18 @@ pub const Places = struct {
         return out[0..places.count];
     }
 
-    fn keepWord(places: *Places, word: *Word, workspace: []const u8, home: ?[]const u8) void {
-        defer word.len = 0;
-        if (word.overflowed) {
-            word.overflowed = false;
-            return;
-        }
+    fn keepWord(places: *Places, workspace: []const u8, home: ?[]const u8) void {
+        const word = &places.word;
+        defer word.* = .{ .len = 0 };
+        if (word.overflowed or word.expanded) return;
         const text = afterLastEquals(word.bytes[0..word.len]);
         if (places.count == max_paths or !namesPlace(text)) return;
-        var resolved: Resolved = .{};
-        const path = resolved.of(text, workspace, home) orelse return;
-        var out: [max_paths][]const u8 = undefined;
-        for (places.list(&out)) |known| if (std.mem.eql(u8, known, path)) return;
+        const path = places.resolved.of(text, workspace, home) orelse return;
+        var start: usize = 0;
+        for (places.ends[0..places.count]) |end| {
+            if (std.mem.eql(u8, places.bytes[start..end], path)) return;
+            start = end;
+        }
         if (path.len > capacity - places.used) return;
         @memcpy(places.bytes[places.used..][0..path.len], path);
         places.used += @intCast(path.len);
@@ -81,11 +94,17 @@ pub const Places = struct {
     }
 };
 
-/// The word being lexed. A word longer than any place is dropped whole.
+/// Substitutions nested deeper than this lose their enclosing quote, which only changes how far one word runs.
+const max_nesting = 8;
+
+const Quote = enum { none, single, double };
+
+/// The word being lexed. A word longer than any place is dropped whole, as is one joined to a substitution's output.
 const Word = struct {
     bytes: [max_path_bytes]u8 = undefined,
-    len: usize = 0,
+    len: usize,
     overflowed: bool = false,
+    expanded: bool = false,
 
     fn add(word: *Word, byte: u8) void {
         if (word.len == word.bytes.len) {
@@ -105,6 +124,7 @@ const Resolved = struct {
 
     /// Null when the word names a home this scan does not have, or the path is longer than any place.
     fn of(resolved: *Resolved, text: []const u8, workspace: []const u8, home: ?[]const u8) ?[]const u8 {
+        resolved.len = 0;
         if (text[0] == '/') return resolved.join("", text);
         if (text[0] != '~') return resolved.join(workspace, text);
         const base = home orelse return null;
@@ -173,7 +193,10 @@ const rows = [_]Row{
     .{ .command = "cat a/b|grep x;ls c/d&&cd e/f", .expected = &.{ "/w/a/b", "/w/c/d", "/w/e/f" } },
     .{ .command = "cat a/b\nls c/d", .expected = &.{ "/w/a/b", "/w/c/d" } },
     .{ .command = "$(cat a/b)", .expected = &.{"/w/a/b"} },
-    .{ .command = "a/b$(cat c/d)", .expected = &.{ "/w/a/b", "/w/c/d" } },
+    .{ .command = "a/b$(cat c/d)", .expected = &.{"/w/c/d"} },
+    .{ .command = "echo \"$(cat a/b)\"; cat c/d", .expected = &.{ "/w/a/b", "/w/c/d" } },
+    .{ .command = "cat \"$(cat a/b)\"/suffix e/f", .expected = &.{ "/w/a/b", "/w/e/f" } },
+    .{ .command = "echo \"$(cat \"$(ls x/y)\" 'p q/r')\" z/w", .expected = &.{ "/w/x/y", "/w/p q/r", "/w/z/w" } },
     .{ .command = "`cat a/b`", .expected = &.{"/w/a/b"} },
     .{ .command = "cat $HOME/x", .expected = &.{} },
     .{ .command = "cat ${D}/x", .expected = &.{} },
@@ -191,7 +214,14 @@ const rows = [_]Row{
     .{ .command = "echo hi", .expected = &.{} },
 };
 
-fn expectPlaces(expected: []const []const u8, places: Places) !void {
+var scanned: Places = undefined;
+
+fn scan(command: []const u8, workspace: []const u8, home: ?[]const u8) *const Places {
+    scanned.scan(command, workspace, home);
+    return &scanned;
+}
+
+fn expectPlaces(expected: []const []const u8, places: *const Places) !void {
     var out: [max_paths][]const u8 = undefined;
     const found = places.list(&out);
     try std.testing.expectEqual(expected.len, found.len);
