@@ -99,6 +99,9 @@ pub const Event = union(enum) {
     read_done: Ticket,
     read_failed: Ticket,
     host_read: HostRead,
+    /// The viewer learned of a change to this target itself (its own write, for one): it is
+    /// owed a read even without a line to say so.
+    changed: Target,
     upgrade: enum { holds, released },
     tick,
 };
@@ -415,6 +418,7 @@ pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
         .read_done => |ticket| if (admits(state, ticket)) readDone(state, ticket, now_ms),
         .read_failed => |ticket| if (admits(state, ticket)) readFailed(state, ticket, now_ms, out),
         .host_read => |read| if (admits(state, read.ticket)) onHostRead(state, read, now_ms, out),
+        .changed => |target| if (indexOf(state, target)) |index| state.watched[index].?.on(.changed, now_ms),
         .upgrade => |upgrade| switch (upgrade) {
             .holds => onHolds(state, now_ms, out),
             .released => move(state, .released, now_ms, out),
@@ -492,6 +496,11 @@ fn wantsProbe(state: *const State) bool {
         .store_failed => |failed| failed.probe_at_ms == null,
         .idle, .dialing, .open, .backoff, .held => false,
     };
+}
+
+/// Test support: the Host read the link waits on, as its `read_host` effect named it.
+pub fn testProbe(state: *const State) ?Ticket {
+    return state.probe;
 }
 
 fn settleProbe(state: *State, out: *Effects) void {

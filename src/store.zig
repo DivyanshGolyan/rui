@@ -29,6 +29,8 @@ pub const mysqlMigrationFrom = store_schema.mysqlMigrationFrom;
 pub const ActivityTool = reads_domain.ActivityTool;
 pub const AcceptedMessageQueue = reads_domain.AcceptedMessageQueue;
 pub const ActionAttemptBinding = action_domain.ActionAttemptBinding;
+pub const ActionValueReceipt = @import("store/domain/action_value.zig").Receipt;
+pub const ActionValueRefusal = @import("store/domain/action_value.zig").Refusal;
 pub const SupersedingControl = action_domain.SupersedingControl;
 pub const AgentDelivery = command_domain.AgentDelivery;
 pub const AgentStart = command_domain.AgentStart;
@@ -136,6 +138,7 @@ test {
     _ = @import("store/domain/action_read.zig");
     _ = @import("store/domain/history_floor.zig");
     _ = @import("store/domain/model_admission.zig");
+    _ = @import("store/domain/session_list_read.zig");
     _ = @import("store/domain/tool_fulfillment.zig");
     _ = @import("store/catalog.zig");
     _ = @import("store/tests.zig");

@@ -1110,8 +1110,8 @@ test "SH-118 a tool record read back from the Store through the offer, the selec
 
             const names = try command_input.ToolsField.of(&.{"ask"});
             var offer: tool_offer_domain.Freeze = .{};
-            var selection: tool_set_domain.SavedSelection = .{ .names = &names };
-            try storage.readToolDigestsForTesting(app_set, &names, &offer, &selection);
+            var selection: tool_set_domain.SavedSelection = .of(&names);
+            try storage.readToolDigestsForTesting(app_set, &offer, &selection);
             var offered: ?[32]u8 = null;
             for (offer.projection.members[0..offer.projection.count]) |member| {
                 if (std.mem.eql(u8, member.name.slice(), "ask")) offered = member.digest;
@@ -1158,8 +1158,8 @@ test "SH-144 a lane root saves its app tools as one set; replacing, clearing and
             expected_set.add(&tool_record.recordDigest(&declared.records[0]));
             const set_names = try command_input.ToolsField.of(&.{"ask"});
             var offer: tool_offer_domain.Freeze = .{};
-            var selection: tool_set_domain.SavedSelection = .{ .names = &set_names };
-            try storage.readToolDigestsForTesting(first_set, &set_names, &offer, &selection);
+            var selection: tool_set_domain.SavedSelection = .of(&set_names);
+            try storage.readToolDigestsForTesting(first_set, &offer, &selection);
             try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection()).digest);
             const replay = try storage.configure(&create, .{});
             try std.testing.expect(replay.accepted.replayed);
@@ -1231,8 +1231,8 @@ fn expectAppSetReadsBack(storage: *Store, root: []const u8, document: []const u8
     }
     const set_names = try command_input.ToolsField.of(names[0..count]);
     var offer: tool_offer_domain.Freeze = .{};
-    var selection: tool_set_domain.SavedSelection = .{ .names = &set_names };
-    try storage.readToolDigestsForTesting(set, &set_names, &offer, &selection);
+    var selection: tool_set_domain.SavedSelection = .of(&set_names);
+    try storage.readToolDigestsForTesting(set, &offer, &selection);
     try std.testing.expectEqualSlices(u8, &expected_set.final(), &(try selection.selection()).digest);
 }
 

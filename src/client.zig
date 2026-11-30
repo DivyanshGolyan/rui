@@ -2125,6 +2125,11 @@ pub const CapturedRecord = struct {
         return &self.saved;
     }
 
+    /// Whether the saved identity and target satisfy every field `expected` names.
+    pub fn matchesBinding(self: *const CapturedRecord, expected: Binding) bool {
+        return expected.matches(&self.saved, self.target);
+    }
+
     pub fn close(self: *CapturedRecord, io: std.Io) void {
         self.file.close(io);
         self.* = undefined;
@@ -5980,6 +5985,20 @@ test "result body publishes nothing unless EOF follows the advertised bytes" {
         try std.testing.expectError(error.InvalidResponse, readResultResponse(std.testing.io, descriptors[0], destination, &buffer));
         try std.testing.expectEqual(@as(u64, 0), try destination.length(std.testing.io));
     }
+}
+
+test "CapturedRecord matches a binding only where every named field agrees" {
+    var captured: CapturedRecord = .{ .file = .{ .handle = -1, .flags = .{ .nonblocking = false } }, .length = 0, .saved = .{ .kind = .configure }, .target = .configure, .replay = .generated, .routing = .{} };
+    try captured.saved.store.set("/store");
+    try captured.saved.session.set("s1");
+    try captured.saved.key.set("k1");
+    try std.testing.expect(captured.matchesBinding(.{}));
+    try std.testing.expect(captured.matchesBinding(.{ .store = "/store", .session = "s1", .key = "k1", .kind = .configure, .target = .configure }));
+    try std.testing.expect(!captured.matchesBinding(.{ .store = "/other" }));
+    try std.testing.expect(!captured.matchesBinding(.{ .session = "s2" }));
+    try std.testing.expect(!captured.matchesBinding(.{ .key = "k2" }));
+    try std.testing.expect(!captured.matchesBinding(.{ .kind = .message }));
+    try std.testing.expect(!captured.matchesBinding(.{ .target = .session_stop }));
 }
 
 test "transport cancellation preserves caller capture and rejects before path access" {

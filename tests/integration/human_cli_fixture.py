@@ -152,12 +152,16 @@ def conversation_text(frame):
                      for _, divider, content in rows)
 
 
-DIALOG_EDGES = "\u2506|"
+DIALOG_EDGES = "\u2595\u258f\u2506|"
 
 
 def dialog_content(row):
     edges = [index for index, char in enumerate(row) if char in DIALOG_EDGES]
-    return row[edges[0] + 2:edges[-1]].rstrip() if len(edges) >= 2 else pane_content(row)
+    if len(edges) < 2:
+        return pane_content(row)
+    # The card's side sits in its outer ring, one cell further from the content than the previous release's stitch.
+    inset = 2 if row[edges[0]] == "\u2506" else 3
+    return row[edges[0] + inset:edges[-1]].rstrip()
 
 
 def composer_line(screen, y):

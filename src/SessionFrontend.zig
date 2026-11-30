@@ -1200,8 +1200,7 @@ fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence == .here) {
         if (try self.serviceSkills()) ctx.redraw = true;
     }
-    try self.screen.browsing.prepare();
-    try self.screen.staging.prepare();
+    try self.screen.prepare();
     try self.depart(ctx);
 }
 
@@ -1247,7 +1246,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const failure = style.of(caps, .{ .colour = .failure });
     self.app_screen.style = normal;
     self.app_card.present(caps);
-    self.app_preview.present(.{ .caps = caps, .document = &screen.browsing });
+    const pages = screen.frame();
+    self.app_preview.present(.{ .caps = caps, .document = pages.preview });
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
     const at_latest = screen.feed.at_end or (self.reading.opening and screen.anchor.following());
@@ -1259,7 +1259,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         const key = self.submission.messageKey() orelse break :note null;
         break :note if (screen.feed.holdsPlaceholder(key)) note else null;
     } else null;
-    self.app_document.present(.{ .caps = caps, .document = if (screen.view == .message) &screen.staging else &screen.browsing });
+    self.app_document.present(.{ .caps = caps, .document = pages.page });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(self.menuSource());
     const list_visible = self.app_hooks.root.listVisible();
@@ -1275,8 +1275,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
     });
     var palette: ?vxfw.Widget = null;
-    if (self.app_consent.request == null) if (menu_frame != null) {
-        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1) });
+    if (self.app_consent.request == null) if (menu_frame) |shown| {
+        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1), .shown = shown });
         palette = self.app_palette.widget();
     };
     const now_ms = self.nowMs();
@@ -1339,7 +1339,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .width = ctx.max.width.?,
     };
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
-    self.app_info.narrow = !list_visible;
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
     var surface = try self.app_screen.widget().draw(ctx);
     if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.noteVisible() or browsing)) {
@@ -2962,7 +2961,7 @@ fn dropMessageRequest(self: *Self) void {
 fn expand(self: *Self) !?[session_id.bytes]u8 {
     self.expansion.queued = .none;
     if (self.app_consent.request != null and self.screen.view == .action) {
-        if (self.app_preview.continuation()) |next| self.screen.browsing.top = next;
+        if (self.app_preview.continuation()) |next| self.screen.continuePreview(next);
         return null;
     }
     if (self.pagePlace() == .elsewhere) {
@@ -6110,11 +6109,10 @@ test "one settled stop read updates the chat and its list row without a listing"
     var overview: ArchiveOverview = .{ .state = undefined };
     try overview.init();
     defer overview.deinit();
-    _ = try overview_view.step(&overview.state, .{ .host = .{ .instance = @splat(0xab), .started_at = 1, .slots = 2, .slots_in_use = 0 } });
+    try overview_view.testPolling(&overview.state, 1000, .{ .instance = @splat(0xab), .started_at = 1, .slots = 2, .slots_in_use = 0 });
     const ref = "k7m2qx".*;
     const stopping: protocol.WorkState = .{ .stopping = .{ .since = 1 } };
     const stopped: protocol.session_work.Work = .{ .state = .{ .stopped = .{ .since = 2, .cause = .stop } }, .turn = 7 };
-    _ = try overview_view.step(&overview.state, .{ .tick = 1000 });
     _ = try overview_view.step(&overview.state, .{ .list = .{ .page = .{
         .rows = &.{.{ .read_version = .{ .instance = @splat(0xab), .generation = 1 }, .reference = ref, .workspace = "/work", .provider = @import("connection.zig").Name.parse("codex").?, .label = "Stop the slow job", .state = stopping, .state_change_at = 1, .subtree_state_change_at = 1, .descendant_count = 0, .descendant_needs_you_count = 0, .turn = 7 }},
         .answer = .{ .delta = .full, .since = .{ .instance = @splat(0xab), .generation = 1 } },

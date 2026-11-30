@@ -402,6 +402,10 @@ pub const SavedSelection = struct {
     count: usize = 0,
     invalid: bool = false,
 
+    pub fn of(names: *const command_input.ToolsField) SavedSelection {
+        return .{ .names = names };
+    }
+
     pub fn queue(self: *SavedSelection, a: anytype, source_set: u64) void {
         a.readEach(selection_records, .{ .set = source_set }, tool_name.max_tools + 1, self);
     }
@@ -644,4 +648,11 @@ test "Selection finishSelection writes app set zero for a selection that names n
     try std.testing.expectEqual(@as(usize, 1), recorder.count);
     try std.testing.expectEqual(@as(u64, 17), recorder.rows[0].source);
     try std.testing.expectEqual(@as(u64, 0), recorder.rows[0].app);
+}
+
+test "a saved selection built from names is corrupt until the store has read the rows it names" {
+    const names = try command_input.ToolsField.of(&.{"ask"});
+    var saved = SavedSelection.of(&names);
+
+    try std.testing.expectError(error.CorruptStore, saved.selection());
 }

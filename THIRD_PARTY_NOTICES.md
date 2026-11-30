@@ -210,7 +210,7 @@ SOFTWARE.
 ## OpenAI Codex instruction text
 
 The built-in model instructions in `src/model_instructions/` are modified copies of OpenAI Codex instruction templates.
-Their pinned source and complete modification patch are recorded in `src/model_instructions/README.md`.
+Codex's unmodified templates are in `src/model_instructions/codex/`, and every modification is listed in `src/model_instructions/codex_edits.txt`.
 Only instruction text is copied here.
 The following applicable notice is retained from Codex:
 
