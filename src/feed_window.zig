@@ -26,7 +26,7 @@ pub const Text = struct {
     styles: []const viewport.RetainedStyle = &.{},
 
     pub fn fromDocument(document: anytype) Text {
-        std.debug.assert(!document.dirty);
+        std.debug.assert(!document.escapeOwed());
         const bytes = document.text();
         return .{ .bytes = bytes, .styles = document.styles[0..bytes.len] };
     }
@@ -89,7 +89,7 @@ const NoteLine = struct {
         const note = presentation.message_note orelse return false;
         const key = entry.message_key orelse return false;
         if (!std.mem.eql(u8, &key, &note.key) or window.document.lineEnd(offset) + 1 != entry.offset + entry.length) return false;
-        self.document.width_method = window.document.width_method;
+        self.document = .{ .width_method = window.document.width_method };
         self.document.append("\x1b[90m  ") catch unreachable;
         self.document.append(note.say.sign()) catch unreachable;
         self.document.append(note.say.words) catch unreachable;
@@ -102,7 +102,7 @@ const NoteLine = struct {
 const EndingLine = struct {
     key_start: usize = 0,
     key_end: usize = 0,
-    document: viewport.Sized(512, true) = .{ .dirty = false, .sidenotes = true, .quotes = true },
+    document: viewport.Sized(512, true) = .{ .sidenotes = true, .quotes = true },
 
     fn init(self: *EndingLine, window: *const Window, entry: Window.Stored, offset: usize, presentation: Presentation) bool {
         if (!presentation.retry_actionable) return false;
@@ -113,20 +113,9 @@ const EndingLine = struct {
         const end = window.document.lineEnd(offset);
         if (end + 1 != entry.offset + entry.length) return false;
         const suffix = " · ";
-        const length = end - offset + suffix.len + key.len;
-        std.debug.assert(length < self.document.bytes.len);
-        const head = end - offset;
-        self.key_start = head + suffix.len;
-        self.key_end = length;
-        @memcpy(self.document.bytes[0..head], window.document.bytes[offset..end]);
-        @memcpy(self.document.styles[0..head], window.document.styles[offset..end]);
-        @memcpy(self.document.bytes[head..][0..suffix.len], suffix);
-        @memcpy(self.document.bytes[head + suffix.len ..][0..key.len], key);
-        @memset(self.document.styles[head..length], 0);
-        self.document.bytes[length] = '\n';
-        self.document.styles[length] = 0;
-        self.document.length = length + 1;
-        self.document.width_method = window.document.width_method;
+        self.key_start = end - offset + suffix.len;
+        self.key_end = self.key_start + key.len;
+        self.document.copyLine(&window.document, offset, end, &.{ suffix, key });
         return true;
     }
 
@@ -161,7 +150,7 @@ pub const Window = struct {
         message_key: ?[36]u8 = null,
     };
 
-    document: Document = .{ .dirty = false, .sidenotes = true, .quotes = true },
+    document: Document = .{ .escaped = .{}, .sidenotes = true, .quotes = true },
     entries: [entry_capacity]Stored = undefined,
     count: usize = 0,
     revision: u64 = 0,

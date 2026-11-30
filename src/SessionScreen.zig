@@ -49,7 +49,6 @@ pub fn setWidth(self: *Self, method: vaxis.gwidth.Method) void {
     self.vx.screen.width_method = method;
     inline for (.{ &self.browsing, &self.staging }) |document| {
         document.width_method = method;
-        document.dirty = true;
     }
     self.vx.queueRefresh();
 }

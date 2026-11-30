@@ -122,22 +122,42 @@ pub fn cellStyle(value: RetainedStyle, colour: bool) CellStyle {
 
 pub const Summaries = struct { count: usize = 0, last: ?usize = null };
 
+const LinkEvent = union(enum) { open, close: struct { empty: bool }, reset };
+
+const Link = enum {
+    none,
+    address,
+    text,
+
+    fn next(link: Link, event: LinkEvent) Link {
+        return switch (event) {
+            .open => .address,
+            .close => |close| {
+                std.debug.assert(link == .address);
+                return if (close.empty) .none else .text;
+            },
+            .reset => .none,
+        };
+    }
+};
+
 pub fn Sized(comptime limit: usize, comptime styled: bool) type {
     return struct {
         const Self = @This();
+        const Mark = struct { origin: u64 = 0, length: usize = 0, replacements: u32 = 0, width_method: gwidth.Method = .wcwidth };
         bytes: [limit]u8 = undefined,
         styles: [if (styled) limit else 0]RetainedStyle = undefined,
         style: RetainedStyle = 0,
         user_start_pending: bool = false,
         control: [8]u8 = undefined,
         control_length: usize = 0,
-        link: enum { none, address, text } = .none,
+        link: Link = .none,
         address_length: usize = 0,
         length: usize = 0,
         origin: u64 = 0,
         top: ?Position = null,
         width_method: gwidth.Method = .wcwidth,
-        dirty: bool = true,
+        escaped: ?Mark = null,
         sidenotes: bool = false,
         quotes: bool = false,
         replacements: u32 = 0,
@@ -176,12 +196,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                         }
                         self.control_length = 0;
                     } else if (std.mem.eql(u8, self.control[0..self.control_length], TerminalText.link_open)) {
-                        self.link = .address;
+                        self.link = self.link.next(.open);
                         self.address_length = 0;
                         self.control_length = 0;
                     } else if (std.mem.eql(u8, self.control[0..self.control_length], TerminalText.link_end)) {
-                        std.debug.assert(self.link == .address);
-                        self.link = if (self.address_length == 0) .none else .text;
+                        self.link = self.link.next(.{ .close = .{ .empty = self.address_length == 0 } });
                         self.control_length = 0;
                     }
                     start = index + 1;
@@ -220,7 +239,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 self.length += count;
                 position += count;
             }
-            self.dirty = true;
         }
 
         fn cellValue(self: *const Self) RetainedStyle {
@@ -320,9 +338,20 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             self.top = null;
             self.style = 0;
             self.user_start_pending = false;
+            self.dropPartialControl();
+        }
+
+        fn dropPartialControl(self: *Self) void {
             self.control_length = 0;
-            self.link = .none;
-            self.dirty = true;
+            self.link = self.link.next(.reset);
+        }
+
+        fn currentMark(self: *const Self) Mark {
+            return .{ .origin = self.origin, .length = self.length, .replacements = self.replacements, .width_method = self.width_method };
+        }
+
+        pub fn escapeOwed(self: *const Self) bool {
+            return !std.meta.eql(self.escaped, self.currentMark());
         }
 
         pub fn text(self: *const Self) []const u8 {
@@ -330,8 +359,8 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn prepare(self: *Self) !void {
-            if (self.dirty) try self.escape();
-            self.dirty = false;
+            if (self.escapeOwed()) try self.escape();
+            self.escaped = self.currentMark();
         }
 
         fn escape(self: *Self) !void {
@@ -349,7 +378,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 defer self.style = saved_style;
                 const saved_link = self.link;
                 const saved_address = self.address_length;
-                self.link = .none;
+                self.link = self.link.next(.reset);
                 defer {
                     self.link = saved_link;
                     self.address_length = saved_address;
@@ -827,7 +856,6 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             self.length -= count;
             self.origin += count;
             self.top = null;
-            self.dirty = true;
         }
 
         pub fn prepend(self: *Self, older: anytype, layout: Layout, height: usize) !bool {
@@ -847,15 +875,33 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 @memcpy(self.styles[0..older.length], older.styles[0..older.length]);
             }
             self.length = older.length + keep;
-            if (trimmed) {
-                self.control_length = 0;
-                self.link = .none;
-            }
+            if (trimmed) self.dropPartialControl();
             self.origin = older.origin;
-            self.dirty = true;
+            self.escaped = null;
             try self.prepare();
             self.top = .{ .offset = anchor.offset + older.length, .row = anchor.row };
             return trimmed;
+        }
+
+        pub fn copyLine(self: *Self, source: anytype, start: usize, end: usize, tail: []const []const u8) void {
+            std.debug.assert(!source.escapeOwed());
+            const head = end - start;
+            var count = head;
+            for (tail) |piece| count += piece.len;
+            std.debug.assert(count < limit);
+            @memcpy(self.bytes[0..head], source.bytes[start..end]);
+            if (styled) @memcpy(self.styles[0..head], source.styles[start..end]);
+            var at = head;
+            for (tail) |piece| {
+                @memcpy(self.bytes[at..][0..piece.len], piece);
+                if (styled) @memset(self.styles[at..][0..piece.len], 0);
+                at += piece.len;
+            }
+            self.bytes[at] = '\n';
+            if (styled) self.styles[at] = 0;
+            self.length = at + 1;
+            self.width_method = source.width_method;
+            self.escaped = self.currentMark();
         }
     };
 }
@@ -1468,6 +1514,74 @@ test "a link keeps its address through wrapping, escaping, older pages and evict
     try evicted.append(comptime linkBytes("https://abcdefghij.dev", "link") ++ " and more words");
     try std.testing.expect(evicted.origin != 0);
     try expectLinks(&evicted, .{}, 16, &.{ "-", "-", "-", "-" });
+}
+
+test "SUI-213 a document escapes again exactly when its text, origin, replacements or width changed since the last escape" {
+    const Action = enum { none, append, clear, discard_none, discard_partial, discard_all, prepend_trimmed, prepend_untrimmed, width, prepare_again };
+    for (std.meta.tags(Action)) |action| {
+        var view: Sized(64, true) = .{};
+        try view.append("one\ntwo\n");
+        try view.prepare();
+        try std.testing.expect(!view.escapeOwed());
+        var older: Sized(64, true) = .{};
+        const older_text: []const u8 = if (action == .prepend_trimmed) "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n" else "x\n";
+        try older.append(older_text);
+        try older.prepare();
+        switch (action) {
+            .none, .discard_none => {},
+            .append => try view.append("four\n"),
+            .clear => view.clear(),
+            .discard_partial => view.discardFront(4),
+            .discard_all => view.discardFront(1000),
+            .prepend_trimmed, .prepend_untrimmed => _ = try view.prepend(&older, .{ .width = 16, .method = .unicode }, 2),
+            .width => view.width_method = .unicode,
+            .prepare_again => try view.prepare(),
+        }
+        const owed = switch (action) {
+            .none, .discard_none, .prepend_trimmed, .prepend_untrimmed, .prepare_again => false,
+            .append, .clear, .discard_partial, .discard_all, .width => true,
+        };
+        errdefer std.debug.print("action={s}\n", .{@tagName(action)});
+        try std.testing.expectEqual(owed, view.escapeOwed());
+        try view.prepare();
+        try std.testing.expect(!view.escapeOwed());
+        try view.prepare();
+        try std.testing.expect(!view.escapeOwed());
+    }
+    var full: Sized(64, true) = .{};
+    for (0..32) |_| try full.append("x\n");
+    try full.prepare();
+    try full.append("abcdefgh");
+    try std.testing.expectEqual(@as(usize, 64), full.length);
+    try std.testing.expectEqual(@as(u64, 8), full.origin);
+    try std.testing.expect(full.escapeOwed());
+    try full.prepare();
+    try std.testing.expect(!full.escapeOwed());
+    var linked: Sized(64, true) = .{};
+    try linked.append(comptime linkBytes("https://a.dev", "link") ++ TerminalText.link_open ++ "https://b.dev");
+    try linked.prepare();
+    linked.clear();
+    try linked.append("plain");
+    try std.testing.expect(linked.escapeOwed());
+    try linked.prepare();
+    try std.testing.expect(!linked.escapeOwed());
+    try expectLinks(&linked, .{}, 8, &.{ "-", "-", "-", "-", "-" });
+    var empty: Sized(64, true) = .{};
+    try empty.prepare();
+    empty.clear();
+    try std.testing.expect(empty.escapeOwed());
+    var shifted: Sized(8, false) = .{};
+    try shifted.append("xxxxxx");
+    try shifted.prepare();
+    var older: Sized(8, false) = .{};
+    try older.append("\u{301}abcd");
+    _ = try shifted.prepend(&older, .{ .width = 16, .method = .unicode }, 2);
+    var fresh: Sized(8, false) = .{};
+    try fresh.append("\u{301}abcd");
+    try fresh.prepare();
+    try std.testing.expect(!std.mem.eql(u8, fresh.text(), "\u{301}abcd"));
+    try std.testing.expectEqualStrings(fresh.text(), shifted.text());
+    try std.testing.expect(!shifted.escapeOwed());
 }
 
 test "rendered local path cells carry the file URI but the sentence semicolon does not" {
