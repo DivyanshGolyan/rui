@@ -219,7 +219,7 @@ fn joined(query: *const Select, scope: Scope, at: usize, first_only: bool) Error
         found += try joined(query, next, at + 1, first_only);
         if (first_only and found > 0) return found;
     }
-    if (!any_match) {
+    if (!any_match and join.kind == .left) {
         const next = try scope.with(.{ .alias = join.alias, .columns = table.columns, .row = null });
         found += try joined(query, next, at + 1, first_only);
     }
@@ -389,4 +389,48 @@ test "SH-180 a bound parameter answers its value, and one the statement did not 
     try std.testing.expectEqual(Value.null, try eval(&within, scope));
     scope.params = &.{};
     try std.testing.expectError(error.UnboundParameter, eval(&within, scope));
+}
+
+test "SH-181 an inner JOIN with no matching row answers false and 0, a LEFT JOIN keeps the base row NULL-extended, and a match answers the same" {
+    const parent_cols = [_][]const u8{"id"};
+    const child_cols = [_][]const u8{"parent"};
+    const unmatched: World = .{ .tables = &.{
+        .{ .name = "parent", .columns = &parent_cols, .rows = &.{&.{i(1)}} },
+        .{ .name = "child", .columns = &child_cols, .rows = &.{} },
+    } };
+    const matched: World = .{ .tables = &.{
+        .{ .name = "parent", .columns = &parent_cols, .rows = &.{&.{i(1)}} },
+        .{ .name = "child", .columns = &child_cols, .rows = &.{&.{i(1)}} },
+    } };
+    const inner_exists = comptime rule.of("EXISTS(SELECT 1 FROM parent p JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    const left_exists = comptime rule.of("EXISTS(SELECT 1 FROM parent p LEFT JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    const inner_count = comptime rule.of("(SELECT count(*) FROM parent p JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    const left_count = comptime rule.of("(SELECT count(*) FROM parent p LEFT JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    try std.testing.expectEqual(i(0), try eval(&inner_exists, .{ .world = unmatched }));
+    try std.testing.expectEqual(i(0), try eval(&inner_count, .{ .world = unmatched }));
+    try std.testing.expectEqual(i(1), try eval(&left_exists, .{ .world = unmatched }));
+    try std.testing.expectEqual(i(1), try eval(&left_count, .{ .world = unmatched }));
+    try std.testing.expectEqual(i(1), try eval(&inner_exists, .{ .world = matched }));
+    try std.testing.expectEqual(i(1), try eval(&inner_count, .{ .world = matched }));
+    try std.testing.expectEqual(i(1), try eval(&left_exists, .{ .world = matched }));
+    try std.testing.expectEqual(i(1), try eval(&left_count, .{ .world = matched }));
+}
+
+test "SH-181 an index hint is read by no rule: a hinted select answers as the unhinted one" {
+    const parent_cols = [_][]const u8{"id"};
+    const child_cols = [_][]const u8{"parent"};
+    const unmatched: World = .{ .tables = &.{
+        .{ .name = "parent", .columns = &parent_cols, .rows = &.{&.{i(1)}} },
+        .{ .name = "child", .columns = &child_cols, .rows = &.{} },
+    } };
+    const matched: World = .{ .tables = &.{
+        .{ .name = "parent", .columns = &parent_cols, .rows = &.{&.{i(1)}} },
+        .{ .name = "child", .columns = &child_cols, .rows = &.{&.{i(1)}} },
+    } };
+    const hinted = comptime rule.of("(SELECT count(*) FROM parent p @index(parent_by_id) JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    const plain = comptime rule.of("(SELECT count(*) FROM parent p JOIN child c ON c.parent=p.id WHERE 1=1)", .{});
+    try std.testing.expectEqual(i(0), try eval(&hinted, .{ .world = unmatched }));
+    try std.testing.expectEqual(try eval(&plain, .{ .world = unmatched }), try eval(&hinted, .{ .world = unmatched }));
+    try std.testing.expectEqual(i(1), try eval(&hinted, .{ .world = matched }));
+    try std.testing.expectEqual(try eval(&plain, .{ .world = matched }), try eval(&hinted, .{ .world = matched }));
 }
