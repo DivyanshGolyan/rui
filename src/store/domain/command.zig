@@ -32,6 +32,7 @@ const command_input = @import("../../command_input.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const action_domain = @import("action.zig");
+const rules = @import("../rules/rule.zig");
 const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");
 const content_parts = @import("content_parts.zig");
@@ -1534,7 +1535,7 @@ const CancelChunk = struct {
 
 const stop_selection = rsql.Read(.{
     .sql = "SELECT stop.selected_turn_id,stop.admission_cutoff,stop.action_cutoff," ++
-        action_domain.stopCompletedSql("stop", "t", "NULL") ++ " AS completed FROM session_stop stop " ++
+        rules.render(action_domain.stopCompleted("stop", "t", rules.of("NULL", .{}))) ++ " AS completed FROM session_stop stop " ++
         "LEFT JOIN turn t ON t.turn_id=stop.selected_turn_id WHERE stop.command_key=?1",
     .Args = struct { key: []const u8 },
     .Row = struct { selected_turn_id: ?rsql.Positive, admission_cutoff: u64, action_cutoff: u64, completed: bool },
@@ -2146,7 +2147,7 @@ pub const InterruptModel = struct {
 };
 
 const decision_action = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,a.authorized,a.background_position IS NOT NULL AS background," ++ action_domain.actionStoppedSql("a", "operation") ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_code IS NULL OR a.background_position IS NOT NULL) AS turn_open,t.turn_id," ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,a.authorized,a.background_position IS NOT NULL AS background," ++ rules.render(action_domain.actionStopped("a", "operation")) ++ " AS stopped,a.resolution_code IS NULL AS unresolved,(t.outcome_code IS NULL OR a.background_position IS NOT NULL) AS turn_open,t.turn_id," ++
         "EXISTS(SELECT 1 FROM session_forward f WHERE f.target_ref=?2 AND f.kind=1 AND f.source_id=a.action_id AND f.position IS NOT NULL) AS forwarded " ++
         "FROM action_operation a JOIN session s ON s.session_ref=a.session_ref " ++
         "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",

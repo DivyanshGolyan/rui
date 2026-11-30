@@ -5,7 +5,6 @@ const protocol = @import("../../protocol.zig");
 const store_schema = @import("../schema.zig");
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
-const action_domain = @import("../domain/action.zig");
 const archive_membership = @import("../domain/archive_membership.zig");
 const session_list_read = @import("../domain/session_list_read.zig");
 const c = sqlite.c;
@@ -14,7 +13,7 @@ const openRaw = shared_fixtures.openRaw;
 
 const format_84_state_sql = "CASE WHEN EXISTS(SELECT 1 FROM session_archive ar JOIN session_stop astop ON astop.command_key=ar.command_key " ++
     "LEFT JOIN turn aturn ON aturn.turn_id=astop.selected_turn_id WHERE ar.session_ref=session.session_ref AND NOT (" ++
-    action_domain.stopCompletedSql("astop", "aturn", "NULL") ++ ")) THEN 'archiving' " ++
+    "(astop.selected_turn_id IS NULL OR (aturn.outcome_position IS NOT NULL AND (NULL IS NULL OR aturn.outcome_position<=NULL))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=astop.session_ref AND selected_action.action_id<=astop.action_cutoff AND (selected_action.acceptance_position IS NULL OR (NULL IS NOT NULL AND selected_action.acceptance_position>NULL))))) THEN 'archiving' " ++
     "WHEN EXISTS(SELECT 1 FROM session_archive ar WHERE ar.session_ref=session.session_ref AND ar.command_key IS NOT NULL) THEN 'archived' ELSE 'active' END";
 
 const format_84_fixture_sql =
