@@ -27,7 +27,7 @@ jobs:
       suite: ${{ inputs.suite }}
   history_profile:
     if: ${{ !github.event.repository.private && (inputs.suite == 'resources' || inputs.suite == 'footprint') }}
-    name: Profile MySQL historical fixture phases
+    name: Attribute the full Store gate to MySQL statement events
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -70,7 +70,15 @@ jobs:
             SHOW GLOBAL STATUS WHERE Variable_name IN ('Connections','Threads_created',
               'Innodb_buffer_pool_reads','Innodb_buffer_pool_read_requests','Innodb_log_waits',
               'Opened_tables','Opened_table_definitions','Table_open_cache_hits',
-              'Table_open_cache_misses','Table_open_cache_overflows');"
+              'Table_open_cache_misses','Table_open_cache_overflows',
+              'Performance_schema_digest_lost');
+            UPDATE performance_schema.setup_consumers SET ENABLED = 'YES'
+            WHERE NAME = 'events_statements_cpu';
+            SELECT NAME, ENABLED FROM performance_schema.setup_consumers
+            WHERE NAME = 'events_statements_cpu';
+            TRUNCATE performance_schema.events_statements_summary_global_by_event_name;
+            TRUNCATE performance_schema.events_statements_summary_by_user_by_event_name;
+            TRUNCATE performance_schema.events_statements_summary_by_digest;"
       - name: Run the full Store gate with live MySQL
         run: |
           set -euo pipefail
@@ -87,7 +95,16 @@ jobs:
             SHOW GLOBAL STATUS WHERE Variable_name IN ('Connections','Threads_created',
               'Innodb_buffer_pool_reads','Innodb_buffer_pool_read_requests','Innodb_log_waits',
               'Opened_tables','Opened_table_definitions','Table_open_cache_hits',
-              'Table_open_cache_misses','Table_open_cache_overflows');
+              'Table_open_cache_misses','Table_open_cache_overflows',
+              'Performance_schema_digest_lost');
+            SELECT EVENT_NAME, COUNT_STAR, ROUND(SUM_TIMER_WAIT / 1e12, 3),
+              ROUND(SUM_CPU_TIME / 1e12, 3), SUM_ROWS_EXAMINED, SUM_LOCK_TIME
+            FROM performance_schema.events_statements_summary_global_by_event_name
+            WHERE COUNT_STAR > 0 ORDER BY SUM_TIMER_WAIT DESC LIMIT 35;
+            SELECT COALESCE(USER, '(internal)'), EVENT_NAME, COUNT_STAR,
+              ROUND(SUM_TIMER_WAIT / 1e12, 3), ROUND(SUM_CPU_TIME / 1e12, 3)
+            FROM performance_schema.events_statements_summary_by_user_by_event_name
+            WHERE COUNT_STAR > 0 ORDER BY SUM_TIMER_WAIT DESC LIMIT 45;
             SELECT CASE
               WHEN DIGEST_TEXT IS NULL THEN '(unclassified)'
               WHEN DIGEST_TEXT LIKE '%touched_oracle%' THEN 'oracle'
@@ -95,4 +112,9 @@ jobs:
               ELSE SUBSTRING_INDEX(DIGEST_TEXT, ' ', 1)
             END AS family, SUM(COUNT_STAR), ROUND(SUM(SUM_TIMER_WAIT) / 1e12, 3)
             FROM performance_schema.events_statements_summary_by_digest
-            GROUP BY family ORDER BY SUM(SUM_TIMER_WAIT) DESC;"
+            GROUP BY family ORDER BY SUM(SUM_TIMER_WAIT) DESC;
+            SELECT LEFT(DIGEST_TEXT, 240), SUM(COUNT_STAR),
+              ROUND(SUM(SUM_TIMER_WAIT) / 1e12, 3), SUM(SUM_ROWS_EXAMINED)
+            FROM performance_schema.events_statements_summary_by_digest
+            WHERE DIGEST IS NOT NULL GROUP BY DIGEST, LEFT(DIGEST_TEXT, 240)
+            ORDER BY SUM(SUM_TIMER_WAIT) DESC LIMIT 25;"
