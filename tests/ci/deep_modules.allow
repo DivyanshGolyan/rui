@@ -198,7 +198,6 @@ scattered-transition ConversationViewport.Sized.link
 scattered-transition Overview.Overview.defaults_save
 scattered-transition Overview.Overview.host_launch
 scattered-transition Overview.Overview.host_observation
-scattered-transition SessionFrontend.SessionFrontend.leaving
 scattered-transition SessionScreen.SessionScreen.view
 scattered-transition SessionSubmission.SessionSubmission.publication
 scattered-transition SessionSubmission.SessionSubmission.state
