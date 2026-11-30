@@ -121,7 +121,7 @@ Each nonzero catalog snapshot must have its exact same-position System Instructi
 #### AGENTS.md
 
 Rui shows the model the AGENTS.md files that govern where it works, best effort, never by rewriting earlier history ([#2668](https://github.com/DivyanshGolyan/rui/issues/2668)).
-A directory's chain is every `AGENTS.md` from the repository root (the nearest ancestor holding a `.git` directory or file) down to that directory, root first; with no repository it is the directory's own file (`agents_md.candidates`, which never opens a file the Session already captured).
+A directory's chain is every `AGENTS.md` from the repository root (the nearest ancestor holding a `.git` directory or file) down to that directory, root first; with no repository it is the directory's own file (`agents_md.unshown`, which asks the Store about exactly the directories it visits and never opens a file the Session already captured).
 A capture belongs to the Session, and two doors bring files.
 Every Message door reads the recipient's Workspace chain in the same Host step that binds skills (`session_skills`), and the Message's transaction appends each new file to the Session's captures (`agents_md_capture`, keyed by Session and sequence and found by the governed directory).
 A Bash call reads the chains of the places its command names (`bash_paths.scan`: words containing `/` or starting with `~` or `.`, the text after a word's last `=`, less variables, globs and URLs, at most 32), a file counting as its directory.

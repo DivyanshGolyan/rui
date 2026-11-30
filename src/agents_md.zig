@@ -40,40 +40,71 @@ pub fn bashLimits(io: std.Io) Limits {
     return .{ .bytes = 256 * 1024, .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(100), .clock = .awake }) };
 }
 
-/// The AGENTS.md files governing `places`, or the Session's Workspace when null, that `session` has not captured. Null
+/// A door reads at most this many directories: 32 places, each a few levels below its repository root.
+const max_directories = 256;
+
+/// The AGENTS.md files governing `places`, or the Session's Workspace when null, that `session` has not captured. The
+/// Store answers for exactly the directories visited, so a captured file is never opened or charged to `limits`. Null
 /// when the Session is gone.
 pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []const u8, places: ?[]const []const u8, limits: Limits) !?[]const store.AgentsMdCandidate {
-    const state = try arena.create(store.Store.AgentsMdState);
-    state.* = .{};
-    database.readAgentsMd(session, state) catch |err| switch (err) {
+    const query = try arena.create(store.Store.AgentsMdQuery);
+    query.* = .{};
+    const paths = places orelse paths: {
+        database.readAgentsMd(session, query) catch |err| switch (err) {
+            error.SessionNotFound => return null,
+            else => return err,
+        };
+        break :paths &.{try arena.dupe(u8, query.workspace.slice())};
+    };
+    const directories = try governingDirectories(arena, io, paths);
+    const digests = try arena.alloc([32]u8, directories.len);
+    for (directories, digests) |directory, *digest| digest.* = store.agentsMdDigest(directory);
+    query.directories = digests;
+    query.captured = try arena.alloc(store.Store.AgentsMdCaptured, directories.len);
+    database.readAgentsMd(session, query) catch |err| switch (err) {
         error.SessionNotFound => return null,
         else => return err,
     };
-    return try candidates(arena, io, places orelse &.{state.workspace.slice()}, &state.shown, limits);
+    var unseen: std.ArrayList([]const u8) = .empty;
+    for (directories, 0..) |directory, index| if (!query.isCaptured(index)) try unseen.append(arena, directory);
+    return try read(arena, io, unseen.items, limits);
 }
 
-/// The AGENTS.md files governing `paths`, as the model reads them, less the directories `shown` says the Session
-/// captured, which are never opened. A path naming a file counts as its directory, and one Rui cannot resolve is skipped.
-/// Each chain runs repository root first, in path order, and a directory several chains share is read once. The Store
-/// decides again inside its writer; this only spares rereads. Allocates from `arena`, which the caller frees whole.
-pub fn candidates(arena: Allocator, io: std.Io, paths: []const []const u8, shown: ?*const store.AgentsMdShown, limits: Limits) ![]const store.AgentsMdCandidate {
+/// The AGENTS.md files governing `paths`, for a Session that has captured none.
+pub fn candidates(arena: Allocator, io: std.Io, paths: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
+    return read(arena, io, try governingDirectories(arena, io, paths), limits);
+}
+
+/// The directories whose AGENTS.md files govern `paths`, each chain repository root first, in path order, each directory
+/// once. A path naming a file counts as its directory, and one Rui cannot resolve is skipped.
+fn governingDirectories(arena: Allocator, io: std.Io, paths: []const []const u8) ![]const []const u8 {
     var visited: std.StringHashMapUnmanaged(void) = .empty;
-    var found: std.ArrayList(store.AgentsMdCandidate) = .empty;
-    var bytes: usize = 0;
+    var directories: std.ArrayList([]const u8) = .empty;
     for (paths) |path| {
-        const directories = chainDirectories(arena, io, path) catch |err| switch (err) {
+        const chain_directories = chainDirectories(arena, io, path) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => continue,
         };
-        for (directories) |directory| {
+        for (chain_directories) |directory| {
+            if (directories.items.len == max_directories) return directories.items;
             if ((try visited.getOrPut(arena, directory)).found_existing) continue;
-            if (shown) |captured| if (captured.has(directory)) continue;
-            if (limits.reached(io, bytes)) return found.items;
-            const file = try governing(arena, io, directory) orelse continue;
-            const text = try render(arena, file);
-            bytes += text.len;
-            try found.append(arena, .{ .directory = file.directory, .text = text });
+            try directories.append(arena, directory);
         }
+    }
+    return directories.items;
+}
+
+/// `directories`' AGENTS.md files as the model reads them, in order, until `limits`. Allocates from `arena`, which the
+/// caller frees whole.
+fn read(arena: Allocator, io: std.Io, directories: []const []const u8, limits: Limits) ![]const store.AgentsMdCandidate {
+    var found: std.ArrayList(store.AgentsMdCandidate) = .empty;
+    var bytes: usize = 0;
+    for (directories) |directory| {
+        if (limits.reached(io, bytes)) break;
+        const file = try governing(arena, io, directory) orelse continue;
+        const text = try render(arena, file);
+        bytes += text.len;
+        try found.append(arena, .{ .directory = file.directory, .text = text });
     }
     return found.items;
 }
@@ -349,7 +380,7 @@ test "agents md render wraps a file in Codex's wording and names a file it did n
     try std.testing.expect(std.mem.indexOf(u8, large, "70000") != null);
 }
 
-test "agents md candidates over touched paths: files count as their directory, shared roots once, shown and missing skipped" {
+test "agents md candidates over touched paths: files count as their directory, shared roots once, missing skipped" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -361,25 +392,23 @@ test "agents md candidates over touched paths: files count as their directory, s
     try writeFixture(tmp.dir, "a/AGENTS.md", "a rules");
     try writeFixture(tmp.dir, "a/x.zig", "");
     try writeFixture(tmp.dir, "b/AGENTS.md", "b rules");
+    try tmp.dir.createDirPath(io, "c");
     const root = try skills.fixturePath(arena, tmp.dir);
     const a = try std.fs.path.join(arena, &.{ root, "a" });
     const b = try std.fs.path.join(arena, &.{ root, "b" });
-    const paths: []const []const u8 = &.{ try std.fs.path.join(arena, &.{ a, "x.zig" }), try std.fs.path.join(arena, &.{ root, "missing" }), b, a };
+    const c = try std.fs.path.join(arena, &.{ root, "c" });
+    const paths: []const []const u8 = &.{ try std.fs.path.join(arena, &.{ a, "x.zig" }), try std.fs.path.join(arena, &.{ root, "missing" }), b, a, c };
 
-    const all = try candidates(arena, io, paths, null, .{});
+    const directories = try governingDirectories(arena, io, paths);
+    try std.testing.expectEqual(@as(usize, 4), directories.len);
+    for (directories, [_][]const u8{ root, a, b, c }) |directory, expected| try std.testing.expectEqualStrings(expected, directory);
+    const all = try candidates(arena, io, paths, .{});
     try std.testing.expectEqual(@as(usize, 3), all.len);
     for (all, [_][]const u8{ root, a, b }) |candidate, directory| try std.testing.expectEqualStrings(directory, candidate.directory);
     try std.testing.expect(std.mem.startsWith(u8, all[0].text, "# AGENTS.md instructions for "));
-
-    var shown: store.AgentsMdShown = .{};
-    try std.testing.expect(shown.visit(&.{ .directory_digest = all[0].digest() }));
-    try std.testing.expect(shown.visit(&.{ .directory_digest = all[2].digest() }));
-    const unseen = try candidates(arena, io, paths, &shown, .{});
-    try std.testing.expectEqual(@as(usize, 1), unseen.len);
-    try std.testing.expectEqualStrings(all[1].text, unseen[0].text);
 }
 
-test "agents md candidates stop between files at the byte limit or the deadline, leaving the rest for the next touch" {
+test "agents md reads stop between files at the byte limit or the deadline, leaving the rest for the next touch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = std.testing.io;
@@ -390,17 +419,16 @@ test "agents md candidates stop between files at the byte limit or the deadline,
     try writeFixture(tmp.dir, "AGENTS.md", "root rules");
     try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules");
     const root = try skills.fixturePath(arena, tmp.dir);
-    const sub: []const []const u8 = &.{try std.fs.path.join(arena, &.{ root, "sub" })};
+    const sub = try std.fs.path.join(arena, &.{ root, "sub" });
+    const directories = try governingDirectories(arena, io, &.{sub});
 
-    const first = try candidates(arena, io, sub, null, .{ .bytes = 1 });
+    const first = try read(arena, io, directories, .{ .bytes = 1 });
     try std.testing.expectEqual(@as(usize, 1), first.len);
     try std.testing.expectEqualStrings(root, first[0].directory);
-    var shown: store.AgentsMdShown = .{};
-    try std.testing.expect(shown.visit(&.{ .directory_digest = first[0].digest() }));
-    const rest = try candidates(arena, io, sub, &shown, .{ .bytes = 1 });
+    const rest = try read(arena, io, directories[1..], .{ .bytes = 1 });
     try std.testing.expectEqual(@as(usize, 1), rest.len);
-    try std.testing.expectEqualStrings(sub[0], rest[0].directory);
+    try std.testing.expectEqualStrings(sub, rest[0].directory);
 
     const passed = std.Io.Clock.Timestamp.now(io, .awake);
-    try std.testing.expectEqual(@as(usize, 0), (try candidates(arena, io, sub, null, .{ .deadline = passed })).len);
+    try std.testing.expectEqual(@as(usize, 0), (try read(arena, io, directories, .{ .deadline = passed })).len);
 }
