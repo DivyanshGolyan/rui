@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const connection_names = @import("connection_names.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -66,7 +67,7 @@ pub const Backend = struct {
     state: *const fn (*anyopaque) SaveState,
     unconfirmed_key: ?*const fn (*anyopaque) ?@import("configure_outcome.zig").Original = null,
     models: *const fn (*anyopaque) ModelChoice.Snapshot,
-    caps: *const fn (*anyopaque) view.Caps,
+    caps: *const fn (*anyopaque) Caps,
     copied: *const fn (*anyopaque) bool,
 };
 
@@ -746,7 +747,7 @@ const Fixture = struct {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return self.copy_notice.showsPanelCopy(0);
     }
-    fn caps(raw: *anyopaque) view.Caps {
+    fn caps(raw: *anyopaque) Caps {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return .{ .unicode = self.unicode, .background = self.background };
     }

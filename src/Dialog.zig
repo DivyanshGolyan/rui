@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const view = @import("overview_view.zig");
@@ -14,9 +15,9 @@ pub const Look = struct {
     selection: vaxis.Style,
     hover: vaxis.Style,
     title: vaxis.Style,
-    caps: view.Caps,
+    caps: Caps,
 
-    pub fn of(caps: view.Caps) Look {
+    pub fn of(caps: Caps) Look {
         const style = widget_style.of;
         return .{
             .ground = style(caps, .{ .background = .raised }),

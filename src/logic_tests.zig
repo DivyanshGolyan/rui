@@ -201,6 +201,7 @@ const cores = .{
     .{ "store_path.zig", @import("store_path.zig") },
     .{ "store_target.zig", @import("store_target.zig") },
     .{ "submission_state.zig", @import("submission_state.zig") },
+    .{ "terminal.zig", @import("terminal.zig") },
     .{ "TerminalText.zig", @import("TerminalText.zig") },
     .{ "testing/say_text.zig", @import("testing/say_text.zig") },
     .{ "theme.zig", @import("theme.zig") },
