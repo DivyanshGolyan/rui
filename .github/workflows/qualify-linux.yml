@@ -10,18 +10,107 @@ on:
       suite:
         description: Existing native gates, resource workloads, or both
         type: choice
-        options: [native, resources, all, footprint]
+        options: [native, resources, all, footprint, darwin-handoff]
         default: native
         required: true
 permissions:
   contents: read
   actions: read
+env:
+  DARWIN_TARGETS: >-
+    ["admission-debug-integration", "chatgpt-login-integration", "chatgpt-plan-integration", "check-full",
+    "cli-image-integration", "codex-credential-integration", "codex-h2-integration", "current-facts-integration",
+    "dispatch-debug-integration", "installer-integration", "measurement-check", "overview-integration",
+    "public-parts-integration", "server-delivery-integration", "settings-integration", "skills-integration",
+    "test-build-translator", "test-full", "test-logic", "transport-h2-integration", "ts-client", "upgrade-integration"]
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'darwin-handoff' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  darwin_archive:
+    if: ${{ inputs.suite == 'darwin-handoff' && !github.event.repository.private && startsWith(github.ref, 'refs/heads/codex/ci-trial-darwin-release-artifact') }}
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      sha: ${{ github.sha }}
+      version: 0.999.0
+      platform: darwin-arm64
+      target: aarch64-macos
+      runner: macos-15
+  darwin_fixtures:
+    name: Darwin fixtures and release-independent units
+    if: ${{ inputs.suite == 'darwin-handoff' && !github.event.repository.private && startsWith(github.ref, 'refs/heads/codex/ci-trial-darwin-release-artifact') }}
+    runs-on: macos-15
+    timeout-minutes: 90
+    outputs:
+      artifact: ${{ steps.publish.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          targets: ${{ env.DARWIN_TARGETS }}
+          check-part: compiled
+      - name: Build exactly the native fixtures
+        run: |
+          set -euo pipefail
+          sysctl hw.ncpu hw.memsize
+          time -p python3 -B tests/ci/build_artifact.py build "$DARWIN_TARGETS" --part all --external-release
+          test ! -e "$RUNNER_TEMP/rui-compiled-build/bin/rui-release-under-test"
+          test ! -e "$RUNNER_TEMP/rui-compiled-build/bin/rui-release-safe-check"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: publish
+        with:
+          name: compiled-macos-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rui-compiled
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+      - name: Run release-independent macOS units
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          time -p python3 -B tests/ci/run_selected.py '["check-full"]' --check-part units \
+            --ci-artifacts "$RUNNER_TEMP/rui-compiled-build/bin" --quarantine promotion
+  darwin_suites:
+    name: Darwin process and caller gates on the exact archive
+    needs: [darwin_archive, darwin_fixtures]
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          targets: ${{ env.DARWIN_TARGETS }}
+          compiled: 'true'
+      - name: Verify the native fixtures and release archive
+        env:
+          ARTIFACT: ${{ needs.darwin_fixtures.outputs.artifact }}
+          ARCHIVE: ${{ needs.darwin_archive.outputs.artifact }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test -n "$ARCHIVE"
+          python3 -B tests/ci/build_artifact.py restore "$DARWIN_TARGETS" --artifact-id "$ARTIFACT" \
+            --release-artifact "$ARCHIVE" --release-version 0.999.0
+          zig build --fetch=all
+      - name: Run all remaining native acceptance against the packaged executable
+        env:
+          RUI_UPGRADE_OWNS_STARTUP: 'true'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          time -p python3 -B tests/ci/run_selected.py "$DARWIN_TARGETS" --check-part both \
+            --ci-artifacts .zig-cache/o/ci-compiled --quarantine promotion \
+            --parallel-clock-witnesses --execution-processes-only
