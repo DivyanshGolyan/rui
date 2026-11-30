@@ -1550,19 +1550,20 @@ comptime {
 
 const mysql_migration_metadata = "UPDATE store_meta SET meta_value='" ++ format_text ++ "' WHERE meta_key='format';\n";
 
+const MysqlMigrations = struct {
+    script: [:0]const u8,
+    starts: [schema_version - migration_baseline + 1]usize,
+};
+
 pub fn mysqlMigration(comptime from: u32) [:0]const u8 {
     return comptime blk: {
         if (from < migration_baseline or from - migration_baseline >= migrations.len)
             @compileError(std.fmt.comptimePrint("migrations: no step moves a Store from {d}", .{from}));
         const index = from - migration_baseline;
         if (rsql.generatedSchema()) |generated| {
-            const text = generated.mysql_migrations[index];
-            const suffix = if (index + 1 == generated.mysql_migrations.len - 1)
-                mysql_migration_metadata
-            else
-                generated.mysql_migrations[index + 1];
-            if (suffix.len > text.len) @compileError("generated MySQL migration suffix is too long");
-            const terminated = text[0 .. text.len - suffix.len] ++ "\x00";
+            const starts = generated.mysql_migration_starts;
+            const end = if (index + 1 == starts.len - 1) starts[index + 1] - mysql_migration_metadata.len else starts[index + 1];
+            const terminated = generated.mysql_migration[starts[index]..end] ++ "\x00";
             break :blk terminated[0 .. terminated.len - 1 :0];
         }
         var text: []const u8 = "";
@@ -1573,25 +1574,31 @@ pub fn mysqlMigration(comptime from: u32) [:0]const u8 {
 }
 
 pub fn mysqlMigrationFrom(from: u64) ?[:0]const u8 {
-    const texts = comptime mysqlMigrationTexts();
     if (from < migration_baseline or from > schema_version) return null;
-    return texts[@intCast(from - migration_baseline)];
+    const migration = comptime mysqlMigrations();
+    const start = migration.starts[@intCast(from - migration_baseline)];
+    std.debug.assert(start <= migration.script.len);
+    // Zig's x86 backend mischecks the terminator when reslicing a sentinel
+    // slice with a runtime start. The checked pointer range includes it.
+    return migration.script.ptr[start..migration.script.len :0];
 }
 
-fn mysqlMigrationTexts() [schema_version - migration_baseline + 1][:0]const u8 {
+fn mysqlMigrations() MysqlMigrations {
     return comptime blk: {
-        if (rsql.generatedSchema()) |generated| break :blk generated.mysql_migrations;
-        var result: [schema_version - migration_baseline + 1][:0]const u8 = undefined;
-        result[result.len - 1] = "";
-        var index = result.len - 1;
-        while (index > 0) {
-            index -= 1;
-            const text = mysqlMigration(migration_baseline + index) ++
-                (if (index + 1 == result.len - 1) mysql_migration_metadata else result[index + 1]);
-            const terminated = text ++ "\x00";
-            result[index] = terminated[0..text.len :0];
+        if (rsql.generatedSchema()) |generated| break :blk .{
+            .script = generated.mysql_migration,
+            .starts = generated.mysql_migration_starts,
+        };
+        var starts: [schema_version - migration_baseline + 1]usize = undefined;
+        var script: []const u8 = "";
+        for (migrations, starts[0..migrations.len]) |step, *start| {
+            start.* = script.len;
+            script = script ++ mysqlMigration(step.from);
         }
-        break :blk result;
+        if (migrations.len != 0) script = script ++ mysql_migration_metadata;
+        starts[migrations.len] = script.len;
+        const terminated = script ++ "\x00";
+        break :blk .{ .script = terminated[0..script.len :0], .starts = starts };
     };
 }
 
@@ -2706,7 +2713,7 @@ const mysql_test_label: Table = .{
     .columns = &.{
         .{ .name = "label", .type = .{ .text = .{ .min = 1, .max = 8 } } },
         .{ .name = "note", .type = .{ .text = .{ .max = 100 } }, .nullable = true },
-        .{ .name = "body", .type = .{ .bytes = null }, .check = rules.compare(.lt, rules.call(.length, &.{rules.field("body")}), rules.literal(10)) },
+        .{ .name = "body", .type = .{ .bytes = null }, .check = rules.of("length(body)<10", .{}) },
         .{ .name = "first_turn", .type = .int },
     },
     .primary_key = &.{"label"},
@@ -3715,10 +3722,11 @@ comptime {
                 rsql.collectSchema(prefix ++ "_ddl", ddlIn(dialect, form));
             }
         }
-        const texts = mysqlMigrationTexts();
-        for (texts, 0..) |text, index| {
-            rsql.collectSchema(std.fmt.comptimePrint("mysql_migrations_{d}", .{index}), text);
-        }
+        const migration = mysqlMigrations();
+        var starts: [migration.starts.len][]const u8 = undefined;
+        for (migration.starts, &starts) |offset, *start| start.* = std.fmt.comptimePrint("{d}", .{offset});
+        rsql.collectSchema("mysql_migration", migration.script);
+        rsql.collectSchema("mysql_migration_starts", joined(&starts, ","));
         rsql.collectSchema("digest", std.fmt.comptimePrint("{d}", .{digest()}));
     }
 }
