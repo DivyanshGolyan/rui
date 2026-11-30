@@ -108,7 +108,7 @@ pub fn open(conn: *wire.Connection, io: std.Io, options: Options, selector: []co
         try rows.decodeRow(Catalog, &catalog_columns, conn, &entry);
         digest +%= schema.catalogLineDigest(entry.line.slice());
     }
-    if (digest != comptime schema.catalogDigest()) return error.StoreCatalogMismatch;
+    if (!schema.catalogAdmits(digest)) return error.StoreCatalogMismatch;
 
     const batch = conn.batch();
     try batch.writeAll("START TRANSACTION;");

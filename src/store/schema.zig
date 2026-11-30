@@ -1984,16 +1984,24 @@ pub fn catalogLineDigest(line: []const u8) u64 {
     return std.hash.Fnv1a_64.hash(line);
 }
 
-pub fn catalogDigest() u64 {
+pub fn catalogDigest(comptime form: Form) u64 {
     return comptime blk: {
         @setEvalBranchQuota(objects_quota);
         var sum: u64 = 0;
-        for (catalogLines(&tables, &indexes)) |line| sum +%= catalogLineDigest(line);
+        for (catalogLines(&tables, &indexes, form)) |line| sum +%= catalogLineDigest(line);
         break :blk sum;
     };
 }
 
-fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Index) []const []const u8 {
+pub fn catalogAdmits(observed: u64) bool {
+    return observed == catalogDigest(.strict) or observed == catalogDigest(.plain);
+}
+
+comptime {
+    if (catalogDigest(.strict) == catalogDigest(.plain)) @compileError("strict and plain MySQL catalogs must differ");
+}
+
+fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Index, comptime form: Form) []const []const u8 {
     comptime {
         @setEvalBranchQuota(50_000 * (every.len + all_indexes.len));
         const all = onEngine(every, .mysql);
@@ -2007,7 +2015,7 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
                 lines = lines ++ .{"c " ++ table.name ++ " " ++ column.name ++ " " ++ catalogType(found.name) ++ (if (column.nullable) " YES " else " NO ") ++ catalogCollation(found.name)};
                 if (columnCheck(column) != null) checks += 1;
             }
-            if (checks != 0) lines = lines ++ .{std.fmt.comptimePrint("k {s} {d}", .{ table.name, checks })};
+            if (checks != 0 and form == .strict) lines = lines ++ .{std.fmt.comptimePrint("k {s} {d}", .{ table.name, checks })};
             var parts: []const []const []const u8 = &.{table.primary_key};
             for (table.uniques) |unique| parts = parts ++ .{unique};
             var flags: []const bool = &.{true};
@@ -2037,7 +2045,7 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
             };
             var added: usize = 0;
             for (table.foreign_keys) |key| {
-                lines = lines ++ .{"f " ++ table.name ++ " " ++ list(key.columns) ++ " " ++ key.references ++ " " ++ list(key.referenced)};
+                if (form == .strict) lines = lines ++ .{"f " ++ table.name ++ " " ++ list(key.columns) ++ " " ++ key.references ++ " " ++ list(key.referenced)};
                 const led = for (parts) |index_parts| {
                     if (index_parts.len >= key.columns.len and eqlList(index_parts[0..key.columns.len], key.columns)) break true;
                 } else false;
@@ -2060,10 +2068,10 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
     }
 }
 
-pub fn catalogLinesForTesting() []const []const u8 {
+pub fn catalogLinesForTesting(comptime form: Form) []const []const u8 {
     return comptime blk: {
         @setEvalBranchQuota(objects_quota);
-        break :blk catalogLines(&tables, &indexes);
+        break :blk catalogLines(&tables, &indexes, form);
     };
 }
 
@@ -2677,7 +2685,7 @@ test "a catalog line names each table, column, index, foreign key and CHECK coun
         .{ .name = "one", .table = "turn", .columns = &.{"code"}, .unique = true, .where = "live=1" },
         .{ .name = "by_live", .table = "turn", .columns = &.{"live"} },
         .{ .name = "by_note", .table = "content", .columns = &.{"label"}, .unique = true },
-    });
+    }, .strict);
     const expected = [_][]const u8{
         "t turn InnoDB utf8mb4_0900_bin",
         "c turn turn_id bigint NO -",
@@ -2705,6 +2713,33 @@ test "a catalog line names each table, column, index, foreign key and CHECK coun
     try std.testing.expectEqual(expected.len, lines.len);
     for (expected, lines) |want, line| try std.testing.expectEqualStrings(want, line);
     try std.testing.expect(catalogLineDigest("t turn") != catalogLineDigest("t content"));
+}
+
+test "the plain MySQL catalog is the strict one without its foreign key and CHECK lines" {
+    const strict = comptime catalogLinesForTesting(.strict);
+    const plain = comptime catalogLinesForTesting(.plain);
+    const strict_without_keys = comptime blk: {
+        var kept: []const []const u8 = &.{};
+        for (strict) |line| {
+            if (std.mem.startsWith(u8, line, "f ") or std.mem.startsWith(u8, line, "k ")) continue;
+            kept = kept ++ .{line};
+        }
+        break :blk kept;
+    };
+    var strict_foreign_keys: usize = 0;
+    var strict_checks: usize = 0;
+    for (strict) |line| {
+        if (std.mem.startsWith(u8, line, "f ")) strict_foreign_keys += 1;
+        if (std.mem.startsWith(u8, line, "k ")) strict_checks += 1;
+    }
+    try std.testing.expect(strict_foreign_keys > 0);
+    try std.testing.expect(strict_checks > 0);
+    for (plain) |line| {
+        try std.testing.expect(!std.mem.startsWith(u8, line, "f "));
+        try std.testing.expect(!std.mem.startsWith(u8, line, "k "));
+    }
+    try std.testing.expectEqual(strict_without_keys.len, plain.len);
+    for (strict_without_keys, plain) |want, line| try std.testing.expectEqualStrings(want, line);
 }
 
 test "a MySQL key wider than InnoDB keeps is refused" {
