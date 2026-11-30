@@ -2143,6 +2143,7 @@ comptime {
 /// each part named as the MySQL catalog names it.
 fn catalogKeyParts(comptime all_indexes: []const Index, comptime table: Table) []const []const []const u8 {
     comptime {
+        @setEvalBranchQuota(50_000 * (all_indexes.len + 1));
         var parts: []const []const []const u8 = &.{table.primary_key};
         for (table.uniques) |unique| parts = parts ++ .{unique};
         for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name)) {
@@ -2166,6 +2167,7 @@ fn catalogKeyParts(comptime all_indexes: []const Index, comptime table: Table) [
 /// earlier key or explicit key leads with is led, and a key that is a prefix of a longer implicit key is covered.
 fn implicitForeignKeyIndexes(comptime all_indexes: []const Index, comptime table: Table) []const []const []const u8 {
     comptime {
+        @setEvalBranchQuota(50_000 * (all_indexes.len + 1));
         var parts = catalogKeyParts(all_indexes, table);
         var implicit: []const []const []const u8 = &.{};
         for (table.foreign_keys) |key| {
