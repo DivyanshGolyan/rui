@@ -3342,9 +3342,6 @@
             "Up",
             "Up",
             "Up",
-            "Up",
-            "Up",
-            "Up",
             "Up"
           ]
         },
@@ -3352,11 +3349,13 @@
           "wait": "\u2713 List project files"
         },
         {
-          "gone": "\u00d7 Fail with exit 127"
+          "keys": [
+            "C-o"
+          ]
         },
         {
           "keys": [
-            "C-o"
+            "PgDn"
           ]
         },
         {
