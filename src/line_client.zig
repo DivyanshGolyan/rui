@@ -65,11 +65,12 @@ pub const Opened = union(enum) {
     refused: protocol_reply.ReadFailure,
 };
 
-pub fn open(socket: []const u8, instance: ?*const protocol.InstanceId, use: line_wire.Use) !Opened {
-    const fd = try client.connectLine(socket);
+/// Opens a line; `requests`' cancellation and `until` bound the connect, the upgrade and its answer.
+pub fn open(requests: client.Requests, until: ?i128, socket: []const u8, instance: ?*const protocol.InstanceId, use: line_wire.Use) !Opened {
+    const fd = try client.connectLine(requests, socket, until);
     errdefer client.closeLine(fd);
-    try client.sendLineUpgrade(fd, instance, use);
-    return switch (try client.readLineUpgrade(fd)) {
+    try client.sendLineUpgrade(requests, fd, instance, use, until);
+    return switch (try client.readLineUpgrade(requests, fd, until)) {
         .switched => .{ .line = .{ .socket = fd } },
         .refused => |failure| blk: {
             client.closeLine(fd);
@@ -143,7 +144,7 @@ fn answer(io: std.Io, listener: *std.Io.net.Server, request: []u8, reply: []cons
 }
 
 fn runOpen(path: []const u8, instance: ?*const protocol.InstanceId, use: line_wire.Use, outcome: *anyerror!Opened) void {
-    outcome.* = open(path, instance, use);
+    outcome.* = open(.{ .io = std.Io.Threaded.global_single_threaded.io() }, null, path, instance, use);
 }
 
 const Exchange = struct {
@@ -167,6 +168,27 @@ fn exchange(instance: ?*const protocol.InstanceId, use: line_wire.Use, reply: []
     };
     thread.join();
     return .{ .head = head, .outcome = outcome };
+}
+
+test "a Host that accepts but never answers the upgrade cannot hold the opener past its deadline or cancellation" {
+    const io = std.testing.io;
+    var fixture = try socket_fixture.Directory.init();
+    defer fixture.cleanup();
+    var address_buffer: [socket_fixture.max_path_bytes]u8 = undefined;
+    const address = try fixture.address("line.sock", &address_buffer);
+    // Listening without accepting: the connect lands in the backlog and no answer ever comes.
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    const requests: client.Requests = .{ .io = io };
+    const now = std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds;
+    if (open(requests, now + 50 * std.time.ns_per_ms, address.path, null, .background)) |opened| {
+        var line = opened.line;
+        line.close();
+        return error.TestUnexpectedResult;
+    } else |_| {}
+    var stopped: client.Cancellation = .{};
+    stopped.requestStop();
+    try std.testing.expectError(error.Cancelled, open(.{ .io = io, .cancellation = &stopped }, null, address.path, null, .background));
 }
 
 fn expectUpgradeHead(head: []const u8, instance: ?*const protocol.InstanceId, use: line_wire.Use) !void {

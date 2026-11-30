@@ -1,7 +1,8 @@
-//! `rui wait`: the shell that waits for a command to settle. It observes the command once,
-//! then follows its Session through `host_link`, re-reading only when the Host's live line
-//! says the Session changed (or on host_link's polling schedule when no line is available).
-//! Decides nothing itself: every retry, timeout and fallback is host_link's.
+//! `rui wait`: the shell that waits for a command to settle. Once a read names the command's
+//! Session, it follows that Session through `host_link`, re-reading only when the Host's live
+//! line says the Session changed, or on host_link's polling schedule when the line is refused.
+//! While host_link cannot read (before the Session is known, or while it recovers a line), the
+//! wait reads the command directly on its old 250 ms to 2 s schedule.
 const std = @import("std");
 const client = @import("client.zig");
 const host_link = @import("host_link.zig");
@@ -32,23 +33,19 @@ pub fn wait(io: std.Io, paths: *const platform.Paths, key: []const u8, timeout_s
         .until = nowNs(io) + @as(i128, timeout_seconds) * std.time.ns_per_s,
     };
     defer if (waiter.line) |*line| line.close();
-    // Reads name the Session and settle a command that is absent or already done. An
-    // unavailable Host names no Session yet, so those reads back off as a plain poll.
-    var delay = policy.first_poll_ms;
-    const session = while (true) {
-        switch (try waiter.observe(null)) {
-            .settled => |result| return result,
-            .pending, .unavailable => {},
-        }
-        if (waiter.session) |session| break session;
-        if (waiter.over()) return waiter.later();
-        waiter.pause(@min(waiter.until, nowNs(io) + @as(i128, delay) * std.time.ns_per_ms));
-        delay = policy.nextPoll(delay);
-    };
-    try waiter.step(.{ .interest = .command(session) });
     while (true) {
         if (waiter.result) |result| return result;
         if (waiter.over()) return waiter.later();
+        if (!waiter.following and waiter.session != null) {
+            waiter.following = true;
+            try waiter.step(.{ .interest = .command(waiter.session.?) });
+            continue;
+        }
+        waiter.scheduleDirect();
+        if (waiter.direct_due != null and nowNs(io) >= waiter.direct_due.?) {
+            try waiter.readDirect();
+            continue;
+        }
         try waiter.waitForEvent();
     }
 }
@@ -56,7 +53,7 @@ pub fn wait(io: std.Io, paths: *const platform.Paths, key: []const u8, timeout_s
 const Observed = union(enum) {
     settled: WaitResult,
     pending,
-    // Host unreachable or unavailable: host_link decides what follows.
+    // An unavailable Host, or one that moved to a new instance: read again later.
     unavailable,
 };
 
@@ -73,7 +70,11 @@ const Waiter = struct {
     latest: ?protocol_reply.CommandObservation = null,
     since: ?protocol_reply.SessionToken = null,
     session: ?line_wire.Id = null,
+    following: bool = false,
     result: ?WaitResult = null,
+    // Plain reads, paced 250 ms doubling to 2 s, while host_link cannot read for this wait.
+    direct_due: ?i128 = 0,
+    direct_delay: u32 = policy.first_poll_ms,
 
     fn later(self: *const Waiter) WaitResult {
         return .{ .observed = .{ .disposition = .later, .observation = self.latest } };
@@ -81,17 +82,6 @@ const Waiter = struct {
 
     fn over(self: *const Waiter) bool {
         return self.requests.cancellation.?.stopped.load(.acquire) or nowNs(self.io) >= self.until;
-    }
-
-    /// Sleeps until `at`, waking every 100 ms to see a cancellation.
-    fn pause(self: *const Waiter, at: i128) void {
-        while (!self.over()) {
-            const left = at - nowNs(self.io);
-            if (left <= 0) return;
-            const milliseconds: c_int = @intCast(@min(100, @divTrunc(left + std.time.ns_per_ms - 1, std.time.ns_per_ms)));
-            var none: [0]std.c.pollfd = .{};
-            _ = std.c.poll(&none, 0, milliseconds);
-        }
     }
 
     fn observe(self: *Waiter, instance: ?*const protocol.InstanceId) !Observed {
@@ -149,7 +139,7 @@ const Waiter = struct {
                 self.line = null;
                 self.line_ticket = dial.ticket;
                 const instance: ?*const protocol.InstanceId = if (dial.instance) |*id| id else null;
-                const opened = line_client.open(self.paths.socket.slice(), instance, .background) catch {
+                const opened = line_client.open(self.requests, self.until, self.paths.socket.slice(), instance, .background) catch {
                     return .{ .dialed = .{ .ticket = dial.ticket, .outcome = .unreachable_host } };
                 };
                 return .{ .dialed = .{ .ticket = dial.ticket, .outcome = switch (opened) {
@@ -183,19 +173,7 @@ const Waiter = struct {
                     .unavailable => .{ .read_failed = read.ticket },
                 };
             },
-            .read_host => |ticket| {
-                const read = hostRead(self.io, self.paths, ticket);
-                // `rui wait` never starts a Host, so a stopped one ends the wait the way a
-                // plain read of it does: that read's transport failure goes to the caller.
-                if (read.seen == .stopped) switch (try self.observe(null)) {
-                    .settled => |result| {
-                        self.result = result;
-                        return null;
-                    },
-                    .pending, .unavailable => {},
-                };
-                return .{ .host_read = read };
-            },
+            .read_host => |ticket| return .{ .host_read = hostRead(self.io, self.paths, ticket, self.until) },
             // `rui wait` never starts a Host (start_available is false), so this cannot arrive.
             .start_host => return null,
         }
@@ -207,11 +185,34 @@ const Waiter = struct {
         return .{ .closed = self.line_ticket orelse return null };
     }
 
+    /// host_link recovers a line for clients that stay; `rui wait` only reads. Until the Session is
+    /// known, and whenever the link cannot read (held, recovering a Store, or looking for a lost
+    /// Host), the wait reads the command directly, as its plain poll did: a settled, failed or
+    /// unreachable read ends it, and an unavailable Host is read again later.
+    fn scheduleDirect(self: *Waiter) void {
+        if (self.following and host_link.reads(&self.link)) {
+            self.direct_due = null;
+            self.direct_delay = policy.first_poll_ms;
+        } else if (self.direct_due == null) {
+            self.direct_due = nowNs(self.io) + @as(i128, self.direct_delay) * std.time.ns_per_ms;
+        }
+    }
+
+    fn readDirect(self: *Waiter) !void {
+        switch (try self.observe(null)) {
+            .settled => |result| self.result = result,
+            .pending, .unavailable => {},
+        }
+        self.direct_due = nowNs(self.io) + @as(i128, self.direct_delay) * std.time.ns_per_ms;
+        self.direct_delay = policy.nextPoll(self.direct_delay);
+    }
+
     /// Sleeps until the line has bytes, host_link's deadline, or 100 ms (to see a cancellation).
     fn waitForEvent(self: *Waiter) !void {
         const now = nowNs(self.io);
         var until = self.until;
         if (host_link.deadline(&self.link)) |ms| until = @min(until, @as(i128, ms) * std.time.ns_per_ms);
+        if (self.direct_due) |due| until = @min(until, due);
         const left_ms = @max(0, @divTrunc(until - now + std.time.ns_per_ms - 1, std.time.ns_per_ms));
         const timeout: c_int = @intCast(@min(100, left_ms));
         var fds: [1]std.c.pollfd = .{.{ .fd = -1, .events = std.c.POLL.IN, .revents = 0 }};
@@ -253,8 +254,8 @@ fn refusalOf(failure: protocol_reply.ReadFailure) host_link.Refusal {
     return .other;
 }
 
-fn hostRead(io: std.Io, paths: *const platform.Paths, ticket: host_link.Ticket) host_link.HostRead {
-    const status = client.hostStatusAt(io, paths, null);
+fn hostRead(io: std.Io, paths: *const platform.Paths, ticket: host_link.Ticket, until: i128) host_link.HostRead {
+    const status = client.hostStatusAt(io, paths, until);
     return .{
         .ticket = ticket,
         .seen = client.restartSeen(io, paths, status),

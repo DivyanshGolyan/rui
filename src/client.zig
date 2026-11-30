@@ -3592,12 +3592,13 @@ fn lineRequests() Requests {
     return .{ .io = std.Io.Threaded.global_single_threaded.io() };
 }
 
-pub fn connectLine(socket: []const u8) !std.posix.fd_t {
+/// Opening a line is bounded like any request: by `requests`' cancellation and by `until`.
+pub fn connectLine(requests: Requests, socket: []const u8, until: ?i128) !std.posix.fd_t {
     const address = try std.Io.net.UnixAddress.init(socket);
-    return connectRequest(lineRequests(), address, null);
+    return connectRequest(requests, address, until);
 }
 
-pub fn sendLineUpgrade(fd: std.posix.fd_t, instance: ?*const protocol.InstanceId, use: line_wire.Use) !void {
+pub fn sendLineUpgrade(requests: Requests, fd: std.posix.fd_t, instance: ?*const protocol.InstanceId, use: line_wire.Use, until: ?i128) !void {
     var header_buffer: [512]u8 = undefined;
     var used = (try std.fmt.bufPrint(&header_buffer, "GET /v1/line HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{})).len;
     if (instance) |id| {
@@ -3605,13 +3606,12 @@ pub fn sendLineUpgrade(fd: std.posix.fd_t, instance: ?*const protocol.InstanceId
     }
     used += (try std.fmt.bufPrint(header_buffer[used..], "{s}: {s}\r\n", .{ line_wire.use_header, @tagName(use) })).len;
     used += (try std.fmt.bufPrint(header_buffer[used..], "\r\n", .{})).len;
-    try writeAll(fd, header_buffer[0..used]);
+    try writeAllRequest(requests, fd, header_buffer[0..used], until);
 }
 
 /// A 101 head carries no envelope; any other answer must be a refusal in the strict envelope.
-pub fn readLineUpgrade(fd: std.posix.fd_t) !LineUpgrade {
-    const requests = lineRequests();
-    const fields = try readResponseEnvelopeUntil(requests, fd, .{}, null, parseResponseFields);
+pub fn readLineUpgrade(requests: Requests, fd: std.posix.fd_t, until: ?i128) !LineUpgrade {
+    const fields = try readResponseEnvelopeUntil(requests, fd, .{}, until, parseResponseFields);
     if (fields.status == 101) {
         const upgrade = fields.upgrade orelse return error.InvalidResponse;
         if (!upgrade.eql(line_wire.upgrade_token)) return error.InvalidResponse;
@@ -3622,7 +3622,7 @@ pub fn readLineUpgrade(fd: std.posix.fd_t) !LineUpgrade {
     if (!envelope.wire_matches) return error.WrongWireVersion;
     if (envelope.head.kind != .command_json) return error.InvalidResponse;
     var reply_buffer: ReplyBuffer = .{};
-    const reply = try readCommandBodyUntil(requests, fd, envelope.head, &reply_buffer, .{}, null);
+    const reply = try readCommandBodyUntil(requests, fd, envelope.head, &reply_buffer, .{}, until);
     return .{ .refused = try protocol_reply.decodeReadFailure(reply, false) };
 }
 
