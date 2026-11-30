@@ -1289,7 +1289,7 @@ noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listin
             work.generation = run.shared.model_lists.startRefresh(found.name) orelse continue;
         }
         if (active.listing_endpoints.get(kind) == null) {
-            listingFailed(run, kind, work.generation, error.ListingUnavailable);
+            if (kind != .catalog) listingFailed(run, kind, work.generation, error.ListingUnavailable);
             work.generation = null;
             continue;
         }
