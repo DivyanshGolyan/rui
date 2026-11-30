@@ -573,7 +573,7 @@ fn latestColumnsSql(comptime turn: []const u8, comptime operation: []const u8, c
         o ++ "attempt_at," ++ o ++ "retry_scheduled_at," ++ o ++ "resolved_at," ++
         "(" ++ command_domain.unresolvedModelOperationSql(operation) ++ " AND " ++ command_domain.currentModelOperationSql(operation, turn) ++ ") AS interruptible," ++
         "CASE WHEN EXISTS(SELECT 1 FROM session_stop WHERE selected_turn_id=" ++ t ++ "turn_id) THEN (" ++
-        command_domain.pendingMessageAfterStopSql(session) ++ " OR " ++
+        rules.render(command_domain.pendingMessageAfterStop(rules.of(session, .{}))) ++ " OR " ++
         "(" ++ obligation.firstChildSql(session, "") ++ " IS NOT NULL)) ELSE 0 END AS stop_remaining," ++
         "(SELECT @payload(content) FROM content WHERE content_id=" ++ o ++ "resolution_content_id AND byte_length<=" ++ std.fmt.comptimePrint("{d}", .{Quota.max_bytes}) ++
         " AND " ++ t ++ "outcome_code NOT IN ('completed','cancelled')) AS diagnostic," ++
@@ -738,7 +738,7 @@ const work_stop = rsql.Read(.{
 
 const work_session_ref = "work_session.session_ref";
 const work_live_operation = "(CASE WHEN work_turn.outcome_code IS NULL THEN work_turn.operation_id END)";
-const work_cutoff = "coalesce((" ++ command_domain.sessionStopCutoffSql(work_session_ref) ++ "),0)";
+const work_cutoff = "coalesce(" ++ rules.render(command_domain.newestStopCutoff(rules.of(work_session_ref, .{}))) ++ ",0)";
 
 pub const work_columns = latestColumnsSql("work_turn", "work_operation", work_session_ref) ++ "," ++
     "(" ++ firstApprovalSql(work_session_ref) ++ ") AS first_action," ++
@@ -752,7 +752,7 @@ pub const work_columns = latestColumnsSql("work_turn", "work_operation", work_se
     "WHERE a.parent_operation_id=" ++ work_live_operation ++ " AND " ++ decided_action ++ ") AS actions_latest_decision_at," ++
     "work_running.action_id AS running_action,work_running.attempt_at AS running_at," ++
     reads_domain.call_line_columns("work_running_call", "work_running_name", "work_running_subject", "running_") ++ ",work_running.call_ordinal AS running_call," ++
-    "(" ++ command_domain.sessionStopCutoffSql(work_session_ref) ++ ") AS stop_cutoff," ++
+    rules.render(command_domain.newestStopCutoff(rules.of(work_session_ref, .{}))) ++ " AS stop_cutoff," ++
     "work_queued.admission_id AS queued_admission,work_queued.admitted_at AS queued_at,work_queued.admission_position AS queued_position," ++
     "work_excluded.admission_id AS excluded_admission," ++
     "work_stop.command_key IS NOT NULL AS stop_found,work_stop.position AS stop_position,work_stop.stopped_at AS stop_at," ++
