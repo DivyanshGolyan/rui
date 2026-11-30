@@ -21,6 +21,12 @@ pub fn rightText(self: *const Self) []const u8 {
     return self.notice orelse self.right;
 }
 
+/// The column the right text starts on in a footer `width` wide, after fitting it beside the inset; controls laid over the right text start here.
+pub fn rightColumn(self: *const Self, ctx: vxfw.DrawContext, width: u16) u16 {
+    const start = @min(self.left_inset, width);
+    return width - cell_line.fit(ctx, self.rightText(), width - start).width;
+}
+
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *const Self = @ptrCast(@alignCast(raw));
     const max = ctx.max.size();
@@ -30,7 +36,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (size.width == 0 or size.height == 0) return surface;
     const start = @min(self.left_inset, size.width);
     const right = cell_line.fit(ctx, self.rightText(), size.width - start);
-    const right_col = size.width - right.width;
+    const right_col = self.rightColumn(ctx, size.width);
     _ = cell_line.paint(ctx, surface, self.left, start, 0, self.style, right_col);
     _ = cell_line.paint(ctx, surface, right.text, right_col, 0, self.right_style orelse self.style, size.width);
     return surface;

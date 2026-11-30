@@ -269,15 +269,15 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         if (text.tone == .attention) tone.fg = self.status.attention.fg;
         footer.right_style = tone;
     }
+    // The lead's two rule cells are the footer's fill, so they take the rule's colour, not the text's.
+    footer.left_inset = lead_cells;
     const size = ctx.max.size();
-    const right_width: u16 = @intCast(@min(ctx.stringWidth(footer.rightText()), size.width));
-    const right_col = size.width - right_width;
+    const right_col = footer.rightColumn(ctx, size.width);
+    const right_width = size.width - right_col;
     const gap: u16 = @intFromBool(right_width != 0);
     const room = right_col -| gap -| @as(u16, @intCast(ctx.stringWidth(prefix)));
     const buffer = try ctx.arena.create([chrome.facts_bytes]u8);
     const spans = self.facts.identity.spans(buffer, room, self.facts.method);
-    // The lead's two rule cells are the footer's fill, so they take the rule's colour, not the text's.
-    footer.left_inset = lead_cells;
     footer.left = try std.fmt.allocPrint(ctx.arena, "{s}{s} ", .{ prefix["──".len..], spans.text });
     var surface = try footer.widget().draw(ctx);
     surface.widget = .{ .userdata = self, .drawFn = drawFooter, .eventHandler = footerEvent };
@@ -1088,6 +1088,25 @@ test "SessionChrome standalone choice footer offers bounded existing pick and cl
     try clickAt(footer, arena.allocator(), &ctx, 0, 25);
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.pick));
     try std.testing.expectEqual(@as(usize, 0), recorder.clicked.get(.status_page));
+}
+
+test "SessionChrome choice footer controls sit on the text the footer paints at every width" {
+    // A control repaints its label over the footer, so each one must cover exactly the cells the footer already painted there, including when the footer clips its right text.
+    for ([_]chrome.ChoiceState{ .pick, .retry, .edit }) |choice| for (0..47) |width| {
+        var recorder: Recorder = .{};
+        var self: Self = .init(recorder.actions());
+        self.keys = chrome.footerKeys(choice);
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const footer = try drawFooter(&self, .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = 1 }, .cell_size = .{} });
+        for (footer.children) |child| {
+            for (0..child.surface.size.width) |col| {
+                const at = child.origin.col + @as(i17, @intCast(col));
+                try std.testing.expect(at >= 0 and at < footer.size.width);
+                try std.testing.expectEqualStrings(footer.readCell(@intCast(at), 0).char.grapheme, child.surface.readCell(@intCast(col), 0).char.grapheme);
+            }
+        }
+    };
 }
 
 test "SessionChrome empty chat footer preserves model effort folder at both widths" {
