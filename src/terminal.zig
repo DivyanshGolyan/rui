@@ -19,16 +19,17 @@ pub const Environment = struct {
     /// Set by terminals in `known`; a set, non-empty variable names the terminal.
     recognised: [known.len]?[]const u8 = @splat(null),
 
-    pub fn read(map: *const std.process.Environ.Map) Environment {
+    /// `variables` is the process environment, or anything else with `get(name) ?[]const u8`.
+    pub fn read(variables: anytype) Environment {
         var environment: Environment = .{
-            .term = map.get("TERM"),
-            .lc_all = map.get("LC_ALL"),
-            .lc_ctype = map.get("LC_CTYPE"),
-            .lang = map.get("LANG"),
-            .no_color = map.get("NO_COLOR"),
-            .colorterm = map.get("COLORTERM"),
+            .term = variables.get("TERM"),
+            .lc_all = variables.get("LC_ALL"),
+            .lc_ctype = variables.get("LC_CTYPE"),
+            .lang = variables.get("LANG"),
+            .no_color = variables.get("NO_COLOR"),
+            .colorterm = variables.get("COLORTERM"),
         };
-        for (known, &environment.recognised) |entry, *value| value.* = map.get(entry.variable);
+        for (known, &environment.recognised) |entry, *value| value.* = variables.get(entry.variable);
         return environment;
     }
 
@@ -127,12 +128,15 @@ test "caps follow the locale that sets the character set, NO_COLOR, COLORTERM an
 }
 
 test "the environment is read once from the names each terminal sets" {
-    var map = try std.testing.environ.createMap(std.testing.allocator);
-    defer map.deinit();
-    try map.put("TERM", "dumb");
-    try map.put("NO_COLOR", "1");
-    try map.put("WT_SESSION", "5f8a6c2e");
-    const environment: Environment = .read(&map);
+    const Variables = struct {
+        fn get(_: @This(), name: []const u8) ?[]const u8 {
+            for ([_][2][]const u8{ .{ "TERM", "dumb" }, .{ "NO_COLOR", "1" }, .{ "WT_SESSION", "5f8a6c2e" } }) |pair| {
+                if (std.mem.eql(u8, pair[0], name)) return pair[1];
+            }
+            return null;
+        }
+    };
+    const environment: Environment = .read(Variables{});
     try std.testing.expect(!environment.interactive());
     try std.testing.expect(!environment.colour());
     try std.testing.expectEqualStrings("5f8a6c2e", environment.recognised[0].?);
