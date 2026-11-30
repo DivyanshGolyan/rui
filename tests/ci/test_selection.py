@@ -1119,6 +1119,8 @@ class SelectionTest(unittest.TestCase):
         self.assertIn('--external-release', job)
         self.assertIn('--check-part units', job)
         self.assertIn('contains(fromJSON(needs.plan.outputs.native_targets', job)
+        self.assertIn('uses: ./.github/actions/setup/fixtures', job)
+        self.assertIn("targets: '[\"test-native\", \"test-store\"]'", job)
         suites = jobs['macos_suites']
         self.assertIn('needs: [plan, mac_runner, macos_build, darwin_archive]', suites)
         self.assertIn('ARTIFACT_ID: ${{ needs.macos_build.outputs.artifact }}', suites)

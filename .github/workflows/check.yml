@@ -935,6 +935,11 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - uses: ./.github/actions/setup/fixtures
+        if: ${{ inputs.release-version != '' && contains(fromJSON(needs.plan.outputs.native_targets || '[]'), 'check-full') }}
+        with:
+          targets: '["test-native", "test-store"]'
+          check-part: execution
       - name: Run release-independent macOS units
         id: units
         if: ${{ inputs.release-version != '' && contains(fromJSON(needs.plan.outputs.native_targets || '[]'), 'check-full') }}
