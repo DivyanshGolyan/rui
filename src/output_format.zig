@@ -465,7 +465,9 @@ test "an injected metadata fault fails at the step it names, and a write fault c
         const opened = OutputMetadataWriter.init(std.testing.io, root[0..root_length], "metadata", .{ .used = &used, .limit = 4096 }, row.faults, &retained);
         if (row.init_error) |expected| {
             try std.testing.expectError(expected, opened);
-            _ = retained.?.reclaim(root[0..root_length]) catch {};
+            var owner = retained.?;
+            owner.resources.?.removal = .native;
+            try std.testing.expectEqual(named_scratch.Reclamation.removed, try owner.reclaim(root[0..root_length]));
             continue;
         }
         var metadata = try opened;
