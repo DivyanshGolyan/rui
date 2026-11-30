@@ -2157,7 +2157,7 @@ const decision_action = rsql.Read(.{
 });
 
 const external_decision_eligible = rsql.Read(.{
-    .sql = "SELECT " ++ action_domain.externalDecisionEligibleSql("a", "t") ++ " AS eligible FROM action_operation a " ++
+    .sql = "SELECT " ++ rules.render(action_domain.externalDecisionEligible("a", "t")) ++ " AS eligible FROM action_operation a " ++
         "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
     .Args = struct { action_id: u64 },
     .Row = struct { eligible: bool },
