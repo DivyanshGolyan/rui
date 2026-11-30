@@ -26,6 +26,7 @@ UPGRADE = ROOT / '.github/workflows/previous-release-upgrade.yml'
 PROMOTE = ROOT / '.github/workflows/promote.yml'
 RELEASE = ROOT / '.github/workflows/release.yml'
 RELEASE_BUILD = ROOT / '.github/workflows/release-build.yml'
+RELEASE_PLATFORM = ROOT / '.github/workflows/release-platform.yml'
 RENDERER = ROOT / '.github/workflows/renderer-contracts.yml'
 TIER = ROOT / '.github/workflows/qualification-tier.yml'
 LINUX_PARTS = ROOT / 'tests/ci/require_linux_parts.sh'
@@ -168,9 +169,9 @@ class AdmissionTest(unittest.TestCase):
             step = body.split(f'      - name: {name}\n', 1)[1].split('\n      - ', 1)[0]
             return int(re.search(r'(?m)^        timeout-minutes: (\d+)$', step)[1])
 
-        release = RELEASE_BUILD.read_text()
-        self.assertGreaterEqual(budget(job(text, 'linux_build')), budget(job(release, 'build')))
-        self.assertGreaterEqual(budget(job(text, 'macos_build')), budget(job(release, 'build')))
+        release = job(RELEASE_PLATFORM.read_text(), 'archive')
+        self.assertGreaterEqual(budget(job(text, 'linux_build')), budget(release))
+        self.assertGreaterEqual(budget(job(text, 'macos_build')), budget(release))
         qualify = job((ROOT / '.github/workflows/qualify-macos.yml').read_text(), 'compile')
         self.assertIn("    timeout-minutes: ${{ needs.plan.outputs.platform == 'linux' && 15 || 60 }}", qualify)
         self.assertIn('    timeout-minutes: ${{ inputs.promotion && 300 || 35 }}', job(text, 'linux_suites'))
@@ -1211,6 +1212,7 @@ class ReleaseFlowTest(unittest.TestCase):
 
     def test_only_promote_publishes_main(self):
         for workflow, expected in ((RELEASE, ['promote.yml']), (RELEASE_BUILD, ['qualification-tier.yml']),
+                                   (RELEASE_PLATFORM, ['release-build.yml']),
                                    (UPGRADE, ['qualification-tier.yml']), (RENDERER, ['qualification-tier.yml']),
                                    (TIER, ['promote.yml'])):
             release = workflow.read_text().split('\npermissions:', 1)[0]
