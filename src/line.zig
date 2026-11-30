@@ -14,7 +14,7 @@ pub const out_bytes = 8 * 1024;
 const reserve_bytes = 256;
 const max_dirty_any = 32;
 
-pub const switching_protocols = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: rui-line/1\r\nConnection: Upgrade\r\n\r\n";
+pub const switching_protocols = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\nConnection: Upgrade\r\n\r\n";
 
 pub const Line = struct {
     token: u64 = 0,
