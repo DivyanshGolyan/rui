@@ -19,8 +19,8 @@ pub const Places = struct {
 
     pub const capacity = 8 * 1024;
 
-    /// Fills `places` with what `command` names: absolute and lexically normalized, in command order, each once, at most
-    /// `max_paths`. Words that contain `/` or start with `~` or `.` name places; a word's text after its last `=` counts
+    /// Fills `places` with what `command` names: absolute, `.` components dropped and `..` kept for the filesystem, in
+    /// command order, each once, at most `max_paths`. Words that contain `/` or start with `~` or `.` name places; a word's text after its last `=` counts
     /// (`--manifest-path=a/x`). Best effort: the lexer does not parse the shell, so variables, globs, URLs and words
     /// joined to a command substitution are dropped.
     pub fn scan(places: *Places, command: []const u8, workspace: []const u8, home: ?[]const u8) void {
@@ -147,8 +147,8 @@ const Word = struct {
     }
 };
 
-/// A word resolved against the Workspace or HOME and normalized without the filesystem: `.` and empty components go,
-/// `..` drops the component before it.
+/// A word resolved against the Workspace or HOME and tidied without the filesystem: `.` and empty components go. `..`
+/// stays for the filesystem to resolve, as a symlinked component before it changes which directory it names.
 const Resolved = struct {
     bytes: [max_path_bytes]u8 = undefined,
     len: usize = 0,
@@ -169,10 +169,6 @@ const Resolved = struct {
             var components = std.mem.tokenizeScalar(u8, part, '/');
             while (components.next()) |component| {
                 if (std.mem.eql(u8, component, ".")) continue;
-                if (std.mem.eql(u8, component, "..")) {
-                    resolved.len = std.mem.lastIndexOfScalar(u8, resolved.bytes[0..resolved.len], '/') orelse 0;
-                    continue;
-                }
                 if (resolved.len + 1 + component.len > resolved.bytes.len) return null;
                 resolved.bytes[resolved.len] = '/';
                 @memcpy(resolved.bytes[resolved.len + 1 ..][0..component.len], component);
@@ -203,9 +199,10 @@ const Row = struct { command: []const u8, expected: []const []const u8 };
 const rows = [_]Row{
     .{ .command = "cat src/x.zig", .expected = &.{"/w/src/x.zig"} },
     .{ .command = "cd ~/code/rui && zig build", .expected = &.{"/h/code/rui"} },
-    .{ .command = "ls ../other", .expected = &.{"/other"} },
+    .{ .command = "ls ../other", .expected = &.{"/w/../other"} },
+    .{ .command = "cat link/../target/f /abs/x/../y", .expected = &.{ "/w/link/../target/f", "/abs/x/../y" } },
     .{ .command = ".", .expected = &.{"/w"} },
-    .{ .command = "..", .expected = &.{"/"} },
+    .{ .command = "..", .expected = &.{"/w/.."} },
     .{ .command = "./x", .expected = &.{"/w/x"} },
     .{ .command = ".gitignore", .expected = &.{"/w/.gitignore"} },
     .{ .command = "/etc/hosts", .expected = &.{"/etc/hosts"} },

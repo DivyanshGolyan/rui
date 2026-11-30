@@ -415,6 +415,28 @@ test "agents md candidates over touched paths: files count as their directory, s
     try std.testing.expect(std.mem.startsWith(u8, all[0].text, "# AGENTS.md instructions for "));
 }
 
+test "agents md candidates resolve .. after a symlinked directory where Bash does, not lexically" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, "w/.git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "w/target/AGENTS.md", "lexical rules");
+    try writeFixture(tmp.dir, "w/target/f", "");
+    try writeFixture(tmp.dir, "other/.git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "other/target/AGENTS.md", "real rules");
+    try writeFixture(tmp.dir, "other/target/f", "");
+    try tmp.dir.createDirPath(io, "other/sub");
+    try tmp.dir.symLink(io, "../other/sub", "w/link", .{});
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const place = try std.fs.path.join(arena, &.{ root, "w/link/../target/f" });
+    const found = try candidates(arena, io, &.{place}, .{});
+    try std.testing.expectEqual(@as(usize, 1), found.len);
+    try std.testing.expectEqualStrings(try std.fs.path.join(arena, &.{ root, "other/target" }), found[0].directory);
+}
+
 test "agents md reads take the first unseen file, then stop between files at the byte limit or the deadline, leaving the rest for the next touch" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
