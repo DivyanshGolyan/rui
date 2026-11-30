@@ -18,10 +18,75 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'footprint' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  release_driver:
+    if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
+    name: Cold Zig package fetch on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          compiled: 'true'
+          cold: 'true'
+          targets: '[]'
+          publish-caches: 'false'
+      - name: Measure cold bootstrap and verify its stock-only inventory
+        run: |
+          set -euo pipefail
+          uname -sm
+          if [ "$(uname -s)" = Darwin ]; then
+            sysctl -n machdep.cpu.brand_string
+            sw_vers -productVersion
+          else
+            sed -n '1,/^$/p' /proc/cpuinfo | grep -E '^(model name|CPU implementer|CPU part)'
+          fi
+          root="$RUNNER_TEMP/release-driver-probe"
+          mkdir -p "$root/work" "$root/cold/global/tmp" "$root/cold/local/tmp" "$root/cold/packages"
+          export ZIG_GLOBAL_CACHE_DIR="$root/cold/global"
+          export ZIG_LOCAL_CACHE_DIR="$root/cold/local"
+          export ZIG_LOCAL_PKG_DIR="$root/cold/packages"
+          (
+            cd "$root/work"
+            time -p zig fetch --help > "$root/cold.help"
+          )
+          test -z "$(ls -A "$ZIG_LOCAL_PKG_DIR")"
+          find "$root/cold/global" -type f | sort
+          PYTHONPATH=tests/ci python3 -B - "$root" <<'PY'
+          import sys
+          from pathlib import Path
+          import zig_maker_cache
+          root = Path(sys.argv[1])
+          zig_maker_cache.copy_maker(root / "cold" / "global", root / "bundle", isolated=True)
+          PY
+      - name: Reuse only the stock helper in an independent cold project environment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/release-driver-probe"
+          mkdir -p "$root/warm/global/tmp" "$root/warm/local/tmp" "$root/warm/packages"
+          export ZIG_GLOBAL_CACHE_DIR="$root/warm/global"
+          export ZIG_LOCAL_CACHE_DIR="$root/warm/local"
+          export ZIG_LOCAL_PKG_DIR="$root/warm/packages"
+          python3 -B tests/ci/zig_maker_cache.py install "$root/bundle" "$ZIG_GLOBAL_CACHE_DIR"
+          (
+            cd "$root/work"
+            time -p zig fetch --help > "$root/warm.help"
+          )
+          cmp "$root/cold.help" "$root/warm.help"
+          test -z "$(find "$ZIG_LOCAL_CACHE_DIR" "$ZIG_LOCAL_PKG_DIR" -type f -print -quit)"
+          time -p bash src/fetch_dependencies.sh
