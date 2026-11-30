@@ -15,6 +15,7 @@ const tool_defs = @import("../../tool_record.zig");
 const store_core = @import("../Store.zig");
 const sourced_input = @import("sourced_input.zig");
 const rsql = @import("../rsql.zig");
+const rules = @import("../rules/rule.zig");
 const content_domain = @import("content.zig");
 const reads_domain = @import("reads.zig");
 const sqlite = @import("../sqlite.zig");
@@ -31,14 +32,14 @@ fn handleSql(comptime projection: []const u8, comptime extra: []const u8) []cons
 }
 
 pub const live_by_handle = rsql.Read(.{
-    .sql = handleSql("action.action_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background,action.resolution_code IS NOT NULL AS resolved," ++ actionStoppedSql("action", "operation") ++ " AS stopped", ""),
+    .sql = handleSql("action.action_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background,action.resolution_code IS NOT NULL AS resolved," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped", ""),
     .Args = struct { handle: []const u8 },
     .Row = struct { action_id: rsql.Positive, session: rsql.SessionHead, background: bool, resolved: bool, stopped: bool },
     .cardinality = .optional,
 });
 
 pub const peer_by_handle = rsql.Read(.{
-    .sql = handleSql("s.session_ref,s.workspace_key,s.next_position", "AND action.resolution_code IS NULL AND NOT " ++ actionStoppedSql("action", "operation")),
+    .sql = handleSql("s.session_ref,s.workspace_key,s.next_position", "AND action.resolution_code IS NULL AND NOT " ++ rules.render(actionStopped("action", "operation"))),
     .Args = struct { handle: []const u8 },
     .Row = struct { session: rsql.SessionHead },
     .cardinality = .optional,
@@ -165,23 +166,6 @@ fn nonBashCallSql(comptime first: u8) []const u8 {
     return "(" ++ coreCallSql(first) ++ " OR EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.notDefaultTest("tool.owner", "tool.name") ++ "))";
 }
 
-pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "SELECT source_stop.command_key FROM session_stop source_stop WHERE " ++ sessionStopPredicate(action, operation);
-}
-
-fn selectedStopSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "(source_stop.action_cutoff>=" ++ action ++ ".action_id OR source_stop.selected_turn_id=" ++ operation ++ ".turn_id)";
-}
-
-fn sessionStopPredicate(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "source_stop.session_ref=" ++ action ++ ".session_ref AND " ++ selectedStopSql(action, operation);
-}
-
-pub fn stoppedSql(comptime session: []const u8, comptime selected: []const u8) []const u8 {
-    return "(EXISTS(SELECT 1 FROM session_stop source_stop WHERE source_stop.session_ref=" ++ session ++ " AND " ++ selected ++
-        ") OR EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref=" ++ session ++ " AND owed.settled=0))";
-}
-
 fn messageDeclinesApprovalWithIndexSql(comptime action: []const u8, comptime index: []const u8) []const u8 {
     return "EXISTS(SELECT 1 FROM message_admission m" ++ index ++ " WHERE m.session_ref=" ++ action ++ ".session_ref AND " ++ sourced_input.messageSql("m") ++ " AND m.admission_position>" ++ action ++ ".approval_position)";
 }
@@ -203,27 +187,68 @@ pub fn externalDecisionEligibleSql(comptime action: []const u8, comptime turn: [
         messageDeclinesApprovalWithIndexSql(action, " @index(message_admission_position)");
 }
 
-pub fn actionStoppedSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
-    return "(" ++ stoppedSql(action ++ ".session_ref", selectedStopSql(action, operation)) ++ " OR EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=" ++ action ++ ".action_id))";
+fn stopSelects(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
+    return rules.of("(source_stop.action_cutoff>={action}.action_id OR source_stop.selected_turn_id={operation}.turn_id)", .{ .action = action, .operation = operation });
 }
 
-pub fn stopCompletedSql(comptime stop: []const u8, comptime turn: []const u8, comptime end: []const u8) []const u8 {
-    return "(" ++ stop ++ ".selected_turn_id IS NULL OR (" ++ turn ++ ".outcome_position IS NOT NULL AND (" ++ end ++ " IS NULL OR " ++ turn ++ ".outcome_position<=" ++ end ++ "))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=" ++ stop ++ ".session_ref AND selected_action.action_id<=" ++ stop ++ ".action_cutoff AND (selected_action.acceptance_position IS NULL OR (" ++ end ++ " IS NOT NULL AND selected_action.acceptance_position>" ++ end ++ ")))";
+fn sessionStop(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
+    return rules.of("source_stop.session_ref={action}.session_ref AND {selects}", .{ .action = action, .selects = stopSelects(action, operation) });
+}
+
+/// A Session is stopped for what `selected` picks: a stop of that Session that selects it, or an unsettled stop owed to it as a child.
+pub fn sessionStopped(comptime session: rules.Expr, comptime selected: rules.Expr) rules.Expr {
+    return rules.of("(EXISTS(SELECT 1 FROM session_stop source_stop WHERE source_stop.session_ref={session} AND {selected}) OR EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref={session} AND owed.settled=0))", .{ .session = session, .selected = selected });
+}
+
+pub fn actionStopKeysSql(comptime action: []const u8, comptime operation: []const u8) []const u8 {
+    return "SELECT source_stop.command_key FROM session_stop source_stop WHERE " ++ rules.render(sessionStop(action, operation));
+}
+
+pub fn directStop(comptime action: []const u8) rules.Expr {
+    return rules.of("EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id={action}.action_id)", .{ .action = action });
+}
+
+pub fn actionStopped(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
+    return rules.of("({session} OR {direct})", .{
+        .session = sessionStopped(rules.of("{action}.session_ref", .{ .action = action }), stopSelects(action, operation)),
+        .direct = directStop(action),
+    });
+}
+
+/// A stop is complete once its selected Turn has ended by `end` and every Action it covers was accepted by then.
+pub fn stopCompleted(comptime stop: []const u8, comptime turn: []const u8, comptime end: rules.Expr) rules.Expr {
+    return rules.of("({stop}.selected_turn_id IS NULL OR ({turn}.outcome_position IS NOT NULL AND ({end} IS NULL OR {turn}.outcome_position<={end}))) AND " ++
+        "NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref={stop}.session_ref AND selected_action.action_id<={stop}.action_cutoff AND " ++
+        "(selected_action.acceptance_position IS NULL OR ({end} IS NOT NULL AND selected_action.acceptance_position>{end})))", .{ .stop = stop, .turn = turn, .end = end });
+}
+
+test "stop rules render the text the stop statements were built from" {
+    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM session_stop source_stop WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id)) OR EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref=action.session_ref AND owed.settled=0)) OR EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=action.action_id))", comptime rules.render(actionStopped("action", "operation")));
+    try std.testing.expectEqualStrings("((EXISTS(SELECT 1 FROM session_stop source_stop WHERE source_stop.session_ref=a.session_ref AND (source_stop.action_cutoff>=a.action_id OR source_stop.selected_turn_id=operation.turn_id)) OR EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref=a.session_ref AND owed.settled=0)) OR EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=a.action_id))", comptime rules.render(actionStopped("a", "operation")));
+    try std.testing.expectEqualStrings("(stop.selected_turn_id IS NULL OR (t.outcome_position IS NOT NULL AND (NULL IS NULL OR t.outcome_position<=NULL))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=stop.session_ref AND selected_action.action_id<=stop.action_cutoff AND (selected_action.acceptance_position IS NULL OR (NULL IS NOT NULL AND selected_action.acceptance_position>NULL)))", comptime rules.render(stopCompleted("stop", "t", rules.of("NULL", .{}))));
+    try std.testing.expectEqualStrings("(s.selected_turn_id IS NULL OR (t.outcome_position IS NOT NULL AND (?3 IS NULL OR t.outcome_position<=?3))) AND NOT EXISTS(SELECT 1 FROM action_operation selected_action WHERE selected_action.session_ref=s.session_ref AND selected_action.action_id<=s.action_cutoff AND (selected_action.acceptance_position IS NULL OR (?3 IS NOT NULL AND selected_action.acceptance_position>?3)))", comptime rules.render(stopCompleted("s", "t", rules.of("?3", .{}))));
+    try std.testing.expectEqualStrings("SELECT source_stop.command_key FROM session_stop source_stop WHERE source_stop.session_ref=action.session_ref AND (source_stop.action_cutoff>=action.action_id OR source_stop.selected_turn_id=operation.turn_id)", comptime actionStopKeysSql("action", "operation"));
+    try std.testing.expectEqualStrings("(EXISTS(SELECT 1 FROM session_stop source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref=m.session_ref AND owed.settled=0))", comptime rules.render(sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{}))));
 }
 
 const capacity_sql = "(?1=1 AND (action.background_position IS NULL OR ?2=1))";
 
-pub fn unresolvedSql(comptime action: []const u8) []const u8 {
-    return action ++ ".resolution_code IS NULL";
+pub fn unresolved(comptime action: []const u8) rules.Expr {
+    return rules.of("{action}.resolution_code IS NULL", .{ .action = action });
 }
 
-pub fn eligibleSql(comptime action: []const u8, comptime operation: []const u8, comptime turn: []const u8) []const u8 {
-    return unresolvedSql(action) ++ " AND (" ++ turn ++ ".outcome_code IS NULL OR " ++ action ++ ".background_position IS NOT NULL) AND NOT " ++
-        actionStoppedSql(action, operation);
+/// An Action may still run: unresolved, its Turn open or the Action backgrounded, and not stopped.
+pub fn eligible(comptime action: []const u8, comptime operation: []const u8, comptime turn: []const u8) rules.Expr {
+    return rules.of("{unresolved} AND ({turn}.outcome_code IS NULL OR {action}.background_position IS NOT NULL) AND NOT {stopped}", .{
+        .unresolved = unresolved(action),
+        .turn = turn,
+        .action = action,
+        .stopped = actionStopped(action, operation),
+    });
 }
 
 fn bashReadySql(comptime first: u8) []const u8 {
-    return "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ eligibleSql("action", "operation", "active") ++ " AND NOT " ++ nonBashCallSql(first);
+    return "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active")) ++ " AND NOT " ++ nonBashCallSql(first);
 }
 
 const next_action_attempt = rsql.Read(.{
@@ -246,13 +271,13 @@ const next_core_action = rsql.Read(.{
         "ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.authorized=1 AND action.resolution_code IS NULL AND action.attempt_ordinal=0 " ++
-        "AND (active.outcome_code IS NULL OR action.background_position IS NOT NULL) AND NOT " ++ actionStoppedSql("action", "operation") ++ " AND " ++ coreCallSql(3) ++ " " ++
+        "AND (active.outcome_code IS NULL OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " AND " ++ coreCallSql(3) ++ " " ++
         "AND NOT EXISTS(SELECT 1 FROM action_stop waiting JOIN action_operation target ON target.action_id=waiting.target_action_id WHERE waiting.source_action_id=action.action_id AND target.resolution_code IS NULL) " ++
         "UNION ALL SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,1 AS auto_deny,'read_image' AS tool " ++
         "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL " ++
-        "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ actionStoppedSql("action", "operation") ++ " " ++
+        "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
         "AND " ++ messageDeclinesApprovalSql("action") ++ " " ++
         "UNION ALL SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,0 AS auto_deny,'read_image' AS tool " ++
         "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
@@ -638,7 +663,7 @@ fn readLocalExecutionInput(a: anytype, comptime runner: tool_defs.Runner, bindin
 
 pub const core_facts = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background," ++
-        actionStoppedSql("action", "operation") ++ " AS stopped," ++ coreCaseSql(4) ++
+        rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ coreCaseSql(4) ++
         "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND operation.turn_id=?3 " ++
@@ -748,7 +773,7 @@ pub const RevokeSender = struct {
 const superseding_stop = rsql.Read(.{
     .sql = "SELECT coalesce((SELECT command.command_key FROM core_command command WHERE command.command_key IN (" ++ actionStopKeysSql("action", "operation") ++ ") ORDER BY command.command_seq LIMIT 1),'rui.core/action-stop') AS command_key " ++
         "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND (EXISTS(" ++ actionStopKeysSql("action", "operation") ++ ") OR EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=action.action_id))",
+        "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND (EXISTS(" ++ actionStopKeysSql("action", "operation") ++ ") OR " ++ rules.render(directStop("action")) ++ ")",
     .Args = struct { action_id: u64, parent_operation_id: u64 },
     .Row = struct { command_key: Bounded(idempotency_key.max_bytes) },
     .cardinality = .optional,
@@ -763,7 +788,7 @@ pub fn actionSupersededByStop(a: anytype, binding: ActionAttemptBinding) !?Super
 }
 
 const dispatch_facts = rsql.Read(.{
-    .sql = "SELECT operation.turn_id,coalesce((SELECT max(m.admission_id) FROM message_admission m WHERE m.session_ref=action.session_ref),0) AS message_cutoff," ++ actionStoppedSql("action", "operation") ++ " AS stopped " ++
+    .sql = "SELECT operation.turn_id,coalesce((SELECT max(m.admission_id) FROM message_admission m WHERE m.session_ref=action.session_ref),0) AS message_cutoff," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped " ++
         "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL",
     .Args = struct { action_id: u64, parent_operation_id: u64 },
@@ -782,7 +807,7 @@ pub fn validateActionDispatch(a: anytype, binding: ActionAttemptBinding) !u64 {
 }
 
 const message_after_launch = rsql.Read(.{
-    .sql = "SELECT EXISTS(SELECT 1 FROM message_admission m WHERE m.session_ref=action.session_ref AND m.admission_id>?2 AND m.turn_id IS NULL AND " ++ sourced_input.messageSql("m") ++ ") AS present FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id WHERE action.action_id=?1 AND action.background_position IS NULL AND action.resolution_code IS NULL AND active.outcome_code IS NULL AND NOT " ++ actionStoppedSql("action", "operation"),
+    .sql = "SELECT EXISTS(SELECT 1 FROM message_admission m WHERE m.session_ref=action.session_ref AND m.admission_id>?2 AND m.turn_id IS NULL AND " ++ sourced_input.messageSql("m") ++ ") AS present FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id WHERE action.action_id=?1 AND action.background_position IS NULL AND action.resolution_code IS NULL AND active.outcome_code IS NULL AND NOT " ++ rules.render(actionStopped("action", "operation")),
     .Args = struct { action_id: u64, cutoff: u64 },
     .Row = struct { present: bool },
     .cardinality = .optional,
@@ -798,7 +823,7 @@ pub fn messageAfterLaunch(a: anytype, binding: ActionAttemptBinding, cutoff: u64
 const settle_facts = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++
         attemptRunnerSql() ++ " AS runner," ++
-        actionStoppedSql("action", "operation") ++ " AS stopped,EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=action.action_id) AS direct_stop " ++
+        rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop " ++
         "FROM action_operation action JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL",
@@ -893,7 +918,7 @@ const uncertain_actions = rsql.Read(.{
 });
 
 const uncertain_facts = rsql.Read(.{
-    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ actionStoppedSql("action", "operation") ++ " AS stopped,EXISTS(SELECT 1 FROM action_stop direct_stop WHERE direct_stop.target_action_id=action.action_id) AS direct_stop FROM action_operation action " ++
+    .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,operation.turn_id,action.background_position IS NOT NULL AS background," ++ attemptRunnerSql() ++ " AS runner," ++ rules.render(actionStopped("action", "operation")) ++ " AS stopped," ++ rules.render(directStop("action")) ++ " AS direct_stop FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64 },
@@ -991,7 +1016,7 @@ pub const RecoverUncertain = struct {
     }
 };
 
-const mcp_ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ eligibleSql("action", "operation", "active");
+const mcp_ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active"));
 
 const mcp_facts_sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background,NULL AS timeout_override_ms " ++
     "FROM action_operation action @index(action_operation_executable) " ++
@@ -1024,7 +1049,7 @@ pub const next_mcp_action_sql = next_mcp_action.sql;
 
 fn LocalSelection(comptime runner: tool_defs.Runner) type {
     return struct {
-        const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ eligibleSql("action", "operation", "active") ++ " AND " ++ builtinCallSql(runner);
+        const ready_sql = "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active")) ++ " AND " ++ builtinCallSql(runner);
         const facts_sql = "SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref,s.workspace_key,s.next_position,action.background_position IS NOT NULL AS background,NULL AS timeout_override_ms " ++
             "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
             "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
