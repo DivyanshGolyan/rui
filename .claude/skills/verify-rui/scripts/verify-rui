@@ -3003,7 +3003,7 @@ def frame_restore_served(run, processes=PROCESSES):
 def frame_initial_ready(terminal, first_wait=None, allow_exit=False):
     def ready(capture):
         text = capture.completed
-        side, end = r"^ *(?:[┆|] +)?", r" *(?:[┆|] *)?$"
+        side, end = r"^ *(?:[┆│▕|] +)?", r" *(?:[┆│▏|] *)?$"
         guided = (any(re.search(side + re.escape(title) + end, text, re.M)
                       for title in frame_wording("Welcome to Rui"))
                   and all(re.search(side + re.escape(label) + r" {2,}\S", text, re.M)

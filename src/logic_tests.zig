@@ -240,6 +240,7 @@ const cores = .{
 test {
     _ = @import("credential_location.zig");
     _ = @import("testing/host_settings.zig");
+    _ = @import("testing/app_events.zig");
     _ = @import("AnswerRenderer.zig");
     _ = @import("core_boundary.zig");
     _ = @import("execution.zig");
@@ -388,8 +389,7 @@ test "the overview core reads session list pages as the client decodes them" {
     var state: overview_view.State = undefined;
     try state.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
     defer state.deinit();
-    _ = try overview_view.step(&state, .{ .host = .{ .instance = page.since.instance, .started_at = 1_792_925_000, .slots = 2, .slots_in_use = 0 } });
-    _ = try overview_view.step(&state, .{ .tick = 1_792_925_500_000 });
+    try overview_view.testPolling(&state, 1_792_925_500_000, .{ .instance = page.since.instance, .started_at = 1_792_925_000, .slots = 2, .slots_in_use = 0 });
     _ = try overview_view.step(&state, .{ .list = .{ .page = read } });
     var full: protocol_reply.SessionListPage = .{ .count = 1, .delta = .full, .since = .{ .instance = @splat(9), .generation = 3 }, .next = null };
     full.rows[0] = page.rows[1];
@@ -401,7 +401,7 @@ test "the overview core reads session list pages as the client decodes them" {
     try std.testing.expectEqual(@as(usize, 0), state.rows.items.len);
     try std.testing.expect(state.walk.token == null);
     _ = try overview_view.step(&state, .{ .host = .{ .instance = full.since.instance, .started_at = 1_792_925_501, .slots = 2, .slots_in_use = 0 } });
-    _ = try overview_view.step(&state, .{ .tick = state.walk.next_ms });
+    _ = try overview_view.testWalk(&state);
     _ = try overview_view.step(&state, .{ .list = .{ .page = restarted } });
     try std.testing.expectEqual(@as(usize, 1), state.rows.items.len);
     try std.testing.expect(state.find("r4t9vw".*) != null);
@@ -522,8 +522,7 @@ test "overview benchmark: batched initial and refreshed listings at 1,000 and 10
             var state: overview_view.State = undefined;
             try state.init(counting.allocator(), .{ .cwd = "/home/d/code/project-0", .home = "/home/d" });
             defer state.deinit();
-            _ = try overview_view.step(&state, .{ .host = .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 } });
-            _ = try overview_view.step(&state, .{ .tick = now_s * 1000 });
+            try overview_view.testPolling(&state, now_s * 1000, .{ .instance = @splat(1), .started_at = now_s, .slots = 2, .slots_in_use = 0 });
             benchmarkRows(rows, now_s, 0);
             initial_ns[run] = try listAll(&state, rows, 1);
             _ = try overview_view.step(&state, .{ .tick = (now_s + 1) * 1000 });
