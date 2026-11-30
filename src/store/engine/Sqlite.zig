@@ -238,7 +238,10 @@ pub inline fn nextRow(statement: ?Statement) Failure!bool {
     return switch (c.sqlite3_step(handleOf(statement))) {
         c.SQLITE_ROW => true,
         c.SQLITE_DONE => false,
-        else => error.StatementFailed,
+        else => blk: {
+            @import("std").debug.print("DBG read {s}: {s}\n", .{ c.sqlite3_errmsg(c.sqlite3_db_handle(handleOf(statement))), c.sqlite3_sql(handleOf(statement)) });
+            break :blk error.StatementFailed;
+        },
     };
 }
 
@@ -250,7 +253,10 @@ pub inline fn stepWrite(self: *const Sqlite, statement: ?Statement) Failure!u64 
     switch (c.sqlite3_step(handleOf(statement))) {
         c.SQLITE_DONE => {},
         c.SQLITE_FULL => return error.CanonicalStorageFull,
-        else => return error.StatementFailed,
+        else => {
+            @import("std").debug.print("DBG write {s}: {s}\n", .{ c.sqlite3_errmsg(self.database), c.sqlite3_sql(handleOf(statement)) });
+            return error.StatementFailed;
+        },
     }
     return @intCast(c.sqlite3_changes64(self.database));
 }
