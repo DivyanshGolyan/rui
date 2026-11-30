@@ -12,6 +12,7 @@ import time
 
 from host_process import HeldReplies, READY_TRANSPORT, TestHTTPServer, hold, is_peer_disconnect, start_ready_process, stop_process, wait_for, wait_for_execution_release
 from host_process import dispose_all
+from host_process import fixture_workspace
 
 
 RUI = pathlib.Path(sys.argv[1]).resolve()
@@ -584,7 +585,7 @@ def configure(state, store, key, session, model, schema=None, instructions=None)
         "--key",
         key,
         "--workspace",
-        ROOT,
+        fixture_workspace(),
         "--connection",
         "codex",
         "--model",
@@ -613,8 +614,9 @@ def configure(state, store, key, session, model, schema=None, instructions=None)
 
 
 def configure_lost_reply(
-    state, store, key, session, model, *, workspace=ROOT, tools=None, permission=None
+    state, store, key, session, model, *, workspace=None, tools=None, permission=None
 ):
+    workspace = fixture_workspace() if workspace is None else workspace
     arguments = [
         str(RUI),
         "session", "configure",

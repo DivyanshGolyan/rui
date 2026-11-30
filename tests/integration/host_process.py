@@ -62,6 +62,7 @@ import os_semantics
 import pathlib
 import re
 import select
+import shutil
 import selectors
 import socket
 import socketserver
@@ -481,6 +482,15 @@ def retain_failure_state(label, state):
 
 def canonical_fixture_root(path):
     return pathlib.Path(path).resolve(strict=True)
+
+
+@functools.cache
+def fixture_workspace():
+    """The Workspace fixtures configure Sessions in: an empty directory outside the checkout, so a request a test states
+    never carries the checkout's AGENTS.md. Each test process makes its own on first use and removes it at exit."""
+    workspace = canonical_fixture_root(tempfile.mkdtemp(prefix="rui-workspace-"))
+    atexit.register(shutil.rmtree, workspace, True)
+    return workspace
 
 
 def store_endpoint(store):

@@ -957,7 +957,7 @@ pub const Preparation = struct {
                 const anchor = (try self.page.coverage()).anchor;
                 const covered = if (anchor) |position| entry.position < position else false;
                 switch (entry.kind) {
-                    .user, .instruction, .skill => {
+                    .user, .instruction, .skill, .agents_md => {
                         if (entry.input) |input| {
                             try self.page.openMessage(input);
                             self.state.input_kind = .message;
@@ -6083,10 +6083,10 @@ test "CM-47 a prepared request's bytes stay as pinned over pages, tool results, 
     const Scenario = enum { pages, tool_results, bounds, peer };
     const Pinned = struct {
         const digests = std.EnumArray(Scenario, *const [64]u8).init(.{
-            .pages = "8405b3a1825cdcd5b966a0fc003eb918b819b40ef721a8bf31f797802d4c7811",
-            .tool_results = "7f1c71edadc6f65782600514decd53ca82cb8ea3c78ee48ebb8aed93543647e5",
-            .bounds = "19d1dede0be24c16cbef791b6213e98dc0afa3eb14c3d7877503509270fde221",
-            .peer = "eb3b58ed9d4d187c44516807b0e0c8eff1f9ebdcce3ffc2c29e798d635dd575e",
+            .pages = "c81599098dfa7c670eee888d083b9a43a664d4e37ec98f8c34c19eb77712f0c6",
+            .tool_results = "30266c090c96f8a17a00772901b706e5dc7730cdeaa861ea74e8db68c188e3aa",
+            .bounds = "24086b7f028c0bff385d2375b65e1a602e7dbc2edc1eab461a7d6baad76825ff",
+            .peer = "cf9cfbf2f49c1e7415ed353c2c385896030fc6b9d7d13edc6d29cbe1c2ea9cbe",
         });
     };
     const testing = store.testing;

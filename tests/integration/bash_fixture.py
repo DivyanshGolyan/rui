@@ -56,7 +56,8 @@ def publish_pid(path, value="$$"):
     )
 
 
-def configure(state, store, key, permission="ask", workspace=fixture.ROOT):
+def configure(state, store, key, permission="ask", workspace=None):
+    workspace = fixture.fixture_workspace() if workspace is None else workspace
     result = fixture.command(
         "session", "configure",
         "--store",

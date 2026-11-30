@@ -1345,14 +1345,14 @@ pub fn submitTestMessage(
     try std.testing.expect(storage.submitMessageWithModel(&command, null, .{}) == .accepted);
 }
 
-pub fn submitTestMessageWithSkills(
+pub fn submitTestMessageBound(
     storage: *Store,
     tmp: *std.testing.TmpDir,
     file_name: []const u8,
     key: []const u8,
     session_ref: []const u8,
     text: []const u8,
-    bound: []const @import("domain/skills.zig").BoundSkill,
+    bound: @import("domain/skills.zig").Bound,
 ) !void {
     const file = try tmp.dir.createFile(std.testing.io, file_name, .{ .read = true });
     try file.writeStreamingAll(std.testing.io, text);

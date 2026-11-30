@@ -44,7 +44,24 @@ pub const RenderedRow = struct {
     message_key: ?[36]u8 = null,
     excluded_key: ?[36]u8 = null,
     queue_terminal: bool = false,
+    at: u64 = 0,
+    step: ?tool_fold.Outcome = null,
 };
+
+/// The outcome a settled tool step contributes to a run of steps; needs_you and active rows are not steps.
+fn stepOutcome(value: anytype) ?tool_fold.Outcome {
+    const sign = switch (value) {
+        .tool_result => |result| result.presentation.sign,
+        .hosted_call => |hosted| hosted.presentation.sign,
+        else => return null,
+    };
+    return switch (sign) {
+        .finished, .sent => .ok,
+        .failed => .failed,
+        .stopped => .other,
+        .needs_you, .active => null,
+    };
+}
 
 pub const ConfigureAttempt = union(enum) { edit: ChatInfo.Edit, slash: []u8 };
 pub const Configure = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, ConfigureAttempt) anyerror!@import("configure_outcome.zig").Outcome;
@@ -560,6 +577,8 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             .length = 0,
             .tight = false,
             .provisional = pending,
+            .at = item.at,
+            .step = stepOutcome(item.value),
             .queue_terminal = switch (item.value) {
                 .user => |message| message.origin == .person and message.state == .applied,
                 .stop => true,
@@ -1180,7 +1199,7 @@ test "session_reads the Session line takes archive and other facts from Current 
     }) |case| {
         for ([_]protocol.SessionArchiveState{ .active, .archiving, .archived }) |archive| {
             var bytes: [4096]u8 = undefined;
-            const report = try std.fmt.bufPrint(&bytes, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt\\u0001x\",\"revision\":\"3\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"{s}\",\"instructions\":" ++ reference_format ++ ",\"output_schema\":null,\"reasoning_effort\":{s},\"reasoning_effort_override\":null,\"compaction_trigger\":{s},\"context_estimate\":{s},\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":{s},\"created_at\":\"1\"}},\"archive_state\":\"{s}\",\"pending_messages\":\"0\",\"work\":{{\"state\":{{\"kind\":\"idle\",\"since\":\"1\"}},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{{\"stop\":false,\"interrupt\":null,\"decide\":null}},\"latest_outcome\":null}},\"peers\":{{\"from_person_at\":null}},\"first_message\":{s},\"selected_message\":null,\"recent_messages\":[],\"actions\":{{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]}},\"rejected_calls\":{{\"count\":\"0\",\"items\":[]}},\"actionable_permissions\":[],\"execution\":{{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}}}", .{ case.mode, case.effort, case.trigger, case.estimate, case.label, @tagName(archive), case.first });
+            const report = try std.fmt.bufPrint(&bytes, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt\\u0001x\",\"revision\":\"3\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"{s}\",\"instructions\":" ++ reference_format ++ ",\"output_schema\":null,\"reasoning_effort\":{s},\"reasoning_effort_override\":null,\"compaction_trigger\":{s},\"context_estimate\":{s},\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":{s},\"created_at\":\"1\"}},\"archive_state\":\"{s}\",\"pending_messages\":\"0\",\"work\":{{\"state\":{{\"kind\":\"idle\",\"since\":\"1\"}},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{{\"stop\":false,\"interrupt\":null,\"decide\":null}},\"latest_outcome\":null}},\"peers\":{{\"from_person_at\":null}},\"first_message\":{s},\"selected_message\":null,\"recent_messages\":[],\"actions\":{{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]}},\"rejected_calls\":{{\"count\":\"0\",\"items\":[]}},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}}}", .{ case.mode, case.effort, case.trigger, case.estimate, case.label, @tagName(archive), case.first });
             try file.setLength(io, 0);
             try file.writePositionalAll(io, report, 0);
             const reply = protocol_reply.CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = report.len } }) catch |err| {
@@ -2022,7 +2041,7 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
             for (entries) |entry| try testing.expectEqualStrings(entry.text.bytes, window.text(entry.key).bytes);
             _ = window.heights(.{ .width = 40, .method = .unicode });
             @memset(&cells, .{});
-            window.draw(.{ .first = 0 }, pane, true, .{}, .{});
+            window.draw(.{ .first = 0 }, pane, true, .{}, .{}, null);
             var row: u16 = 0;
             for (order, 0..) |kind, at| {
                 if (at != 0 and !((kinds[order[at - 1]].packed_ and kinds[kind].packed_) or

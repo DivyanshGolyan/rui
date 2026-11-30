@@ -88,7 +88,6 @@ shallow-module cli_grammar
 shallow-module codecs/json_document
 shallow-module codex_credential_policy
 shallow-module execution
-shallow-module feed_window
 shallow-module host_reply
 shallow-module output_format
 shallow-module platform
