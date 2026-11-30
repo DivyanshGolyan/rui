@@ -1116,12 +1116,17 @@ class SelectionTest(unittest.TestCase):
         self.assertIn('name: compiled-macos-${{ github.run_attempt }}', job)
         self.assertIn('if-no-files-found: error', job)
         self.assertIn('build "$TARGETS" --part all', job)
+        self.assertIn('--external-release', job)
+        self.assertIn('--check-part units', job)
+        self.assertIn('contains(fromJSON(needs.plan.outputs.native_targets', job)
         suites = jobs['macos_suites']
-        self.assertIn('needs: [plan, mac_runner, macos_build]', suites)
+        self.assertIn('needs: [plan, mac_runner, macos_build, darwin_archive]', suites)
         self.assertIn('ARTIFACT_ID: ${{ needs.macos_build.outputs.artifact }}', suites)
         self.assertNotIn('UNIT_ARTIFACT_ID', suites)
-        restore = 'run: python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID"'
+        restore = 'python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID"'
         self.assertIn(restore, suites)
+        self.assertIn('needs.darwin_archive.outputs.artifact', suites)
+        self.assertIn("inputs.release-version != '' && matrix.part == 'both' && '--execution-processes-only'", suites)
         self.assertIn('        timeout-minutes: 45', suites)
         self.assertIn('    timeout-minutes: ${{ inputs.promotion && 300 || 60 }}', suites)
         self.assertIn('needs: [plan, macos_build, macos_suites]', jobs['macos'])
