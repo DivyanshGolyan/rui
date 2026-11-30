@@ -49,7 +49,7 @@ pub fn feedGutter(width: u16) u16 {
 
 /// The feed column's text span in a pane `width` wide, where the composer box sits: the same span the feed's messages print in.
 pub fn composerColumn(width: u16) Span {
-    return box(width, feedGutter(width), false).text;
+    return box(width, feedGutter(width), null).text;
 }
 
 pub const capacity = 256 * 1024;
