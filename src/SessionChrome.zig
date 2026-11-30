@@ -1,5 +1,4 @@
 const std = @import("std");
-const row_text = @import("testing/row_text.zig");
 const say_text = @import("testing/say_text.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -401,7 +400,7 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     const document = try std.testing.allocator.create(@import("ConversationViewport.zig").Document);
     defer std.testing.allocator.destroy(document);
     document.* = .{};
-    try document.append(row_text.user_line ++ "Port the overview\nI'll start.\n");
+    try document.append("Port the overview\nI'll start.\n");
     var transcript: @import("DocumentView.zig") = .{};
     transcript.present(.{ .caps = .{ .width = .unicode }, .document = document });
     var facade: AppScreen.Content = .{ .shown = transcript.widget() };
@@ -460,7 +459,7 @@ test "SUI-237 the chrome draws its status, facts and marker in its caps' styles 
     const document = try std.testing.allocator.create(@import("ConversationViewport.zig").Document);
     defer std.testing.allocator.destroy(document);
     document.* = .{};
-    try document.append(row_text.user_line ++ "Port the overview\nI'll start.\n");
+    try document.append("Port the overview\nI'll start.\n");
     var transcript: @import("DocumentView.zig") = .{};
     transcript.present(.{ .caps = .{ .width = .unicode }, .document = document });
     var facade: AppScreen.Content = .{ .shown = transcript.widget() };

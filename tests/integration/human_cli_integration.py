@@ -1638,10 +1638,13 @@ def renderer_cases():
         with terminal(session) as tty:
             tty.send("fresh start\r", marker)
             frames = tty.every_frame()
-            shown = tty.send("\x1b[5~" * 3, predicate=lambda: "› fresh start" in conversation_text(tty.capture.completed)
+            # The sent message is the only row that starts with its text after blank cells; the answer row starts with "renderer".
+            sent = re.compile(r"(?m)^ +fresh start")
+            shown = tty.send("\x1b[5~" * 3, predicate=lambda: sent.search(conversation_text(tty.capture.completed))
                 and marker in conversation_text(tty.capture.completed) and "↓" in tty.capture.completed)
-            assert shown.count("› fresh start") == 1 and shown.count(marker) == 1, shown
-            assert shown.index("› fresh start") < shown.index(marker), shown
+            chat = conversation_text(shown)
+            assert len(sent.findall(chat)) == 1 and chat.count(marker) == 1, shown
+            assert sent.search(chat).start() < chat.index(marker), shown
             assert "Start of conversation" not in shown, shown
             for frame in frames:
                 assert "Earlier messages unavailable" not in frame and "Start of conversation" not in frame, frame
@@ -2437,7 +2440,7 @@ def main(selected="all"):
             greeting = read_terminal(master)
             assert all(noise not in greeting for noise in ("Session:", "Workspace:", "Provider:", "Model:", "Permission:", "Store:", queued)), greeting
             # The sent message sits right, in its bubble; the answer starts the column.
-            assert re.search(r"\n +› first input", conversation_text(greeting)) and "\nfirst answer" in conversation_text(greeting), greeting
+            assert re.search(r"\n +first input", conversation_text(greeting)) and "\nfirst answer" in conversation_text(greeting), greeting
             binding = chat_info_frame(master)
             bound_session = fixture.command("session", "inspect", "--store", store, "--session", session)["session"]
             assert bound_session["workspace"] == str(workspace.resolve()) and bound_session["connection"] == "codex", bound_session
@@ -2991,7 +2994,7 @@ def main(selected="all"):
             optimistic = await_screen(master, "observe after Host loss", composer=True)
             assert "Sending" not in optimistic, optimistic
             assert conversation_text(optimistic).count("◌ observe after Host loss") == 1, optimistic
-            assert "› observe after Host loss" not in conversation_text(optimistic), optimistic
+            assert conversation_text(optimistic).count("observe after Host loss") == 1, optimistic
             after = set(json.loads(run(home, "request", "list")))
             assert len(after - before) == 1, (before, after)
             saved_key = (after - before).pop()

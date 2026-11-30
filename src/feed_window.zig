@@ -1170,9 +1170,8 @@ test "feed_window showTool leaves the open state unchanged when the text does no
 
 test "feed_window placeTail reserves a gap only after a user message" {
     const terminal = @import("TerminalText.zig");
-    const row_text = @import("testing/row_text.zig");
     var user: viewport.Sized(128, true) = .{};
-    try user.append(terminal.user_message_on ++ row_text.user_line ++ "hello\n" ++ terminal.user_message_off);
+    try user.append(terminal.user_message_on ++ "hello\n" ++ terminal.user_message_off);
     try user.prepare();
     var window: Window = .{};
     try window.append(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&user) }});
@@ -1668,7 +1667,7 @@ test "selection extraction keeps collapsed UserBody preview text" {
     var rendered: std.Io.Writer.Allocating = .init(gpa);
     defer rendered.deinit();
     var sink: QuoteTestSink = .{ .writer = &rendered.writer };
-    try View.userPrefix(&sink, false, 0);
+    try View.userPrefix(&sink, 0);
     var body: View.UserBody(*QuoteTestSink) = undefined;
     try body.init(&sink, source.len, false);
     try body.feed(source);

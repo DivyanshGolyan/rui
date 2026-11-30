@@ -615,7 +615,7 @@ class FramesTest(unittest.TestCase):
     def test_empty_composer_wait_rejects_pre_enter_draft_and_accepts_feed_message(self):
         wait = self.helper["frame_wait"]
         drafted = "\n".join(drawn_composer(["witness"]))
-        sent = "› witness\n" + "\n".join(drawn_composer([""]))
+        sent = "witness\n" + "\n".join(drawn_composer([""]))
         samples = [committed(drafted)._replace(cursor=Cursor(7, 1), visible=True),
                    committed(sent)._replace(cursor=Cursor(0, 2), visible=True),
                    committed(sent)._replace(cursor=Cursor(0, 2), visible=False)]
@@ -3183,7 +3183,7 @@ class UpgradeFramesTest(unittest.TestCase):
                 self.assertIn("Upgraded to {upgrade_version}", before["expect"])
                 self.assertNotIn("Upgraded to ", before["absent"])
                 self.assertNotIn("alt+i info", before["expect"])
-                after_only = "› Upgrade witness\n gpt-6.1-sol · low"
+                after_only = "Upgrade witness\n gpt-6.1-sol · low"
                 self.assertFalse(all(text in after_only for text in before["expect"]))
             else:
                 before = state["comparison"]["before"]
@@ -3256,7 +3256,7 @@ class UpgradeFramesTest(unittest.TestCase):
                         prefix = " Upgrade witness".ljust(40) + ("|" if rule == "-" else "│") if split else ""
 
                         def chat(witness="Upgrade witness", rows=("retained draft",), footer=f"{model} · low"):
-                            return "\n".join(prefix + line for line in [" › " + witness,
+                            return "\n".join(prefix + line for line in [" " + witness,
                                               *(" " + row for row in drawn_composer(list(rows), footer, rule=rule))])
 
                         self.assertTrue(ready(chat()))
