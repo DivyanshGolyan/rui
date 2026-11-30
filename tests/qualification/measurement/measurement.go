@@ -28,7 +28,7 @@ import (
 	"github.com/shirou/gopsutil/v4/process"
 )
 
-const WireVersion = "40"
+const WireVersion = "39"
 
 const (
 	GoVersion         = "go1.27.1"
