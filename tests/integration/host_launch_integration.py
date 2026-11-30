@@ -275,7 +275,7 @@ def assert_configure_defaults(root, store, env):
     assert settings(addressed) == ("gpt-6-sol", [], "ask")
 
 
-LINE_DESCRIPTORS = 16
+LINE_DESCRIPTORS = DEFAULTS.line_capacity
 
 
 def managed_descriptor_rejection(store, env, limit):

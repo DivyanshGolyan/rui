@@ -113,6 +113,7 @@ test {
     _ = @import("domain/session_link.zig");
     _ = @import("rsql.zig");
     _ = @import("column_rules_tests.zig");
+    _ = @import("rule_probe_tests.zig");
     _ = @import("check_run.zig");
     _ = @import("gone.zig");
     _ = @import("schema.zig");

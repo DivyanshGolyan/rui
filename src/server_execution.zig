@@ -3368,7 +3368,7 @@ test "a leased model list waits behind every model slot, and its lease always go
         .lease = undefined,
         .store = undefined,
         .providers = &served,
-        .model_lists = .init(io, std.testing.allocator, &served),
+        .model_lists = .init(io, std.testing.allocator, &served, &.{}),
     };
     var host_parts: TestParts = undefined;
     host_parts.attach(&host, undefined);

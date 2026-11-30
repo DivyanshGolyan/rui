@@ -1,6 +1,5 @@
 const std = @import("std");
 const default_intake = @import("product_defaults.zig").intake_capacity;
-const line = @import("line.zig");
 
 pub const minimum_intake: usize = 10;
 pub const ordinary_exchange_descriptors: usize = @import("protocol.zig").max_request_contents + 2;
@@ -44,6 +43,7 @@ pub const Transport = union(enum) {
 pub fn calculate(
     inherited: usize,
     active_capacity: usize,
+    line_capacity: usize,
     ordinary_exchanges: usize,
     control_exchanges: usize,
     transport: Transport,
@@ -84,7 +84,7 @@ pub fn calculate(
     };
 
     const self_wake: usize = 2;
-    const lines: usize = line.capacity;
+    const lines: usize = line_capacity;
     var total = try add(inherited, fixed_host);
     total = try add(total, clients);
     total = try add(total, execution);
@@ -152,41 +152,41 @@ fn multiply(left: usize, right: usize) !usize {
 }
 
 test "requirement uses simultaneous owner populations rather than summing exclusive maxima" {
-    const linux = try calculate(3, 2, 10, 2, .requests, false, .linux);
+    const linux = try calculate(3, 2, 32, 10, 2, .requests, false, .linux);
     try std.testing.expectEqual(@as(usize, 3), linux.inherited);
     try std.testing.expectEqual(@as(usize, 8), linux.fixed_host);
     try std.testing.expectEqual(@as(usize, 62), linux.clients);
     try std.testing.expectEqual(@as(usize, 15), linux.execution);
     try std.testing.expectEqual(@as(usize, 0), linux.authentication);
     try std.testing.expectEqual(@as(usize, 2), linux.self_wake);
-    try std.testing.expectEqual(@as(usize, 16), linux.lines);
-    try std.testing.expectEqual(@as(usize, 106), linux.total);
+    try std.testing.expectEqual(@as(usize, 32), linux.lines);
+    try std.testing.expectEqual(@as(usize, 122), linux.total);
 
-    const managed = try calculate(3, 2, 10, 2, .requests, true, .linux);
+    const managed = try calculate(3, 2, 32, 10, 2, .requests, true, .linux);
     try std.testing.expectEqual(@as(usize, 6), managed.authentication);
-    try std.testing.expectEqual(@as(usize, 112), managed.total);
+    try std.testing.expectEqual(@as(usize, 128), managed.total);
 
-    const listing = try calculate(3, 2, 10, 2, .requests_and_model_list, false, .linux);
+    const listing = try calculate(3, 2, 32, 10, 2, .requests_and_model_list, false, .linux);
     try std.testing.expectEqual(@as(usize, 9), listing.fixed_host);
-    try std.testing.expectEqual(@as(usize, 107), listing.total);
+    try std.testing.expectEqual(@as(usize, 123), listing.total);
 
-    const without_transport = try calculate(3, 2, 10, 2, .none, false, .linux);
+    const without_transport = try calculate(3, 2, 32, 10, 2, .none, false, .linux);
     try std.testing.expectEqual(@as(usize, 7), without_transport.fixed_host);
-    try std.testing.expectEqual(@as(usize, 105), without_transport.total);
+    try std.testing.expectEqual(@as(usize, 121), without_transport.total);
 
-    const macos = try calculate(3, 2, 10, 2, .requests, true, .macos);
+    const macos = try calculate(3, 2, 32, 10, 2, .requests, true, .macos);
     try std.testing.expectEqual(@as(usize, 9), macos.fixed_host);
     try std.testing.expectEqual(@as(usize, 7), macos.authentication);
-    try std.testing.expectEqual(@as(usize, 114), macos.total);
+    try std.testing.expectEqual(@as(usize, 130), macos.total);
 }
 
 test "zero execution capacity has no unreachable preparation or spawn population" {
-    const requirement = try calculate(3, 0, 10, 2, .none, true, .linux);
+    const requirement = try calculate(3, 0, 32, 10, 2, .none, true, .linux);
     try std.testing.expectEqual(@as(usize, 0), requirement.execution);
     try std.testing.expectEqual(@as(usize, 0), requirement.authentication);
-    try std.testing.expectEqual(@as(usize, 90), requirement.total);
-    const listing = try calculate(3, 0, 10, 2, .requests_and_model_list, true, .linux);
-    try std.testing.expectEqual((try calculate(3, 0, 10, 2, .requests, true, .linux)).fixed_host, listing.fixed_host);
+    try std.testing.expectEqual(@as(usize, 106), requirement.total);
+    const listing = try calculate(3, 0, 32, 10, 2, .requests_and_model_list, true, .linux);
+    try std.testing.expectEqual((try calculate(3, 0, 32, 10, 2, .requests, true, .linux)).fixed_host, listing.fixed_host);
 }
 
 test "execution population compares exclusive steady and shared transition overlaps" {
@@ -203,7 +203,7 @@ test "execution population compares exclusive steady and shared transition overl
 test "requirement arithmetic rejects overflow" {
     try std.testing.expectError(
         error.DescriptorRequirementOverflow,
-        calculate(3, std.math.maxInt(usize), 10, 2, .requests, true, .linux),
+        calculate(3, std.math.maxInt(usize), 32, 10, 2, .requests, true, .linux),
     );
 }
 
@@ -225,11 +225,11 @@ test "intake fits the available limit without sacrificing its minimum" {
 test "catalog discovery reserves its sockets beyond model capacity including zero" {
     for ([_]usize{ 0, 1, 100 }) |capacity| {
         for ([_]std.Target.Os.Tag{ .linux, .macos }) |os_tag| {
-            const requests = try calculate(3, capacity, 10, 2, .requests, false, os_tag);
-            const catalog = try calculate(3, capacity, 10, 2, .{ .listings = 0 }, false, os_tag);
+            const requests = try calculate(3, capacity, 32, 10, 2, .requests, false, os_tag);
+            const catalog = try calculate(3, capacity, 32, 10, 2, .{ .listings = 0 }, false, os_tag);
             try std.testing.expectEqual(requests.fixed_host + 1, catalog.fixed_host);
             for ([_]usize{ 1, 2 }) |lists| {
-                const listings = try calculate(3, capacity, 10, 2, .{ .listings = lists }, false, os_tag);
+                const listings = try calculate(3, capacity, 32, 10, 2, .{ .listings = lists }, false, os_tag);
                 try std.testing.expectEqual(requests.fixed_host + 1 + lists, listings.fixed_host);
                 try std.testing.expectEqual(requests.execution, listings.execution);
             }
@@ -238,7 +238,7 @@ test "catalog discovery reserves its sockets beyond model capacity including zer
 }
 
 test "default managed Host budgets all creating-Message contents at a typical Linux limit" {
-    const requirement = try calculate(3, 100, 100, 3, .{ .listings = 0 }, true, .linux);
-    try std.testing.expectEqual(@as(usize, 1144), requirement.total);
-    try std.testing.expectEqual(@as(usize, 80), try fitIntake(requirement.total, 1024));
+    const requirement = try calculate(3, 100, 32, 100, 3, .{ .listings = 0 }, true, .linux);
+    try std.testing.expectEqual(@as(usize, 1160), requirement.total);
+    try std.testing.expectEqual(@as(usize, 77), try fitIntake(requirement.total, 1024));
 }

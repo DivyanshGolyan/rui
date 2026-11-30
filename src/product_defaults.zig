@@ -4,6 +4,8 @@ pub const active_capacity: usize = 100;
 
 pub const intake_capacity: usize = 100;
 
+pub const line_capacity: usize = 32;
+
 pub const host_shutdown_seconds = 10;
 
 pub const tools = blk: {
@@ -60,6 +62,7 @@ pub const output_reservation: u64 = 0;
 test "approved product defaults" {
     try std.testing.expectEqual(@as(usize, 100), active_capacity);
     try std.testing.expectEqual(@as(usize, 100), intake_capacity);
+    try std.testing.expectEqual(@as(usize, 32), line_capacity);
     var allowed = std.mem.splitScalar(u8, tools, ',');
     for (std.meta.fieldNames(@import("built_in_tool.zig").BuiltInTool)) |name| try std.testing.expectEqualStrings(name, allowed.next().?);
     try std.testing.expect(allowed.next() == null);

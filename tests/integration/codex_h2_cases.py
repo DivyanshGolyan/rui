@@ -15,11 +15,12 @@ import h2_fixture
 from host_process import dispose_all, HostDiagnostics, READY_TRANSPORT, retain_failure_state, start_ready_process
 import model_fixture as fixture
 import os_semantics
+from product_defaults import DEFAULTS
 
 
 ORDINARY_EXCHANGE_DESCRIPTORS = os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS
 DEFAULT_CLIENT_DESCRIPTORS = 100 * ORDINARY_EXCHANGE_DESCRIPTORS + 3
-LINE_DESCRIPTORS = 16
+LINE_DESCRIPTORS = DEFAULTS.line_capacity
 
 
 def assert_managed_descriptor_rejection(rejected, limit):
@@ -440,7 +441,7 @@ def named_key_connections_run():
         return {"name": name, "label": label, "base_url": f"https://localhost:{port}/{path}/v1",
                 "credential": {"kind": "key", "source": source, "placement": "bearer"},
                 "headers": [], "refusals": [], "formats": [{"family": "responses", "dialect": "openai-responses/2", "web_search": True}],
-                "assign": [], "models": {"list": "openai"}}
+                "assign": [], "models": {"list": "openai", "allow": ["custom-*" if name == "alpha" else "listed-*"]}}
     settings_file = private / "host.json"
     settings_file.write_text(json.dumps({"connections": [
         connection("alpha", "Alpha", "alpha", {"kind": "file", "path": str(alpha_key)}),
@@ -489,8 +490,16 @@ def named_key_connections_run():
             lists = {entry["connection"]: entry for entry in h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]}
             return lists if lists["alpha"]["source"] == "live" and lists["beta"]["source"] == "live" else None
         lists = fixture.wait_for(lists_published, "the alpha and beta model lists", timeout=20)
-        for name in ("alpha", "beta"):
-            assert [model["id"] for model in lists[name]["models"]] == ["custom-model", "listed-only-model"], lists[name]
+        assert lists["alpha"]["models"] == [{"id": "custom-model", "known": False}], lists
+        assert lists["beta"]["models"] == [{"id": "listed-only-model", "known": False}], lists
+        ticket = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="refresh", connection="alpha")
+        def observed():
+            result = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="observe", connection="alpha", instance=ticket["instance"], generation=ticket["generation"])
+            return result if result["status"] == "succeeded" else None
+        completion = fixture.wait_for(observed, "filtered alpha refresh", timeout=20)
+        refreshed = {entry["connection"]: entry for entry in completion["connections"]}
+        assert refreshed["alpha"]["models"] == [{"id": "custom-model", "known": False}], completion
+        assert refreshed["beta"]["models"] == [{"id": "listed-only-model", "known": False}], completion
         gets = {headers[b":path"]: headers for headers in provider_requests() if headers[b":method"] == b"GET"}
         assert set(gets) == {b"/alpha/v1/models", b"/beta/v1/models"}, sorted(gets)
         assert gets[b"/alpha/v1/models"][b"authorization"] == ("Bearer " + codex.OPENAI_KEY).encode(), gets[b"/alpha/v1/models"]

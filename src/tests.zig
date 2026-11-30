@@ -131,6 +131,7 @@ test {
     _ = @import("store.zig");
     _ = @import("session_list_golden_tests.zig");
     _ = @import("session_report_golden_tests.zig");
+    _ = @import("session_report_reply.zig");
     _ = @import("activity_golden_tests.zig");
     _ = @import("activity_reply.zig");
     _ = @import("server.zig");

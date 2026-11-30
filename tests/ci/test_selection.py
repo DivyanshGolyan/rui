@@ -1200,6 +1200,11 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(result["native_targets"], native, path)
             self.assertEqual(result["targets"], sorted(native + ["deep-modules"]), path)
 
+    def test_model_list_owner_selects_the_plan_refresh_fixture(self):
+        result = select(["src/ModelLists.zig"], "review", AVAILABLE)
+        self.assertIn("chatgpt-plan-integration", result["targets"])
+        self.assertIn("chatgpt-plan-integration", result["native_targets"])
+
     def test_codex_credential_values_keep_portable_and_native_owner_checks(self):
         for path in ("src/codex_credential_policy.zig", "src/codex_token_wire.zig"):
             result = select([path], "review", AVAILABLE)
@@ -2037,6 +2042,14 @@ if [ "$CHECK_TIMING" = 1 ]; then
 fi
 if [ "$CHECK_OVERLAP" = 1 ]; then
     touch "$GATE_DIR/$identity.started"
+    case "$TEST_PART:$identity" in
+        parallel-execution:admission_integration.sh.release|parallel-execution:peer_integration.py.release)
+            touch "$GATE_DIR/isolated.started"
+            test -e "$GATE_DIR/dispatch_integration.py.release.done" || exit 44
+            if [ "$base_fixture" = peer_integration.py ]; then
+                test -e "$GATE_DIR/admission_integration.sh.release.done" || exit 44
+            fi ;;
+    esac
     if [ "$base_fixture" = human_cli_integration.py ]; then
         while [ ! -e "$GATE_DIR/activity_integration.py.release.started" ]; do
             sleep 0.01
@@ -2490,7 +2503,7 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             "host_allocator_test.py release", "settings_integration.py release",
         }
         outputs = {}
-        for part in ("all", "execution", "callers", "parallel"):
+        for part in ("all", "execution", "parallel-execution", "callers", "parallel"):
             result, lines = self.run_part(part)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(lines), len(set(lines)), lines)
@@ -2505,6 +2518,7 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             "terminal_restoration_integration.py release", "canonical_failure_integration.py release",
         }
         self.assertEqual(outputs["parallel"], parallel_expected | {"native "})
+        self.assertEqual(outputs["parallel-execution"], outputs["execution"])
         self.assertEqual(outputs["execution"] & outputs["callers"], set())
         self.assertEqual(outputs["execution"] | outputs["callers"], parallel_expected)
         self.assertIn("dispatch_integration.py release", outputs["execution"])
@@ -2537,6 +2551,13 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
                  "descriptor_capacity_integration.py")
         result, _ = self.run_part("parallel", overlap=True, hold=" ".join(peers))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_parallel_execution_drains_failed_peers_before_stale_socket_fixtures(self):
+        result, lines = self.run_part("parallel-execution", fail="dispatch_integration.py peer_integration.py",
+                                      overlap=True, hold="dispatch_integration.py")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertEqual(self.failed_records(result, lines), {"dispatch", "peer"})
+        self.assertEqual(lines[-2:], ["admission_integration.sh release", "peer_integration.py release"])
 
     def test_failure_or_invalid_part_cannot_report_success(self):
         complete = {}

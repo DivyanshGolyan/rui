@@ -289,8 +289,9 @@ pub const McpServer = struct {
 pub const Interface = struct {
     dir: PathKind(max_runtime_dir_bytes, .interface) = .{ .anchored = true },
     lifetime: Choice(Lifetime, .detached) = .{},
+    line_capacity: Count(usize, 1, 4096, defaults.line_capacity) = .{},
     pub const Lifetime = enum { detached, stdin };
-    pub const doc = .{ .dir = "Private interface directory. Default: the Host directory; MySQL requires an explicit directory.", .lifetime = "detached: until stopped; stdin: also stop when stdin closes." };
+    pub const doc = .{ .dir = "Private interface directory. Default: the Host directory; MySQL requires an explicit directory.", .lifetime = "detached: until stopped; stdin: also stop when stdin closes.", .line_capacity = "How many live lines the interface holds open at once. Background lines leave the last quarter for interactive clients." };
 };
 pub const Execution = struct {
     active_capacity: Count(usize, 0, std.math.maxInt(usize), defaults.active_capacity) = .{},

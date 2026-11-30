@@ -170,6 +170,7 @@ pub const Reply = struct {
             },
             .content => |value| {
                 std.debug.assert(self.body == .none);
+                self.body = .{ .content = .{ .public = value.public } };
                 try self.setContent(value.location, value.start, value.stream, value.public);
             },
         }
@@ -208,7 +209,6 @@ pub const Reply = struct {
     }
 
     fn setContent(self: *Reply, location: store_module.ContentLocation, from: u64, stream: bool, public: bool) !void {
-        self.body = .{ .content = .{ .public = public } };
         self.body.content.reader.open(location);
         self.offset = from;
         const length = if (stream) location.reference.length - from else @min(location.reference.length - from, protocol.content_window_bytes);
@@ -268,12 +268,6 @@ pub const Reply = struct {
         if (count == 0) return error.ConnectionClosed;
         self.renew();
         return @intCast(count);
-    }
-
-    fn deliverBytes(self: *Reply, fd: std.posix.fd_t, bytes: []const u8) !void {
-        self.body = .{ .json = try self.allocator.dupe(u8, bytes) };
-        self.end = bytes.len;
-        try self.deliver(fd);
     }
 
     fn deliver(self: *Reply, fd: std.posix.fd_t) !void {
@@ -463,10 +457,10 @@ fn writeHttpUntil(io: std.Io, fd: std.posix.fd_t, status: u16, body: []const u8,
 }
 
 fn writeAll(io: std.Io, fd: std.posix.fd_t, bytes: []const u8) !void {
-    var reply: Reply = undefined;
-    reply.init(io, std.testing.allocator, null);
+    const owned = try std.testing.allocator.dupe(u8, bytes);
+    var reply: Reply = .{ .io = io, .allocator = std.testing.allocator, .absolute_deadline = null, .body = .{ .json = owned }, .end = bytes.len };
     defer reply.deinit();
-    try reply.deliverBytes(fd, bytes);
+    try reply.deliver(fd);
 }
 
 test "reply delivery establishes nonblocking only when sending" {

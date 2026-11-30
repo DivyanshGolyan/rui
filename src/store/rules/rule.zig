@@ -16,6 +16,7 @@ pub const Expr = union(enum) {
     case: Case,
     exists: *const Select,
     count: *const Select,
+    scalar: *const Scalar,
     between: Between,
     in_list: InList,
     group: *const Expr,
@@ -73,6 +74,7 @@ pub const Join = struct {
     kind: Kind = .left,
 };
 
+/// `alias` is empty when the FROM table has none; then the table's own columns read as bare names.
 /// `index` is the base table's hint, written `@index(name)` after its alias; the rules read it not at all.
 pub const Select = struct {
     table: []const u8,
@@ -81,6 +83,18 @@ pub const Select = struct {
     joins: []const Join = &.{},
     where: Expr,
 };
+
+/// `(SELECT value FROM ... WHERE ... [ORDER BY term [DESC],...] [LIMIT 1])`: the first row's `value`, NULL when no row matches.
+/// Without an ORDER BY two matching rows are refused, since SQL would pick either one.
+pub const Scalar = struct {
+    value: Expr,
+    query: Select,
+    order: []const Order = &.{},
+    limit: bool = false,
+};
+
+/// An ORDER BY term: a column, ascending unless `desc`.
+pub const Order = struct { column: Expr.Col, desc: bool = false };
 
 /// The rule value written as `text`, the Rui SQL `render` gives back byte for byte. A `{name}` hole takes `holes.name`:
 /// a rule value is spliced as a subtree, an integer is a literal, a string is a table alias (`{alias}.column`), and a list of
@@ -195,6 +209,16 @@ fn Parser(comptime Holes: type) type {
                 self.expect(")");
                 return .{ .count = &query };
             }
+            if (self.eat("(SELECT ")) {
+                const value = self.operand();
+                self.expect(" FROM ");
+                const query = self.select();
+                const order = self.orderBy();
+                const limit = self.eat(" LIMIT 1");
+                self.expect(")");
+                const scalar: Scalar = .{ .value = value, .query = query, .order = order, .limit = limit };
+                return .{ .scalar = &scalar };
+            }
             if (self.eat("(")) {
                 const inner = self.disjunction();
                 self.expect(")");
@@ -301,10 +325,44 @@ fn Parser(comptime Holes: type) type {
             return name;
         }
 
+        /// True when the next word after a space is a table alias rather than a clause keyword, so a FROM table may have none.
+        fn aliasAhead(self: *Self) bool {
+            if (!std.mem.startsWith(u8, self.text[self.at..], " ")) return false;
+            const saved = self.at;
+            self.at += 1;
+            const next = self.peekWord();
+            self.at = saved;
+            return next.len != 0 and !std.mem.eql(u8, next, "WHERE") and !std.mem.eql(u8, next, "JOIN") and !std.mem.eql(u8, next, "LEFT");
+        }
+
+        fn peekWord(self: *Self) []const u8 {
+            var end = self.at;
+            while (end < self.text.len and (std.ascii.isAlphanumeric(self.text[end]) or self.text[end] == '_')) end += 1;
+            return self.text[self.at..end];
+        }
+
+        /// The optional ` ORDER BY term [DESC],...` of a scalar subquery; empty when absent.
+        fn orderBy(self: *Self) []const Order {
+            if (!self.eat(" ORDER BY ")) return &.{};
+            var terms: []const Order = &.{self.orderTerm()};
+            while (self.eat(",")) terms = terms ++ &[_]Order{self.orderTerm()};
+            return terms;
+        }
+
+        /// One ORDER BY term: a column. SQL reads an integer, bare or in parentheses, as a projected column's position, and the
+        /// Store orders only by columns, so the grammar takes nothing else.
+        fn orderTerm(self: *Self) Order {
+            const value = self.operand();
+            if (value != .col) self.fail("an ORDER BY term is a column");
+            return .{ .column = value.col, .desc = self.eat(" DESC") };
+        }
+
         fn select(self: *Self) Select {
             const table = self.word();
-            self.expect(" ");
-            const alias = self.word();
+            const alias = if (self.aliasAhead()) blk: {
+                self.expect(" ");
+                break :blk self.word();
+            } else "";
             const index: ?[]const u8 = if (self.eat(" @index(")) self.indexHint() else null;
             var joins: []const Join = &.{};
             while (true) {
@@ -316,6 +374,8 @@ fn Parser(comptime Holes: type) type {
                 joins = joins ++ &[_]Join{.{ .table = joined_table, .alias = joined_alias, .on = self.disjunction(), .kind = kind }};
             }
             self.expect(" WHERE ");
+            // A bare column reads an unaliased table, so that table stands alone: beside a join a bare name could mean either.
+            if (alias.len == 0 and joins.len != 0) self.fail("a FROM table without an alias takes no JOIN");
             return .{ .table = table, .alias = alias, .index = index, .joins = joins, .where = self.disjunction() };
         }
     };
@@ -352,42 +412,44 @@ pub fn render(comptime expr: Expr) []const u8 {
             .all => |parts| joined(parts, " AND "),
             .any => |parts| joined(parts, " OR "),
             .one_of => |s| oneOfText(s),
-            .coalesce => |parts| "coalesce(" ++ joinedPlain(parts, ",") ++ ")",
+            .coalesce => |parts| "coalesce(" ++ joined(parts, ",") ++ ")",
             .case => |c| "CASE" ++ armsText(c.arms) ++ (if (c.otherwise) |otherwise| " ELSE " ++ render(otherwise.*) else "") ++ " END",
             .between => |b| operand(b.value.*) ++ " BETWEEN " ++ operand(b.low.*) ++ " AND " ++ operand(b.high.*),
-            .in_list => |l| operand(l.value.*) ++ " IN (" ++ joinedPlain(l.items, ",") ++ ")",
+            .in_list => |l| operand(l.value.*) ++ " IN (" ++ joined(l.items, ",") ++ ")",
             .group => |inner| "(" ++ render(inner.*) ++ ")",
-            .call => |c| c.name.spelling() ++ "(" ++ joinedPlain(c.args, ",") ++ ")",
-            .exists => |query| "EXISTS(" ++ selectText("1", query.*) ++ ")",
-            .count => |query| "(" ++ selectText("count(*)", query.*) ++ ")",
+            .call => |c| c.name.spelling() ++ "(" ++ joined(c.args, ",") ++ ")",
+            .exists => |query| "EXISTS(" ++ selectText("1", query.*, "") ++ ")",
+            .count => |query| "(" ++ selectText("count(*)", query.*, "") ++ ")",
+            .scalar => |s| scalarText(s.*),
         };
+    }
+}
+
+fn scalarText(comptime s: Scalar) []const u8 {
+    comptime {
+        var tail: []const u8 = "";
+        for (s.order, 0..) |term, index| tail = tail ++ (if (index == 0) " ORDER BY " else ",") ++ render(.{ .col = term.column }) ++ (if (term.desc) " DESC" else "");
+        if (s.limit) tail = tail ++ " LIMIT 1";
+        return "(" ++ selectText(operand(s.value), s.query, tail) ++ ")";
     }
 }
 
 fn operand(comptime expr: Expr) []const u8 {
     return switch (expr) {
-        .col, .int, .text, .null_value, .param, .coalesce, .case, .count, .exists, .call, .group => render(expr),
+        .col, .int, .text, .null_value, .param, .coalesce, .case, .count, .exists, .scalar, .call, .group => render(expr),
         .all, .any, .not, .cmp, .is_null, .is_not_null, .one_of, .between, .in_list => "(" ++ render(expr) ++ ")",
     };
 }
 
+/// The parts joined by `separator`; a disjunction inside a conjunction keeps its parentheses.
 fn joined(comptime parts: []const Expr, comptime separator: []const u8) []const u8 {
     comptime {
-        if (parts.len == 0) @compileError("rule: a conjunction or disjunction needs a member");
+        if (parts.len == 0) @compileError("rule: a list of operands needs a member");
         var out: []const u8 = "";
         for (parts, 0..) |part, index| {
             const nested = part == .any and std.mem.eql(u8, separator, " AND ");
             out = out ++ (if (index == 0) "" else separator) ++ (if (nested) "(" ++ render(part) ++ ")" else render(part));
         }
-        return out;
-    }
-}
-
-fn joinedPlain(comptime parts: []const Expr, comptime separator: []const u8) []const u8 {
-    comptime {
-        if (parts.len == 0) @compileError("rule: a call, coalesce or IN list needs a member");
-        var out: []const u8 = "";
-        for (parts, 0..) |part, index| out = out ++ (if (index == 0) "" else separator) ++ render(part);
         return out;
     }
 }
@@ -425,11 +487,12 @@ fn identifierOk(comptime name: []const u8) void {
     for (name) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') @compileError("rule: a name is letters, digits and underscores: " ++ name);
 }
 
-fn selectText(comptime projection: []const u8, comptime query: Select) []const u8 {
+/// The SELECT with its FROM table, hint, joins and WHERE clause; `tail` is the text after the WHERE (ORDER BY, LIMIT 1).
+fn selectText(comptime projection: []const u8, comptime query: Select, comptime tail: []const u8) []const u8 {
     comptime {
         identifierOk(query.table);
-        identifierOk(query.alias);
-        var out: []const u8 = "SELECT " ++ projection ++ " FROM " ++ query.table ++ " " ++ query.alias;
+        if (query.alias.len != 0) identifierOk(query.alias);
+        var out: []const u8 = "SELECT " ++ projection ++ " FROM " ++ query.table ++ (if (query.alias.len == 0) "" else " " ++ query.alias);
         if (query.index) |name| {
             identifierOk(name);
             out = out ++ " @index(" ++ name ++ ")";
@@ -439,7 +502,7 @@ fn selectText(comptime projection: []const u8, comptime query: Select) []const u
             identifierOk(join.alias);
             out = out ++ (if (join.kind == .left) " LEFT JOIN " else " JOIN ") ++ join.table ++ " " ++ join.alias ++ " ON " ++ render(join.on);
         }
-        return out ++ " WHERE " ++ render(query.where);
+        return out ++ " WHERE " ++ render(query.where) ++ tail;
     }
 }
 
@@ -499,4 +562,16 @@ test "SH-180 a CASE hole splices a rule value, an alias and a set into its arms"
         "CASE WHEN m.kind IN ('x','y') THEN m.id<=s.cutoff ELSE m.n END=1",
         comptime render(of("CASE WHEN {m}.kind IN {kinds} THEN {inner} ELSE {m}.n END=1", .{ .m = "m", .inner = inner, .kinds = &[_][]const u8{ "x", "y" } })),
     );
+}
+
+test "SH-180 a scalar subquery renders the text it parses from, with an alias or without, an ORDER BY and LIMIT 1 as written" {
+    const texts = .{
+        "coalesce(m.source_action_id,(SELECT v.action_id FROM action_value v WHERE v.admission_id=m.admission_id))",
+        "EXISTS(SELECT 1 FROM message_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM session_stop WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))",
+        "(SELECT t.a FROM t t WHERE t.k=1 ORDER BY t.a,t.b DESC LIMIT 1)>0",
+        "(SELECT t.a FROM t t WHERE t.k=1 ORDER BY t.a,t.b DESC)>0",
+        "(SELECT t.a FROM t t WHERE t.k=1) IS NULL",
+        "(SELECT 1 FROM t @index(t_by_k) WHERE k=1)=1",
+    };
+    inline for (texts) |text| try std.testing.expectEqualStrings(text, comptime render(of(text, .{})));
 }
