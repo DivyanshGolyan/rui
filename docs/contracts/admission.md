@@ -38,6 +38,9 @@ A named built-in connection is accepted even when this Host does not serve it; a
 A creation lacking a model, a Workspace (standalone) or an undefaultable connection is refused once as `missing_settings`, listing every missing one in the order model, workspace, connection ([#937](https://github.com/DivyanshGolyan/rui/issues/937)); the Store saves the list so a replay returns it.
 A Skills reload carrying any setting, preset or `require_model` is refused `settings_on_reload`.
 
+A connection's `models.allow` limits model selection on fresh configuration and Message admission. The Host refuses a disallowed selected model as `model_not_allowed`, including a model on an inherited connection or an already-bound Session. A committed answer replays unchanged after the Host policy changes.
+Existing configuration validation, including missing required settings and invalid Workspace, takes precedence over `model_not_allowed`. A preset supplies its model before this validation.
+
 A standalone creation carries the caller's Workspace even without Bash; a child inherits its parent's.
 Workspace is immutable after creation.
 Creation commits Session, baseline, Workspace bookkeeping, access scope and request answer atomically.
