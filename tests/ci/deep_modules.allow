@@ -130,7 +130,6 @@ scattered-transition host_launch.Result.outcome
 scattered-transition input_media.Jpeg.stage
 scattered-transition input_media.Jpeg.table_phase
 scattered-transition input_parts.Identity.kind
-scattered-transition mcp/listen.Line.state
 scattered-transition model_adapter.Preparation.MemoSpan.source
 scattered-transition model_adapter.Preparation.State.emission
 scattered-transition model_adapter.Preparation.State.stage
