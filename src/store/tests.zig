@@ -111,6 +111,7 @@ test {
     _ = @import("creator_tests.zig");
     _ = @import("domain/configuration.zig");
     _ = @import("domain/session_obligation.zig");
+    _ = @import("domain/session_link.zig");
     _ = @import("rsql.zig");
     _ = @import("column_rules_tests.zig");
     _ = @import("check_run.zig");
