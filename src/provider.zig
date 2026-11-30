@@ -158,6 +158,7 @@ pub const Options = struct {
     observation: HeaderObservation = .{},
     scratch_path: []const u8,
     budget: ScratchBudget,
+    credentials: *Credentials,
     listing_urls: ListingArray(?[]const u8) = .initFill(null),
     wake: ?child_exit_wake.Wake = null,
 };
@@ -218,6 +219,12 @@ pub const Credentials = struct {
     mutex: std.Io.Mutex = .init,
     head: ?*SharedCredential = null,
 
+    /// The owner of a Credentials value calls this after every reactor that borrows it is gone.
+    pub fn deinit(self: *Credentials) void {
+        std.debug.assert(self.head == null);
+        self.* = undefined;
+    }
+
     pub fn share(self: *Credentials, access_token: []const u8, account_id: []const u8) error{OutOfMemory}!*SharedCredential {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -277,7 +284,7 @@ pub const Reactor = struct {
     observation: HeaderObservation,
     scratch_path: []const u8,
     budget: ScratchBudget,
-    credentials: Credentials,
+    credentials: *Credentials,
     listing_endpoints: ListingArray(?h2.Endpoint),
     catalog_endpoint_error: ?h2.EndpointError,
     listings: ListingArray(?*ListingFetch),
@@ -308,7 +315,7 @@ pub const Reactor = struct {
             .observation = options.observation,
             .scratch_path = options.scratch_path,
             .budget = options.budget,
-            .credentials = .{ .allocator = allocator, .io = io },
+            .credentials = options.credentials,
             .listing_endpoints = .initFill(null),
             .catalog_endpoint_error = null,
             .listings = .initFill(null),
@@ -375,7 +382,7 @@ pub const Reactor = struct {
     }
 
     pub fn deinit(self: *Reactor) void {
-        std.debug.assert(self.credentials.head == null and !self.listingPending());
+        std.debug.assert(!self.listingPending());
         self.client.deinit();
         self.* = undefined;
     }
@@ -938,8 +945,11 @@ test "EXR-109 Reactor signals the dispatch wake it was given when a failure is r
     for ([_]bool{ false, true }) |given| {
         var used: std.atomic.Value(u64) = .init(0);
         var event: std.Io.Event = .unset;
+        var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+        defer credentials.deinit();
         var reactor: Reactor = undefined;
         try reactor.initForTesting(std.testing.allocator, std.testing.io, .{
+            .credentials = &credentials,
             .endpoints = .{},
             .capacity = 1,
             .inactivity_seconds = 1,
@@ -968,6 +978,8 @@ test "Reactor registers every provider and independent listing subset without en
     };
     for (0..8) |served_mask| for (0..8) |listing_mask| {
         var used: std.atomic.Value(u64) = .init(0);
+        var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+        defer credentials.deinit();
         var reactor: Reactor = undefined;
         var options: Options = .{
             .endpoints = .{},
@@ -975,6 +987,7 @@ test "Reactor registers every provider and independent listing subset without en
             .inactivity_seconds = 1,
             .scratch_path = "/nonexistent",
             .budget = .{ .used = &used, .limit = 1 },
+            .credentials = &credentials,
         };
         for (request_urls, provider_route.built_in_names, 0..) |value, name, bit| {
             if (served_mask & (@as(usize, 1) << @intCast(bit)) != 0) try options.endpoints.set(name, value);
@@ -1003,9 +1016,13 @@ test "EXR-102 Reactor registers every served connection's request and listing en
         .inactivity_seconds = 1,
         .scratch_path = "/nonexistent",
         .budget = undefined,
+        .credentials = undefined,
     };
     var used: std.atomic.Value(u64) = .init(0);
     options.budget = .{ .used = &used, .limit = 1 };
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer credentials.deinit();
+    options.credentials = &credentials;
     var request_urls: [connection.max_served][48]u8 = undefined;
     var listing_urls: [connection.max_served][48]u8 = undefined;
     var names: [connection.max_served][8]u8 = undefined;
@@ -1035,8 +1052,11 @@ test "EXR-102 Reactor holds an endpoint for every name of a full served set" {
         try endpoints.set(connection.Name.parse(name).?, url);
     }
     var used: std.atomic.Value(u64) = .init(0);
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer credentials.deinit();
     var reactor: Reactor = undefined;
     try reactor.initForTesting(std.testing.allocator, std.testing.io, .{
+        .credentials = &credentials,
         .endpoints = endpoints,
         .capacity = 1,
         .inactivity_seconds = 1,
@@ -1121,7 +1141,8 @@ test "a Transfer's credential use ends at its first response head, once" {
     reactor.io = std.testing.io;
     reactor.observation = .{};
     reactor.listings = .initFill(null);
-    reactor.credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    reactor.credentials = &credentials;
     var transfer: Transfer = undefined;
     transfer.reactor = &reactor;
     transfer.allowance_source = null;
@@ -1143,7 +1164,8 @@ test "a Transfer's credential use ends at its first response head, once" {
 
 test "a Transfer that fails to start releases its credential use" {
     var reactor: Reactor = undefined;
-    reactor.credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    reactor.credentials = &credentials;
     var transfer: Transfer = undefined;
     var retained: ?named_scratch.Owner = null;
     var request: PreparedRequest = undefined;
@@ -1510,7 +1532,8 @@ test "CM-50 allowance final head stays bound to its issued attempt" {
     reactor.io = std.testing.io;
     reactor.observation = .{};
     reactor.listings = .initFill(null);
-    reactor.credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    reactor.credentials = &credentials;
     var a: Transfer = undefined;
     var b: Transfer = undefined;
     for ([_]*Transfer{ &a, &b }) |transfer| {
@@ -1570,7 +1593,8 @@ test "CM-51 allowance numeric fields reject invalid and conflicting values witho
     reactor.io = std.testing.io;
     reactor.observation = .{};
     reactor.listings = .initFill(null);
-    reactor.credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    reactor.credentials = &credentials;
     var transfer: Transfer = undefined;
     transfer.reactor = &reactor;
     transfer.timing = null;
@@ -1602,6 +1626,8 @@ test "CM-52 allowance Transfer start freezes native attempt and defaults off" {
     const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
     const budget = ScratchBudget{ .used = &used, .limit = 4096 };
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = io };
+    defer credentials.deinit();
     var reactor: Reactor = undefined;
     var endpoints = builtInEndpoints(.{
         .codex = "http://127.0.0.1:1/codex",
@@ -1611,6 +1637,7 @@ test "CM-52 allowance Transfer start freezes native attempt and defaults off" {
     try endpoints.set(connection.Name.parse("alpha").?, "http://127.0.0.1:1/alpha");
     try reactor.initForTesting(std.testing.allocator, io, .{
         .endpoints = endpoints,
+        .credentials = &credentials,
         .capacity = 1,
         .inactivity_seconds = 1,
         .scratch_path = root,
@@ -1661,7 +1688,8 @@ test "CM-53 allowance callback handles extreme and sparse final heads" {
     reactor.io = std.testing.io;
     reactor.observation = .{};
     reactor.listings = .initFill(null);
-    reactor.credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    reactor.credentials = &credentials;
     const cases = [_]struct { value: []const u8, invalid: bool }{
         .{ .value = "-1", .invalid = true },
         .{ .value = "inf", .invalid = true },
