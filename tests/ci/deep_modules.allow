@@ -30,10 +30,6 @@ field-leak DraftEditor.DraftEditor.area
 field-leak DraftEditor.DraftEditor.rejected
 field-leak OverviewLines.SessionControls.caps
 field-leak OverviewLines.Settings.props
-field-leak Palette.Palette.max_height
-field-leak Palette.Palette.menu
-field-leak Palette.Palette.on_select
-field-leak Palette.Palette.userdata
 field-leak Root.Root.bottom
 field-leak Root.Root.divider
 field-leak Root.Root.input

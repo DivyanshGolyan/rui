@@ -447,6 +447,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.screen.setWidth(self.viewCaps().width);
     self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
+    self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
     return self.widget();
 }
@@ -1270,11 +1271,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_input.composer.known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown);
     var palette: ?vxfw.Widget = null;
     if (self.app_consent.request == null) if (menu_frame != null) {
-        self.app_palette.menu = &self.menu;
-        self.app_palette.setCaps(caps);
-        self.app_palette.max_height = @max(1, ctx.max.height.? / 3 -| 1);
-        self.app_palette.userdata = self;
-        self.app_palette.on_select = appSelectCommand;
+        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1) });
         palette = self.app_palette.widget();
     };
     const now_ms = self.nowMs();
