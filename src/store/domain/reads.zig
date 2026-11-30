@@ -326,7 +326,7 @@ pub const queued = rsql.Read(.{
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.source_admission_id=m.admission_id AND e.session_position<=?2) OR " ++
         "EXISTS(SELECT 1 FROM session_stop s WHERE s.session_ref=?1 AND s.admission_cutoff>=m.admission_id AND s.position<=?2) AS taken," ++
         "c.byte_length,c.digest,c.private,c.form " ++
-        "FROM message_admission m @index(message_admission_person) LEFT JOIN content c ON c.content_id=m.content_id WHERE m.session_ref=?1 AND " ++ sourced_input.personSql("m") ++ " " ++
+        "FROM message_admission m @index(message_admission_person) LEFT JOIN content c ON c.content_id=m.content_id WHERE m.session_ref=?1 AND " ++ rules.render(sourced_input.person("m")) ++ " " ++
         "AND m.admission_position<=?2 ORDER BY m.admission_position DESC",
     .Args = struct { session: []const u8, position: u64 },
     .Row = struct { admission_id: rsql.Positive, admission_position: rsql.Positive, taken: bool, byte_length: ?u64, digest: ?[32]u8, private: ?bool, form: ?u8 },
@@ -457,7 +457,7 @@ pub fn publicEntryRead(comptime columns: []const u8, comptime also: []const u8, 
 
 pub fn publicEntryColumns(comptime also: []const u8) []const u8 {
     return "CASE WHEN " ++ also ++ "(c.content_id IS NOT NULL AND c.private=0 AND t.session_ref=e.session_ref AND " ++
-        "((e.entry_kind=1 AND m.session_ref=e.session_ref AND m.turn_id=e.turn_id AND m.content_id=e.content_id AND " ++ sourced_input.actionConsistentSql("m") ++ ") OR " ++
+        "((e.entry_kind=1 AND m.session_ref=e.session_ref AND m.turn_id=e.turn_id AND m.content_id=e.content_id AND " ++ rules.render(sourced_input.actionConsistent("m")) ++ ") OR " ++
         "(e.entry_kind=3 AND o.purpose=0 AND o.session_ref=e.session_ref AND o.turn_id=e.turn_id " ++
         "AND item.item_kind=2 AND item.message_content_id=e.content_id AND item.session_ref=e.session_ref " ++
         "AND item.session_position=e.session_position AND item.attempt_ordinal=o.attempt_ordinal " ++
@@ -1239,7 +1239,7 @@ const activity_message = rsql.Read(.{
     .sql = "SELECT m.command_key,m.turn_id,m.content_id," ++
         "EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=m.session_ref AND e.source_admission_id=m.admission_id AND e.session_position<=?2) AS applied," ++
         "EXISTS(SELECT 1 FROM session_stop s WHERE s.session_ref=m.session_ref AND s.admission_cutoff>=m.admission_id AND s.position<=?2) AS excluded," ++
-        sourced_input.consistentSql("m", "c") ++ " " ++
+        rules.render(sourced_input.consistent("m", "c")) ++ " " ++
         "AND (m.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
         "WHERE e.source_admission_id=m.admission_id AND e.session_ref=m.session_ref AND e.turn_id=m.turn_id AND e.content_id=m.content_id))) AS consistent," ++
         "m.admitted_at,m.source_kind,m.sender_session_ref," ++ sourced_input.actionIdSql("m") ++ " AS source_action_id FROM message_admission m " ++

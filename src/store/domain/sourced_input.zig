@@ -3,6 +3,7 @@ const command_domain = @import("command.zig");
 const content_string = @import("../../content_string.zig");
 const idempotency_key = @import("../../idempotency_key.zig");
 const rsql = @import("../rsql.zig");
+const rules = @import("../rules/rule.zig");
 const SourceKind = @import("../../source_kind.zig").SourceKind;
 
 pub const Source = union(enum) {
@@ -21,28 +22,33 @@ pub const Source = union(enum) {
     }
 };
 
-pub fn personSql(comptime m: []const u8) []const u8 {
-    return m ++ ".source_kind=1";
+pub fn actionIdSql(comptime m: []const u8) []const u8 {
+    return "coalesce(" ++ m ++ ".source_action_id,(SELECT v.action_id FROM action_value v WHERE v.admission_id=" ++ m ++ ".admission_id))";
 }
 
-pub fn messageSql(comptime m: []const u8) []const u8 {
-    return m ++ ".source_kind IN (1,2)";
+pub fn person(comptime m: []const u8) rules.Expr {
+    return rules.of("{m}.source_kind=1", .{ .m = m });
 }
 
-pub fn actionIdSql(comptime message: []const u8) []const u8 {
-    return "coalesce(" ++ message ++ ".source_action_id,(SELECT v.action_id FROM action_value v WHERE v.admission_id=" ++ message ++ ".admission_id))";
+pub fn message(comptime m: []const u8) rules.Expr {
+    return rules.of("{m}.source_kind IN (1,2)", .{ .m = m });
 }
 
-pub fn actionConsistentSql(comptime message: []const u8) []const u8 {
-    return "(" ++ message ++ ".source_action_id IS NULL OR EXISTS(" ++
-        "SELECT 1 FROM action_operation source WHERE source.action_id=" ++ message ++ ".source_action_id AND source.session_ref=" ++ message ++
-        ".session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=" ++ message ++ ".content_id)) AND ((" ++ message ++ ".source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=" ++ message ++ ".admission_id)) OR (" ++ message ++ ".source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=" ++ message ++ ".admission_id AND v.content_id=" ++ message ++ ".content_id AND source.session_ref=" ++ message ++ ".session_ref AND source.background_position IS NOT NULL)))";
+pub fn actionConsistent(comptime m: []const u8) rules.Expr {
+    return rules.of("({m}.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id={m}.source_action_id AND source.session_ref={m}.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id={m}.content_id)) AND (({m}.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id={m}.admission_id)) OR ({m}.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id={m}.admission_id AND v.content_id={m}.content_id AND source.session_ref={m}.session_ref AND source.background_position IS NOT NULL)))", .{ .m = m });
 }
 
-pub fn consistentSql(comptime message: []const u8, comptime command: []const u8) []const u8 {
-    return command ++ ".kind=2 AND " ++ command ++ ".accepted=1 AND " ++
-        command ++ ".target=" ++ message ++ ".session_ref AND " ++
-        command ++ ".primary_content_id=" ++ message ++ ".content_id AND " ++ actionConsistentSql(message);
+pub fn consistent(comptime m: []const u8, comptime command: []const u8) rules.Expr {
+    return rules.of("{command}.kind=2 AND {command}.accepted=1 AND {command}.target={m}.session_ref AND {command}.primary_content_id={m}.content_id AND {action}", .{ .m = m, .command = command, .action = actionConsistent(m) });
+}
+
+test "sourced input rules render the text the source statements were built from" {
+    try std.testing.expectEqualStrings("m.source_kind=1", comptime rules.render(person("m")));
+    try std.testing.expectEqualStrings("message_admission.source_kind=1", comptime rules.render(person("message_admission")));
+    try std.testing.expectEqualStrings("m.source_kind IN (1,2)", comptime rules.render(message("m")));
+    try std.testing.expectEqualStrings("(m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(actionConsistent("m")));
+    try std.testing.expectEqualStrings("command.kind=2 AND command.accepted=1 AND command.target=m.session_ref AND command.primary_content_id=m.content_id AND (m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(consistent("m", "command")));
+    try std.testing.expectEqualStrings("c.kind=2 AND c.accepted=1 AND c.target=m.session_ref AND c.primary_content_id=m.content_id AND (m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(consistent("m", "c")));
 }
 
 const admit_message = rsql.Write(.{

@@ -257,7 +257,7 @@ pub const FirstCandidates = struct {
 
 pub fn personMessageSql(comptime session: []const u8) []const u8 {
     return "SELECT admitted_at FROM message_admission @index(message_admission_person) " ++
-        "WHERE session_ref=" ++ session ++ " AND " ++ sourced_input.personSql("message_admission") ++ " ORDER BY admission_position DESC LIMIT 1";
+        "WHERE session_ref=" ++ session ++ " AND " ++ rules.render(sourced_input.person("message_admission")) ++ " ORDER BY admission_position DESC LIMIT 1";
 }
 
 pub const person_message = rsql.Read(.{

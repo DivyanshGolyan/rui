@@ -9,6 +9,7 @@ const parts = @import("content_parts.zig");
 const input_parts = @import("../../input_parts.zig");
 const action_read = @import("action_read.zig");
 const sourced_input = @import("sourced_input.zig");
+const rules = @import("../rules/rule.zig");
 const Mapped = @import("../../os/pages.zig").Mapped;
 
 pub const Progress = union(enum) {
@@ -95,7 +96,7 @@ fn resolve(a: anytype, session: []const u8, owner: content_value.Owner) !content
 
 const message = rsql.Read(.{
     .sql = "SELECT m.content_id,c.byte_length,c.digest,c.private,c.form,CASE WHEN " ++
-        sourced_input.consistentSql("m", "command") ++
+        rules.render(sourced_input.consistent("m", "command")) ++
         " AND (m.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
         "WHERE e.source_admission_id=m.admission_id AND e.session_ref=m.session_ref AND e.turn_id=m.turn_id AND e.content_id=m.content_id))) " ++
         "THEN 1 ELSE 0 END AS consistent FROM message_admission m LEFT JOIN content c ON c.content_id=m.content_id " ++
