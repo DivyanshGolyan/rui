@@ -1114,7 +1114,7 @@ pub const Current = struct {
         try writer.writeAll("]");
     }
 
-    noinline fn read(io: std.Io, file: std.Io.File, bytes: u64, session: []const u8, visitor: ?AttentionVisitor) !CurrentReply {
+    noinline fn read(io: std.Io, file: std.Io.File, bytes: u64, session: []const u8, visitor: ?CurrentSource(Attention).Visitor) !CurrentReply {
         const RecentRows = struct {
             rows: [10]Recent = undefined,
             count: usize = 0,
@@ -1147,9 +1147,9 @@ pub const Current = struct {
             first_message: OmittableJson(?JsonFirstMessage) = .{},
             selected_message: OmittableJson(?JsonString(protocol.max_key_bytes)) = .{},
             recent_messages: OmittableJson(RecentRows) = .{},
-            actions: OmittableJson(struct { count: Count, unresolved: AttentionRows(.unresolved), resolved: AttentionRows(.resolved) }) = .{},
-            rejected_calls: OmittableJson(struct { count: Count, items: AttentionRows(.rejected) }) = .{},
-            actionable_permissions: OmittableJson(AttentionRows(.actionable)) = .{},
+            actions: OmittableJson(struct { count: Count, unresolved: AttentionRows(Attention, Reference, .unresolved), resolved: AttentionRows(Attention, Reference, .resolved) }) = .{},
+            rejected_calls: OmittableJson(struct { count: Count, items: AttentionRows(Attention, Reference, .rejected) }) = .{},
+            actionable_permissions: OmittableJson(AttentionRows(Attention, Reference, .actionable)) = .{},
             execution: Execution,
         };
         if (bytes == 0) return error.InvalidObservation;
@@ -1162,7 +1162,7 @@ pub const Current = struct {
         var token_allocator = std.heap.FixedBufferAllocator.init(&token_storage);
         var reader = std.json.Reader.init(scanner_allocator.allocator(), &body.interface);
         defer reader.deinit();
-        var source: CurrentSource = .{ .reader = &reader, .visitor = visitor };
+        var source: CurrentSource(Attention) = .{ .reader = &reader, .visitor = visitor };
         const wire = try std.json.parseFromTokenSourceLeaky(Wire, token_allocator.allocator(), &source, .{ .ignore_unknown_fields = true });
         if (body.remaining != .nothing or !wire.version.eql(protocol.wire_version) or wire.since != null) return error.InvalidObservation;
         const execution = wire.execution;
@@ -1213,11 +1213,6 @@ pub const Current = struct {
     }
 };
 
-const AttentionVisitor = struct {
-    context: *anyopaque,
-    visit: *const fn (*anyopaque, *const Current.Attention) anyerror!void,
-};
-
 fn ReportNumber(comptime allow_zero: bool) type {
     return struct {
         value: u64,
@@ -1262,27 +1257,36 @@ const ReportTools = struct {
     }
 };
 
-const CurrentSource = struct {
-    reader: *std.json.Reader,
-    visitor: ?AttentionVisitor,
-    pub const NextError = anyerror;
-    pub const PeekError = anyerror;
-    pub const AllocError = anyerror;
-    pub fn next(self: *CurrentSource) !std.json.Token {
-        return self.reader.next();
-    }
-    pub fn peekNextTokenType(self: *CurrentSource) !std.json.TokenType {
-        return self.reader.peekNextTokenType();
-    }
-    pub fn nextAllocMax(self: *CurrentSource, allocator: std.mem.Allocator, when: std.json.AllocWhen, limit: usize) !std.json.Token {
-        return self.reader.nextAllocMax(allocator, when, limit);
-    }
-    pub fn skipValue(self: *CurrentSource) !void {
-        return self.reader.skipValue();
-    }
-};
+fn CurrentSource(comptime Item: type) type {
+    return struct {
+        const Self = @This();
 
-fn AttentionRows(comptime tag: std.meta.Tag(Current.Attention)) type {
+        const Visitor = struct {
+            context: *anyopaque,
+            visit: *const fn (*anyopaque, *const Item) anyerror!void,
+        };
+
+        reader: *std.json.Reader,
+        visitor: ?Visitor,
+        pub const NextError = anyerror;
+        pub const PeekError = anyerror;
+        pub const AllocError = anyerror;
+        pub fn next(self: *Self) !std.json.Token {
+            return self.reader.next();
+        }
+        pub fn peekNextTokenType(self: *Self) !std.json.TokenType {
+            return self.reader.peekNextTokenType();
+        }
+        pub fn nextAllocMax(self: *Self, allocator: std.mem.Allocator, when: std.json.AllocWhen, limit: usize) !std.json.Token {
+            return self.reader.nextAllocMax(allocator, when, limit);
+        }
+        pub fn skipValue(self: *Self) !void {
+            return self.reader.skipValue();
+        }
+    };
+}
+
+fn AttentionRows(comptime Item: type, comptime Reference: type, comptime tag: std.meta.Tag(Item)) type {
     return struct {
         count: u64 = 0,
         first: ?u64 = null,
@@ -1292,10 +1296,10 @@ fn AttentionRows(comptime tag: std.meta.Tag(Current.Attention)) type {
             if (try source.next() != .array_begin) return error.InvalidObservation;
             var result: @This() = .{};
             while (try source.peekNextTokenType() != .array_end) {
-                const row = try std.json.innerParse(@FieldType(Current.Attention, @tagName(tag)), allocator, source, options);
+                const row = try std.json.innerParse(@FieldType(Item, @tagName(tag)), allocator, source, options);
                 inline for (comptime std.meta.fieldNames(@TypeOf(row))) |name| {
                     const parts_allowed = tag == .resolved and comptime std.mem.eql(u8, name, "result");
-                    if (@FieldType(@TypeOf(row), name) == Current.Reference and !parts_allowed and @field(row, name).value != .text) return error.InvalidObservation;
+                    if (@FieldType(@TypeOf(row), name) == Reference and !parts_allowed and @field(row, name).value != .text) return error.InvalidObservation;
                 }
                 if ((tag == .resolved or tag == .rejected) and row.code.slice().len == 0) return error.InvalidObservation;
                 if (tag == .unresolved) {
@@ -1319,7 +1323,7 @@ fn AttentionRows(comptime tag: std.meta.Tag(Current.Attention)) type {
                     if (result.first_indeterminate == null) result.first_indeterminate = row.action.value;
                 }
                 if (source.visitor) |visitor| {
-                    const item = @unionInit(Current.Attention, @tagName(tag), row);
+                    const item = @unionInit(Item, @tagName(tag), row);
                     try visitor.visit(visitor.context, &item);
                 }
                 result.count += 1;
