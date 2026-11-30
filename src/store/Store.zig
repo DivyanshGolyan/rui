@@ -826,7 +826,7 @@ pub const Store = struct {
     }
 
     fn stopOwedSessionHeld(self: *Store, command: *const command_input.SessionStopCommand, faults: Faults) SessionStopReply {
-        return self.noteControl(transition.apply(self, command_domain.StopSession, .ofStop(command, true), faults) catch |err| { std.debug.print("DBG stopOwed {s} {?}\n", .{@errorName(err), @errorReturnTrace()}); return .infrastructure_failure; });
+        return self.noteControl(transition.apply(self, command_domain.StopSession, .ofStop(command, true), faults) catch |err| { std.debug.print("DBG stopOwed {s} {s}\n", .{@errorName(err), std.mem.span(@import("sqlite.zig").c.sqlite3_errmsg(self.sqliteDatabase()))}); return .infrastructure_failure; });
     }
 
     pub fn interruptModel(
