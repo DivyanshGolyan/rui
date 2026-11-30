@@ -63,9 +63,8 @@ pub const Pressure = struct {
     needed_boundary: u64 = std.math.maxInt(i64),
     needed_rule: ?@import("../../model_catalog.zig").ImageCostRule = null,
 
-    fn advance(self: *Pressure, read: *model_admission_domain.CompactionRead, a: *ReadAccess) !void {
-        read.pressure = self.read;
-        read.advance(a) catch |err| {
+    fn advance(self: *Pressure, read: *model_admission_domain.CompactionRead) !void {
+        read.advance(self.read) catch |err| {
             if (err == error.PartsPressureRequired) {
                 self.needed = read.bytes_args;
                 self.needed_boundary = read.boundary;
@@ -346,7 +345,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     facts.first.queue(a, session_ref);
     a.readEach(selected_active, .{ .session = session_ref }, 1, &facts.active);
     try runCurrent(a);
-    try pressure.advance(&facts.compaction, a);
+    try pressure.advance(&facts.compaction);
     try facts.work.advance();
 
     facts.counts.queuePending(a);
@@ -360,7 +359,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     while (true) {
         try runCurrent(a);
         if (work_more) try facts.work.advance();
-        if (compaction_more) try pressure.advance(&facts.compaction, a);
+        if (compaction_more) try pressure.advance(&facts.compaction);
         work_more = facts.work.queue(a);
         compaction_more = facts.compaction.queue(a);
         if (!work_more and !compaction_more) break;

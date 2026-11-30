@@ -58,11 +58,11 @@ A PR that merely trails `main` merges as it is.
 A PR merges only when its latest completed review is clean.
 Codex is that review ([Review](../../CODING_STANDARDS.md#review)).
 While Codex is out of allowance (through Tue 2026-12-01), the [pr-reviewer agent](../../.claude/agents/pr-reviewer.md) gives each PR one review instead, once per PR and not per push.
-Start it with the PR number alone, then post its verdict with `python3 tests/ci/open_pr.py review --head SHA [--pr N] [--findings FILE]`, where SHA is the head the reviewer reported.
-Fix each finding at its class, post `open_pr.py review --fixed` (it refuses unless a finding is unresolved), and merge on green; there is no second review, and the gate is per PR, not per head.
+Start it with the PR number alone, then post its verdict with `python3 tests/ci/open_pr.py review --reviewer MODEL --head SHA [--pr N] [--findings FILE]`, where MODEL names the model that ran the review and SHA is the head it reported.
+Fix each finding at its class, post `open_pr.py review --reviewer MODEL --fixed` (it refuses unless a finding is unresolved), and merge on green; there is no second review, and the gate is per PR, not per head.
 A bare Codex "no major issues" receipt does not clear it.
 A revert or fix-forward PR for a red `main` needs the same one review while Codex is out; run it as soon as the PR is open, since the review is short.
-A `sonnet-review-state:v1` marker counts only from a maintainer ([pr_timeline.py](../../tests/ci/pr_timeline.py) reads it with Codex's).
+An `interim-review-state:v1` marker counts only from a maintainer ([pr_timeline.py](../../tests/ci/pr_timeline.py) reads it with Codex's).
 [review_before_merge.py](../../.claude/hooks/review_before_merge.py) refuses `merge_pull_request`, `enable_pr_auto_merge` and `gh pr merge` on a PR whose latest review is missing or has unresolved findings, and [merge_review.py](../../tests/ci/merge_review.py) names the next step.
 It lets a merge through, with a warning, when GitHub cannot be read.
 When Codex reviews again, the same check reads Codex's reviews; delete the interim paragraph then.

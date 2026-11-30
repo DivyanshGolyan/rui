@@ -49,6 +49,13 @@ pub fn present(self: *Self, props: Props) void {
     self.ascii = !caps.unicode;
 }
 
+/// Lays the composer out in an input area `area_height` rows tall with `panel` above the text; the text takes at most a third (draft_layout.cap).
+pub fn frame(self: *Self, panel: ?vxfw.Widget, area_height: u16) vxfw.Widget {
+    self.panel = panel;
+    self.max_rows = layout.cap(area_height);
+    return self.widget();
+}
+
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
@@ -63,15 +70,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const rule: u16 = if (height >= layout.min_rule_height) 1 else 0;
     const prefix: u16 = if (width >= 4) 3 else 0;
     const image_rows: u16 = @intFromBool(self.image_attached and height > 2 * rule + 1);
-    const area = &self.editor.area;
-    area.style = self.style;
-    area.show_cursor = true;
-    area.width_method = self.method;
-    const text = try area.draw(ctx.withConstraints(.{}, .{ .width = width - prefix, .height = @min(height - 2 * rule - image_rows, self.max_rows) }));
+    const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = width - prefix, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
+    const text = text_drawn.surface;
+    const shown = text_drawn.shown;
     const panel = if (self.panel) |child| try child.draw(ctx.withConstraints(.{}, .{ .width = width, .height = height - text.size.height - 2 * rule - image_rows })) else null;
-    const panel_rows: u16 = if (panel) |drawn| drawn.size.height else 0;
+    const panel_rows: u16 = if (panel) |drawn_panel| drawn_panel.size.height else 0;
     const text_row = rule + panel_rows + image_rows;
-    const shown = area.viewport();
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = text.size.height + 2 * rule + panel_rows + image_rows });
     @memset(surface.buffer, .{ .style = self.style });
     const command = if (self.known_word) |span| self.editor.text()[span.start..][0..span.len] else null;
@@ -152,9 +156,9 @@ fn caretWidthMethods() !void {
     const draft = "a👩‍💻b";
     const methods = [_]vaxis.gwidth.Method{ .wcwidth, .unicode, .no_zwj };
     defer vxfw.DrawContext.init(.unicode);
-    for (methods) |method| for (methods) |frame| {
-        if (frame == method) continue;
-        vxfw.DrawContext.init(frame);
+    for (methods) |method| for (methods) |other| {
+        if (other == method) continue;
+        vxfw.DrawContext.init(other);
         var bytes: [32]u8 = undefined;
         var editor: Editor = .initText(&bytes, draft, draft.len);
         var composer: Self = .{ .editor = &editor };
@@ -163,7 +167,7 @@ fn caretWidthMethods() !void {
         defer arena.deinit();
         const emoji: u16 = @intCast(vaxis.gwidth.gwidth("👩‍💻", method));
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 6 }, .cell_size = .{} };
-        errdefer std.debug.print("method={t} frame={t}\n", .{ method, frame });
+        errdefer std.debug.print("method={t} frame={t}\n", .{ method, other });
         const wide = try composer.widget().draw(ctx);
         try std.testing.expectEqual(@as(u16, 3), wide.size.height);
         try std.testing.expectEqual(emoji, wide.readCell(4, 1).char.width);
@@ -348,7 +352,7 @@ test "Composer colours the list owner's exact word without taking TextArea's lay
                     try std.testing.expectEqual(if (inside) ink else body, cell.style);
                 };
                 try std.testing.expectEqualStrings(typed, editor.text());
-                try std.testing.expectEqual(caret, editor.area.cursor);
+                try std.testing.expectEqual(caret, editor.cursor());
             };
         }
     };
@@ -373,11 +377,10 @@ test "Composer measures panels once between its rules without changing draft or 
         var bytes = "kept\ndraft".*;
         var editor: Editor = .initText(&bytes, &bytes, 4);
         var panel: Panel = .{ .rows = rows };
-        var composer: Self = .{ .editor = &editor, .max_rows = 2 };
+        var composer: Self = .{ .editor = &editor };
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
-        const before = try composer.widget().draw(ctx);
-        composer.panel = panel.widget();
-        const after = try composer.widget().draw(ctx);
+        const before = try composer.frame(null, 6).draw(ctx);
+        const after = try composer.frame(panel.widget(), 6).draw(ctx);
         const child = after.children[0];
         const rule: u16 = if (height >= 3) 1 else 0;
         try std.testing.expectEqual(@as(usize, 1), panel.draws);
@@ -396,6 +399,18 @@ test "Composer measures panels once between its rules without changing draft or 
         try std.testing.expectEqualStrings("kept\ndraft", editor.text());
         try std.testing.expectEqual(@as(usize, 4), editor.cursor());
     };
+}
+
+test "Composer frame caps the text at a third of the input area" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var bytes = "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12".*;
+    var editor: Editor = .initText(&bytes, &bytes, 0);
+    var composer: Self = .{ .editor = &editor };
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 20 }, .cell_size = .{} };
+    // The text takes min(draft rows, draft_layout.cap(area)) rows between two rules: a 12-row area caps it at 4, a 30-row area at 10.
+    try std.testing.expectEqual(@as(u16, 4 + 2), (try composer.frame(null, 12).draw(ctx)).size.height);
+    try std.testing.expectEqual(@as(u16, 10 + 2), (try composer.frame(null, 30).draw(ctx)).size.height);
 }
 
 pub fn testMessageLayout() !void {
