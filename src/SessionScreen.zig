@@ -284,7 +284,7 @@ test "SessionScreen feed scrolling includes tail and latest only changes the vie
     screen.feed.at_start = true;
     screen.feed.at_end = true;
     try screen.feed.append(&.{.{ .key = .{ .position = 10 }, .text = .{ .bytes = "0\n1\n2\n3\n" } }});
-    screen.feed.tail_rows = 2;
+    _ = screen.feed.placeTail(2);
     screen.scrollFeed(-1);
     try std.testing.expectEqual(@as(u32, 2), screen.anchor.anchor.at.line);
     const held = screen.anchor.anchor;
