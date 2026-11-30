@@ -199,7 +199,9 @@ fn Parser(comptime Holes: type) type {
             }
             if (first == '?') {
                 self.at += 1;
-                return .{ .param = self.number(u8) };
+                const at = self.number(u8);
+                if (at == 0) self.fail("a statement's parameters count from ?1");
+                return .{ .param = at };
             }
             if (first == '-' or std.ascii.isDigit(first)) return .{ .int = self.number(i64) };
             if (first == '{') {
@@ -396,6 +398,7 @@ test "SH-181 rule text parses into the value it renders from, byte for byte: AND
         "NOT EXISTS(SELECT 1 FROM c c WHERE c.p=p.id)",
         "(SELECT count(*) FROM c c LEFT JOIN d d ON d.c=c.id WHERE c.p=p.id AND d.id IS NULL)=0",
         "?3 IS NULL OR t.a<=?3",
+        "?1=?255",
         "a<>b AND a!=b",
     };
     inline for (texts) |text| try std.testing.expectEqualStrings(text, comptime render(of(text, .{})));
