@@ -59,7 +59,7 @@ pub const Connection = struct {
     writer: std.Io.Writer,
     /// Where the COMMIT ends in the batch, recorded by `markCommit`.
     commit_mark: usize = 0,
-    /// Where the last sent batch ended, recorded by `markSent` or `markSentAtCommit`.
+    /// Where the last sent batch ended, recorded by `sendBatch` or `markSentAtCommit`.
     sent_mark: usize = 0,
     stream_left: ?usize,
     batch_limit: usize,
@@ -199,11 +199,6 @@ pub const Connection = struct {
         self.commit_mark = self.writer.end;
     }
 
-    /// Records that the batch about to be sent ends at the current batch end.
-    pub fn markSent(self: *Connection) void {
-        self.sent_mark = self.writer.end;
-    }
-
     /// Records that the sent batch ended at the COMMIT, so nothing after it was sent.
     pub fn markSentAtCommit(self: *Connection) void {
         self.sent_mark = self.commit_mark;
@@ -233,6 +228,7 @@ pub const Connection = struct {
         errdefer self.lost = true;
         std.debug.assert(self.isReady() and self.stream_left == null and self.batchLen() > 0);
         const end = self.writer.end;
+        self.sent_mark = end;
         self.writer.end = 0;
         self.send_buffer[0..prefix_len].* = self.client.query(end - prefix_len) catch unreachable;
         self.queries += 1;
@@ -853,9 +849,13 @@ test "a statement longer than the send buffer streams behind its length, and a b
         transcript.untilReady(connection) catch |err| break :drive err;
         const w = connection.batch();
         w.writeAll("SET @a=1;") catch |err| break :drive err;
+        connection.markCommit();
         w.writeAll("SET @b=2") catch |err| break :drive err;
         std.testing.expectEqual(batch_bytes - batch_text.len, connection.batchRoom()) catch |err| break :drive err;
         connection.sendBatch() catch |err| break :drive err;
+        const tail = connection.copyCommitTail(allocator) orelse break :drive error.OutOfMemory;
+        defer allocator.free(tail);
+        std.testing.expectEqualStrings("SET @b=2", tail) catch |err| break :drive err;
         transcript.untilReady(connection) catch |err| break :drive err;
         std.testing.expectEqual(2, connection.queries) catch |err| break :drive err;
         break :drive {};
@@ -924,7 +924,7 @@ test "launch password is erased even when MySQL login options are refused" {
     for (connection.handshake) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 }
 
-test "a batch copy takes the bytes after the COMMIT, and a discarded batch leaves none" {
+test "a dropped COMMIT tail leaves nothing to copy, and a discarded batch leaves none" {
     const connection = try std.testing.allocator.create(Connection);
     defer std.testing.allocator.destroy(connection);
     connection.settings = "";
@@ -934,10 +934,6 @@ test "a batch copy takes the bytes after the COMMIT, and a discarded batch leave
     connection.markCommit();
     try connection.writer.writeAll("SELECT 2;");
     try std.testing.expectEqual(@as(usize, 18), connection.batchLen());
-    connection.markSent();
-    const copy = connection.copyCommitTail(std.testing.allocator).?;
-    defer std.testing.allocator.free(copy);
-    try std.testing.expectEqualStrings("SELECT 2;", copy);
     connection.dropCommitTail();
     try std.testing.expectEqual(@as(usize, 9), connection.batchLen());
     connection.markSentAtCommit();

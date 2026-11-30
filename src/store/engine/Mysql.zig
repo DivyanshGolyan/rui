@@ -328,7 +328,6 @@ fn sendPass(self: *Mysql) Failure!void {
         self.state.connection.disconnect();
     }
     if (!self.state.long_query and self.state.connection.batchLen() != 0) {
-        self.state.connection.markSent();
         self.state.connection.sendBatch() catch return self.lost();
         if (self.state.inline_commit == .buffered) self.state.inline_commit = .sent;
         if (is_test and self.state.inline_commit == .sent and self.state.testing_drop == .after_commit) {
