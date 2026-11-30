@@ -155,6 +155,8 @@ pub const State = struct {
     seen: host_restart.Seen = .up,
     allowance: host_restart.Allowance = .unspent,
     tickets: Ledger = .{},
+    // The Host read in flight; `settle` alone issues and retires it, from `wantsProbe`.
+    probe: ?Ticket = null,
 };
 
 pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
@@ -164,11 +166,11 @@ pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
         .dialed => |dialed| if (admits(state, dialed.ticket)) onDialed(state, dialed.outcome, now_ms, out),
         .closed => |ticket| if (admits(state, ticket)) onClosed(state, out),
         .read_done => |ticket| if (admits(state, ticket)) readDone(state, ticket),
-        .read_failed => |ticket| if (admits(state, ticket)) readFailed(state, ticket, now_ms, out),
+        .read_failed => |ticket| if (admits(state, ticket)) readFailed(state, ticket, now_ms),
         .host_read => |read| if (admits(state, read.ticket)) onHostRead(state, read, now_ms, out),
         .upgrade => |upgrade| switch (upgrade) {
             .holds => onHolds(state, out),
-            .released => if (std.meta.activeTag(state.link) == .held) probe(state, out, 0),
+            .released => if (std.meta.activeTag(state.link) == .held) probe(state, 0),
         },
         .tick => onTick(state, now_ms, out),
     }
@@ -217,14 +219,14 @@ fn settle(state: *State, out: *Effects) void {
                 dropLine(state, out, true);
                 state.link = .idle;
             },
-            .probing, .backoff, .polling => state.link = .idle,
-            .idle, .held, .store_failed => {},
+            // Recovery exists for the watched targets, so with none left every probe and timer stops.
+            .probing, .backoff, .polling, .store_failed => state.link = .idle,
+            .idle, .held => {},
         }
-        // A probe nobody is watching for must not spend the restart allowance when it answers.
-        if (std.meta.activeTag(state.link) == .idle) state.tickets.supersede(.host_read);
     } else if (std.meta.activeTag(state.link) == .idle) {
         startDial(state, out, 0);
     }
+    settleProbe(state, out);
     flushDirty(state, out);
     if (std.meta.activeTag(state.link) == .open) {
         const want = watchOf(state);
@@ -233,6 +235,31 @@ fn settle(state: *State, out: *Effects) void {
             state.link.open.sent = want;
             out.push(.{ .send_watch = want });
         }
+    }
+}
+
+/// The link wants the Host observed only while probing, or while a Store failure waits for a
+/// new instance and its next probe is due. A probe the link no longer wants (interest left,
+/// Upgrade took custody, the line came back) is retired before its answer reaches
+/// `host_restart.decide`.
+fn wantsProbe(state: *const State) bool {
+    if (targetCount(state) == 0) return false;
+    return switch (state.link) {
+        .probing => true,
+        .store_failed => |failed| failed.probe_at_ms == null,
+        .idle, .dialing, .open, .backoff, .polling, .held => false,
+    };
+}
+
+fn settleProbe(state: *State, out: *Effects) void {
+    const wanted = wantsProbe(state);
+    if (wanted and state.probe == null) {
+        const ticket = state.tickets.issue(.host_read);
+        state.probe = ticket;
+        out.push(.{ .read_host = ticket });
+    } else if (!wanted and state.probe != null) {
+        state.tickets.supersede(.host_read);
+        state.probe = null;
     }
 }
 
@@ -305,12 +332,11 @@ fn onFrame(state: *State, frame: line_wire.ServerFrame, now_ms: u64, out: *Effec
         .failed => |why| switch (why) {
             .store_failed => {
                 dropLine(state, out, true);
-                readHost(state, out);
                 state.link = .{ .store_failed = .{} };
             },
             .host_stopping => {
                 dropLine(state, out, true);
-                probe(state, out, 0);
+                probe(state, 0);
             },
         },
         .ping => {},
@@ -330,11 +356,11 @@ fn onDialed(state: *State, outcome: DialOutcome, now_ms: u64, out: *Effects) voi
             .no_line_route => enterPolling(state, now_ms, null),
             .instance_changed => {
                 dropLine(state, out, false);
-                probe(state, out, 0);
+                probe(state, 0);
             },
             .other => backoff(state, now_ms, failures +| 1),
         },
-        .unreachable_host => probe(state, out, failures +| 1),
+        .unreachable_host => probe(state, failures +| 1),
     }
 }
 
@@ -342,11 +368,11 @@ fn onClosed(state: *State, out: *Effects) void {
     switch (state.link) {
         .open => {
             dropLine(state, out, false);
-            probe(state, out, 0);
+            probe(state, 0);
         },
         .dialing => |dialing| {
             dropLine(state, out, false);
-            probe(state, out, dialing.failures +| 1);
+            probe(state, dialing.failures +| 1);
         },
         else => {},
     }
@@ -357,9 +383,8 @@ fn onHolds(state: *State, out: *Effects) void {
         .open, .dialing => dropLine(state, out, true),
         else => {},
     }
-    // Custody is itself the Host's state: a probe sent before it is stale, and on release
-    // host_restart.decide must see a change from held, not a stop recorded during custody.
-    state.tickets.supersede(.host_read);
+    // Custody is itself the Host's state: on release host_restart.decide must see a change
+    // from held, not a stop recorded during custody. `settle` retires the probe sent before it.
     state.seen = .held;
     state.link = .held;
 }
@@ -375,14 +400,13 @@ fn onTick(state: *State, now_ms: u64, out: *Effects) void {
     switch (state.link) {
         .store_failed => |failed| {
             if (failed.probe_at_ms != null and now_ms >= failed.probe_at_ms.?) {
-                readHost(state, out);
                 state.link = .{ .store_failed = .{} };
             }
         },
         .open => |open| {
             if (now_ms >= open.last_frame_ms + line.ping_interval_ms + silence_grace_ms) {
                 dropLine(state, out, true);
-                probe(state, out, 0);
+                probe(state, 0);
             }
         },
         .backoff => |retry| {
@@ -407,6 +431,9 @@ fn onTick(state: *State, now_ms: u64, out: *Effects) void {
 }
 
 fn onHostRead(state: *State, read: HostRead, now_ms: u64, out: *Effects) void {
+    // One answer per probe.
+    state.tickets.supersede(.host_read);
+    state.probe = null;
     const decision = host_restart.decide(.{
         .previous = state.seen,
         .next = read.seen,
@@ -460,14 +487,14 @@ fn readDone(state: *State, ticket: Ticket) void {
 // The target owes a read after a backoff, so a read that keeps failing never retries at once.
 // While polling, a failed read is the only sign the Host went away, so it is treated like a
 // lost line. On an open line the line itself reports the loss.
-fn readFailed(state: *State, ticket: Ticket, now_ms: u64, out: *Effects) void {
+fn readFailed(state: *State, ticket: Ticket, now_ms: u64) void {
     const index = targetIndex(ticket.slot) orelse return;
     if (state.watched[index]) |*watched| {
         watched.retry_ms = now_ms + redialDelayMs(watched.failures);
         watched.failures +|= 1;
         watched.phase = .failed;
     }
-    if (std.meta.activeTag(state.link) == .polling) probe(state, out, 0);
+    if (std.meta.activeTag(state.link) == .polling) probe(state, 0);
 }
 
 /// A new Host instance: every outstanding read is about the old one, and every watch must be sent again.
@@ -502,14 +529,8 @@ fn startDial(state: *State, out: *Effects, failures: u8) void {
     state.link = .{ .dialing = .{ .failures = failures } };
 }
 
-fn probe(state: *State, out: *Effects, failures: u8) void {
-    readHost(state, out);
+fn probe(state: *State, failures: u8) void {
     state.link = .{ .probing = .{ .failures = failures } };
-}
-
-fn readHost(state: *State, out: *Effects) void {
-    state.tickets.supersede(.host_read);
-    out.push(.{ .read_host = state.tickets.issue(.host_read) });
 }
 
 fn backoff(state: *State, now_ms: u64, failures: u8) void {
@@ -981,6 +1002,28 @@ test "a probe's answer starts the Host only while something is still watched, an
         const watched = then != .removed;
         try std.testing.expectEqual(@as(usize, if (watched) 1 else 0), countOf(answered, .start_host));
         try std.testing.expectEqual(if (watched) host_restart.Allowance.spent else host_restart.Allowance.unspent, state.allowance);
+    }
+}
+
+test "after a Store failure, removing all interest stops every probe and start, before or after the probe answers" {
+    const stopped: host_restart.Seen = .{ .stopped = .unasked };
+    const Removed = enum { before_answer, after_answer };
+    for (std.enums.values(Removed)) |removed| {
+        var state: State = .{ .instance = instance_a };
+        const dial = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
+        _ = step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .open } }, 0);
+        const host = readHostTicket(step(&state, .{ .frame = .{ .ticket = dial, .frame = .{ .failed = .store_failed } } }, 1)) orelse return error.TestUnexpectedResult;
+        if (removed == .after_answer) {
+            _ = step(&state, .{ .host_read = .{ .ticket = host, .seen = .up, .instance = instance_a, .start_available = true } }, 2);
+            try std.testing.expect(deadline(&state) != null);
+        }
+        _ = step(&state, .{ .interest = .{} }, 3);
+        try std.testing.expectEqual(View.idle, view(&state));
+        try std.testing.expectEqual(@as(?u64, null), deadline(&state));
+        const answered = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = null, .start_available = true } }, 4);
+        try std.testing.expectEqual(@as(usize, 0), answered.len);
+        try std.testing.expectEqual(@as(usize, 0), step(&state, .tick, 4 + store_retry_ms).len);
+        try std.testing.expectEqual(host_restart.Allowance.unspent, state.allowance);
     }
 }
 
