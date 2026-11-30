@@ -479,6 +479,7 @@ test('cleanup follows every cache producer, including failed workflows with succ
   }
   assert.match(jobs.stock_maker_arm, /compiled: 'true'/);
   assert.match(jobs.stock_maker_arm, /publish-maker: 'true'/);
+  assert.match(jobs.stock_maker_arm, /publish-caches: 'false'/);
   assert.doesNotMatch(jobs.stock_maker_arm, /save-only|zig build/);
   assert.match(jobs.workflow_run, /types: \[completed\]/);
   assert.match(jobs.workflow_run, /branches: \[main\]/);
