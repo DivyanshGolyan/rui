@@ -7112,17 +7112,18 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
     const anchor = fixture.screen.anchor;
     try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
     const arena = fixture.arena.allocator();
-    // Hand-computed absolute column.x and text.x: the split pane starts at col 41 when wide and app_screen insets its content by
-    // content_gutter (2 wide, 1 narrow). box(content, 7, tinted) centres the column in that content: 140 -> content 97 at col 43, x 6;
-    // 100 -> content 57 at col 43, x 0; 99 -> content 98 at col 1, x 7; 46 -> content 45 at col 1, x 0.
-    // The user line is tinted, so its text sits tint_inset (2) right of the column; the untinted checkmark line stays at column.x.
+    // Hand-computed absolute column.x and marker text_x for the sent bubble "› Build the docs…" (17 cells, so a 21-wide band): the split pane
+    // starts at col 41 when wide and app_screen insets its content by content_gutter (2 wide, 1 narrow). box(content, 7, message) centres the
+    // column in that content: 140 -> content 97 at col 43, x 6; 100 -> content 57 at col 43, x 0; 99 -> content 98 at col 1, x 7; 46 -> content 45
+    // at col 1, x 0. The bubble hugs the column's right edge, so its band starts at column.x + 84 - 21 (relative) and its marker is 2 cells in:
+    // 140 -> band 112, text 114; 100 -> band 72, text 74; 99 -> band 71, text 73; 46 -> band 18, text 20. The untinted checkmark line stays at column.x.
     for ([_]struct { width: u16, column_x: u16, text_x: u16 }{
-        .{ .width = 140, .column_x = 49, .text_x = 51 },
-        .{ .width = 46, .column_x = 1, .text_x = 3 },
-        .{ .width = 100, .column_x = 43, .text_x = 45 },
-        .{ .width = 99, .column_x = 8, .text_x = 10 },
-        .{ .width = 140, .column_x = 49, .text_x = 51 },
-        .{ .width = 46, .column_x = 1, .text_x = 3 },
+        .{ .width = 140, .column_x = 49, .text_x = 114 },
+        .{ .width = 46, .column_x = 1, .text_x = 20 },
+        .{ .width = 100, .column_x = 43, .text_x = 74 },
+        .{ .width = 99, .column_x = 8, .text_x = 73 },
+        .{ .width = 140, .column_x = 49, .text_x = 114 },
+        .{ .width = 46, .column_x = 1, .text_x = 20 },
     }) |case| {
         const width = case.width;
         const frame = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 26 }, .cell_size = .{} });

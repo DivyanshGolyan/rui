@@ -234,7 +234,7 @@
     },
     {
       "name": "chatfeed-night-blank-line",
-      "note": "One sent multiline Message retains its interior blank row inside an uninterrupted user tint band, with time on its first line",
+      "note": "One sent multiline Message retains its interior blank row inside one user bubble that hugs its text, tinted only under the bubble, with time in the sidenote gutter",
       "theme": "night",
       "open": "Blank line witness",
       "steps": [
@@ -268,7 +268,7 @@
     },
     {
       "name": "chatfeed-day-blank-line",
-      "note": "One sent multiline Message retains its interior blank row inside an uninterrupted user tint band, with time on its first line",
+      "note": "One sent multiline Message retains its interior blank row inside one user bubble that hugs its text, tinted only under the bubble, with time in the sidenote gutter",
       "theme": "day",
       "open": "Blank line witness",
       "steps": [
