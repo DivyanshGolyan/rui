@@ -18,10 +18,102 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'footprint' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  execution_schedule:
+    if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
+    name: Compare serial and parallel execution fixtures on one Mac
+    runs-on: macos-15
+    timeout-minutes: 24
+    env:
+      PROOF_SOURCE: e0981a6452b849373878285bab07faf48b7725f5
+      PROOF_PROMOTION: '46382731737'
+      PROOF_VERSION: '0.102.1'
+      FIXTURE_ID: '15358884059'
+      RELEASE_ID: '15359847576'
+      RELEASE_SHA256: 1d96354138e56cf9f989be8df1d9664f3b3413fe3451b271c72ded224cd3bc7a
+      TARGETS: '["admission-debug-integration","chatgpt-login-integration","chatgpt-plan-integration","check-full","cli-image-integration","codex-credential-integration","codex-h2-integration","current-facts-integration","dispatch-debug-integration","installer-integration","measurement-check","overview-integration","public-parts-integration","server-delivery-integration","settings-integration","skills-integration","test-full","test-logic","transport-h2-integration","ts-client","upgrade-integration"]'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 40
+      - name: Check out the exact source that produced both bundles
+        run: git switch --detach "$PROOF_SOURCE"
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          compiled: 'true'
+          targets: '["check-full"]'
+      - name: Restore and verify the pinned promotion inputs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          echo "Mac logical CPUs: $(sysctl -n hw.logicalcpu); memory: $(sysctl -n hw.memsize)"
+          GITHUB_RUN_ID="$PROOF_PROMOTION" GITHUB_RUN_ATTEMPT=1 PYTHONPATH=tests/ci python3 -B - <<'PY_INNER'
+          import json
+          import os
+          from pathlib import Path
+          import build_artifact as artifact
+
+          env = os.environ
+          artifact.clear()
+          receipt = artifact.fetch(env["FIXTURE_ID"], json.loads(env["TARGETS"]), external_release=True)
+          artifact.verify([receipt])
+          executable = artifact.fetch_native_release(
+              env["RELEASE_ID"], "darwin-arm64", env["PROOF_VERSION"],
+              Path(env["RUNNER_TEMP"]) / "production-darwin-release")
+          assert artifact.digest(executable) == env["RELEASE_SHA256"]
+          artifact.install_release_actor(executable, artifact.roots()["binaries"], False)
+          PY_INNER
+          zig build --fetch=all
+      - name: Run the same process-only acceptance under both schedules
+        env:
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-execution-failure
+        run: |
+          set -euo pipefail
+          for arm in serial parallel; do
+            if [ "$arm" = parallel ]; then
+              python3 -B - <<'PY_INNER'
+          from pathlib import Path
+          script = Path("tests/integration/check.sh")
+          code = script.read_text()
+          original = 'if [ "$part" = parallel ] || [ "$part" = callers ]; then'
+          assert code.count(original) == 1
+          script.write_text(code.replace(original, 'if [ "$part" = parallel ] || [ "$part" = callers ] || [ "$part" = execution ]; then'))
+          PY_INNER
+            fi
+            echo "::group::$arm"
+            started=$(python3 -c 'import time; print(time.monotonic())')
+            python3 -B tests/ci/run_selected.py '["check-full"]' --check-part processes \
+              --ci-artifacts .zig-cache/o/ci-compiled | tee "$RUNNER_TEMP/$arm.log"
+            python3 -B -c 'import sys,time; print(sys.argv[1], "wall_seconds", round(time.monotonic() - float(sys.argv[2]), 2))' "$arm" "$started"
+            echo "::endgroup::"
+          done
+          python3 -B - <<'PY_INNER'
+          import os
+          from pathlib import Path
+          import re
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          expected = ["admission", "bash", "bash-environment", "bash-lifecycle", "bash-owner",
+                      "bash-recovery", "codex", "control", "descriptor-capacity", "dispatch", "peer", "read-image"]
+          for arm in ("serial", "parallel"):
+              records = re.findall(r"^([a-z-]+) passed: exit=0 elapsed=[0-9.]+s$", (root / f"{arm}.log").read_text(), re.M)
+              assert sorted(records) == expected, (arm, records)
+          print("Verified all 12 fresh fixture results for both schedules.")
+          PY_INNER
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: ${{ failure() }}
+        with:
+          name: darwin-execution-survey-failure
+          path: ${{ runner.temp }}/rui-execution-failure
+          retention-days: 2
+          if-no-files-found: ignore
