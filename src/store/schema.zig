@@ -3955,8 +3955,14 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
         @setEvalBranchQuota(10_000_000);
         var result: []const []const u8 = &.{};
         for (objects(.mysql)) |object| {
-            if (object.kind == .table and (std.mem.indexOf(u8, object.sql, "CHECK(") != null or std.mem.indexOf(u8, object.sql, "FOREIGN KEY") != null)) result = result ++ .{object.name};
-            if (object.kind == .foreign_key) result = result ++ .{object.name[0 .. std.mem.indexOfScalar(u8, object.name, '(') orelse object.name.len]};
+            const name = switch (object.kind) {
+                .index => continue,
+                .foreign_key => object.name[0..std.mem.indexOfScalar(u8, object.name, '(').?],
+                .table => if (std.mem.indexOf(u8, object.sql, "CHECK(") != null or std.mem.indexOf(u8, object.sql, "FOREIGN KEY") != null) object.name else continue,
+            };
+            var seen = false;
+            for (result) |known| seen = seen or std.mem.eql(u8, known, name);
+            if (!seen) result = result ++ .{name};
         }
         break :blk result;
     };
