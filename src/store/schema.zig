@@ -2066,6 +2066,10 @@ fn mysqlObjects(comptime every: []const Table, comptime all_indexes: []const Ind
             for (keys_of) |key| if (mysqlKeyError(all, all_indexes, table, key)) |message| return .{ .refused = message };
             lines = lines ++ .{" PRIMARY KEY(" ++ list(table.primary_key) ++ ")"};
             for (table.uniques) |unique| lines = lines ++ .{" UNIQUE(" ++ list(unique) ++ ")"};
+            // A strict Store migrated to plain keeps these after DROP FOREIGN KEY, so a fresh plain one creates them.
+            if (form == .plain) for (implicitForeignKeyIndexes(all_indexes, table)) |columns| {
+                lines = lines ++ .{" KEY(" ++ list(columns) ++ ")"};
+            };
             if (form == .strict) for (table.foreign_keys) |key| {
                 const clause = "FOREIGN KEY(" ++ list(key.columns) ++ ") " ++ referenceClause(key);
                 if (tablePosition(all, key.references) <= position) {
@@ -2135,6 +2139,55 @@ comptime {
     if (catalogDigest(.strict) == catalogDigest(.plain)) @compileError("strict and plain MySQL catalogs must differ");
 }
 
+/// The key column lists the catalog holds for a table before any foreign key: primary key, uniques, then explicit indexes,
+/// each part named as the MySQL catalog names it.
+fn catalogKeyParts(comptime all_indexes: []const Index, comptime table: Table) []const []const []const u8 {
+    comptime {
+        var parts: []const []const []const u8 = &.{table.primary_key};
+        for (table.uniques) |unique| parts = parts ++ .{unique};
+        for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name)) {
+            var names: []const []const u8 = &.{};
+            for (index.columns, 0..) |column, position| {
+                const part = indexColumn(column);
+                const order = if (part.order.len == 0) "" else " desc";
+                names = names ++ .{switch (mysqlIndexForm(index) orelse MysqlIndexForm.plain_unique) {
+                    .plain_unique => part.name ++ order,
+                    .leading => (if (position == 0) leadingColumn(index) else part.name) ++ order,
+                    .unique_when => "*" ++ order,
+                }};
+            }
+            parts = parts ++ .{names};
+        };
+        return parts;
+    }
+}
+
+/// The column lists of the implicit indexes MySQL makes for a table's foreign keys that the catalog keeps: a key an
+/// earlier key or explicit key leads with is led, and a key that is a prefix of a longer implicit key is covered.
+fn implicitForeignKeyIndexes(comptime all_indexes: []const Index, comptime table: Table) []const []const []const u8 {
+    comptime {
+        var parts = catalogKeyParts(all_indexes, table);
+        var implicit: []const []const []const u8 = &.{};
+        for (table.foreign_keys) |key| {
+            const led = for (parts) |index_parts| {
+                if (index_parts.len >= key.columns.len and eqlList(index_parts[0..key.columns.len], key.columns)) break true;
+            } else false;
+            if (!led) {
+                parts = parts ++ .{key.columns};
+                implicit = implicit ++ .{key.columns};
+            }
+        }
+        var kept: []const []const []const u8 = &.{};
+        for (implicit) |index_parts| {
+            const covered = for (implicit) |other| {
+                if (other.len > index_parts.len and eqlList(other[0..index_parts.len], index_parts)) break true;
+            } else false;
+            if (!covered) kept = kept ++ .{index_parts};
+        }
+        return kept;
+    }
+}
+
 fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Index, comptime form: Form) []const []const u8 {
     comptime {
         @setEvalBranchQuota(50_000 * (every.len + all_indexes.len));
@@ -2150,8 +2203,10 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
                 if (columnCheck(column) != null) checks += 1;
             }
             if (checks != 0 and form == .strict) lines = lines ++ .{std.fmt.comptimePrint("k {s} {d}", .{ table.name, checks })};
-            var parts: []const []const []const u8 = &.{table.primary_key};
-            for (table.uniques) |unique| parts = parts ++ .{unique};
+            for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name) and mysqlIndexForm(index) == .leading) {
+                const found = mysqlColumnType(all, all_indexes, table, columnNamed(table, indexColumn(index.columns[0]).name)).type;
+                lines = lines ++ .{"c " ++ table.name ++ " " ++ leadingColumn(index) ++ " " ++ catalogType(found.name) ++ " YES " ++ catalogCollation(found.name) ++ " generated"};
+            };
             var flags: []const bool = &.{true};
             var forced_names: []const []const u8 = &.{""};
             for (table.uniques) |_| {
@@ -2159,43 +2214,17 @@ fn catalogLines(comptime every: []const Table, comptime all_indexes: []const Ind
                 forced_names = forced_names ++ .{""};
             }
             for (all_indexes) |index| if (std.mem.eql(u8, index.table, table.name)) {
-                var names: []const []const u8 = &.{};
-                for (index.columns, 0..) |column, position| {
-                    const part = indexColumn(column);
-                    const order = if (part.order.len == 0) "" else " desc";
-                    names = names ++ .{switch (mysqlIndexForm(index) orelse MysqlIndexForm.plain_unique) {
-                        .plain_unique => part.name ++ order,
-                        .leading => (if (position == 0) leadingColumn(index) else part.name) ++ order,
-                        .unique_when => "*" ++ order,
-                    }};
-                    if (mysqlIndexForm(index) == .leading and position == 0) {
-                        const found = mysqlColumnType(all, all_indexes, table, columnNamed(table, part.name)).type;
-                        lines = lines ++ .{"c " ++ table.name ++ " " ++ leadingColumn(index) ++ " " ++ catalogType(found.name) ++ " YES " ++ catalogCollation(found.name) ++ " generated"};
-                    }
-                }
-                parts = parts ++ .{names};
                 flags = flags ++ .{index.unique};
                 forced_names = forced_names ++ .{if (canForceMysqlIndex(every, all_indexes, index.name)) " " ++ index.name else ""};
             };
-            var added: usize = 0;
-            for (table.foreign_keys) |key| {
-                if (form == .strict) lines = lines ++ .{"f " ++ table.name ++ " " ++ list(key.columns) ++ " " ++ key.references ++ " " ++ list(key.referenced)};
-                const led = for (parts) |index_parts| {
-                    if (index_parts.len >= key.columns.len and eqlList(index_parts[0..key.columns.len], key.columns)) break true;
-                } else false;
-                if (!led) {
-                    parts = parts ++ .{key.columns};
-                    flags = flags ++ .{false};
-                    forced_names = forced_names ++ .{""};
-                    added += 1;
-                }
+            for (table.foreign_keys) |key| if (form == .strict) {
+                lines = lines ++ .{"f " ++ table.name ++ " " ++ list(key.columns) ++ " " ++ key.references ++ " " ++ list(key.referenced)};
+            };
+            for (catalogKeyParts(all_indexes, table), flags, forced_names) |index_parts, unique, forced_name| {
+                lines = lines ++ .{"i " ++ table.name ++ (if (unique) " u " else " n ") ++ list(index_parts) ++ " BTREE YES" ++ forced_name};
             }
-            for (parts, flags, forced_names, 0..) |index_parts, unique, forced_name, position| {
-                const implicit = parts[parts.len - added ..];
-                const covered = position >= parts.len - added and for (implicit) |other| {
-                    if (other.len > index_parts.len and eqlList(other[0..index_parts.len], index_parts)) break true;
-                } else false;
-                if (!covered) lines = lines ++ .{"i " ++ table.name ++ (if (unique) " u " else " n ") ++ list(index_parts) ++ " BTREE YES" ++ forced_name};
+            for (implicitForeignKeyIndexes(all_indexes, table)) |index_parts| {
+                lines = lines ++ .{"i " ++ table.name ++ " n " ++ list(index_parts) ++ " BTREE YES"};
             }
         }
         return lines;
@@ -2516,10 +2545,11 @@ fn eqlList(comptime a: []const []const u8, comptime b: []const []const u8) bool 
     return true;
 }
 
-pub const stored_form: Form = .strict;
+/// Tests create strict Stores so every CHECK and FOREIGN KEY guards the Host in CI; production creates plain ones, which a database team can hold.
+pub const created_form: Form = if (@import("builtin").is_test) .strict else .plain;
 
 pub fn bootstrap(database: *c.sqlite3, selector: []const u8) !void {
-    try bootstrapIn(database, selector, stored_form);
+    try bootstrapIn(database, selector, created_form);
 }
 
 pub fn bootstrapIn(database: *c.sqlite3, selector: []const u8, comptime form: Form) !void {
@@ -2656,12 +2686,12 @@ fn validateObjects(database: *c.sqlite3, comptime form: Form, report: bool) !voi
 }
 
 fn validateCurrent(database: *c.sqlite3, selector: []const u8, identity_mismatch: ?*IdentityMismatch) !void {
-    validateObjects(database, stored_form, false) catch |first| {
+    validateObjects(database, created_form, false) catch |first| {
         if (first != error.WrongStoreSchema) return first;
-        const other: Form = if (stored_form == .strict) .plain else .strict;
+        const other: Form = if (created_form == .strict) .plain else .strict;
         validateObjects(database, other, false) catch |second| {
             if (second != error.WrongStoreSchema) return second;
-            return validateObjects(database, stored_form, true);
+            return validateObjects(database, created_form, true);
         };
     };
     if (!try metaEquals(database, "format", format_text)) return error.WrongStoreVersion;
@@ -2811,6 +2841,20 @@ test "a leading index's MySQL table computes its first column" {
     try std.testing.expect(std.mem.indexOf(u8, mysql_ddl, "CREATE INDEX action_operation_indeterminate ON action_operation(action_operation_indeterminate_lead,parent_operation_id,call_ordinal);") != null);
     try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX action_operation_indeterminate ON action_operation(session_ref,parent_operation_id,call_ordinal) WHERE resolution_code='indeterminate';") != null);
     try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX session_stop_unpositioned ON session_stop(session_ref) WHERE position IS NULL;") != null);
+}
+
+test "the plain MySQL DDL keys every column list the strict form's foreign keys index" {
+    const plain = comptime ddlIn(.mysql, .plain);
+    try std.testing.expect(std.mem.indexOf(u8, plain, "FOREIGN KEY") == null);
+    try std.testing.expect(std.mem.indexOf(u8, plain, " CHECK(") == null);
+    inline for (tables) |table| {
+        if (comptime !table.engines.on(.mysql)) continue;
+        const start = std.mem.indexOf(u8, plain, "CREATE TABLE " ++ table.name ++ "(\n") orelse return error.TestUnexpectedResult;
+        const end = std.mem.indexOfPos(u8, plain, start, "\n) ENGINE") orelse return error.TestUnexpectedResult;
+        inline for (comptime implicitForeignKeyIndexes(&indexes, table)) |columns| {
+            try std.testing.expect(std.mem.indexOf(u8, plain[start..end], " KEY(" ++ comptime list(columns) ++ ")") != null);
+        }
+    }
 }
 
 test "a catalog line names each table, column, index, foreign key and CHECK count MySQL keeps" {
