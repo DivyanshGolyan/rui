@@ -1103,7 +1103,7 @@ pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
             continue;
         }
         var response_buffer: client.ObservationBuffer = .{};
-        const response = task.requests().observeCommandAt(selected, &original.key, null, &response_buffer, null) catch |err| {
+        const response = task.requests().observeCommandAt(selected, &original.key, null, &response_buffer, null, null) catch |err| {
             if (@as(anyerror, err) == error.Cancelled or @as(anyerror, err) == error.Canceled or @as(anyerror, err) == error.CanonicalStoreFailure) return err;
             unable = true;
             continue;
