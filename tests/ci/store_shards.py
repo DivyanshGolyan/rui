@@ -155,6 +155,9 @@ def execute(binary, arguments, environ, timeout, label, stop=None, test_timeout=
             pass
         process.wait()
         process.stdout.close()
+    for line in output.splitlines():
+        if line.startswith(b"HISTORY_PROFILE "):
+            print(label, line.decode(), flush=True)
     failures = [(name, "failed" + state.removeprefix("FAIL"))
                 for name, _, state in parser.results if state.startswith("FAIL")]
     if status and not interrupted and parser.active:

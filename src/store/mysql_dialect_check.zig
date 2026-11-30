@@ -705,7 +705,9 @@ pub fn historyFrom(shape: Shape, selector: []const u8, fill: Fill) !void {
     _ = connection() orelse return error.MysqlUnavailable;
     var template_buffer: [64]u8 = undefined;
     const template = try std.fmt.bufPrint(&template_buffer, "{s}_{d}{s}", .{ names.history_template, shape.format, if (shape.seeded) "b" else "n" });
-    if (!templateBuilt(shape)) {
+    const found_template = templateBuilt(shape);
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    if (!found_template) {
         const create = try std.fmt.allocPrint(std.testing.allocator, "DROP DATABASE IF EXISTS {s};CREATE DATABASE {s}", .{ template, template });
         defer std.testing.allocator.free(create);
         try setup(create);
@@ -713,7 +715,15 @@ pub fn historyFrom(shape: Shape, selector: []const u8, fill: Fill) !void {
         templates_built[templates_built_len] = shape;
         templates_built_len += 1;
     }
+    const cloned_from_ns = std.Io.Clock.awake.now(io).nanoseconds;
     try cloneInto(template, names.history, selector);
+    const done_ns = std.Io.Clock.awake.now(io).nanoseconds;
+    std.debug.print("\nHISTORY_PROFILE clone {d} {d} {d} {d}\n", .{
+        shape.format,
+        @intFromBool(found_template),
+        cloned_from_ns - start_ns,
+        done_ns - cloned_from_ns,
+    });
 }
 
 pub fn cloneForTesting(source: []const u8, target: []const u8) !void {

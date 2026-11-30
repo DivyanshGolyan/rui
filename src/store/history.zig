@@ -195,15 +195,28 @@ fn expectNoForeignKeyViolations(database: *c.sqlite3) !void {
 }
 
 pub fn openAt(case: *const store_testing.Case, storage: *store_core.Store, tmp: *std.testing.TmpDir, io: std.Io, start: *const Start) !void {
+    const start_ns = std.Io.Clock.awake.now(io).nanoseconds;
     var built = try build(io, case.engine, tmp, start);
+    const built_ns = std.Io.Clock.awake.now(io).nanoseconds;
     errdefer built.deinit();
     try built.upgrade();
+    const upgraded_ns = std.Io.Clock.awake.now(io).nanoseconds;
     built.deinit();
     switch (case.engine) {
         .sqlite => try store_testing.testingStore(case, storage, tmp, io),
         .mysql => {
             try mysql_testing.installBuiltFixture(io, mysql_dialect_check.historyDatabase());
+            const installed_ns = std.Io.Clock.awake.now(io).nanoseconds;
             try openHistoryDatabase(case, storage, io, built.root());
+            const opened_ns = std.Io.Clock.awake.now(io).nanoseconds;
+            std.debug.print("\nHISTORY_PROFILE open {d} {d} {d} {d} {d} {d}\n", .{
+                start.format,
+                @intFromBool(case.rerun),
+                built_ns - start_ns,
+                upgraded_ns - built_ns,
+                installed_ns - upgraded_ns,
+                opened_ns - installed_ns,
+            });
         },
     }
 }
