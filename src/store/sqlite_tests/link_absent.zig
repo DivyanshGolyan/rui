@@ -102,7 +102,8 @@ test "an owed stop whose cause is gone still stops the child" {
     const owed = (try nextWork(&storage)).?.stop;
     try std.testing.expectEqualStrings(child.slice(), owed.session.slice());
     var child_stop = try completeSessionStop(owed.key.slice(), owed.session.slice());
-    try std.testing.expectEqual(.accepted, storage.stopOwedSession(&child_stop, .{}));
+    const reply = storage.stopOwedSession(&child_stop, .{});
+    try std.testing.expectEqualStrings("accepted", @tagName(reply));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT settled FROM session_stop_owed WHERE child_ref=?1", .{child.slice()}));
     try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
     try std.testing.expectEqual(false, storage.isFenced());
