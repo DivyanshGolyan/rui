@@ -297,7 +297,7 @@ test "a full item batch followed by calls keeps every queued row's bound bytes" 
 test "a success settlement keeps main's answers for a missing Session or revision row" {
     inline for (.{
         .{ "DELETE FROM session_revision", error.StaleAttemptBinding, false },
-        .{ "DELETE FROM session", error.CorruptStore, true },
+        .{ "DELETE FROM session", error.StaleAttemptBinding, false },
     }) |case| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
