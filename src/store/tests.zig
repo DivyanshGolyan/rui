@@ -1192,6 +1192,7 @@ pub const EntryPoint = enum {
     readHostToolSetText,
     commandExists,
     readSkills,
+    readAgentsMd,
     settleSkillTool,
     configure,
     submitMessageWithModel,
@@ -1272,6 +1273,7 @@ pub const EntryPoint = enum {
 pub const round_budgets: std.EnumArray(EntryPoint, u32) = .init(.{
     .commandExists = 1,
     .readSkills = 2,
+    .readAgentsMd = 1,
     .settleSkillTool = 3,
     .configure = 4,
     .submitMessageWithModel = 2,

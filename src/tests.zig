@@ -174,6 +174,8 @@ test {
     _ = @import("find_tools_tests.zig");
     _ = @import("mcp_refresh_tests.zig");
     _ = @import("skills.zig");
+    _ = @import("repository.zig");
+    _ = @import("agents_md.zig");
     _ = @import("session_skills.zig");
     _ = @import("client.zig");
     _ = @import("cli.zig");

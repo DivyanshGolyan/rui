@@ -89,14 +89,15 @@ Proposal metadata grants no authorization: an approval binds the freshly inspect
 
 ### Public Session activity
 
-Session activity is a separate projection, not Conversation repurposed as an inventory, with one row kind per `Kind` in `src/activity_read.zig`: `admission` (a person's or script's Message), `received` (a sourced input), `user`, `assistant`, `call`, `tool_result`, `hosted_call`, `turn_ended`, `stop`, `approval_requested`, `session_changed`, `compacted`, `model_call`, `instruction` and `skill`.
+Session activity is a separate projection, not Conversation repurposed as an inventory, with one row kind per `Kind` in `src/activity_read.zig`: `admission` (a person's or script's Message), `received` (a sourced input), `user`, `assistant`, `call`, `tool_result`, `hosted_call`, `turn_ended`, `stop`, `approval_requested`, `session_changed`, `compacted`, `model_call`, `instruction`, `skill` and `agents_md`.
 `received` split from `admission` on 2026-11-03 so a page can list a person's Messages alone.
 A model re-reading the Session through `read_transcript` must see everything it was sent, so every kind of entry a request is built from (`HistoricalEntryKind`) has a row at its position; a test over a Session exercising each fails when one has none.
 
 An `instruction` row is the text a Turn was given as its System Instruction entry, at the entry's own position and `recorded_at`; `turn` and `revision` are null exactly for the Skill catalog's instruction.
 The `session_changed` row for `instructions` stays beside it: configuring the text and giving it to a Turn are two facts at two positions.
 A `skill` row is the complete raw `SKILL.md` a Message bound for its Turn (public, at most 1 MiB), positioned after its Message's `user` row.
-Instruction and skill text are public; a private or inconsistent entry fences like assistant text; search does not read either, and a screen draws nothing for them.
+An `agents_md` row is the text a Turn was given as one AGENTS.md entry (Codex's wrapper around the file, or a notice for a file Rui did not load), at the entry's own position, with its `turn`.
+Instruction, skill and AGENTS.md text are public; a private or inconsistent entry fences like assistant text; search does not read them, and a screen draws nothing for them.
 
 Every Message row carries one `origin`, built once from the saved source kind so a Message cannot name a Session and an Action at once: `{"person":{}}`, `{"peer":{session,label}}`, `{"action":"ID"}` or `{"server_event":{}}` (input the Host would admit itself; nothing writes one yet).
 A `received` row's origin is never a person's and an `admission` row's always is.

@@ -180,7 +180,7 @@ def run():
         assert host_process.capability_routes(status["capabilities"])["chatgpt"] == "chatgpt_plan", status
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure.json",
-            "--key", "configure", "--workspace", fixture.ROOT,
+            "--key", "configure", "--workspace", fixture.fixture_workspace(),
             "--connection", "chatgpt", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configured["answer"]["status"] == "accepted", configured

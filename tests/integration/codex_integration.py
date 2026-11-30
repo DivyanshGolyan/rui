@@ -111,7 +111,7 @@ def run():
         assert listed[0]["models"] and all(model["known"] for model in listed[0]["models"]), listed
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure.json",
-            "--key", "configure", "--workspace", fixture.ROOT,
+            "--key", "configure", "--workspace", fixture.fixture_workspace(),
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash",
             "--permission-mode", "ask", "--instructions", "-",
             input="Use the approved tool result.",
@@ -166,7 +166,7 @@ def run():
         assert any(item.get("type") == "function_call_output" and item["call_id"] == "managed-call" and "tool-witness" in item["output"] for item in continuation["input"])
         assert any(item.get("type") == "reasoning" and item.get("encrypted_content") for item in continuation["input"])
         assert all(item.get("role") != "system" for item in continuation["input"])
-        assert fixture.request_system_prompt(continuation) == fixture.model_instructions(fixture.ROOT, "Use the approved tool result.", store=store, session=session, model="gpt-6-sol")
+        assert fixture.request_system_prompt(continuation) == fixture.model_instructions(fixture.fixture_workspace(), "Use the approved tool result.", store=store, session=session, model="gpt-6-sol")
 
         fixture.stop_host(host)
         assert bash.rows(store, "SELECT private FROM content WHERE instr(payload, ?) > 0", (b"synthetic-private-reasoning",)) == [(1,)]
@@ -179,7 +179,7 @@ def run():
         assert settings["reasoning_effort"] == settings["reasoning_effort_override"] == "high", settings
         guard = fixture.command(
             "session", "configure", "--store", store, "--record", state / "effort-guard.json",
-            "--key", "effort-guard", "--workspace", fixture.ROOT,
+            "--key", "effort-guard", "--workspace", fixture.fixture_workspace(),
             "--connection", "codex", "--model", "gpt-6.1-sol", "--tools", "bash",
             "--reasoning-effort", "high", "--permission-mode", "ask",
         )
@@ -255,7 +255,7 @@ def run():
         diagnostics = HostDiagnostics(host)
         configured = fixture.command(
             "session", "configure", "--store", stop_store, "--record", state / "stop-config.json",
-            "--key", "stop-config", "--workspace", fixture.ROOT,
+            "--key", "stop-config", "--workspace", fixture.fixture_workspace(),
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configured["answer"]["status"] == "accepted"
@@ -281,7 +281,7 @@ def run():
         diagnostics = HostDiagnostics(host)
         configured = fixture.command(
             "session", "configure", "--store", stop_store, "--record", state / "handoff-config.json",
-            "--key", "handoff-config", "--workspace", fixture.ROOT,
+            "--key", "handoff-config", "--workspace", fixture.fixture_workspace(),
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configured["answer"]["status"] == "accepted"
@@ -307,7 +307,7 @@ def run():
         configured = fixture.command(
             "session", "configure", "--store", stop_store,
             "--record", state / "schema-config.json", "--key", "schema-config",
-            "--workspace", fixture.ROOT, "--connection", "codex",
+            "--workspace", fixture.fixture_workspace(), "--connection", "codex",
             "--model", "gpt-6-sol", "--tools", "none", "--output-schema", schema,
         )
         assert configured["answer"]["status"] == "accepted"
@@ -333,7 +333,7 @@ def run():
                 endpoint.responses.append(fixture.sse_answer(key, key + "-r", key + "-m", key)[0])
             configured = fixture.command(
                 "session", "configure", "--store", stop_store, "--record", state / f"{key}-config.json",
-                "--key", key + "-config", "--workspace", fixture.ROOT,
+                "--key", key + "-config", "--workspace", fixture.fixture_workspace(),
                 "--connection", "codex", "--model", model, "--tools", "bash" if index % 2 else "none",
             )
             assert configured["answer"]["status"] == "accepted", configured
@@ -374,7 +374,7 @@ def run():
                 endpoint.responses.append(response)
             configured = fixture.command(
                 "session", "configure", "--store", stop_store, "--record", state / f"{key}-config.json",
-                "--key", key + "-config", "--workspace", fixture.ROOT, "--connection", "codex",
+                "--key", key + "-config", "--workspace", fixture.fixture_workspace(), "--connection", "codex",
                 "--model", "unlisted-effort-model", "--tools", "none", "--reasoning-effort", effort,
             )
             assert configured["answer"]["status"] == "accepted", configured
@@ -471,7 +471,7 @@ def turn_state_journey():
         for key in ("turn-config", "turn-c-config"):
             configured = fixture.command(
                 "session", "configure", "--store", store, "--record", state / f"{key}.json",
-                "--key", key, "--workspace", fixture.ROOT,
+                "--key", key, "--workspace", fixture.fixture_workspace(),
                 "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash", "--permission-mode", "ask",
             )
             assert configured["answer"]["status"] == "accepted", configured
@@ -548,7 +548,7 @@ def forced_refresh_journey():
         host = start(store, url)
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure.json",
-            "--key", "configure", "--workspace", fixture.ROOT,
+            "--key", "configure", "--workspace", fixture.fixture_workspace(),
             "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configured["answer"]["status"] == "accepted", configured
@@ -676,7 +676,7 @@ def openai_journey():
         for provider in ("codex", "openai"):
             configured = fixture.command(
                 "session", "configure", "--store", store, "--record", state / f"configure-{provider}.json",
-                "--key", f"configure-{provider}", "--workspace", fixture.ROOT,
+                "--key", f"configure-{provider}", "--workspace", fixture.fixture_workspace(),
                 "--connection", provider, "--model", "gpt-6.1-sol", "--tools", "none",
             )
             assert configured["answer"]["status"] == "accepted", configured
