@@ -27,9 +27,9 @@ jobs:
       suite: ${{ inputs.suite }}
   history_profile:
     if: ${{ !github.event.repository.private && (inputs.suite == 'resources' || inputs.suite == 'footprint') }}
-    name: Profile MySQL historical fixture phases
+    name: Compare MySQL metadata cache budgets on one runner
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,52 +47,50 @@ jobs:
           time -p zig build ci-build -Dci-targets=test-store -Dcpu=baseline \
             --prefix "$RUNNER_TEMP/compiled" --summary all
           ls -l "$RUNNER_TEMP/compiled/bin/"
-      - name: Start the live MySQL fixture
+      - name: Compare both metadata budgets with identical live Store acceptance
         run: |
           set -euo pipefail
-          socket_dir="$RUNNER_TEMP/mysql"
-          mkdir -p "$socket_dir"
-          mysql_password=$(openssl rand -hex 16)
-          RUI_TEST_MYSQL_ROOT_PASSWORD="$mysql_password" python3 -B tests/integration/mysql_server.py \
-            start rui-mysql "$socket_dir" "$RUNNER_TEMP/mysql-started"
-          RUI_TEST_REQUIRE_ENGINES=sqlite python3 -B tests/ci/live_engine_step.py export mysql \
-            "$socket_dir/mysqld.sock" "$mysql_password" "$RUNNER_TEMP/mysql-dialect-check-record"
-          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started"
-      - name: Record the live server baseline
-        run: |
-          set -euo pipefail
-          echo "Runner logical CPUs: $(nproc)"
-          docker exec rui-mysql cat /sys/fs/cgroup/cpu.stat
-          export MYSQL_PWD="$RUI_TEST_MYSQL_ROOT_PASSWORD"
-          docker exec -e MYSQL_PWD rui-mysql mysql -uroot -NB -e "
-            SHOW GLOBAL VARIABLES WHERE Variable_name IN ('innodb_buffer_pool_size',
-              'table_open_cache','table_definition_cache','table_open_cache_instances','thread_cache_size');
-            SHOW GLOBAL STATUS WHERE Variable_name IN ('Connections','Threads_created',
-              'Innodb_buffer_pool_reads','Innodb_buffer_pool_read_requests','Innodb_log_waits',
-              'Opened_tables','Opened_table_definitions','Table_open_cache_hits',
-              'Table_open_cache_misses','Table_open_cache_overflows');"
-      - name: Run the full Store gate with live MySQL
-        run: |
-          set -euo pipefail
-          time -p zig build test-store -Dcpu=baseline \
-            "-Dci-artifacts=$RUNNER_TEMP/compiled/bin" --summary all
-          python3 -B tests/ci/live_engine_step.py verify mysql
-      - name: Attribute the Store run to server CPU, statements and cache churn
-        if: ${{ always() && env.RUI_TEST_MYSQL_ROOT_PASSWORD != '' }}
-        run: |
-          set -euo pipefail
-          docker exec rui-mysql cat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.peak
-          export MYSQL_PWD="$RUI_TEST_MYSQL_ROOT_PASSWORD"
-          docker exec -e MYSQL_PWD rui-mysql mysql -uroot -NB -e "
-            SHOW GLOBAL STATUS WHERE Variable_name IN ('Connections','Threads_created',
-              'Innodb_buffer_pool_reads','Innodb_buffer_pool_read_requests','Innodb_log_waits',
-              'Opened_tables','Opened_table_definitions','Table_open_cache_hits',
-              'Table_open_cache_misses','Table_open_cache_overflows');
-            SELECT CASE
-              WHEN DIGEST_TEXT IS NULL THEN '(unclassified)'
-              WHEN DIGEST_TEXT LIKE '%touched_oracle%' THEN 'oracle'
-              WHEN DIGEST_TEXT LIKE '%obligation_walk%' THEN 'obligation'
-              ELSE SUBSTRING_INDEX(DIGEST_TEXT, ' ', 1)
-            END AS family, SUM(COUNT_STAR), ROUND(SUM(SUM_TIMER_WAIT) / 1e12, 3)
-            FROM performance_schema.events_statements_summary_by_digest
-            GROUP BY family ORDER BY SUM(SUM_TIMER_WAIT) DESC;"
+          printf 'Runner capacity: %s CPUs\n' "$(nproc)"
+          grep -m 1 '^MemTotal:' /proc/meminfo
+          results="$RUNNER_TEMP/mysql-metadata"
+          mkdir -p "$results"
+          for arm in control larger; do
+            item="$results/$arm"
+            mkdir -p "$item/socket"
+            server="rui-mysql-$arm"
+            trap 'docker stop "$server" >/dev/null 2>&1 && docker container rm "$server" >/dev/null 2>&1 || true' EXIT
+            export RUI_TEST_MYSQL_SOCKET="$item/socket/mysqld.sock"
+            RUI_TEST_MYSQL_ROOT_PASSWORD=$(openssl rand -hex 16)
+            export RUI_TEST_MYSQL_ROOT_PASSWORD
+            echo "::add-mask::$RUI_TEST_MYSQL_ROOT_PASSWORD"
+            export MYSQL_PWD="$RUI_TEST_MYSQL_ROOT_PASSWORD"
+            export RUI_TEST_REQUIRE_ENGINES=sqlite,mysql
+            export RUI_TEST_MYSQL_RECORD="$item/record"
+            python3 -B tests/integration/mysql_server.py start "$server" "$item/socket" "$item/started"
+            python3 -B tests/integration/mysql_server.py wait "$server" "$item/started"
+            echo "::group::$arm metadata cache"
+            if [ "$arm" = larger ]; then
+              docker exec -e MYSQL_PWD "$server" mysql -uroot -NB -e                 'SET GLOBAL table_open_cache=8000; SET GLOBAL table_definition_cache=4096;'
+            fi
+            docker exec -e MYSQL_PWD "$server" mysql -uroot -NB -e               'SELECT @@table_open_cache, @@table_definition_cache, @@table_open_cache_instances, @@open_files_limit, @@innodb_flush_log_at_trx_commit, @@sync_binlog;'
+            echo "$arm CPU before"
+            docker exec "$server" cat /sys/fs/cgroup/cpu.stat
+            status=0
+            started=$SECONDS
+            time -p zig build test-store -Dcpu=baseline               "-Dci-artifacts=$RUNNER_TEMP/compiled/bin" --summary all || status=$?
+            echo "$arm wall_seconds=$((SECONDS - started)) exit=$status"
+            echo "$arm CPU and memory after"
+            docker exec "$server" cat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events
+            docker exec -e MYSQL_PWD "$server" mysql -uroot -NB -e "
+              SHOW GLOBAL STATUS WHERE Variable_name IN ('Connections','Threads_created',
+                'Open_tables','Opened_tables','Open_table_definitions','Opened_table_definitions',
+                'Table_open_cache_hits','Table_open_cache_misses','Table_open_cache_overflows',
+                'Innodb_buffer_pool_reads','Innodb_buffer_pool_read_requests','Innodb_log_waits');"
+            echo "::endgroup::"
+            test "$status" -eq 0
+            python3 -B tests/ci/live_engine_step.py verify mysql | tee "$item/accepted"
+            docker stop "$server" >/dev/null
+            docker container rm "$server" >/dev/null
+            trap - EXIT
+          done
+          cmp "$results/control/accepted" "$results/larger/accepted"
