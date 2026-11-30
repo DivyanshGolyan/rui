@@ -45,7 +45,8 @@ This admission digest is computed, not stored, so tightening its comparison chan
 
 `rui store schema --engine mysql` prints the canonical DDL for the DB team to apply to an empty database.
 The schema renders in two forms from one value: `strict` (every CHECK and FOREIGN KEY, what a new Store is created with) and `plain` (same tables, keys and indexes, no CHECK or FOREIGN KEY), which the v1 rebaseline will store, with the Host and `rui store check` holding the rules.
-Format 100 migrates a SQLite Store to the plain form, and open admits a SQLite Store of either form; a MySQL Store stays strict until its own step.
+Format 100 migrates a SQLite Store and format 102 a MySQL Store to the plain form; open admits either form on both engines and refuses a Store with only some constraints dropped. New Stores are still created strict.
+On MySQL the plain form keeps the index MySQL made for each foreign key, so a migrated Store keeps its query plans.
 `rui store check` runs one read-only count per rule or reference; with `--engine mysql` it only prints the statements, and the Host never connects to a MySQL Store for the check.
 `rui store schema --from N` prints the composed forward MySQL migrations from N (D223); the command never applies SQL.
 
@@ -58,6 +59,7 @@ Migration choices a reader of the step text cannot recover:
 - Step 63 deletes saved raw usage reports; the file keeps the freed pages until vacuumed.
 - Step 69 freezes each Operation's context window, backfilled from the settings revision's model and a literal mapping of the pre-change shipped snapshot (128,000 when absent). This pins legacy escalation policy; the old rows did not retain their admission-time window, and migration does not claim to recover it.
 - Step 74 deletes the saved wire label (Divyansh, 2026-11-13); `store_meta`'s key CHECK still names `wire_version`, because narrowing it would rebuild the table on SQLite.
+- Step 101's MySQL step drops each CHECK and FOREIGN KEY by the name it finds in the live catalog, because those names are generated and differ between Stores.
 - Step 75's MySQL step resolves the old kind CHECK in the live catalog, because its generated name differs between fresh and previously migrated Stores; an absent or ambiguous match refuses before DDL.
 - Step 89 deletes saved `incomplete_initial_configuration` rejections, which recorded no settings set. The content they referenced stays unreferenced: no step or transition deletes content, and a migration that tried would have to prove no other row shares it.
 - Step 94 gives each existing Session the lane of its root. An existing detached child starts its own lane, because before the step the Store recorded no fact separating a creation parent from a provenance-only sender, and the step does not guess one from command keys ([app lane rule](sessions.md#app-lane)).
