@@ -1253,7 +1253,7 @@ pub fn readMcpExecutionInput(a: anytype, binding: ActionAttemptBinding, out: *Ac
         var ancestry: session_parent.Result = undefined;
         a.read(session_parent, .{ .session = specific.root.slice() }, &ancestry);
         try a.run();
-        const parent = (ancestry orelse return error.CorruptStore).parent;
+        const parent = (ancestry orelse break).parent;
         if (first) specific.parent = parent;
         first = false;
         specific.root = parent orelse break;

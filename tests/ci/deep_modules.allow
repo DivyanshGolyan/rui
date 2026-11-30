@@ -2,7 +2,6 @@
 #   zig build deep-modules -- --update-allow tests/ci/deep_modules.allow
 # An entry whose diagnostic is gone is stale and fails; a diagnostic not listed here fails.
 # The policy ratchet tests/ci/deep_modules_allowance.py fails any growth past trusted main.
-module-cycle call_classification,command_reply,host_settings,mcp,message_agent_arguments,mysql_url_value,protocol,server_mcp_settings,session_list_reply,session_report_reply,store,tool_record
 module-cycle store/Store,store/access,store/domain,store/engine,store/mysql_testing,store/testing,store/tests,store/transition,store/write_batch
 module-cycle store/domain/action,store/domain/action_control,store/domain/action_stop,store/domain/archive_membership,store/domain/command,store/domain/configuration,store/domain/historical,store/domain/model_admission,store/domain/model_settlement,store/domain/reads,store/domain/report,store/domain/skills,store/domain/sourced_input,store/domain/turn
 module-cycle store/mysql_literal,store/rsql,store/schema,store/sqlite
@@ -150,7 +149,6 @@ field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
 field-leak word_search.Matcher.hits
 hand-set-flag Overview.Overview.lent_failed
-hand-set-flag SessionFrontend.SessionFrontend.dirty
 hand-set-flag SignIn.SignIn.shown_pending
 hand-set-flag UpgradeJob.UpgradeJob.finished
 hand-set-flag activity_facts.Page.not_modified
@@ -158,7 +156,6 @@ hand-set-flag bash.OwnedFile.published
 hand-set-flag call_classification.BashParser.has_description
 hand-set-flag change_ring.Touched.everything
 hand-set-flag codec_abi.Normalized.whole
-hand-set-flag codecs/responses.Encoder.tool_comma
 hand-set-flag h2/Connection.Connection.protocol_failure
 hand-set-flag h2/Connection.Connection.tls_wants_write
 hand-set-flag line.Line.resync_owed
@@ -187,13 +184,6 @@ scattered-transition app_input.State.layer
 scattered-transition call_classification.BashParser.phase
 scattered-transition clipboard_paste.Transaction.Read.outcome
 scattered-transition clipboard_paste.Transaction.phase
-scattered-transition codecs/json.Reader.digits
-scattered-transition codecs/json.Reader.state
-scattered-transition codecs/messages.Carry.messages
-scattered-transition codecs/messages.Stream.block
-scattered-transition codecs/messages.Stream.phase
-scattered-transition codecs/responses.Carry.input
-scattered-transition codex_credential_policy.Record.state
 scattered-transition command_input.ToolsField.state
 scattered-transition h2/Connection.Connection.state
 scattered-transition h2/job.Job.state
@@ -237,21 +227,19 @@ shallow-module SessionInput
 shallow-module SessionSubmission
 shallow-module app_input
 shallow-module cli_grammar
+shallow-module codecs/json_document
 shallow-module codex_credential_policy
 shallow-module execution
 shallow-module feed_window
 shallow-module history_memo
 shallow-module host_reply
-shallow-module mcp/document
 shallow-module output_format
 shallow-module platform
-shallow-module provider_name
 shallow-module providers
 shallow-module server_host
 shallow-module session_chrome
 shallow-module stderr
 shallow-module store/domain/content
-shallow-module store/domain/tool_fulfillment
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record

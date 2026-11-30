@@ -51,7 +51,7 @@ pub fn cause(code: []const u8, provider: ?connection.Name) Cause {
     if (std.mem.eql(u8, code, "malformed_provider_output")) return .{ .words = "The model's reply didn't come through", .retry = true };
     return switch (failure_class.of(code)) {
         .policy => .{ .words = "Refused by the provider" },
-        .quota => .{ .words = "Out of quota", .place = (if (provider) |known| if (provider_route.builtInOf(known)) |built_in| built_in.usage() else null else null) orelse "Settings" },
+        .quota => .{ .words = "Out of quota", .place = (if (provider) |known| if (provider_route.builtInOf(known)) |built_in| built_in.facts().usage else null else null) orelse "Settings" },
         .plan => .{ .words = "Model not in plan", .place = "Settings" },
         .model => .{ .words = "Model not served", .retry = true },
         .sign_in => .{ .words = "Sign-in expired", .place = "Settings" },
@@ -148,7 +148,7 @@ test "MRK-2 failure causes provide the appropriate explanation and advice" {
                 const shown = cause(code, provider);
                 try std.testing.expectEqualStrings(unknown.words, shown.words);
                 try std.testing.expectEqual(unknown.retry, shown.retry);
-                const usage = if (failure_class.of(code) == .quota) built_in.usage() else null;
+                const usage = if (failure_class.of(code) == .quota) built_in.facts().usage else null;
                 try std.testing.expectEqualStrings(usage orelse unknown.place orelse "", shown.place orelse "");
             }
         }

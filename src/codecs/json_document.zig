@@ -1,5 +1,5 @@
 const std = @import("std");
-const json = @import("../codecs/json.zig");
+const json = @import("json.zig");
 
 pub const Error = json.Error;
 

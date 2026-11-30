@@ -143,7 +143,7 @@ fn exchangeAt(io: std.Io, source: Source, expected_generation: u64) !bool {
             try policy.validateSelected(current, context.source.synthetic(), &context.room.wire.claims);
             if (context.source.synthetic()) {
                 replacement.* = current.*;
-                replacement.state = .ready;
+                try policy.apply(replacement, .replacement_ready);
                 replacement.refreshed_at = nowSeconds(context.io);
             } else try refresh(context.io, context.source, current, replacement, context.room);
         }

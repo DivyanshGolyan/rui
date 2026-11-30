@@ -375,8 +375,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
         tools
     else
         try report_domain.sortedToolNames(if (names.row.loaded_names) |*joined| joined.slice() else null, &names.loaded);
-    if (!facts.tools.app_found.get()) return error.CorruptStore;
-    const declared = if (names.app_row.set_id == null) &.{} else try report_domain.sortedToolNames(if (names.app_row.names) |*joined| joined.slice() else null, &names.app);
+    const declared = if (!facts.tools.app_found.get() or names.app_row.set_id == null) &.{} else try report_domain.sortedToolNames(if (names.app_row.names) |*joined| joined.slice() else null, &names.app);
     const permission_mode = try configuration_domain.permissionMode(current.permission_mode);
     const now_ms = std.math.cast(u64, try store_core.readUnixMilliseconds(a.store.io)) orelse return error.IntegerOutOfRange;
     const work = try facts.work.work(current.created_at, now_ms);

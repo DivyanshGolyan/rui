@@ -1,7 +1,7 @@
 const std = @import("std");
 const utf8_validation = @import("../utf8_validation.zig");
 const reply = @import("reply.zig");
-const document = @import("document.zig");
+const document = @import("../codecs/json_document.zig");
 const result_parts = @import("result_parts_legacy_test.zig");
 
 pub const excerpt_bytes = 10_000;
@@ -188,7 +188,7 @@ fn renderSink(sink: anytype, ended: Ended, comptime legacy: bool) !Code {
             return code;
         },
         .stopped => |sent| {
-            try out.writeAll(if (sent) @import("action_text.zig").stop_unknown else @import("action_text.zig").stop_not_sent);
+            try out.writeAll(if (sent) @import("../mcp_action_text.zig").stop_unknown else @import("../mcp_action_text.zig").stop_not_sent);
             return code;
         },
         .timed_out => |timeout| {

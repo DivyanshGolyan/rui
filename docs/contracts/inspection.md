@@ -280,7 +280,7 @@ If admission is unavailable or the reply is lost, the caller cannot infer whethe
 
 ### Live line
 
-`GET /v1/line` with `Upgrade: rui-line/1` upgrades to a held line; refusals are JSON errors naming code and status, and owned by `src/line.zig` and `src/line_intake.zig`.
+`GET /v1/line` with `Upgrade: rui-line/1` upgrades to a held line; refusals are JSON errors naming code and status, and owned by `src/line.zig` and `src/line_intake.zig`; the frame format, shared with Zig clients, is owned by `src/line_wire.zig`.
 A `X-Rui-Host-Instance` naming another instance is refused `host_instance_changed`.
 Frames are a 4-byte big-endian length and a JSON object of at most 16 KiB; at most 256 watched Sessions; a pool of 16 lines; a ping after 20 seconds with nothing else owed.
 The line is notification-only: it carries no saved fact and no mutation, and the app reads its feed from its own cursor when it hears `changed` or `resync`.
