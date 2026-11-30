@@ -369,7 +369,6 @@ state: view.State,
 defaults_save: AppSettings.SaveState = .idle,
 caps: Caps,
 animation_time_ms: ?*const u64 = null,
-app: ?*TerminalApp = null,
 attention: *TerminalApp.Attention = undefined,
 root: Root = undefined,
 sign_in: SignIn = .{},
@@ -470,9 +469,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     self.session_screen = screen;
     Signals.cancellation.stopped.store(false, .release);
     var app: TerminalApp = undefined;
-    app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
-    self.app = &app;
-    self.attention = &app.attention;
+    self.attention = app.init(init.io, init.environ_map) catch |err| return self.failed(err, self.options.open);
     const ended = startup: {
         _ = self.takeHostRead(self.ops.host(self)) catch |err| break :startup @as(anyerror!void, err);
         break :startup app.run(self.root.widget());
@@ -512,21 +509,20 @@ fn paintCursor(self: *Self) !void {
     const theme = @import("theme.zig");
     const mode: theme.Mode = if (self.caps.skin() == .day) .light else .dark;
     const colour = theme.text(mode, .direct, .strong, .ground).direct;
-    try self.attention.vx.setTerminalCursorColor(self.attention.out, colour);
+    try self.attention.paint(.cursor, colour);
 }
 
 fn paintGround(self: *Self) !void {
     const colour = @import("widget_style.zig").terminalGround(self.caps) orelse return;
-    try self.attention.vx.setTerminalBackgroundColor(self.attention.out, colour);
+    try self.attention.paint(.ground, colour);
 }
 
 fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (input) {
         .init => {
-            const app = &self.app.?.app;
-            self.caps.width = app.vx.caps.unicode;
-            try app.vx.queryColor(app.tty.writer(), .bg);
+            self.caps.width = self.attention.widthMethod();
+            try self.attention.queryGround(false);
             try self.paintCursor();
             try ctx.requestFocus(self.widget());
             if (!self.signInIsFirstRun()) _ = try self.event(.{ .presentation_start = self.animationMs() });
@@ -540,9 +536,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             ctx.redraw = true;
         },
         .color_scheme => {
-            const app = &self.app.?.app;
-            try app.tty.writer().writeAll(vaxis.ctlseqs.osc11_reset);
-            try app.vx.queryColor(app.tty.writer(), .bg);
+            try self.attention.queryGround(true);
         },
         .tick => {
             if (self.state.pointer_over and (!self.root.listVisible() or self.root.input.layer != .main)) {
@@ -814,8 +808,7 @@ fn appCopy(raw: *anyopaque, file: std.Io.File, start: u64, length: u64) !void {
     const bytes = try self.init.gpa.alloc(u8, @intCast(length));
     defer self.init.gpa.free(bytes);
     if (try file.readPositionalAll(self.init.io, bytes, start) != bytes.len) return error.TruncatedDisplayScratch;
-    const app = &self.app.?.app;
-    try app.vx.copyToSystemClipboard(app.tty.writer(), bytes, self.init.gpa);
+    try self.attention.copy(self.init.gpa, bytes);
 }
 
 fn appReleaseWatch(self: *Self, ctx: *vxfw.EventContext) !void {
@@ -1138,7 +1131,7 @@ fn appListDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
 fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
     if (part == .whole) _ = try view.step(&self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = size.width >= Root.split_at } });
-    self.caps.width = self.attention.vx.caps.unicode;
+    self.caps.width = self.attention.widthMethod();
     const normal = @import("widget_style.zig").of(self.caps, .{});
     self.app_screen.style = normal;
     if (self.signInIsFirstRun() or (part == .whole and self.state.hidesOverview())) {
@@ -1425,7 +1418,7 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
 fn sendStatuses(self: *Self) void {
     if (self.state.left) return;
     const out = self.attention;
-    if (self.state.statusesSettled() and !out.statuses_shown) return;
+    if (!out.statusesOwed(self.state.statusesSettled())) return;
     if (!(preferences.load(self.options.home) catch preferences.Values{}).notifications) {
         out.clear() catch return;
         self.state.statusesCleared();
