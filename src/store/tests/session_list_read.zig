@@ -6,46 +6,102 @@ const session_list_read = @import("../domain/session_list_read.zig");
 const store_testing = @import("../testing.zig");
 const configureTestSession = store_testing.configureTestSession;
 
-const Refusing = struct {
-    fail: bool,
-    calls: usize = 0,
+const Callback = enum { head, row, archived_row, tail };
 
-    fn refuse(self: *Refusing) error{VisitorRefused}!void {
-        self.calls += 1;
+// Counts each callback it receives, keeps the argument of the last row-shaped or tail call,
+// and refuses every call while `fail` is set.
+const Recorder = struct {
+    fail: bool,
+    calls: std.enums.EnumArray(Callback, usize) = .initFill(0),
+    seen_row: ?*const session_list.Row = null,
+    seen_archived: ?*const session_list.ArchivedRow = null,
+    seen_tail: ?session_list.Tail = null,
+
+    fn outcome(self: *Recorder, callback: Callback) error{VisitorRefused}!void {
+        self.calls.set(callback, self.calls.get(callback) + 1);
         if (self.fail) return error.VisitorRefused;
     }
 
-    pub fn head(self: *Refusing) !void {
-        return self.refuse();
+    pub fn head(self: *Recorder) !void {
+        return self.outcome(.head);
     }
 
-    pub fn row(self: *Refusing, values: *const session_list.Row) !void {
-        _ = values;
-        return self.refuse();
+    pub fn row(self: *Recorder, values: *const session_list.Row) !void {
+        self.seen_row = values;
+        return self.outcome(.row);
     }
 
-    pub fn archivedRow(self: *Refusing, values: *const session_list.ArchivedRow) !void {
-        _ = values;
-        return self.refuse();
+    pub fn archivedRow(self: *Recorder, values: *const session_list.ArchivedRow) !void {
+        self.seen_archived = values;
+        return self.outcome(.archived_row);
     }
 
-    pub fn tail(self: *Refusing, values: session_list.Tail) !void {
-        _ = values;
-        return self.refuse();
+    pub fn tail(self: *Recorder, values: session_list.Tail) !void {
+        self.seen_tail = values;
+        return self.outcome(.tail);
     }
 };
 
-test "Watched forwards every visitor call and records only a visitor refusal" {
-    var accepting = session_list_read.Watched(Refusing){ .visitor = .{ .fail = false } };
-    try accepting.head();
-    try accepting.tail(.{ .last = .{ .delta = .full, .since = "" } });
-    try std.testing.expect(!accepting.failed);
-    try std.testing.expectEqual(@as(usize, 2), accepting.visitor.calls);
+const tail_argument: session_list.Tail = .{ .last = .{ .delta = .full, .since = "" } };
 
-    var refusing = session_list_read.Watched(Refusing){ .visitor = .{ .fail = true } };
-    try std.testing.expectError(error.VisitorRefused, refusing.head());
-    try std.testing.expect(refusing.failed);
-    try std.testing.expectEqual(@as(usize, 1), refusing.visitor.calls);
+fn invoke(
+    watched: anytype,
+    comptime callback: Callback,
+    row_values: *const session_list.Row,
+    archived_values: *const session_list.ArchivedRow,
+) !void {
+    return switch (callback) {
+        .head => watched.head(),
+        .row => watched.row(row_values),
+        .archived_row => watched.archivedRow(archived_values),
+        .tail => watched.tail(tail_argument),
+    };
+}
+
+// Only `callback` reached the visitor, exactly once, and it got the caller's argument.
+fn expectForwarded(
+    recorder: Recorder,
+    comptime callback: Callback,
+    row_values: *const session_list.Row,
+    archived_values: *const session_list.ArchivedRow,
+) !void {
+    for (std.enums.values(Callback)) |other| {
+        try std.testing.expectEqual(@as(usize, if (other == callback) 1 else 0), recorder.calls.get(other));
+    }
+    switch (callback) {
+        .head => {},
+        .row => try std.testing.expectEqual(@as(?*const session_list.Row, row_values), recorder.seen_row),
+        .archived_row => try std.testing.expectEqual(@as(?*const session_list.ArchivedRow, archived_values), recorder.seen_archived),
+        .tail => {
+            const seen = recorder.seen_tail.?;
+            try std.testing.expectEqual(std.meta.Tag(session_list.Tail).last, std.meta.activeTag(seen));
+            try std.testing.expectEqual(session_list.ListDelta.full, seen.last.delta);
+        },
+    }
+}
+
+test "Watched forwards each visitor callback and records only a visitor refusal" {
+    const row_values: session_list.Row = undefined;
+    const archived_values: session_list.ArchivedRow = undefined;
+    const callbacks = [_]Callback{ .head, .row, .archived_row, .tail };
+    inline for (callbacks) |callback| {
+        inline for ([_]bool{ false, true }) |refuse| {
+            var watched = session_list_read.Watched(Recorder){ .visitor = .{ .fail = refuse } };
+            if (refuse) {
+                try std.testing.expectError(error.VisitorRefused, invoke(&watched, callback, &row_values, &archived_values));
+            } else {
+                try invoke(&watched, callback, &row_values, &archived_values);
+            }
+            try expectForwarded(watched.visitor, callback, &row_values, &archived_values);
+            try std.testing.expectEqual(refuse, watched.failed);
+
+            // A later accepted call still reaches the visitor and does not clear `failed`.
+            watched.visitor.fail = false;
+            try invoke(&watched, callback, &row_values, &archived_values);
+            try std.testing.expectEqual(@as(usize, 2), watched.visitor.calls.get(callback));
+            try std.testing.expectEqual(refuse, watched.failed);
+        }
+    }
 }
 
 // Records the shape of the tail, which says whether a further page follows.

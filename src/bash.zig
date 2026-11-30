@@ -1640,7 +1640,38 @@ test "a capture is sealed exactly when its file holds the bytes charged to it" {
     }
 }
 
-test "a deleted owned file releases its charge and publishes, an adopted one keeps its charge" {
+// Writes `bytes` into a real pipe and reads them through `Execution.readPipe`, the production path that
+// charges a stdout capture. Returns the capture with its charge recorded by that read.
+fn chargedStdoutCapture(scratch: Scratch, ordinal: u64, bytes: []const u8) !OwnedFile {
+    const started = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    try (std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } }).writeStreamingAll(std.testing.io, bytes);
+    var execution = Execution{
+        .lifecycle = .start(started, 100),
+        .leader = null,
+        .pgid = 1,
+        .pipes = .init(.{
+            .stdout = .{ .handle = fds[0], .flags = .{ .nonblocking = false } },
+            .stderr = null,
+        }),
+        .stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", ordinal, 1, .none),
+        .stderr_capture = undefined,
+        .started = started,
+        .timeout_ms = 100,
+        .faults = .{},
+    };
+    var window: [16]u8 = undefined;
+    switch (try execution.readPipe(scratch, .stdout, &window)) {
+        .bytes => |count| try std.testing.expectEqual(@as(u64, bytes.len), count),
+        else => return error.TestPipeReadUnexpected,
+    }
+    return execution.stdout_capture;
+}
+
+test "a capture's charge follows its file: cleanup releases it, adoption moves it to the spill, a refused adoption keeps it" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
@@ -1648,19 +1679,42 @@ test "a deleted owned file releases its charge and publishes, an adopted one kee
     var used: std.atomic.Value(u64) = .init(0);
     const budget = ScratchBudget{ .used = &used, .limit = 64 };
     const scratch: Scratch = .{ .io = std.testing.io, .path = root, .budget = budget };
-    var deleted = try createOwnedFile(scratch, .@"bash-stdout", 1, 1, .none);
-    try std.testing.expect(budget.charge(5));
-    deleted.charged = 5;
-    try deleted.cleanup(scratch);
-    try std.testing.expect(deleted.published);
+    var entries: [4]output_retention.Entry = @splat(.{});
+    var retention = output_retention.Queue.initialize(std.testing.io, root, budget, &entries);
+    defer retention.cleanupAll();
+
+    // Unadopted: cleanup releases the charge once, and a repeated cleanup has nothing left to release.
+    var unadopted = try chargedStdoutCapture(scratch, 1, "hello");
+    try std.testing.expectEqual(@as(u64, 5), used.load(.acquire));
+    try std.testing.expect(unadopted.sealed(std.testing.io));
+    try unadopted.cleanup(scratch);
+    try std.testing.expect(unadopted.published);
     try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
-    var adopted = try createOwnedFile(scratch, .@"bash-stdout", 2, 1, .none);
-    defer adopted.cleanup(scratch) catch {};
-    try std.testing.expect(budget.charge(5));
-    adopted.charged = 5;
-    adopted.settle(scratch, .adopted);
+    try unadopted.cleanup(scratch);
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+
+    // Adopted: the charge moves to the spill, so the budget is unchanged; disposing the spill releases it once.
+    var adopted = try chargedStdoutCapture(scratch, 2, "adopt");
+    var adoption: CaptureAdoption = .{ .capture = &adopted, .scratch = scratch, .queue = &retention };
+    var spill = CaptureAdoption.adopt(&adoption) orelse return error.TestAdoptionRefused;
     try std.testing.expect(adopted.published);
     try std.testing.expectEqual(@as(u64, 5), used.load(.acquire));
+    spill.release();
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+
+    // Refused: the capture stays unpublished with its charge, and a later cleanup releases it.
+    var refused = try chargedStdoutCapture(scratch, 3, "refuse");
+    refused.cleanup_fault = .persistent;
+    var refusal: CaptureAdoption = .{ .capture = &refused, .scratch = scratch, .queue = &retention };
+    try std.testing.expect(CaptureAdoption.adopt(&refusal) == null);
+    try std.testing.expect(!refused.published);
+    try std.testing.expectEqual(@as(u64, "refuse".len), used.load(.acquire));
+    try std.testing.expectError(error.InjectedBashCleanupFailure, refused.cleanup(scratch));
+    try std.testing.expect(!refused.published);
+    refused.cleanup_fault = .none;
+    try refused.cleanup(scratch);
+    try std.testing.expect(refused.published);
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 }
 
 test "retired execution is independent of outstanding capture reclamation" {
