@@ -211,6 +211,8 @@ fn settle(state: *State, out: *Effects) void {
             .probing, .backoff, .polling => state.link = .idle,
             .idle, .held, .store_failed => {},
         }
+        // A probe nobody is watching for must not spend the restart allowance when it answers.
+        if (std.meta.activeTag(state.link) == .idle) state.tickets.supersede(.host_read);
     } else if (std.meta.activeTag(state.link) == .idle) {
         startDial(state, out, 0);
     }
@@ -884,5 +886,24 @@ test "every way a line fails to come up probes the Host, so a crash starts it on
         const second_host = readHostTicket(again) orelse return error.TestUnexpectedResult;
         const second = step(&state, .{ .host_read = .{ .ticket = second_host, .seen = stopped, .instance = null, .start_available = true } }, now);
         try std.testing.expectEqual(@as(usize, 0), countOf(second, .start_host));
+    }
+}
+
+test "a probe's answer starts the Host only while something is still watched, and an unwatched answer keeps the allowance" {
+    const stopped: host_restart.Seen = .{ .stopped = .unasked };
+    const Then = enum { removed, retained, replaced };
+    for (std.enums.values(Then)) |then| {
+        var state: State = .{};
+        const dial = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
+        const host = readHostTicket(step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .unreachable_host } }, 0)) orelse return error.TestUnexpectedResult;
+        switch (then) {
+            .removed => _ = step(&state, .{ .interest = .{} }, 1),
+            .retained => _ = step(&state, .{ .interest = chatInterest(alpha) }, 1),
+            .replaced => _ = step(&state, .{ .interest = chatInterest(beta) }, 1),
+        }
+        const answered = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = null, .start_available = true } }, 2);
+        const watched = then != .removed;
+        try std.testing.expectEqual(@as(usize, if (watched) 1 else 0), countOf(answered, .start_host));
+        try std.testing.expectEqual(if (watched) host_restart.Allowance.spent else host_restart.Allowance.unspent, state.allowance);
     }
 }
