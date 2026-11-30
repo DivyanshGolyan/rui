@@ -1188,7 +1188,7 @@ fn serveOpened(
 ) !void {
     if (mcp_relist) |owner| try offerMcpTools(io, allocator, storage, owner, if (settings.interface.lifetime.value == .stdin) 0 else null);
     try storage.validateRetryWaits(limits.retry_waits_ms);
-    try lease.prepareForServing(hooks.failures.contains(.startup_cleanup));
+    try lease.prepareForServing(hooks.fails(.startup_cleanup));
     host_endpoint.sweepNeighbors(allocator, endpoint);
 
     var listener = try endpoint.listen(.{ .kernel_backlog = 128 });
@@ -1289,8 +1289,8 @@ fn serveOpened(
     intake_wake_owned = false;
     defer intake.deinit();
     intake.lines.attach(intake.wake[1]);
-    storage.commitSubscriber().store(&intake.lines.subscriber, .release);
-    defer storage.commitSubscriber().store(null, .release);
+    intake.lines.subscribe(storage.commitSubscriber());
+    defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
     intake.lifetime = settings.interface.lifetime.value;
     if (intake.lifetime == .stdin) intake.stdin = 0;
     StopSignals.attach(intake.wake[1]);
@@ -1397,7 +1397,7 @@ noinline fn openStoreForHost(
         .{ .mysql = url.options() }
     else
         .{ .sqlite = lease.paths.database.slice() };
-    const selector = if (mysql_url) |url| url.database.slice() else lease.paths.store_identity.slice();
+    const selector = if (mysql_url) |url| url.options().database else lease.paths.store_identity.slice();
     storage.openTarget(io, target, selector, store_options) catch |err| {
         if (mysql_url == null) {
             if (err == error.WrongStoreVersion) {
@@ -1909,8 +1909,8 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     };
     intake.lines.attach(wake[1]);
     defer intake.lines.deinit();
-    storage.commitSubscriber().store(&intake.lines.subscriber, .release);
-    defer storage.commitSubscriber().store(null, .release);
+    intake.lines.subscribe(storage.commitSubscriber());
+    defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
 
     const pairs = [_][2]c_int{ try linePair(), try linePair(), try linePair(), try linePair() };
     defer for (pairs) |pair| {
