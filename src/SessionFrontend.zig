@@ -1200,8 +1200,7 @@ fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence == .here) {
         if (try self.serviceSkills()) ctx.redraw = true;
     }
-    try self.screen.browsing.prepare();
-    try self.screen.staging.prepare();
+    try self.screen.prepare();
     try self.depart(ctx);
 }
 
@@ -1247,7 +1246,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const failure = style.of(caps, .{ .colour = .failure });
     self.app_screen.style = normal;
     self.app_card.present(caps);
-    self.app_preview.present(.{ .caps = caps, .document = &screen.browsing });
+    const pages = screen.frame();
+    self.app_preview.present(.{ .caps = caps, .document = pages.preview });
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
     const at_latest = screen.feed.at_end or (self.reading.opening and screen.anchor.following());
@@ -1259,7 +1259,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         const key = self.submission.messageKey() orelse break :note null;
         break :note if (screen.feed.holdsPlaceholder(key)) note else null;
     } else null;
-    self.app_document.present(.{ .caps = caps, .document = if (screen.view == .message) &screen.staging else &screen.browsing });
+    self.app_document.present(.{ .caps = caps, .document = pages.page });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(self.menuSource());
     self.app_input.composer.present(.{
@@ -2958,7 +2958,7 @@ fn dropMessageRequest(self: *Self) void {
 fn expand(self: *Self) !?[session_id.bytes]u8 {
     self.expansion.queued = .none;
     if (self.app_consent.request != null and self.screen.view == .action) {
-        if (self.app_preview.continuation()) |next| self.screen.browsing.top = next;
+        if (self.app_preview.continuation()) |next| self.screen.frame().preview.top = next;
         return null;
     }
     if (self.pagePlace() == .elsewhere) {

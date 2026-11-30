@@ -131,12 +131,21 @@ pub fn leaveMessage(self: *Self) !void {
     try self.step(.leave_message, null);
 }
 
-pub fn viewed(self: *Self) *Document {
-    return switch (self.view) {
-        .feed => unreachable,
-        .message => &self.staging,
-        .inspection, .details, .action => &self.browsing,
-    };
+/// The documents a frame draws: the page is the message on the message view and the browsing document otherwise; the consent card previews the browsing document whichever view is open.
+pub const Frame = struct { page: *Document, preview: *Document };
+
+pub fn frame(self: *Self) Frame {
+    return .{ .page = if (self.view == .message) &self.staging else &self.browsing, .preview = &self.browsing };
+}
+
+pub fn prepare(self: *Self) !void {
+    try self.browsing.prepare();
+    try self.staging.prepare();
+}
+
+fn viewed(self: *Self) *Document {
+    std.debug.assert(self.view != .feed);
+    return self.frame().page;
 }
 
 pub fn latest(self: *Self) !void {
@@ -360,7 +369,7 @@ fn fire(screen: *Self, file: std.Io.File, event: ViewEvent) !void {
     }
 }
 
-test "every screen verb moves the view as the view table says, reopening a held Action where it was read" {
+test "every screen verb moves the view as the view table says, reopening a held Action where it was read, and frames the right page" {
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -397,7 +406,9 @@ test "every screen verb moves the view as the view table says, reopening a held 
         };
         try std.testing.expectEqual(to, screen.view);
         try std.testing.expectEqual(to == .action, screen.actionVisible());
-        if (to != .feed) try std.testing.expectEqual(to == .message, screen.viewed() == &screen.staging);
+        const pages = screen.frame();
+        try std.testing.expectEqual(if (to == .message) &screen.staging else &screen.browsing, pages.page);
+        try std.testing.expectEqual(&screen.browsing, pages.preview);
         // Reopening the held Action keeps how far it was read; opening an Action starts it unread.
         if (want == .reopen_action) try std.testing.expectEqual(@as(usize, 3), screen.action_seen.offset);
         if (want == .open and want.open == .action) try std.testing.expectEqual(@as(usize, 0), screen.action_seen.offset);
