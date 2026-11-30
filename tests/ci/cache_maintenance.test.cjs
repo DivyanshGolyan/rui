@@ -467,14 +467,14 @@ test('cleanup follows every cache producer, including failed workflows with succ
   const workflow = readFileSync(`${directory}/cache-maintenance.yml`, 'utf8');
   const jobs = Object.fromEntries([...workflow.matchAll(/^  (\w+):\n((?: {4}[^\n]*\n|\n)+)/gm)]
     .map(([, name, body]) => [name, body]));
-  assert.match(jobs.prune, /^    needs: \[baseline, compiled, runner, previous_release\]\s*$/m,
+  assert.match(jobs.prune, /^    needs: \[baseline, compiled, runner, stock_maker_arm, previous_release\]\s*$/m,
     'prune must wait for every warmer, including failed-job cache saves');
   assert.match(jobs.prune, /^    if:.*always\(\)/m,
     'successful matrix peers may save even if another peer fails');
   assert.doesNotMatch(jobs.prune, /needs\.baseline\.result|workflow_run\.conclusion/);
   assert.match(jobs.baseline, /github\.event_name != 'workflow_run'/,
     'completion events must not launch another baseline');
-  for (const name of ['compiled', 'runner', 'previous_release']) {
+  for (const name of ['compiled', 'runner', 'stock_maker_arm', 'previous_release']) {
     assert.match(jobs[name], /github\.event_name != 'workflow_run'/, name);
   }
   assert.match(jobs.workflow_run, /types: \[completed\]/);
@@ -499,6 +499,22 @@ test('cleanup follows every cache producer, including failed workflows with succ
   assert.match(jobs.prune, /ref: \$\{\{ github\.sha \}\}/);
   assert.doesNotMatch(jobs.prune, /workflow_run\.head_|actions\/download-artifact|actions\/cache|uses: \.\/\.github\/actions\/setup/,
     'privileged cleanup must use default-branch code, not producer code or caches');
+});
+
+test('cold release restores only the stock driver after selecting empty caches', () => {
+  const root = `${__dirname}/../..`;
+  const setup = readFileSync(`${root}/.github/actions/setup/action.yml`, 'utf8');
+  const release = readFileSync(`${root}/.github/workflows/release-platform.yml`, 'utf8');
+  const coldExecution = workflowJobs(readFileSync(`${root}/.github/workflows/check.yml`, 'utf8')).cache_execution;
+  const clear = setup.indexOf('Select empty caches for scheduled acceptance');
+  const restore = setup.indexOf('uses: ./.github/actions/setup/caches/maker');
+  const fetch = setup.indexOf('Fetch the existing pinned dependency graph');
+  assert.ok(clear >= 0 && clear < restore && restore < fetch);
+  assert.match(setup.slice(restore, fetch), /inputs\.cold == 'true' && inputs\.reuse-release-maker == 'true'/);
+  assert.match(release, /cache-mode: read/);
+  assert.match(release, /publish-caches: 'false'/);
+  assert.match(release, /reuse-release-maker: 'true'/);
+  assert.doesNotMatch(coldExecution, /reuse-release-maker/);
 });
 
 test('post-publication cleanup retains partial saves and reconciles later concurrent saves', async () => {
