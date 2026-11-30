@@ -135,7 +135,7 @@ const provider_names = blk: {
 
 pub fn otherWayIn(saved: []const u8, chosen: []const u8) bool {
     const provider = std.meta.stringToEnum(protocol.Provider, chosen) orelse return false;
-    const other = provider.sameAccount() orelse return false;
+    const other = provider.facts().same_account orelse return false;
     return std.mem.eql(u8, saved, @tagName(other));
 }
 

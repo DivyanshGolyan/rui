@@ -237,13 +237,11 @@ shallow-module host_reply
 shallow-module mcp/document
 shallow-module output_format
 shallow-module platform
-shallow-module provider_name
 shallow-module providers
 shallow-module server_host
 shallow-module session_chrome
 shallow-module stderr
 shallow-module store/domain/content
-shallow-module store/domain/tool_fulfillment
 shallow-module store/domain/tool_set
 shallow-module store/sqlite
 shallow-module tool_record
