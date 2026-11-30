@@ -11,6 +11,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const AppScreen = @import("AppScreen.zig");
 const InputArea = @import("InputArea.zig");
+const Composer = @import("Composer.zig");
 const DocumentView = @import("DocumentView.zig");
 const FeedView = @import("FeedView.zig");
 const Root = @import("Root.zig");
@@ -447,6 +448,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.screen.setWidth(self.viewCaps().width);
     self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
+    self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
     return self.widget();
 }
@@ -1200,7 +1202,6 @@ fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
     }
     try self.screen.browsing.prepare();
     try self.screen.staging.prepare();
-    self.app_input.composer.editor = &self.input.editors[self.input.active];
     try self.depart(ctx);
 }
 
@@ -1219,8 +1220,7 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
         const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, false);
         if (blurred == .editor and blurred.editor == .refused) self.notice = refusedNotice(blurred.editor.refused);
         try self.keepDraft();
-        self.app_consent.withdraw();
-        self.app_card.ready_pending = false;
+        self.app_card.withdraw();
         self.stop();
         try self.app_hooks.leave(self.app_hooks.context, ctx, outcome);
     }
@@ -1245,18 +1245,9 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const quiet = style.of(caps, .{ .colour = .quiet });
     const attention = style.of(caps, .{ .colour = .attention });
     const failure = style.of(caps, .{ .colour = .failure });
-    const hover = style.of(caps, .{ .background = .hover });
     const facts_style = quiet;
     self.app_screen.style = normal;
-    self.app_input.composer.caret = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
-    self.app_input.composer.setCaps(caps, self.input.image() != null);
-    self.app_input.composer.placeholder = if (self.line.read != null and self.line.folder != null) "What shall we work on?" else "";
-    self.app_input.composer.editor = &self.input.editors[self.input.active];
-    self.app_card.style = normal;
-    self.app_card.quiet = quiet;
-    self.app_card.hover_style = hover;
-    self.app_card.method = caps.width;
-    self.app_card.caps = caps;
+    self.app_card.present(caps);
     self.app_preview.present(.{ .caps = caps, .document = &screen.browsing });
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
@@ -1276,14 +1267,17 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_document.present(.{ .caps = caps, .document = if (screen.view == .message) &screen.staging else &screen.browsing });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(self.menuSource());
-    self.app_input.composer.known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown);
+    self.app_input.composer.present(.{
+        .caps = caps,
+        .image_attached = self.input.image() != null,
+        .caret = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input,
+        .placeholder = if (self.line.read != null and self.line.folder != null) "What shall we work on?" else "",
+        .editor = &self.input.editors[self.input.active],
+        .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
+    });
     var palette: ?vxfw.Widget = null;
     if (self.app_consent.request == null) if (menu_frame != null) {
-        self.app_palette.menu = &self.menu;
-        self.app_palette.setCaps(caps);
-        self.app_palette.max_height = @max(1, ctx.max.height.? / 3 -| 1);
-        self.app_palette.userdata = self;
-        self.app_palette.on_select = appSelectCommand;
+        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1) });
         palette = self.app_palette.widget();
     };
     const now_ms = self.nowMs();
@@ -3721,6 +3715,25 @@ fn testEnsureQueue(self: *Self) void {
     _ = self.submission.observe(.{ .begin = .{ .key = key, .before = null } });
 }
 
+/// Draws the composer alone at `width`, as the frame last presented it.
+fn composerFrame(arena: std.mem.Allocator, composer: *Composer, width: u16) !vxfw.Surface {
+    const ctx: vxfw.DrawContext = .{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 3 }, .cell_size = .{} };
+    return composer.widget().draw(ctx);
+}
+
+/// Whether the composer's drawn frame shows the caret.
+fn composerShowsCaret(arena: std.mem.Allocator, composer: *Composer, width: u16) !bool {
+    return (try composerFrame(arena, composer, width)).cursor != null;
+}
+
+/// The composer's prompt row as drawn, where the placeholder appears.
+fn composerPromptRow(arena: std.mem.Allocator, composer: *Composer, width: u16) ![]const u8 {
+    const frame = try composerFrame(arena, composer, width);
+    var text: std.ArrayList(u8) = .empty;
+    for (0..width) |col| try text.appendSlice(arena, frame.readCell(col, 1).char.grapheme);
+    return text.items;
+}
+
 const HeldFrontend = struct {
     self: Self,
     screen: *Screen,
@@ -4006,11 +4019,12 @@ test "App Session binds the hover role to every widget it owns with a hover styl
                 bound += 1;
             }
         }
-        // FeedView and DocumentView derive their hover role into `look` from the props they are presented, so the scan above cannot see it.
+        // FeedView, DocumentView and PermissionCard derive their hover role into `look` from the props or caps they are presented, so the scan above cannot see it.
         try std.testing.expectEqualDeep(role, held.self.app_content.look.hover_style);
         try std.testing.expectEqualDeep(role, held.self.app_preview.look.hover_style);
         try std.testing.expectEqualDeep(role, held.self.app_document.look.hover_style);
-        bound += 3;
+        try std.testing.expectEqualDeep(role, held.self.app_card.look.hover_style);
+        bound += 4;
         try std.testing.expectEqual(5, bound);
     }
 }
@@ -12116,7 +12130,7 @@ test "App Session Left on an empty draft alone focuses the list while Esc leaves
         if (to_list) {
             try std.testing.expectEqual(@as(?Outcome, null), held.left);
             _ = try held.draw();
-            try std.testing.expect(!held.self.app_input.composer.caret);
+            try std.testing.expect(!try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
             try std.testing.expect(held.root.session != null);
         } else if (empty) {
             try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
@@ -12158,20 +12172,19 @@ test "empty chat composer placeholder follows current no-message facts" {
     for ([_]u16{ 46, 140 }) |width| {
         const ctx: vxfw.DrawContext = .{ .arena = fixture.arena.allocator(), .cell_arena = fixture.arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} };
         _ = try fixture.widget.draw(ctx);
-        try std.testing.expectEqualStrings("What shall we work on?", fixture.self.app_input.composer.placeholder);
-        const composer = try fixture.self.app_input.composer.widget().draw(ctx.withConstraints(.{}, .{ .width = width, .height = 3 }));
-        var text: std.ArrayList(u8) = .empty;
-        for (0..width) |col| try text.appendSlice(fixture.arena.allocator(), composer.readCell(col, 1).char.grapheme);
-        try std.testing.expect(std.mem.indexOf(u8, text.items, "What shall we work on?") != null);
+        const shown = try composerPromptRow(fixture.arena.allocator(), &fixture.self.app_input.composer, width);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "What shall we work on?") != null);
         fixture.self.line.folder = null;
         _ = try fixture.widget.draw(ctx);
-        try std.testing.expectEqualStrings("", fixture.self.app_input.composer.placeholder);
+        const hidden = try composerPromptRow(fixture.arena.allocator(), &fixture.self.app_input.composer, width);
+        try std.testing.expect(std.mem.indexOf(u8, hidden, "What shall we work on?") == null);
         fixture.self.line.folder = .{};
         try fixture.self.line.folder.?.set("/work");
     }
     fixture.self.line.read = null;
     _ = try fixture.draw();
-    try std.testing.expectEqualStrings("", fixture.self.app_input.composer.placeholder);
+    const bare = try composerPromptRow(fixture.arena.allocator(), &fixture.self.app_input.composer, 140);
+    try std.testing.expect(std.mem.indexOf(u8, bare, "What shall we work on?") == null);
 }
 
 test "App Session Tab projection visits only drawn input and chrome controls at both widths" {
@@ -12203,7 +12216,7 @@ test "App Session Tab projection visits only drawn input and chrome controls at 
                 index = (index + (if (reverse) order.len - 1 else @as(usize, 1))) % order.len;
                 try std.testing.expectEqual(order[index], focus.currentFocus(held.root.input));
                 _ = try held.root.widget().draw(ctx);
-                try std.testing.expectEqual(order[index] == .input, held.self.app_input.composer.caret);
+                try std.testing.expectEqual(order[index] == .input, try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
                 try std.testing.expectEqualStrings("draft", held.self.input.composition().bytes);
             }
         }
@@ -12296,7 +12309,7 @@ test "App Session composer click recovers submission from every drawn focus targ
             try std.testing.expectEqualStrings("click recovered draft", held.self.input.composition().bytes);
             try std.testing.expect(held.self.submission.intent == null);
             _ = try held.root.widget().draw(draw_ctx);
-            try std.testing.expect(held.self.app_input.composer.caret);
+            try std.testing.expect(try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
             try held.keys("\r");
             try std.testing.expect(held.self.submission.intent != null);
             try std.testing.expect(held.self.submission.intent.? == .message);
@@ -12738,13 +12751,13 @@ pub fn sui4DraftHandoff() !void {
         var ctx = held.context();
         try held.root.openSettings(&ctx);
         _ = try held.draw();
-        try std.testing.expect(!held.self.app_input.composer.caret);
+        try std.testing.expect(!try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
         try held.keys(if (escape) "\x1b" else "x");
         try std.testing.expectEqual(@import("app_input.zig").Layer.main, held.root.input.layer);
         try std.testing.expectEqualStrings(if (escape) "draft" else "drxaft", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, if (escape) 2 else 3), held.self.input.composition().cursor);
         _ = try held.draw();
-        try std.testing.expect(held.self.app_input.composer.caret);
+        try std.testing.expect(try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
     };
 }
 
