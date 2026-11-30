@@ -1271,8 +1271,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
     });
     var palette: ?vxfw.Widget = null;
-    if (self.app_consent.request == null) if (menu_frame != null) {
-        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1) });
+    if (self.app_consent.request == null) if (menu_frame) |shown| {
+        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1), .shown = shown });
         palette = self.app_palette.widget();
     };
     const now_ms = self.nowMs();
@@ -1335,7 +1335,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .width = ctx.max.width.?,
     };
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
-    self.app_info.narrow = !list_visible;
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
     var surface = try self.app_screen.widget().draw(ctx);
     if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.noteVisible() or browsing)) {

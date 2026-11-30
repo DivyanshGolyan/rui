@@ -797,7 +797,7 @@ fn resend(raw: *anyopaque, task: *Task) !void {
             .decision => |decision| .{ .permission_decision = .{ .action = decision.action, .decision = decision.decision } },
         };
         const expected: client.Binding = .{ .store = self.store, .session = self.session, .key = &self.key, .target = original };
-        if (!expected.matches(&self.captured.?.saved, self.captured.?.target)) return error.OriginalBindingMismatch;
+        if (!self.captured.?.matchesBinding(expected)) return error.OriginalBindingMismatch;
         self.publication = .published;
     }
     self.reply = try task.requests().sendCaptured(&self.captured.?, self.environment, &self.reply_buffer).get();

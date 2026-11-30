@@ -29,8 +29,6 @@ field-leak app_input.Frame.modal
 field-leak app_settings.app_settings.reference_open
 field-leak bash.Prepared.allocator
 field-leak change_ring.Touched.everything
-field-leak chat_info.chat_info.narrow
-field-leak client.CapturedRecord.saved
 field-leak client.HostControlObservation.facts
 field-leak client.StatusFacts.instance
 field-leak codex_credentials.Lease.record
@@ -54,7 +52,6 @@ field-leak output_format.OutputMetadataReader.length
 field-leak output_format.OutputMetadataReader.offset
 field-leak protocol_reply.SessionListPage.rows
 field-leak result_layout.Layout.run_open
-field-leak slash_menu.Menu.shown
 field-leak store/Store.Store.engine
 field-leak store/Store.Store.instance
 field-leak store/Store.Store.touched
@@ -65,7 +62,6 @@ field-leak store/domain/session_list_read.RetryCrossings.touched
 field-leak store/domain/tool_set.SavedSelection.names
 field-leak store/wire/mysql_connection.Connection.send_buffer
 field-leak store/wire/mysql_connection.Connection.writer
-field-leak testing/app_events.Events.pasting
 field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
 hand-set-flag Overview.Overview.lent_failed

@@ -240,6 +240,7 @@ const cores = .{
 test {
     _ = @import("credential_location.zig");
     _ = @import("testing/host_settings.zig");
+    _ = @import("testing/app_events.zig");
     _ = @import("AnswerRenderer.zig");
     _ = @import("core_boundary.zig");
     _ = @import("execution.zig");
