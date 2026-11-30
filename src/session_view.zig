@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const tool_fold = @import("tool_fold.zig");
 const client = @import("client.zig");
 const protocol_reply = @import("protocol_reply.zig");
@@ -483,7 +484,7 @@ test "list rows share chat heading marks except unmarked finished Sessions" {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         for ([_]bool{ true, false }) |unicode_script| {
-            const caps: overview.Caps = .{ .unicode = unicode_script, .depth = .none };
+            const caps: Caps = .{ .unicode = unicode_script, .depth = .none };
             try std.testing.expect(!overview.Lines.spins(&state, 0, caps));
             const row = (try overview.Lines.at(arena.allocator(), &state, 0, 80, caps, 4)).?.segments;
             try std.testing.expectEqualStrings(" ", row[0].text);
