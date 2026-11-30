@@ -24,9 +24,7 @@ field-leak ScratchBudget.ScratchBudget.reclaim_context
 field-leak ScratchBudget.ScratchBudget.reclaim_fn
 field-leak SessionInput.SessionInput.editors
 field-leak SessionScreen.SessionScreen.anchor
-field-leak SessionScreen.SessionScreen.browsing
 field-leak SessionScreen.SessionScreen.feed
-field-leak SessionScreen.SessionScreen.staging
 field-leak app_input.Frame.modal
 field-leak app_settings.app_settings.reference_open
 field-leak bash.Prepared.allocator
