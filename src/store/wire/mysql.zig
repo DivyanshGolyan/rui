@@ -3,7 +3,7 @@ const std = @import("std");
 pub const receive_buffer_min = 16 * 1024;
 pub const send_buffer_min = 2048;
 
-const mysql_limits = @import("mysql_limits.zig");
+const mysql_limits = @import("mysql_limits");
 
 pub const max_user_bytes = mysql_limits.max_user_bytes;
 pub const max_database_bytes = 64 * 4;
