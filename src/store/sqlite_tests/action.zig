@@ -1130,3 +1130,143 @@ test "SH-180 a CASE rule answers every small world as SQLite does" {
     try std.testing.expect(family[@backingInt(StopAnswer.unknown)] > 0);
     try std.testing.expectEqual(@as(usize, 126), worlds);
 }
+
+// SH-180: a scalar subquery, over the outer Message row and a table of up to two session_stop rows.
+
+/// A table of up to two rows, each absent or one of the cells `set` is given, in SQLite and in the rows the evaluator reads.
+fn TwoRowRelation(comptime name: []const u8, comptime columns: []const []const u8) type {
+    return struct {
+        const Self = @This();
+        const width = columns.len;
+        const create_sql = std.fmt.comptimePrint("CREATE TABLE {s}({s})", .{ name, joinedNames(columns, ",") });
+        const delete_sql = std.fmt.comptimePrint("DELETE FROM {s}", .{name});
+        const insert_sql = std.fmt.comptimePrint("INSERT INTO {s}({s}) VALUES({s})", .{ name, joinedNames(columns, ","), placeholderList(width) });
+
+        delete: *c.sqlite3_stmt,
+        insert: *c.sqlite3_stmt,
+        count: usize = 0,
+        values: [2][width]evaluator.Value = undefined,
+        table_rows: [2][]const evaluator.Value = undefined,
+
+        fn open(database: *c.sqlite3) !Self {
+            try sqlite.exec(database, create_sql);
+            return .{ .delete = try sqlite.prepare(database, delete_sql), .insert = try sqlite.prepare(database, insert_sql) };
+        }
+
+        fn close(self: *Self) void {
+            _ = c.sqlite3_finalize(self.delete);
+            _ = c.sqlite3_finalize(self.insert);
+        }
+
+        /// Replaces the table's rows with the present ones of `rows`, in slot order.
+        fn set(self: *Self, rows: [2]?[width]?i64) !void {
+            _ = c.sqlite3_reset(self.delete);
+            try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(self.delete));
+            self.count = 0;
+            for (rows) |maybe_row| {
+                const row = maybe_row orelse continue;
+                _ = c.sqlite3_reset(self.insert);
+                for (row, 0..) |cell, at| {
+                    const index: c_int = @intCast(at + 1);
+                    if (cell) |value| {
+                        try sqlite.bindI64(self.insert, index, value);
+                    } else {
+                        try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_bind_null(self.insert, index));
+                    }
+                    self.values[self.count][at] = stopValue(cell);
+                }
+                try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(self.insert));
+                self.table_rows[self.count] = &self.values[self.count];
+                self.count += 1;
+            }
+        }
+
+        fn table(self: *const Self) evaluator.Table {
+            return .{ .name = name, .columns = columns, .rows = self.table_rows[0..self.count] };
+        }
+
+        fn dump(self: *const Self) void {
+            std.debug.print("{s}={any} ", .{ name, self.table_rows[0..self.count] });
+        }
+    };
+}
+
+const ScalarStops = TwoRowRelation("session_stop", &.{ "session_ref", "admission_cutoff" });
+
+const ScalarWorld = struct {
+    message: OuterMessage,
+    stops: ScalarStops,
+
+    fn open(database: *c.sqlite3) !ScalarWorld {
+        return .{ .message = try OuterMessage.open(database), .stops = try ScalarStops.open(database) };
+    }
+
+    fn close(self: *ScalarWorld) void {
+        self.message.close();
+        self.stops.close();
+    }
+
+    fn tables(self: *const ScalarWorld) [2]evaluator.Table {
+        return .{ self.message.table(), self.stops.table() };
+    }
+
+    fn dump(self: *const ScalarWorld) void {
+        self.message.dump();
+        self.stops.dump();
+        std.debug.print("\n", .{});
+    }
+};
+
+const scalar_admission_domain = [_]?i64{ null, 2 };
+const scalar_outer_domains = [_][]const ?i64{ &scalar_admission_domain, &consistent_ref_domain };
+const scalar_stop_domains = [_][]const ?i64{ &cell_domain, &cell_domain };
+
+/// Whether a stop row belongs to the Message's Session: its session_ref is the Message's, and NULL matches nothing.
+fn stopOf(outer: [2]?i64, row: ?[2]?i64) bool {
+    const stop = row orelse return false;
+    const session = outer[1] orelse return false;
+    return stop[0] == session;
+}
+
+/// Two stops of the Message's Session with equal cutoffs, NULL included: the ORDER BY ties, and both give the same value.
+fn stopTie(outer: [2]?i64, rows: [2]?[2]?i64) bool {
+    if (!stopOf(outer, rows[0]) or !stopOf(outer, rows[1])) return false;
+    return rows[0].?[1] == rows[1].?[1];
+}
+
+test "SH-180 a scalar-subquery rule answers every small world as SQLite does" {
+    var raw: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    defer _ = c.sqlite3_close(database);
+    var world = try ScalarWorld.open(database);
+    defer world.close();
+    // The Message's admission_id must exceed the Session's newest stop cutoff, or 0 when it has no stop.
+    const beyond_newest = comptime rules.of("m.admission_id>coalesce((SELECT s.admission_cutoff FROM session_stop s WHERE s.session_ref=m.session_ref ORDER BY s.admission_cutoff DESC LIMIT 1),0)", .{});
+    const Probe = StopProbe("outer_message m", beyond_newest);
+    var probe = try Probe.open(database);
+    defer probe.close();
+
+    // 4 Message rows (2 x 2), and each of two stop slots absent or one of 9 rows (3 x 3): 4 x 10 x 10 = 400 worlds.
+    const outer_count = cellCount(&scalar_outer_domains);
+    const slot_count = cellCount(&scalar_stop_domains) + 1;
+    var family = [3]usize{ 0, 0, 0 };
+    var two_matches: usize = 0;
+    var ties: usize = 0;
+    var worlds: usize = 0;
+    for (0..outer_count) |o| for (0..slot_count) |a| for (0..slot_count) |b| {
+        const outer = cellsOver(&scalar_outer_domains, o);
+        const rows = [2]?[2]?i64{ optionalCellsOver(&scalar_stop_domains, a), optionalCellsOver(&scalar_stop_domains, b) };
+        try world.message.set(outer);
+        try world.stops.set(rows);
+        worlds += 1;
+        if (stopTie(outer, rows)) ties += 1;
+        const answer = try probe.answer(&world, null, false);
+        family[@backingInt(answer)] += 1;
+        if (stopOf(outer, rows[0]) and stopOf(outer, rows[1])) two_matches += 1;
+    };
+    try expectSplit(family);
+    try std.testing.expect(two_matches > 0);
+    try std.testing.expect(ties > 0);
+    try std.testing.expectEqual(@as(usize, 400), worlds);
+}

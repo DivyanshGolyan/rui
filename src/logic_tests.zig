@@ -78,6 +78,7 @@ const cores = .{
     .{ "github_pr_watch.zig", @import("github_pr_watch.zig") },
     .{ "github_pr_watch_descriptor.zig", @import("github_pr_watch_descriptor.zig") },
     .{ "github_watch_origin.zig", @import("github_watch_origin.zig") },
+    .{ "h2/connection_state.zig", @import("h2/connection_state.zig") },
     .{ "hex_value.zig", @import("hex_value.zig") },
     .{ "home_path.zig", @import("home_path.zig") },
     .{ "host_activation.zig", @import("host_activation.zig") },
