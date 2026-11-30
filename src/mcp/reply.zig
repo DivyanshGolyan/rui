@@ -1,5 +1,5 @@
 const std = @import("std");
-const document = @import("document.zig");
+const document = @import("../codecs/json_document.zig");
 const json = @import("../codecs/json.zig");
 const headers = @import("headers.zig");
 const listen = @import("listen.zig");
