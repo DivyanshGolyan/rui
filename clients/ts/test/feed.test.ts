@@ -117,6 +117,11 @@ function narrowed(entry: FeedEntry): void {
 			void [admission, turn, ordinal, name];
 			break;
 		}
+		case "agents_md": {
+			const turn: string = entry.turn;
+			void turn;
+			break;
+		}
 		default: {
 			const exhaustive: never = entry;
 			void exhaustive;

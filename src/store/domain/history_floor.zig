@@ -373,7 +373,7 @@ pub const Preparation = struct {
 const dropped_entries = rsql.Read(.{
     .sql = "SELECT count(*) AS dropped FROM model_operation current " ++
         "JOIN conversation_entry e @index(conversation_entry_history) ON e.session_ref=current.session_ref " ++
-        "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<=?3 AND e.entry_kind!=2 AND e.session_position!=?4 " ++
+        "WHERE current.operation_id=?1 AND e.session_position>?2 AND e.session_position<=?3 AND e.entry_kind NOT IN (2,5) AND e.session_position!=?4 " ++
         "AND NOT " ++ firstMessageSkillSql("e", "?4"),
     .Args = struct { operation: u64, above: u64, floor: u64, first_message: u64 },
     .Row = struct { dropped: u64 },

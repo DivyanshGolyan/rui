@@ -30,7 +30,7 @@ pub const Item = struct {
     ordinal: u64 = 0,
     at: u64,
     value: Value,
-    pub const Value = union(activity_read.Kind) { admission: Message, user: Message, assistant: Assistant, call: Call, tool_result: struct { content: content_value.Value, presentation: ToolPresentation }, hosted_call: Hosted, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill };
+    pub const Value = union(activity_read.Kind) { admission: Message, user: Message, assistant: Assistant, call: Call, tool_result: struct { content: content_value.Value, presentation: ToolPresentation }, hosted_call: Hosted, turn_ended: TurnEnded, stop: Stop, received: Message, approval_requested: ApprovalRequested, session_changed: SessionChanged, compacted: Compacted, model_call: ModelCall, instruction: Instruction, skill: Skill, agents_md: AgentsMd };
     pub const Kind = std.meta.Tag(Value);
 
     pub const Body = union(enum) {
@@ -57,6 +57,7 @@ pub const Item = struct {
             .assistant => |assistant| .{ .value = .{ .text = assistant.content } },
             .instruction => |instruction| .{ .value = .{ .text = instruction.content } },
             .skill => |skill| .{ .value = .{ .text = skill.content } },
+            .agents_md => |agents_md| .{ .value = .{ .text = agents_md.content } },
             .call => |call| .{ .call = .{ .name = call.fields[@backingInt(tool_proposal.Field.name)], .arguments = call.fields[@backingInt(tool_proposal.Field.arguments)] } },
             .tool_result => |result| .{ .value = result.content },
             .turn_ended => |*ended| if (ended.content) |reference| .{ .value = .{ .text = reference } } else if (!ended.report.isEmpty()) .{ .report = &ended.report } else .none,
@@ -152,6 +153,8 @@ pub const Item = struct {
     };
     pub const SessionChanged = struct { revision: u64, field: session_settings.SessionField, report: failure_report.Report = .empty, provider: ?connection.Name = null };
     pub const Instruction = struct { turn: ?u64, revision: ?u64, content: content_value.Reference };
+    /// An AGENTS.md file shown to the model in Turn `turn`, as the text the model read.
+    pub const AgentsMd = struct { turn: u64, content: content_value.Reference };
     pub const Skill = struct { admission: u64, turn: u64, ordinal: u64, name: Bounded(skill_reference.max_name_bytes), content: content_value.Reference };
     pub const Compacted = struct { operation: u64, dropped: u64 };
     pub const ModelCall = struct {

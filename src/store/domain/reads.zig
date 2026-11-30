@@ -1,5 +1,6 @@
 const connection = @import("../../connection.zig");
 const std = @import("std");
+const agents_md_domain = @import("agents_md.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
 const command_reply = @import("../../command_reply.zig");
 const word_search = @import("../../word_search.zig");
@@ -209,7 +210,9 @@ fn activityDeliveredEntries(comptime range: fn (comptime []const u8, comptime []
         " UNION ALL SELECT e.session_position,0,16,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
         "WHERE e.session_ref=?1 AND e.entry_kind=2 AND " ++ kindOn(kinds, 16) ++ " AND " ++ range("e.session_position", "0") ++
         " UNION ALL SELECT e.session_position,0,17,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
-        "WHERE e.session_ref=?1 AND e.entry_kind=4 AND " ++ kindOn(kinds, 17) ++ " AND " ++ range("e.session_position", "0") ++ order;
+        "WHERE e.session_ref=?1 AND e.entry_kind=4 AND " ++ kindOn(kinds, 17) ++ " AND " ++ range("e.session_position", "0") ++
+        " UNION ALL SELECT e.session_position,0,18,NULL FROM conversation_entry e @index(conversation_entry_activity_assistant) " ++
+        "WHERE e.session_ref=?1 AND e.entry_kind=5 AND " ++ kindOn(kinds, 18) ++ " AND " ++ range("e.session_position", "0") ++ order;
 }
 
 fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8) []const u8, comptime kinds: []const u8, comptime order: []const u8) [4][]const u8 {
@@ -240,7 +243,7 @@ fn activitySources(comptime range: fn (comptime []const u8, comptime []const u8)
     };
 }
 
-const all_activity_kinds = std.fmt.comptimePrint("{d}", .{(@as(u64, 1) << 18) - 2});
+const all_activity_kinds = std.fmt.comptimePrint("{d}", .{(@as(u64, 1) << 19) - 2});
 
 fn activityKindCode(kind: activity_facts.Item.Kind) u5 {
     return switch (kind) {
@@ -259,6 +262,7 @@ fn activityKindCode(kind: activity_facts.Item.Kind) u5 {
         .model_call => 15,
         .instruction => 16,
         .skill => 17,
+        .agents_md => 18,
     };
 }
 
@@ -483,7 +487,7 @@ fn entryRead(comptime hide_values: bool) type {
             "CASE WHEN e.entry_kind=1 THEN m.sender_session_ref END AS sender," ++
             "CASE WHEN e.entry_kind=1 THEN " ++ rules.render(sourced_input.actionId("m")) ++ " END AS source_action," ++
             "CASE WHEN e.entry_kind=1 THEN e.source_admission_id END AS admission,e.source_skill_admission_id AS skill_admission,e.source_skill_position AS skill_position," ++
-            "(SELECT skill.name FROM message_skill skill WHERE skill.admission_id=e.source_skill_admission_id AND skill.position=e.source_skill_position) AS skill_name,e.recorded_at", if (hide_values) "" else instruction_entry_consistent ++ skill_entry_consistent, "WHERE e.session_ref=?1 AND e.session_position=?2 AND e.entry_kind IN(" ++ (if (hide_values) "1,3" else "1,2,3,4") ++ ")" ++
+            "(SELECT skill.name FROM message_skill skill WHERE skill.admission_id=e.source_skill_admission_id AND skill.position=e.source_skill_position) AS skill_name,e.recorded_at", if (hide_values) "" else instruction_entry_consistent ++ skill_entry_consistent ++ agents_md_domain.entry_consistent_sql, "WHERE e.session_ref=?1 AND e.session_position=?2 AND e.entry_kind IN(" ++ (if (hide_values) "1,3" else "1,2,3,4,5") ++ ")" ++
             (if (hide_values) " AND " ++ visibleEntrySql("e") else "")),
         .Args = struct { session: []const u8, position: u64 },
         .Row = struct { content_id: rsql.Positive, turn_id: ?rsql.Positive, source_revision: ?rsql.Positive, admitted_at: ?rsql.Positive, sender: ?SessionText, source_action: ?rsql.Positive, admission: ?rsql.Positive, skill_admission: ?rsql.Positive, skill_position: ?rsql.Positive, skill_name: ?Bounded(skill_reference.max_name_bytes), recorded_at: rsql.Positive, consistent: bool },
@@ -992,7 +996,7 @@ pub fn searchActivity(a: *ReadAccess, request: *const activity_read.ActivitySear
     }
     var position = request.before_position orelse end;
     var ordinal = request.before_ordinal orelse if (request.before_position == null) @as(u64, std.math.maxInt(i64)) else 0;
-    const text_kinds = activityKinds(.initMany(&.{ .admission, .user, .assistant, .call, .tool_result, .turn_ended, .received, .instruction, .skill, .hosted_call }));
+    const text_kinds = activityKinds(.initMany(&.{ .admission, .user, .assistant, .call, .tool_result, .turn_ended, .received, .instruction, .skill, .agents_md, .hosted_call }));
     const kinds = activityKinds(request.kinds) & text_kinds;
     var budget: usize = activity_search_budget;
     var lower: u64 = 0;
@@ -1564,7 +1568,7 @@ const ItemRead = struct {
                     if (kind == 2) message.entry.queueMetadata(a);
                 }
             },
-            3, 5, 16, 17 => {
+            3, 5, 16, 17, 18 => {
                 const content = &read.state.content;
                 switch (read.round) {
                     1 => content.read.queue(a, session),
@@ -1644,7 +1648,7 @@ const ItemRead = struct {
                 }
                 read.exposes(message.read.content_id, message.read.message.content);
             },
-            3, 5, 16, 17 => {
+            3, 5, 16, 17, 18 => {
                 const content = &read.state.content;
                 switch (read.round) {
                     1 => return content.read.found(),
@@ -1658,12 +1662,16 @@ const ItemRead = struct {
                             read.done = true;
                             return;
                         }
-                        if (read.kind == 16 or read.kind == 17) {
+                        if (read.kind == 16 or read.kind == 17 or read.kind == 18) {
                             const text = switch (found.value) {
                                 .text => |reference| reference,
                                 .parts => return error.CorruptStore,
                             };
-                            if (read.kind == 17) item.value.skill.content = text else item.value = .{ .instruction = .{ .turn = found.turn, .revision = found.revision, .content = text } };
+                            switch (read.kind) {
+                                17 => item.value.skill.content = text,
+                                18 => item.value = .{ .agents_md = .{ .turn = found.turn orelse return error.CorruptStore, .content = text } },
+                                else => item.value = .{ .instruction = .{ .turn = found.turn, .revision = found.revision, .content = text } },
+                            }
                             read.exposes(@intCast(found.id), found.value);
                             read.done = true;
                             return;
@@ -1807,7 +1815,7 @@ const ItemRead = struct {
                 read.state = .{ .compaction = undefined };
             },
             15 => read.state = .{ .model_call = .{ .operation = (row.id orelse return error.CorruptStore).get(), .item = item } },
-            16 => read.state = .{ .content = .{ .read = .{ .position = read.position, .ordinal = read.ordinal, .values = true } } },
+            16, 18 => read.state = .{ .content = .{ .read = .{ .position = read.position, .ordinal = read.ordinal, .values = true } } },
             17 => {
                 item.value = .{ .skill = undefined };
                 read.state = .{ .content = .{ .read = .{ .position = read.position, .ordinal = read.ordinal, .values = true, .skill = &item.value.skill } } };

@@ -11,6 +11,7 @@ const rsql = @import("../rsql.zig");
 const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 const action_domain = @import("action.zig");
+const agents_md = @import("agents_md.zig");
 
 pub const Initial = union(enum) {
     ready: struct { encoded: []const u8, instruction: ?[]const u8 },
@@ -271,9 +272,23 @@ pub const Capture = union(enum) {
 
 pub const BoundSkill = struct { name: []const u8, bytes: []const u8 };
 
+/// What the Host read for one Message before its transaction: the skills the Message invokes, and the AGENTS.md files
+/// its Session had not captured when the Host looked.
+pub const Bound = struct {
+    skills: []const BoundSkill = &.{},
+    agents_md: []const agents_md.Candidate = &.{},
+};
+
 pub const MessageCapture = union(enum) {
-    bound: []const BoundSkill,
-    failed: MessageFailure,
+    bound: Bound,
+    failed: Failed,
+};
+
+/// A skill the Message invokes could not be read. A door that refuses the Message saves nothing; the child-ending door,
+/// which cannot refuse, still saves `bound`, the AGENTS.md files read beside the skills.
+pub const Failed = struct {
+    skill: MessageFailure,
+    bound: Bound = .{},
 };
 
 const insert_message_skill = rsql.Write(.{
@@ -282,30 +297,60 @@ const insert_message_skill = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+const nothing_bound: Bound = .{};
+
+/// Saves a Message's bound files beside its admission, one paged round each: skills first, then AGENTS.md candidates,
+/// which `agents_md` decides and appends to the Session's captures.
 pub const SavingBound = struct {
     admission_id: u64 = 0,
-    bound: []const BoundSkill = &.{},
-    saved: usize = 0,
+    session: rsql.SessionHead = undefined,
+    bound: *const Bound = &nothing_bound,
+    saved: u32 = 0,
+    captured: agents_md.captured.Result = null,
     body: content.Import = undefined,
 
+    pub fn of(admission_id: u64, session: *const rsql.SessionHead, bound: *const Bound) SavingBound {
+        return .{ .admission_id = admission_id, .session = session.*, .bound = bound };
+    }
+
     pub fn lookupNext(saving: *SavingBound, a: anytype) bool {
-        if (saving.saved == saving.bound.len) return false;
-        saving.body = .ofBytes(saving.bound[saving.saved].bytes, false);
-        content.lookup(a, &saving.body);
+        const skills = saving.bound.skills;
+        if (saving.saved < skills.len) {
+            saving.body = .ofBytes(skills[saving.saved].bytes, false);
+            content.lookup(a, &saving.body);
+            return true;
+        }
+        const candidate = saving.candidateAt(saving.saved) orelse return false;
+        agents_md.lookup(a, &saving.session.ref, candidate, &saving.body, &saving.captured);
         return true;
     }
 
     pub fn save(saving: *SavingBound, a: anytype, faults: store_core.Faults) !void {
         if (faults.content_import) return error.InjectedContentImportFailure;
-        const skill = saving.bound[saving.saved];
-        const body = &saving.body;
-        const content_id: u64 = if (body.found) |row| row.content_id.get() else a.insertedContent(&body.digest, body.length, false) orelse id: {
-            const id = try content.insertRow(a, body);
-            a.writeContent(id, skill.bytes);
-            break :id id;
-        };
+        const index: usize = saving.saved;
         saving.saved += 1;
-        a.write(insert_message_skill, .{ .admission_id = saving.admission_id, .position = saving.saved, .name = skill.name, .content_id = content_id });
+        if (saving.candidateAt(index)) |candidate| {
+            if (!agents_md.admits(saving.captured)) return;
+            agents_md.append(a, saving.session, saving.admission_id, candidate, try saveContent(a, &saving.body, candidate.text));
+            return;
+        }
+        const skill = saving.bound.skills[index];
+        const content_id = try saveContent(a, &saving.body, skill.bytes);
+        a.write(insert_message_skill, .{ .admission_id = saving.admission_id, .position = index + 1, .name = skill.name, .content_id = content_id });
+    }
+
+    fn candidateAt(saving: *const SavingBound, index: usize) ?*const agents_md.Candidate {
+        const skills = saving.bound.skills.len;
+        if (index < skills or index - skills >= saving.bound.agents_md.len) return null;
+        return &saving.bound.agents_md[index - skills];
+    }
+
+    fn saveContent(a: anytype, body: *const content.Import, bytes: []const u8) !u64 {
+        if (body.found) |row| return row.content_id.get();
+        if (a.insertedContent(&body.digest, body.length, false)) |id| return id;
+        const id = try content.insertRow(a, body);
+        a.writeContent(id, bytes);
+        return id;
     }
 };
 

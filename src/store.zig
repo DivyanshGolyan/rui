@@ -17,9 +17,12 @@ pub const Store = store_core.Store;
 pub const CommitSubscriber = store_core.CommitSubscriber;
 pub const readUnixMilliseconds = store_core.readUnixMilliseconds;
 pub const CapturedSkill = @import("store/domain/skills.zig").Capture;
-pub const CapturedMessageSkills = @import("store/domain/skills.zig").MessageCapture;
+pub const MessageCapture = @import("store/domain/skills.zig").MessageCapture;
 pub const MessageSkillFailure = @import("store/domain/skills.zig").MessageFailure;
 pub const BoundSkill = @import("store/domain/skills.zig").BoundSkill;
+pub const AgentsMdCandidate = @import("store/domain/agents_md.zig").Candidate;
+pub const AgentsMdShown = @import("store/domain/agents_md.zig").Shown;
+pub const BoundMessageFiles = @import("store/domain/skills.zig").Bound;
 pub const InitialSkills = @import("store/domain/skills.zig").Initial;
 pub const MysqlStartError = @import("store/engine/mysql_refusal.zig").StartError;
 
@@ -175,6 +178,7 @@ test {
     _ = @import("store/tests/session.zig");
     _ = @import("store/tests/session_list.zig");
     _ = @import("store/tests/skills.zig");
+    _ = @import("store/tests/agents_md.zig");
     _ = @import("store/tests/tool_set.zig");
     _ = @import("store/tests/transition.zig");
     _ = @import("store/tests/turn.zig");

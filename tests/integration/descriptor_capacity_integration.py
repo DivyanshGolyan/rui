@@ -28,7 +28,6 @@ LINE_DESCRIPTORS = DEFAULTS.line_capacity
 
 
 RUI = pathlib.Path(sys.argv[1]).resolve()
-ROOT = pathlib.Path.cwd()
 fixture.RUI = RUI
 control.RUI = RUI
 
@@ -181,7 +180,7 @@ def configure(state, store, ordinal):
         "--key",
         f"configure-{ordinal}",
         "--workspace",
-        ROOT,
+        host_process.fixture_workspace(),
         "--connection",
         "codex",
         "--model",
