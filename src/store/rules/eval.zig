@@ -38,6 +38,9 @@ pub const Frame = struct {
     alias: []const u8,
     columns: []const []const u8,
     row: ?[]const Value,
+    /// Whether a bare column name may read this frame: the checked row, or a FROM table written without an alias (which takes no
+    /// joins). An aliased table answers only to its alias, so a bare name never picks between two joined tables.
+    bare: bool = false,
 };
 
 pub const Scope = struct {
@@ -49,7 +52,7 @@ pub const Scope = struct {
 
     pub fn ofRow(world: World, alias: []const u8, columns: []const []const u8, row: []const Value) Scope {
         var scope: Scope = .{ .world = world };
-        scope.frames[0] = .{ .alias = alias, .columns = columns, .row = row };
+        scope.frames[0] = .{ .alias = alias, .columns = columns, .row = row, .bare = alias.len == 0 };
         scope.len = 1;
         return scope;
     }
@@ -62,13 +65,13 @@ pub const Scope = struct {
         return next;
     }
 
-    /// A qualified name reads its alias's frame; a bare name reads the innermost frame that has the column, as SQL does.
+    /// A qualified name reads its alias's frame; a bare name reads the innermost bare frame that has the column.
     fn lookup(scope: Scope, alias: []const u8, name: []const u8) Error!Value {
         var at = scope.len;
         while (at > 0) {
             at -= 1;
             const frame = scope.frames[at];
-            if (alias.len != 0 and !std.mem.eql(u8, frame.alias, alias)) continue;
+            if (if (alias.len == 0) !frame.bare else !std.mem.eql(u8, frame.alias, alias)) continue;
             for (frame.columns, 0..) |column, index| {
                 if (!std.mem.eql(u8, column, name)) continue;
                 const row = frame.row orelse return .null;
@@ -266,7 +269,7 @@ fn matches(query: *const Select, scope: Scope, sink: *Sink) Error!void {
     const table = try find(scope.world, query.table);
     for (table.rows) |row| {
         // A FROM table without an alias is named by the table itself, as SQL names it.
-        const base = try scope.with(.{ .alias = if (query.alias.len == 0) query.table else query.alias, .columns = table.columns, .row = row });
+        const base = try scope.with(.{ .alias = if (query.alias.len == 0) query.table else query.alias, .columns = table.columns, .row = row, .bare = query.alias.len == 0 });
         if (try joined(query, base, 0, sink)) return;
     }
 }
@@ -616,4 +619,21 @@ test "SH-180 a FROM table without an alias is named by its table, and shadows an
     const outer = Scope.ofRow(world, "child", &cols, &.{ i(2), i(3) });
     try std.testing.expectEqual(i(7), try eval(&qualified, outer));
     try std.testing.expectEqual(i(7), try eval(&bare, outer));
+}
+
+test "SH-180 a bare column reads only an unaliased table, so it never picks between joined tables" {
+    const cols = [_][]const u8{ "id", "score" };
+    const world: World = .{ .tables = &.{
+        .{ .name = "child", .columns = &cols, .rows = &.{&.{ i(1), i(5) }} },
+        .{ .name = "other", .columns = &cols, .rows = &.{&.{ i(1), i(9) }} },
+    } };
+    const plain = Scope.ofRow(world, "p", &.{}, &.{});
+    const ambiguous = comptime rule.of("(SELECT score FROM child c JOIN other o ON o.id=c.id WHERE c.id=1)", .{});
+    try std.testing.expectError(error.UnknownColumn, eval(&ambiguous, plain));
+    const qualified = comptime rule.of("(SELECT o.score FROM child c JOIN other o ON o.id=c.id WHERE c.id=1)", .{});
+    try std.testing.expectEqual(i(9), try eval(&qualified, plain));
+    // An aliased inner table does not hide the checked row's bare columns.
+    const checked = Scope.ofRow(world, "", &cols, &.{ i(1), i(3) });
+    const outer_bare = comptime rule.of("(SELECT c.score FROM child c WHERE c.id=id)", .{});
+    try std.testing.expectEqual(i(5), try eval(&outer_bare, checked));
 }
