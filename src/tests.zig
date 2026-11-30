@@ -138,6 +138,7 @@ test {
     _ = @import("server_replies.zig");
     _ = @import("line_intake.zig");
     _ = @import("line.zig");
+    _ = @import("line_wire.zig");
     _ = @import("server_execution.zig");
     _ = @import("model_timing_owner_tests.zig");
     _ = @import("server_host.zig");
