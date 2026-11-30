@@ -1,27 +1,27 @@
 name: Linux qualification
+run-name: Preview the release qualification graph without publishing
 on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Branch, tag or commit to qualify
+        description: Exact comparison base passed to selection
         type: string
-        default: main
-        required: true
-      suite:
-        description: Existing native gates, resource workloads, or both
-        type: choice
-        options: [native, resources, all, footprint]
-        default: native
         required: true
 permissions:
   contents: read
+  pull-requests: read
   actions: read
+  checks: read
+  issues: read
 jobs:
-  qualify:
-    if: ${{ !github.event.repository.private }}
-    uses: ./.github/workflows/qualify-macos.yml
+  graph:
+    # This branch compares real release artifacts and the selected graph. It
+    # has no status, issue, package or release write permission.
+    if: ${{ !github.event.repository.private && startsWith(github.ref, 'refs/heads/codex/ci-trial-linux-release-graph') }}
+    uses: ./.github/workflows/check.yml
     with:
-      platform: linux
-      ref: ${{ inputs.ref }}
-      # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
-      suite: ${{ inputs.suite }}
+      base: ${{ inputs.ref }}
+      promotion: true
+      promotion-head: ${{ github.sha }}
+      release-version: 0.999.0
+      upgrade-owns-startup: true

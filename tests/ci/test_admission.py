@@ -1397,8 +1397,13 @@ class ReleaseFlowTest(unittest.TestCase):
         }
         for what, pattern in authorities.items():
             with self.subTest(authority=what):
+                expected = ['check.yml' if what.startswith('calls the') else 'qualification-tier.yml']
+                if what == 'runs Selected checks as a promotion':
+                    # This branch's read-only diagnostic exercises the same
+                    # caller graph and cannot record a verdict or publish.
+                    expected.append('qualify-linux.yml')
                 self.assertEqual([name for name, body in sorted(workflows.items()) if re.search(pattern, body)],
-                                 ['check.yml' if what.startswith('calls the') else 'qualification-tier.yml'])
+                                 sorted(expected))
 
     def test_promotion_publishes_only_after_every_tier_on_the_same_sha(self):
         text = PROMOTE.read_text()
