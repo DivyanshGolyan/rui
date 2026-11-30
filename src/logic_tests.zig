@@ -98,6 +98,7 @@ const cores = .{
     .{ "json_scalar.zig", @import("json_scalar.zig") },
     .{ "keymap.zig", @import("keymap.zig") },
     .{ "line.zig", @import("line.zig") },
+    .{ "line_wire.zig", @import("line_wire.zig") },
     .{ "marks.zig", @import("marks.zig") },
     .{ "mcp/action_text.zig", @import("mcp/action_text.zig") },
     .{ "mcp/arguments.zig", @import("mcp/arguments.zig") },
