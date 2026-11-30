@@ -20,9 +20,7 @@ pub const Tokens = wire.Tokens;
 
 pub const failureCode = policy.failureCode;
 
-pub fn nowSeconds(io: std.Io) i64 {
-    return @intCast(@divFloor(std.Io.Clock.Timestamp.now(io, .real).raw.nanoseconds, std.time.ns_per_s));
-}
+pub const nowSeconds = credentials.nowSeconds;
 
 pub const Work = struct {
     credentials: credentials.Scratch = undefined,
@@ -101,24 +99,16 @@ pub fn localSignIn(path: []const u8, now_seconds: i64, shown: *Shown) !void {
 }
 
 pub fn acquireInto(io: std.Io, source: Source, work: *Work, destination: *credentials.Lease) !void {
-    try credentials.leaseInto(source.path, destination, &work.credentials);
-    const selection = select(source, &destination.record, nowSeconds(io), &work.claims) catch |err| {
-        destination.release();
-        return err;
-    };
-    if (selection == .refresh) {
-        const generation = destination.record.generation;
-        destination.release();
-        _ = try exchangeAt(io, source, generation);
-        try credentials.leaseInto(source.path, destination, &work.credentials);
-    }
-    errdefer destination.release();
-    try policy.launchCheck(&destination.record, source.synthetic(), nowSeconds(io), &work.claims);
+    try credentials.acquireInto(source.path, destination, &work.credentials, .{
+        .io = io,
+        .synthetic = source.synthetic(),
+        .fixture_endpoint = source.refresh == .fixture_endpoint,
+        .claims = &work.claims,
+    }, .{ .io = io, .source = source }, exchangeGeneration);
 }
 
-fn select(source: Source, record: *const credentials.Record, now_seconds: i64, claims: *policy.ClaimScratch) !policy.Selection {
-    if (source.refresh == .fixture_endpoint) try policy.requireFixtureClient(record);
-    return policy.select(record, source.synthetic(), now_seconds, claims);
+fn exchangeGeneration(context: anytype, generation: u64) !void {
+    _ = try exchangeAt(context.io, context.source, generation);
 }
 
 pub fn forceRefresh(io: std.Io, source: Source, expected_generation: u64) !bool {

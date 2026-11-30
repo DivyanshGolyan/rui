@@ -34,6 +34,8 @@ pub fn writeReload(out: *std.Io.Writer, asked: []const relist.Asked) !void {
     try out.writeAll(". New tools can be searched for with find_tools after a server answers.");
 }
 
-pub fn settle(store: *storage.Store, input: *const storage.CoreActionInput, call: *const Call, arena: std.mem.Allocator, faults: storage.Faults) !void {
-    _ = try store.findTools(input.binding, arena, &call.words, call.refusal, faults);
+pub fn settle(store: *storage.Store, input: *const storage.CoreActionInput, call: *const Call, report: ?[]const u8, arena: std.mem.Allocator, faults: storage.Faults) !void {
+    var words = call.words;
+    words.report = report;
+    _ = try store.findTools(input.binding, arena, &words, call.refusal, faults);
 }
