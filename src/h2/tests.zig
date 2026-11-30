@@ -358,6 +358,7 @@ test "a GOAWAY that carries an error code, then a dropped connection, fails the 
     const Script = struct {
         fn handle(peer: *Peer, stream: *Peer.Stream) void {
             peer.goaway(stream.connection, stream.id, c.NGHTTP2_PROTOCOL_ERROR);
+            peer.ping(stream.connection);
         }
     };
     const harness = try Harness.create(.{ .peer = .{ .on_request = Script.handle } });
@@ -365,14 +366,11 @@ test "a GOAWAY that carries an error code, then a dropped connection, fails the 
     var stream: h2.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
-    // Wait until the client has read the GOAWAY while the stream still runs, so the drop below is the loss.
+    // The PING sent after the GOAWAY is acknowledged only once the client has read the GOAWAY,
+    // so the drop below is the loss while the stream still runs.
     try harness.runUntil({}, struct {
         fn done(h: *Harness, _: void) bool {
-            const engine = h2.test_access.engineOf(&h.client);
-            for (engine.connections[0..engine.connections_len]) |*connection| {
-                if (connection.state == .draining) return true;
-            }
-            return false;
+            return h.peer.seen.ping_acks == 1;
         }
     }.done);
     harness.peer.closeConnection(harness.peer.connections.items[0]);
