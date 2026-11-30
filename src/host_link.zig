@@ -475,7 +475,16 @@ fn onHostRead(state: *State, read: HostRead, now_ms: u64, out: *Effects) void {
                 state.link = .{ .store_failed = .{ .probe_at_ms = now_ms + store_retry_ms } };
             }
         },
-        else => {},
+        // Polling asked only for the instance. An answer that names no running Host is a lost
+        // Host, so it recovers exactly as a probe does.
+        .polling => {
+            if (std.meta.activeTag(read.seen) == .held) {
+                state.link = .held;
+            } else if (std.meta.activeTag(read.seen) != .up or read.instance == null) {
+                backoff(state, now_ms, 0);
+            }
+        },
+        .idle, .dialing, .open, .backoff, .held => {},
     }
 }
 
@@ -1137,6 +1146,45 @@ test "no read is sent before the instance is known, and each read is bound to th
         const polled = step(&state, .{ .dialed = .{ .ticket = again, .outcome = outcome } }, redial);
         try std.testing.expectEqualSlices(u8, &instance_b, &(rereadInstance(polled) orelse return error.TestUnexpectedResult));
     }
+}
+
+test "while polling for an unknown instance, an answer naming no running Host recovers like a probe" {
+    const Refused = enum { capacity, no_line_route };
+    const Answer = enum { up, stopped, held };
+    for (std.enums.values(Refused)) |refused| for (std.enums.values(Answer)) |answer| {
+        var state: State = .{};
+        const dial = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
+        const why: Refusal = switch (refused) {
+            .capacity => .capacity,
+            .no_line_route => .no_line_route,
+        };
+        const host = readHostTicket(step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .{ .refused = why } } }, 0)) orelse return error.TestUnexpectedResult;
+        const read: HostRead = switch (answer) {
+            .up => .{ .ticket = host, .seen = .up, .instance = instance_a, .start_available = true },
+            .stopped => .{ .ticket = host, .seen = .{ .stopped = .unasked }, .instance = null, .start_available = true },
+            .held => .{ .ticket = host, .seen = .held, .instance = null, .start_available = false },
+        };
+        const answered = step(&state, .{ .host_read = read }, 1);
+        try std.testing.expectEqual(@as(usize, 0), countOf(answered, .read_host));
+        switch (answer) {
+            .up => {
+                try std.testing.expectEqual(View.polling, view(&state));
+                try std.testing.expectEqual(@as(usize, 1), countOf(answered, .reread));
+            },
+            .stopped => {
+                try std.testing.expectEqual(View.host_lost, view(&state));
+                try std.testing.expectEqual(@as(usize, 1), countOf(answered, .start_host));
+                try std.testing.expectEqual(host_restart.Allowance.spent, state.allowance);
+                try std.testing.expectEqual(@as(?u64, 1 + redial_min_ms), deadline(&state));
+            },
+            .held => {
+                try std.testing.expectEqual(View.reconnecting, view(&state));
+                try std.testing.expectEqual(@as(usize, 0), countOf(answered, .start_host));
+                try std.testing.expectEqual(host_restart.Allowance.unspent, state.allowance);
+                try std.testing.expectEqual(@as(?u64, null), deadline(&state));
+            },
+        }
+    };
 }
 
 test "while polling, a failed read probes the Host, so a crash starts it once and a replacement drops old reads" {
