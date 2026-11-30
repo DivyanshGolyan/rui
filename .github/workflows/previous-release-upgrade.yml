@@ -18,6 +18,18 @@ on:
         required: false
         type: string
         default: ''
+      release-artifact:
+        description: Immutable native archive ID for the release under test
+        type: string
+        default: ''
+      platform:
+        description: Promotion runs one platform per call. Manual qualification runs both.
+        type: string
+        default: ''
+      native-lifecycle:
+        description: Run the selected macOS upgrade integration suite on this runner
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -29,7 +41,7 @@ cache-mode: read
 
 concurrency:
   # The caller's name keeps Promote's tiers on one SHA from cancelling each other.
-  group: previous-release-upgrade-${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}
+  group: previous-release-upgrade-${{ github.workflow }}-${{ github.ref }}-${{ github.sha }}-${{ inputs.platform || 'both' }}
   cancel-in-progress: true
 
 jobs:
@@ -41,8 +53,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Promotion and manual dispatch run both systems; pull requests never run this.
-        os: [ubuntu-24.04, macos-15]
+        os: ${{ fromJSON(inputs.platform == 'linux' && '["ubuntu-24.04"]' || inputs.platform == 'macos' && '["macos-15"]' || '["ubuntu-24.04","macos-15"]') }}
     steps:
       - name: Validate immutable candidate
         env:
@@ -60,11 +71,42 @@ jobs:
         env:
           CANDIDATE_REF: ${{ inputs.candidate-ref || github.sha }}
         run: test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
+      - name: Configure retained native failure diagnostics
+        run: |
+          RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts"
+          echo "RUI_FAILURE_ARTIFACTS=$RUI_FAILURE_ARTIFACTS" >> "$GITHUB_ENV"
       - uses: ./.github/actions/setup
         with:
           publish-caches: 'false'
-          targets: '["host-launch-integration"]'
+          targets: ${{ inputs.native-lifecycle && '["host-launch-integration","upgrade-integration"]' || '["host-launch-integration"]' }}
           reuse-screen-observer: 'true'
+      - name: Fetch the release executable this promotion publishes
+        id: release
+        if: ${{ inputs.release-version != '' }}
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.release-version }}
+          SHA: ${{ inputs.candidate-ref }}
+          ARTIFACT_ID: ${{ inputs.release-artifact }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ARTIFACT_ID" ]; then
+            PYTHONPATH=tests/ci python3 -B - <<'PY'
+          import os
+          from pathlib import Path
+          from build_artifact import fetch_native_release
+
+          destination = Path(os.environ['RUNNER_TEMP']) / 'release-under-test'
+          destination.mkdir()
+          actor = fetch_native_release(os.environ['ARTIFACT_ID'], 'darwin-arm64', os.environ['VERSION'], destination)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print(f'rui={actor}', file=output)
+          PY
+          else
+            rui=$(python3 -B tests/ci/release_under_test.py "$VERSION" "$SHA" "$RUNNER_TEMP/release-under-test")
+            echo "rui=$rui" >> "$GITHUB_OUTPUT"
+          fi
       - name: Restore the installed historical source build
         id: historical
         env:
@@ -139,19 +181,6 @@ jobs:
           chmod 700 "$baseline/bin/rui"
           tar -xzOf "$baseline/$archive" "${archive%.tar.gz}/THIRD_PARTY_NOTICES.md" > "$baseline/THIRD_PARTY_NOTICES.md"
           "$baseline/bin/rui" --version
-      - name: Fetch the release executable this promotion publishes
-        id: release
-        if: ${{ inputs.release-version != '' }}
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.release-version }}
-          SHA: ${{ inputs.candidate-ref }}
-        run: |
-          set -euo pipefail
-          # A standalone assignment, so a failed fetch fails this step instead of leaving rui empty.
-          rui=$(python3 -B tests/ci/release_under_test.py "$VERSION" "$SHA" "$RUNNER_TEMP/release-under-test")
-          echo "rui=$rui" >> "$GITHUB_OUTPUT"
       - name: Record the ordinary upgrade temporary directory
         if: ${{ inputs.batch-base != '' && runner.os == 'Linux' }}
         run: echo "RUI_UPGRADE_TMPDIR=${TMPDIR:-}" >> "$GITHUB_ENV"
@@ -186,11 +215,23 @@ jobs:
             STOPPED_RELEASE="$RUI_UNDER_TEST"
           fi
           python3 -B tests/ci/steps.py --output-root "$RUNNER_TEMP/rui-upgrade-data" \
-            'startup=RUI_FAILURE_ARTIFACTS="$RUNNER_TEMP/rui-failure-artifacts" env ${RUI_STARTUP_TMPDIR:+"TMPDIR=$RUI_STARTUP_TMPDIR"} zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"} ${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration "-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}' \
+            'startup=env ${RUI_STARTUP_TMPDIR:+"TMPDIR=$RUI_STARTUP_TMPDIR"} zig build host-launch-integration -j2 --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"} ${RUI_CI_SCREEN_OBSERVER:+-Dci-targets=host-launch-integration "-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER"}' \
             'current-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} . .' \
             'running-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
             'plain-start-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py --running-host --plain-start ${RUI_UNDER_TEST:+--candidate-release "$RUI_UNDER_TEST"} "$RUNNER_TEMP/previous-running-release" .' \
             'previous-upgrade=mkdir -p "$STEP_OUTPUT"; RUI_UPGRADE_FAILURES="$STEP_OUTPUT" python3 -B tests/integration/previous_release_upgrade.py ${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"} ${PREVIOUS_SOURCE_BUILD:+--previous-source-build "$PREVIOUS_SOURCE_BUILD"} "$RUNNER_TEMP/previous-release" .'
+      - name: Run the selected macOS upgrade lifecycle suite
+        if: ${{ !cancelled() && inputs.native-lifecycle && runner.os == 'macOS' && steps.release.outcome == 'success' }}
+        env:
+          RUI_UNDER_TEST: ${{ steps.release.outputs.rui }}
+        run: |
+          set -euo pipefail
+          options=()
+          if [ -n "${RUI_CI_SCREEN_OBSERVER:-}" ]; then
+            options+=(--screen-observer "$RUI_CI_SCREEN_OBSERVER")
+          fi
+          python3 -B tests/ci/run_selected.py '["upgrade-integration"]' \
+            --rui-under-test "$RUI_UNDER_TEST" --quarantine promotion "${options[@]}"
       - name: Retain bounded failed-fixture diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

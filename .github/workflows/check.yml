@@ -126,9 +126,8 @@ jobs:
       sha: ${{ inputs.promotion-head }}
       version: ${{ inputs.release-version }}
   upgrade:
-    # Tests the release executables; without a planned release it compiles the candidate.
-    needs: [linux_archive, linux_arm_archive, darwin_archive]
-    if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.linux_arm_archive.result == 'success' && needs.darwin_archive.result == 'success')) }}
+    needs: [linux_archive]
+    if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || needs.linux_archive.result == 'success') }}
     permissions:
       contents: read
       actions: read
@@ -137,6 +136,22 @@ jobs:
       candidate-ref: ${{ inputs.promotion-head }}
       batch-base: ${{ inputs.base }}
       release-version: ${{ inputs.release-version }}
+      platform: linux
+  macos_upgrade:
+    name: upgrade
+    needs: [plan, darwin_archive]
+    if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || needs.darwin_archive.result == 'success') }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/previous-release-upgrade.yml
+    with:
+      candidate-ref: ${{ inputs.promotion-head }}
+      batch-base: ${{ inputs.base }}
+      release-version: ${{ inputs.release-version }}
+      release-artifact: ${{ needs.darwin_archive.outputs.artifact }}
+      platform: macos
+      native-lifecycle: ${{ needs.darwin_archive.outputs.artifact != '' && contains(fromJSON(needs.plan.outputs.native_targets || '[]'), 'upgrade-integration') }}
   renderer:
     needs: [linux_archive, linux_arm_archive, darwin_archive]
     if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.linux_arm_archive.result == 'success' && needs.darwin_archive.result == 'success')) }}
@@ -210,7 +225,7 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
   release_checks:
-    needs: [linux_archive, linux_arm_archive, darwin_archive, release_build, upgrade, renderer, memory]
+    needs: [linux_archive, linux_arm_archive, darwin_archive, release_build, upgrade, macos_upgrade, renderer, memory]
     if: ${{ always() && inputs.promotion-head != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -221,7 +236,7 @@ jobs:
       - name: Collect the required release results for the qualification verdict
         id: results
         env:
-          REQUIRED: ${{ needs.upgrade.result }} ${{ needs.renderer.result }} ${{ needs.memory.result }}
+          REQUIRED: ${{ needs.upgrade.result }} ${{ needs.macos_upgrade.result }} ${{ needs.renderer.result }} ${{ needs.memory.result }}
           PLANNED: ${{ needs.linux_archive.result }} ${{ needs.linux_arm_archive.result }} ${{ needs.darwin_archive.result }} ${{ needs.release_build.result }}
           DARWIN_RESULT: ${{ needs.darwin_archive.result }}
           DARWIN_ARTIFACT: ${{ needs.darwin_archive.outputs.artifact }}
@@ -1233,6 +1248,8 @@ jobs:
     name: macos suites (${{ matrix.name }})
     needs: [plan, mac_runner, macos_build, darwin_archive]
     if: ${{ !cancelled() && needs.plan.outputs.native == 'true' && needs.macos_build.result == 'success' }}
+    env:
+      DARWIN_RELEASE_ARTIFACT: ${{ needs.darwin_archive.result == 'success' && needs.darwin_archive.outputs.artifact || '' }}
     runs-on: ${{ fromJSON(needs.mac_runner.outputs.runs_on || '"macos-15"') }}
     # One job runs every native suite back to back (about 22 min, the sum of the three
     # separate suites' times), so its budget covers that sum plus setup and restore.
@@ -1258,7 +1275,6 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.native_targets }}
           ARTIFACT_ID: ${{ needs.macos_build.outputs.artifact }}
-          DARWIN_RELEASE_ARTIFACT: ${{ needs.darwin_archive.result == 'success' && needs.darwin_archive.outputs.artifact || '' }}
           RELEASE_VERSION: ${{ inputs.release-version }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -1294,6 +1310,9 @@ jobs:
         run: |
           set -euo pipefail
           test "$(uname -m)" = arm64
+          if [ -n "$DARWIN_RELEASE_ARTIFACT" ]; then
+            TARGETS=$(jq -c 'map(select(. != "upgrade-integration"))' <<<"$TARGETS")
+          fi
           echo "Native execution CPUs: $(sysctl -n hw.logicalcpu); memory bytes: $(sysctl -n hw.memsize)"
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled \
