@@ -1,5 +1,6 @@
 const std = @import("std");
 const line = @import("line.zig");
+const line_wire = @import("line_wire.zig");
 const change_ring = @import("change_ring.zig");
 const store = @import("store.zig");
 const socket_flags = @import("os").socket.send_flags;
@@ -103,7 +104,7 @@ pub const Pool = struct {
         }
     }
 
-    pub fn failAll(self: *Pool, why: line.Failure, now_ms: u64) void {
+    pub fn failAll(self: *Pool, why: line_wire.Failure, now_ms: u64) void {
         for (self.slots) |maybe| {
             const slot = maybe orelse continue;
             slot.line.fail(why, now_ms);
@@ -377,7 +378,7 @@ test "a fence and a drain each send one failed frame, then close the line" {
     var ring: change_ring.Ring = .{};
     var polls: std.ArrayList(std.c.pollfd) = .empty;
     defer polls.deinit(allocator);
-    for ([_]line.Failure{ .store_failed, .host_stopping }) |why| {
+    for ([_]line_wire.Failure{ .store_failed, .host_stopping }) |why| {
         const pair = try socketPair();
         defer _ = std.c.close(pair[1]);
         try openLine(&pool, &ring, pair[0], "", 0);
