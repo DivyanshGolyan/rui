@@ -1293,8 +1293,8 @@ class ReleaseFlowTest(unittest.TestCase):
 
     def test_only_promote_publishes_main(self):
         for workflow, expected in ((RELEASE, ['promote.yml']), (RELEASE_BUILD, ['check.yml']),
-                                   (RELEASE_PLATFORM, ['check.yml']),
-                                   (UPGRADE, ['check.yml']), (RENDERER, ['check.yml']),
+                                   (RELEASE_PLATFORM, ['check.yml', 'qualify-macos.yml']),
+                                   (UPGRADE, ['check.yml', 'qualify-macos.yml']), (RENDERER, ['check.yml']),
                                    (TIER, ['promote.yml'])):
             release = workflow.read_text().split('\npermissions:', 1)[0]
             self.assertIn('  workflow_call:', release)
@@ -1439,8 +1439,10 @@ class ReleaseFlowTest(unittest.TestCase):
         }
         for what, pattern in authorities.items():
             with self.subTest(authority=what):
-                self.assertEqual([name for name, body in sorted(workflows.items()) if re.search(pattern, body)],
-                                 ['check.yml' if what.startswith('calls the') else 'qualification-tier.yml'])
+                expected = ['check.yml' if what.startswith('calls the') else 'qualification-tier.yml']
+                if what == 'calls the upgrade check':
+                    expected.append('qualify-macos.yml')
+                self.assertEqual([name for name, body in sorted(workflows.items()) if re.search(pattern, body)], expected)
 
     def test_promotion_publishes_only_after_every_tier_on_the_same_sha(self):
         text = PROMOTE.read_text()

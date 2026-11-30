@@ -23,7 +23,7 @@ on:
         required: true
         default: footprint
         type: choice
-        options: [footprint, resources, native, all]
+        options: [footprint, resources, native, all, combined-upgrade]
 
 permissions:
   contents: read
@@ -39,7 +39,7 @@ concurrency:
 
 jobs:
   plan:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'combined-upgrade' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -283,3 +283,22 @@ jobs:
               print(f'\n[Evidence (expires after three days)]({artifact})' if artifact else '\nArtifact unavailable.', file=output)
               print('\nInspect the failed step and retained diagnostics before rerunning. A skipped gate or missing measurement is not acceptance; hosted measurements describe this VM only.', file=output)
           PY
+  preview_archive:
+    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' && inputs.suite == 'combined-upgrade' && startsWith(github.ref, 'refs/heads/codex/ci-trial-combined-darwin-upgrade') }}
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      sha: ${{ github.sha }}
+      version: 0.999.0
+      platform: darwin-arm64
+      target: aarch64-macos
+      runner: macos-15
+  preview_upgrade:
+    needs: preview_archive
+    uses: ./.github/workflows/previous-release-upgrade.yml
+    with:
+      candidate-ref: ${{ github.sha }}
+      batch-base: ${{ inputs.ref }}
+      release-version: 0.999.0
+      release-artifact: ${{ needs.preview_archive.outputs.artifact }}
+      platform: macos
+      native-lifecycle: true
