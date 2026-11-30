@@ -1,4 +1,4 @@
-const document = @import("document.zig");
+const document = @import("../codecs/json_document.zig");
 
 pub const Image = struct { data: []const u8, mime: []const u8 };
 pub const Block = union(enum) {

@@ -1,6 +1,6 @@
 const std = @import("std");
 const http1 = @import("../http1/request.zig");
-const document = @import("document.zig");
+const document = @import("../codecs/json_document.zig");
 const headers = @import("headers.zig");
 
 pub const protocol_version = "2026-07-28";
