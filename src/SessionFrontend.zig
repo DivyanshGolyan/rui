@@ -1352,10 +1352,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     }
     if (screen.view == .feed) self.feed_origin = surfaceOrigin(surface, self.app_content.widget(), 0, 0) orelse .{};
     const size = if (self.app_consent.request != null) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
-    screen.height = size.height;
-    screen.vx.screen.width = size.width;
+    screen.measured(size, if (screen.view == .feed) null else if (self.app_consent.request != null) self.app_preview.first else self.app_document.first);
     self.observeFeed();
-    if (screen.view != .feed) screen.drawn = .{ .first = if (self.app_consent.request != null) self.app_preview.first else self.app_document.first, .rows = screen.height };
     surface.widget = self.widget();
     return surface;
 }

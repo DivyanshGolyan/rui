@@ -7,8 +7,30 @@ const ConsentPolicy = @import("session_consent.zig");
 const feed_window = @import("feed_window.zig");
 const Self = @This();
 
-pub const ViewKind = enum { feed, inspection, details, action, message };
+pub const ViewKind = enum {
+    feed,
+    inspection,
+    details,
+    action,
+    message,
+
+    /// The one decision table for `view`; every writer of the screen's view goes through it.
+    pub fn next(view: ViewKind, event: ViewEvent) ViewKind {
+        return switch (event) {
+            .show_message => .message,
+            .leave_message => |back| back,
+            .show_file => |file| switch (file) {
+                .inspection => .inspection,
+                .details => .details,
+                .action => .action,
+            },
+            .latest_feed, .release_action => .feed,
+            .withdraw_action => if (view == .action) .feed else view,
+        };
+    }
+};
 pub const FileView = enum { inspection, details, action };
+pub const ViewEvent = union(enum) { show_message, leave_message: ViewKind, show_file: FileView, latest_feed, release_action, withdraw_action };
 
 vx: vaxis.Vaxis = undefined,
 memory: Memory = .{},
@@ -121,14 +143,14 @@ pub fn showMessage(self: *Self, io: std.Io, file: std.Io.File) !void {
     _ = try self.load(&self.staging, io, file);
     self.staging.top = .{};
     self.message_return = self.view;
-    self.view = .message;
+    self.view = self.view.next(.show_message);
 }
 
 pub fn leaveMessage(self: *Self) !void {
     std.debug.assert(self.view == .message);
     self.staging.clear();
     if (self.action_view != null) return self.latest();
-    self.view = self.message_return;
+    self.view = self.view.next(.{ .leave_message = self.message_return });
 }
 
 pub fn viewed(self: *Self) *Document {
@@ -144,7 +166,7 @@ pub fn latest(self: *Self) !void {
         const seen = self.action_seen;
         try self.showFile(action.io, action.file, .action);
         self.action_seen = seen;
-    } else self.view = .feed;
+    } else self.view = self.view.next(.latest_feed);
 }
 
 fn load(self: *Self, document: *Document, io: std.Io, file: std.Io.File) !bool {
@@ -166,11 +188,7 @@ fn load(self: *Self, document: *Document, io: std.Io, file: std.Io.File) !bool {
 }
 
 pub fn showFile(self: *Self, io: std.Io, file: std.Io.File, view: FileView) !void {
-    self.view = switch (view) {
-        .inspection => .inspection,
-        .details => .details,
-        .action => .action,
-    };
+    self.view = self.view.next(.{ .show_file = view });
     const action = view == .action;
     const whole = try self.load(&self.browsing, io, file);
     self.browsing.quotes = action;
@@ -203,14 +221,21 @@ fn prepareAction(self: *Self, io: std.Io, file: std.Io.File) !void {
 
 pub fn releaseAction(self: *Self) void {
     self.action_view = null;
-    self.view = .feed;
+    self.view = self.view.next(.release_action);
 }
 
 pub fn withdrawAction(self: *Self) void {
     self.consent = null;
     self.action_view = null;
-    if (self.view == .action) self.view = .feed;
+    self.view = self.view.next(.withdraw_action);
     self.invalidateLayout();
+}
+
+/// The one record of a frame's size; `first` is the drawn document's top and is only read off the feed.
+pub fn measured(self: *Self, size: vaxis.vxfw.Size, first: ?Position) void {
+    self.height = size.height;
+    self.vx.screen.width = size.width;
+    if (self.view != .feed) self.drawn = .{ .first = first.?, .rows = size.height };
 }
 
 const Memory = struct {
@@ -306,4 +331,144 @@ test "SUI-177 an Action is complete when its shown text fits, however many leade
         try std.testing.expectEqual(case.presentation, screen.consent.?.presentation);
         try std.testing.expectEqual(case.presentation == .complete, screen.preview_complete);
     }
+}
+
+const Row = struct { ViewKind, ViewEvent, ViewKind };
+
+fn reach(screen: *Self, file: std.Io.File, view: ViewKind) !void {
+    switch (view) {
+        .feed => {},
+        .message => try screen.showMessage(std.testing.io, file),
+        .inspection => try screen.showFile(std.testing.io, file, .inspection),
+        .details => try screen.showFile(std.testing.io, file, .details),
+        .action => try screen.showFile(std.testing.io, file, .action),
+    }
+}
+
+fn fire(screen: *Self, file: std.Io.File, event: ViewEvent) !void {
+    switch (event) {
+        .show_message => try screen.showMessage(std.testing.io, file),
+        .leave_message => try screen.leaveMessage(),
+        .show_file => |view| try screen.showFile(std.testing.io, file, view),
+        .latest_feed => try screen.latest(),
+        .release_action => screen.releaseAction(),
+        .withdraw_action => screen.withdrawAction(),
+    }
+}
+
+test "SUI-242 the screen's view follows message, file, latest and action events, and a message always returns where it left" {
+    var environ = try std.testing.environ.createMap(std.testing.allocator);
+    defer environ.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "view", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writePositionalAll(std.testing.io, "one\ntwo\n", 0);
+    // Every view against every event. The verbs assert their own from-states, so the
+    // rows they cannot reach (show_message off the feed, leave_message off a message)
+    // are checked on `next` alone.
+    const rows = [_]Row{
+        .{ .feed, .show_message, .message },
+        .{ .feed, .{ .leave_message = .feed }, .feed },
+        .{ .feed, .{ .show_file = .inspection }, .inspection },
+        .{ .feed, .{ .show_file = .details }, .details },
+        .{ .feed, .{ .show_file = .action }, .action },
+        .{ .feed, .latest_feed, .feed },
+        .{ .feed, .release_action, .feed },
+        .{ .feed, .withdraw_action, .feed },
+        .{ .inspection, .show_message, .message },
+        .{ .inspection, .{ .leave_message = .feed }, .feed },
+        .{ .inspection, .{ .show_file = .inspection }, .inspection },
+        .{ .inspection, .{ .show_file = .details }, .details },
+        .{ .inspection, .{ .show_file = .action }, .action },
+        .{ .inspection, .latest_feed, .feed },
+        .{ .inspection, .release_action, .feed },
+        .{ .inspection, .withdraw_action, .inspection },
+        .{ .details, .show_message, .message },
+        .{ .details, .{ .leave_message = .feed }, .feed },
+        .{ .details, .{ .show_file = .inspection }, .inspection },
+        .{ .details, .{ .show_file = .details }, .details },
+        .{ .details, .{ .show_file = .action }, .action },
+        .{ .details, .latest_feed, .feed },
+        .{ .details, .release_action, .feed },
+        .{ .details, .withdraw_action, .details },
+        .{ .action, .show_message, .message },
+        .{ .action, .{ .leave_message = .feed }, .feed },
+        .{ .action, .{ .show_file = .inspection }, .inspection },
+        .{ .action, .{ .show_file = .details }, .details },
+        .{ .action, .{ .show_file = .action }, .action },
+        .{ .action, .latest_feed, .feed },
+        .{ .action, .release_action, .feed },
+        .{ .action, .withdraw_action, .feed },
+        .{ .message, .show_message, .message },
+        .{ .message, .{ .leave_message = .feed }, .feed },
+        .{ .message, .{ .show_file = .inspection }, .inspection },
+        .{ .message, .{ .show_file = .details }, .details },
+        .{ .message, .{ .show_file = .action }, .action },
+        .{ .message, .latest_feed, .feed },
+        .{ .message, .release_action, .feed },
+        .{ .message, .withdraw_action, .message },
+    };
+    const event_count = @typeInfo(std.meta.Tag(ViewEvent)).@"enum".field_names.len;
+    var covered = std.mem.zeroes([event_count]bool);
+    for (rows) |row| {
+        const from, const event, const to = row;
+        covered[@backingInt(std.meta.activeTag(event))] = true;
+        try std.testing.expectEqual(to, from.next(event));
+        const reachable = switch (event) {
+            .show_message => from == .feed,
+            .leave_message => from == .message,
+            // An Action view always holds its Action, and `latest` shows a held Action, so the feed arm is never reached from `.action` through the verb.
+            .latest_feed => from != .action,
+            else => true,
+        };
+        if (!reachable) continue;
+        const screen = try std.testing.allocator.create(Self);
+        defer std.testing.allocator.destroy(screen);
+        try screen.init(std.testing.io, &environ, false);
+        defer screen.deinit();
+        try reach(screen, file, from);
+        try fire(screen, file, event);
+        try std.testing.expectEqual(to, screen.view);
+        try std.testing.expectEqual(to == .action, screen.actionVisible());
+        if (to != .feed) try std.testing.expectEqual(to == .message, screen.viewed() == &screen.staging);
+    }
+    for (covered) |seen| try std.testing.expect(seen);
+
+    // An Action adopted while a message is open is shown when the message is left.
+    const screen = try std.testing.allocator.create(Self);
+    defer std.testing.allocator.destroy(screen);
+    try screen.init(std.testing.io, &environ, false);
+    defer screen.deinit();
+    try screen.showMessage(std.testing.io, file);
+    try screen.adopt(std.testing.io, file, 3, true);
+    try std.testing.expectEqual(ViewKind.message, screen.view);
+    try screen.leaveMessage();
+    try std.testing.expectEqual(ViewKind.action, screen.view);
+    try std.testing.expect(screen.actionVisible());
+    // `latest` with an Action held shows that Action rather than the feed.
+    try screen.latest();
+    try std.testing.expectEqual(ViewKind.action, screen.view);
+}
+
+test "SUI-242 a frame's measured size is recorded, and the drawn document is only recorded off the feed" {
+    var environ = try std.testing.environ.createMap(std.testing.allocator);
+    defer environ.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(std.testing.io, "measure", .{ .read = true });
+    defer file.close(std.testing.io);
+    try file.writePositionalAll(std.testing.io, "one\ntwo\nthree\n", 0);
+    var screen: Self = undefined;
+    try screen.init(std.testing.io, &environ, false);
+    defer screen.deinit();
+    screen.measured(.{ .width = 20, .height = 4 }, null);
+    try std.testing.expectEqual(@as(u16, 20), screen.textLayout().width);
+    try std.testing.expectEqual(@as(u16, 4), screen.height);
+    try std.testing.expectEqual(@as(u16, 0), screen.drawn.rows);
+    try screen.showFile(std.testing.io, file, .inspection);
+    screen.measured(.{ .width = 12, .height = 3 }, .{ .offset = 5 });
+    try std.testing.expectEqual(@as(u16, 12), screen.textLayout().width);
+    try std.testing.expectEqual(@as(u16, 3), screen.drawn.rows);
+    try std.testing.expectEqual(@as(usize, 5), screen.drawn.first.offset);
 }
