@@ -125,7 +125,6 @@ field-leak model_picker.Menu.entries
 field-leak output_format.OutputMetadataReader.length
 field-leak output_format.OutputMetadataReader.offset
 field-leak protocol_reply.SessionListPage.rows
-field-leak provider.Reactor.credentials
 field-leak result_layout.Layout.run_open
 field-leak slash_menu.Menu.shown
 field-leak store/Store.Store.engine
