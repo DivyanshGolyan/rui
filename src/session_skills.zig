@@ -146,7 +146,7 @@ pub fn bindTo(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, s
 fn with(skills: ?storage.MessageCapture, agents_md: []const storage.AgentsMdCandidate) ?storage.MessageCapture {
     const value = skills orelse return if (agents_md.len == 0) null else .{ .bound = .{ .agents_md = agents_md } };
     return switch (value) {
-        .failed => value,
+        .failed => |failed| .{ .failed = .{ .skill = failed.skill, .bound = .{ .agents_md = agents_md } } },
         .bound => |bound| .{ .bound = .{ .skills = bound.skills, .agents_md = agents_md } },
     };
 }
@@ -176,10 +176,10 @@ pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog
     for (binder.selected.items, bound) |entry, *skill| {
         const bytes = catalog.invocation(allocator, io, entry) catch |err| switch (err) {
             error.OutOfMemory => return err,
-            else => return .{ .failed = try bindFailure(allocator, entry.name, err) },
+            else => return .{ .failed = .{ .skill = try bindFailure(allocator, entry.name, err) } },
         };
         total += bytes.len;
-        if (total > max_batch_body_bytes) return .{ .failed = try bindFailure(allocator, entry.name, error.SkillBatchTooLarge) };
+        if (total > max_batch_body_bytes) return .{ .failed = .{ .skill = try bindFailure(allocator, entry.name, error.SkillBatchTooLarge) } };
         skill.* = .{ .name = entry.name, .bytes = bytes };
     }
     return .{ .bound = .{ .skills = bound } };
@@ -500,8 +500,8 @@ test "inline skills refuse a Message whose bound files together exceed the body 
         const text: wire_request.ContentField = .{ .state = .value, .borrowed = case.text.ptr, .length = case.text.len };
         const captured = (try bind(memory.allocator(), std.testing.io, .{ .field = &text }, .{ .entries = &entries })).?;
         if (case.bound == 0) {
-            try std.testing.expectEqual(.skill_file_too_large, captured.failed.code);
-            try std.testing.expect(std.mem.indexOf(u8, captured.failed.bytes, "first") != null);
+            try std.testing.expectEqual(.skill_file_too_large, captured.failed.skill.code);
+            try std.testing.expect(std.mem.indexOf(u8, captured.failed.skill.bytes, "first") != null);
         } else {
             try std.testing.expectEqual(case.bound, captured.bound.skills.len);
             try std.testing.expectEqualStrings("first", captured.bound.skills[0].name);
@@ -534,8 +534,8 @@ test "inline skills cap the bytes a Message saves, each file's framing included"
     const text = "/first /second";
     const field: wire_request.ContentField = .{ .state = .value, .borrowed = text.ptr, .length = text.len };
     const captured = (try bind(memory.allocator(), std.testing.io, .{ .field = &field }, .{ .entries = &entries })).?;
-    try std.testing.expectEqual(.skill_file_too_large, captured.failed.code);
-    try std.testing.expect(std.mem.indexOf(u8, captured.failed.bytes, "second") != null);
+    try std.testing.expectEqual(.skill_file_too_large, captured.failed.skill.code);
+    try std.testing.expect(std.mem.indexOf(u8, captured.failed.skill.bytes, "second") != null);
     for ([_][]const u8{ "/first", "/second" }) |one| {
         const alone: wire_request.ContentField = .{ .state = .value, .borrowed = one.ptr, .length = one.len };
         const bound = (try bind(memory.allocator(), std.testing.io, .{ .field = &alone }, .{ .entries = &entries })).?.bound.skills;

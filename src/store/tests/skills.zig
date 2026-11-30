@@ -241,7 +241,7 @@ test "skills a Message's refusal diagnostic that fails to import saves nothing" 
             var message = try completeMessage("skills-diagnostic-message", session.slice(), file, text);
             defer message.removeTemporaryContent(std.testing.io) catch unreachable;
             const diagnostic = "Skill missing is not in this Session's saved catalog; nothing was sent.";
-            const captured: skills_fixture_domain.MessageCapture = .{ .failed = .{ .code = .skill_file_unavailable, .bytes = diagnostic } };
+            const captured: skills_fixture_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = diagnostic } } };
             try std.testing.expect(storage.submitMessageCapturedSkills(&message, null, null, &captured, .{ .content_import = true }) == .infrastructure_failure);
             try std.testing.expect(storage.isFenced());
             try storage.close();
@@ -546,7 +546,7 @@ test "skills preserve archive intent until a fresh invocation is admitted" {
             try std.testing.expectEqual(protocol.SessionArchiveState.archived, (try storage.inspectSessionForTesting(session.slice())).archive_state);
             var command: wire_request.MessageCommand = .{ .session = session, .text = .{ .state = .value, .digest = protocol.contentDigest("") } };
             try command.key.set("skills-archive-refused");
-            const failed: skills_fixture_domain.MessageCapture = .{ .failed = .{ .code = .skill_file_unavailable, .bytes = "The advertised name was not found" } };
+            const failed: skills_fixture_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = "The advertised name was not found" } } };
             const refused = storage.submitMessageCapturedSkills(&command, null, null, &failed, .{});
             try std.testing.expect(refused == .rejected and refused.rejected.code == .skill_file_unavailable);
             try std.testing.expectEqual(protocol.SessionArchiveState.archived, (try storage.inspectSessionForTesting(session.slice())).archive_state);
@@ -765,7 +765,7 @@ test "inline skills initial failure preserves all ordinary configuration refusal
                     try configuration.label.value.set(test_case.value);
                 }
                 var command: wire_request.MessageCommand = .{ .key = configure.key, .configuration = configuration.*, .text = .{ .state = .value, .borrowed = "authored".ptr, .length = 8, .digest = protocol.contentDigest("authored") } };
-                const failed: skills_fixture_domain.MessageCapture = .{ .failed = .{ .code = .skill_file_unavailable, .bytes = "missing skill" } };
+                const failed: skills_fixture_domain.MessageCapture = .{ .failed = .{ .skill = .{ .code = .skill_file_unavailable, .bytes = "missing skill" } } };
                 const baseline = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
                 const reply = storage.submitMessageCapturedSkills(&command, null, &skills_fixture_initial, &failed, .{});
                 try std.testing.expect(reply == .rejected);

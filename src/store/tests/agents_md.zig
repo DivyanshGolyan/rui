@@ -4,14 +4,23 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const store_testing = @import("../testing.zig");
 const skills_domain = @import("../domain/skills.zig");
+const command_domain = @import("../domain/command.zig");
 
 const Message = struct { key: []const u8, text: []const u8, capture: skills_domain.MessageCapture };
 
 fn submit(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, message: Message) !void {
+    try std.testing.expect(try offer(storage, tmp, session, message) == .accepted);
+}
+
+fn offer(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, message: Message) !command_domain.MessageReply {
     var command = try store_testing.completeMessage(message.key, session, try tmp.dir.createFile(std.testing.io, message.key, .{ .read = true }), message.text);
     try command.text.file.?.writeStreamingAll(std.testing.io, message.text);
     defer command.removeTemporaryContent(std.testing.io) catch unreachable;
-    try std.testing.expect(storage.submitMessageCapturedSkills(&command, null, null, &message.capture, .{}) == .accepted);
+    return storage.submitMessageCapturedSkills(&command, null, null, &message.capture, .{});
+}
+
+fn captures(storage: *Store, session: []const u8) !u64 {
+    return store_testing.queryU64(storage, "SELECT count(*) FROM agents_md_capture WHERE session_ref=?1", .{session});
 }
 
 test "agents md captures save once per directory and show ahead of the next request's Messages" {
@@ -83,6 +92,38 @@ test "agents md a capture made after a request starts waits for the next request
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND entry_kind=5", .{session.slice()}));
             try submit(&storage, &tmp, session.slice(), .{ .key = "agents-later-second", .text = "second", .capture = .{ .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = root }} } } });
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM agents_md_capture c LEFT JOIN conversation_entry e ON e.session_ref=c.session_ref AND e.source_capture_sequence=c.sequence WHERE c.session_ref=?1 AND e.entry_ordinal IS NULL", .{session.slice()}));
+        }
+    }.run);
+}
+
+test "agents md files read beside a skill that failed are saved only where the Message cannot be refused" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const parent = try store_testing.configureTestSession(&storage, "agents-failed-parent");
+            const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
+            const failed: skills_domain.MessageCapture = .{ .failed = .{
+                .skill = .{ .code = .skill_file_unavailable, .bytes = "Rui could not read skill demo: FileNotFound." },
+                .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = root }} },
+            } };
+
+            // A Message door refuses the whole Message, so it saves none of the files read beside the skill.
+            try std.testing.expect(try offer(&storage, &tmp, parent.slice(), .{ .key = "agents-failed-message", .text = "use /demo", .capture = failed }) != .accepted);
+            try std.testing.expectEqual(@as(u64, 0), try captures(&storage, parent.slice()));
+
+            // A child's ending answer is delivered whatever its skills did, so the parent still captures its files.
+            const child = try store_testing.configureTestSession(&storage, "agents-failed-child");
+            try store_testing.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+            try store_testing.submitTestMessage(&storage, &tmp, "agents-failed-task", "agents-failed-task", child.slice(), "answer");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try store_testing.settleItemsForTesting(&storage, &tmp, model, &.{"{\"type\":\"message\",\"id\":\"answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"use /demo\"}]}"}, "use /demo");
+            try std.testing.expect(try storage.deliverChildEndingBound(model.turn_id, &failed, .{}));
+            try std.testing.expectEqual(@as(u64, 1), try captures(&storage, parent.slice()));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_skill s JOIN message_admission m ON m.admission_id=s.admission_id WHERE m.session_ref=?1", .{parent.slice()}));
         }
     }.run);
 }

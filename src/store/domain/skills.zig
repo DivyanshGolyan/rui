@@ -281,7 +281,14 @@ pub const Bound = struct {
 
 pub const MessageCapture = union(enum) {
     bound: Bound,
-    failed: MessageFailure,
+    failed: Failed,
+};
+
+/// A skill the Message invokes could not be read. A door that refuses the Message saves nothing; the child-ending door,
+/// which cannot refuse, still saves `bound`, the AGENTS.md files read beside the skills.
+pub const Failed = struct {
+    skill: MessageFailure,
+    bound: Bound = .{},
 };
 
 const insert_message_skill = rsql.Write(.{

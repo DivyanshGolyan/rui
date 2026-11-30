@@ -414,7 +414,7 @@ pub const SubmitMessage = struct {
             null;
         if (rejection) |code| return t.refuse(r, code, null);
         if (t.input.captured) |captured| switch (captured.*) {
-            .failed => |failure| return t.refuse(r, failure.rejection(), failure.bytes),
+            .failed => |failed| return t.refuse(r, failed.skill.rejection(), failed.skill.bytes),
             .bound => |bound| message.bound = bound,
         };
         if (target.?.archive_state == .archived) archive_membership.restore(r, target.?.session);
@@ -515,7 +515,7 @@ pub const SubmitMessage = struct {
 
     noinline fn applyValidated(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         if (t.input.captured) |captured| switch (captured.*) {
-            .failed => |failure| return t.refuse(r, failure.rejection(), failure.bytes),
+            .failed => |failed| return t.refuse(r, failed.skill.rejection(), failed.skill.bytes),
             .bound => |bound| t.reads().bound = bound,
         };
         return t.apply(r, null);
@@ -638,7 +638,7 @@ fn boundOf(captured: ?*const skills_domain.MessageCapture) *const skills_domain.
     const value = captured orelse return &nothing_bound;
     return switch (value.*) {
         .bound => |*bound| bound,
-        .failed => &nothing_bound,
+        .failed => |*failed| &failed.bound,
     };
 }
 
@@ -718,7 +718,7 @@ pub const DeliverAgentMessage = struct {
         if (t.facts.?.stopped) return .{ .done = .stopped };
         const target = t.input.target;
         const unreadable: ?skills_domain.MessageFailure = if (t.input.captured) |value| switch (value.*) {
-            .failed => |failure| failure,
+            .failed => |failed| failed.skill,
             .bound => null,
         } else null;
         t.delivered = t.receiver != null and t.receiver.?.archive_state != .archiving and t.saved == null and unreadable == null;
@@ -982,7 +982,7 @@ pub const StartAgent = struct {
         if (t.later.taken != null) return t.fail(r, "Rui could not start the agent: its command key is already taken. Nothing was started.");
         if (try configuration_domain.inheritParent(configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
         if (t.input.captured) |value| if (value.* == .failed)
-            return t.fail(r, std.fmt.bufPrint(buffer, "{s} Nothing was started.", .{@import("../../excerpt.zig").bytePrefix(value.failed.bytes, 150)}) catch unreachable);
+            return t.fail(r, std.fmt.bufPrint(buffer, "{s} Nothing was started.", .{@import("../../excerpt.zig").bytePrefix(value.failed.skill.bytes, 150)}) catch unreachable);
         t.later = .{ .saved = undefined };
         return t.validate(r, null);
     }
