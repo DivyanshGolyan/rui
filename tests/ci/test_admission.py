@@ -562,12 +562,20 @@ class AdmissionTest(unittest.TestCase):
         promotion = job(check, 'upgrade')
         self.assertIn('uses: ./.github/workflows/previous-release-upgrade.yml', promotion)
         self.assertIn("inputs.promotion-head != ''", promotion)
+        self.assertIn('platform: linux', promotion)
+        macos = job(check, 'macos_upgrade')
+        self.assertIn('uses: ./.github/workflows/previous-release-upgrade.yml', macos)
+        self.assertIn("inputs.promotion-head != ''", macos)
+        self.assertIn('platform: macos', macos)
         text = UPGRADE.read_text()
         self.assertNotIn('pull_request', text)
         self.assertIn('  workflow_call:', text)
         self.assertIn('      candidate-ref:', text)
         upgrade = job(text, 'upgrade')
-        self.assertIn('os: [ubuntu-24.04, macos-15]', upgrade)
+        self.assertIn("inputs.platform == 'linux' && '[\"ubuntu-24.04\"]'", upgrade)
+        self.assertIn("inputs.platform == 'macos' && '[\"macos-15\"]'", upgrade)
+        self.assertIn("|| '[\"ubuntu-24.04\",\"macos-15\"]'", upgrade)
+        self.assertIn("${{ inputs.platform || 'both' }}", text.split('jobs:', 1)[0])
         self.assertIn('ref: ${{ inputs.candidate-ref || github.sha }}', upgrade)
         stopped_option = '${STOPPED_RELEASE:+--candidate-release "$STOPPED_RELEASE"}'
         self.assertIn(f'previous_release_upgrade.py {stopped_option} . .', upgrade)
@@ -1245,6 +1253,22 @@ class JobGraphTest(unittest.TestCase):
 
 
 class ReleaseFlowTest(unittest.TestCase):
+    def test_native_upgrade_keeps_its_original_lane_without_the_darwin_archive(self):
+        workflow = CHECK.read_text()
+        macos_upgrade = job(workflow, 'macos_upgrade')
+        self.assertIn('release-artifact: ${{ needs.darwin_archive.outputs.artifact }}', macos_upgrade)
+        self.assertIn("needs.darwin_archive.outputs.artifact != '' && contains(fromJSON(needs.plan.outputs.native_targets", macos_upgrade)
+        suites = job(workflow, 'macos_suites')
+        self.assertIn("needs.darwin_archive.result == 'success' && needs.darwin_archive.outputs.artifact", suites)
+        script = step_script(suites, 'Run required native targets')
+        selection = re.search(r'(?ms)^if \[ -n "\$DARWIN_RELEASE_ARTIFACT" \]; then\n.*?^fi$', script)[0]
+        targets = ['check-full', 'upgrade-integration', 'test-logic']
+        for artifact, expected in (('', targets), ('123', ['check-full', 'test-logic'])):
+            with self.subTest(artifact=artifact):
+                selected = subprocess.check_output(['bash', '-euc', selection + '\nprintf "%s" "$TARGETS"'],
+                                                   env=dict(os.environ, TARGETS=json.dumps(targets), DARWIN_RELEASE_ARTIFACT=artifact))
+                self.assertEqual(json.loads(selected), expected)
+
     def test_successful_darwin_job_without_artifact_cannot_qualify_release(self):
         collector = job(CHECK.read_text(), 'release_checks')
         script = step_script(collector, 'Collect the required release results for the qualification verdict')
@@ -1375,15 +1399,18 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertEqual(job_needs(build), archives)
         self.assertIn('uses: ./.github/workflows/release-build.yml', build)
         self.assertIn('sha: ${{ inputs.promotion-head }}', build)
-        for name, workflow in (('upgrade', 'previous-release-upgrade.yml'), ('renderer', 'renderer-contracts.yml')):
+        for name, workflow, prerequisites in (
+                ('upgrade', 'previous-release-upgrade.yml', ['linux_archive']),
+                ('macos_upgrade', 'previous-release-upgrade.yml', ['plan', 'darwin_archive']),
+                ('renderer', 'renderer-contracts.yml', archives)):
             body = job(check, name)
             self.assertIn(f'uses: ./.github/workflows/{workflow}', body)
             self.assertIn('${{ inputs.promotion-head }}', body)
             self.assertIn('batch-base: ${{ inputs.base }}', body)
-            self.assertEqual(job_needs(body), archives)
+            self.assertEqual(job_needs(body), prerequisites)
             self.assertIn('release-version: ${{ inputs.release-version }}', body)
         outcomes = job(check, 'release_checks')
-        for gate in (*archives, 'release_build', 'upgrade', 'renderer', 'memory'):
+        for gate in (*archives, 'release_build', 'upgrade', 'macos_upgrade', 'renderer', 'memory'):
             self.assertIn(gate, job_needs(outcomes))
             self.assertIn(f'${{{{ needs.{gate}.result }}}}', outcomes)
         qualified = job(text, 'qualified')
@@ -1496,6 +1523,7 @@ class ReleaseFlowTest(unittest.TestCase):
         checks = CHECK.read_text()
         self.assertIn("uses: ./.github/workflows/previous-release-upgrade.yml", job(checks, "upgrade"))
         self.assertIn("upgrade", job_needs(job(checks, "release_checks")))
+        self.assertIn("macos_upgrade", job_needs(job(checks, "release_checks")))
         for worker in ("linux_suites", "macos_suites"):
             self.assertIn("inputs.promotion && inputs.upgrade-owns-startup", job(checks, worker))
         self.assertIn("uses: ./.github/actions/darwin-tmpdir", upgrade)
