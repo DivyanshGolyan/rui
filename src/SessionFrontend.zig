@@ -7122,7 +7122,18 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
     const anchor = fixture.screen.anchor;
     try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
     const arena = fixture.arena.allocator();
-    for ([_]u16{ 140, 46, 100, 99, 140, 46 }) |width| {
+    // Hand-computed absolute text.x: the split pane starts at col 41 when wide and app_screen insets its content by
+    // content_gutter (2 wide, 1 narrow). box(content, 7, null) centres the column in that content: 140 -> content 97 at col 43, x 6;
+    // 100 -> content 57 at col 43, x 0; 99 -> content 98 at col 1, x 7; 46 -> content 45 at col 1, x 0.
+    for ([_]struct { width: u16, text_x: u16 }{
+        .{ .width = 140, .text_x = 49 },
+        .{ .width = 46, .text_x = 1 },
+        .{ .width = 100, .text_x = 43 },
+        .{ .width = 99, .text_x = 8 },
+        .{ .width = 140, .text_x = 49 },
+        .{ .width = 46, .text_x = 1 },
+    }) |case| {
+        const width = case.width;
         const frame = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 26 }, .cell_size = .{} });
         var screen: vaxis.Screen = try .init(arena, .{ .cols = width, .rows = 26, .x_pixel = 0, .y_pixel = 0 });
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 26, .screen = &screen };
@@ -7131,15 +7142,14 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
         const start: u16 = if (wide) 41 else 0;
         try std.testing.expectEqual(wide, fixture.root.listVisible());
         if (wide) try std.testing.expectEqualStrings("┆", screen.readCell(40, 0).?.char.grapheme);
-        const gutter: u16 = if (wide) 2 else 1;
         var sent: u16 = 0;
-        while (sent < 24 and !std.mem.eql(u8, screen.readCell(start + gutter, sent).?.char.grapheme, "›")) sent += 1;
+        while (sent < 24 and !std.mem.eql(u8, screen.readCell(case.text_x, sent).?.char.grapheme, "›")) sent += 1;
         try std.testing.expect(sent < 24);
-        for (0..gutter) |col| {
-            try std.testing.expectEqualStrings(" ", screen.readCell(start + @as(u16, @intCast(col)), sent).?.char.grapheme);
-            try std.testing.expectEqualStrings(" ", screen.readCell(start + @as(u16, @intCast(col)), sent + 1).?.char.grapheme);
+        for (start..case.text_x) |col| {
+            try std.testing.expectEqualStrings(" ", screen.readCell(@intCast(col), sent).?.char.grapheme);
+            try std.testing.expectEqualStrings(" ", screen.readCell(@intCast(col), sent + 1).?.char.grapheme);
         }
-        try std.testing.expectEqualStrings("✓", screen.readCell(start + gutter, sent + 1).?.char.grapheme);
+        try std.testing.expectEqualStrings("✓", screen.readCell(case.text_x, sent + 1).?.char.grapheme);
         try std.testing.expectEqualStrings(if (wide) "g" else "‹", screen.readCell(start + 1, 24).?.char.grapheme);
         var facts: std.Io.Writer.Allocating = .init(arena);
         for (start..width) |column| try facts.writer.writeAll(screen.readCell(@intCast(column), 24).?.char.grapheme);

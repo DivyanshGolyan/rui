@@ -283,7 +283,8 @@ test "SUI-145 transcript projection leaves generated gutters and preserves autho
             };
             if (marker_column) |column| {
                 saw_marker = true;
-                try testing.expect(column >= 2);
+                // Hand-computed: with no sidenote gutter at 46 columns the column starts at 0, so the marker opens it.
+                try testing.expectEqual(@as(usize, 0), column);
                 const marker_at = document.cellOffset(row_cells[column]) orelse return error.MissingMarkerOffset;
                 const space_at = document.cellOffset(row_cells[column + 1]) orelse return error.MissingMarkerSpaceOffset;
                 try testing.expect(document.inlineDecoration(marker_at));
@@ -392,9 +393,12 @@ test "copying code across wrapped and blank band rows contains only code text" {
 
 test "selection contrasts with sent bands and padding at both widths" {
     const testing = std.testing;
+    // Hand-computed from ConversationViewport.box with sidenotes: text.x is 0 at 46 columns and 28 at 140.
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |colour| for ([_]bool{ false, true }) |wrapped| {
+        const base: u16 = if (width == 46) 0 else 28;
         var document: viewport.Sized(1024, true) = .{ .sidenotes = true };
-        try document.append(TerminalText.user_message_on ++ "› ");
+        // The marker is decorated as in real documents, so it is not selectable and paints nothing.
+        try document.append(TerminalText.user_message_on ++ TerminalText.user_marker);
         const count: usize = if (!wrapped) 5 else if (width == 46) 75 else 265;
         for (0..count) |_| try document.append("x");
         try document.append("\n" ++ TerminalText.user_message_off);
@@ -415,34 +419,37 @@ test "selection contrasts with sent bands and padding at both widths" {
             const row_cells = cells[row_index * width ..][0..width];
             const row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = row_cells, .line = document.selectionLine(layout, position) };
             row.covered(all, columns[0..width]);
-            const old = row_cells[0].style.reverse;
+            // The sent band is reversed without colour; read it at the column base, not at cell 0.
+            const old = row_cells[base].style.reverse;
             try testing.expectEqual(!colour, old);
             if (position.row == 0) {
-                try testing.expectEqual(@as(?usize, null), document.cellOffset(row_cells[0]));
-                try testing.expectEqual(@as(?usize, null), document.cellOffset(row_cells[4]));
+                try testing.expectEqual(@as(?usize, null), document.cellOffset(row_cells[base]));
+                try testing.expectEqual(@as(?usize, null), document.cellOffset(row_cells[base + 4]));
                 const cap_point = row.spot(0);
                 try testing.expectEqual(Spot.point(document.origin), cap_point);
                 try testing.expect(!all.covers(cap_point));
-                try testing.expect(!columns[0] and !columns[4]);
+                try testing.expect(!columns[base] and !columns[base + 4]);
             } else if (position.row == 1) {
-                try testing.expectEqual(@as(?usize, null), document.cellOffset(row_cells[0]));
-                const first_body_cell = document.cellOffset(row_cells[4]) orelse return error.MissingFirstBodyCell;
+                // The marker opens the column at base; its space is base + 1 and the body starts at base + 2.
+                try testing.expectEqual(@as(?usize, 0), document.cellOffset(row_cells[base]));
+                const first_body_cell = document.cellOffset(row_cells[base + 2]) orelse return error.MissingFirstBodyCell;
                 try testing.expectEqual(@as(usize, "› ".len), first_body_cell);
                 try testing.expect(document.selectable(first_body_cell));
-                const inset_point = row.spot(0);
-                try testing.expectEqual(Spot.point(document.origin), inset_point);
-                try testing.expect(!all.covers(inset_point));
-                try testing.expect(all.covers(row.spot(4)));
-                try testing.expect(!columns[0] and columns[4]);
+                // The decorated marker at base maps to the document origin and is not selectable.
+                const marker_point = row.spot(base);
+                try testing.expectEqual(Spot.point(document.origin), marker_point);
+                try testing.expect(!all.covers(marker_point));
+                try testing.expect(all.covers(row.spot(base + 2)));
+                try testing.expect(!columns[base] and columns[base + 2]);
             } else {
-                const interior_point = row.spot(0);
+                const interior_point = row.spot(base);
                 try testing.expect(interior_point.start > all.from and interior_point.start < all.to);
                 try testing.expect(all.covers(interior_point));
-                try testing.expect(columns[0] and columns[4]);
+                try testing.expect(columns[base] and columns[base + 4]);
             }
             var reverse_before: [140]bool = undefined;
             for (row_cells, 0..) |cell, column| reverse_before[column] = cell.style.reverse;
-            columns[1] = false;
+            columns[base + 1] = false;
             highlight(row_cells, columns[0..width]);
             for (row_cells, 0..) |cell, column| {
                 const expected = if (columns[column]) !reverse_before[column] else reverse_before[column];
@@ -474,11 +481,15 @@ fn testBandCopy() !void {
         _ = document.draw(window, .{}, true, true, ground, .{ .user_band = band, .no_depth = depth == 0 });
         const content_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[width..][0..width], .line = 0 };
         const cap_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[2 * @as(usize, width) ..][0..width], .line = document.selectionLine(layout, .{ .row = 2 }) };
+        // Hand-computed: the column starts at 0 at 46 columns and at 28 at 140; its sidenote
+        // gutter puts the times at 41 and 114 (ConversationViewport.box).
+        const base: u16 = if (width == 46) 0 else 28;
+        const note: u16 = if (width == 46) 41 else 114;
         var covered: [140]bool = undefined;
         content_row.covered(.{ .from = 0, .to = document.text().len }, covered[0..width]);
-        try testing.expectEqualSlices(bool, &.{ false, false, true }, covered[2..5]);
-        try testing.expectEqualSlices(bool, &@as([5]bool, @splat(false)), covered[width - 7 .. width - 2]);
-        const result = try copy(testing.allocator, &document, .of(content_row.spot(2), cap_row.spot(width)));
+        try testing.expectEqualSlices(bool, &.{ false, false, true }, covered[base..][0..3]);
+        try testing.expectEqualSlices(bool, &@as([5]bool, @splat(false)), covered[note..][0..5]);
+        const result = try copy(testing.allocator, &document, .of(content_row.spot(base + 2), cap_row.spot(width)));
         try testing.expect(result == .text);
         defer testing.allocator.free(result.text.bytes);
         try testing.expectEqualStrings("short", result.text.bytes);
