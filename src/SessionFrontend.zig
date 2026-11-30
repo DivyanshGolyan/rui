@@ -4414,8 +4414,61 @@ fn sendKeys(frontend: *Self, bytes: []const u8) !void {
     try held.keys(bytes);
 }
 
+const RowWorkers = struct {
+    var release: std.atomic.Value(bool) = .init(false);
+    fn ok(_: *anyopaque, _: *Task) !void {}
+    fn fail(_: *anyopaque, _: *Task) !void {
+        return error.TestWorkerFailed;
+    }
+    fn cancelled(_: *anyopaque, _: *Task) !void {
+        return error.Cancelled;
+    }
+    fn untilReleased(_: *anyopaque, _: *Task) !void {
+        while (!release.load(.acquire)) std.Thread.yield() catch {};
+    }
+};
+
+/// Sets the activity read a settled scan needs: `job.feed_page` is the page the scan lands on.
+fn armActivityRead(held: *HeldFrontend) void {
+    held.self.reading.phase = .activity;
+    held.self.reading.feed_read = .scan;
+    held.self.job.feed_page = FeedPolicy.request(.scan, held.self.feedState());
+}
+
+fn startReader(held: *HeldFrontend, worker: Task.Run) !void {
+    try held.self.reader.start(std.testing.io, &held.self.job, worker);
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self.reader, struct {
+        fn done(reader: *Task) bool {
+            return reader.completed();
+        }
+    }.done);
+}
+
+/// Runs the reader to completion with `worker`, then delivers the tick that settles it.
+fn finishReader(held: *HeldFrontend, ctx: *vxfw.EventContext, worker: Task.Run) !void {
+    try startReader(held, worker);
+    try held.deliver(ctx, .tick);
+}
+
 test "SUI-232 a Session frame is requested exactly when input was handled or a worker result reached the screen" {
-    const Row = enum { typed_key, paste_start, wheel_down, idle_tick, shown_notice_tick, focus_out_without_selection, drag_scroll_up };
+    const Pointer = @import("testing/app_events.zig");
+    const Row = enum {
+        typed_key,
+        paste_start,
+        wheel_down,
+        idle_tick,
+        shown_notice_tick,
+        focus_out_without_selection,
+        drag_scroll_up,
+        reader_completed,
+        reader_failed,
+        reader_cancelled,
+        reader_pending,
+        idle_worker,
+        admission_settled,
+        skill_result,
+        focus_loss_with_selection,
+    };
     // Commit 1 recorded these from the code before the frame-request owner moved. Named delta in the
     // owner commit: drag_scroll_up was false (it waited for the next tick); appDragScroll now requests its own frame.
     const today = std.EnumArray(Row, bool).init(.{
@@ -4426,6 +4479,14 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
         .shown_notice_tick = true,
         .focus_out_without_selection = false,
         .drag_scroll_up = true,
+        .reader_completed = true,
+        .reader_failed = true,
+        .reader_cancelled = false,
+        .reader_pending = false,
+        .idle_worker = false,
+        .admission_settled = true,
+        .skill_result = true,
+        .focus_loss_with_selection = true,
     });
     for (std.enums.values(Row)) |row| {
         const held = try HeldFrontend.create();
@@ -4448,6 +4509,73 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
             },
             .focus_out_without_selection => try held.deliver(&ctx, .focus_out),
             .drag_scroll_up => try appDragScroll(&held.self, &ctx, true),
+            .reader_completed => {
+                armActivityRead(held);
+                try finishReader(held, &ctx, RowWorkers.ok);
+            },
+            .reader_failed => {
+                // A preparation failure is recoverable: the tick presents the read diagnostic.
+                armActivityRead(held);
+                held.self.reading.phase = .fill;
+                try finishReader(held, &ctx, RowWorkers.fail);
+            },
+            .reader_cancelled => {
+                // An active cancelled read ends the tick with error.Cancelled; no frame is requested.
+                armActivityRead(held);
+                try startReader(held, RowWorkers.cancelled);
+                held.deliver(&ctx, .tick) catch |err| try std.testing.expectEqual(error.Cancelled, err);
+            },
+            .reader_pending => {
+                armActivityRead(held);
+                RowWorkers.release.store(false, .release);
+                try held.self.reader.start(std.testing.io, &held.self.job, RowWorkers.untilReleased);
+                try held.deliver(&ctx, .tick);
+                // Let the worker finish and settle it on a scratch context so the recorded value is the pending tick alone.
+                RowWorkers.release.store(true, .release);
+                var scratch = held.context();
+                try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self.reader, struct {
+                    fn done(reader: *Task) bool {
+                        return reader.completed();
+                    }
+                }.done);
+                try held.deliver(&scratch, .tick);
+            },
+            .idle_worker => {
+                armActivityRead(held);
+                try finishReader(held, &ctx, RowWorkers.ok);
+                ctx.redraw = false;
+                try held.deliver(&ctx, .tick);
+            },
+            .admission_settled => {
+                try held.keys("hi\r");
+                try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self.submission, struct {
+                    fn done(owner: *Submission) bool {
+                        return owner.task.completed();
+                    }
+                }.done);
+                ctx.redraw = false;
+                try held.deliver(&ctx, .tick);
+            },
+            .skill_result => {
+                try held.self.skill_task.start(std.testing.io, &held.self.skill_job, RowWorkers.fail);
+                try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &held.self.skill_task, struct {
+                    fn done(task: *Task) bool {
+                        return task.completed();
+                    }
+                }.done);
+                try held.deliver(&ctx, .tick);
+            },
+            .focus_loss_with_selection => {
+                // A press on a feed word holds a copy selection; focus loss must drop it and request a frame.
+                const text = TerminalText.user_message_on ++ TerminalText.user_marker ++ "UserAlpha" ++ TerminalText.user_message_off;
+                try seedFeed(held.screen, text);
+                const frame = try held.draw();
+                const user = screenTextPoint(frame, "UserAlpha", 0, 0) orelse return error.MissingUserCell;
+                try Pointer.mouse(&ctx, frame, .{ .col = user.col + 4, .row = user.row, .button = .left, .type = .press, .mods = .{} });
+                try std.testing.expect(held.self.app_content.capturesSelection());
+                ctx.redraw = false;
+                try held.deliver(&ctx, .focus_out);
+            },
         }
         if (ctx.redraw != today.get(row)) {
             std.debug.print("SUI-232 row {s}: redraw {}, expected {}\n", .{ @tagName(row), ctx.redraw, today.get(row) });
