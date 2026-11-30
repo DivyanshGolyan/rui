@@ -20,21 +20,12 @@ field-leak OverviewLines.Settings.props
 field-leak Root.Root.bottom
 field-leak Root.Root.input
 field-leak Root.Root.session_focus
-field-leak ScratchBudget.ScratchBudget.reclaim_context
-field-leak ScratchBudget.ScratchBudget.reclaim_fn
 field-leak SessionInput.SessionInput.editors
 field-leak SessionScreen.SessionScreen.anchor
 field-leak SessionScreen.SessionScreen.feed
 field-leak app_input.Frame.modal
 field-leak app_settings.app_settings.reference_open
-field-leak bash.Prepared.allocator
-field-leak client.HostControlObservation.facts
-field-leak client.StatusFacts.instance
 field-leak feed_window.Window.document
-field-leak find_tools.Call.words
-field-leak history_memo.Table.Entry.memo
-field-leak history_memo.Table.entries
-field-leak host_drain.Watch.until_ns
 field-leak model_adapter.Preparation.page
 field-leak model_adapter.Preparation.request
 field-leak model_adapter.Preparation.settings
@@ -45,7 +36,6 @@ field-leak output_format.OutputMetadataReader.offset
 field-leak protocol_reply.SessionListPage.rows
 field-leak result_layout.Layout.run_open
 field-leak store/Store.Store.engine
-field-leak store/Store.Store.instance
 field-leak store/Store.Store.touched
 field-leak store/domain/configuration.Applied.head
 field-leak tool_result.Result.writer
@@ -109,7 +99,6 @@ shallow-module codecs/json_document
 shallow-module codex_credential_policy
 shallow-module execution
 shallow-module feed_window
-shallow-module history_memo
 shallow-module host_reply
 shallow-module output_format
 shallow-module platform

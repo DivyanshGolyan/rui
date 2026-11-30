@@ -1410,7 +1410,14 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try sink.document.append(bytes);
         }
     };
-    for ([_]u16{ 39, 46, 140 }) |width| for ([_]bool{ false, true }) |colour| {
+    // Hand-computed from ConversationViewport.box: the tinted user line's text (text_x), the untinted answer line's column (column_x), and the time (note_x) per pane width.
+    for ([_]struct { width: u16, text_x: u16, column_x: u16, note_x: u16 }{
+        .{ .width = 39, .text_x = 2, .column_x = 0, .note_x = 0 },
+        .{ .width = 46, .text_x = 2, .column_x = 0, .note_x = 39 },
+        .{ .width = 140, .text_x = 30, .column_x = 28, .note_x = 112 },
+    }) |case| for ([_]bool{ false, true }) |colour| {
+        const width = case.width;
+        const base = case.text_x;
         const window = try testWindow();
         defer gpa.destroy(window);
         var document: Document = .{};
@@ -1434,25 +1441,25 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
         var message_row: ?u16 = null;
         var next_row: ?u16 = null;
         for (0..initial.size.height) |row| {
-            if (std.mem.eql(u8, testCell(initial, row, 2), "›")) message_row = @intCast(row);
-            if (std.mem.eql(u8, testCell(initial, row, 0), "n")) next_row = @intCast(row);
+            if (std.mem.eql(u8, testCell(initial, row, base), "›")) message_row = @intCast(row);
+            if (std.mem.eql(u8, testCell(initial, row, case.column_x), "n")) next_row = @intCast(row);
         }
         const row = message_row orelse return error.TestUnexpectedResult;
         const next = next_row orelse return error.TestUnexpectedResult;
-        const note = width - 7;
+        const note = case.note_x;
         if (width >= 40) try std.testing.expectEqualStrings(":", testCell(initial, row, note + 2));
         for ([_]bool{ false, true }) |backwards| {
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
-            const marker: [2]u16 = .{ 3, row + 1 };
-            const answer: [2]u16 = .{ 5, next + 1 };
+            const marker: [2]u16 = .{ base + 1, row + 1 };
+            const answer: [2]u16 = .{ case.column_x + 5, next + 1 };
             const start = if (backwards) answer else marker;
             const end = if (backwards) marker else answer;
             var report: [32]u8 = undefined;
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}M", .{ start[0], start[1] }));
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<32;{d};{d}M", .{ end[0], end[1] }));
             const selected = try testFrame(&view, alloc, width, 10);
-            for ([_]u16{ 2, 3 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
-            for ([_]u16{ 4, 6, 20 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
+            for ([_]u16{ base, base + 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
+            for ([_]u16{ base + 2, base + 4, base + 18 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
             if (width >= 40) for (0..5) |delta| {
                 const col = note + @as(u16, @intCast(delta));
                 try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
@@ -1609,7 +1616,10 @@ fn appendQuoteTestRow(window: *Window, position: u64, bytes: []const u8) !void {
 }
 
 test "FeedView canonical failure annotation is exact-key frame decoration rather than a second Message" {
-    for ([_]u16{ 46, 140 }) |width| {
+    // With the sidenote gutter (ConversationViewport.box): the tinted user line's text at 46 and 140 columns, and the untinted column its note line hangs from.
+    for ([_]struct { width: u16, text_x: u16, column_x: u16 }{ .{ .width = 46, .text_x = 2, .column_x = 0 }, .{ .width = 140, .text_x = 30, .column_x = 28 } }) |case| {
+        const width = case.width;
+        const x = case.text_x;
         const window = try testWindow();
         defer std.testing.allocator.destroy(window);
         var prepared: viewport.Sized(256, true) = .{};
@@ -1625,8 +1635,9 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const first = try testFrame(&view, arena.allocator(), width, 6);
-        try std.testing.expectEqualStrings("›", testCell(first, 3, 2));
-        try std.testing.expectEqualStrings("N", testCell(first, 5, 2));
+        try std.testing.expectEqualStrings("›", testCell(first, 3, x));
+        // The note line is plain, so it is untinted and starts at the column; its two leading spaces put the N at column.x + 2 (feed_window.zig NoteLine).
+        try std.testing.expectEqualStrings("N", testCell(first, 5, case.column_x + 2));
         try std.testing.expectEqual(@as(usize, 1), window.count);
         try std.testing.expectEqual(@as(u32, 0), window.tail_rows);
         try std.testing.expectEqualStrings(original, window.document.text());
@@ -1635,13 +1646,18 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
         note.key = @splat('B');
         view.present(.{ .caps = .{ .width = .unicode }, .message_note = note });
         const other = try testFrame(&view, arena.allocator(), width, 6);
-        try std.testing.expectEqualStrings("›", testCell(other, 4, 2));
+        try std.testing.expectEqualStrings("›", testCell(other, 4, x));
         try std.testing.expectEqualStrings(original, window.document.text());
     }
 }
 
 test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
-    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |colour| {
+    // Hand-computed from ConversationViewport.box: a message band is the column plus the sidenote gutter (x, width); its tinted text starts two cells inside it.
+    for ([_]struct { width: u16, text_x: u16, band_x: u16, band_w: u16 }{
+        .{ .width = 46, .text_x = 2, .band_x = 0, .band_w = 46 },
+        .{ .width = 140, .text_x = 30, .band_x = 28, .band_w = 91 },
+    }) |case| for ([_]bool{ false, true }) |colour| {
+        const width = case.width;
         const window = try testWindow();
         defer std.testing.allocator.destroy(window);
         var short: viewport.Sized(512, true) = .{};
@@ -1669,7 +1685,7 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
         var first: ?u16 = null;
         var second: ?u16 = null;
         for (0..frame.size.height) |row| {
-            if (std.mem.eql(u8, testCell(frame, row, 2), "›")) {
+            if (std.mem.eql(u8, testCell(frame, row, case.text_x), "›")) {
                 if (first == null) first = @intCast(row) else if (second == null) second = @intCast(row) else return error.TestUnexpectedResult;
             }
         }
@@ -1682,10 +1698,14 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
             try std.testing.expectEqualStrings(" ", gap.char.grapheme);
             try std.testing.expectEqual(ground, gap.style.bg);
             try std.testing.expect(!gap.style.reverse);
+            const in_band = column >= case.band_x and column < case.band_x + case.band_w;
             for ([_]u16{ gap_row - 1, gap_row + 1 }) |row| {
                 const padding = frame.readCell(@intCast(column), row);
                 try std.testing.expectEqualStrings(" ", padding.char.grapheme);
-                if (colour) try std.testing.expectEqual(user_band, padding.style.bg) else try std.testing.expect(padding.style.reverse);
+                if (!in_band) {
+                    try std.testing.expectEqual(ground, padding.style.bg);
+                    try std.testing.expect(!padding.style.reverse);
+                } else if (colour) try std.testing.expectEqual(user_band, padding.style.bg) else try std.testing.expect(padding.style.reverse);
             }
         }
     };
@@ -1716,7 +1736,8 @@ fn activityGap() !void {
         if (gap != 0) {
             try std.testing.expectEqual(@as(usize, 1), frame.children.len);
             const row: usize = @intCast(frame.children[0].origin.row - 1);
-            const cap = frame.readCell(0, row - 1);
+            // The band starts at the centred column: x = (140 - 84) / 2 = 28 at 140 columns, 0 at 46.
+            const cap = frame.readCell(if (width == 140) 28 else 0, row - 1);
             if (colour) try std.testing.expectEqual(user_band, cap.style.bg) else try std.testing.expect(cap.style.reverse);
             for (0..width) |column| {
                 const cell = frame.readCell(column, row);

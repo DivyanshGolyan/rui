@@ -10,7 +10,7 @@ const testing = store.testing;
 fn settleSearch(storage: *Store, arena: std.mem.Allocator, input: *const store.CoreActionInput, faults: store.Faults) !void {
     const found = try loader.read(storage, arena, input);
     try std.testing.expect(!found.reloads());
-    try loader.settle(storage, input, &found, arena, faults);
+    try loader.settle(storage, input, &found, null, arena, faults);
 }
 
 fn call(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, arguments: []const u8, id: []const u8, arena: std.mem.Allocator) !store.CoreActionInput {

@@ -1,10 +1,14 @@
 const std = @import("std");
 const ScratchBudget = @This();
 
+const ReclaimHook = struct {
+    context: *anyopaque,
+    reclaim_fn: *const fn (*anyopaque, u64, u64) bool,
+};
+
 used: *std.atomic.Value(u64),
 limit: u64,
-reclaim_context: ?*anyopaque = null,
-reclaim_fn: ?*const fn (*anyopaque, u64, u64) bool = null,
+reclaimer: ?ReclaimHook = null,
 credit: ?*Credit = null,
 
 pub const Credit = struct {
@@ -42,6 +46,12 @@ pub fn narrowed(self: ScratchBudget, limit: u64) ScratchBudget {
     return result;
 }
 
+pub fn withReclaimer(self: ScratchBudget, context: *anyopaque, reclaim_fn: *const fn (*anyopaque, u64, u64) bool) ScratchBudget {
+    var result = self;
+    result.reclaimer = .{ .context = context, .reclaim_fn = reclaim_fn };
+    return result;
+}
+
 pub fn allocate(self: ScratchBudget, amount: u64) bool {
     if (self.credit != null) return self.consumeCredit(amount, true);
     return self.charge(amount) or self.reclaim(amount);
@@ -58,9 +68,8 @@ fn consumeCredit(self: ScratchBudget, amount: u64, allow_reclaim: bool) bool {
 }
 
 fn reclaim(self: ScratchBudget, amount: u64) bool {
-    const reclaim_fn = self.reclaim_fn orelse return false;
-    const context = self.reclaim_context orelse return false;
-    return reclaim_fn(context, amount, self.limit);
+    const reclaimer = self.reclaimer orelse return false;
+    return reclaimer.reclaim_fn(reclaimer.context, amount, self.limit);
 }
 
 pub fn charge(self: ScratchBudget, amount: u64) bool {
@@ -175,12 +184,7 @@ test "only allocation may reclaim and partial allocation preserves charged progr
         }
     };
     var owner: Reclaimer = .{};
-    const budget: ScratchBudget = .{
-        .used = &owner.used,
-        .limit = 10,
-        .reclaim_context = &owner,
-        .reclaim_fn = Reclaimer.reclaim,
-    };
+    const budget: ScratchBudget = (ScratchBudget{ .used = &owner.used, .limit = 10 }).withReclaimer(&owner, Reclaimer.reclaim);
     try std.testing.expect(!budget.charge(2));
     try std.testing.expectEqual(@as(u64, 9), owner.used.load(.acquire));
     try std.testing.expectEqual(@as(usize, 0), owner.calls);
@@ -244,7 +248,7 @@ test "capture credit calls base reclaim without recursion" {
         }
     };
     var owner: Owner = .{};
-    const base = ScratchBudget{ .used = &owner.used, .limit = 5, .reclaim_context = &owner, .reclaim_fn = Owner.reclaim };
+    const base = (ScratchBudget{ .used = &owner.used, .limit = 5 }).withReclaimer(&owner, Owner.reclaim);
     var credit = Credit.init(base);
     try std.testing.expect(credit.reserve(2));
     try std.testing.expectEqual(@as(usize, 1), owner.calls);
@@ -316,7 +320,7 @@ test "narrowed credit reclaims excess shared usage without charging credit twice
         }
     };
     var owner: Owner = .{};
-    const base = ScratchBudget{ .used = &owner.used, .limit = 10, .reclaim_context = &owner, .reclaim_fn = Owner.reclaim };
+    const base = (ScratchBudget{ .used = &owner.used, .limit = 10 }).withReclaimer(&owner, Owner.reclaim);
     var credit = Credit.init(base);
     try std.testing.expect(credit.reserve(4));
     try std.testing.expect(base.charge(4));
@@ -343,7 +347,7 @@ test "narrowed partial allocation reclaims before consuming credit" {
         }
     };
     var owner: Owner = .{};
-    const base = ScratchBudget{ .used = &owner.used, .limit = 10, .reclaim_context = &owner, .reclaim_fn = Owner.reclaim };
+    const base = (ScratchBudget{ .used = &owner.used, .limit = 10 }).withReclaimer(&owner, Owner.reclaim);
     var credit = Credit.init(base);
     try std.testing.expect(credit.reserve(4));
     try std.testing.expect(base.charge(4));

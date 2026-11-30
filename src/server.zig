@@ -1093,7 +1093,7 @@ pub noinline fn serve(
     mcp_relist.* = server_mcp_relist.Relist.init(allocator, mcp_servers, std.mem.readInt(u64, instance[0..8], .little));
     defer mcp_relist.deinit();
     const storage = &serving.storage;
-    openStore(io, storage, lease, endpoint, served, &limits, mcp_servers.len != 0, mysql_url, if (diagnostics) |*writer| writer else null) catch |err| {
+    openStore(io, storage, lease, endpoint, served, &limits, mcp_servers.len != 0, mysql_url, instance, if (diagnostics) |*writer| writer else null) catch |err| {
         if (err == error.StoreIdentityMismatch) startup_failure = "store_identity_mismatch";
         return err;
     };
@@ -1155,10 +1155,11 @@ noinline fn openStore(
     limits: *const Limits,
     has_mcp: bool,
     mysql_url: ?*MysqlUrl,
+    instance: protocol.InstanceId,
     diagnostics: ?*HostDiagnostics,
 ) !void {
     errdefer if (mysql_url != null) endpoint.retire() catch {};
-    try openStoreForHost(io, storage, lease, served, limits, has_mcp, mysql_url, diagnostics);
+    try openStoreForHost(io, storage, lease, served, limits, has_mcp, mysql_url, instance, diagnostics);
     if (mysql_url != null) return;
     errdefer storage.close() catch {};
     endpoint.* = try claimEndpoint(io, std.fs.path.dirname(lease.paths.socket.slice()).?);
@@ -1267,7 +1268,6 @@ fn serveOpened(
         }
         try provider.checkLibraries();
     }
-    storage.instance = instance;
     const started_at = std.Io.Clock.real.now(io).toSeconds();
     if (started_at <= 0) return error.ClockReadFailed;
     var model_lists: ModelLists = .init(io, allocator, served, settings.connections.entries);
@@ -1391,6 +1391,7 @@ noinline fn openStoreForHost(
     limits: *const Limits,
     has_mcp: bool,
     mysql_url: ?*MysqlUrl,
+    instance: protocol.InstanceId,
     diagnostics: ?*HostDiagnostics,
 ) !void {
     var found_schema_version: u32 = store_module.schema_version;
@@ -1398,6 +1399,7 @@ noinline fn openStoreForHost(
     var migration: StartupMigration = .{ .diagnostics = diagnostics };
     const store_options: store_module.OpenOptions = .{
         .served = served.served(),
+        .instance = instance,
         .cache_spill = limits.sqlite_cache_spill,
         .cache_kib = limits.sqlite_cache_kib,
         .found_schema_version = &found_schema_version,
