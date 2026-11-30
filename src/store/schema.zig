@@ -3822,3 +3822,11 @@ test "SH-182 a plain SQLite Store takes the rows its strict form refuses, and th
         }
     }
 }
+
+test "TMPLIST" {
+    @setEvalBranchQuota(10_000_000);
+    inline for (comptime objects(.mysql)) |o| {
+        if (o.kind == .table and (std.mem.indexOf(u8, o.sql, "CHECK(") != null or std.mem.indexOf(u8, o.sql, "FOREIGN KEY") != null)) std.debug.print("T {s}\n", .{o.name});
+        if (o.kind == .foreign_key) std.debug.print("F {s}\n", .{o.name});
+    }
+}
