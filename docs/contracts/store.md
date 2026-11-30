@@ -52,7 +52,7 @@ On MySQL the plain form keeps the index MySQL made for each foreign key, so a mi
 
 A database team may delete any row of the v1 Store directly, since the plain form has no FOREIGN KEY and Rui ships no deletion command.
 A gone reference target has a typed outcome and is never `CorruptStore`; `src/store/gone.zig` owns the outcome per reference, and references without one (`gone.undecided`) still read as corruption.
-Wiring those outcomes through the Host's reads and writes follows in #2371.
+A gone Session already reads as not found where the Host follows it: a gone lane root offers no app tools, a gone ancestor ends the MCP root walk at the last reference followed, and an Attempt whose Session is gone is stale; wiring the remaining outcomes follows in #2371.
 
 Migration choices a reader of the step text cannot recover:
 
