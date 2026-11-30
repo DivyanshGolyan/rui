@@ -687,7 +687,7 @@ jobs:
   measure_original_linux_producer:
     name: Measure the original Linux producer on this candidate
     needs: plan
-    if: ${{ !cancelled() && startsWith(github.ref, 'refs/heads/codex/ci-trial-linux-release-graph') && needs.plan.result == 'success' && needs.plan.outputs.linux_compile_targets != '[]' }}
+    if: ${{ !cancelled() && inputs.release-version != '' && needs.plan.result == 'success' && needs.plan.outputs.linux_compile_targets != '[]' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -699,6 +699,7 @@ jobs:
         with:
           targets: ${{ needs.plan.outputs.linux_compile_targets }}
           check-part: compiled
+          publish-caches: 'false'
       - name: Run the original compile and release race without uploading its fixtures
         timeout-minutes: 32
         env:

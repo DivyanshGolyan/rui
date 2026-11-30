@@ -1790,7 +1790,7 @@ fi
                     self.assertEqual(pr_job.count("publish-caches: 'false'"), 1)
                     self.assertEqual(pr_job.count('uses: ./.github/actions/setup'), 1)
                     workflow = workflow.replace(pr_job, pr_job.replace("publish-caches: 'false'", ''), 1)
-                    for name in ('memory', 'linux_fallback', 'linux_early_units'):
+                    for name in ('memory', 'linux_fallback', 'linux_early_units', 'measure_original_linux_producer'):
                         reader = re.search(r'(?ms)^  ' + name + r':\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                         self.assertEqual(reader.count("publish-caches: 'false'"), 1, name)
                         self.assertEqual(reader.count('uses: ./.github/actions/setup'), 1, name)
