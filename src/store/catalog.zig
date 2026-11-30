@@ -13,8 +13,15 @@ const r = @import("rules/rule.zig");
 
 pub const Dialect = enum { sqlite, mysql };
 
-pub const retry_allowance_open_sql = std.fmt.comptimePrint("attempt_ordinal<{d}", .{retry_policy.maximum_attempts});
-pub const retry_exhausted_sql = std.fmt.comptimePrint("resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_ordinal={d}", .{retry_policy.maximum_attempts});
+/// An operation may still retry: it has attempts left under the retry policy.
+pub fn retryAllowanceOpen(comptime t: []const u8) r.Expr {
+    return r.of("{t}.attempt_ordinal<{max}", .{ .t = t, .max = retry_policy.maximum_attempts });
+}
+
+/// An operation used every attempt and is not settled: no resolution, no retry due, at the last attempt.
+pub fn retryExhausted(comptime t: []const u8) r.Expr {
+    return r.of("{t}.resolution_code IS NULL AND {t}.retry_due_at_ms=0 AND {t}.attempt_ordinal={max}", .{ .t = t, .max = retry_policy.maximum_attempts });
+}
 
 pub inline fn oneOf(comptime column: []const u8, comptime set: anytype) []const u8 {
     return comptime blk: {
@@ -1016,8 +1023,8 @@ pub const indexes = [_]Index{
     .{ .name = "model_tool_call_session_order", .table = "model_tool_call", .columns = &.{ "session_ref", "operation_id", "call_ordinal" } },
     .{ .name = "model_tool_call_session_results", .table = "model_tool_call", .columns = &.{ "session_ref", "operation_id", "acceptance_position" }, .where = "acceptance_position IS NOT NULL" },
     .{ .name = "model_tool_call_acceptance", .table = "model_tool_call", .columns = &.{ "session_ref", "acceptance_position" }, .where = "acceptance_position IS NOT NULL" },
-    .{ .name = "model_operation_retry_due", .table = "model_operation", .columns = &.{ "retry_due_at_ms", "operation_id" }, .where = "resolution_code IS NULL AND " ++ retry_allowance_open_sql },
-    .{ .name = "model_operation_retry_exhausted", .table = "model_operation", .columns = &.{"operation_id"}, .where = retry_exhausted_sql },
+    .{ .name = "model_operation_retry_due", .table = "model_operation", .columns = &.{ "retry_due_at_ms", "operation_id" }, .where = "resolution_code IS NULL AND " ++ r.render(retryAllowanceOpen("")) },
+    .{ .name = "model_operation_retry_exhausted", .table = "model_operation", .columns = &.{"operation_id"}, .where = r.render(retryExhausted("")) },
     .{ .name = "model_operation_session_history", .table = "model_operation", .columns = &.{ "session_ref", "operation_id" } },
     .{ .name = "action_operation_background", .table = "action_operation", .columns = &.{ "session_ref", "background_position" } },
     .{ .name = "action_operation_background_results", .table = "action_operation", .columns = &.{ "session_ref", "parent_operation_id", "background_position" }, .where = "background_position IS NOT NULL" },
@@ -1040,3 +1047,23 @@ pub const indexes = [_]Index{
     .{ .name = "turn_outcome_unpositioned", .table = "turn", .columns = &.{"session_ref"}, .where = "outcome_position IS NULL" },
     .{ .name = "turn_outcome_position", .table = "turn", .columns = &.{ "session_ref", "outcome_position" } },
 };
+
+test "retry rules render the SQL the store runs, bare or under an alias" {
+    const max = retry_policy.maximum_attempts;
+    try std.testing.expectEqualStrings(
+        std.fmt.comptimePrint("attempt_ordinal<{d}", .{max}),
+        comptime r.render(retryAllowanceOpen("")),
+    );
+    try std.testing.expectEqualStrings(
+        std.fmt.comptimePrint("o.attempt_ordinal<{d}", .{max}),
+        comptime r.render(retryAllowanceOpen("o")),
+    );
+    try std.testing.expectEqualStrings(
+        std.fmt.comptimePrint("resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_ordinal={d}", .{max}),
+        comptime r.render(retryExhausted("")),
+    );
+    try std.testing.expectEqualStrings(
+        std.fmt.comptimePrint("o.resolution_code IS NULL AND o.retry_due_at_ms=0 AND o.attempt_ordinal={d}", .{max}),
+        comptime r.render(retryExhausted("o")),
+    );
+}

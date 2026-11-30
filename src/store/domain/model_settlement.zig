@@ -22,6 +22,7 @@ const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const rsql = @import("../rsql.zig");
 const store_schema = @import("../schema.zig");
+const rules = @import("../rules/rule.zig");
 const action_domain = @import("action.zig");
 const command_domain = @import("command.zig");
 const operation_effort = @import("operation_effort.zig");
@@ -45,8 +46,6 @@ const SessionFacts = configuration_domain.SessionFacts;
 const SupersedingControl = action_domain.SupersedingControl;
 const TurnOutcome = turn_domain.TurnOutcome;
 const import_window_bytes = content_domain.import_window_bytes;
-const retry_allowance_open_sql = store_schema.retry_allowance_open_sql;
-const retry_exhausted_sql = store_schema.retry_exhausted_sql;
 const context_changed = model_admission_domain.context_changed;
 
 pub const ModelTimings = @import("../../model_timing.zig").Values;
@@ -250,7 +249,7 @@ pub fn operationSupersededByControl(a: anytype, binding: AttemptBinding) !?Super
 
 const claim_auth_refresh = rsql.Write(.{
     .sql = "UPDATE model_operation SET auth_refresh_claimed=1 WHERE operation_id=?1 AND session_ref=@session(?3) " ++
-        "AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_ordinal=?2 AND auth_refresh_claimed=0 AND " ++ retry_allowance_open_sql,
+        "AND resolution_code IS NULL AND retry_due_at_ms=0 AND attempt_ordinal=?2 AND auth_refresh_claimed=0 AND " ++ rules.render(store_schema.retryAllowanceOpen("")),
     .Args = struct { operation_id: u64, attempt_ordinal: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.AuthRefreshUnclaimed } },
 });
@@ -558,7 +557,7 @@ const exhausted_attempts = rsql.Read(.{
         "EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL " ++
         "AND t.operation_id=o.operation_id) AS turn_open " ++
         "FROM model_operation o @index(model_operation_retry_exhausted) JOIN session s ON s.session_ref=o.session_ref " ++
-        "WHERE o." ++ retry_exhausted_sql ++ " ORDER BY o.operation_id",
+        "WHERE o." ++ rules.render(store_schema.retryExhausted("")) ++ " ORDER BY o.operation_id",
     .Args = struct {},
     .Row = struct { turn_id: rsql.Positive, operation_id: rsql.Positive, session: rsql.SessionHead, turn_open: bool },
     .cardinality = .each,
@@ -567,7 +566,7 @@ const exhausted_attempts = rsql.Read(.{
 const resolve_exhausted = model_attempt.Write(.{
     .end = .resolution,
     .set = "retry_due_at_ms=NULL,resolution_code='retry_exhausted'",
-    .where = "operation_id=?1 AND session_ref=@session(?2) AND " ++ retry_exhausted_sql,
+    .where = "operation_id=?1 AND session_ref=@session(?2) AND " ++ rules.render(store_schema.retryExhausted("")),
     .Args = struct { operation_id: u64, session: rsql.SessionHead },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.SelectionChanged } },
 });
