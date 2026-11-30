@@ -31,6 +31,7 @@ HERE = Path(__file__).resolve().parent
 
 OWNERSHIP = HERE / "mysql_ownership" / "MysqlOwnership.tla"
 BACKGROUND = HERE / "background_delivery" / "BackgroundDelivery.tla"
+HOST_LINK = HERE / "host_link" / "HostLink.tla"
 DELIVERY = ("DeliveredAtMostOnce", "ResolvedOnce", "CreditsHeld")
 SAFETY = ("TypeOK", "SavedOnce", "SavedMeansSaved", "OnlyLatestOwnerWrites")
 
@@ -43,6 +44,8 @@ CHECKS = (
      DELIVERY + ("StopWins",), ()),
     ("background delivery, owed stop checked", BACKGROUND, "OwedStopChecked.cfg",
      DELIVERY + ("StopWins",), ()),
+    ("host link, every change read", HOST_LINK, "HostLink.cfg",
+     ("TypeOK", "NoStrandedRead", "NoForgottenChange"), ()),
 )
 
 MUTATIONS = (
@@ -51,6 +54,9 @@ MUTATIONS = (
     (OWNERSHIP, "BreakSettleEpoch", "ExactLock.cfg", "SavedMeansSaved"),
     (BACKGROUND, "BreakStoppedCheck", "OwedStopChecked.cfg", "StopWins"),
     (BACKGROUND, "BreakResolvedGuard", "OwedStopChecked.cfg", "ResolvedOnce"),
+    (HOST_LINK, "BreakForgetDuringRead", "HostLink.cfg", "NoForgottenChange"),
+    (HOST_LINK, "BreakSupersedeOnChanged", "HostLink.cfg", "a temporal property"),
+    (HOST_LINK, "BreakStoreReprobe", "HostLink.cfg", "a temporal property"),
 )
 
 
