@@ -152,6 +152,8 @@ OnHostRead(x) ==
         b == [a EXCEPT !.pr = "none"]
     IN CASE b.link = "probing" ->
               [b EXCEPT !.link = IF b.prSeen = "held" THEN "held" ELSE "backoff"]
+         [] b.link = "polling" /\ (b.prSeen = "held" \/ b.prInst = 0) ->
+              [b EXCEPT !.link = IF b.prSeen = "held" THEN "held" ELSE "backoff"]
          [] b.link = "storeFailed" ->
               IF moved THEN StartDial(b)
               ELSE [b EXCEPT !.storeProbe = IF BreakStoreReprobe THEN "none" ELSE "timer"]
