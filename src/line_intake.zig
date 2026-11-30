@@ -366,26 +366,62 @@ test "the pool refuses a line past its capacity and leaves the open lines alone"
     _ = std.c.close(pairs[test_capacity][0]);
 }
 
-test "a background line leaves the last quarter of the pool to interactive clients" {
+test "admission over every capacity and occupancy: interactive takes any free slot, background leaves a quarter" {
+    // Most background lines each capacity admits, stated by hand rather than by the rule.
+    const most_background = [_][2]usize{ .{ 1, 1 }, .{ 2, 2 }, .{ 3, 3 }, .{ 4, 3 }, .{ 5, 4 }, .{ 6, 5 }, .{ 7, 6 }, .{ 8, 6 }, .{ 9, 7 }, .{ 12, 9 }, .{ 13, 10 }, .{ 32, 24 }, .{ 4096, 3072 } };
+    for (most_background) |row| {
+        var pool: Pool = .{ .capacity = row[0] };
+        for (0..row[0] + 1) |count| {
+            pool.count = count;
+            try std.testing.expectEqual(count < row[0], pool.admits(.interactive));
+            try std.testing.expectEqual(count < row[1], pool.admits(.background));
+        }
+    }
+    // Across every capacity, background never admits where interactive would not, and a pool
+    // filled by background lines alone leaves capacity / 4 slots free.
+    for (1..257) |capacity| {
+        var pool: Pool = .{ .capacity = capacity };
+        var filled: usize = 0;
+        for (0..capacity + 1) |count| {
+            pool.count = count;
+            if (pool.admits(.background)) {
+                try std.testing.expect(pool.admits(.interactive));
+                filled = count + 1;
+            }
+        }
+        try std.testing.expectEqual(capacity / 4, capacity - filled);
+    }
+}
+
+test "a released slot is admitted again under the same reserve, in any arrival order" {
     const allocator = std.testing.allocator;
     var pool: Pool = .{};
-    pool.attach(-1, 8);
+    pool.attach(-1, 5);
     defer pool.deinit();
-    var pairs: [9][2]std.posix.fd_t = undefined;
+    var pairs: [8][2]std.posix.fd_t = undefined;
     for (&pairs) |*pair| pair.* = try socketPair();
     defer for (pairs) |pair| {
         _ = std.c.close(pair[1]);
     };
-    for (pairs[0..6], 0..) |pair, index| {
-        _ = try pool.open(allocator, @splat(0xab), pair[0], "", .background, @intCast(index));
-    }
-    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[6][0], "", .background, 0));
-    try std.testing.expectEqual(@as(usize, 6), pool.count);
-    _ = try pool.open(allocator, @splat(0xcd), pairs[6][0], "", .interactive, 0);
-    _ = try pool.open(allocator, @splat(0xef), pairs[7][0], "", .interactive, 0);
-    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[8][0], "", .interactive, 0));
-    try std.testing.expectEqual(@as(usize, 8), pool.count);
-    _ = std.c.close(pairs[8][0]);
+    // Interactive first, then background: background stops one short of full.
+    _ = try pool.open(allocator, @splat(1), pairs[0][0], "", .interactive, 0);
+    _ = try pool.open(allocator, @splat(2), pairs[1][0], "", .background, 0);
+    _ = try pool.open(allocator, @splat(3), pairs[2][0], "", .background, 0);
+    _ = try pool.open(allocator, @splat(4), pairs[3][0], "", .background, 0);
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0));
+    _ = try pool.open(allocator, @splat(5), pairs[4][0], "", .interactive, 0);
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .interactive, 0));
+    // One release leaves only the reserved slot: background stays out, interactive gets it.
+    pool.close(&pool.slots[1]);
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0));
+    _ = try pool.open(allocator, @splat(6), pairs[5][0], "", .interactive, 0);
+    // Two releases free a slot beyond the reserve, so background is admitted again.
+    pool.close(&pool.slots[2]);
+    pool.close(&pool.slots[3]);
+    _ = try pool.open(allocator, @splat(7), pairs[6][0], "", .background, 0);
+    try std.testing.expectEqual(@as(usize, 4), pool.count);
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[7][0], "", .background, 0));
+    _ = std.c.close(pairs[7][0]);
 }
 
 test "a ring that no longer covers a line owes it resync" {
