@@ -21,6 +21,7 @@ const max_effects = max_targets + 6;
 
 const silence_grace_ms = 10_000;
 const capacity_retry_ms = 30_000;
+const store_retry_ms = 30_000;
 const redial_min_ms = 250;
 const redial_max_ms = 4_000;
 const list_poll_ms = 1_000;
@@ -140,7 +141,8 @@ const Link = union(enum) {
     backoff: struct { until_ms: u64, failures: u8 },
     polling: struct { retry_line_ms: ?u64 },
     held,
-    store_failed,
+    // Null while a probe is out; otherwise when the next one goes.
+    store_failed: struct { probe_at_ms: ?u64 = null },
 };
 
 pub const State = struct {
@@ -176,7 +178,8 @@ pub fn deadline(state: *const State) ?u64 {
         .open => |open| open.last_frame_ms + line.ping_interval_ms + silence_grace_ms,
         .backoff => |retry| retry.until_ms,
         .polling => |polling| earliest(polling.retry_line_ms, polledDue(state)),
-        .idle, .dialing, .probing, .held, .store_failed => null,
+        .store_failed => |failed| failed.probe_at_ms,
+        .idle, .dialing, .probing, .held => null,
     };
 }
 
@@ -299,7 +302,7 @@ fn onFrame(state: *State, frame: line_wire.ServerFrame, now_ms: u64, out: *Effec
             .store_failed => {
                 dropLine(state, out, true);
                 readHost(state, out);
-                state.link = .store_failed;
+                state.link = .{ .store_failed = .{} };
             },
             .host_stopping => {
                 dropLine(state, out, true);
@@ -359,6 +362,12 @@ fn onHolds(state: *State, out: *Effects) void {
 
 fn onTick(state: *State, now_ms: u64, out: *Effects) void {
     switch (state.link) {
+        .store_failed => |failed| {
+            if (failed.probe_at_ms != null and now_ms >= failed.probe_at_ms.?) {
+                readHost(state, out);
+                state.link = .{ .store_failed = .{} };
+            }
+        },
         .open => |open| {
             if (now_ms >= open.last_frame_ms + line.ping_interval_ms + silence_grace_ms) {
                 dropLine(state, out, true);
@@ -415,7 +424,11 @@ fn onHostRead(state: *State, read: HostRead, now_ms: u64, out: *Effects) void {
             }
         },
         .store_failed => {
-            if (moved) startDial(state, out, 0);
+            if (moved) {
+                startDial(state, out, 0);
+            } else {
+                state.link = .{ .store_failed = .{ .probe_at_ms = now_ms + store_retry_ms } };
+            }
         },
         else => {},
     }
@@ -692,6 +705,17 @@ fn expectInvariants(state: *const State, effects: Effects) !void {
         try std.testing.expectEqual(Phase.reading, watched.phase);
     }
     try std.testing.expect(rereads <= 1);
+    // No dead ends: every state either waits on an answer it asked for or has a time to act.
+    const waits_on_answer = switch (state.link) {
+        .dialing, .probing => true,
+        .store_failed => |failed| failed.probe_at_ms == null,
+        .idle, .held, .open, .backoff, .polling => false,
+    };
+    const settled = switch (state.link) {
+        .idle, .held => true,
+        else => false,
+    };
+    try std.testing.expect(settled or waits_on_answer or deadline(state) != null);
 }
 
 test "every event over every link and target phase keeps the invariants" {
@@ -704,7 +728,8 @@ test "every event over every link and target phase keeps the invariants" {
         .{ .polling = .{ .retry_line_ms = null } },
         .{ .polling = .{ .retry_line_ms = 3 } },
         .held,
-        .store_failed,
+        .{ .store_failed = .{} },
+        .{ .store_failed = .{ .probe_at_ms = 5 } },
     };
     for (links) |link| for (std.enums.values(Phase)) |phase| for ([_]u64{ 0, 40_000 }) |now_ms| {
         var base: State = .{ .link = link };
@@ -978,4 +1003,28 @@ test "while polling, a failed read probes the Host, so a crash starts it once an
             },
         }
     };
+}
+
+test "after a Store failure the Host is probed again until it is replaced, and a crash in between starts it once" {
+    const stopped: host_restart.Seen = .{ .stopped = .unasked };
+    var state: State = .{ .instance = instance_a };
+    const dial = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
+    _ = step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .open } }, 0);
+    const failed = step(&state, .{ .frame = .{ .ticket = state.tickets.issue(.line), .frame = .{ .failed = .store_failed } } }, 1);
+    var host = readHostTicket(failed) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(View.store_failed, view(&state));
+
+    _ = step(&state, .{ .host_read = .{ .ticket = host, .seen = .up, .instance = instance_a, .start_available = true } }, 2);
+    try std.testing.expectEqual(View.store_failed, view(&state));
+    var now = deadline(&state) orelse return error.TestUnexpectedResult;
+    host = readHostTicket(step(&state, .tick, now)) orelse return error.TestUnexpectedResult;
+
+    const crashed = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = instance_a, .start_available = true } }, now);
+    try std.testing.expectEqual(@as(usize, 1), countOf(crashed, .start_host));
+    now = deadline(&state) orelse return error.TestUnexpectedResult;
+    host = readHostTicket(step(&state, .tick, now)) orelse return error.TestUnexpectedResult;
+
+    const replaced = step(&state, .{ .host_read = .{ .ticket = host, .seen = .up, .instance = instance_b, .start_available = true } }, now);
+    try std.testing.expectEqual(@as(usize, 1), countOf(replaced, .dial));
+    try std.testing.expectEqual(@as(usize, 0), countOf(replaced, .start_host));
 }
