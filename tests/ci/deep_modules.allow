@@ -84,9 +84,6 @@ field-leak SessionScreen.SessionScreen.vx
 field-leak SessionSubmission.SessionSubmission.retain_message
 field-leak SessionSubmission.SessionSubmission.retry
 field-leak SessionSubmission.SessionSubmission.task
-field-leak SignIn.SignIn.selectors
-field-leak SignIn.SignIn.target
-field-leak SignIn.SignIn.unicode
 field-leak TerminalApp.TerminalApp.app
 field-leak TerminalApp.TerminalApp.attention
 field-leak app_input.Frame.modal
@@ -145,7 +142,6 @@ field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
 field-leak word_search.Matcher.hits
 hand-set-flag Overview.Overview.lent_failed
-hand-set-flag SignIn.SignIn.shown_pending
 hand-set-flag UpgradeJob.UpgradeJob.finished
 hand-set-flag activity_facts.Page.not_modified
 hand-set-flag bash.OwnedFile.published
@@ -173,7 +169,6 @@ scattered-transition Overview.Overview.host_observation
 scattered-transition SessionScreen.SessionScreen.view
 scattered-transition SessionSubmission.SessionSubmission.publication
 scattered-transition SessionSubmission.SessionSubmission.state
-scattered-transition SignIn.SignIn.paste
 scattered-transition activity_facts.Item.value
 scattered-transition app_input.State.area
 scattered-transition app_input.State.layer
