@@ -14,6 +14,7 @@ import bash_fixture as bash
 import bash_fixture as recovery
 import canonical_fixture as canonical
 import host_process
+import os_semantics
 import model_fixture as fixture
 from request_routing_cases import capture_routing
 from attached_creation_cases import attached_creation
@@ -29,7 +30,7 @@ def answer(name):
 
 
 @contextlib.contextmanager
-def running(state, name, responses):
+def running(state, name, responses, *host_extra):
     home = state / name
     home.mkdir(mode=0o700)
     store = home / "store"
@@ -39,7 +40,7 @@ def running(state, name, responses):
     host = None
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
-                                  "--test-phase-trace", observations="request_wait")
+                                  "--test-phase-trace", *host_extra, observations="request_wait")
         yield home, store, endpoint, host, HostDiagnostics(host)
     finally:
         dispose_all(
@@ -201,12 +202,35 @@ def interrupted(state, signum):
         release.set()
 
 
+@contextlib.contextmanager
+def held_line(host):
+    """Holds one interactive live line, so a one-line pool refuses `rui wait` its line."""
+    path = host.rui_ready_fields["socket"]
+    held = os_semantics.unix_stream()
+    try:
+        held.connect(path)
+        held.sendall(("GET /v1/line HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: rui-line/1\r\n"
+                      f"X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = held.recv(4096)
+            assert chunk, head
+            head += chunk
+        assert head.startswith(b"HTTP/1.1 101 "), head
+        yield
+    finally:
+        held.close()
+
+
 def tier_two(state):
+    # With the only line held, the wait falls back to host_link's polling, whose re-reads
+    # carry the since token; a sibling commit then answers not_modified.
     model_release = threading.Event()
     reply_release = threading.Event()
     first_reply = threading.Event()
     try:
-        with running(state, "tier-two", [(answer("tier two answer"), model_release)]) as (home, store, endpoint, host, diagnostics):
+        with running(state, "tier-two", [(answer("tier two answer"), model_release)],
+                     "--set", "interface.lineCapacity=1") as (home, store, endpoint, host, diagnostics), held_line(host):
             pending(home, store, endpoint, "tier-two")
             observed = []
 
@@ -238,6 +262,33 @@ def tier_two(state):
     finally:
         model_release.set()
         reply_release.set()
+
+
+def line_wake(state):
+    # Once the wait follows its Session on the line, an unchanged command costs no reads. A
+    # three-second wait still polling directly would read at 0, 250, 750 and 1750 ms; one on the
+    # line reads only while it names the Session and settles the line, well inside the first
+    # second. A second wait then ends on the line's change.
+    release = threading.Event()
+    try:
+        with running(state, "line-wake", [(answer("line wake answer"), release)]) as (home, store, endpoint, host, diagnostics):
+            pending(home, store, endpoint, "line-wake")
+            reads = []
+            proxy = canonical.ReplyProxy(host, "/v1/observe-command", lambda response: reads.append(time.monotonic()) or response)
+            try:
+                with waiter(store, "line-wake", seconds=3) as process:
+                    result(process, 5, "processing")
+                late = [round(at - reads[0], 3) for at in reads if at - reads[0] >= 1]
+                assert not late, f"reads of an unchanged command at {late} s: the wait polled instead of following the line"
+                count = len(reads)
+                with waiter(store, "line-wake") as process:
+                    fixture.wait_for(lambda: len(reads) >= count + 2, "second wait follows the line")
+                    release.set()
+                    result(process, 0, "completed")
+            finally:
+                proxy.close()
+    finally:
+        release.set()
 
 
 def restarted_bash(state):
@@ -312,9 +363,9 @@ def main():
                          lambda root: attached_creation(RUI, root / "attached-store", root, os.environ),
                          completion, permission, timeout_and_absent, stopped_host,
                          lambda root: interrupted(root, signal.SIGINT),
-                         lambda root: interrupted(root, signal.SIGTERM), tier_two, restarted_bash):
+                         lambda root: interrupted(root, signal.SIGTERM), line_wake, tier_two, restarted_bash):
             scenario(state)
-    print("request wait: completion, permission, timeout, absent, stopped Host, signals, tier 2 and Bash recovery passed")
+    print("request wait: completion, permission, timeout, absent, stopped Host, signals, line wake, tier 2 and Bash recovery passed")
 
 
 if __name__ == "__main__":

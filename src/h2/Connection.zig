@@ -17,7 +17,8 @@ const Faults = @import("testing/Faults.zig");
 const Waker = @import("os").Waker;
 const Connection = @This();
 
-pub const State = enum(u8) { free = 0, resolving, connecting, tunneling, handshaking, verifying, awaiting_settings, ready, draining };
+const lifecycle = @import("connection_state.zig");
+pub const State = lifecycle.State;
 
 pub const Scratch = struct {
     pub const max_chunks = 256;
@@ -220,7 +221,7 @@ pub fn open(self: *Connection, origin_index: u8, serial: u64) ?Failure {
     self.setup_deadline_ns = self.env.clock.now() +| self.env.connect_timeout_ns;
     const origin = self.originOf();
     if (origin.target.literal != null) return self.advanceAttempts(false, self.env.clock.now());
-    self.state = .resolving;
+    self.advance(.resolve);
     if (!origin.lookup.acquire(self.env.waker, origin.target)) return .{ .setup = .local_failure };
     self.uses_lookup = true;
     return null;
@@ -265,8 +266,12 @@ pub fn setupDeadline(self: *const Connection) u64 {
     return @min(self.next_attempt_ns, self.setup_deadline_ns);
 }
 
+fn advance(self: *Connection, event: lifecycle.Event) void {
+    self.state = lifecycle.next(self.state, event).?;
+}
+
 fn advanceAttempts(self: *Connection, failed: bool, time: u64) ?Failure {
-    self.state = .connecting;
+    self.advance(.connect);
     var refused = failed;
     while (true) {
         switch (dial_policy.nextAttempt(.{
@@ -349,7 +354,7 @@ fn startTunnel(self: *Connection) ?Failure {
     self.tunnel_request_len = @intCast(self.tunnelRequest(&request).len);
     self.tunnel_sent = 0;
     self.tunnel_answer = .{};
-    self.state = .tunneling;
+    self.advance(.tunnel);
     return self.continueTunnel();
 }
 
@@ -393,22 +398,32 @@ fn startTls(self: *Connection) ?Failure {
     const context = &self.env.tls.*.?;
     self.ssl = context.newSession(self.socket, origin.server_name, if (origin.literal != null) .ip_literal else .dns_name) orelse
         return .{ .setup = .local_failure };
-    self.state = .handshaking;
+    self.advance(.handshake);
     return self.continueHandshake();
 }
 
 pub fn continueHandshake(self: *Connection) ?Failure {
-    switch (tls.handshake(self.ssl.?)) {
+    const progress = tls.handshake(self.ssl.?);
+    self.noteTls(progress);
+    switch (progress) {
         .done => {
-            self.tls_wants_write = false;
             if (sec_trust.enabled and self.env.tls.*.?.deferred) return self.startVerification();
             return self.startTrustedSession();
         },
-        .want_read => self.tls_wants_write = false,
-        .want_write => self.tls_wants_write = true,
+        .want_read, .want_write => {},
         .failed => |cause| return .{ .setup = cause },
     }
     return null;
+}
+
+/// The last TLS step decides whether the socket is polled for write.
+fn noteTls(self: *Connection, status: anytype) void {
+    self.tls_wants_write = std.meta.activeTag(status) == .want_write;
+}
+
+/// Latches that the peer broke the protocol, so a later loss reports protocol_error.
+fn violate(self: *Connection) void {
+    self.protocol_failure = true;
 }
 
 fn startVerification(self: *Connection) ?Failure {
@@ -416,7 +431,7 @@ fn startVerification(self: *Connection) ?Failure {
     const server_name = self.originOf().server_name;
     self.verification = sec_trust.Verification.start(self.env.waker, self.ssl.?, server_name) orelse
         return .{ .setup = .local_failure };
-    self.state = .verifying;
+    self.advance(.verify);
     return null;
 }
 
@@ -449,13 +464,13 @@ fn startSession(self: *Connection) ?Failure {
     };
     if (c.nghttp2_submit_settings(session, c.NGHTTP2_FLAG_NONE, &settings, settings.len) != 0)
         return .{ .setup = .local_failure };
-    self.state = .awaiting_settings;
+    self.advance(.await_settings);
     return self.send();
 }
 
 fn becomeReady(self: *Connection) void {
     const time = self.env.clock.now();
-    self.state = .ready;
+    self.advance(.ready);
     self.idle_since_ns = time;
     self.last_inbound_ns = time;
 }
@@ -615,7 +630,6 @@ pub fn readReady(self: *Connection) ?Failure {
 fn receive(self: *Connection) ReadOutcome {
     const buffer = &self.env.scratch.read_buffer;
     var total: usize = 0;
-    self.tls_wants_write = false;
     while (total < h2.read_allowance_bytes) {
         const bytes = switch (self.readSome(buffer)) {
             .bytes => |count| buffer[0..count],
@@ -634,7 +648,7 @@ fn receive(self: *Connection) ReadOutcome {
         const decoded = c.nghttp2_session_mem_recv2(self.session, bytes.ptr, bytes.len);
         self.flush(null);
         if (decoded < 0) {
-            self.protocol_failure = true;
+            self.violate();
             return self.closedBy(.protocol_error);
         }
         if (self.local_failure) return self.closedBy(.local_failure);
@@ -693,15 +707,15 @@ fn withFaults(self: *Connection, comptime direction: Faults.Direction, bytes: an
 }
 
 fn readSocket(self: *Connection, buffer: []u8) Transfer {
-    if (self.ssl) |ssl| return switch (tls.read(ssl, buffer)) {
-        .bytes => |count| .{ .bytes = count },
-        .want_read => .again,
-        .want_write => blk: {
-            self.tls_wants_write = true;
-            break :blk .again;
-        },
-        .closed => .closed,
-    };
+    if (self.ssl) |ssl| {
+        const status = tls.read(ssl, buffer);
+        self.noteTls(status);
+        return switch (status) {
+            .bytes => |count| .{ .bytes = count },
+            .want_read, .want_write => .again,
+            .closed => .closed,
+        };
+    }
     while (true) {
         const read = std.c.recv(self.socket, buffer.ptr, buffer.len, 0);
         if (read > 0) return .{ .bytes = @intCast(read) };
@@ -748,7 +762,7 @@ pub fn lost(self: *const Connection, cause: policy.Cause) Lost {
 
 pub fn retire(self: *Connection) void {
     std.debug.assert(self.state == .ready or self.state == .draining);
-    if (self.streams == 0) self.close(.goaway) else self.state = .draining;
+    if (self.streams == 0) self.close(.goaway) else self.advance(.drain);
 }
 
 pub fn close(self: *Connection, mode: enum { goaway, abrupt }) void {
@@ -836,9 +850,7 @@ fn onFrameSend(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_da
             const record = self.recordOf(frame.*.hd.stream_id) orelse return 0;
             if (record.apply(.body_done).retire_body) self.retireBody(record);
         },
-        c.NGHTTP2_GOAWAY => if (frame.*.goaway.error_code != c.NGHTTP2_NO_ERROR) {
-            self.protocol_failure = true;
-        },
+        c.NGHTTP2_GOAWAY => if (frame.*.goaway.error_code != c.NGHTTP2_NO_ERROR) self.violate(),
         else => {},
     }
     return 0;
@@ -926,9 +938,9 @@ fn onFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_da
         c.NGHTTP2_GOAWAY => {
             // nghttp2 closes the streams above `last_stream_id` as
             // REFUSED_STREAM; those at or below it run to their end.
-            if (self.state == .ready) self.state = .draining;
+            if (self.state == .ready) self.advance(.drain);
             self.goaway_last_stream_id = @intCast(frame.*.goaway.last_stream_id);
-            if (frame.*.goaway.error_code != c.NGHTTP2_NO_ERROR) self.protocol_failure = true;
+            if (frame.*.goaway.error_code != c.NGHTTP2_NO_ERROR) self.violate();
         },
         c.NGHTTP2_HEADERS => {
             const record = self.recordOf(frame.*.hd.stream_id) orelse return 0;

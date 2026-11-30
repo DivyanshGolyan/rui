@@ -50,6 +50,7 @@ const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
 const child_exit_wake = @import("child_exit_wake.zig");
 const line_intake = @import("line_intake.zig");
+const line_wire = @import("line_wire.zig");
 const signal_stack = @import("signal_stack.zig");
 const intake_transitions = @import("intake_transitions.zig");
 const test_poll = @import("test_poll");
@@ -191,7 +192,7 @@ const Intake = struct {
         }
         if (self.store.isFenced()) return error.CanonicalStoreFailure;
         if (self.lifecycle.stopping()) return error.HostStopping;
-        const index = try self.lines.open(self.facts.allocator, self.facts.instance, exchange.fd, leftover, nowNs(self.facts.io) / std.time.ns_per_ms);
+        const index = try self.lines.open(self.facts.allocator, self.facts.instance, exchange.fd, leftover, exchange.header.line_use, nowNs(self.facts.io) / std.time.ns_per_ms);
         self.store.lockChanges();
         self.lines.admit(index, self.store.changes.newest);
         self.store.unlockChanges();
@@ -988,6 +989,7 @@ pub noinline fn serve(
     failure.* = null;
     const settings = prepared.get();
     const active_capacity = settings.execution.active_capacity.value;
+    const line_capacity = settings.interface.line_capacity.value;
     const limits = tuning.limits;
     const served_value = providers.fromSettings(settings, connected);
     const served = &served_value;
@@ -1002,6 +1004,7 @@ pub noinline fn serve(
     var descriptor_requirement = try descriptor_capacity.calculate(
         descriptor_observation.open_descriptors,
         active_capacity,
+        line_capacity,
         product_defaults.intake_capacity,
         3,
         descriptorTransport(served),
@@ -1042,6 +1045,7 @@ pub noinline fn serve(
     descriptor_requirement = try descriptor_capacity.calculate(
         descriptor_observation.open_descriptors,
         active_capacity,
+        line_capacity,
         intake_capacity,
         3,
         descriptorTransport(served),
@@ -1265,7 +1269,7 @@ fn serveOpened(
     storage.instance = instance;
     const started_at = std.Io.Clock.real.now(io).toSeconds();
     if (started_at <= 0) return error.ClockReadFailed;
-    var model_lists: ModelLists = .init(io, allocator, served);
+    var model_lists: ModelLists = .init(io, allocator, served, settings.connections.entries);
     defer model_lists.deinit();
     var usage: ConnectionUsage = .init(io);
     const replies_shared: server_replies.Shared = .{
@@ -1296,7 +1300,7 @@ fn serveOpened(
     try intake.init(replies_shared, replies_facts, limits.client_send_buffer_bytes, &replies, intake_wake);
     intake_wake_owned = false;
     defer intake.deinit();
-    intake.lines.attach(intake.wake[1]);
+    intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value);
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
     intake.lifetime = settings.interface.lifetime.value;
@@ -1658,6 +1662,7 @@ const Header = struct {
     environment_bytes: ?u64 = null,
     drop: DropMode = .none,
     instance: ?protocol.InstanceId = null,
+    line_use: line_wire.Use = .interactive,
 };
 
 fn nextRequestNumber(requests: *std.atomic.Value(u64)) !u64 {
@@ -1738,6 +1743,7 @@ const HeaderReader = struct {
         var connection_ok = false;
         var wire_ok = false;
         var instance: ?protocol.InstanceId = null;
+        var line_use: ?line_wire.Use = null;
         while (fields.next()) |field| {
             if (field.len == 0) break;
             const colon = std.mem.indexOfScalar(u8, field, ':') orelse return error.InvalidHeader;
@@ -1756,13 +1762,16 @@ const HeaderReader = struct {
             } else if (std.ascii.eqlIgnoreCase(name, "X-Rui-Host-Instance")) {
                 if (instance != null) return error.DuplicateHostInstance;
                 instance = try protocol.parseInstanceId(value);
+            } else if (std.ascii.eqlIgnoreCase(name, line_wire.use_header)) {
+                if (line_use != null) return error.InvalidUpgrade;
+                line_use = line_wire.parseUse(value) orelse return error.InvalidUpgrade;
             } else if (std.ascii.eqlIgnoreCase(name, "Content-Length") or std.ascii.eqlIgnoreCase(name, "Transfer-Encoding")) {
                 return error.InvalidUpgrade;
             }
         }
         if (!upgrade_ok or !connection_ok) return error.InvalidUpgrade;
         if (!wire_ok) return error.WrongWireVersion;
-        return .{ .route = .line, .content_length = 0, .instance = instance };
+        return .{ .route = .line, .content_length = 0, .instance = instance, .line_use = line_use orelse .interactive };
     }
 
     fn parseFields(bytes: []const u8, route: Route) !Header {
@@ -1827,12 +1836,17 @@ test "a line upgrade takes its one route and refuses malformed upgrade headers" 
     const header = try HeaderReader.parseFields(good, .line);
     try std.testing.expectEqual(Route.line, header.route);
     try std.testing.expectEqual(@as(?protocol.InstanceId, @splat(0xab)), header.instance);
+    try std.testing.expectEqual(line_wire.Use.interactive, header.line_use);
+    const background = try HeaderReader.parseFields(request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\n" ++ wire ++ "X-Rui-Line-Use: background\r\n\r\n", .line);
+    try std.testing.expectEqual(line_wire.Use.background, background.line_use);
     const refused = [_]struct { text: []const u8, err: anyerror }{
         .{ .text = request ++ "Connection: Upgrade\r\n" ++ wire ++ "\r\n", .err = error.InvalidUpgrade },
         .{ .text = request ++ "Upgrade: rui-line/2\r\nConnection: Upgrade\r\n" ++ wire ++ "\r\n", .err = error.InvalidUpgrade },
         .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: close\r\n" ++ wire ++ "\r\n", .err = error.InvalidUpgrade },
         .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\nContent-Length: 0\r\n" ++ wire ++ "\r\n", .err = error.InvalidUpgrade },
         .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\n\r\n", .err = error.WrongWireVersion },
+        .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\n" ++ wire ++ "X-Rui-Line-Use: Background\r\n\r\n", .err = error.InvalidUpgrade },
+        .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\n" ++ wire ++ "X-Rui-Line-Use: background\r\nX-Rui-Line-Use: interactive\r\n\r\n", .err = error.InvalidUpgrade },
         .{ .text = request ++ "Upgrade: rui-line/1\r\nConnection: Upgrade\r\n" ++ wire ++ "X-Rui-Host-Instance: ABC\r\n\r\n", .err = error.InvalidInstanceId },
     };
     for (refused) |case| try std.testing.expectError(case.err, HeaderReader.parseFields(case.text, .line));
@@ -1915,7 +1929,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     defer for (intake.exchanges.items) |exchange| {
         std.debug.assert(exchange.destroy());
     };
-    intake.lines.attach(wake[1]);
+    intake.lines.attach(wake[1], product_defaults.line_capacity);
     defer intake.lines.deinit();
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
@@ -3693,7 +3707,7 @@ test "MySQL Host readiness reports doublewrite OFF while SQLite stays unchanged"
 }
 
 test "MCP socket capacity is reserved beside model and Bash descriptors" {
-    var requirement = try descriptor_capacity.calculate(3, 2, 10, 3, .requests, false, os.tag);
+    var requirement = try descriptor_capacity.calculate(3, 2, product_defaults.line_capacity, 10, 3, .requests, false, os.tag);
     const before = requirement;
     try reserveMcpDescriptors(&requirement);
     try std.testing.expectEqual(before.execution + mcp_socket_capacity, requirement.execution);

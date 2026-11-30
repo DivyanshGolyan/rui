@@ -1349,6 +1349,8 @@ export interface components {
                  * @enum {string}
                  */
                 lifetime?: "detached" | "stdin";
+                /** @description How many live lines the interface holds open at once. Background lines leave the last quarter for interactive clients. */
+                lineCapacity?: number;
             };
             /** @description How Turns run. */
             execution?: {

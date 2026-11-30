@@ -6,7 +6,6 @@ const Id = line_wire.Id;
 const max_watched = line_wire.max_watched;
 const DirtySet = std.bit_set.StaticBitSet(max_watched);
 
-pub const capacity = 16;
 pub const ping_interval_ms = 20_000;
 pub const close_grace_ms = 1_000;
 pub const out_bytes = 8 * 1024;

@@ -163,10 +163,12 @@ One landing rule serves the CLI, the `/reload-tools` notice and the TypeScript c
 A status with no row for an asked server, or `last` of `never` once landed, is invalid.
 
 `POST /v1/model-list` returns each served connection's `source` and `models` with `known`; an unlisted model runs with default limits.
+A connection's `models.allow`, when set, filters each source; `known` describes catalog facts and does not establish credential access.
 The ChatGPT device sign-in has no list, and a key connection that does not declare `models.list` as `openai` has none either; both answer `catalog` with the catalog's OpenAI IDs.
 The execution owner's HTTP/2 Client fetches provider lists (`GET BASE/models`, a ChatGPT plan's `GET https://api.openai.com/v1/models`) and the unauthenticated `https://models.dev/api.json` at Host start and on every model-list request, unless already in flight; each has its own stream beyond Active Capacity and reserves no model slot.
 The plan's GET borrows a lease from the Host's one sign-in worker only when no model slot waits for it, never waits for a refresh and forces none on a 401; without a usable sign-in the lease fails.
-A source is `pending` while the initial fetch runs, `live` with the provider's IDs (at most 512, 16 KiB per connection, held in Host memory), or `catalog_fallback` when the fetch or lease failed, answered otherwise or exceeded the bound; a refresh keeps the previous provider source in flight.
+A source is `pending` while the initial fetch runs and `live` with the provider's IDs (at most 512, 16 KiB per connection, held in Host memory) after success.
+An unsuccessful initial fetch or lease publishes `catalog_fallback`. A refresh of an existing live list retains its source and IDs while in flight and after failure.
 The reply signals refresh, then reads one Store fact generation and renders it with the retained provider lists without waiting for the network; the Host retains no fact snapshot between requests.
 
 The models.dev fetch sends `If-None-Match` with the saved ETag (at most 512 bytes; an oversized or duplicate response ETag refuses the refresh) and caps its body at 16 MiB.
@@ -207,9 +209,10 @@ A compound Message observation binds its content identity to the saved command a
 
 All waits observe work; they never start or resume it, and later activity cannot retarget one.
 `request wait` selects its original request key in its captured or explicit Store and returns when the request `state` is terminal, `rejected` or `waiting_for_permission`; the adapter Session waits select the active Turn, otherwise the oldest queued admission, and the terminal-only wait ignores `waiting_for_permission`.
-`client.waitCommand` owns the one poll loop and passes the last full reply's `since` token to `observeCommand`, where `not_modified` retains the prior observation.
-Host-unavailable replies retry within the timeout; the Host adds no thread or resident waiter and a client adds none.
-The [live line](#live-line) is the one held connection and holds no waiter or saved fact.
+`src/command_wait.zig` owns the wait: once a read names the command's Session it follows that Session through `host_link` on at most one background [live line](#live-line), and re-reads only when the line says the Session changed, or on the command poll schedule when the line is refused.
+Until the Session is known, and whenever the link cannot read, it reads the command directly on that schedule; `src/request_wait.zig` owns the schedule and that choice.
+Every read passes the last full reply's `since` token to `observeCommand`, where `not_modified` retains the prior observation.
+Host-unavailable replies retry within the timeout; the Host adds no thread or resident waiter, and the line holds no waiter or saved fact.
 Timeout or interruption leaves work unchanged and prints the latest full observation, never the opaque `since`.
 Attention does not create a Session phase or imply that progressing siblings are blocked.
 
@@ -259,7 +262,7 @@ If opening a Session started from the overview fails after its empty-Session Con
 
 ### Connection capacity and control headroom
 
-Connections serve one exchange then close, without pipelining or idle keepalive, except the line: one held notification-only connection per client from a fixed pool of 16 outside intake's exchange capacity.
+Connections serve one exchange then close, without pipelining or idle keepalive, except the line: one held notification-only connection per client from a pool of `interface.lineCapacity` lines (default 32) outside intake's exchange capacity.
 Intake's ownership scales with simultaneous live exchanges, not dormant Sessions, history or admitted pending work; SQLite retains pending work and intake adds no durable queue.
 Discovery, Session stop, Model Interruption and Permission Decision stay usable under supported ordinary load.
 The former 12/10/2 connection quotas and thread-per-connection model are not constraints on the replacement; any cap, buffering or isolation machinery needs demonstrated resource and progress justification.
@@ -280,9 +283,9 @@ If admission is unavailable or the reply is lost, the caller cannot infer whethe
 
 ### Live line
 
-`GET /v1/line` with `Upgrade: rui-line/1` upgrades to a held line; refusals are JSON errors naming code and status, and owned by `src/line.zig` and `src/line_intake.zig`; the frame format, shared with Zig clients, is owned by `src/line_wire.zig`.
+`GET /v1/line` with `Upgrade: rui-line/1` upgrades to a held line; `X-Rui-Line-Use: background|interactive` names its use (absent means interactive, any other value or a duplicate header is refused); a background line is refused `line_capacity_exhausted` while free slots are at or below a quarter of the pool; refusals are JSON errors naming code and status, and owned by `src/line.zig` and `src/line_intake.zig`; the frame format, shared with Zig clients, is owned by `src/line_wire.zig`.
 A `X-Rui-Host-Instance` naming another instance is refused `host_instance_changed`.
-Frames are a 4-byte big-endian length and a JSON object of at most 16 KiB; at most 256 watched Sessions; a pool of 16 lines; a ping after 20 seconds with nothing else owed.
+Frames are a 4-byte big-endian length and a JSON object of at most 16 KiB; at most 256 watched Sessions; a pool of `interface.lineCapacity` lines; a ping after 20 seconds with nothing else owed.
 The line is notification-only: it carries no saved fact and no mutation, and the app reads its feed from its own cursor when it hears `changed` or `resync`.
 Repeated commits to one Session coalesce into one `changed`; `resync` means the change ring no longer covers the line (or too many Sessions changed under `all`) and everything watched must be re-read.
 A Store fence or stopping Host sends `failed` and closes the line; an idle line hears it within a second, since intake passes at least once a second.
@@ -315,7 +318,7 @@ Complete upload alone is not admission, a lost state-changing reply recovers thr
 | --- | --- | --- |
 | [Typed Message and Action Resolution parts](#typed-message-and-action-resolution-parts) | `public-parts-integration`, `store/tests/public_parts.zig`, Host test INS-11 | Text routes refuse a parts value with `ContentIsParts`; every other reader projects it with its owner (INS-12, SH-51) |
 | [Live line](#live-line) client: every Host change to a watched target is eventually read, a change during a read owes one more read and never cancels it | `python3 tests/formal/check.py` (TLC over `tests/formal/host_link/HostLink.tla`, mirroring `src/host_link.zig`); each guard's mutation must break a named rule | Bounded: one target, one tracked write at a time (any write, including after an earlier one was read), one Host restart (after a stop, a Store failure or an upgrade), one line death and one refusal; writes are unbounded. The model abstracts redial delays, `host_restart.decide` and the watch set's contents |
-| [Request and adapter waits](#work-state-and-wait-conditions) | `request_wait_integration.py`, client tests for poll schedule and exit mapping | Waits never start, resume or retarget work. Permission returns do not replace exact-target validation. Timing alone is not evidence of a token-tier hit |
+| [Request and adapter waits](#work-state-and-wait-conditions) | `request_wait_integration.py` (line wake and the refused-line fallback), `request_wait.zig` tests for the poll schedule, the direct-read choice and exit mapping | Waits never start, resume or retarget work. Permission returns do not replace exact-target validation. Timing alone is not evidence of a token-tier hit |
 | Current selection, pending count, ten recent Messages | `'Current facts'`, `current-facts-integration` | Suppressing callbacks beyond 128 rows must fail the complete count. Fixed storage is not process memory or Mac evidence |
 | [Per-key outcomes as data](#outcomes-and-observation-errors) | `human_cli_integration.py` | Composed reads may span commits. A timeout proves neither rejection nor work failure |
 | Allowed and loaded intent versus the frozen model offer | `store/tests/tool_set.zig`, `human_cli_integration.py tool-intent` | The 129-name offer at the 128-name configured limit has its own test |

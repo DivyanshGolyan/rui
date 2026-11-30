@@ -515,12 +515,18 @@ class PublicationTest(unittest.TestCase):
         self.path = self.root / "rui-compiled/compiled.json"
         self.write()
         import build_artifact
-        patches = (patch.object(build_artifact, "identity", return_value=self.inputs),
+        patches = (patch.object(build_artifact, "identity", side_effect=self.identity),
                    patch.object(build_artifact, "git", return_value="current-head"),
                    patch.object(snapshot.subprocess, "check_output", side_effect=self.zig))
         for replacement in patches:
             replacement.start()
             self.addCleanup(replacement.stop)
+
+    def identity(self, targets, part, *, external_release=False):
+        inputs = dict(self.inputs, targets=targets, part=part)
+        if external_release:
+            inputs["external_release"] = True
+        return inputs
 
     def zig(self, command, **kwargs):
         if command == ["zig", "version"]:
@@ -585,7 +591,7 @@ class PublicationTest(unittest.TestCase):
                         self.env["GITHUB_EVENT_NAME"] = event
                         self.inputs.update(part=part, targets=[gate])
                         self.write()
-                        self.assertEqual(snapshot.publication_prefix(self.env), self.root / "rui-compiled-build/bin")
+                        self.assertEqual(snapshot.publication_inputs(self.env), (self.root / "rui-compiled-build/bin", False))
         unread = snapshot.UNREAD_NS
         for after, expected in ((unread + 1, True), (unread + 10**18, True), (unread, False),
                                 (unread - 1, False), (0, False)):
@@ -656,6 +662,30 @@ class PublicationTest(unittest.TestCase):
         with self.assertRaisesRegex(snapshot.SnapshotError, "current producer outputs"):
             snapshot.audit(local, global_cache, unread=set())
 
+    def test_external_release_fixture_producer_can_prepare_a_save(self):
+        self.receipt["inputs"] = dict(self.inputs, external_release=True)
+        self.write()
+        key = self.env["RUI_CACHE_BUILD_KEY"]
+        unread = snapshot.UNREAD_NS
+        local, global_cache, owners, _, kept = self.publisher_cache("external", unread + 1)
+        debug, *release = kept[-3:]
+        prefix = self.root / "rui-compiled-build/bin"
+        for product, directory in zip(("rui-release-safe-check", "rui-release-small-check"), release, strict=True):
+            (prefix / product).unlink()
+            os.utime(owners[directory], ns=(unread, 0))
+        (self.root / snapshot.MARK).write_text(json.dumps(dict(atime=True, marked=15)))
+        report = snapshot.publication_report(self.env, key, local, global_cache)
+        self.assertEqual(report["key"], key)
+        self.assertEqual(report["protected_hashes"], [debug.name])
+        self.assertTrue(debug.exists())
+        self.assertTrue(owners[debug].exists())
+        for directory in release:
+            self.assertFalse(directory.exists())
+            self.assertFalse(owners[directory].exists())
+        (prefix / "rui-debug-check").unlink()
+        with self.assertRaisesRegex(snapshot.SnapshotError, "missing required outputs: rui-debug-check"):
+            snapshot.publication_report(self.env, key, local, global_cache)
+
     def test_complete_partial_by_work_outcome_uses_one_compaction_policy(self):
         original = self.env["RUI_CACHE_BUILD_KEY"]
         for partial in (False, True):
@@ -671,7 +701,7 @@ class PublicationTest(unittest.TestCase):
                                 self.assertEqual(report["key"], original)
                                 self.assertEqual(report["invalidated_manifests"], 0)
                                 compact.assert_called_once_with("local", "global", prefixes=[
-                                    self.root / "rui-compiled-build/bin"], unread=None)
+                                    self.root / "rui-compiled-build/bin"], unread=None, external_release=False)
                             else:
                                 with self.assertRaises(snapshot.SnapshotError):
                                     snapshot.publication_report(env, key, "local", "global")
@@ -716,28 +746,30 @@ class PublicationTest(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 env = dict(self.env, **{field: value})
                 with self.assertRaises(snapshot.SnapshotError):
-                    snapshot.publication_prefix(env)
+                    snapshot.publication_inputs(env)
 
     def test_stale_malformed_narrower_or_wrong_profile_receipts_do_not_compact(self):
         changes = (("source_sha", "previous-head"), ("run_id", 41), ("run_attempt", 1),
                    ("inputs", dict(self.inputs, pr_ci=True)), ("inputs", dict(self.inputs, part="unit")),
                    ("inputs", dict(self.inputs, targets=["test-logic"])), ("inputs", dict(self.inputs, targets=[{}])), ("inputs", dict(self.inputs, format=4)),
-                   ("inputs", dict(self.inputs, compiler="different")), ("inputs", None))
+                   ("inputs", dict(self.inputs, compiler="different")),
+                   ("inputs", dict(self.inputs, external_release=False)),
+                   ("inputs", dict(self.inputs, external_release=1)), ("inputs", None))
         original = copy.deepcopy(self.receipt)
         for field, value in changes:
             with self.subTest(field=field, value=value):
                 self.receipt = dict(original, **{field: value})
                 self.write()
                 with self.assertRaises(snapshot.SnapshotError):
-                    snapshot.publication_prefix(self.env)
+                    snapshot.publication_inputs(self.env)
         for malformed in (None, [], "scalar", 42, False):
             with self.subTest(receipt=malformed):
                 self.path.write_text(json.dumps(malformed))
                 with self.assertRaises(snapshot.SnapshotError):
-                    snapshot.publication_prefix(self.env)
+                    snapshot.publication_inputs(self.env)
         self.path.write_text("not JSON")
         with self.assertRaises(json.JSONDecodeError):
-            snapshot.publication_prefix(self.env)
+            snapshot.publication_inputs(self.env)
 
 
 if __name__ == "__main__":

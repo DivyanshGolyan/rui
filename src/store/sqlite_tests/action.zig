@@ -9,7 +9,7 @@ const action_domain = @import("../domain/action.zig");
 const sourced_input = @import("../domain/sourced_input.zig");
 const tool_fulfillment = @import("../domain/tool_fulfillment.zig");
 const rules = @import("../rules/rule.zig");
-const evaluator = @import("../rules/eval.zig");
+const rule_agreement = @import("rule_agreement.zig");
 const sqlite = @import("../sqlite.zig");
 const store_testing = @import("../testing.zig");
 const c = sqlite.c;
@@ -409,288 +409,43 @@ test "Bash admission entry points agree on readiness" {
 }
 
 // SH-180: the stop rules, answered by the Host's rule evaluator and by SQLite over the same small worlds.
-// Every integer cell takes NULL, 1 or 2; a table holds at most one row, absent or present.
-// Each rule is wrapped in a count over one outer row, once as `WHERE r` and once as `WHERE NOT r`:
-// the pair (1,0) is true, (0,1) is false and (0,0) is unknown.
+// The agreement harness, its worlds and its SQLite side live in rule_agreement.zig; each test below names its own tables and domains.
 
-const StopAnswer = enum { yes, no, unknown };
+const cell_domain = rule_agreement.cell_domain;
 
-const cell_domain = [_]?i64{ null, 1, 2 };
+const OuterAction = rule_agreement.Relation("outer_action", &.{ "action_id", "session_ref" }, 1);
+const OuterOperation = rule_agreement.Relation("outer_operation", &.{"turn_id"}, 1);
+const SessionStop = rule_agreement.Relation("session_stop", &.{ "session_ref", "action_cutoff", "selected_turn_id", "admission_cutoff" }, 1);
+const SessionStopOwed = rule_agreement.Relation("session_stop_owed", &.{ "child_ref", "settled" }, 1);
+const ActionStop = rule_agreement.Relation("action_stop", &.{"target_action_id"}, 1);
+const OuterMessage = rule_agreement.Relation("outer_message", &.{ "admission_id", "session_ref" }, 1);
+const OuterStop = rule_agreement.Relation("outer_stop", &.{ "session_ref", "action_cutoff", "selected_turn_id" }, 1);
+const OuterTurn = rule_agreement.Relation("outer_turn", &.{"outcome_position"}, 1);
+const ActionOperation = rule_agreement.Relation("action_operation", &.{ "session_ref", "action_id", "acceptance_position" }, 1);
 
-/// The row whose cell `at` takes `domains[at]`: `index` is read in mixed radix, the first column lowest.
-fn cellsOver(comptime domains: []const []const ?i64, index: usize) [domains.len]?i64 {
-    var cells: [domains.len]?i64 = undefined;
-    var rest = index;
-    inline for (domains, 0..) |domain, at| {
-        cells[at] = domain[rest % domain.len];
-        rest /= domain.len;
-    }
-    return cells;
-}
+const StopWorld = rule_agreement.World(.{
+    .action = OuterAction,
+    .operation = OuterOperation,
+    .session = SessionStop,
+    .owed = SessionStopOwed,
+    .direct = ActionStop,
+    .message = OuterMessage,
+    .stop = OuterStop,
+    .turn = OuterTurn,
+    .selected = ActionOperation,
+});
 
-/// The number of rows `cellsOver` reads, one per index.
-fn cellCount(comptime domains: []const []const ?i64) usize {
-    comptime var count: usize = 1;
-    inline for (domains) |domain| count *= domain.len;
-    return count;
-}
-
-/// `width` copies of `cell_domain`, one per column.
-fn cellDomains(comptime width: usize) [width][]const ?i64 {
-    var domains: [width][]const ?i64 = undefined;
-    for (&domains) |*domain| domain.* = &cell_domain;
-    return domains;
-}
-
-/// The row whose cells are the base-3 digits of `index` over `cell_domain`.
-fn stopCells(comptime width: usize, index: usize) [width]?i64 {
-    const domains = comptime cellDomains(width);
-    return cellsOver(&domains, index);
-}
-
-/// Index 0 is no row at all; index n > 0 is the row `stopCells(width, n - 1)`.
-fn optionalStopCells(comptime width: usize, index: usize) ?[width]?i64 {
-    if (index == 0) return null;
-    return stopCells(width, index - 1);
-}
-
-/// Index 0 is no owed stop; index n > 0 is child_ref from `cell_domain` and settled from NULL, 0 (unsettled) or 1.
-fn owedCells(index: usize) ?[2]?i64 {
-    if (index == 0) return null;
-    const settled = [_]?i64{ null, 0, 1 };
-    return .{ cell_domain[(index - 1) % cell_domain.len], settled[(index - 1) / cell_domain.len] };
-}
-
-fn withoutAdmission(cells: ?[3]?i64) ?[4]?i64 {
-    const row = cells orelse return null;
-    return .{ row[0], row[1], row[2], null };
-}
-
-fn stopValue(cell: ?i64) evaluator.Value {
-    return if (cell) |value| .{ .int = value } else .null;
-}
-
-fn joinedNames(comptime names: []const []const u8, comptime separator: []const u8) []const u8 {
-    comptime var out: []const u8 = "";
-    inline for (names, 0..) |name, at| out = out ++ (if (at == 0) "" else separator) ++ name;
-    return out;
-}
-
-fn placeholderList(comptime count: usize) []const u8 {
-    comptime var out: []const u8 = "";
-    inline for (0..count) |at| out = out ++ (if (at == 0) "?" else ",?") ++ std.fmt.comptimePrint("{d}", .{at + 1});
-    return out;
-}
-
-/// One table of the small world: SQLite holds its row, and the evaluator reads the same cells.
-fn StopRelation(comptime name: []const u8, comptime columns: []const []const u8) type {
-    return struct {
-        const Self = @This();
-        const width = columns.len;
-        const create_sql = std.fmt.comptimePrint("CREATE TABLE {s}({s})", .{ name, joinedNames(columns, ",") });
-        const delete_sql = std.fmt.comptimePrint("DELETE FROM {s}", .{name});
-        const insert_sql = std.fmt.comptimePrint("INSERT INTO {s}({s}) VALUES({s})", .{ name, joinedNames(columns, ","), placeholderList(width) });
-
-        delete: *c.sqlite3_stmt,
-        insert: *c.sqlite3_stmt,
-        cells: ?[width]?i64 = null,
-        values: [width]evaluator.Value = undefined,
-        table_rows: [1][]const evaluator.Value = undefined,
-
-        fn open(database: *c.sqlite3) !Self {
-            try sqlite.exec(database, create_sql);
-            return .{ .delete = try sqlite.prepare(database, delete_sql), .insert = try sqlite.prepare(database, insert_sql) };
-        }
-
-        fn close(self: *Self) void {
-            _ = c.sqlite3_finalize(self.delete);
-            _ = c.sqlite3_finalize(self.insert);
-        }
-
-        /// Replaces the table's row with `cells` (null for no row), in SQLite and in the cells the evaluator reads.
-        fn set(self: *Self, cells: ?[width]?i64) !void {
-            _ = c.sqlite3_reset(self.delete);
-            try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(self.delete));
-            self.cells = cells;
-            const row = cells orelse return;
-            _ = c.sqlite3_reset(self.insert);
-            for (row, 0..) |cell, at| {
-                const index: c_int = @intCast(at + 1);
-                if (cell) |value| {
-                    try sqlite.bindI64(self.insert, index, value);
-                } else {
-                    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_bind_null(self.insert, index));
-                }
-                self.values[at] = stopValue(cell);
-            }
-            self.table_rows[0] = &self.values;
-            try std.testing.expectEqual(c.SQLITE_DONE, c.sqlite3_step(self.insert));
-        }
-
-        fn table(self: *const Self) evaluator.Table {
-            return .{ .name = name, .columns = columns, .rows = self.table_rows[0..if (self.cells == null) 0 else 1] };
-        }
-
-        fn dump(self: *const Self) void {
-            std.debug.print("{s}={any} ", .{ name, self.cells });
-        }
-    };
-}
-
-const OuterAction = StopRelation("outer_action", &.{ "action_id", "session_ref" });
-const OuterOperation = StopRelation("outer_operation", &.{"turn_id"});
-const SessionStop = StopRelation("session_stop", &.{ "session_ref", "action_cutoff", "selected_turn_id", "admission_cutoff" });
-const SessionStopOwed = StopRelation("session_stop_owed", &.{ "child_ref", "settled" });
-const ActionStop = StopRelation("action_stop", &.{"target_action_id"});
-const OuterMessage = StopRelation("outer_message", &.{ "admission_id", "session_ref" });
-const OuterStop = StopRelation("outer_stop", &.{ "session_ref", "action_cutoff", "selected_turn_id" });
-const OuterTurn = StopRelation("outer_turn", &.{"outcome_position"});
-const ActionOperation = StopRelation("action_operation", &.{ "session_ref", "action_id", "acceptance_position" });
-
-const StopFixture = struct {
-    action: OuterAction,
-    operation: OuterOperation,
-    session: SessionStop,
-    owed: SessionStopOwed,
-    direct: ActionStop,
-    message: OuterMessage,
-    stop: OuterStop,
-    turn: OuterTurn,
-    selected: ActionOperation,
-
-    fn open(database: *c.sqlite3) !StopFixture {
-        return .{
-            .action = try OuterAction.open(database),
-            .operation = try OuterOperation.open(database),
-            .session = try SessionStop.open(database),
-            .owed = try SessionStopOwed.open(database),
-            .direct = try ActionStop.open(database),
-            .message = try OuterMessage.open(database),
-            .stop = try OuterStop.open(database),
-            .turn = try OuterTurn.open(database),
-            .selected = try ActionOperation.open(database),
-        };
-    }
-
-    fn close(self: *StopFixture) void {
-        inline for (stop_fixture_names) |name| @field(self, name).close();
-    }
-
-    fn clear(self: *StopFixture) !void {
-        inline for (stop_fixture_names) |name| try @field(self, name).set(null);
-    }
-
-    fn tables(self: *const StopFixture) [stop_fixture_names.len]evaluator.Table {
-        var out: [stop_fixture_names.len]evaluator.Table = undefined;
-        inline for (stop_fixture_names, 0..) |name, at| out[at] = @field(self, name).table();
-        return out;
-    }
-
-    fn dump(self: *const StopFixture) void {
-        inline for (stop_fixture_names) |name| @field(self, name).dump();
-        std.debug.print("\n", .{});
-    }
-};
-
-const stop_fixture_names = @typeInfo(StopFixture).@"struct".field_names;
-
-/// `WHERE r` (or `WHERE NOT r`) counted over the outer rows named by `from`.
-fn countWhere(comptime from: []const u8, comptime rule: rules.Expr, comptime negate: bool) rules.Expr {
-    const prefix = if (negate) "NOT " else "";
-    return rules.of("(SELECT count(*) FROM " ++ from ++ " WHERE " ++ prefix ++ "{r})", .{ .r = rule });
-}
-
-/// Plain SQLite cannot read the `@index(...)` hints that rsql translates, so the SQLite side runs the text without them.
-fn sqliteText(comptime rendered: []const u8) []const u8 {
-    comptime var out: []const u8 = "";
-    comptime var rest: []const u8 = rendered;
-    comptime while (std.mem.indexOf(u8, rest, " @index(")) |start| {
-        const close = std.mem.indexOfScalarPos(u8, rest, start, ')') orelse @compileError("an @index hint with no closing parenthesis");
-        out = out ++ rest[0..start];
-        rest = rest[close + 1 ..];
-    };
-    return out ++ rest;
-}
-
-fn sqlOf(comptime expr: rules.Expr) [:0]const u8 {
-    return comptime std.fmt.comptimePrint("SELECT {s}", .{sqliteText(rules.render(expr))});
-}
-
-fn countSqlite(statement: *c.sqlite3_stmt, end: ?i64, bind_end: bool) !i64 {
-    _ = c.sqlite3_reset(statement);
-    if (bind_end) {
-        if (end) |value| {
-            try sqlite.bindI64(statement, 1, value);
-        } else {
-            try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_bind_null(statement, 1));
-        }
-    }
-    try std.testing.expectEqual(c.SQLITE_ROW, c.sqlite3_step(statement));
-    return c.sqlite3_column_int64(statement, 0);
-}
-
-fn evalCount(expr: *const rules.Expr, world: evaluator.World, params: []const evaluator.Value) !i64 {
-    const value = try evaluator.eval(expr, .{ .world = world, .params = params });
-    return switch (value) {
-        .int => |count| count,
-        else => error.TestUnexpectedResult,
-    };
-}
-
-fn answerOf(yes: i64, no: i64) !StopAnswer {
-    if (yes == 1 and no == 0) return .yes;
-    if (yes == 0 and no == 1) return .no;
-    if (yes == 0 and no == 0) return .unknown;
-    return error.TestUnexpectedResult;
-}
-
-/// One stop rule, wrapped over the outer rows `from`, with SQLite statements prepared once.
-fn StopProbe(comptime from: []const u8, comptime rule: rules.Expr) type {
-    return struct {
-        const Self = @This();
-        const yes = countWhere(from, rule, false);
-        const no = countWhere(from, rule, true);
-
-        statements: [2]*c.sqlite3_stmt,
-
-        fn open(database: *c.sqlite3) !Self {
-            return .{ .statements = .{ try sqlite.prepare(database, sqlOf(yes)), try sqlite.prepare(database, sqlOf(no)) } };
-        }
-
-        fn close(self: *Self) void {
-            for (self.statements) |statement| _ = c.sqlite3_finalize(statement);
-        }
-
-        /// Answers the rule over the fixture's world, failing if SQLite and the evaluator disagree on it.
-        /// `Fixture` is any world with `tables()` and `dump()`.
-        fn answer(self: *const Self, fixture: anytype, end: ?i64, bind_end: bool) !StopAnswer {
-            const tables = fixture.tables();
-            const world: evaluator.World = .{ .tables = &tables };
-            const bound = [_]evaluator.Value{stopValue(end)};
-            const params: []const evaluator.Value = if (bind_end) &bound else &.{};
-            const sqlite_answer = try answerOf(try countSqlite(self.statements[0], end, bind_end), try countSqlite(self.statements[1], end, bind_end));
-            const rule_answer = try answerOf(try evalCount(&yes, world, params), try evalCount(&no, world, params));
-            if (sqlite_answer != rule_answer) {
-                std.debug.print("SQLite answers {s} and the rule evaluator answers {s}; the parameter is {?d} (bound: {}); world:", .{ @tagName(sqlite_answer), @tagName(rule_answer), end, bind_end });
-                fixture.dump();
-                return error.TestUnexpectedResult;
-            }
-            return sqlite_answer;
-        }
-    };
-}
-
-fn expectSplit(family: [3]usize) !void {
-    try std.testing.expect(family[@backingInt(StopAnswer.yes)] > 0);
-    try std.testing.expect(family[@backingInt(StopAnswer.no)] > 0);
-}
+/// session_stop's admission_cutoff is never read by the actionStopped rule: it is always NULL in that block.
+const session_admission_domain = [_]?i64{null};
+const session_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &session_admission_domain };
+/// owed stops: child_ref from cell_domain, settled from NULL, 0 (unsettled) or 1.
+const owed_settled_domain = [_]?i64{ null, 0, 1 };
+const owed_domains = [_][]const ?i64{ &cell_domain, &owed_settled_domain };
 
 test "SH-180 the stop rules answer every small world as SQLite does" {
-    var raw: ?*c.sqlite3 = null;
-    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
-    const database = raw.?;
+    const database = try rule_agreement.openDatabase();
     defer _ = c.sqlite3_close(database);
-    var fixture = try StopFixture.open(database);
+    var fixture = try StopWorld.open(database);
     defer fixture.close();
     var worlds: usize = 0;
     // Worlds where only an unsettled owed stop answers yes, so the owed branch is exercised, not only refused.
@@ -700,51 +455,51 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
     // owed stops: none, or child_ref NULL, 1 or 2 with settled NULL, 0 or 1.
     // 9 Action rows x 4 operation rows x 28 session stops x 10 owed stops x 4 direct stops. admission_cutoff is not read here.
     {
-        const Probe = StopProbe("outer_action action LEFT JOIN outer_operation operation ON 1=1", action_domain.actionStopped("action", "operation"));
+        const Probe = rule_agreement.RuleProbe("outer_action action LEFT JOIN outer_operation operation ON 1=1", action_domain.actionStopped("action", "operation"));
         var probe = try Probe.open(database);
         defer probe.close();
         try fixture.clear();
         var family = [3]usize{ 0, 0, 0 };
         for (0..9) |a| for (0..4) |o| for (0..28) |s| for (0..10) |w| for (0..4) |d| {
-            try fixture.action.set(stopCells(2, a));
-            try fixture.operation.set(optionalStopCells(1, o));
-            try fixture.session.set(withoutAdmission(optionalStopCells(3, s)));
-            try fixture.owed.set(owedCells(w));
-            try fixture.direct.set(optionalStopCells(1, d));
+            try fixture.relations.action.set(.{rule_agreement.uniformCells(2, a)});
+            try fixture.relations.operation.set(.{rule_agreement.optionalUniformCells(1, o)});
+            try fixture.relations.session.set(.{rule_agreement.optionalCellsOver(&session_domains, s)});
+            try fixture.relations.owed.set(.{rule_agreement.optionalCellsOver(&owed_domains, w)});
+            try fixture.relations.direct.set(.{rule_agreement.optionalUniformCells(1, d)});
             const answer = try probe.answer(&fixture, null, false);
             family[@backingInt(answer)] += 1;
             if (answer == .yes and s == 0 and d == 0) owed_only += 1;
             worlds += 1;
         };
-        try expectSplit(family);
+        try rule_agreement.expectSplit(family);
         try std.testing.expect(owed_only > 0);
     }
 
     owed_only = 0;
     // sessionStopped with the admission selector: 9 Message rows x 82 session stops x 10 owed stops.
     {
-        const Probe = StopProbe("outer_message m", action_domain.sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{})));
+        const Probe = rule_agreement.RuleProbe("outer_message m", action_domain.sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{})));
         var probe = try Probe.open(database);
         defer probe.close();
         try fixture.clear();
         var family = [3]usize{ 0, 0, 0 };
         for (0..9) |m| for (0..82) |s| for (0..10) |w| {
-            try fixture.message.set(stopCells(2, m));
-            try fixture.session.set(optionalStopCells(4, s));
-            try fixture.owed.set(owedCells(w));
+            try fixture.relations.message.set(.{rule_agreement.uniformCells(2, m)});
+            try fixture.relations.session.set(.{rule_agreement.optionalUniformCells(4, s)});
+            try fixture.relations.owed.set(.{rule_agreement.optionalCellsOver(&owed_domains, w)});
             const answer = try probe.answer(&fixture, null, false);
             family[@backingInt(answer)] += 1;
             if (answer == .yes and s == 0) owed_only += 1;
             worlds += 1;
         };
-        try expectSplit(family);
+        try rule_agreement.expectSplit(family);
         try std.testing.expect(owed_only > 0);
     }
 
     // stopCompleted with the NULL literal and with ?1 (NULL, 1 or 2): 27 stops x 4 turns x 28 selected Actions, times 4 ends.
     {
-        const NullEnd = StopProbe("outer_stop stop LEFT JOIN outer_turn turn ON 1=1", action_domain.stopCompleted("stop", "turn", rules.of("NULL", .{})));
-        const ParamEnd = StopProbe("outer_stop stop LEFT JOIN outer_turn turn ON 1=1", action_domain.stopCompleted("stop", "turn", rules.of("?1", .{})));
+        const NullEnd = rule_agreement.RuleProbe("outer_stop stop LEFT JOIN outer_turn turn ON 1=1", action_domain.stopCompleted("stop", "turn", rules.of("NULL", .{})));
+        const ParamEnd = rule_agreement.RuleProbe("outer_stop stop LEFT JOIN outer_turn turn ON 1=1", action_domain.stopCompleted("stop", "turn", rules.of("?1", .{})));
         var null_end = try NullEnd.open(database);
         defer null_end.close();
         var param_end = try ParamEnd.open(database);
@@ -752,9 +507,9 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         try fixture.clear();
         var family = [3]usize{ 0, 0, 0 };
         for (0..27) |x| for (0..4) |t| for (0..28) |y| {
-            try fixture.stop.set(stopCells(3, x));
-            try fixture.turn.set(optionalStopCells(1, t));
-            try fixture.selected.set(optionalStopCells(3, y));
+            try fixture.relations.stop.set(.{rule_agreement.uniformCells(3, x)});
+            try fixture.relations.turn.set(.{rule_agreement.optionalUniformCells(1, t)});
+            try fixture.relations.selected.set(.{rule_agreement.optionalUniformCells(3, y)});
             family[@backingInt(try null_end.answer(&fixture, null, false))] += 1;
             worlds += 1;
             for (cell_domain) |value| {
@@ -762,7 +517,7 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
                 worlds += 1;
             }
         };
-        try expectSplit(family);
+        try rule_agreement.expectSplit(family);
     }
 
     // 40320 actionStopped + 7380 admission sessionStopped + 12096 stopCompleted worlds.
@@ -789,46 +544,11 @@ const consistent_operation_domains = [_][]const ?i64{ &consistent_ref_domain, &c
 /// Action value: admission_id, action_id, content_id.
 const consistent_value_domains = [_][]const ?i64{ &consistent_ref_domain, &consistent_ref_domain, &cell_domain };
 
-const ConsistentOuter = StopRelation("outer_message", &.{ "source_action_id", "session_ref", "content_id", "source_kind", "admission_id" });
-const ConsistentOperation = StopRelation("action_operation", &.{ "action_id", "session_ref", "background_position", "resolution_code", "resolution_content_id" });
-const ConsistentValue = StopRelation("action_value", &.{ "admission_id", "action_id", "content_id" });
-
-const ConsistentWorld = struct {
-    message: ConsistentOuter,
-    operation: ConsistentOperation,
-    value: ConsistentValue,
-
-    fn open(database: *c.sqlite3) !ConsistentWorld {
-        return .{
-            .message = try ConsistentOuter.open(database),
-            .operation = try ConsistentOperation.open(database),
-            .value = try ConsistentValue.open(database),
-        };
-    }
-
-    fn close(self: *ConsistentWorld) void {
-        self.message.close();
-        self.operation.close();
-        self.value.close();
-    }
-
-    fn tables(self: *const ConsistentWorld) [3]evaluator.Table {
-        return .{ self.message.table(), self.operation.table(), self.value.table() };
-    }
-
-    fn dump(self: *const ConsistentWorld) void {
-        self.message.dump();
-        self.operation.dump();
-        self.value.dump();
-        std.debug.print("\n", .{});
-    }
-};
-
-/// Index 0 is no row; index n > 0 is the row `cellsOver(domains, n - 1)`.
-fn optionalCellsOver(comptime domains: []const []const ?i64, index: usize) ?[domains.len]?i64 {
-    if (index == 0) return null;
-    return cellsOver(domains, index - 1);
-}
+const ConsistentWorld = rule_agreement.World(.{
+    .message = rule_agreement.Relation("outer_message", &.{ "source_action_id", "session_ref", "content_id", "source_kind", "admission_id" }, 1),
+    .operation = rule_agreement.Relation("action_operation", &.{ "action_id", "session_ref", "background_position", "resolution_code", "resolution_content_id" }, 1),
+    .value = rule_agreement.Relation("action_value", &.{ "admission_id", "action_id", "content_id" }, 1),
+});
 
 /// Equal and both present: SQL `=` is never true for NULL.
 fn sameCell(a: ?i64, b: ?i64) bool {
@@ -851,33 +571,31 @@ fn actionValueSourceMatches(outer: [5]?i64, operation: ?[5]?i64, value: ?[3]?i64
 }
 
 test "SH-180 the consistent-input rule answers every small world as SQLite does" {
-    var raw: ?*c.sqlite3 = null;
-    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
-    const database = raw.?;
+    const database = try rule_agreement.openDatabase();
     defer _ = c.sqlite3_close(database);
     var world = try ConsistentWorld.open(database);
     defer world.close();
-    const Probe = StopProbe("outer_message m", sourced_input.actionConsistent("m"));
+    const Probe = rule_agreement.RuleProbe("outer_message m", sourced_input.actionConsistent("m"));
     var probe = try Probe.open(database);
     defer probe.close();
 
     // 12 Message rows (3 x 1 x 1 x 4 x 1), each with an Operation row absent or one of 48 (2 x 2 x 2 x 2 x 3),
     // and an action value absent or one of 12 (2 x 2 x 3): 12 x 49 x 13 = 7644 worlds.
-    const outer_count = cellCount(&consistent_outer_domains);
-    const operation_count = cellCount(&consistent_operation_domains) + 1;
-    const value_count = cellCount(&consistent_value_domains) + 1;
+    const outer_count = rule_agreement.cellCount(&consistent_outer_domains);
+    const operation_count = rule_agreement.cellCount(&consistent_operation_domains) + 1;
+    const value_count = rule_agreement.cellCount(&consistent_value_domains) + 1;
     var family = [3]usize{ 0, 0, 0 };
     // Yes answers reached through each branch of the rule.
     var kind4_yes: usize = 0;
     var resolved_yes: usize = 0;
     var worlds: usize = 0;
     for (0..outer_count) |o| for (0..operation_count) |p| for (0..value_count) |v| {
-        const outer = cellsOver(&consistent_outer_domains, o);
-        const operation = optionalCellsOver(&consistent_operation_domains, p);
-        const value = optionalCellsOver(&consistent_value_domains, v);
-        try world.message.set(outer);
-        try world.operation.set(operation);
-        try world.value.set(value);
+        const outer = rule_agreement.cellsOver(&consistent_outer_domains, o);
+        const operation = rule_agreement.optionalCellsOver(&consistent_operation_domains, p);
+        const value = rule_agreement.optionalCellsOver(&consistent_value_domains, v);
+        try world.relations.message.set(.{outer});
+        try world.relations.operation.set(.{operation});
+        try world.relations.value.set(.{value});
         const answer = try probe.answer(&world, null, false);
         family[@backingInt(answer)] += 1;
         if (answer == .yes) {
@@ -886,7 +604,7 @@ test "SH-180 the consistent-input rule answers every small world as SQLite does"
         }
         worlds += 1;
     };
-    try expectSplit(family);
+    try rule_agreement.expectSplit(family);
     try std.testing.expect(kind4_yes > 0);
     try std.testing.expect(resolved_yes > 0);
     try std.testing.expectEqual(@as(usize, 7644), worlds);
@@ -910,40 +628,11 @@ const approval_turn_domains = [_][]const ?i64{&consistent_flag_domain};
 /// Message: session_ref, source_kind, admission_position.
 const approval_message_domains = [_][]const ?i64{ &consistent_ref_domain, &consistent_kind_domain, &approval_message_position_domain };
 
-const ApprovalOuter = StopRelation("outer_approval", &.{ "authorized", "resolution_code", "background_position", "session_ref", "approval_position" });
-const ApprovalTurn = StopRelation("outer_turn", &.{"outcome_code"});
-const ApprovalMessage = StopRelation("message_admission", &.{ "session_ref", "source_kind", "admission_position" });
-
-const ApprovalWorld = struct {
-    approval: ApprovalOuter,
-    turn: ApprovalTurn,
-    message: ApprovalMessage,
-
-    fn open(database: *c.sqlite3) !ApprovalWorld {
-        return .{
-            .approval = try ApprovalOuter.open(database),
-            .turn = try ApprovalTurn.open(database),
-            .message = try ApprovalMessage.open(database),
-        };
-    }
-
-    fn close(self: *ApprovalWorld) void {
-        self.approval.close();
-        self.turn.close();
-        self.message.close();
-    }
-
-    fn tables(self: *const ApprovalWorld) [3]evaluator.Table {
-        return .{ self.approval.table(), self.turn.table(), self.message.table() };
-    }
-
-    fn dump(self: *const ApprovalWorld) void {
-        self.approval.dump();
-        self.turn.dump();
-        self.message.dump();
-        std.debug.print("\n", .{});
-    }
-};
+const ApprovalWorld = rule_agreement.World(.{
+    .approval = rule_agreement.Relation("outer_approval", &.{ "authorized", "resolution_code", "background_position", "session_ref", "approval_position" }, 1),
+    .turn = rule_agreement.Relation("outer_turn", &.{"outcome_code"}, 1),
+    .message = rule_agreement.Relation("message_admission", &.{ "session_ref", "source_kind", "admission_position" }, 1),
+});
 
 /// The Approval conjuncts the Message does not touch: unauthorized, unresolved, and its Turn open or the Action backgrounded.
 fn approvalOpen(approval: [5]?i64, turn: [1]?i64) bool {
@@ -960,40 +649,38 @@ fn messageDeclines(approval: [5]?i64, message: ?[3]?i64) bool {
 }
 
 test "SH-180 the external-decision rule answers every small world as SQLite does" {
-    var raw: ?*c.sqlite3 = null;
-    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
-    const database = raw.?;
+    const database = try rule_agreement.openDatabase();
     defer _ = c.sqlite3_close(database);
     var world = try ApprovalWorld.open(database);
     defer world.close();
     const rule = comptime action_domain.externalDecisionEligible("a", "t");
     // The SQLite side strips the hint, so first prove the hint is present, exactly once, for the strip to remove.
     if (comptime std.mem.count(u8, rules.render(rule), " @index(message_admission_position)") != 1) @compileError("the external-decision rule should carry its message_admission_position hint exactly once");
-    const Probe = StopProbe("outer_approval a LEFT JOIN outer_turn t ON 1=1", rule);
+    const Probe = rule_agreement.RuleProbe("outer_approval a LEFT JOIN outer_turn t ON 1=1", rule);
     var probe = try Probe.open(database);
     defer probe.close();
 
     // 16 Approval rows (2 x 2 x 2 x 1 x 2) x 2 Turn rows x 33 Message rows (absent, or 2 x 4 x 4 = 32): 1056 worlds.
-    const approval_count = cellCount(&approval_domains);
-    const turn_count = cellCount(&approval_turn_domains);
-    const message_count = cellCount(&approval_message_domains) + 1;
+    const approval_count = rule_agreement.cellCount(&approval_domains);
+    const turn_count = rule_agreement.cellCount(&approval_turn_domains);
+    const message_count = rule_agreement.cellCount(&approval_message_domains) + 1;
     var family = [3]usize{ 0, 0, 0 };
     // Answers of no where the Approval is otherwise open and an admitted Message alone declines it.
     var declined_only: usize = 0;
     var worlds: usize = 0;
     for (0..approval_count) |a| for (0..turn_count) |t| for (0..message_count) |m| {
-        const approval = cellsOver(&approval_domains, a);
-        const turn = cellsOver(&approval_turn_domains, t);
-        const message = optionalCellsOver(&approval_message_domains, m);
-        try world.approval.set(approval);
-        try world.turn.set(turn);
-        try world.message.set(message);
+        const approval = rule_agreement.cellsOver(&approval_domains, a);
+        const turn = rule_agreement.cellsOver(&approval_turn_domains, t);
+        const message = rule_agreement.optionalCellsOver(&approval_message_domains, m);
+        try world.relations.approval.set(.{approval});
+        try world.relations.turn.set(.{turn});
+        try world.relations.message.set(.{message});
         const answer = try probe.answer(&world, null, false);
         family[@backingInt(answer)] += 1;
         if (answer == .no and approvalOpen(approval, turn) and messageDeclines(approval, message)) declined_only += 1;
         worlds += 1;
     };
-    try expectSplit(family);
+    try rule_agreement.expectSplit(family);
     try std.testing.expect(declined_only > 0);
     try std.testing.expectEqual(@as(usize, 1056), worlds);
 }
@@ -1006,40 +693,13 @@ const tool_call_domains = [_][]const ?i64{ &cell_domain, &cell_domain };
 /// Action: background_position, acceptance_position, background_content_id, resolution_content_id.
 const tool_action_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &cell_domain };
 
-const ToolCall = StopRelation("outer_call", &.{ "acceptance_position", "rejection_content_id" });
-const ToolAction = StopRelation("outer_action", &.{ "background_position", "acceptance_position", "background_content_id", "resolution_content_id" });
-
-const ToolWorld = struct {
-    call: ToolCall,
-    action: ToolAction,
-
-    fn open(database: *c.sqlite3) !ToolWorld {
-        return .{
-            .call = try ToolCall.open(database),
-            .action = try ToolAction.open(database),
-        };
-    }
-
-    fn close(self: *ToolWorld) void {
-        self.call.close();
-        self.action.close();
-    }
-
-    fn tables(self: *const ToolWorld) [2]evaluator.Table {
-        return .{ self.call.table(), self.action.table() };
-    }
-
-    fn dump(self: *const ToolWorld) void {
-        self.call.dump();
-        self.action.dump();
-        std.debug.print("\n", .{});
-    }
-};
+const ToolWorld = rule_agreement.World(.{
+    .call = rule_agreement.Relation("outer_call", &.{ "acceptance_position", "rejection_content_id" }, 1),
+    .action = rule_agreement.Relation("outer_action", &.{ "background_position", "acceptance_position", "background_content_id", "resolution_content_id" }, 1),
+});
 
 test "SH-180 the tool-fulfillment rule answers every small world as SQLite does" {
-    var raw: ?*c.sqlite3 = null;
-    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
-    const database = raw.?;
+    const database = try rule_agreement.openDatabase();
     defer _ = c.sqlite3_close(database);
     var world = try ToolWorld.open(database);
     defer world.close();
@@ -1048,29 +708,29 @@ test "SH-180 the tool-fulfillment rule answers every small world as SQLite does"
         .p = tool_fulfillment.position("c", "a"),
         .c = tool_fulfillment.content("c", "a"),
     });
-    const Probe = StopProbe("outer_call c LEFT JOIN outer_action a ON 1=1", rule);
+    const Probe = rule_agreement.RuleProbe("outer_call c LEFT JOIN outer_action a ON 1=1", rule);
     var probe = try Probe.open(database);
     defer probe.close();
 
     // 9 call rows (3 x 3), each with the Action absent or one of 81 rows (3 x 3 x 3 x 3): 9 x 82 = 738 worlds.
-    const call_count = cellCount(&tool_call_domains);
-    const action_count = cellCount(&tool_action_domains) + 1;
+    const call_count = rule_agreement.cellCount(&tool_call_domains);
+    const action_count = rule_agreement.cellCount(&tool_action_domains) + 1;
     var family = [3]usize{ 0, 0, 0 };
     // Yes answers where the call's acceptance position is NULL, so the Action's fallback supplies the position.
     var fallback_yes: usize = 0;
     var worlds: usize = 0;
     for (0..call_count) |call_index| for (0..action_count) |action_index| {
-        const call_cells = cellsOver(&tool_call_domains, call_index);
-        const action_cells = optionalCellsOver(&tool_action_domains, action_index);
-        try world.call.set(call_cells);
-        try world.action.set(action_cells);
+        const call_cells = rule_agreement.cellsOver(&tool_call_domains, call_index);
+        const action_cells = rule_agreement.optionalCellsOver(&tool_action_domains, action_index);
+        try world.relations.call.set(.{call_cells});
+        try world.relations.action.set(.{action_cells});
         const answer = try probe.answer(&world, 1, true);
         family[@backingInt(answer)] += 1;
         if (answer == .yes and call_cells[0] == null) fallback_yes += 1;
         worlds += 1;
     };
-    try expectSplit(family);
-    try std.testing.expect(family[@backingInt(StopAnswer.unknown)] > 0);
+    try rule_agreement.expectSplit(family);
+    try std.testing.expect(family[@backingInt(rule_agreement.Answer.unknown)] > 0);
     try std.testing.expect(fallback_yes > 0);
     try std.testing.expectEqual(@as(usize, 738), worlds);
 }
@@ -1081,52 +741,90 @@ test "SH-180 the tool-fulfillment rule answers every small world as SQLite does"
 const case_domain = [_]?i64{ null, 0, 1, 2, 3 };
 const case_domains = [_][]const ?i64{ &case_domain, &case_domain, &case_domain };
 
-const CaseOuter = StopRelation("outer_case", &.{ "a", "b", "c" });
-
-const CaseWorld = struct {
-    outer: CaseOuter,
-
-    fn open(database: *c.sqlite3) !CaseWorld {
-        return .{ .outer = try CaseOuter.open(database) };
-    }
-
-    fn close(self: *CaseWorld) void {
-        self.outer.close();
-    }
-
-    fn tables(self: *const CaseWorld) [1]evaluator.Table {
-        return .{self.outer.table()};
-    }
-
-    fn dump(self: *const CaseWorld) void {
-        self.outer.dump();
-        std.debug.print("\n", .{});
-    }
-};
+const CaseWorld = rule_agreement.World(.{
+    .outer = rule_agreement.Relation("outer_case", &.{ "a", "b", "c" }, 1),
+});
 
 test "SH-180 a CASE rule answers every small world as SQLite does" {
-    var raw: ?*c.sqlite3 = null;
-    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
-    const database = raw.?;
+    const database = try rule_agreement.openDatabase();
     defer _ = c.sqlite3_close(database);
     var world = try CaseWorld.open(database);
     defer world.close();
     const rule = comptime rules.of("CASE WHEN o.a=1 THEN o.b WHEN o.a IS NULL THEN 0 ELSE o.c END>1", .{});
-    const Probe = StopProbe("outer_case o", rule);
+    const Probe = rule_agreement.RuleProbe("outer_case o", rule);
     var probe = try Probe.open(database);
     defer probe.close();
 
     // 5 x 5 x 5 rows of the outer table, or no row: 126 worlds.
-    const row_count = cellCount(&case_domains) + 1;
+    const row_count = rule_agreement.cellCount(&case_domains) + 1;
     var family = [3]usize{ 0, 0, 0 };
     var worlds: usize = 0;
     for (0..row_count) |index| {
-        try world.outer.set(optionalCellsOver(&case_domains, index));
+        try world.relations.outer.set(.{rule_agreement.optionalCellsOver(&case_domains, index)});
         const answer = try probe.answer(&world, null, false);
         family[@backingInt(answer)] += 1;
         worlds += 1;
     }
-    try expectSplit(family);
-    try std.testing.expect(family[@backingInt(StopAnswer.unknown)] > 0);
+    try rule_agreement.expectSplit(family);
+    try std.testing.expect(family[@backingInt(rule_agreement.Answer.unknown)] > 0);
     try std.testing.expectEqual(@as(usize, 126), worlds);
+}
+
+// SH-180: a scalar subquery, over the outer Message row and a table of up to two session_stop rows.
+
+const scalar_admission_domain = [_]?i64{ null, 2 };
+const scalar_outer_domains = [_][]const ?i64{ &scalar_admission_domain, &consistent_ref_domain };
+const scalar_stop_domains = [_][]const ?i64{ &cell_domain, &cell_domain };
+
+const ScalarWorld = rule_agreement.World(.{
+    .message = OuterMessage,
+    .stops = rule_agreement.Relation("session_stop", &.{ "session_ref", "admission_cutoff" }, 2),
+});
+
+/// Whether a stop row belongs to the Message's Session: its session_ref is the Message's, and NULL matches nothing.
+fn stopOf(outer: [2]?i64, row: ?[2]?i64) bool {
+    const stop = row orelse return false;
+    const session = outer[1] orelse return false;
+    return stop[0] == session;
+}
+
+/// Two stops of the Message's Session with equal cutoffs, NULL included: the ORDER BY ties, and both give the same value.
+fn stopTie(outer: [2]?i64, rows: [2]?[2]?i64) bool {
+    if (!stopOf(outer, rows[0]) or !stopOf(outer, rows[1])) return false;
+    return rows[0].?[1] == rows[1].?[1];
+}
+
+test "SH-180 a scalar-subquery rule answers every small world as SQLite does" {
+    const database = try rule_agreement.openDatabase();
+    defer _ = c.sqlite3_close(database);
+    var world = try ScalarWorld.open(database);
+    defer world.close();
+    // The Message's admission_id must exceed the Session's newest stop cutoff, or 0 when it has no stop.
+    const beyond_newest = comptime rules.of("m.admission_id>coalesce((SELECT s.admission_cutoff FROM session_stop s WHERE s.session_ref=m.session_ref ORDER BY s.admission_cutoff DESC LIMIT 1),0)", .{});
+    const Probe = rule_agreement.RuleProbe("outer_message m", beyond_newest);
+    var probe = try Probe.open(database);
+    defer probe.close();
+
+    // 4 Message rows (2 x 2), and each of two stop slots absent or one of 9 rows (3 x 3): 4 x 10 x 10 = 400 worlds.
+    const outer_count = rule_agreement.cellCount(&scalar_outer_domains);
+    const slot_count = rule_agreement.cellCount(&scalar_stop_domains) + 1;
+    var family = [3]usize{ 0, 0, 0 };
+    var two_matches: usize = 0;
+    var ties: usize = 0;
+    var worlds: usize = 0;
+    for (0..outer_count) |o| for (0..slot_count) |a| for (0..slot_count) |b| {
+        const outer = rule_agreement.cellsOver(&scalar_outer_domains, o);
+        const rows = [2]?[2]?i64{ rule_agreement.optionalCellsOver(&scalar_stop_domains, a), rule_agreement.optionalCellsOver(&scalar_stop_domains, b) };
+        try world.relations.message.set(.{outer});
+        try world.relations.stops.set(rows);
+        worlds += 1;
+        if (stopTie(outer, rows)) ties += 1;
+        const answer = try probe.answer(&world, null, false);
+        family[@backingInt(answer)] += 1;
+        if (stopOf(outer, rows[0]) and stopOf(outer, rows[1])) two_matches += 1;
+    };
+    try rule_agreement.expectSplit(family);
+    try std.testing.expect(two_matches > 0);
+    try std.testing.expect(ties > 0);
+    try std.testing.expectEqual(@as(usize, 400), worlds);
 }

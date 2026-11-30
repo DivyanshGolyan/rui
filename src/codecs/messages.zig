@@ -678,7 +678,6 @@ fn violation(stream: *Stream, out: *codec_abi.Normalized, reason: Reason) void {
     out.* = .{ .discard = stream.phase == .in_block };
     if (out.discard) stream.document = 0;
     out.literal(invalidText(reason));
-    out.whole = true;
 }
 
 fn emitLiteral(stream: *Stream, out: *codec_abi.Normalized, bytes: []const u8) void {
@@ -696,29 +695,45 @@ fn orderError(stream: *const Stream) anyerror {
     return reasonError(if (stream.phase == .stopped) .late_provider_output else .contradictory_provider_output);
 }
 
+// Each event reports whether it ends a unit the reader must emit alone; normalize records it once.
 pub fn normalize(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) void {
     out.* = .{};
-    normalizeEvent(stream, data, out) catch |err| violation(stream, out, reasonOf(err));
+    out.whole = normalizeEvent(stream, data, out) catch |err| blk: {
+        violation(stream, out, reasonOf(err));
+        break :blk true;
+    };
 }
 
-fn normalizeEvent(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
+fn normalizeEvent(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) anyerror!bool {
     try scanEvent(stream, data);
     const type_member = try required(&stream.scan, .type);
     if (type_member.kind != .string) return reasonError(.expected_json_string);
-    const event = std.meta.stringToEnum(EventType, type_member.decoded() orelse return) orelse return;
+    const event = std.meta.stringToEnum(EventType, type_member.decoded() orelse return false) orelse return false;
     switch (event) {
-        .ping => {},
-        .message_start => try messageStart(stream, data),
-        .content_block_start => try blockStart(stream, data, out),
-        .content_block_delta => try blockDelta(stream, data, out),
-        .content_block_stop => try blockStop(stream, out),
-        .message_delta => try messageDelta(stream, data),
-        .message_stop => try messageStop(stream, out),
+        .ping => return false,
+        .message_start => {
+            try messageStart(stream, data);
+            return false;
+        },
+        .content_block_start => {
+            try blockStart(stream, data, out);
+            return false;
+        },
+        .content_block_delta => {
+            try blockDelta(stream, data, out);
+            return false;
+        },
+        .content_block_stop => return blockStop(stream, out),
+        .message_delta => {
+            try messageDelta(stream, data);
+            return false;
+        },
+        .message_stop => return messageStop(stream, out),
         .@"error" => {
             out.discard = stream.phase == .in_block;
             if (out.discard) stream.document = 0;
             out.copy(.{ .start = 0, .length = data.len });
-            out.whole = true;
+            return true;
         },
     }
 }
@@ -821,7 +836,7 @@ fn blockDelta(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) any
     _ = data;
 }
 
-fn blockStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!void {
+fn blockStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!bool {
     const next = stream.phase.next(.content_block_stop) orelse return orderError(stream);
     try expectIndex(&stream.scan, .index, stream.block_index);
     switch (stream.block) {
@@ -833,10 +848,10 @@ fn blockStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!void {
         .redacted_thinking => {},
         .tool_use => emitLiteral(stream, out, if (stream.arguments == 0) "{}\"}" else "\"}"),
     }
-    out.whole = true;
     stream.document = 0;
     stream.next_index += 1;
     stream.phase = next;
+    return true;
 }
 
 fn messageDelta(stream: *Stream, data: []const u8) anyerror!void {
@@ -880,14 +895,14 @@ fn detailCopy(comptime Buf: type, data: []const u8, scan: *const Scan, slot: Slo
     return copy;
 }
 
-fn messageStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!void {
+fn messageStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!bool {
     const next = stream.phase.next(.message_stop) orelse return orderError(stream);
     var writer: std.Io.Writer = .fixed(&stream.tail);
     writeCompleted(stream, &writer) catch return reasonError(.provider_value_too_long);
     out.literal(writer.buffered());
-    out.whole = true;
     stream.document = 0;
     stream.phase = next;
+    return true;
 }
 
 fn writeCompleted(stream: *const Stream, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1429,4 +1444,50 @@ test "CM-79 each stream event is accepted only in the phase that allows it, and 
             };
         }
     }
+}
+
+test "CM-85 an event is whole, ready to emit alone, exactly when it closes a block or the message or faults" {
+    const text_start = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}";
+    const text_delta = "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}";
+    const block_stop = "{\"type\":\"content_block_stop\",\"index\":0}";
+    const message_delta = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}";
+    const message_stop = "{\"type\":\"message_stop\"}";
+    const ping = "{\"type\":\"ping\"}";
+    const error_event = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}";
+    const malformed = "{\"type\":\"content_block_stop\",\"index\":0}{";
+    const Event = struct { data: []const u8, outcome: []const u8, whole: bool };
+    const sequences = [_][]const Event{
+        &.{
+            .{ .data = start_message, .outcome = accepted, .whole = false },
+            .{ .data = ping, .outcome = accepted, .whole = false },
+            .{ .data = text_start, .outcome = accepted, .whole = false },
+            .{ .data = text_delta, .outcome = accepted, .whole = false },
+            .{ .data = block_stop, .outcome = accepted, .whole = true },
+            .{ .data = message_delta, .outcome = accepted, .whole = false },
+            .{ .data = message_stop, .outcome = accepted, .whole = true },
+            .{ .data = text_start, .outcome = late, .whole = true },
+        },
+        &.{
+            .{ .data = start_message, .outcome = accepted, .whole = false },
+            .{ .data = message_stop, .outcome = contradictory, .whole = true },
+        },
+        &.{
+            .{ .data = start_message, .outcome = accepted, .whole = false },
+            .{ .data = error_event, .outcome = accepted, .whole = true },
+        },
+    };
+    for (sequences) |sequence| {
+        var stream = begin(.assistant_response);
+        for (sequence) |step_| {
+            var out: codec_abi.Normalized = .{};
+            normalize(&stream, step_.data, &out);
+            try std.testing.expectEqualStrings(step_.outcome, streamOutcome(&out));
+            try std.testing.expectEqual(step_.whole, out.whole);
+        }
+    }
+    var fault_stream = begin(.assistant_response);
+    var fault: codec_abi.Normalized = .{};
+    normalize(&fault_stream, malformed, &fault);
+    try std.testing.expect(!std.mem.eql(u8, accepted, streamOutcome(&fault)));
+    try std.testing.expectEqual(true, fault.whole);
 }

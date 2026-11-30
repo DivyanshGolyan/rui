@@ -147,6 +147,8 @@ pub const State = struct {
     }
 };
 
+const Area = @FieldType(State, "area");
+
 pub const Facts = struct {
     session_open: bool = false,
     settings: Settings = .{},
@@ -221,19 +223,22 @@ pub const Effects = struct {
 
 pub const Pane = enum { overview, session, settings, sign_in };
 
-pub fn pane(layer: Layer, session_open: bool) Pane {
-    return switch (layer) {
-        .main => if (session_open) .session else .overview,
+/// The pane in front: a covering layer's page, or else the main column's pane.
+pub fn mainPane(state: State, session_open: bool, wide: bool) Pane {
+    return switch (state.layer) {
+        .main => backgroundPane(state, session_open, wide),
         .settings => .settings,
         .sign_in => .sign_in,
     };
 }
 
-pub fn mainPane(state: State, session_open: bool, wide: bool) Pane {
-    return pane(state.layer, session_open and (wide or switch (state.area) {
+/// The main column's pane, which a covering layer draws over without changing.
+pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
+    const chat_shown = session_open and (wide or switch (state.area) {
         .list, .settings_row => false,
         else => true,
-    }));
+    });
+    return if (chat_shown) .session else .overview;
 }
 
 fn navigated(layer: Layer, page: Effects.Page) Effects {
@@ -245,14 +250,19 @@ fn navigated(layer: Layer, page: Effects.Page) Effects {
     return .{ .page = page, .focus = top, .redraw = true };
 }
 
+/// The one transition for the input state: every write to `area` and `layer` happens in `transition`.
 pub fn step(state: *State, facts: Facts, input: Input) Effects {
-    const effects = stepInner(state, facts, input);
+    const effects = transition(state, facts, input);
     if (effects.field) |field| state.field = field;
     return effects;
 }
 
-fn stepInner(state: *State, facts: Facts, input: Input) Effects {
-    if (input == .focus_chat and state.layer == .main) return if (facts.session_open) focusChat(state) else .{};
+fn transition(state: *State, facts: Facts, input: Input) Effects {
+    if (input == .focus_chat and state.layer == .main) {
+        if (!facts.session_open) return .{};
+        state.area = .main;
+        return .{ .focus = .main, .redraw = true };
+    }
     switch (input) {
         .footer => |interaction| {
             const decision = footerInput(state.field, interaction.has_effort, interaction.input);
@@ -263,9 +273,9 @@ fn stepInner(state: *State, facts: Facts, input: Input) Effects {
         .footer_tab => |interaction| {
             const order = [_]Target{ .input, .model, .effort };
             const target = tabNext(order[0..if (interaction.has_effort) @as(usize, 3) else 2], currentFocus(state.*), interaction.reverse).?;
-            var effect: Effects = .{};
-            chooseFocus(state, target, &effect);
-            return effect;
+            const focus = focusFor(target, .{});
+            state.area = focus.area;
+            return focus.effects;
         },
         .focus_input => {
             if (state.layer != .main) return .{};
@@ -333,15 +343,36 @@ fn stepInner(state: *State, facts: Facts, input: Input) Effects {
     }
     if (input == .mouse and (input.mouse == .click or input.mouse == .list_click or input.mouse == .chat_click) and state.pasting) return .{ .route = .swallow };
     if (state.layer == .sign_in) return .{ .route = .sign_in };
-    if (input == .key and state.layer == .settings) return settingsKey(state, facts, input.key);
+    if (input == .key and state.layer == .settings) {
+        const page = facts.settings;
+        const key = input.key;
+        if (state.pasting) return if (page.takes_paste) .{} else .{ .route = .swallow };
+        const closes = key.named == .escape or key.named == .ctrl_g;
+        if (closes and page.reference_open) return .{ .page = .close_reference, .route = .swallow, .redraw = true };
+        if (closes and page.choice_open) return .{ .page = .cancel_choice, .route = .swallow, .redraw = true };
+        if (closes and !page.upgrade_takes_escape) {
+            state.layer = .main;
+            var closed = navigated(state.layer, .reset);
+            closed.route = .swallow;
+            return closed;
+        }
+        if (key.printable and facts.session_open and !page.takes_key) {
+            state.layer = .main;
+            state.area = .main;
+            state.field = .input;
+            return .{ .page = .reset, .focus = .main, .field = .input, .route = .{ .session = .{ .under = .main, .pasted = false } }, .redraw = true };
+        }
+        if (!page.takes_key) return .{ .route = app_keys, .redraw = true };
+        return .{};
+    }
     if (state.layer == .main and !state.pasting and input == .key and !(facts.frame.modal and facts.session_open) and (input.key.named == .alt_up or input.key.named == .alt_down or input.key.named == .alt_question))
         return .{ .route = .{ .overview = .{ .under = .main, .pasted = false, .wide = facts.wide, .list_origin = state.listFocused() or !facts.session_open } } };
     if (input == .key and !state.pasting and !facts.frame.modal) {
         const move = if (facts.accepts_tab and state.area == .main and state.field == .input and input.key.named == .tab) null else if (input.key.named) |name| keys.get(name) else null;
         if (move) |direction| if (tabNext(facts.frame.slice(), currentFocus(state.*), direction == .previous)) |target| {
-            var effect: Effects = .{ .route = .swallow, .redraw = true };
-            chooseFocus(state, target, &effect);
-            return effect;
+            const focus = focusFor(target, .{ .route = .swallow, .redraw = true });
+            state.area = focus.area;
+            return focus.effects;
         };
         switch (state.area) {
             .settings_row, .button => {
@@ -358,10 +389,10 @@ fn stepInner(state: *State, facts: Facts, input: Input) Effects {
     }
 
     if (state.layer == .main and input == .mouse and !facts.frame.modal and facts.mouse_target != null and (input.mouse == .click or input.mouse == .list_click or input.mouse == .chat_click)) {
-        var effect: Effects = .{ .redraw = true };
         const target = facts.mouse_target.?;
-        chooseFocus(state, if (target == .model or target == .effort) .input else target, &effect);
-        return effect;
+        const focus = focusFor(if (target == .model or target == .effort) .input else target, .{ .redraw = true });
+        state.area = focus.area;
+        return focus.effects;
     }
     if (state.layer == .main and input == .paste_start and !facts.frame.modal and (state.area == .button or state.area == .settings_row)) {
         state.area = .main;
@@ -398,61 +429,38 @@ pub fn currentFocus(state: State) Target {
     };
 }
 
-fn chooseFocus(state: *State, target: Target, effect: *Effects) void {
+const Focused = struct { area: Area, effects: Effects };
+
+/// Where focus lands for `target`, and the effects that go with it. Callers store `area`.
+fn focusFor(target: Target, base: Effects) Focused {
+    var effects = base;
     switch (target) {
         .list => {
-            state.area = .list;
-            effect.focus = .list;
+            effects.focus = .list;
+            return .{ .area = .list, .effects = effects };
         },
         .settings_row => {
-            state.area = .settings_row;
-            effect.focus = .list;
+            effects.focus = .list;
+            return .{ .area = .settings_row, .effects = effects };
         },
         .input, .model, .effort => {
-            state.area = .main;
-            effect.field = switch (target) {
+            effects.field = switch (target) {
                 .input => .input,
                 .model => .model,
                 .effort => .effort,
                 else => unreachable,
             };
-            effect.focus = .main;
+            effects.focus = .main;
+            return .{ .area = .main, .effects = effects };
         },
         else => {
-            state.area = .{ .button = target };
-            effect.focus = .list;
+            effects.focus = .list;
+            return .{ .area = .{ .button = target }, .effects = effects };
         },
     }
-}
-
-fn focusChat(state: *State) Effects {
-    state.area = .main;
-    return .{ .focus = .main, .redraw = true };
 }
 
 const app_keys: Effects.Route = .{ .overview = .{ .under = .settings, .pasted = false } };
-
-fn settingsKey(state: *State, facts: Facts, key: Input.Key) Effects {
-    const page = facts.settings;
-    if (state.pasting) return if (page.takes_paste) .{} else .{ .route = .swallow };
-    const closes = key.named == .escape or key.named == .ctrl_g;
-    if (closes and page.reference_open) return .{ .page = .close_reference, .route = .swallow, .redraw = true };
-    if (closes and page.choice_open) return .{ .page = .cancel_choice, .route = .swallow, .redraw = true };
-    if (closes and !page.upgrade_takes_escape) {
-        state.layer = .main;
-        var closed = navigated(state.layer, .reset);
-        closed.route = .swallow;
-        return closed;
-    }
-    if (key.printable and facts.session_open and !page.takes_key) {
-        state.layer = .main;
-        state.area = .main;
-        state.field = .input;
-        return .{ .page = .reset, .focus = .main, .field = .input, .route = .{ .session = .{ .under = .main, .pasted = false } }, .redraw = true };
-    }
-    if (!page.takes_key) return .{ .route = app_keys, .redraw = true };
-    return .{};
-}
 
 pub fn sui4RootRouting() !void {
     const LayerCase = enum { main, settings, sign_in_over_main, sign_in_over_settings };
@@ -588,16 +596,13 @@ pub fn sui4RootRouting() !void {
         const pasting = event == .pasted_printable or event == .pasted_enter or event == .pasted_click or event == .paste_end;
         var state: State = .{ .layer = Case.layer(layer), .pasting = pasting };
         const effects = step(&state, Case.facts(session, page, event), Case.input(event));
-        const shown_pane: Pane = switch (state.layer) {
-            .main => if (session) .session else .overview,
-            .settings => .settings,
-            .sign_in => .sign_in,
-        };
-        try std.testing.expectEqual(shown_pane, pane(state.layer, session));
+        const main_pane: Pane = if (session) .session else .overview;
+        try std.testing.expectEqual(main_pane, backgroundPane(state, session, true));
+        const tag = std.meta.activeTag(state.layer);
         if (effects.focus) |focus| try std.testing.expect(switch (focus) {
-            .main, .list => shown_pane == .overview or shown_pane == .session,
-            .settings => shown_pane == .settings,
-            .sign_in => shown_pane == .sign_in,
+            .main, .list => tag == .main,
+            .settings => tag == .settings,
+            .sign_in => tag == .sign_in,
         });
         try std.testing.expectEqual(row.effects, effects);
         try std.testing.expectEqual(Case.layer(row.layer orelse layer), state.layer);
@@ -624,6 +629,126 @@ pub fn sui4RootRouting() !void {
         try std.testing.expectEqual(Case.layer(expected.layer), state.layer);
         try std.testing.expectEqual(expected.pasting, state.pasting);
     }
+}
+
+test "SUI-243 every layer, area and input moves the state as the table says" {
+    const LayerCase = enum { main, settings, sign_in_over_main, sign_in_over_settings };
+    const AreaCase = enum { main, list, settings_row, button };
+    const Event = enum { printable, enter, escape, ctrl_g, tab, footer_tab, footer_text, paste_start, paste_end, click_list, list_click, chat_click, wheel, key_release, colors, other, back_to_list, session_closed, focus_input, focus_chat, show_main, open_settings, open_sign_in, close_sign_in, signed_in };
+    const Row = struct {
+        layers: []const LayerCase = std.enums.values(LayerCase),
+        areas: []const AreaCase = std.enums.values(AreaCase),
+        events: []const Event,
+        layer: ?LayerCase = null,
+        area: ?AreaCase = null,
+    };
+    const table = [_]Row{
+        .{ .events = &.{ .footer_tab, .footer_text }, .area = .main },
+        .{ .layers = &.{.main}, .events = &.{ .back_to_list, .list_click, .click_list }, .area = .list },
+        .{ .events = &.{.session_closed}, .area = .list },
+        .{ .layers = &.{.main}, .events = &.{ .focus_input, .chat_click, .focus_chat, .show_main }, .area = .main },
+        .{ .layers = &.{ .main, .settings }, .events = &.{.open_settings}, .layer = .settings, .area = .main },
+        .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{.open_settings}, .layer = .sign_in_over_settings, .area = .main },
+        .{ .layers = &.{ .main, .sign_in_over_main }, .events = &.{.open_sign_in}, .layer = .sign_in_over_main, .area = .main },
+        .{ .layers = &.{ .settings, .sign_in_over_settings }, .events = &.{.open_sign_in}, .layer = .sign_in_over_settings, .area = .main },
+        .{ .layers = &.{.settings}, .events = &.{ .show_main, .focus_chat }, .layer = .main, .area = .main },
+        .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .show_main, .focus_chat }, .layer = .sign_in_over_main, .area = .main },
+        .{ .events = &.{.signed_in}, .layer = .main, .area = .main },
+        .{ .layers = &.{ .main, .settings }, .events = &.{.close_sign_in} },
+        .{ .layers = &.{.sign_in_over_main}, .events = &.{.close_sign_in}, .layer = .main },
+        .{ .layers = &.{.sign_in_over_settings}, .events = &.{.close_sign_in}, .layer = .settings },
+        .{ .layers = &.{.settings}, .events = &.{.printable}, .layer = .main, .area = .main },
+        .{ .layers = &.{.settings}, .events = &.{ .escape, .ctrl_g }, .layer = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .settings_row, .button }, .events = &.{ .printable, .escape, .ctrl_g, .tab, .paste_start }, .area = .main },
+        .{ .layers = &.{.main}, .areas = &.{ .main, .list }, .events = &.{ .printable, .escape, .ctrl_g, .tab, .paste_start } },
+        .{ .layers = &.{ .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .printable, .escape, .ctrl_g } },
+        .{ .layers = &.{ .settings, .sign_in_over_main, .sign_in_over_settings }, .events = &.{ .enter, .tab, .paste_start, .paste_end, .wheel, .key_release, .back_to_list, .list_click, .click_list, .chat_click, .focus_input } },
+        .{ .layers = &.{.main}, .events = &.{ .enter, .paste_end, .wheel, .key_release } },
+        .{ .events = &.{ .colors, .other } },
+    };
+    const layerOf = struct {
+        fn f(case: LayerCase) Layer {
+            return switch (case) {
+                .main => .main,
+                .settings => .settings,
+                .sign_in_over_main => .{ .sign_in = .{ .over = .main } },
+                .sign_in_over_settings => .{ .sign_in = .{ .over = .settings } },
+            };
+        }
+    }.f;
+    const inputOf = struct {
+        fn f(event: Event) Input {
+            return switch (event) {
+                .printable => .{ .key = .{ .named = null, .printable = true } },
+                .enter => .{ .key = .{ .named = null, .enter = true } },
+                .escape => .{ .key = .{ .named = .escape } },
+                .ctrl_g => .{ .key = .{ .named = .ctrl_g } },
+                .tab => .{ .key = .{ .named = .tab } },
+                .footer_tab => .{ .footer_tab = .{ .has_effort = true, .reverse = false } },
+                .footer_text => .{ .footer = .{ .has_effort = true, .input = .text } },
+                .paste_start => .paste_start,
+                .paste_end => .paste_end,
+                .click_list => .{ .mouse = .click },
+                .list_click => .{ .mouse = .list_click },
+                .chat_click => .{ .mouse = .chat_click },
+                .wheel => .{ .mouse = .wheel },
+                .key_release => .key_release,
+                .colors => .colors,
+                .other => .other,
+                .back_to_list => .back_to_list,
+                .session_closed => .session_closed,
+                .focus_input => .focus_input,
+                .focus_chat => .focus_chat,
+                .show_main => .show_main,
+                .open_settings => .open_settings,
+                .open_sign_in => .open_sign_in,
+                .close_sign_in => .close_sign_in,
+                .signed_in => .signed_in,
+            };
+        }
+    }.f;
+    var covered: std.EnumSet(Event) = .empty;
+    for (table) |row| for (row.events) |event| covered.insert(event);
+    try std.testing.expect(covered.eql(.full));
+
+    var used: [table.len]bool = @splat(false);
+    for (std.enums.values(LayerCase)) |layer_case| for (std.enums.values(AreaCase)) |area_case| for (std.enums.values(Target)) |target| {
+        if (area_case != .button and target != .list) continue;
+        const area: Area = switch (area_case) {
+            .main => .main,
+            .list => .list,
+            .settings_row => .settings_row,
+            .button => .{ .button = target },
+        };
+        for (std.enums.values(Event)) |event| {
+            const start: State = .{ .layer = layerOf(layer_case), .area = area };
+            var found: ?usize = null;
+            for (table, 0..) |row, at| {
+                if (std.mem.indexOfScalar(LayerCase, row.layers, layer_case) == null) continue;
+                if (std.mem.indexOfScalar(AreaCase, row.areas, area_case) == null) continue;
+                if (std.mem.indexOfScalar(Event, row.events, event) == null) continue;
+                try std.testing.expectEqual(@as(?usize, null), found);
+                found = at;
+            }
+            const row = table[found orelse return error.NoTableRow];
+            used[found.?] = true;
+
+            const facts: Facts = .{ .session_open = true, .wide = true, .mouse_target = if (event == .click_list) .list else null };
+            var next = start;
+            _ = step(&next, facts, inputOf(event));
+
+            const want_layer = if (row.layer) |case| layerOf(case) else start.layer;
+            const want_area: Area = if (row.area) |case| switch (case) {
+                .main => .main,
+                .list => .list,
+                .settings_row => .settings_row,
+                .button => unreachable,
+            } else start.area;
+            try std.testing.expect(std.meta.eql(next.layer, want_layer));
+            try std.testing.expect(std.meta.eql(next.area, want_area));
+        }
+    };
+    for (used) |hit| try std.testing.expect(hit);
 }
 
 test "Layer answers settings and sign-in open from the one union" {
@@ -729,9 +854,9 @@ test "App input Tab order follows each drawn frame at wide and narrow widths and
         }
         for (frame.slice(), 0..) |target, index| for ([_]bool{ false, true }) |reverse| {
             var state: State = .{ .layer = if (shown == .settings or shown == .keys) .settings else .main };
-            var initial: Effects = .{};
-            chooseFocus(&state, target, &initial);
-            state.field = initial.field orelse .input;
+            const focus = focusFor(target, .{});
+            state.area = focus.area;
+            state.field = focus.effects.field orelse .input;
             const facts: Facts = .{ .wide = wide, .session_open = session_open, .frame = frame, .settings = .{ .takes_key = true, .reference_open = shown == .keys } };
             const result = step(&state, facts, .{ .key = .{ .named = if (reverse) .shift_tab else .tab } });
             if (shown == .settings or shown == .keys) {
