@@ -90,6 +90,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../testing.zig"),
         @embedFile("../column_rules.zig"),
         @embedFile("../column_rules_tests.zig"),
+        @embedFile("../rule_probe_tests.zig"),
         @embedFile("../command_replay.zig"),
         @embedFile("../page_slots.zig"),
         @embedFile("../pass_plan.zig"),

@@ -21,6 +21,10 @@ pub fn unitStrip(filter_count: usize, target: std.Build.ResolvedTarget) ?bool {
     return if (filter_count == 0 and target.result.os.tag == .macos) true else null;
 }
 
+pub fn processOnlyCheckPart(target: std.Build.ResolvedTarget) []const u8 {
+    return if (target.result.os.tag == .macos) "parallel-execution" else "execution";
+}
+
 pub fn addSdkPaths(b: *std.Build, module: *std.Build.Module, bindings: Translator, output: std.Build.LazyPath) void {
     module.addSystemFrameworkPath(output.path(b, "sdk/System/Library/Frameworks"));
     module.addSystemIncludePath(output.path(b, "sdk/usr/include"));

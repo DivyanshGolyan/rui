@@ -16,6 +16,7 @@ pause_socket_binary=${RUI_TEST_PAUSE_SOCKET_BINARY:?pause socket fixture binary 
 debug=$2
 printf 'Actual native platform: %s %s\n' "$(uname -s)" "$(uname -m)"
 
+parallel_execution=false
 if [ "${3:-}" = parallel ]; then
     part=parallel
     test_binary=$4
@@ -36,17 +37,20 @@ else
     mysql_launch_admin=${9}
     case "$part" in
         all|execution|callers) ;;
+        parallel-execution) part=execution; parallel_execution=true ;;
         *) printf 'Unknown full-check part: %s\n' "$part" >&2; exit 2 ;;
     esac
 fi
 
 cases() {
-    run_case execution admission sh "$directory/admission_integration.sh" "$release_safe"
+    # These two fixtures assert that a crashed Host's socket survives. Any
+    # other Host on the same UID can sweep that socket during startup.
+    run_case execution-exclusive admission sh "$directory/admission_integration.sh" "$release_safe"
     run_case execution dispatch python3 "$directory/dispatch_integration.py" "$pause_binary"
     run_case execution read-image python3 "$directory/read_image_integration.py" "$release_safe"
     run_case execution bash-owner python3 "$directory/bash_owner_integration.py" "$release_safe"
     run_case execution bash python3 "$directory/bash_integration.py" "$pause_binary"
-    run_case execution peer python3 "$directory/peer_integration.py" "$release_safe"
+    run_case execution-exclusive peer python3 "$directory/peer_integration.py" "$release_safe"
     run_case execution bash-environment python3 "$directory/bash_environment_integration.py" "$release_safe"
     if [ "$part" = all ]; then
         run_case callers human-cli env RUI_TEST_TERMINAL_NOTICE="$terminal_notice" python3 "$directory/human_cli_integration.py" "$release_safe"
@@ -113,10 +117,12 @@ run_case() {
     name=$2
     shift 2
     case "$part:$group" in
-        execution:callers|execution:isolated|callers:execution) return ;;
+        execution:callers|execution:isolated|callers:execution|callers:execution-exclusive) return ;;
     esac
     case "$phase:$group" in
         batch:isolated|isolated:execution|isolated:callers) return ;;
+        batch:execution-exclusive) [ "$parallel_execution" = false ] || return 0 ;;
+        isolated:execution-exclusive) [ "$parallel_execution" = true ] || return 0 ;;
     esac
     if [ "$phase" = serial ]; then
         run_timed "$@"
@@ -136,7 +142,7 @@ run_case() {
     fi
 }
 
-if [ "$part" = parallel ] || [ "$part" = callers ]; then
+if [ "$part" = parallel ] || [ "$part" = callers ] || [ "$parallel_execution" = true ]; then
     output=$(mktemp -d "${TMPDIR:-/tmp}/rui-check.XXXXXX")
     trap 'rm -rf "$output"' EXIT
     pids=
