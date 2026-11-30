@@ -55,7 +55,7 @@ const complete_tool_results_sql =
     " LEFT JOIN action_operation action ON action.parent_operation_id=tool_call.operation_id " ++
     " AND action.session_ref=tool_call.session_ref AND action.call_ordinal=tool_call.call_ordinal" ++
     " WHERE item.operation_id=current.operation_id AND item.item_ordinal>=0 AND item.session_ref=current.session_ref AND item.item_kind=3 " ++
-    "AND tool_call.rejection_code IS NULL AND " ++ tool_fulfillment.actionPositionSql("action") ++ " IS NULL" ++
+    "AND tool_call.rejection_code IS NULL AND " ++ rules.render(tool_fulfillment.actionPosition("action")) ++ " IS NULL" ++
     ")";
 const continues_with_input_sql =
     "(" ++ store_schema.oneOf("current.resolution_code", &turn_policy.continues_with_input) ++ " OR (" ++ complete_tool_results_sql ++ "))";
