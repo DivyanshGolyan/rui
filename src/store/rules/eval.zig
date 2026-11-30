@@ -163,6 +163,7 @@ pub fn eval(expr: *const Expr, scope: Scope) Error!Value {
             var sink: Sink = .{ .mode = .scalar, .order = s.order, .limit = s.limit, .value = &s.value };
             try matches(&s.query, scope, &sink);
             const best = sink.best orelse return .null;
+            if (sink.tied) return error.ScalarRows;
             return eval(&s.value, best);
         },
     }
@@ -227,6 +228,8 @@ const Sink = struct {
     value: ?*const Expr = null,
     count: usize = 0,
     best: ?Scope = null,
+    /// A row tied with `best` on the ORDER BY gave a different value; a better row later clears it.
+    tied: bool = false,
 
     /// Takes one matched row; true when the query needs no more rows.
     fn take(sink: *Sink, scope: Scope) Error!bool {
@@ -241,11 +244,16 @@ const Sink = struct {
                 };
                 // A second matched row is refused unless LIMIT 1 and an ORDER BY pick one: MySQL errors on a multi-row scalar
                 // subquery without LIMIT 1 where SQLite answers, and the row an unordered LIMIT 1 gives is unspecified. Rows tied
-                // on the ORDER BY may come in either order, so a tie is refused only when the tied rows give different values.
+                // on the ORDER BY may come in either order, so the walk refuses only a winning tie whose rows give different values.
                 if (!sink.limit or sink.order.len == 0) return error.ScalarRows;
                 switch (try orderRows(sink.order, scope, current)) {
-                    .lt => sink.best = scope,
-                    .eq => if (try valueOrder(try eval(sink.value.?, scope), try eval(sink.value.?, current)) != .eq) return error.ScalarRows,
+                    .lt => {
+                        sink.best = scope;
+                        sink.tied = false;
+                    },
+                    .eq => if (try valueOrder(try eval(sink.value.?, scope), try eval(sink.value.?, current)) != .eq) {
+                        sink.tied = true;
+                    },
                     .gt => {},
                 }
                 return false;
@@ -565,8 +573,38 @@ test "SH-180 a scalar subquery takes its first ordered row, NULL for none, and r
     // Parents 2 and 4 tie on score>6, so the row a LIMIT 1 gives, and its parent, is unspecified.
     const tie_differs = comptime rule.of("(SELECT v.parent FROM child v WHERE v.score>=5 ORDER BY (v.score>6) DESC LIMIT 1)", .{});
     try std.testing.expectError(error.ScalarRows, eval(&tie_differs, one));
+    // Parents 1, 2 and 5 tie on score>8 but lose to parent 4's two equal rows, so the answer is defined.
+    const losing_tie = comptime rule.of("(SELECT v.parent FROM child v WHERE v.score IS NOT NULL ORDER BY (v.score>8) DESC LIMIT 1)", .{});
+    try std.testing.expectEqual(i(4), try eval(&losing_tie, one));
     try std.testing.expectEqual(n, try eval(&lowest, five));
     try std.testing.expectEqual(i(2), try eval(&highest, five));
     try std.testing.expectError(error.ScalarRows, eval(&unordered, one));
     try std.testing.expectError(error.ScalarRows, eval(&unlimited, one));
+}
+
+test "SH-180 a scalar subquery answers a losing, winning or equal-valued tie the same in every row order" {
+    const cols = [_][]const u8{ "parent", "score" };
+    const best = comptime rule.of("(SELECT v.parent FROM child v WHERE v.score>=5 ORDER BY v.score DESC LIMIT 1)", .{});
+    const Case = struct { rows: [3][2]i64, answer: ?i64 };
+    const cases = [_]Case{
+        .{ .rows = .{ .{ 1, 5 }, .{ 2, 5 }, .{ 3, 9 } }, .answer = 3 }, // a losing tie
+        .{ .rows = .{ .{ 1, 9 }, .{ 2, 9 }, .{ 3, 5 } }, .answer = null }, // a winning tie of different values
+        .{ .rows = .{ .{ 4, 9 }, .{ 4, 9 }, .{ 3, 5 } }, .answer = 4 }, // a winning tie of equal values
+    };
+    const orders = [_][3]usize{ .{ 0, 1, 2 }, .{ 0, 2, 1 }, .{ 1, 0, 2 }, .{ 1, 2, 0 }, .{ 2, 0, 1 }, .{ 2, 1, 0 } };
+    for (cases) |case| for (orders) |order| {
+        var cells: [3][2]Value = undefined;
+        var rows: [3][]const Value = undefined;
+        for (order, 0..) |from, to| {
+            cells[to] = .{ i(case.rows[from][0]), i(case.rows[from][1]) };
+            rows[to] = &cells[to];
+        }
+        const world: World = .{ .tables = &.{.{ .name = "child", .columns = &cols, .rows = &rows }} };
+        const scope = Scope.ofRow(world, "p", &.{}, &.{});
+        if (case.answer) |answer| {
+            try std.testing.expectEqual(i(answer), try eval(&best, scope));
+        } else {
+            try std.testing.expectError(error.ScalarRows, eval(&best, scope));
+        }
+    };
 }
