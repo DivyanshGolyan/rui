@@ -27,9 +27,9 @@ jobs:
       suite: ${{ inputs.suite }}
   execution_schedule:
     if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
-    name: Compare serial and socket-safe parallel execution on one Mac
+    name: Compare separate and overlapping qualification batches on one Mac
     runs-on: macos-15
-    timeout-minutes: 24
+    timeout-minutes: 28
     env:
       PROOF_SOURCE: e0981a6452b849373878285bab07faf48b7725f5
       PROOF_PROMOTION: '46382731737'
@@ -37,7 +37,10 @@ jobs:
       FIXTURE_ID: '15358884059'
       RELEASE_ID: '15359847576'
       RELEASE_SHA256: 1d96354138e56cf9f989be8df1d9664f3b3413fe3451b271c72ded224cd3bc7a
+      SCHEDULE_SOURCE: 38a22f6a1ab29b1468adc07fe16147396465d8cc
+      PLAN_FIX_SOURCE: 186dec9d224691326cf2ccf11b3ccb6414d25020
       TARGETS: '["admission-debug-integration","chatgpt-login-integration","chatgpt-plan-integration","check-full","cli-image-integration","codex-credential-integration","codex-h2-integration","current-facts-integration","dispatch-debug-integration","installer-integration","measurement-check","overview-integration","public-parts-integration","server-delivery-integration","settings-integration","skills-integration","test-full","test-logic","transport-h2-integration","ts-client","upgrade-integration"]'
+      BROAD_TARGETS: '["chatgpt-login-integration","chatgpt-plan-integration","cli-image-integration","codex-credential-integration","current-facts-integration","dispatch-debug-integration","installer-integration","measurement-check","overview-integration","public-parts-integration","settings-integration","skills-integration","test-logic","ts-client"]'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -49,7 +52,7 @@ jobs:
         with:
           publish-caches: 'false'
           compiled: 'true'
-          targets: '["check-full"]'
+          targets: ${{ env.BROAD_TARGETS }}
       - name: Restore and verify the pinned promotion inputs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -75,56 +78,91 @@ jobs:
           artifact.install_release_actor(executable, artifact.roots()["binaries"], False)
           PY_INNER
           zig build --fetch=all
-      - name: Run the same process-only acceptance under both schedules
-        env:
-          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-execution-failure
+      - name: Configure the same fixtures for each schedule
         run: |
           set -euo pipefail
-          for arm in serial parallel; do
-            if [ "$arm" = parallel ]; then
-              python3 -B - <<'PY_INNER'
+          git fetch --no-tags --depth=1 origin "$SCHEDULE_SOURCE" "$PLAN_FIX_SOURCE"
+          git show "$SCHEDULE_SOURCE:tests/integration/check.sh" > tests/integration/check.sh
+          git show "$PLAN_FIX_SOURCE:tests/integration/chatgpt_plan_integration.py" > tests/integration/chatgpt_plan_integration.py
+          python3 -B - <<'PY_INNER'
           from pathlib import Path
+
+          def replace(code, old, new):
+              assert code.count(old) == 1, old
+              return code.replace(old, new)
+
           script = Path("tests/integration/check.sh")
           code = script.read_text()
-          original = 'if [ "$part" = parallel ] || [ "$part" = callers ]; then'
-          assert code.count(original) == 1
-          code = code.replace(original, 'if [ "$part" = parallel ] || [ "$part" = callers ] || [ "$part" = execution ]; then')
-          original = '    case "$phase:$group" in'
-          assert code.count(original) == 1
-          code = code.replace(original, "\n".join((
-              '    case "$part:$phase:$name" in',
-              '        execution:batch:admission|execution:batch:peer) return ;;',
-              '        execution:isolated:admission|execution:isolated:peer) group=isolated ;;',
+          old = '    case "$phase:$group" in'
+          script.write_text(replace(code, old, "\n".join((
+              '    case "${RUI_PROOF_EXECUTION:-both}:$group" in',
+              '        batch:execution-exclusive|exclusive:execution) return 0 ;;',
               '    esac',
-              original,
-          )))
-          script.write_text(code)
-          PY_INNER
-            fi
-            echo "::group::$arm"
-            started=$(python3 -c 'import time; print(time.monotonic())')
-            python3 -B tests/ci/run_selected.py '["check-full"]' --check-part processes \
-              --ci-artifacts .zig-cache/o/ci-compiled | tee "$RUNNER_TEMP/$arm.log"
-            python3 -B -c 'import sys,time; print(sys.argv[1], "wall_seconds", round(time.monotonic() - float(sys.argv[2]), 2))' "$arm" "$started"
-            echo "::endgroup::"
-          done
-          python3 -B - <<'PY_INNER'
-          import os
-          from pathlib import Path
-          import re
+              old,
+          ))))
 
-          root = Path(os.environ["RUNNER_TEMP"])
-          expected = ["admission", "bash", "bash-environment", "bash-lifecycle", "bash-owner",
-                      "bash-recovery", "codex", "control", "descriptor-capacity", "dispatch", "peer", "read-image"]
-          for arm in ("serial", "parallel"):
-              records = re.findall(r"^([a-z-]+) passed: exit=0 elapsed=[0-9.]+s$", (root / f"{arm}.log").read_text(), re.M)
-              assert sorted(records) == expected, (arm, records)
-          print("Verified all 12 fresh fixture results for both schedules.")
+          build = Path("build.zig")
+          code = build.read_text()
+          old = '    process_integrations.addArg("sh");'
+          code = replace(code, old, '\n'.join((
+              '    const proof_execution = b.option(enum { both, batch, exclusive }, "proof-execution", "Select the diagnostic process phase") orelse .both;',
+              '    process_integrations.addArg(b.fmt("RUI_PROOF_EXECUTION={s}", .{@tagName(proof_execution)}));',
+              old,
+          )))
+          code = replace(code, 'process_integrations.addArg(@tagName(check_part));',
+                         'process_integrations.addArg(if (full_execution == .processes) "parallel-execution" else @tagName(check_part));')
+          code = replace(code, 'if (full_execution != .units and unit_module.includes("check-full", check_part, .native_pair)) {',
+                         'if (full_execution != .units and proof_execution != .exclusive and unit_module.includes("check-full", check_part, .native_pair)) {')
+          build.write_text(code)
+          PY_INNER
+          sh -n tests/integration/check.sh
+          zig fmt build.zig
+      - name: Compare the same 12 process fixtures and 14 broad targets
+        env:
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-execution-failure
+          PYTHONPATH: tests/ci
+        run: |
+          set -euo pipefail
+          python3 -B - <<'PY_INNER'
+          import json
+          import os
+          import re
+          import time
+          from run_selected import execute
+
+          broad = json.loads(os.environ["BROAD_TARGETS"])
+          flags = ["-Dcheck-part=execution", "-Dfull-execution=processes"]
+          witnesses = {"admission", "bash", "bash-environment", "bash-lifecycle", "bash-owner",
+                       "bash-recovery", "codex", "control", "descriptor-capacity", "dispatch", "peer", "read-image"}
+          plans = {
+              "separate": [["check-full", *flags], broad],
+              "overlap": [["check-full", *broad, *flags, "-Dproof-execution=batch"],
+                          ["check-full", *flags, "-Dproof-execution=exclusive"]],
+          }
+          for name, batches in plans.items():
+              print(f"::group::{name}", flush=True)
+              started = time.monotonic()
+              outcomes = [execute(batch, ".zig-cache/o/ci-compiled") for batch in batches]
+              elapsed = time.monotonic() - started
+              print(f"{name} wall_seconds {elapsed:.2f}", flush=True)
+              print("::endgroup::", flush=True)
+              assert all(status == 0 for status, _ in outcomes), name
+              ordered = [re.findall(r"^([a-z-]+) passed: exit=0 elapsed=[0-9.]+s$", output, re.M)
+                         for _, output in outcomes]
+              receipts = [case for group in ordered for case in group if case in witnesses]
+              assert len(receipts) == len(witnesses) and set(receipts) == witnesses, (name, receipts)
+              assert receipts[-2:] == ["admission", "peer"], (name, receipts)
+              if name == "overlap":
+                  assert ordered[-1] == ["admission", "peer"], ordered[-1]
+              completed_targets = {line.removesuffix(" success") for _, output in outcomes
+                                   for line in output.splitlines() if line.endswith(" success")}
+              assert set(broad) <= completed_targets, (name, set(broad) - completed_targets)
+          print("Both schedules covered the same 12 process fixtures and 14 broad targets.")
           PY_INNER
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ failure() }}
         with:
-          name: darwin-execution-survey-failure
+          name: darwin-gate-overlap-failure
           path: ${{ runner.temp }}/rui-execution-failure
           retention-days: 2
           if-no-files-found: ignore
