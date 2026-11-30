@@ -164,7 +164,7 @@ pub fn queueCloseOr(a: anytype, positions: *store_access.Positions, turn_id: u64
         .report_code_cut = report.code.cut,
         .report_message_cut = report.message.cut,
     });
-    try @import("forward.zig").queue(a, &positions.head.ref, &positions.head.ref, .ending, turn_id);
+    try positions.queueEnding(a, turn_id);
 }
 
 pub fn unowedChildrenSql(comptime parent: []const u8) []const u8 {

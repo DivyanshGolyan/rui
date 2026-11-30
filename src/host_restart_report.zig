@@ -180,6 +180,19 @@ pub const Batch = struct {
         try writeTotals(self.totals(), writer);
     }
 
+    pub fn emitTo(self: *const Batch, io: std.Io, destination: std.Io.File) !void {
+        var buffer: [2048]u8 = undefined;
+        var output: OptionalOutput = .init(io, destination, &buffer);
+        self.write(&output.writer) catch |err| return self.unlessUnconfirmed(err);
+        output.writer.flush() catch |err| return self.unlessUnconfirmed(err);
+        try self.result();
+    }
+
+    fn unlessUnconfirmed(self: *const Batch, err: anyerror) anyerror {
+        self.result() catch |result_err| if (result_err == error.HostRestartUnconfirmed) return result_err;
+        return err;
+    }
+
     pub fn writeWarning(self: *const Batch, writer: *std.Io.Writer) !void {
         if (self.entries.len == 0 and self.failure == null) {
             return writer.writeAll("No running Hosts discovered now; Hosts running after publication will also be considered.\n");
@@ -222,7 +235,7 @@ fn writeEntryFailure(writer: *std.Io.Writer, entry: *const Entry, failure: Failu
     try writer.print("): failed at discovery: Host state is unconfirmed ({s}); inspect this {s} with the owning client, then retry. A refused or missing socket alone does not prove the Host stopped.\n", .{ failure.cause.slice(), if (entry.socket != null) "socket and its Store" else "Host process" });
 }
 
-pub const OptionalOutput = struct {
+const OptionalOutput = struct {
     io: std.Io,
     destination: std.Io.File,
     writer: std.Io.Writer,
@@ -345,6 +358,21 @@ test "restart all totals distinguish no Hosts success skips and failures" {
     for ([_]Result{ .restarted, .current, .skipped, .failed }) |result| totals.add(result);
     try writeTotals(totals, &writer);
     try std.testing.expectEqualStrings("4 Hosts: 1 restarted, 1 already current, 1 left unchanged, 1 failed.\n", writer.buffered());
+}
+
+test "restart all emits an empty batch as its totals, and an unconfirmed batch as its error" {
+    var fds: [2]c_int = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    const destination: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer destination.close(std.testing.io);
+    var bytes: [256]u8 = undefined;
+    const empty: Batch = .{};
+    try empty.emitTo(std.testing.io, destination);
+    const read = std.c.read(fds[0], &bytes, bytes.len);
+    try std.testing.expectEqualStrings("No running Hosts.\n", bytes[0..@intCast(read)]);
+    const unconfirmed: Batch = .{ .failure = error.HostRestartUnconfirmed };
+    try std.testing.expectError(error.HostRestartUnconfirmed, unconfirmed.emitTo(std.testing.io, destination));
 }
 
 test "restart all counts every outcome even after its output reader closes" {
