@@ -265,6 +265,8 @@ pub const Watch = struct {
     // One worker retains at most 8,000 bytes of pending Check Run IDs.
     pending_check_runs: [max_check_runs]u64 = undefined,
     pending_check_run_count: usize = 0,
+    /// The head the pending Check Run IDs were seen on; a failure counts only on that same head.
+    pending_head: ?Digest = null,
 
     pub const Fault = enum {
         revoked,
@@ -302,6 +304,7 @@ pub const Watch = struct {
         self.owed = .{};
         self.failures = 0;
         self.pending_check_run_count = 0;
+        self.pending_head = null;
     }
 
     pub fn step(self: *Watch, event: Event) Decision {
@@ -328,8 +331,8 @@ pub const Watch = struct {
                 } });
                 const first = self.baseline orelse observed.snapshot;
                 var changed = changesBetween(first, observed.snapshot);
-                const newly_failed = !changed.head and observed.snapshot.checks != .incomplete and
-                    self.observeCheckRuns(event_observed.observation.checks);
+                const newly_failed = observed.snapshot.checks != .incomplete and
+                    self.observeCheckRuns(observed.snapshot.head, event_observed.observation.checks);
                 changed.checks = changed.checks or newly_failed;
                 const owed = self.owed.any();
                 changed = changed.with(self.owed);
@@ -357,7 +360,9 @@ pub const Watch = struct {
         }
     }
 
-    fn observeCheckRuns(self: *Watch, checks: []const Check) bool {
+    /// Reseeds the pending Check Run IDs from a complete observation of `head`, and says whether one that was
+    /// pending on that same head has since failed. A new head is seeded, never compared across heads.
+    fn observeCheckRuns(self: *Watch, head: Digest, checks: []const Check) bool {
         // Complete observations are bounded by the shared page limits.
         var run_count: usize = 0;
         for (checks) |check| {
@@ -365,13 +370,15 @@ pub const Watch = struct {
         }
         std.debug.assert(run_count <= max_check_runs);
 
-        const previous = self.pending_check_runs[0..self.pending_check_run_count];
+        const same_head = if (self.pending_head) |seen_head| std.mem.eql(u8, &seen_head, &head) else false;
+        const previous = if (same_head) self.pending_check_runs[0..self.pending_check_run_count] else &.{};
         var failed = false;
         for (checks) |check| {
             if (check.source == .check_run and check.state == .failure and
                 std.mem.indexOfScalar(u64, previous, check.id) != null) failed = true;
         }
         // Always replace the pending set, so a failure is reported once, not again on every later poll.
+        self.pending_head = head;
         self.pending_check_run_count = 0;
         for (checks) |check| {
             if (check.source == .check_run and check.state == .pending) {
@@ -981,4 +988,30 @@ test "a failed Check Run wakes only after the same ID was pending on the current
             try std.testing.expect(decision == .wait_ms);
         }
     }
+}
+
+test "PRW-84 a watch that continues past a new head tracks that head's Check Runs, whatever became of the head report" {
+    const old_head: Digest = @splat(0xab);
+    const new_head: Digest = @splat(0xcd);
+    for ([_]Watch.Report{ .delivered, .deferred }) |report| for ([_]Coverage{ .complete, .partial }) |first_coverage| {
+        var state: Watch = .{ .pacing = .{}, .seed = 0 };
+        try std.testing.expect((try observeChecks(&state, old_head, .open, .complete, &.{checkRun(1, .pending)})) == .wait_ms);
+        // The new head's first observation already has one failed and one pending run; neither was pending on it.
+        const moved = try expectReport(try observeChecks(&state, new_head, .open, first_coverage, &.{ checkRun(2, .failure), checkRun(3, .pending) }));
+        try std.testing.expect(moved.changed.head);
+        try std.testing.expect(state.step(.{ .reported = report }) == .wait_ms);
+        const failed = try observeChecks(&state, new_head, .open, .complete, &.{ checkRun(2, .failure), checkRun(3, .failure) });
+        if (first_coverage == .partial) {
+            // A partial first look seeds nothing; the next complete look reports the aggregate it newly sees.
+            _ = try expectReport(failed);
+            continue;
+        }
+        // The aggregate was already failing, so only the run seen pending on this head can report the change.
+        try std.testing.expectEqual(Checks.failing, moved.snapshot.checks);
+        const reported = try expectReport(failed);
+        try std.testing.expect(reported.changed.checks);
+        try std.testing.expectEqual(report == .deferred, reported.changed.head);
+        try std.testing.expect(state.step(.{ .reported = .delivered }) == .wait_ms);
+        try std.testing.expect((try observeChecks(&state, new_head, .open, .complete, &.{ checkRun(2, .failure), checkRun(3, .failure) })) == .wait_ms);
+    };
 }
