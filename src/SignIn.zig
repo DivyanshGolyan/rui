@@ -180,21 +180,7 @@ const Form = struct {
     }
 };
 const Frozen = struct { intent: selection.Intent, provider: core.Provider, model: []const u8, key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit };
-const Paste = union(enum) {
-    none,
-    ignore,
-    field: core.Field,
-    callback,
-    /// paste_start carries the target the focus gives this paste.
-    const Event = union(enum) { reset, focus_out, paste_start: Paste, paste_end };
-    fn next(self: Paste, what: Event) Paste {
-        return switch (what) {
-            .reset, .paste_end => .none,
-            .focus_out => if (self == .none) .none else .ignore,
-            .paste_start => |target| target,
-        };
-    }
-};
+const Paste = core.Paste;
 const Hit = struct { row: u16, start: u16, end: u16, action: core.Action };
 const Drawn = struct {
     attempt: u64 = 0,
