@@ -159,8 +159,8 @@ def dialog_content(row):
     edges = [index for index, char in enumerate(row) if char in DIALOG_EDGES]
     if len(edges) < 2:
         return pane_content(row)
-    # The card's eighth-block side sits in its outer ring, one cell further from the content than the old stitch.
-    inset = 3 if row[edges[0]] == "\u2595" else 2
+    # The card's side sits in its outer ring, one cell further from the content than the previous release's stitch.
+    inset = 2 if row[edges[0]] == "\u2506" else 3
     return row[edges[0] + inset:edges[-1]].rstrip()
 
 
