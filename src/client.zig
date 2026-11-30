@@ -3666,12 +3666,13 @@ pub fn connectLine(socket: []const u8) !std.posix.fd_t {
     return connectRequest(lineRequests(), address, null);
 }
 
-pub fn sendLineUpgrade(fd: std.posix.fd_t, instance: ?*const protocol.InstanceId) !void {
+pub fn sendLineUpgrade(fd: std.posix.fd_t, instance: ?*const protocol.InstanceId, use: line_wire.Use) !void {
     var header_buffer: [512]u8 = undefined;
     var used = (try std.fmt.bufPrint(&header_buffer, "GET /v1/line HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n", .{})).len;
     if (instance) |id| {
         used += (try std.fmt.bufPrint(header_buffer[used..], "X-Rui-Host-Instance: {s}\r\n", .{std.fmt.bytesToHex(id.*, .lower)})).len;
     }
+    used += (try std.fmt.bufPrint(header_buffer[used..], "{s}: {s}\r\n", .{ line_wire.use_header, @tagName(use) })).len;
     used += (try std.fmt.bufPrint(header_buffer[used..], "\r\n", .{})).len;
     try writeAll(fd, header_buffer[0..used]);
 }

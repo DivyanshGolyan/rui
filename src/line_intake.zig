@@ -25,7 +25,9 @@ pub const Waker = struct {
 pub const Pool = struct {
     const Slot = struct { line: *line.Line, fd: std.posix.fd_t };
 
-    slots: [line.capacity]?Slot = @splat(null),
+    /// Set once by attach, before the first open; the first open allocates the slots.
+    capacity: usize = 0,
+    slots: []?Slot = &.{},
     count: usize = 0,
     next_token: u64 = 1,
     waker: Waker = .{},
@@ -34,8 +36,9 @@ pub const Pool = struct {
     captures: usize = 0,
     view: ?*change_ring.Ring.View = null,
 
-    pub fn attach(self: *Pool, pipe: std.posix.fd_t) void {
+    pub fn attach(self: *Pool, pipe: std.posix.fd_t, capacity: usize) void {
         self.waker.pipe = pipe;
+        self.capacity = capacity;
         self.subscriber = .{ .context = &self.waker, .notify = Waker.notifyContext };
     }
 
@@ -57,13 +60,19 @@ pub const Pool = struct {
         instance: [16]u8,
         fd: std.posix.fd_t,
         leftover: []const u8,
+        use: line_wire.Use,
         now_ms: u64,
     ) error{ LinesFull, OutOfMemory, ProtocolError }!usize {
+        if (!self.admits(use)) return error.LinesFull;
+        self.allocator = allocator;
+        if (self.slots.len == 0) {
+            self.slots = try allocator.alloc(?Slot, self.capacity);
+            @memset(self.slots, null);
+        }
         const index = for (self.slots, 0..) |slot, position| {
             if (slot == null) break position;
         } else return error.LinesFull;
         if (self.view == null) self.view = try allocator.create(change_ring.Ring.View);
-        self.allocator = allocator;
         const created = try allocator.create(line.Line);
         errdefer allocator.destroy(created);
         created.init(self.next_token, 0, now_ms);
@@ -78,6 +87,15 @@ pub const Pool = struct {
         self.slots[index] = .{ .line = created, .fd = fd };
         self.count += 1;
         return index;
+    }
+
+    /// A background line leaves the last capacity / 4 free slots to interactive clients.
+    fn admits(self: *const Pool, use: line_wire.Use) bool {
+        const reserve: usize = switch (use) {
+            .interactive => 0,
+            .background => self.capacity / 4,
+        };
+        return self.count + reserve < self.capacity;
     }
 
     pub fn admit(self: *Pool, index: usize, newest: u64) void {
@@ -124,7 +142,7 @@ pub const Pool = struct {
 
     pub fn service(self: *Pool, polls: []const std.c.pollfd, now_ms: u64) void {
         var index: usize = 0;
-        for (&self.slots) |*maybe| {
+        for (self.slots) |*maybe| {
             const slot = maybe.* orelse continue;
             const events = polls[index].revents;
             index += 1;
@@ -148,7 +166,7 @@ pub const Pool = struct {
     }
 
     pub fn reap(self: *Pool, now_ms: u64) void {
-        for (&self.slots) |*maybe| {
+        for (self.slots) |*maybe| {
             const slot = maybe.* orelse continue;
             if (slot.line.drained() or slot.line.expired(now_ms)) self.close(maybe);
         }
@@ -165,13 +183,15 @@ pub const Pool = struct {
     }
 
     pub fn closeAll(self: *Pool) void {
-        for (&self.slots) |*maybe| {
+        for (self.slots) |*maybe| {
             if (maybe.* != null) self.close(maybe);
         }
     }
 
     pub fn deinit(self: *Pool) void {
         self.closeAll();
+        if (self.slots.len != 0) self.allocator.?.free(self.slots);
+        self.slots = &.{};
         if (self.view) |view| self.allocator.?.destroy(view);
         self.view = null;
     }
@@ -264,8 +284,10 @@ fn expectOneFrame(fd: std.posix.fd_t, payload: []const u8) !void {
     try std.testing.expectEqualStrings(payload, bytes[4..count]);
 }
 
+const test_capacity = 16;
+
 fn openLine(pool: *Pool, ring: *const change_ring.Ring, fd: std.posix.fd_t, leftover: []const u8, now_ms: u64) !void {
-    const index = try pool.open(std.testing.allocator, @splat(0xab), fd, leftover, now_ms);
+    const index = try pool.open(std.testing.allocator, @splat(0xab), fd, leftover, .interactive, now_ms);
     pool.admit(index, ring.newest);
 }
 
@@ -288,7 +310,7 @@ test "an upgrade answers 101 and hello, and a watched change nudges only that li
         _ = std.c.close(fd);
     };
     var pool: Pool = .{};
-    pool.attach(wake[1]);
+    pool.attach(wake[1], test_capacity);
     defer pool.deinit();
     var ring: change_ring.Ring = .{};
     var polls: std.ArrayList(std.c.pollfd) = .empty;
@@ -327,21 +349,43 @@ test "an upgrade answers 101 and hello, and a watched change nudges only that li
 test "the pool refuses a line past its capacity and leaves the open lines alone" {
     const allocator = std.testing.allocator;
     var pool: Pool = .{};
-    pool.attach(-1);
+    pool.attach(-1, test_capacity);
     defer pool.deinit();
     var ring: change_ring.Ring = .{};
-    var pairs: [line.capacity + 1][2]std.posix.fd_t = undefined;
+    var pairs: [test_capacity + 1][2]std.posix.fd_t = undefined;
     for (&pairs) |*pair| pair.* = try socketPair();
     defer for (pairs) |pair| {
         _ = std.c.close(pair[1]);
     };
-    for (pairs[0..line.capacity], 0..) |pair, index| {
+    for (pairs[0..test_capacity], 0..) |pair, index| {
         try openLine(&pool, &ring, pair[0], "", @intCast(index));
     }
-    try std.testing.expectEqual(@as(usize, line.capacity), pool.count);
-    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[line.capacity][0], "", 0));
-    try std.testing.expectEqual(@as(usize, line.capacity), pool.count);
-    _ = std.c.close(pairs[line.capacity][0]);
+    try std.testing.expectEqual(@as(usize, test_capacity), pool.count);
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[test_capacity][0], "", .interactive, 0));
+    try std.testing.expectEqual(@as(usize, test_capacity), pool.count);
+    _ = std.c.close(pairs[test_capacity][0]);
+}
+
+test "a background line leaves the last quarter of the pool to interactive clients" {
+    const allocator = std.testing.allocator;
+    var pool: Pool = .{};
+    pool.attach(-1, 8);
+    defer pool.deinit();
+    var pairs: [9][2]std.posix.fd_t = undefined;
+    for (&pairs) |*pair| pair.* = try socketPair();
+    defer for (pairs) |pair| {
+        _ = std.c.close(pair[1]);
+    };
+    for (pairs[0..6], 0..) |pair, index| {
+        _ = try pool.open(allocator, @splat(0xab), pair[0], "", .background, @intCast(index));
+    }
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[6][0], "", .background, 0));
+    try std.testing.expectEqual(@as(usize, 6), pool.count);
+    _ = try pool.open(allocator, @splat(0xcd), pairs[6][0], "", .interactive, 0);
+    _ = try pool.open(allocator, @splat(0xef), pairs[7][0], "", .interactive, 0);
+    try std.testing.expectError(error.LinesFull, pool.open(allocator, @splat(0), pairs[8][0], "", .interactive, 0));
+    try std.testing.expectEqual(@as(usize, 8), pool.count);
+    _ = std.c.close(pairs[8][0]);
 }
 
 test "a ring that no longer covers a line owes it resync" {
@@ -351,7 +395,7 @@ test "a ring that no longer covers a line owes it resync" {
         _ = std.c.close(fd);
     };
     var pool: Pool = .{};
-    pool.attach(wake[1]);
+    pool.attach(wake[1], test_capacity);
     defer pool.deinit();
     var ring: change_ring.Ring = .{};
     var polls: std.ArrayList(std.c.pollfd) = .empty;
@@ -373,7 +417,7 @@ test "a ring that no longer covers a line owes it resync" {
 test "a fence and a drain each send one failed frame, then close the line" {
     const allocator = std.testing.allocator;
     var pool: Pool = .{};
-    pool.attach(-1);
+    pool.attach(-1, test_capacity);
     defer pool.deinit();
     var ring: change_ring.Ring = .{};
     var polls: std.ArrayList(std.c.pollfd) = .empty;
@@ -398,7 +442,7 @@ test "a fence and a drain each send one failed frame, then close the line" {
 test "an idle line pings at twenty seconds of fake time, and a zero length frame closes it" {
     const allocator = std.testing.allocator;
     var pool: Pool = .{};
-    pool.attach(-1);
+    pool.attach(-1, test_capacity);
     defer pool.deinit();
     var ring: change_ring.Ring = .{};
     var polls: std.ArrayList(std.c.pollfd) = .empty;
@@ -429,7 +473,7 @@ test "a commit slot holds the pool's waker only between subscribe and unsubscrib
         _ = std.c.close(fd);
     };
     var pool: Pool = .{};
-    pool.attach(wake[1]);
+    pool.attach(wake[1], test_capacity);
     defer pool.deinit();
     var ring: change_ring.Ring = .{};
     try openLine(&pool, &ring, pair[0], "", 0);

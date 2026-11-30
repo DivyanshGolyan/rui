@@ -5,6 +5,7 @@ const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
 // Test-only: the server side and the ring the round trip drives.
 const intake = @import("line_intake.zig");
+const product_defaults = @import("product_defaults.zig");
 const change_ring = @import("change_ring.zig");
 const socket_fixture = @import("socket_fixture.zig");
 
@@ -65,10 +66,10 @@ pub const Opened = union(enum) {
     refused: protocol_reply.ReadFailure,
 };
 
-pub fn open(socket: []const u8, instance: ?*const protocol.InstanceId) !Opened {
+pub fn open(socket: []const u8, instance: ?*const protocol.InstanceId, use: line_wire.Use) !Opened {
     const fd = try client.connectLine(socket);
     errdefer client.closeLine(fd);
-    try client.sendLineUpgrade(fd, instance);
+    try client.sendLineUpgrade(fd, instance, use);
     return switch (try client.readLineUpgrade(fd)) {
         .switched => .{ .line = .{ .socket = fd } },
         .refused => |failure| blk: {
@@ -142,8 +143,8 @@ fn answer(io: std.Io, listener: *std.Io.net.Server, request: []u8, reply: []cons
     return head;
 }
 
-fn runOpen(path: []const u8, instance: ?*const protocol.InstanceId, outcome: *anyerror!Opened) void {
-    outcome.* = open(path, instance);
+fn runOpen(path: []const u8, instance: ?*const protocol.InstanceId, use: line_wire.Use, outcome: *anyerror!Opened) void {
+    outcome.* = open(path, instance, use);
 }
 
 const Exchange = struct {
@@ -151,7 +152,7 @@ const Exchange = struct {
     outcome: anyerror!Opened,
 };
 
-fn exchange(instance: ?*const protocol.InstanceId, reply: []const u8, request: []u8) !Exchange {
+fn exchange(instance: ?*const protocol.InstanceId, use: line_wire.Use, reply: []const u8, request: []u8) !Exchange {
     const io = std.testing.io;
     var fixture = try socket_fixture.Directory.init();
     defer fixture.cleanup();
@@ -160,7 +161,7 @@ fn exchange(instance: ?*const protocol.InstanceId, reply: []const u8, request: [
     var listener = try address.listen(io, .{});
     defer listener.deinit(io);
     var outcome: anyerror!Opened = undefined;
-    const thread = try std.Thread.spawn(.{}, runOpen, .{ address.path, instance, &outcome });
+    const thread = try std.Thread.spawn(.{}, runOpen, .{ address.path, instance, use, &outcome });
     const head = answer(io, &listener, request, reply) catch |err| {
         thread.join();
         return err;
@@ -169,7 +170,7 @@ fn exchange(instance: ?*const protocol.InstanceId, reply: []const u8, request: [
     return .{ .head = head, .outcome = outcome };
 }
 
-fn expectUpgradeHead(head: []const u8, instance: ?*const protocol.InstanceId) !void {
+fn expectUpgradeHead(head: []const u8, instance: ?*const protocol.InstanceId, use: line_wire.Use) !void {
     try std.testing.expect(std.mem.startsWith(u8, head, "GET /v1/line HTTP/1.1\r\n"));
     const required = [_][]const u8{
         "\r\nConnection: Upgrade\r\n",
@@ -177,6 +178,9 @@ fn expectUpgradeHead(head: []const u8, instance: ?*const protocol.InstanceId) !v
         "\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n",
     };
     for (required) |needle| try std.testing.expect(std.mem.indexOf(u8, head, needle) != null);
+    var use_line: [64]u8 = undefined;
+    const use_needle = try std.fmt.bufPrint(&use_line, "\r\n{s}: {s}\r\n", .{ line_wire.use_header, @tagName(use) });
+    try std.testing.expect(std.mem.indexOf(u8, head, use_needle) != null);
     const id = instance orelse {
         try std.testing.expect(std.mem.indexOf(u8, head, "X-Rui-Host-Instance") == null);
         return;
@@ -207,7 +211,7 @@ test "a line opened through open round trips with the pool: hello, one watched c
     // open blocks until the Host answers 101, so it runs on its own thread while the test plays the pool.
     const instance: protocol.InstanceId = @splat(0xab);
     var outcome: anyerror!Opened = undefined;
-    const thread = try std.Thread.spawn(.{}, runOpen, .{ address.path, &instance, &outcome });
+    const thread = try std.Thread.spawn(.{}, runOpen, .{ address.path, &instance, .interactive, &outcome });
     var joined = false;
     defer if (!joined) thread.join();
 
@@ -217,12 +221,12 @@ test "a line opened through open round trips with the pool: hello, one watched c
     defer if (owned) |fd| {
         _ = std.c.close(fd);
     };
-    try expectUpgradeHead(try readHead(accepted.socket.handle, &request), &instance);
+    try expectUpgradeHead(try readHead(accepted.socket.handle, &request), &instance, .interactive);
 
     var pool: intake.Pool = .{};
-    pool.attach(wake[1]);
+    pool.attach(wake[1], product_defaults.line_capacity);
     defer pool.deinit();
-    const index = try pool.open(allocator, instance, accepted.socket.handle, "", 0);
+    const index = try pool.open(allocator, instance, accepted.socket.handle, "", .interactive, 0);
     owned = null;
     pool.admit(index, ring.newest);
     try step(&pool, &polls, 0);
@@ -288,8 +292,8 @@ test "open asks for the line upgrade with the Host instance only when one is giv
     const reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\nConnection: Upgrade\r\n\r\n";
     for ([_]?*const protocol.InstanceId{ null, &id }) |instance| {
         var request: [head_bytes]u8 = undefined;
-        const exchanged = try exchange(instance, reply, &request);
-        try expectUpgradeHead(exchanged.head, instance);
+        const exchanged = try exchange(instance, .background, reply, &request);
+        try expectUpgradeHead(exchanged.head, instance, .background);
         var line = switch (try exchanged.outcome) {
             .line => |opened| opened,
             .refused => return error.TestExpectedSwitch,
@@ -305,7 +309,7 @@ test "a 101 answer switches the line, and a frame sent with the head is kept" {
     @memcpy(reply[0..head.len], head);
     const length = line_wire.writeFrame(reply[head.len..], "{\"type\":\"resync\"}");
     var request: [head_bytes]u8 = undefined;
-    const exchanged = try exchange(null, reply[0 .. head.len + length], &request);
+    const exchanged = try exchange(null, .interactive, reply[0 .. head.len + length], &request);
     var line = switch (try exchanged.outcome) {
         .line => |opened| opened,
         .refused => return error.TestExpectedSwitch,
@@ -329,8 +333,8 @@ fn expectRefusal(instance: ?*const protocol.InstanceId, status_line: []const u8,
     @memcpy(reply[0..head_text.len], head_text);
     @memcpy(reply[head_text.len..][0..body_text.len], body_text);
     var request: [head_bytes]u8 = undefined;
-    const exchanged = try exchange(instance, reply[0 .. head_text.len + body_text.len], &request);
-    try expectUpgradeHead(exchanged.head, instance);
+    const exchanged = try exchange(instance, .interactive, reply[0 .. head_text.len + body_text.len], &request);
+    try expectUpgradeHead(exchanged.head, instance, .interactive);
     switch (try exchanged.outcome) {
         .line => return error.TestExpectedRefusal,
         .refused => |failure| try std.testing.expectEqualStrings(code, failure.diagnostic.code.slice()),
@@ -352,6 +356,6 @@ test "a 409 refusal returns the host_instance_changed code" {
 test "a 200 answer instead of 101 is an error, not a line" {
     const reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n{}";
     var request: [head_bytes]u8 = undefined;
-    const exchanged = try exchange(null, reply, &request);
+    const exchanged = try exchange(null, .interactive, reply, &request);
     try std.testing.expectError(error.InvalidResponse, exchanged.outcome);
 }
