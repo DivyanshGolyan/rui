@@ -1,0 +1,34 @@
+import unittest
+
+import codex_instructions as codex
+
+
+class ShippedInstructionsTest(unittest.TestCase):
+    def test_shipped_assets_are_codex_templates_plus_the_listed_edits(self):
+        for name in codex.TEMPLATES:
+            with self.subTest(template=name):
+                self.assertEqual(codex.shipped(name), codex.built(name),
+                                 "run: python3 tests/ci/codex_instructions.py write")
+
+    def test_every_edit_changes_a_listed_template(self):
+        for templates, old, new in codex.parse_edits(codex.EDITS.read_text(encoding="utf-8")):
+            self.assertNotEqual(old, new)
+
+    def test_an_edit_must_match_exactly_one_whole_line_run(self):
+        upstream = "one\ntwo\none\nthree\n"
+        cases = (("@ luna\n-one\n+uno\n", "matches 2 places"),
+                 ("@ luna\n-tw\n+dos\n", "matches 0 places"),
+                 ("@ luna\n+dos\n", "without '-' lines"),
+                 ("@ moon\n-two\n", "bad template list"),
+                 ("@ luna\n+dos\n-two\n", "expected '-' lines"),
+                 ("stray\n@ luna\n-two\n", "text before"))
+        for edits, message in cases:
+            with self.subTest(edits=edits), self.assertRaisesRegex(codex.EditError, message):
+                codex.apply("luna", upstream, codex.parse_edits("# note\n" + edits))
+        self.assertEqual(codex.apply("luna", upstream, codex.parse_edits("# note\n@ luna sol\n-two\n-one\n+2\n")),
+                         "one\n2\nthree\n")
+        self.assertEqual(codex.apply("terra-astra", upstream, codex.parse_edits("\n@ luna\n-two\n")), upstream)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -36,13 +36,14 @@ POLICY_UNITS = {
     "driver": "test_selection.FullCheckPartitionTest", "admission": "test_admission",
     "publication": "test_release_publication", "artifact": "test_build_artifact",
     "locality": "test_client_locality", "formal": "test_formal_models",
-    "promotion": "test_promotion", "store": "test_store_engine_boundary",
+    "promotion": "test_promotion", "store": "test_store_engine_boundary", "codex": "test_codex_upstream",
 }
-NEW_POLICY_UNITS = ("promotion", "store")
+NEW_POLICY_UNITS = ("promotion", "store", "codex")
 POLICY_PROBES = {
     "driver": "tests/integration/check.sh", "admission": "build.zig", "publication": "tests/ci/release_publication.py",
     "artifact": "tests/ci/build_artifact.py", "locality": "src/cli.zig", "formal": "tests/formal/mysql_ownership/MysqlOwnership.tla",
     "promotion": "tests/ci/promotion.py", "store": "src/store/schema.zig",
+    "codex": "src/model_instructions/codex/luna.txt",
 }
 REPO_PATH = re.compile(r"(?:src|release|docs|tests|research|clients|screen-emulator|\.github|\.claude)/\S+"
                        r"|build(?:\.zig\S*|/\S*)|install\.sh|openapi\.json|README\.md")
