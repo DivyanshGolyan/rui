@@ -1243,16 +1243,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const attention = style.of(caps, .{ .colour = .attention });
     const failure = style.of(caps, .{ .colour = .failure });
     const hover = style.of(caps, .{ .background = .hover });
-    const colours: viewport.Colours = .{
-        .quiet = quiet.fg,
-        .user = style.of(caps, .{ .colour = .ink }).fg,
-        .attention = attention.fg,
-        .failure = failure.fg,
-        .band = style.of(caps, .{ .background = .bar }).bg,
-        .user_band = style.of(caps, .{ .background = .user_message }).bg,
-        .no_depth = caps.depth == .none,
-        .selection = style.of(caps, .{ .background = .selection }).bg,
-    };
+    const colours = style.colours(caps);
     const facts_style = quiet;
     self.app_screen.style = normal;
     self.app_input.composer.caret = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
@@ -1268,13 +1259,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_preview.colours = colours;
     self.app_preview.hover_style = hover;
     self.app_preview.method = caps.width;
-    self.app_content.style = normal;
-    self.app_content.hover_style = hover;
-    self.app_content.colours = colours;
-    self.app_content.method = caps.width;
-    self.app_content.welcome = self.line.read != null and self.line.folder != null and self.line.first == null and self.submission.messageText() == null;
-    self.app_content.welcome_unicode = caps.unicode;
-    self.app_content.welcome_quiet = quiet;
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
     const at_latest = screen.feed.at_end or (self.reading.opening and screen.anchor.following());
@@ -1290,7 +1274,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         }
         break :note null;
     } else null;
-    self.app_content.message_note = if (message_note) |note| .{ .key = self.submission.messageKey().?, .say = note } else null;
     self.app_document.style = normal;
     self.app_document.colours = colours;
     self.app_document.hover_style = hover;
@@ -1327,9 +1310,14 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .method = caps.width,
         .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
     });
-    self.app_content.tail = chrome.activity.widget();
-    self.app_content.latest_ending = self.live.latest_ending;
-    self.app_content.retry_actionable = self.retryable() != null;
+    self.app_content.present(.{
+        .caps = caps,
+        .welcome = self.line.read != null and self.line.folder != null and self.line.first == null and self.submission.messageText() == null,
+        .message_note = if (message_note) |note| .{ .key = self.submission.messageKey().?, .say = note } else null,
+        .tail = chrome.activity.widget(),
+        .latest_ending = self.live.latest_ending,
+        .retry_actionable = self.retryable() != null,
+    });
     chrome.status.method = caps.width;
     chrome.status.quiet = quiet;
     chrome.status.attention = attention;
@@ -1371,7 +1359,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
     self.app_info.narrow = !list_visible;
     self.app_preview.size = .{};
-    self.app_content.size = .{};
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
     const focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input);
     self.chrome.facts.back.focused = focused == .back;
@@ -4025,6 +4012,9 @@ test "App Session binds the hover role to every widget it owns with a hover styl
                 bound += 1;
             }
         }
+        // FeedView derives its hover role into `look` from the props it is presented, so the scan above cannot see it.
+        try std.testing.expectEqualDeep(role, held.self.app_content.look.hover_style);
+        bound += 1;
         try std.testing.expectEqual(5, bound);
     }
 }
@@ -9788,11 +9778,11 @@ fn retryCellForTest(self: *Self) !struct { row: i16, col: i16 } {
     var expected: viewport.Sized(128, true) = .{ .sidenotes = true, .quotes = true };
     try expected.append(text);
     try expected.prepare();
-    const height = expected.lineRows(.{ .width = width, .method = self.app_content.method }, 0);
+    const height = expected.lineRows(.{ .width = width, .method = self.app_content.props.caps.width }, 0);
     const cells = try std.testing.allocator.alloc(vaxis.Cell, @as(usize, height) * width);
     defer std.testing.allocator.free(cells);
     @memset(cells, .{});
-    var screen: vaxis.Screen = .{ .width = width, .height = height, .width_method = self.app_content.method, .buf = cells };
+    var screen: vaxis.Screen = .{ .width = width, .height = height, .width_method = self.app_content.props.caps.width, .buf = cells };
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
     _ = expected.draw(win, .{}, true, false, .{}, .{});
     for (cells, 0..) |cell, index| if (expected.cellOffset(cell) == start) return .{ .row = @intCast(self.app_content.drawn.pad + index / width), .col = @intCast(index % width) };

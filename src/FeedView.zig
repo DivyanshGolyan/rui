@@ -15,21 +15,43 @@ const Self = @This();
 const SessionInput = @import("SessionInput.zig");
 const Hover = @import("widgets/Hover.zig");
 const PendingText = @import("TerminalText.zig");
+const Caps = @import("terminal.zig").Caps;
+const style = @import("widget_style.zig");
+
+pub const Props = struct {
+    caps: Caps = .{},
+    welcome: bool = false,
+    message_note: ?resident.MessageNote = null,
+    tail: ?vxfw.Widget = null,
+    latest_ending: ?resident.LatestEnding = null,
+    retry_actionable: bool = false,
+};
+
+const Look = struct {
+    style: vaxis.Style = .{},
+    hover_style: vaxis.Style = .{ .ul_style = .single },
+    colours: viewport.Colours = .{},
+    method: vaxis.gwidth.Method = .unicode,
+    welcome_quiet: vaxis.Style = .{},
+    welcome_unicode: bool = true,
+
+    fn of(caps: Caps) Look {
+        return .{
+            .style = style.of(caps, .{}),
+            .hover_style = style.of(caps, .{ .background = .hover }),
+            .colours = style.colours(caps),
+            .method = caps.width,
+            .welcome_quiet = style.of(caps, .{ .colour = .quiet }),
+            .welcome_unicode = caps.unicode,
+        };
+    }
+};
 
 window: *Window,
 anchor: *Feed,
-tail: ?vxfw.Widget = null,
-welcome: bool = false,
-welcome_unicode: bool = true,
-welcome_quiet: vaxis.Style = .{},
-message_note: ?resident.MessageNote = null,
-latest_ending: ?resident.LatestEnding = null,
-retry_actionable: bool = false,
-style: vaxis.Style = .{},
-hover_style: vaxis.Style = .{ .ul_style = .single },
+props: Props = .{},
+look: Look = .{},
 hover: Hover = .{},
-colours: viewport.Colours = .{},
-method: vaxis.gwidth.Method = .unicode,
 colour: bool = true,
 size: vxfw.Size = .{},
 handler: ?Handler = null,
@@ -94,12 +116,19 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
 }
 
+/// Takes this frame's inputs; the feed is unmeasured until it draws.
+pub fn present(self: *Self, props: Props) void {
+    self.props = props;
+    self.look = .of(props.caps);
+    self.size = .{};
+}
+
 pub fn presentation(self: *const Self) resident.Presentation {
-    return .{ .latest_ending = self.latest_ending, .retry_actionable = self.retry_actionable, .message_note = self.message_note };
+    return .{ .latest_ending = self.props.latest_ending, .retry_actionable = self.props.retry_actionable, .message_note = self.props.message_note };
 }
 
 fn layout(self: *const Self) viewport.Layout {
-    return .{ .width = @max(1, self.size.width), .method = self.method };
+    return .{ .width = @max(1, self.size.width), .method = self.look.method };
 }
 
 pub fn need(self: *Self) Feed.Need {
@@ -225,7 +254,7 @@ pub fn cancelQuote(self: *Self) bool {
 }
 
 fn quoteFrame(self: *const Self) QuoteFrame {
-    return .{ .revision = self.window.revision, .size = self.size, .method = self.method, .presentation = self.presentation() };
+    return .{ .revision = self.window.revision, .size = self.size, .method = self.look.method, .presentation = self.presentation() };
 }
 
 fn current(self: *const Self, purpose: Purpose) bool {
@@ -308,7 +337,7 @@ fn laidRows(self: *const Self) resident.Window.Rows {
 
 fn paintRow(self: *const Self, cells: []vaxis.Cell, position: viewport.Position) void {
     @memset(cells, .{});
-    var screen: vaxis.Screen = .{ .width = @intCast(cells.len), .height = 1, .width_method = self.method, .buf = cells };
+    var screen: vaxis.Screen = .{ .width = @intCast(cells.len), .height = 1, .width_method = self.look.method, .buf = cells };
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = 1, .screen = &screen };
     _ = self.window.document.draw(win, position, true, false, .{}, .{});
 }
@@ -386,7 +415,7 @@ fn drawnLinks(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !voi
 }
 
 fn retryAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?resident.RetryHit {
-    if (!self.retry_actionable or at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
+    if (!self.props.retry_actionable or at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
     const position = self.rowPosition(@intCast(at.row)) orelse return null;
     const cells = try gpa.alloc(vaxis.Cell, self.drawn.width);
     defer gpa.free(cells);
@@ -578,24 +607,24 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (self.selection) |held| if ((held.purpose == .copy and held.size.width != 0 and !std.meta.eql(held.size, self.size)) or !self.current(held.purpose)) {
         _ = self.cancelSelection();
     };
-    const tail = if (self.tail) |child| try child.draw(ctx.withConstraints(.{}, ctx.max)) else null;
+    const tail = if (self.props.tail) |child| try child.draw(ctx.withConstraints(.{}, ctx.max)) else null;
     const last = if (self.window.count == 0) null else self.window.entries[self.window.count - 1];
     const canonical_message = if (last) |entry| self.window.document.endsUserMessage(entry.offset + entry.length) else false;
     const gap: u16 = if (canonical_message and tail != null and tail.?.size.height != 0) 1 else 0;
     self.window.tail_rows = @as(u32, gap) + (if (tail) |child| child.size.height else 0);
     const entries = self.window.layoutEntriesWith(self.layout(), self.presentation());
     const visible = self.anchor.visible(entries, self.size.height);
-    var screen: vaxis.Screen = .{ .width = self.size.width, .height = self.size.height, .width_method = self.method, .buf = surface.buffer };
+    var screen: vaxis.Screen = .{ .width = self.size.width, .height = self.size.height, .width_method = self.look.method, .buf = surface.buffer };
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = screen.height, .screen = &screen };
-    try self.window.drawWith(visible, win, self.colour, self.style, self.colours, self.presentation(), ctx.arena);
-    if (self.welcome and self.window.count == 0 and self.size.height >= 2) {
+    try self.window.drawWith(visible, win, self.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena);
+    if (self.props.welcome and self.window.count == 0 and self.size.height >= 2) {
         const title = "rui";
-        const subtitle = if (self.welcome_unicode) "cotton · light enough to carry far" else "cotton - light enough to carry far";
+        const subtitle = if (self.look.welcome_unicode) "cotton · light enough to carry far" else "cotton - light enough to carry far";
         const row = self.size.height / 3;
-        _ = win.print(&.{.{ .text = title, .style = self.style }}, .{ .row_offset = row, .col_offset = (self.size.width -| @as(u16, title.len)) / 2, .wrap = .none });
+        _ = win.print(&.{.{ .text = title, .style = self.look.style }}, .{ .row_offset = row, .col_offset = (self.size.width -| @as(u16, title.len)) / 2, .wrap = .none });
         if (row + 1 < self.size.height) {
-            const subtitle_width = @import("display_text.zig").width(subtitle, .{ .viewport = self.method });
-            _ = win.print(&.{.{ .text = subtitle, .style = self.welcome_quiet }}, .{ .row_offset = row + 1, .col_offset = @intCast((self.size.width -| subtitle_width) / 2), .wrap = .none });
+            const subtitle_width = @import("display_text.zig").width(subtitle, .{ .viewport = self.look.method });
+            _ = win.print(&.{.{ .text = subtitle, .style = self.look.welcome_quiet }}, .{ .row_offset = row + 1, .col_offset = @intCast((self.size.width -| subtitle_width) / 2), .wrap = .none });
         }
     }
 
@@ -684,7 +713,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
             try targets.append(arena, rect);
             const open = self.colour and self.window.document.toolIsOpen(position.offset);
             if (!open and self.hover.contains(rect)) for (cells) |*cell| {
-                cell.style = Hover.look(cell.style, self.hover_style);
+                cell.style = Hover.look(cell.style, self.look.hover_style);
             };
         }
         if (retry) |columns| {
@@ -705,6 +734,12 @@ fn testFrame(self: *Self, arena: std.mem.Allocator, width: u16, height: u16) !vx
     return self.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
 }
 
+/// Presents props, then draws one 80x4 frame as appDraw would, so size is measured again.
+fn presentFrame(self: *Self, arena: std.mem.Allocator, props: Props) !void {
+    self.present(props);
+    _ = try testFrame(self, arena, 80, 4);
+}
+
 fn testWindow() !*Window {
     const window = try std.testing.allocator.create(Window);
     window.* = .{};
@@ -723,7 +758,8 @@ fn activityScrollRoundTrip() !void {
     try window.append(&.{.{ .key = .{ .position = 10 }, .text = .{ .bytes = "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\na\nb\n" } }});
     var anchor: Feed = .{};
     const tail: vxfw.Text = .{ .text = "work\nqueued" };
-    var view: Self = .{ .window = window, .anchor = &anchor, .tail = tail.widget() };
+    var view: Self = .{ .window = window, .anchor = &anchor };
+    view.present(.{ .caps = .{ .width = .unicode }, .tail = tail.widget() });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const initial = try testFrame(&view, arena.allocator(), 12, 5);
@@ -834,8 +870,7 @@ test "FeedView retry tail is frame-local, latest-key-only and gated by cause and
         .{ .key = .{ .position = 30 }, .cause = marks.cause("provider_http_500", null) },
         .{ .key = .{ .position = 20 }, .cause = marks.cause("provider_quota", null) },
     }) |latest| for ([_]bool{ false, true }) |actionable| {
-        view.latest_ending = latest;
-        view.retry_actionable = actionable;
+        view.present(.{ .caps = .{ .width = .unicode }, .latest_ending = latest, .retry_actionable = actionable });
         for (1..141) |width| {
             const surface = try testFrame(&view, arena.allocator(), @intCast(width), 180);
             for (window.entries[0..window.count], 0..) |entry, index| {
@@ -894,7 +929,8 @@ test "FeedView retry click hits only painted suffix cells including wrapped tail
     });
     var anchor: Feed = .{};
     var clicks: RetryClicks = .{};
-    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler(), .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
+    view.present(.{ .caps = .{ .width = .unicode }, .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } });
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
@@ -942,19 +978,20 @@ test "FeedView retry click cancels drag departure and lost eligibility or ending
     var anchor: Feed = .{};
     var clicks: RetryClicks = .{};
     const latest: resident.LatestEnding = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) };
-    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler(), .retry_actionable = true, .latest_ending = latest };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
     defer ctx.cmds.deinit(gpa);
-    _ = try testFrame(&view, arena.allocator(), 80, 4);
     const at: Cell = .{ .row = 3, .col = 42 };
     const Cases = enum { drag_same, drag_away_back, release_elsewhere, leave, held, unkeyed, other_ending, hidden_press, disabled, no_press };
     for (std.enums.values(Cases)) |case| {
-        view.retry_actionable = case != .disabled;
-        view.latest_ending = latest;
-        _ = try testFrame(&view, arena.allocator(), 80, 4);
-        if (case == .hidden_press) view.retry_actionable = false;
+        var props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry_actionable = case != .disabled, .latest_ending = latest };
+        try presentFrame(&view, arena.allocator(), props);
+        if (case == .hidden_press) {
+            props.retry_actionable = false;
+            try presentFrame(&view, arena.allocator(), props);
+        }
         if (case != .no_press) try retryMouse(&view, &ctx, at, .press);
         switch (case) {
             .drag_same => try retryMouse(&view, &ctx, at, .drag),
@@ -963,12 +1000,24 @@ test "FeedView retry click cancels drag departure and lost eligibility or ending
                 try retryMouse(&view, &ctx, at, .drag);
             },
             .leave => try view.widget().handleEvent(&ctx, .mouse_leave),
-            .held => view.retry_actionable = false,
-            .unkeyed => view.latest_ending.?.cause = @import("marks.zig").cause("provider_quota", null),
-            .other_ending => view.latest_ending.?.key.ordinal += 1,
+            .held => {
+                props.retry_actionable = false;
+                try presentFrame(&view, arena.allocator(), props);
+            },
+            .unkeyed => {
+                props.latest_ending.?.cause = @import("marks.zig").cause("provider_quota", null);
+                try presentFrame(&view, arena.allocator(), props);
+            },
+            .other_ending => {
+                props.latest_ending.?.key.ordinal += 1;
+                try presentFrame(&view, arena.allocator(), props);
+            },
             .release_elsewhere, .hidden_press, .disabled, .no_press => {},
         }
-        if (case == .hidden_press) view.retry_actionable = true;
+        if (case == .hidden_press) {
+            props.retry_actionable = true;
+            try presentFrame(&view, arena.allocator(), props);
+        }
         try retryMouse(&view, &ctx, if (case == .release_elsewhere) .{ .row = 3, .col = 0 } else at, .release);
         try std.testing.expectEqual(@as(usize, 0), clicks.count);
         try std.testing.expect(view.retry_press == null and view.selection == null);
@@ -982,12 +1031,12 @@ test "FeedView retry click accepts left and legacy no-button release only" {
     try window.append(&.{.{ .key = .{ .position = 20 }, .text = .{ .bytes = "× The model's reply didn't come through\n" } }});
     var anchor: Feed = .{};
     var clicks: RetryClicks = .{};
-    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler(), .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = clicks.handler() };
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };
     defer ctx.cmds.deinit(gpa);
-    _ = try testFrame(&view, arena.allocator(), 80, 4);
+    try presentFrame(&view, arena.allocator(), .{ .caps = .{ .width = .unicode }, .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } });
     for (std.enums.values(vaxis.Mouse.Button)) |button| {
         clicks.count = 0;
         try retryMouse(&view, &ctx, .{ .row = 3, .col = 42 }, .press);
@@ -1051,10 +1100,10 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
         .window = window,
         .anchor = &anchor,
         .handler = .{ .userdata = &actions, .on_click = Actions.tool, .on_retry = Actions.retry, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
-        .retry_actionable = true,
-        .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) },
-        .hover_style = .{ .bg = .{ .index = 2 } },
     };
+    // Night, direct caps: the hover background is the midpoint of the night selvedge and selection.
+    const props: Self.Props = .{ .caps = .{ .width = .unicode }, .retry_actionable = true, .latest_ending = .{ .key = .{ .position = 20 }, .cause = @import("marks.zig").cause("malformed_provider_output", null) } };
+    view.present(props);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -1073,7 +1122,7 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
             const cell = hovered.readCell(@intCast(case.rect.col), @intCast(case.rect.row));
             const original = initial.readCell(@intCast(case.rect.col), @intCast(case.rect.row));
             if (case.tool) {
-                try std.testing.expectEqual(view.hover_style.bg, cell.style.bg);
+                try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 0x2a, 0x31, 0x4a } }, cell.style.bg);
                 try std.testing.expectEqual(original.style.fg, cell.style.fg);
             } else try std.testing.expectEqual(.single, cell.style.ul_style);
             try std.testing.expect(view.selection == null);
@@ -1090,10 +1139,12 @@ test "FeedView tool rows and retry chips hover only their painted targets withou
         try retryMouse(&view, &ctx, .{ .row = retry.row, .col = retry.col }, .press);
         try retryMouse(&view, &ctx, .{ .row = retry.row, .col = retry.col }, .release);
         try std.testing.expectEqual(before_retries + 1, actions.retries);
-        view.retry_actionable = false;
+        var hidden = props;
+        hidden.retry_actionable = false;
+        view.present(hidden);
         _ = try testFrame(&view, arena.allocator(), width, 8);
         for (view.hover.targets) |target| try std.testing.expectEqual(@as(u16, 0), @as(u16, @intCast(target.col)));
-        view.retry_actionable = true;
+        view.present(props);
     }
 }
 
@@ -1114,20 +1165,22 @@ test "FeedView open tool heading keeps its selection background under the pointe
         .window = window,
         .anchor = &anchor,
         .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
-        .colours = .{ .selection = .{ .index = 9 } },
-        .hover_style = .{ .bg = .{ .index = 2 } },
     };
+    // Night, direct caps: selection is the night selection palette value; hover is the midpoint of selvedge and selection.
+    view.present(.{ .caps = .{ .width = .unicode } });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const selection: vaxis.Color = .{ .rgb = .{ 0x30, 0x37, 0x4f } };
+    const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
     const initial = try testFrame(&view, arena.allocator(), 40, 3);
-    try std.testing.expectEqual(vaxis.Color{ .index = 9 }, initial.readCell(0, 0).style.bg);
+    try std.testing.expectEqual(selection, initial.readCell(0, 0).style.bg);
     try view.widget().handleEvent(&ctx, .mouse_enter);
-    for ([_]struct { row: u16, bg: vaxis.Color }{ .{ .row = 0, .bg = .{ .index = 9 } }, .{ .row = 2, .bg = .{ .index = 2 } } }) |case| {
+    for ([_]struct { row: u16, bg: vaxis.Color }{ .{ .row = 0, .bg = selection }, .{ .row = 2, .bg = hover } }) |case| {
         try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(case.row), .col = 1, .button = .none, .mods = .{}, .type = .motion } });
         const hovered = try testFrame(&view, arena.allocator(), 40, 3);
         for (0..40) |col| try std.testing.expectEqual(case.bg, hovered.readCell(@intCast(col), case.row).style.bg);
-        try std.testing.expectEqual(vaxis.Color{ .index = 9 }, hovered.readCell(0, 0).style.bg);
+        try std.testing.expectEqual(selection, hovered.readCell(0, 0).style.bg);
     }
 }
 
@@ -1163,7 +1216,10 @@ fn feedHoverWitness(comptime kind: enum { peer, summary }) !void {
     try window.append(&.{.{ .key = .{ .position = 50 }, .text = resident.Text.fromDocument(&prepared), .messages = &.{.{ .offset = 0, .target = message }} }});
     var anchor: Feed = .{};
     var actions: Actions = .{};
-    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_click = Actions.click, .on_open = Actions.open, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll }, .hover_style = .{ .bg = .{ .index = 2 } } };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_click = Actions.click, .on_open = Actions.open, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll } };
+    // Night, direct caps: the hover background is the midpoint of the night selvedge and selection.
+    view.present(.{ .caps = .{ .width = .unicode } });
+    const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -1203,7 +1259,7 @@ fn feedHoverWitness(comptime kind: enum { peer, summary }) !void {
             for ([_]Hover.Rect{ target, aggregate orelse return error.MissingAggregateSummary, prose orelse return error.MissingProse }, 0..) |rect, index| {
                 try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(rect.row), .col = @intCast(rect.col), .button = .none, .mods = .{}, .type = .motion } });
                 const hovered = try testFrame(&view, arena.allocator(), width, 12);
-                for (0..width) |col| try std.testing.expectEqual(if (index == 0) view.hover_style.bg else initial.readCell(col, @intCast(rect.row)).style.bg, hovered.readCell(col, @intCast(rect.row)).style.bg);
+                for (0..width) |col| try std.testing.expectEqual(if (index == 0) hover else initial.readCell(col, @intCast(rect.row)).style.bg, hovered.readCell(col, @intCast(rect.row)).style.bg);
                 try std.testing.expectEqual(index == 0, view.hover.pointing);
                 try std.testing.expect(view.selection == null and actions.messages == 0 and actions.opened == 0);
             }
@@ -1325,7 +1381,8 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
         try window.append(&.{.{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&document) }});
         var anchor: Feed = .{};
         var fixture: RetryClicks = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler(), .colour = colour, .colours = .{ .user_band = .{ .index = 10 }, .no_depth = !colour } };
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler(), .colour = colour };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none } });
         var arena: std.heap.ArenaAllocator = .init(gpa);
         defer arena.deinit();
         const alloc = arena.allocator();
@@ -1519,7 +1576,9 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
         const original = try std.testing.allocator.dupe(u8, window.document.text());
         defer std.testing.allocator.free(original);
         var anchor: Feed = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .message_note = .{ .key = @splat('A'), .say = .quiet("Not confirmed · ctrl+r retries original") } };
+        var view: Self = .{ .window = window, .anchor = &anchor };
+        var note: resident.MessageNote = .{ .key = @splat('A'), .say = .quiet("Not confirmed · ctrl+r retries original") };
+        view.present(.{ .caps = .{ .width = .unicode }, .message_note = note });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const first = try testFrame(&view, arena.allocator(), width, 6);
@@ -1530,7 +1589,8 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
         try std.testing.expectEqualStrings(original, window.document.text());
         const repeated = try testFrame(&view, arena.allocator(), width, 6);
         try std.testing.expectEqualDeep(first.buffer, repeated.buffer);
-        view.message_note.?.key = @splat('B');
+        note.key = @splat('B');
+        view.present(.{ .caps = .{ .width = .unicode }, .message_note = note });
         const other = try testFrame(&view, arena.allocator(), width, 6);
         try std.testing.expectEqualStrings("›", testCell(other, 4, 2));
         try std.testing.expectEqualStrings(original, window.document.text());
@@ -1555,7 +1615,11 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
             .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&long) },
         });
         var anchor: Feed = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .colour = colour, .style = .{ .bg = .{ .index = 8 } }, .colours = .{ .user_band = .{ .index = 10 } } };
+        var view: Self = .{ .window = window, .anchor = &anchor, .colour = colour };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none } });
+        // Night palette: the chat ground is 0x1b,0x21,0x36 and the user band is the midpoint of ground and selvedge; no depth has no background.
+        const ground: vaxis.Color = if (colour) .{ .rgb = .{ 0x1b, 0x21, 0x36 } } else .default;
+        const user_band: vaxis.Color = .{ .rgb = .{ 0x1f, 0x26, 0x3d } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const frame = try testFrame(&view, arena.allocator(), width, 10);
@@ -1573,12 +1637,12 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
         for (0..width) |column| {
             const gap = frame.readCell(@intCast(column), gap_row);
             try std.testing.expectEqualStrings(" ", gap.char.grapheme);
-            try std.testing.expectEqual(view.style.bg, gap.style.bg);
+            try std.testing.expectEqual(ground, gap.style.bg);
             try std.testing.expect(!gap.style.reverse);
             for ([_]u16{ gap_row - 1, gap_row + 1 }) |row| {
                 const padding = frame.readCell(@intCast(column), row);
                 try std.testing.expectEqualStrings(" ", padding.char.grapheme);
-                if (colour) try std.testing.expectEqual(view.colours.user_band, padding.style.bg) else try std.testing.expect(padding.style.reverse);
+                if (colour) try std.testing.expectEqual(user_band, padding.style.bg) else try std.testing.expect(padding.style.reverse);
             }
         }
     };
@@ -1596,7 +1660,11 @@ fn activityGap() !void {
         }
         const activity: vxfw.Text = .{ .text = "Thinking" };
         var anchor: Feed = .{};
-        var view: Self = .{ .window = window, .anchor = &anchor, .colour = colour, .style = .{ .bg = .{ .index = 8 } }, .colours = .{ .user_band = .{ .index = 10 } }, .tail = if (kind == 2) null else activity.widget() };
+        var view: Self = .{ .window = window, .anchor = &anchor, .colour = colour };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none }, .tail = if (kind == 2) null else activity.widget() });
+        // Night palette, as in the SUI-38 test: ground 0x1b,0x21,0x36, user band midpoint of ground and selvedge.
+        const ground: vaxis.Color = if (colour) .{ .rgb = .{ 0x1b, 0x21, 0x36 } } else .default;
+        const user_band: vaxis.Color = .{ .rgb = .{ 0x1f, 0x26, 0x3d } };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const frame = try testFrame(&view, arena.allocator(), width, 8);
@@ -1606,11 +1674,11 @@ fn activityGap() !void {
             try std.testing.expectEqual(@as(usize, 1), frame.children.len);
             const row: usize = @intCast(frame.children[0].origin.row - 1);
             const cap = frame.readCell(0, row - 1);
-            if (colour) try std.testing.expectEqual(view.colours.user_band, cap.style.bg) else try std.testing.expect(cap.style.reverse);
+            if (colour) try std.testing.expectEqual(user_band, cap.style.bg) else try std.testing.expect(cap.style.reverse);
             for (0..width) |column| {
                 const cell = frame.readCell(column, row);
                 try std.testing.expectEqualStrings(" ", cell.char.grapheme);
-                try std.testing.expectEqual(view.style.bg, cell.style.bg);
+                try std.testing.expectEqual(ground, cell.style.bg);
                 try std.testing.expect(!cell.style.reverse);
             }
         }
@@ -1794,7 +1862,8 @@ fn decoratedRows() !void {
     });
     var anchor: Feed = .{};
     var actions: Actions = .{};
-    var view: Self = .{ .window = window, .anchor = &anchor, .message_note = .{ .key = @splat('A'), .say = .quiet("Not confirmed") }, .handler = .{ .userdata = &actions, .on_external = Actions.open, .on_notice = Actions.notice, .on_scroll = Actions.scroll } };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &actions, .on_external = Actions.open, .on_notice = Actions.notice, .on_scroll = Actions.scroll } };
+    view.present(.{ .caps = .{ .width = .unicode }, .message_note = .{ .key = @splat('A'), .say = .quiet("Not confirmed") } });
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty };

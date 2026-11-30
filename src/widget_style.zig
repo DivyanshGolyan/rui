@@ -3,6 +3,7 @@ const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const view = @import("overview_view.zig");
 const theme = @import("theme.zig");
+const viewport = @import("ConversationViewport.zig");
 
 const stitch = @import("widgets/Stitch.zig");
 
@@ -257,6 +258,22 @@ test "segments preserve roles unless a background is supplied" {
             try std.testing.expectEqualStrings(source.text, actual.text);
             try std.testing.expectEqualDeep(of(caps, role), actual.style);
         }
+    };
+}
+
+pub fn colours(caps: Caps) viewport.Colours {
+    const quiet = of(caps, .{ .colour = .quiet });
+    const attention = of(caps, .{ .colour = .attention });
+    const failure = of(caps, .{ .colour = .failure });
+    return .{
+        .quiet = quiet.fg,
+        .user = of(caps, .{ .colour = .ink }).fg,
+        .attention = attention.fg,
+        .failure = failure.fg,
+        .band = of(caps, .{ .background = .bar }).bg,
+        .user_band = of(caps, .{ .background = .user_message }).bg,
+        .no_depth = caps.depth == .none,
+        .selection = of(caps, .{ .background = .selection }).bg,
     };
 }
 
