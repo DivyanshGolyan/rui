@@ -84,6 +84,7 @@ const NoteLine = struct {
 const EndingLine = struct {
     key_start: usize = 0,
     key_end: usize = 0,
+    copied: Copied = .{ .at = 0, .source = 0, .len = 0 },
     document: viewport.Sized(512, true) = .{ .sidenotes = true, .quotes = true },
 
     fn init(self: *EndingLine, window: *const Window, entry: Window.Stored, offset: usize, presentation: Presentation) bool {
@@ -97,6 +98,7 @@ const EndingLine = struct {
         const suffix = " · ";
         self.key_start = end - offset + suffix.len;
         self.key_end = self.key_start + key.len;
+        self.copied = .{ .at = 0, .source = offset, .len = end - offset };
         self.document.copyLine(&window.document, offset, end, &.{ suffix, key });
         return true;
     }
@@ -130,6 +132,12 @@ const fold_pad: [256]u8 = @splat(' ');
 /// Cells a step row's marker takes before its heading ("  › ").
 const marker_cells = 4;
 
+/// Transcript text a substitute line copied: its `len` bytes at `at` are the window document's bytes at `source`.
+const Copied = struct { at: usize, source: usize, len: usize };
+
+/// A line drawn in place of an entry's first line. Only its `copied` span is transcript text; the rest is decoration.
+const FoldLine = struct { doc: FoldDoc, copied: ?Copied = null };
+
 /// Where an entry sits in a run of steps.
 const Role = union(enum) {
     plain,
@@ -147,7 +155,7 @@ const Fold = struct {
     shown_end: usize,
     gap: u1 = 0,
     prefix: ?FoldDoc = null,
-    first: ?FoldDoc = null,
+    first: ?FoldLine = null,
 };
 
 pub const Window = struct {
@@ -333,6 +341,24 @@ pub const Window = struct {
         return self.dimensions[0 .. self.count + 1];
     }
 
+    /// The entries as a Feed measures them under `presentation`, tail included. Every reader of the Feed anchor measures
+    /// through here, so an anchor on an entry this presentation folds away first moves to its run's header (line 0,
+    /// row 0): the view stays on the run instead of jumping past it.
+    pub fn anchored(self: *Window, anchor: *Feed, layout: viewport.Layout, presentation: Presentation) []const Feed.Entry {
+        if (anchor.anchor == .at) if (self.indexOf(anchor.anchor.at.key)) |index| if (self.foldedInto(index, presentation)) |head| {
+            anchor.anchor = .{ .at = .{ .key = self.entries[head].key } };
+        };
+        return self.layoutEntriesWith(layout, presentation);
+    }
+
+    /// The first entry of the closed run that hides entry `index` under `presentation`, if one does.
+    fn foldedInto(self: *const Window, index: usize, presentation: Presentation) ?usize {
+        return switch (self.roleOf(index, presentation)) {
+            .hidden => |head| head,
+            else => null,
+        };
+    }
+
     /// Reserves the tail's rows: a gap after a user message when the tail has height, then the tail's height.
     /// Returns the gap so the caller can place the tail below it.
     pub fn placeTail(self: *Window, height: u16) u1 {
@@ -348,14 +374,11 @@ pub const Window = struct {
         var index = self.indexOf(first.key) orelse return .{ .first = self.count };
         var at = first.offset;
         var anchor_row = row;
-        switch (self.roleOf(index, presentation)) {
-            // A hidden line anchors to the run's header, line 0, row 0.
-            .hidden => |head| {
-                index = head;
-                at = 0;
-                anchor_row = 0;
-            },
-            else => {},
+        // A hidden line anchors to the run's header, line 0, row 0.
+        if (self.foldedInto(index, presentation)) |head| {
+            index = head;
+            at = 0;
+            anchor_row = 0;
         }
         const entry = self.entries[index];
         const fold = self.foldFor(index, layout, presentation);
@@ -392,7 +415,7 @@ pub const Window = struct {
         var rows: u16 = 0;
         if (offset == entry.offset) {
             if (fold.prefix) |*prefix| rows +|= prefix.lineRows(layout, 0);
-            if (fold.first) |*first| return rows +| first.lineRows(layout, 0);
+            if (fold.first) |*first| return rows +| first.doc.lineRows(layout, 0);
         }
         var ending: EndingLine = .{};
         const source = if (ending.init(self, entry, offset, presentation)) ending.document.lineRows(layout, 0) else self.document.lineRows(layout, offset);
@@ -583,36 +606,64 @@ pub const Window = struct {
         }
     }
 
+    /// Paints the row at `position` into `cells` exactly as drawWith draws it, fold rows and decorations included.
+    /// Cells showing transcript text point into the document, so `document.cellOffset` maps each back to its byte;
+    /// fold markers, padding, durations and headers map to none. `arena` holds substitute text and outlives the cells.
+    pub fn paintRow(self: *const Window, cells: []vaxis.Cell, position: viewport.Position, presentation: Presentation, arena: std.mem.Allocator) !void {
+        @memset(cells, .{});
+        if (cells.len == 0) return;
+        const point = self.pointAt(position.offset) orelse return;
+        const index = self.indexOf(point.key).?;
+        var screen: vaxis.Screen = .{ .width = @intCast(cells.len), .height = 1, .width_method = self.document.width_method, .buf = cells };
+        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = 1, .screen = &screen };
+        const fold = self.foldFor(index, .{ .width = screen.width, .method = screen.width_method }, presentation);
+        _ = try self.drawLine(window, self.entries[index], &fold, position.offset, -@as(i17, position.row), false, .{}, .{}, presentation, arena);
+    }
+
     /// Draws one line of an entry and returns its rows. A fold's header and substitute draw on the entry's first line;
     /// otherwise the line's own text draws with its decorations.
     fn drawLine(self: *const Window, window: vaxis.Window, entry: Stored, fold: *const Fold, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !u16 {
         var height: u16 = 0;
         if (offset == entry.offset) {
-            if (fold.prefix) |*prefix| height += try printFold(prefix, window, top, colour, plain, colours, arena);
-            if (fold.first) |*first| return height +| try printFold(first, window, top + height, colour, plain, colours, arena);
+            if (fold.prefix) |prefix| height += try self.printHeld(FoldDoc, prefix, null, window, top, colour, plain, colours, arena);
+            if (fold.first) |first| return height +| try self.printHeld(FoldDoc, first.doc, first.copied, window, top + height, colour, plain, colours, arena);
         }
         return height +| try self.printOwn(window, entry, offset, top + height, colour, plain, colours, presentation, arena);
     }
 
-    fn printFold(doc: *const FoldDoc, window: vaxis.Window, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, arena: ?std.mem.Allocator) !u16 {
-        const held = try arena.?.create(FoldDoc);
-        held.* = doc.*;
-        return held.printLine(window, top, 0, true, colour, plain, colours);
+    /// Prints a substitute line held in `arena` for as long as the drawn cells, then points its copied cells at the document.
+    fn printHeld(self: *const Window, comptime Doc: type, doc: Doc, copied: ?Copied, window: vaxis.Window, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, arena: ?std.mem.Allocator) !u16 {
+        const held = try arena.?.create(Doc);
+        held.* = doc;
+        const rows = held.printLine(window, top, 0, true, colour, plain, colours);
+        if (copied) |span| self.adopt(window, top, rows, &held.bytes, span);
+        return rows;
+    }
+
+    /// Points the cells drawn from a substitute's copied span at the document bytes they copy.
+    fn adopt(self: *const Window, window: vaxis.Window, top: i17, rows: u16, line: []const u8, copied: Copied) void {
+        const base = @intFromPtr(line.ptr) + copied.at;
+        var row: i32 = @max(top, 0);
+        while (row < @min(@as(i32, top) + rows, window.height)) : (row += 1) for (0..window.width) |col| {
+            var cell = window.readCell(@intCast(col), @intCast(row)) orelse continue;
+            const at = @intFromPtr(cell.char.grapheme.ptr);
+            if (cell.char.grapheme.len == 0 or at < base or at >= base + copied.len) continue;
+            cell.char.grapheme = self.document.bytes[copied.source + (at - base) ..][0..cell.char.grapheme.len];
+            window.writeCell(@intCast(col), @intCast(row), cell);
+        };
     }
 
     fn printOwn(self: *const Window, window: vaxis.Window, entry: Stored, offset: usize, top: i17, colour: bool, plain: vaxis.Style, colours: viewport.Colours, presentation: Presentation, arena: ?std.mem.Allocator) !u16 {
         var ending: EndingLine = .{};
-        const height = if (ending.init(self, entry, offset, presentation)) decorated: {
-            const held = try arena.?.create(EndingLine);
-            held.* = ending;
-            break :decorated held.document.printLine(window, top, 0, true, colour, plain, colours);
-        } else self.document.printLine(window, top, offset, true, colour, plain, colours);
+        const height = if (ending.init(self, entry, offset, presentation))
+            try self.printHeld(@TypeOf(ending.document), ending.document, ending.copied, window, top, colour, plain, colours, arena)
+        else
+            self.document.printLine(window, top, offset, true, colour, plain, colours);
         var note: NoteLine = .{};
-        const note_height: u16 = if (note.init(self, entry, offset, presentation)) decorated: {
-            const held = try arena.?.create(NoteLine);
-            held.* = note;
-            break :decorated held.document.printLine(window, @intCast(top + height), 0, true, colour, plain, colours);
-        } else 0;
+        const note_height: u16 = if (note.init(self, entry, offset, presentation))
+            try self.printHeld(@TypeOf(note.document), note.document, null, window, @intCast(top + height), colour, plain, colours, arena)
+        else
+            0;
         return height + note_height;
     }
 
@@ -687,7 +738,7 @@ pub const Window = struct {
             } else .{
                 .shown_end = @min(self.document.lineEnd(entry.offset) + 1, end),
                 .gap = gap,
-                .first = headerDoc(layout, presentation, head.group, false),
+                .first = .{ .doc = headerDoc(layout, presentation, head.group, false) },
             },
         };
     }
@@ -712,7 +763,7 @@ pub const Window = struct {
     }
 
     /// The step row that replaces a run member's first line: marker, heading, and the right-aligned duration when it fits.
-    fn stepDoc(self: *const Window, index: usize, layout: viewport.Layout, presentation: Presentation) ?FoldDoc {
+    fn stepDoc(self: *const Window, index: usize, layout: viewport.Layout, presentation: Presentation) ?FoldLine {
         const entry = self.entries[index];
         if (!self.document.toolHeading(entry.offset)) return null;
         const start = entry.offset + tool_fold.heading_uri.len;
@@ -720,9 +771,10 @@ pub const Window = struct {
         if (end < start or end - start > step_heading_limit) return null;
         const open = self.opened.has(entry.key);
         const marker: []const u8 = if (presentation.unicode) (if (open) "  ▾ " else "  › ") else (if (open) "  v " else "  > ");
+        const copied: Copied = .{ .at = marker.len, .source = start, .len = end - start };
         const doc = self.stepLine(index, start, end, marker, layout, true);
-        if (doc.lineRows(layout, 0) == 1) return doc;
-        return self.stepLine(index, start, end, marker, layout, false);
+        if (doc.lineRows(layout, 0) == 1) return .{ .doc = doc, .copied = copied };
+        return .{ .doc = self.stepLine(index, start, end, marker, layout, false), .copied = copied };
     }
 
     fn stepLine(self: *const Window, index: usize, start: usize, end: usize, marker: []const u8, layout: viewport.Layout, timed: bool) FoldDoc {
@@ -1879,6 +1931,72 @@ test "feed_window group fold key survives trimming the rows above it" {
     // Top-edge group: its duration runs from its first step, 115 - 110 = 5s.
     try testing.expectEqualStrings("▾ 2 steps · 5s · 1 failed", screen.row(0, &storage));
     try testing.expectEqualStrings("assistant", screen.row(3, &storage));
+}
+
+test "feed_window anchored keeps a pin on a step that folds away on its run's header" {
+    const fold = @import("tool_fold.zig");
+    var read: viewport.Sized(256, true) = .{};
+    try read.append(fold.heading_marker ++ "Read the project configuration file\n  config read\n");
+    try read.prepare();
+    var build: viewport.Sized(256, true) = .{};
+    try build.append(fold.heading_marker ++ "Run zig build\n  build ok\n  all steps done\n");
+    try build.prepare();
+    var edit: viewport.Sized(256, true) = .{};
+    try edit.append(fold.heading_marker ++ "Edit b.zig\n");
+    try edit.prepare();
+    const user: Entry = .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 };
+    const steps = [_]Entry{
+        .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
+        .{ .key = .{ .position = 30 }, .text = Text.fromDocument(&build), .tight = true, .at = 115, .step = .failed },
+        .{ .key = .{ .position = 40 }, .text = Text.fromDocument(&edit), .tight = true, .at = 160, .step = .ok },
+    };
+    const answer: Entry = .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 };
+    const layout: viewport.Layout = .{ .width = 40, .method = .unicode };
+    const Change = enum { running_to_finished, open_to_closed };
+    // Each pin: the first step's heading and output, a later step's heading and output, and the last step.
+    const pins = [_]Feed.Pin{
+        .{ .key = .{ .position = 20 } },
+        .{ .key = .{ .position = 20 }, .line = 1 },
+        .{ .key = .{ .position = 30 } },
+        .{ .key = .{ .position = 30 }, .line = 1 },
+        .{ .key = .{ .position = 30 }, .line = 2 },
+        .{ .key = .{ .position = 40 } },
+    };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var storage: [128]u8 = undefined;
+    for (std.enums.values(Change)) |change| for (pins) |pin| {
+        var window: Window = .{};
+        try window.append(&.{user});
+        try window.append(&steps);
+        var presentation: Presentation = .{};
+        switch (change) {
+            .running_to_finished => presentation.steps_running = true,
+            .open_to_closed => {
+                try window.append(&.{answer});
+                try window.toggleGroup(.{ .position = 20 });
+            },
+        }
+        var feed: Feed = .{ .anchor = .{ .at = pin } };
+        const shown = feed.visible(window.anchored(&feed, layout, presentation), 4);
+        try testing.expectEqualDeep(Feed.Anchor{ .at = pin }, feed.anchor);
+        try testing.expectEqual(window.indexOf(pin.key).?, shown.first);
+        switch (change) {
+            .running_to_finished => {
+                try window.append(&.{answer});
+                presentation.steps_running = false;
+            },
+            .open_to_closed => try window.toggleGroup(.{ .position = 20 }),
+        }
+        const entries = window.anchored(&feed, layout, presentation);
+        const visible = feed.visible(entries, 4);
+        try testing.expectEqual(Feed.Visible{ .first = 1 }, visible);
+        if (pin.key.position != 20) try testing.expectEqualDeep(Feed.Anchor{ .at = .{ .key = .{ .position = 20 } } }, feed.anchor);
+        var screen: TestScreen = .{};
+        try window.drawWith(visible, screen.window(40, 2), false, .{}, .{}, presentation, arena.allocator());
+        try testing.expectEqualStrings("✓ 3 steps · 1m · 1 failed", screen.row(0, &storage));
+        try testing.expectEqualStrings("assistant", screen.row(1, &storage));
+    };
 }
 
 test "feed message identity survives display replacement and trimming" {

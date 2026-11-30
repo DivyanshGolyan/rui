@@ -133,12 +133,17 @@ fn layout(self: *const Self) viewport.Layout {
     return .{ .width = @max(1, self.size.width), .method = self.look.method };
 }
 
+/// The entries the anchor reads; every read of the anchor goes through the window's one normalization.
+fn laidEntries(self: *const Self) []const Feed.Entry {
+    return self.window.anchored(self.anchor, self.layout(), self.presentation());
+}
+
 pub fn need(self: *Self) Feed.Need {
-    return self.anchor.need(self.window.layoutEntriesWith(self.layout(), self.presentation()), self.size.height, self.window.edges());
+    return self.anchor.need(self.laidEntries(), self.size.height, self.window.edges());
 }
 
 pub fn scroll(self: *Self, rows: i32) void {
-    self.anchor.scroll(self.window.layoutEntriesWith(self.layout(), self.presentation()), self.size.height, rows, self.window.edges());
+    self.anchor.scroll(self.laidEntries(), self.size.height, rows, self.window.edges());
 }
 
 pub fn dragging(self: *const Self) bool {
@@ -276,10 +281,10 @@ pub fn toolAt(self: *const Self, point: resident.Point) ?resident.Key {
 
 pub fn openable(self: *Self, gpa: std.mem.Allocator) !?Openable {
     if (self.drawn.width == 0 or self.drawn.height == 0) return null;
-    const cells = try gpa.alloc(vaxis.Cell, self.drawn.width);
-    defer gpa.free(cells);
-    const positions = try gpa.alloc(?viewport.Position, self.drawn.height);
-    defer gpa.free(positions);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const cells = try scratch.allocator().alloc(vaxis.Cell, self.drawn.width);
+    const positions = try scratch.allocator().alloc(?viewport.Position, self.drawn.height);
     var rows = self.laidRows();
     for (positions) |*position| position.* = rows.next() orelse null;
     var row: u16 = self.drawn.height;
@@ -288,7 +293,7 @@ pub fn openable(self: *Self, gpa: std.mem.Allocator) !?Openable {
         const position = positions[row] orelse continue;
         if (self.foldHit(position)) |hit| return .{ .fold = hit };
         if (self.window.document.toolHeading(position.offset)) return .{ .tool = self.window.pointAt(position.offset).?.key };
-        self.paintRow(cells, position);
+        try self.window.paintRow(cells, position, self.presentation(), scratch.allocator());
         var column: usize = cells.len;
         while (column > 0) {
             column -= 1;
@@ -328,13 +333,6 @@ fn laidRows(self: *const Self) resident.Window.Rows {
     return self.window.rowsWith(self.laidVisible(), self.layout(), self.presentation());
 }
 
-fn paintRow(self: *const Self, cells: []vaxis.Cell, position: viewport.Position) void {
-    @memset(cells, .{});
-    var screen: vaxis.Screen = .{ .width = @intCast(cells.len), .height = 1, .width_method = self.look.method, .buf = cells };
-    const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = 1, .screen = &screen };
-    _ = self.window.document.draw(win, position, true, false, .{}, .{});
-}
-
 fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?Spot {
     if (self.drawn.width == 0 or self.drawn.height == 0) return null;
     const last: i32 = self.drawn.height - 1;
@@ -358,9 +356,10 @@ fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?Spot {
         };
     }
     const line = position orelse return null;
-    const cells = try gpa.alloc(vaxis.Cell, self.drawn.width);
-    defer gpa.free(cells);
-    self.paintRow(cells, line);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const cells = try scratch.allocator().alloc(vaxis.Cell, self.drawn.width);
+    try self.window.paintRow(cells, line, self.presentation(), scratch.allocator());
     return self.keyed((Row{ .document = &self.window.document, .cells = cells, .line = self.window.document.selectionLine(self.layout(), line) }).spot(col));
 }
 
@@ -368,7 +367,7 @@ fn linkHit(self: *const Self, at: Cell) ?LinkClick.Hit {
     if (at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
     for (self.drawn.links) |link| {
         if (!link.rect.contains(@intCast(at.col), @intCast(at.row))) continue;
-        const visible = self.anchor.visible(self.window.layoutEntriesWith(self.layout(), self.presentation()), self.size.height);
+        const visible = self.anchor.visible(self.laidEntries(), self.size.height);
         if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.visible, visible)) return null;
         return .{ .target = link.point, .freshness = .{ .quote = self.drawn.quote, .visible = self.drawn.visible } };
     }
@@ -605,7 +604,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const tail = if (self.props.tail) |child| try child.draw(ctx.withConstraints(.{}, ctx.max)) else null;
     const tail_height: u16 = if (tail) |child| child.size.height else 0;
     const gap = self.window.placeTail(tail_height);
-    const entries = self.window.layoutEntriesWith(self.layout(), self.presentation());
+    const entries = self.laidEntries();
     const visible = self.anchor.visible(entries, self.size.height);
     var screen: vaxis.Screen = .{ .width = self.size.width, .height = self.size.height, .width_method = self.look.method, .buf = surface.buffer };
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = screen.height, .screen = &screen };
@@ -1241,6 +1240,96 @@ test "FeedView steps fold: a header click or Ctrl-O opens the group and a step c
     try window.toggleGroup(.{ .position = 20 });
     _ = try testFrame(&view, arena.allocator(), 40, 3);
     try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, (try view.openable(arena.allocator())).?.fold);
+}
+
+test "FeedView step rows copy, quote and highlight the heading text they show" {
+    const gpa = std.testing.allocator;
+    const fold = @import("tool_fold.zig");
+    const window = try testWindow();
+    defer gpa.destroy(window);
+    var read: viewport.Sized(256, true) = .{};
+    try read.append(fold.heading_marker ++ "Read the project configuration file\n");
+    try read.prepare();
+    var build: viewport.Sized(256, true) = .{};
+    try build.append(fold.heading_marker ++ "Run zig build\n  build ok\n");
+    try build.prepare();
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
+        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&build), .tight = true, .at = 115, .step = .ok },
+        .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+    });
+    try window.toggleGroup(.{ .position = 20 });
+    window.opened = try window.opened.update(.{ .toggle = .{ .position = 30 } });
+    const input = try gpa.create(SessionInput);
+    defer gpa.destroy(input);
+    var anchor: Feed = .{};
+    var fixture: QuoteFixture = .{ .input = input };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+    view.present(.{ .caps = .{ .width = .unicode } });
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Width 40 rows: user, the open header, the read step, the open build step, its output, the answer.
+    // Width 20 wraps the read step's heading: "  › Read the project", then "  configuration file".
+    const Case = struct { width: u16, from: [2]u16, to: [2]u16, text: []const u8 };
+    const cases = [_]Case{
+        .{ .width = 40, .from = .{ 2, 4 }, .to = .{ 2, 38 }, .text = "Read the project configuration file" },
+        .{ .width = 40, .from = .{ 2, 0 }, .to = .{ 3, 16 }, .text = "Read the project configuration file\nRun zig build" },
+        .{ .width = 40, .from = .{ 3, 8 }, .to = .{ 4, 9 }, .text = "zig build\n  build ok" },
+        .{ .width = 40, .from = .{ 1, 0 }, .to = .{ 2, 7 }, .text = "Read" },
+        .{ .width = 20, .from = .{ 2, 4 }, .to = .{ 3, 19 }, .text = "Read the project configuration file" },
+        .{ .width = 20, .from = .{ 3, 2 }, .to = .{ 4, 16 }, .text = "configuration file\nRun zig build" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |quote| {
+        var height: u16 = 0;
+        for (window.layoutEntriesWith(.{ .width = case.width, .method = .unicode }, view.presentation())) |entry| for (entry.lines) |rows| {
+            height += @intCast(rows);
+        };
+        const initial = try testFrame(&view, alloc, case.width, height);
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+        input.init();
+        const press: u8 = if (quote) 8 else 0;
+        var report: [32]u8 = undefined;
+        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<{d};{d};{d}M", .{ press, case.from[1] + 1, case.from[0] + 1 }));
+        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<{d};{d};{d}M", .{ press + 32, case.to[1] + 1, case.to[0] + 1 }));
+        const selected = try testFrame(&view, alloc, case.width, height);
+        // The highlight covers the selected heading cells and never the step marker or the group header.
+        for (0..height) |row| for (0..case.width) |col| {
+            const before = initial.readCell(@intCast(col), @intCast(row));
+            const after = selected.readCell(@intCast(col), @intCast(row));
+            const inside = (row > case.from[0] or (row == case.from[0] and col >= case.from[1])) and (row < case.to[0] or (row == case.to[0] and col <= case.to[1]));
+            const offset = window.document.cellOffset(before) orelse {
+                if (row == 1 or (row == case.from[0] and col < 4)) try std.testing.expectEqual(before.style.reverse, after.style.reverse);
+                continue;
+            };
+            if (window.document.selectable(offset)) try std.testing.expectEqual(inside, after.style.reverse != before.style.reverse);
+        };
+        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<{d};{d};{d}m", .{ press, case.to[1] + 1, case.to[0] + 1 }));
+        if (quote) {
+            var expected: std.ArrayList(u8) = .empty;
+            var lines = std.mem.splitScalar(u8, case.text, '\n');
+            while (lines.next()) |line| try expected.print(alloc, "> {s}\n", .{line});
+            try std.testing.expectEqualStrings(expected.items, input.composition().bytes);
+            try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
+            for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) {
+                try std.testing.expectEqualStrings(case.text, command.copy_to_clipboard);
+            };
+        }
+    };
+
+    // The production draw keeps a pin on a step's output on the run's header when the group closes.
+    anchor.anchor = .{ .at = .{ .key = .{ .position = 30 }, .line = 1 } };
+    const open = try testFrame(&view, alloc, 40, 2);
+    try std.testing.expectEqualStrings(" ", testCell(open, 0, 0));
+    try std.testing.expectEqualStrings("b", testCell(open, 0, 2));
+    try window.toggleGroup(.{ .position = 20 });
+    const closed = try testFrame(&view, alloc, 40, 2);
+    try std.testing.expectEqualStrings("✓", testCell(closed, 0, 0));
+    try std.testing.expectEqualStrings("a", testCell(closed, 1, 0));
 }
 
 test "SUI-189 FeedView underlines a complete visible Session link" {

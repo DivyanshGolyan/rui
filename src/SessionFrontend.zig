@@ -3041,7 +3041,7 @@ fn feedState(self: *Self) FeedPolicy.State {
         .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds,
         .scan_due_ns = self.poll_at,
         .opening = self.reading.opening,
-        .need = screen.anchor.need(screen.feed.layoutEntriesWith(screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges()),
+        .need = screen.anchor.need(screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges()),
         .at_end = screen.feed.at_end,
         .low = screen.feed.low,
         .high = screen.feed.high,
@@ -3357,9 +3357,9 @@ fn showStaged(self: *Self) !void {
     if (!complete and inserted == 0) self.reading.fills = self.reading.fills.failed(read, page);
     window.settle(if (backward) .backward else .forward, read == .opening, .{ .complete = complete, .low = result.low, .high = result.high, .at_start = result.at_start, .at_end = result.at_end });
     if (backward) {
-        self.screen.anchor.prepend(window.layoutEntriesWith(self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
+        self.screen.anchor.prepend(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     } else {
-        self.screen.anchor.append(window.layoutEntriesWith(self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
+        self.screen.anchor.append(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     }
     self.reading.output_started = self.reading.output_started or result.row_count != 0;
 }
@@ -3386,10 +3386,10 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
     while (true) {
         if (window.showTool(key, open, feed_window.Text.fromDocument(document))) |shown| {
             const index = shown orelse return;
-            self.screen.anchor.replace(window.heights(self.screen.textLayout())[index]);
+            self.screen.anchor.replace(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[index]);
             break;
         } else |_| {}
-        const trim = self.screen.anchor.trim(window.heights(self.screen.textLayout()), self.screen.height, window.count -| 1);
+        const trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
         if (trim.drop_front == 0 and trim.drop_back == 0) {
             self.shown_notice.show(Say.attention("Tool output does not fit this view; scroll and try again."), self.nowMs());
             break;
@@ -3403,7 +3403,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
     while (true) {
         const inserted = if (backward) window.prepend(&.{entry}) else window.append(&.{entry});
         if (inserted) |_| return true else |_| {}
-        var trim = self.screen.anchor.trim(window.heightsWith(self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.count -| 1);
+        var trim = self.screen.anchor.trim(window.anchored(&self.screen.anchor, self.screen.textLayout(), self.app_content.presentation())[0..window.count], self.screen.height, window.count -| 1);
         if (backward) trim.drop_front = 0 else trim.drop_back = 0;
         if (trim.drop_front == 0 and trim.drop_back == 0) {
             if (backward or window.count == 0 or !self.screen.anchor.following()) return false;
