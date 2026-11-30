@@ -22,8 +22,9 @@ pub const Source = union(enum) {
     }
 };
 
-pub fn actionIdSql(comptime m: []const u8) []const u8 {
-    return "coalesce(" ++ m ++ ".source_action_id,(SELECT v.action_id FROM action_value v WHERE v.admission_id=" ++ m ++ ".admission_id))";
+/// The Action a Message's input came from: its own source Action, else the Action that admitted its value.
+pub fn actionId(comptime m: []const u8) rules.Expr {
+    return rules.of("coalesce({m}.source_action_id,(SELECT v.action_id FROM action_value v WHERE v.admission_id={m}.admission_id))", .{ .m = m });
 }
 
 pub fn person(comptime m: []const u8) rules.Expr {
@@ -46,6 +47,7 @@ test "sourced input rules render the text the source statements were built from"
     try std.testing.expectEqualStrings("m.source_kind=1", comptime rules.render(person("m")));
     try std.testing.expectEqualStrings("message_admission.source_kind=1", comptime rules.render(person("message_admission")));
     try std.testing.expectEqualStrings("m.source_kind IN (1,2)", comptime rules.render(message("m")));
+    try std.testing.expectEqualStrings("coalesce(m.source_action_id,(SELECT v.action_id FROM action_value v WHERE v.admission_id=m.admission_id))", comptime rules.render(actionId("m")));
     try std.testing.expectEqualStrings("(m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(actionConsistent("m")));
     try std.testing.expectEqualStrings("command.kind=2 AND command.accepted=1 AND command.target=m.session_ref AND command.primary_content_id=m.content_id AND (m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(consistent("m", "command")));
     try std.testing.expectEqualStrings("c.kind=2 AND c.accepted=1 AND c.target=m.session_ref AND c.primary_content_id=m.content_id AND (m.source_action_id IS NULL OR EXISTS(SELECT 1 FROM action_operation source WHERE source.action_id=m.source_action_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL AND source.resolution_code IS NOT NULL AND source.resolution_content_id=m.content_id)) AND ((m.source_kind<>4 AND NOT EXISTS(SELECT 1 FROM action_value v WHERE v.admission_id=m.admission_id)) OR (m.source_kind=4 AND EXISTS(SELECT 1 FROM action_value v JOIN action_operation source ON source.action_id=v.action_id WHERE v.admission_id=m.admission_id AND v.content_id=m.content_id AND source.session_ref=m.session_ref AND source.background_position IS NOT NULL)))", comptime rules.render(consistent("m", "c")));
