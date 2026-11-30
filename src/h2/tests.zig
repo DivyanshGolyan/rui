@@ -354,6 +354,25 @@ test "a stream above GOAWAY's last stream id is sent again elsewhere" {
     second.deinit();
 }
 
+test "a GOAWAY that carries an error code, then a dropped connection, fails the stream as protocol_error" {
+    const Script = struct {
+        fn handle(peer: *Peer, stream: *Peer.Stream) void {
+            peer.goaway(stream.connection, stream.id, c.NGHTTP2_PROTOCOL_ERROR);
+        }
+    };
+    const harness = try Harness.create(.{ .peer = .{ .on_request = Script.handle } });
+    defer harness.destroy();
+    var stream: h2.Stream = .idle;
+    var sink: [8]u8 = undefined;
+    try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
+    // The GOAWAY is read while the stream still runs, so the drop below is the loss.
+    try harness.runFor(20 * ns_per_ms);
+    harness.peer.closeConnection(harness.peer.connections.items[0]);
+    try harness.runUntilFinished(1);
+    try std.testing.expectEqual(h2.End{ .cause = .protocol_error, .request_sent = true }, try harness.collect(&stream));
+    stream.deinit();
+}
+
 test "REFUSED_STREAM is sent again at most four times" {
     const Refuse = struct {
         fn handle(peer: *Peer, stream: *Peer.Stream) void {

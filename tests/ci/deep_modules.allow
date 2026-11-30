@@ -130,7 +130,6 @@ hand-set-flag call_classification.BashParser.has_description
 hand-set-flag change_ring.Touched.everything
 hand-set-flag codec_abi.Normalized.whole
 hand-set-flag h2/Connection.Connection.protocol_failure
-hand-set-flag h2/Connection.Connection.tls_wants_write
 hand-set-flag line.Line.resync_owed
 hand-set-flag server_execution.NativeTurn.fenced
 hand-set-flag session_report_reply.Reply.first
@@ -155,7 +154,6 @@ scattered-transition call_classification.BashParser.phase
 scattered-transition clipboard_paste.Transaction.Read.outcome
 scattered-transition clipboard_paste.Transaction.phase
 scattered-transition command_input.ToolsField.state
-scattered-transition h2/Connection.Connection.state
 scattered-transition h2/job.Job.state
 scattered-transition host_launch.Result.outcome
 scattered-transition input_media.Jpeg.stage
