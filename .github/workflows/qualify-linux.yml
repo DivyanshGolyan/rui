@@ -18,10 +18,47 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'footprint' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  fixture_cache:
+    if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
+    name: Verify fixture cache publication on a hosted runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      TARGETS: '["check-full","test-logic","admission-debug-integration","deep-modules"]'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: ${{ env.TARGETS }}
+          check-part: compiled
+          publish-caches: 'false'
+      - name: Compile fixtures, prepare a local save key, and verify warm reuse
+        run: |
+          set -euo pipefail
+          key=$(printf 'rui-build-v4-Linux-X64-0.17.1-%064d-compiled.%064d-%064d' 1 2 3)
+          compiled="$RUNNER_TEMP/rui-compiled-build/bin"
+          python3 -B tests/ci/cache_snapshot.py --mark
+          python3 -B tests/ci/build_artifact.py build "$TARGETS" --part rest --external-release
+          (cd "$compiled" && sha256sum -- * > "$RUNNER_TEMP/fixture-hashes")
+          # Exercise the save-key path locally with a synthetic main publish
+          # candidate. This read-only workflow has no remote cache save step.
+          GITHUB_REF=refs/heads/main SETUP_OUTCOME=success WORK_OUTCOME=success \
+            RUI_CACHE_BUILD_KEY="$key" GITHUB_OUTPUT="$RUNNER_TEMP/fixture-save-output" \
+            node .github/actions/setup/caches/save-keys.cjs > "$RUNNER_TEMP/fixture-save-report"
+          if ! grep -Fx "build-key=$key" "$RUNNER_TEMP/fixture-save-output"; then
+            head -c 2000 "$RUNNER_TEMP/fixture-save-report"
+            exit 1
+          fi
+          python3 -B -c 'import json, sys; r=json.load(open(sys.argv[1])); print({k: r[k] for k in ("protected_hashes", "invalidated_manifests", "removable_bytes")})' "$RUNNER_TEMP/fixture-save-report"
+          python3 -B tests/ci/build_artifact.py build "$TARGETS" --part rest --external-release
+          (cd "$compiled" && sha256sum -- * | diff -u "$RUNNER_TEMP/fixture-hashes" -)
+          wc -l "$RUNNER_TEMP/fixture-hashes"
