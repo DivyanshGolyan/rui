@@ -33,18 +33,11 @@ field-leak chat_info.chat_info.narrow
 field-leak client.CapturedRecord.saved
 field-leak client.HostControlObservation.facts
 field-leak client.StatusFacts.instance
-field-leak codex_credentials.Lease.record
-field-leak connection.Connection.credential
-field-leak core_tools.ReadTranscript.kinds
 field-leak feed_window.Window.document
 field-leak find_tools.Call.words
 field-leak history_memo.Table.Entry.memo
 field-leak history_memo.Table.entries
 field-leak host_drain.Watch.until_ns
-field-leak host_restart_report.OptionalOutput.writer
-field-leak host_start.ConnectionInfo.endpoint
-field-leak json_ascii.Escaping.writer
-field-leak line.Line.seen
 field-leak model_adapter.Preparation.page
 field-leak model_adapter.Preparation.request
 field-leak model_adapter.Preparation.settings
@@ -58,8 +51,6 @@ field-leak slash_menu.Menu.shown
 field-leak store/Store.Store.engine
 field-leak store/Store.Store.instance
 field-leak store/Store.Store.touched
-field-leak store/access.Positions.head
-field-leak store/domain/configuration.Applied.head
 field-leak store/domain/configuration.CurrentConfiguration.label
 field-leak store/domain/session_list_read.RetryCrossings.touched
 field-leak store/domain/tool_set.SavedSelection.names

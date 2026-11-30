@@ -183,13 +183,29 @@ pub const Connection = struct {
     assign: []const Assignment,
     models: Models,
 
+    /// What the host must do to authorize this connection: run a sign-in, or read a key.
+    pub const Access = union(enum) {
+        sign_in: SignIn,
+        key: Key.Source,
+    };
+
     pub fn endpointFor(self: *const Connection, family: Family) ?Endpoint {
         for (self.formats) |endpoint| {
             if (endpoint.family == family) return endpoint;
         }
         return null;
     }
+
+    pub fn access(self: *const Connection) Access {
+        return switch (self.credential) {
+            .oauth => .{ .sign_in = .plan },
+            .@"openai-device" => .{ .sign_in = .device },
+            .key => |key| .{ .key = key.source },
+        };
+    }
 };
+
+pub const SignIn = enum { plan, device };
 
 pub const Refusal = struct {
     reason: Reason,
@@ -861,6 +877,26 @@ test "parse keeps a credential's fields to its own kind" {
         \\"credential": {"kind": "openai-device", "client_id": "app_x", "audience": "https://gateway.example/v1", "source": {"kind": "saved"}}
     );
     try std.testing.expectEqual(Refusal.Reason.unknown_field, refusedBy(try parse(allocator, device, noHostFields)).?.reason);
+}
+
+test "access names the sign-in each sign-in credential needs, and the source a key reads" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var connection = try testOk(arena.allocator(), base_document);
+    connection.credential = .{ .oauth = .{
+        .authorize_url = "https://auth.example/authorize",
+        .token_url = "https://auth.example/token",
+        .client_id = .{ .fixed = "client" },
+        .scopes = "openid",
+        .required_scope = "openid",
+        .audience = "https://api.openai.com/v1",
+        .link = &.{},
+    } };
+    try std.testing.expectEqual(SignIn.plan, connection.access().sign_in);
+    connection.credential = .{ .@"openai-device" = .{ .client_id = "app_x", .audience = "https://chatgpt.com/backend-api/codex" } };
+    try std.testing.expectEqual(SignIn.device, connection.access().sign_in);
+    connection.credential = .{ .key = .{ .source = .{ .env = "SH_KEY" }, .placement = .bearer } };
+    try std.testing.expectEqualStrings("SH_KEY", connection.access().key.env);
 }
 
 test "validate refuses a sign-in token sent anywhere but its audience" {

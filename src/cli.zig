@@ -3771,8 +3771,7 @@ const JsonOutput = struct {
     fn init(self: *JsonOutput, io: std.Io, stream: Stream) *std.Io.Writer {
         const file = if (stream == .stdout) std.Io.File.stdout() else std.Io.File.stderr();
         self.file = file.writerStreaming(io, &self.file_buffer);
-        self.escaping = .init(&self.file.interface, &self.escape_buffer);
-        return &self.escaping.writer;
+        return self.escaping.initInto(&self.file.interface, &self.escape_buffer);
     }
 
     fn finish(self: *JsonOutput) !void {

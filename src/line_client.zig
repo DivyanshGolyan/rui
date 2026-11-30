@@ -247,9 +247,8 @@ test "a line opened through open round trips with the pool: hello, one watched c
     var pool: intake.Pool = .{};
     pool.attach(wake[1], 4);
     defer pool.deinit();
-    const index = try pool.open(allocator, instance, accepted.socket.handle, "", .interactive, 0);
+    try pool.open(allocator, instance, accepted.socket.handle, "", .interactive, 0, ring.newest);
     owned = null;
-    pool.admit(index, ring.newest);
     try step(&pool, &polls, 0);
     thread.join();
     joined = true;

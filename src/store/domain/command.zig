@@ -924,6 +924,7 @@ pub const StartAgent = struct {
     creation: *configuration_domain.ConfigurationReads = undefined,
     result: []const u8 = &.{},
     applied: ?*const configuration_domain.Applied = null,
+    head: rsql.SessionHead = undefined,
     message: content_domain.Import = undefined,
     outcome: content_domain.Import = undefined,
     rows: content_domain.Pair = .{ .first = null, .second = null },
@@ -1060,7 +1061,8 @@ pub const StartAgent = struct {
         const text_id = try content_parts.Saving.saveBytes(r, &t.message, task, r.faults());
         const digest = sentDigest("rui/core/start_agent/v1", &content_string.digest(task));
         t.answer = .{ .accepted = true, .revision = applied.revision, .created = true };
-        t.admission_id = try admitFromSession(r, &t.facts.?.session, &applied.head, t.key, text_id, &digest, applied, &t.answer);
+        t.head = applied.head;
+        t.admission_id = try admitFromSession(r, &t.facts.?.session, &t.head, t.key, text_id, &digest, applied, &t.answer);
         t.later = .{ .skills = .{ .admission_id = t.admission_id, .bound = boundOf(t.input.captured) } };
         return t.saveSkills(r);
     }
@@ -1091,7 +1093,7 @@ pub const StartAgent = struct {
         if (t.admission_id == 0) return null;
         const callback = t.input.committed orelse return null;
         return .{ .message = .{ .callback = callback, .admission = .{
-            .session = &t.applied.?.head.ref,
+            .session = &t.head.ref,
             .admission_id = t.admission_id,
             .from_peer = true,
         } } };
