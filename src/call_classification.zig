@@ -385,222 +385,225 @@ pub const BashParser = struct {
         var consumed: usize = 0;
         while (consumed < maximum_bytes) {
             const next = try source.peek() orelse return self.finishAtEof();
-            if (self.phase == .timeout_digits and (next == '.' or next == 'e' or next == 'E')) return .{ .invalid = .timeout_invalid };
-            if (self.phase == .timeout_digits and (next < '0' or next > '9')) {
-                self.result.timeout_ms = self.timeout_value;
-                self.has_timeout = true;
-                self.phase = .after_value;
-                continue;
-            }
-            if (self.string_target == .description) switch (self.phase) {
-                .surrogate_backslash => if (next != '\\') {
-                    self.emitString(writer, input, replacement) catch |err| return self.emitFailure(err);
-                    self.phase = .string;
-                    continue;
-                },
-                .surrogate_u => if (next != 'u') {
-                    self.emitString(writer, input, replacement) catch |err| return self.emitFailure(err);
-                    self.phase = .escape;
-                    continue;
-                },
-                else => {},
-            };
-            _ = try source.take();
-            consumed += 1;
             var move: Move = .{ .phase = self.phase };
-            switch (self.phase) {
-                .object_start => {
-                    if (isSpace(next)) continue;
-                    if (next != '{') return .{ .invalid = .malformed_json };
-                    move.phase = .key_start;
-                },
-                .key_start => {
-                    if (isSpace(next)) continue;
-                    if (next != '"') return .{ .invalid = .malformed_json };
-                    self.key.len = 0;
-                    self.string_target = .key;
-                    move.phase = .string;
-                },
-                .string => {
-                    if (next == '"') {
-                        switch (self.string_target) {
-                            .key => {
-                                self.value_target = if (self.key.eql("cmd"))
-                                    .command
-                                else if (self.key.eql("timeout_ms"))
-                                    .timeout
-                                else if (self.key.eql("description"))
-                                    .description
-                                else if (self.key.eql("stdin"))
-                                    .stdin
-                                else
-                                    return .{ .invalid = .unknown_field };
-                                move.phase = .colon;
-                            },
-                            .command => {
-                                self.has_command = true;
-                                move.phase = .after_value;
-                            },
-                            .stdin => {
-                                if (!self.stdin_utf8.complete()) return .{ .invalid = .stdin_invalid };
-                                self.has_stdin = true;
-                                self.result.stdin_present = true;
-                                move.phase = .after_value;
-                            },
-                            .description => {
-                                self.finishDescription();
-                                move.described = true;
-                                move.phase = .after_value;
-                            },
-                        }
-                    } else if (next < 0x20) {
-                        return .{ .invalid = .malformed_json };
-                    } else if (next == '\\') {
-                        move.phase = .escape;
-                    } else {
-                        self.emitString(writer, input, &.{next}) catch |err| return self.emitFailure(err);
-                    }
-                },
-                .escape => {
-                    const decoded: ?u8 = switch (next) {
-                        '"' => '"',
-                        '\\' => '\\',
-                        '/' => '/',
-                        'b' => 8,
-                        'f' => 12,
-                        'n' => '\n',
-                        'r' => '\r',
-                        't' => '\t',
-                        'u' => null,
-                        else => return .{ .invalid = .malformed_json },
-                    };
-                    if (decoded) |byte| {
-                        self.emitString(writer, input, &.{byte}) catch |err| return self.emitFailure(err);
+            // A byte that ends a timeout or an unfinished surrogate moves the phase without being taken.
+            step: {
+                if (self.phase == .timeout_digits and (next == '.' or next == 'e' or next == 'E')) return .{ .invalid = .timeout_invalid };
+                if (self.phase == .timeout_digits and (next < '0' or next > '9')) {
+                    self.result.timeout_ms = self.timeout_value;
+                    self.has_timeout = true;
+                    move.phase = .after_value;
+                    break :step;
+                }
+                if (self.string_target == .description) switch (self.phase) {
+                    .surrogate_backslash => if (next != '\\') {
+                        self.emitString(writer, input, replacement) catch |err| return self.emitFailure(err);
                         move.phase = .string;
-                    } else {
+                        break :step;
+                    },
+                    .surrogate_u => if (next != 'u') {
+                        self.emitString(writer, input, replacement) catch |err| return self.emitFailure(err);
+                        move.phase = .escape;
+                        break :step;
+                    },
+                    else => {},
+                };
+                _ = try source.take();
+                consumed += 1;
+                switch (self.phase) {
+                    .object_start => {
+                        if (isSpace(next)) continue;
+                        if (next != '{') return .{ .invalid = .malformed_json };
+                        move.phase = .key_start;
+                    },
+                    .key_start => {
+                        if (isSpace(next)) continue;
+                        if (next != '"') return .{ .invalid = .malformed_json };
+                        self.key.len = 0;
+                        self.string_target = .key;
+                        move.phase = .string;
+                    },
+                    .string => {
+                        if (next == '"') {
+                            switch (self.string_target) {
+                                .key => {
+                                    self.value_target = if (self.key.eql("cmd"))
+                                        .command
+                                    else if (self.key.eql("timeout_ms"))
+                                        .timeout
+                                    else if (self.key.eql("description"))
+                                        .description
+                                    else if (self.key.eql("stdin"))
+                                        .stdin
+                                    else
+                                        return .{ .invalid = .unknown_field };
+                                    move.phase = .colon;
+                                },
+                                .command => {
+                                    self.has_command = true;
+                                    move.phase = .after_value;
+                                },
+                                .stdin => {
+                                    if (!self.stdin_utf8.complete()) return .{ .invalid = .stdin_invalid };
+                                    self.has_stdin = true;
+                                    self.result.stdin_present = true;
+                                    move.phase = .after_value;
+                                },
+                                .description => {
+                                    self.finishDescription();
+                                    move.described = true;
+                                    move.phase = .after_value;
+                                },
+                            }
+                        } else if (next < 0x20) {
+                            return .{ .invalid = .malformed_json };
+                        } else if (next == '\\') {
+                            move.phase = .escape;
+                        } else {
+                            self.emitString(writer, input, &.{next}) catch |err| return self.emitFailure(err);
+                        }
+                    },
+                    .escape => {
+                        const decoded: ?u8 = switch (next) {
+                            '"' => '"',
+                            '\\' => '\\',
+                            '/' => '/',
+                            'b' => 8,
+                            'f' => 12,
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            'u' => null,
+                            else => return .{ .invalid = .malformed_json },
+                        };
+                        if (decoded) |byte| {
+                            self.emitString(writer, input, &.{byte}) catch |err| return self.emitFailure(err);
+                            move.phase = .string;
+                        } else {
+                            self.unicode_value = 0;
+                            self.unicode_digits = 0;
+                            move.phase = .unicode;
+                        }
+                    },
+                    .unicode => {
+                        self.unicode_value = self.unicode_value * 16 + (std.fmt.charToDigit(next, 16) catch return .{ .invalid = .malformed_json });
+                        self.unicode_digits += 1;
+                        if (self.unicode_digits == 4) {
+                            move = self.unicodeEscapeDone(writer, input) catch |err| return self.emitFailure(err);
+                        }
+                    },
+                    .surrogate_backslash => {
+                        if (next != '\\') return .{ .invalid = self.stringProblem() };
+                        move.phase = .surrogate_u;
+                    },
+                    .surrogate_u => {
+                        if (next != 'u') return .{ .invalid = if (std.mem.indexOfScalar(u8, "\"\\/bfnrt", next) != null) self.stringProblem() else .malformed_json };
                         self.unicode_value = 0;
                         self.unicode_digits = 0;
-                        move.phase = .unicode;
-                    }
-                },
-                .unicode => {
-                    self.unicode_value = self.unicode_value * 16 + (std.fmt.charToDigit(next, 16) catch return .{ .invalid = .malformed_json });
-                    self.unicode_digits += 1;
-                    if (self.unicode_digits == 4) {
-                        move = self.unicodeEscapeDone(writer, input) catch |err| return self.emitFailure(err);
-                    }
-                },
-                .surrogate_backslash => {
-                    if (next != '\\') return .{ .invalid = self.stringProblem() };
-                    move.phase = .surrogate_u;
-                },
-                .surrogate_u => {
-                    if (next != 'u') return .{ .invalid = if (std.mem.indexOfScalar(u8, "\"\\/bfnrt", next) != null) self.stringProblem() else .malformed_json };
-                    self.unicode_value = 0;
-                    self.unicode_digits = 0;
-                    move.phase = .low_unicode;
-                },
-                .low_unicode => {
-                    self.unicode_value = self.unicode_value * 16 + (std.fmt.charToDigit(next, 16) catch return .{ .invalid = .malformed_json });
-                    self.unicode_digits += 1;
-                    if (self.unicode_digits == 4) {
-                        if (self.unicode_value < 0xdc00 or self.unicode_value > 0xdfff) {
-                            if (self.string_target != .description) return .{ .invalid = self.stringProblem() };
-                            self.emitString(writer, input, replacement) catch |err| return self.emitFailure(err);
-                            move = self.unicodeEscapeDone(writer, input) catch |err| return self.emitFailure(err);
-                        } else {
-                            const scalar = 0x10000 + ((self.high_surrogate - 0xd800) << 10) +
-                                (self.unicode_value - 0xdc00);
-                            if (!(self.emitScalar(writer, input, scalar) catch |err| return self.emitFailure(err))) return .{ .invalid = self.stringProblem() };
-                            move.phase = .string;
-                        }
-                    }
-                },
-                .colon => {
-                    if (isSpace(next)) continue;
-                    if (next != ':') return .{ .invalid = .malformed_json };
-                    move.phase = .value_start;
-                },
-                .value_start => {
-                    if (isSpace(next)) continue;
-                    switch (self.value_target) {
-                        .none => unreachable,
-                        .command => {
-                            if (self.has_command) return .{ .invalid = .duplicate_field };
-                            if (next != '"') return .{ .invalid = .cmd_invalid };
-                            self.string_target = .command;
-                            move.phase = .string;
-                        },
-                        .description => {
-                            if (self.has_description) return .{ .invalid = .duplicate_field };
-                            if (next == '"') {
-                                self.string_target = .description;
-                                move.phase = .string;
-                            } else if (next == 'n') {
-                                self.null_index = 1;
-                                move.phase = .timeout_null;
+                        move.phase = .low_unicode;
+                    },
+                    .low_unicode => {
+                        self.unicode_value = self.unicode_value * 16 + (std.fmt.charToDigit(next, 16) catch return .{ .invalid = .malformed_json });
+                        self.unicode_digits += 1;
+                        if (self.unicode_digits == 4) {
+                            if (self.unicode_value < 0xdc00 or self.unicode_value > 0xdfff) {
+                                if (self.string_target != .description) return .{ .invalid = self.stringProblem() };
+                                self.emitString(writer, input, replacement) catch |err| return self.emitFailure(err);
+                                move = self.unicodeEscapeDone(writer, input) catch |err| return self.emitFailure(err);
                             } else {
-                                self.skip = .{};
-                                move = self.skipValue(next);
-                            }
-                        },
-                        .stdin => {
-                            if (self.has_stdin) return .{ .invalid = .duplicate_field };
-                            if (next == '"') {
-                                self.string_target = .stdin;
+                                const scalar = 0x10000 + ((self.high_surrogate - 0xd800) << 10) +
+                                    (self.unicode_value - 0xdc00);
+                                if (!(self.emitScalar(writer, input, scalar) catch |err| return self.emitFailure(err))) return .{ .invalid = self.stringProblem() };
                                 move.phase = .string;
-                            } else if (next == 'n') {
-                                self.null_index = 1;
-                                move.phase = .timeout_null;
-                            } else return .{ .invalid = .stdin_invalid };
-                        },
-                        .timeout => {
-                            if (self.has_timeout) return .{ .invalid = .duplicate_field };
-                            if (next == 'n') {
-                                self.null_index = 1;
-                                move.phase = .timeout_null;
-                            } else {
-                                if (next < '1' or next > '9') return .{ .invalid = .timeout_invalid };
-                                self.timeout_value = next - '0';
-                                move.phase = .timeout_digits;
                             }
-                        },
-                    }
-                },
-                .skip_value => move = self.skipValue(next),
-                .timeout_digits => {
-                    self.timeout_value = std.math.mul(u64, self.timeout_value, 10) catch return .{ .invalid = .timeout_invalid };
-                    self.timeout_value = std.math.add(u64, self.timeout_value, next - '0') catch return .{ .invalid = .timeout_invalid };
-                    if (self.timeout_value > std.math.maxInt(i64)) return .{ .invalid = .timeout_invalid };
-                },
-                .timeout_null => {
-                    if (next != "null"[self.null_index]) return .{ .invalid = switch (self.value_target) {
-                        .stdin => .stdin_invalid,
-                        .description => .malformed_json,
-                        else => .timeout_invalid,
-                    } };
-                    self.null_index += 1;
-                    if (self.null_index == "null".len) {
-                        if (self.value_target == .stdin) {
-                            self.has_stdin = true;
-                        } else if (self.value_target == .description) {
-                            move.described = true;
-                        } else {
-                            self.result.timeout_ms = null;
-                            self.has_timeout = true;
                         }
-                        move.phase = .after_value;
-                    }
-                },
-                .after_value => {
-                    if (isSpace(next)) continue;
-                    if (next == ',') {
-                        move.phase = .key_start;
-                    } else if (next == '}') {
-                        move.phase = .after_object;
-                    } else return .{ .invalid = .malformed_json };
-                },
-                .after_object => if (!isSpace(next)) return .{ .invalid = .malformed_json },
+                    },
+                    .colon => {
+                        if (isSpace(next)) continue;
+                        if (next != ':') return .{ .invalid = .malformed_json };
+                        move.phase = .value_start;
+                    },
+                    .value_start => {
+                        if (isSpace(next)) continue;
+                        switch (self.value_target) {
+                            .none => unreachable,
+                            .command => {
+                                if (self.has_command) return .{ .invalid = .duplicate_field };
+                                if (next != '"') return .{ .invalid = .cmd_invalid };
+                                self.string_target = .command;
+                                move.phase = .string;
+                            },
+                            .description => {
+                                if (self.has_description) return .{ .invalid = .duplicate_field };
+                                if (next == '"') {
+                                    self.string_target = .description;
+                                    move.phase = .string;
+                                } else if (next == 'n') {
+                                    self.null_index = 1;
+                                    move.phase = .timeout_null;
+                                } else {
+                                    self.skip = .{};
+                                    move = self.skipValue(next);
+                                }
+                            },
+                            .stdin => {
+                                if (self.has_stdin) return .{ .invalid = .duplicate_field };
+                                if (next == '"') {
+                                    self.string_target = .stdin;
+                                    move.phase = .string;
+                                } else if (next == 'n') {
+                                    self.null_index = 1;
+                                    move.phase = .timeout_null;
+                                } else return .{ .invalid = .stdin_invalid };
+                            },
+                            .timeout => {
+                                if (self.has_timeout) return .{ .invalid = .duplicate_field };
+                                if (next == 'n') {
+                                    self.null_index = 1;
+                                    move.phase = .timeout_null;
+                                } else {
+                                    if (next < '1' or next > '9') return .{ .invalid = .timeout_invalid };
+                                    self.timeout_value = next - '0';
+                                    move.phase = .timeout_digits;
+                                }
+                            },
+                        }
+                    },
+                    .skip_value => move = self.skipValue(next),
+                    .timeout_digits => {
+                        self.timeout_value = std.math.mul(u64, self.timeout_value, 10) catch return .{ .invalid = .timeout_invalid };
+                        self.timeout_value = std.math.add(u64, self.timeout_value, next - '0') catch return .{ .invalid = .timeout_invalid };
+                        if (self.timeout_value > std.math.maxInt(i64)) return .{ .invalid = .timeout_invalid };
+                    },
+                    .timeout_null => {
+                        if (next != "null"[self.null_index]) return .{ .invalid = switch (self.value_target) {
+                            .stdin => .stdin_invalid,
+                            .description => .malformed_json,
+                            else => .timeout_invalid,
+                        } };
+                        self.null_index += 1;
+                        if (self.null_index == "null".len) {
+                            if (self.value_target == .stdin) {
+                                self.has_stdin = true;
+                            } else if (self.value_target == .description) {
+                                move.described = true;
+                            } else {
+                                self.result.timeout_ms = null;
+                                self.has_timeout = true;
+                            }
+                            move.phase = .after_value;
+                        }
+                    },
+                    .after_value => {
+                        if (isSpace(next)) continue;
+                        if (next == ',') {
+                            move.phase = .key_start;
+                        } else if (next == '}') {
+                            move.phase = .after_object;
+                        } else return .{ .invalid = .malformed_json };
+                    },
+                    .after_object => if (!isSpace(next)) return .{ .invalid = .malformed_json },
+                }
             }
             if (move.problem) |problem| return .{ .invalid = problem };
             if (move.described) self.has_description = true;
