@@ -483,8 +483,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
 }
 
 fn stopApp(self: *Self) void {
-    self.root.closeMainPresentation();
-    self.root.settings_page.cancelChoice();
+    self.root.closePresentations();
     self.sign_in.cancel();
     if (self.app_session) |left| if (left.frontend) |frontend| frontend.stop();
     self.worker.cancel();
@@ -601,7 +600,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 _ = try self.event(.presentation_presented);
                 ctx.redraw = true;
             }
-            if (!self.root.input.layer.settingsOpen()) try self.root.settings_page.widget().handleEvent(ctx, .tick);
+            try self.root.tickHiddenSettings(ctx);
             if (self.state.presentation_revision != revision or self.hostState() != host_state or !std.meta.eql(self.host_launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
             if (self.title.next(open, self.state.summary.counts.needs_you)) |text| try ctx.setTitle(text);
@@ -699,8 +698,7 @@ fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void
 fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     switch (next orelse return) {
         .leave => {
-            self.root.closeMainPresentation();
-            self.root.settings_page.cancelChoice();
+            self.root.closePresentations();
             ctx.quit = true;
         },
         .open_settings => try self.root.openSettings(ctx),

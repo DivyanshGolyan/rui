@@ -42,10 +42,7 @@ field-leak PermissionCard.PermissionCard.style
 field-leak Root.Root.bottom
 field-leak Root.Root.divider
 field-leak Root.Root.input
-field-leak Root.Root.session
 field-leak Root.Root.session_focus
-field-leak Root.Root.session_keys
-field-leak Root.Root.settings_page
 field-leak ScratchBudget.ScratchBudget.reclaim_context
 field-leak ScratchBudget.ScratchBudget.reclaim_fn
 field-leak SessionChrome.SessionChrome.activity
