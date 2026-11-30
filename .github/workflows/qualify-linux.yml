@@ -27,7 +27,7 @@ jobs:
       suite: ${{ inputs.suite }}
   execution_schedule:
     if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
-    name: Compare serial and parallel execution fixtures on one Mac
+    name: Compare serial and socket-safe parallel execution on one Mac
     runs-on: macos-15
     timeout-minutes: 24
     env:
@@ -88,7 +88,17 @@ jobs:
           code = script.read_text()
           original = 'if [ "$part" = parallel ] || [ "$part" = callers ]; then'
           assert code.count(original) == 1
-          script.write_text(code.replace(original, 'if [ "$part" = parallel ] || [ "$part" = callers ] || [ "$part" = execution ]; then'))
+          code = code.replace(original, 'if [ "$part" = parallel ] || [ "$part" = callers ] || [ "$part" = execution ]; then')
+          original = '    case "$phase:$group" in'
+          assert code.count(original) == 1
+          code = code.replace(original, "\n".join((
+              '    case "$part:$phase:$name" in',
+              '        execution:batch:admission|execution:batch:peer) return ;;',
+              '        execution:isolated:admission|execution:isolated:peer) group=isolated ;;',
+              '    esac',
+              original,
+          )))
+          script.write_text(code)
           PY_INNER
             fi
             echo "::group::$arm"
