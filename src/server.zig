@@ -195,18 +195,35 @@ const Intake = struct {
         self.lines.admit(index, self.store.changes.newest);
         self.store.unlockChanges();
         exchange.fd = -1;
-        exchange.state = .closed;
+        exchange.apply(.upgraded);
     }
 
     const Worker = struct {
+        const State = enum { idle, requested, running, done };
+        const Event = enum { hand_off, start, finish, collect };
+
+        /// The one decision table for a Worker's state. Callers hold `mutex`.
+        fn next(state: State, event: Event) ?State {
+            return switch (event) {
+                .hand_off => if (state == .idle) .requested else null,
+                .start => if (state == .requested) .running else null,
+                .finish => if (state == .running) .done else null,
+                .collect => if (state == .done) .idle else null,
+            };
+        }
+
+        fn apply(self: *Worker, event: Event) void {
+            self.state = next(self.state, event) orelse unreachable;
+        }
+
         owner: *Intake,
         mutex: std.Io.Mutex = .init,
         condition: std.Io.Condition = .init,
-        state: enum { idle, requested, running, done } = .idle,
+        state: State = .idle,
         exchange: ?*Exchange = null,
         stopping: bool = false,
         failure: ?anyerror = null,
-        next_state: Exchange.State = .reply,
+        outcome: Exchange.Event = .retire,
 
         fn run(self: *Worker) void {
             const io = self.owner.facts.io;
@@ -217,14 +234,14 @@ const Intake = struct {
                     self.condition.waitUncancelable(io, &self.mutex);
                 if (self.stopping) return;
                 const exchange = self.exchange.?;
-                self.state = .running;
+                self.apply(.start);
                 self.mutex.unlock(io);
-                self.next_state = exchange.work() catch |err| blk: {
+                self.outcome = exchange.work() catch |err| blk: {
                     self.failure = err;
-                    break :blk .retired;
+                    break :blk .retire;
                 };
                 self.mutex.lockUncancelable(io);
-                self.state = .done;
+                self.apply(.finish);
                 self.owner.notify();
             }
         }
@@ -232,6 +249,71 @@ const Intake = struct {
 
     const Exchange = struct {
         const State = enum { header, body, ready, working, reply, retired, closed };
+
+        /// What happened to an exchange. `next` decides the state it leads to.
+        const Event = union(enum) {
+            upgraded,
+            header_parsed,
+            body_partial,
+            body_complete,
+            /// Held only when the route is host_stop, which keeps a ready exchange for the stop.
+            stop_unhanded: struct { host_stop_route: bool },
+            prepare,
+            worked,
+            refusal_pending,
+            refusal_done,
+            reply_done,
+            fill_requested,
+            cleaned,
+            retire,
+            hand_off,
+        };
+
+        /// The one decision table for an exchange's state. Null means the event is illegal from `state`.
+        fn next(state: State, event: Event) ?State {
+            return switch (event) {
+                .upgraded => if (state == .header) .closed else null,
+                .header_parsed => if (state == .header) .body else null,
+                .body_partial => switch (state) {
+                    .body, .working => .body,
+                    else => null,
+                },
+                .body_complete => switch (state) {
+                    .body, .working => .ready,
+                    else => null,
+                },
+                .stop_unhanded => |stop| switch (state) {
+                    .header, .body => .retired,
+                    .ready => if (stop.host_stop_route) .ready else .retired,
+                    .working, .reply, .retired, .closed => state,
+                },
+                .prepare => if (state == .ready) .reply else null,
+                .worked => if (state == .working) .reply else null,
+                .refusal_pending => switch (state) {
+                    .header, .body, .working, .reply => .reply,
+                    else => null,
+                },
+                .refusal_done => switch (state) {
+                    .header, .body, .working, .reply => .retired,
+                    else => null,
+                },
+                .reply_done => if (state == .reply) .retired else null,
+                .fill_requested => if (state == .reply) .ready else null,
+                .cleaned => switch (state) {
+                    .retired, .working => .closed,
+                    else => null,
+                },
+                .retire => .retired,
+                .hand_off => switch (state) {
+                    .ready, .retired => .working,
+                    else => null,
+                },
+            };
+        }
+
+        fn apply(self: *Exchange, event: Event) void {
+            self.state = next(self.state, event) orelse unreachable;
+        }
 
         owner: *Intake,
         fd: std.posix.fd_t,
@@ -254,13 +336,7 @@ const Intake = struct {
 
         fn retireUnhanded(self: *Exchange) void {
             if (self.job == .fill or self.job == .cleanup) return;
-            switch (self.state) {
-                .header, .body => self.state = .retired,
-                .ready => if (self.route != .host_stop) {
-                    self.state = .retired;
-                },
-                .working, .reply, .retired, .closed => {},
-            }
+            self.apply(.{ .stop_unhanded = .{ .host_stop_route = self.route == .host_stop } });
         }
 
         fn releaseRequest(self: *Exchange) void {
@@ -299,7 +375,7 @@ const Intake = struct {
             self.closeSocket();
             if (self.canCleanupOnIntake()) {
                 std.debug.assert(self.cleanup());
-                self.state = .closed;
+                self.apply(.cleaned);
             }
         }
 
@@ -352,7 +428,7 @@ const Intake = struct {
 
         fn fail(self: *Exchange, err: anyerror) void {
             const reply = self.ensureReply() catch {
-                self.state = .retired;
+                self.apply(.refusal_done);
                 return;
             };
             reply.deinit();
@@ -391,7 +467,7 @@ const Intake = struct {
                 else => .invocation_error,
             };
             refuse(reply, status, kind, code);
-            self.state = if (reply.advance(self.fd) catch true) .retired else .reply;
+            self.apply(if (reply.advance(self.fd) catch true) .refusal_done else .refusal_pending);
         }
 
         fn read(self: *Exchange) !void {
@@ -475,7 +551,7 @@ const Intake = struct {
                         .expected_kind = self.route.?.kind(),
                     });
                     self.ingress = ingress;
-                    self.state = .body;
+                    self.apply(.header_parsed);
                     self.header_bytes.deinit(self.owner.facts.allocator);
                     self.header_bytes = .empty;
                     break;
@@ -491,8 +567,8 @@ const Intake = struct {
             if (self.route == .configure or self.route == .message) {
                 try self.input.appendSlice(self.owner.facts.allocator, bytes[consumed..]);
                 self.job = .receive;
-                self.state = .ready;
-            } else self.state = try self.receive(bytes[consumed..]);
+                self.apply(.body_complete);
+            } else self.apply(try self.receive(bytes[consumed..]));
         }
 
         fn reserveEnvironment(self: *Exchange) !u64 {
@@ -547,16 +623,16 @@ const Intake = struct {
             self.environment = null;
         }
 
-        fn receive(self: *Exchange, bytes: []const u8) !State {
+        fn receive(self: *Exchange, bytes: []const u8) !Event {
             const ingress = self.ingress.?;
             try ingress.feed(bytes);
             if (ingress.received == ingress.options.content_length) {
                 self.request = try ingress.finish();
                 self.input.deinit(self.owner.facts.allocator);
                 self.input = .empty;
-                return .ready;
+                return .body_complete;
             }
-            return .body;
+            return .body_partial;
         }
 
         fn prepare(self: *Exchange) !void {
@@ -576,22 +652,22 @@ const Intake = struct {
             });
         }
 
-        fn work(self: *Exchange) !State {
+        fn work(self: *Exchange) !Event {
             return switch (self.job) {
                 .receive => {
-                    const state = try self.receive(self.input.items);
+                    const event = try self.receive(self.input.items);
                     self.input.clearRetainingCapacity();
-                    return state;
+                    return event;
                 },
                 .prepare => blk: {
                     try self.prepare();
-                    break :blk .reply;
+                    break :blk .worked;
                 },
                 .fill => blk: {
                     try self.reply.?.fill();
-                    break :blk .reply;
+                    break :blk .worked;
                 },
-                .cleanup => if (self.cleanup()) .closed else .retired,
+                .cleanup => if (self.cleanup()) .cleaned else .retire,
             };
         }
     };
@@ -635,7 +711,7 @@ const Intake = struct {
         self.stopWorkers();
         self.lines.deinit();
         for (self.exchanges.items) |exchange| {
-            exchange.state = .retired;
+            exchange.apply(.retire);
             while (!exchange.destroy())
                 self.facts.io.sleep(.fromMilliseconds(execution_turn.retained_cleanup_retry_ms), .awake) catch {};
         }
@@ -660,10 +736,10 @@ const Intake = struct {
                 if (worker.failure) |err| {
                     if (exchange.job != .fill) exchange.fail(err) else {
                         if (self.store.isFenced()) self.lifecycle.fenceDispatch("reply content", err);
-                        exchange.state = .retired;
+                        exchange.apply(.retire);
                     }
                 } else {
-                    exchange.state = worker.next_state;
+                    exchange.apply(worker.outcome);
                     if (exchange.job == .receive) {
                         if (exchange.state == .ready) exchange.job = .prepare;
                         if (exchange.state == .body)
@@ -673,7 +749,7 @@ const Intake = struct {
                 if (exchange.state == .retired) exchange.finishRetirement();
                 worker.failure = null;
                 worker.exchange = null;
-                worker.state = .idle;
+                worker.apply(.collect);
             }
             if (worker.state != .idle) continue;
             var next: ?*Exchange = null;
@@ -767,7 +843,7 @@ const Intake = struct {
                         }
                     },
                     .ready => if (exchange.route.?.atomicOnly()) {
-                        exchange.state = .reply;
+                        exchange.apply(.prepare);
                         exchange.prepare() catch |err| exchange.fail(err);
                         wake_at = now;
                     },
@@ -775,12 +851,12 @@ const Intake = struct {
                         if (exchange.reply) |reply| {
                             switch (reply.next(now)) {
                                 .retire => {
-                                    exchange.state = .retired;
+                                    exchange.apply(.reply_done);
                                     wake_at = now;
                                 },
                                 .fill => {
                                     exchange.job = .fill;
-                                    exchange.state = .ready;
+                                    exchange.apply(.fill_requested);
                                 },
                                 .write => |deadline| {
                                     fd = exchange.fd;
@@ -790,7 +866,7 @@ const Intake = struct {
                                 .wait => |until| wake_at = @min(wake_at, until),
                             }
                         } else {
-                            exchange.state = .retired;
+                            exchange.apply(.reply_done);
                             wake_at = now;
                         }
                     },
@@ -823,10 +899,10 @@ const Intake = struct {
                         const reply = exchange.reply.?;
                         const complete = reply.advance(exchange.fd) catch |err| {
                             if (self.store.isFenced()) self.lifecycle.fenceDispatch("reply content", err);
-                            exchange.state = .retired;
+                            exchange.apply(.reply_done);
                             continue;
                         };
-                        if (complete) exchange.state = .retired;
+                        if (complete) exchange.apply(.reply_done);
                     },
                     else => {},
                 }
@@ -917,9 +993,9 @@ fn handOffWorker(handoff: anytype, stopping: bool) bool {
         if (stopping) exchange.retireUnhanded();
         if (exchange.state == .retired) return false;
     }
-    exchange.state = .working;
+    exchange.apply(.hand_off);
     handoff.worker.exchange = exchange;
-    handoff.worker.state = .requested;
+    handoff.worker.apply(.hand_off);
     handoff.worker.condition.signal(handoff.io);
     return true;
 }
@@ -2806,7 +2882,7 @@ test "retired ordinary capture still consumes its intake classification and reso
                 }
             },
         }
-        retained.state = .retired;
+        retained.apply(.retire);
         var sockets: [2]c_int = undefined;
         try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sockets));
         defer _ = std.c.close(sockets[1]);
@@ -2822,10 +2898,119 @@ test "retired ordinary capture still consumes its intake classification and reso
         if (retained_fd) |fd| try std.testing.expect(std.c.fcntl(fd, std.c.F.GETFL) >= 0);
         if (retained.retained_scratch) |*scratch| scratch.resources.?.removal = .native;
         retained.job = .cleanup;
-        retained.state = try retained.work();
+        retained.apply(try retained.work());
         try std.testing.expectEqual(.closed, retained.state);
         try std.testing.expectEqual(@as(u64, 0), host.scratch_used.load(.acquire));
         if (retained_fd) |fd| try std.testing.expectEqual(@as(c_int, -1), std.c.fcntl(fd, std.c.F.GETFL));
+    }
+}
+
+fn sameExchangeEvent(a: Intake.Exchange.Event, b: Intake.Exchange.Event) bool {
+    return switch (a) {
+        .stop_unhanded => |stop| switch (b) {
+            .stop_unhanded => |other| stop.host_stop_route == other.host_stop_route,
+            else => false,
+        },
+        else => std.meta.activeTag(a) == std.meta.activeTag(b),
+    };
+}
+
+test "EXR-110 each intake state table moves only by its listed transitions" {
+    const Exchange = Intake.Exchange;
+    const ExchangeRow = struct { from: Exchange.State, event: Exchange.Event, want: Exchange.State };
+    const exchange_legal = [_]ExchangeRow{
+        .{ .from = .header, .event = .upgraded, .want = .closed },
+        .{ .from = .header, .event = .header_parsed, .want = .body },
+        .{ .from = .body, .event = .body_partial, .want = .body },
+        .{ .from = .working, .event = .body_partial, .want = .body },
+        .{ .from = .body, .event = .body_complete, .want = .ready },
+        .{ .from = .working, .event = .body_complete, .want = .ready },
+        .{ .from = .header, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .retired },
+        .{ .from = .body, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .retired },
+        .{ .from = .ready, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .retired },
+        .{ .from = .header, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .retired },
+        .{ .from = .body, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .retired },
+        .{ .from = .ready, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .ready },
+        .{ .from = .working, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .working },
+        .{ .from = .working, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .working },
+        .{ .from = .reply, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .reply },
+        .{ .from = .reply, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .reply },
+        .{ .from = .retired, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .retired },
+        .{ .from = .retired, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .retired },
+        .{ .from = .closed, .event = .{ .stop_unhanded = .{ .host_stop_route = false } }, .want = .closed },
+        .{ .from = .closed, .event = .{ .stop_unhanded = .{ .host_stop_route = true } }, .want = .closed },
+        .{ .from = .ready, .event = .prepare, .want = .reply },
+        .{ .from = .working, .event = .worked, .want = .reply },
+        .{ .from = .header, .event = .refusal_pending, .want = .reply },
+        .{ .from = .body, .event = .refusal_pending, .want = .reply },
+        .{ .from = .working, .event = .refusal_pending, .want = .reply },
+        .{ .from = .reply, .event = .refusal_pending, .want = .reply },
+        .{ .from = .header, .event = .refusal_done, .want = .retired },
+        .{ .from = .body, .event = .refusal_done, .want = .retired },
+        .{ .from = .working, .event = .refusal_done, .want = .retired },
+        .{ .from = .reply, .event = .refusal_done, .want = .retired },
+        .{ .from = .reply, .event = .reply_done, .want = .retired },
+        .{ .from = .reply, .event = .fill_requested, .want = .ready },
+        .{ .from = .retired, .event = .cleaned, .want = .closed },
+        .{ .from = .working, .event = .cleaned, .want = .closed },
+        .{ .from = .header, .event = .retire, .want = .retired },
+        .{ .from = .body, .event = .retire, .want = .retired },
+        .{ .from = .ready, .event = .retire, .want = .retired },
+        .{ .from = .working, .event = .retire, .want = .retired },
+        .{ .from = .reply, .event = .retire, .want = .retired },
+        .{ .from = .retired, .event = .retire, .want = .retired },
+        .{ .from = .closed, .event = .retire, .want = .retired },
+        .{ .from = .ready, .event = .hand_off, .want = .working },
+        .{ .from = .retired, .event = .hand_off, .want = .working },
+    };
+    const exchange_events = [_]Exchange.Event{
+        .upgraded,
+        .header_parsed,
+        .body_partial,
+        .body_complete,
+        .{ .stop_unhanded = .{ .host_stop_route = false } },
+        .{ .stop_unhanded = .{ .host_stop_route = true } },
+        .prepare,
+        .worked,
+        .refusal_pending,
+        .refusal_done,
+        .reply_done,
+        .fill_requested,
+        .cleaned,
+        .retire,
+        .hand_off,
+    };
+    for (@typeInfo(Exchange.Event).@"union".field_names) |name| {
+        var listed = false;
+        for (exchange_events) |event| listed = listed or std.mem.eql(u8, @tagName(event), name);
+        try std.testing.expect(listed);
+    }
+    for (std.enums.values(Exchange.State)) |from| {
+        for (exchange_events) |event| {
+            var want: ?Exchange.State = null;
+            for (exchange_legal) |row| {
+                if (row.from == from and sameExchangeEvent(row.event, event)) want = row.want;
+            }
+            try std.testing.expectEqual(want, Exchange.next(from, event));
+        }
+    }
+
+    const Worker = Intake.Worker;
+    const WorkerRow = struct { from: Worker.State, event: Worker.Event, want: Worker.State };
+    const worker_legal = [_]WorkerRow{
+        .{ .from = .idle, .event = .hand_off, .want = .requested },
+        .{ .from = .requested, .event = .start, .want = .running },
+        .{ .from = .running, .event = .finish, .want = .done },
+        .{ .from = .done, .event = .collect, .want = .idle },
+    };
+    for (std.enums.values(Worker.State)) |from| {
+        for (std.enums.values(Worker.Event)) |event| {
+            var want: ?Worker.State = null;
+            for (worker_legal) |row| {
+                if (row.from == from and row.event == event) want = row.want;
+            }
+            try std.testing.expectEqual(want, Worker.next(from, event));
+        }
     }
 }
 
@@ -2882,8 +3067,9 @@ test "shutdown fences every unhanded route while preserving request and reply cu
     for (&intake.workers) |*worker| {
         if (worker.exchange) |owned| {
             try std.testing.expectEqual(.cleanup, owned.job);
-            worker.next_state = try owned.work();
-            worker.state = .done;
+            worker.apply(.start);
+            worker.outcome = try owned.work();
+            worker.apply(.finish);
         }
     }
     intake.serviceWorkers();
@@ -3413,15 +3599,15 @@ test "ingress resumes its peer wait after local capture completion" {
     const worker = &intake.workers[0];
     try std.testing.expectEqual(.working, exchange.state);
     Clock.nanoseconds = 70 * std.time.ns_per_s;
-    worker.next_state = try exchange.work();
-    worker.state = .done;
+    worker.apply(.start);
+    worker.outcome = try exchange.work();
+    worker.apply(.finish);
     intake.serviceWorkers();
     try std.testing.expectEqual(.body, exchange.state);
     try std.testing.expectEqual(@as(i128, 130 * std.time.ns_per_s), exchange.deadline);
-    while (exchange.state == .body) {
-        try exchange.read();
-        exchange.state = try exchange.work();
-    }
+    while (exchange.state == .body) try exchange.read();
+    exchange.apply(.hand_off);
+    exchange.apply(try exchange.work());
     try std.testing.expectEqual(.ready, exchange.state);
     try std.testing.expectEqual(@as(u64, payload.len), exchange.request.?.message.text.length);
     try std.testing.expectEqualSlices(u8, &protocol.contentDigest(&payload), &exchange.request.?.message.text.digest);
@@ -3545,8 +3731,10 @@ test "only a fresh Message changes its Session's environment; a replay or a reje
             defer std.debug.assert(exchange.destroy());
             try exchange.read();
             try std.testing.expectEqual(.ready, exchange.state);
-            exchange.state = try exchange.work();
+            exchange.apply(.hand_off);
+            exchange.apply(try exchange.work());
             try std.testing.expectEqual(.ready, exchange.state);
+            exchange.apply(.prepare);
             try exchange.prepare();
             try std.testing.expectEqual(null, exchange.environment);
         }
@@ -3873,6 +4061,7 @@ test "inline skills suggestions answer heap exhaustion as busy, not a catalog re
         host.allocator = failing.allocator();
         replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
         test_owner = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
+        exchange.apply(.prepare);
         exchange.prepare() catch |err| exchange.fail(err);
         host.allocator = std.testing.allocator;
         replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
@@ -3980,6 +4169,7 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
             try exchange.read();
             try std.testing.expectEqual(.ready, exchange.state);
             const reply = try exchange.ensureReply();
+            exchange.apply(.prepare);
             exchange.prepare() catch |err| exchange.fail(err);
             return .{
                 .status = try allocator.dupe(u8, reply.header[0..reply.header_length]),
