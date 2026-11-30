@@ -4416,6 +4416,48 @@ fn sendKeys(frontend: *Self, bytes: []const u8) !void {
     try held.keys(bytes);
 }
 
+test "SUI-232 a Session frame is requested exactly when input was handled or a worker result reached the screen" {
+    const Row = enum { typed_key, paste_start, wheel_down, idle_tick, shown_notice_tick, focus_out_without_selection, drag_scroll_up };
+    // Values read from the code before the frame-request owner moves. drag_scroll_up is the one row
+    // that differs from the decision table: it waits for the next tick today.
+    const today = std.EnumArray(Row, bool).init(.{
+        .typed_key = true,
+        .paste_start = true,
+        .wheel_down = true,
+        .idle_tick = false,
+        .shown_notice_tick = true,
+        .focus_out_without_selection = false,
+        .drag_scroll_up = false,
+    });
+    for (std.enums.values(Row)) |row| {
+        const held = try HeldFrontend.create();
+        defer held.destroy();
+        _ = try held.draw();
+        var ctx = held.context();
+        ctx.redraw = false;
+        var parser: vaxis.Parser = .{};
+        switch (row) {
+            .typed_key => try held.deliver(&ctx, .{ .key_press = .{ .codepoint = 'a', .text = "a" } }),
+            .paste_start => try held.deliver(&ctx, .paste_start),
+            .wheel_down => {
+                const parsed = try parser.parse("\x1b[<65;1;1M", null);
+                try held.deliver(&ctx, .{ .mouse = parsed.event.?.mouse });
+            },
+            .idle_tick => try held.deliver(&ctx, .tick),
+            .shown_notice_tick => {
+                held.self.notice = Say.attention("Test notice");
+                try held.deliver(&ctx, .tick);
+            },
+            .focus_out_without_selection => try held.deliver(&ctx, .focus_out),
+            .drag_scroll_up => try appDragScroll(&held.self, &ctx, true),
+        }
+        if (ctx.redraw != today.get(row)) {
+            std.debug.print("SUI-232 row {s}: redraw {}, expected {}\n", .{ @tagName(row), ctx.redraw, today.get(row) });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
 test "unbound chat input posts no notice and redraws" {
     for ([_][]const u8{ "", "abc" }) |draft| {
         for ([_]bool{ false, true }) |notice_present| {
