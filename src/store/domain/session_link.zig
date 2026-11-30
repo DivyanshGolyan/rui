@@ -17,7 +17,7 @@ pub fn owedStopPresent(comptime alias: []const u8) []const u8 {
     return present(alias ++ ".child_ref");
 }
 
-const link_absent = comptime blk: {
+const link_absent = blk: {
     var names: []const []const u8 = &.{};
     for (schema.tables) |table| for (table.foreign_keys) |key| {
         if (gone.outcome(table.name, key) != .link_absent) continue;
