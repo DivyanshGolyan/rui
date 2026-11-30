@@ -1535,7 +1535,8 @@ while True:
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
             self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
         keys = [key for step in states["tool-open-two"]["steps"] for key in step.get("keys", [])]
-        self.assertEqual(keys.count("C-o"), 2)
+        self.assertEqual(keys.count("C-o"), 1)
+        self.assertIn({"mouse": {"at": "List project files", "do": "click"}}, states["tool-open-two"]["steps"])
         self.assertIn("    output line 18", states["tool-open-long"]["expect"])
         self.assertIn("    … 14 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
@@ -1597,7 +1598,7 @@ while True:
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         state = next(state for state in scenario["states"] if state["name"] == "tool-open-two")
         self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
-        self.assertEqual(state["steps"][:15], [
+        self.assertEqual(state["steps"][:14], [
             {"wait": "The project has a README"},
             {"mouse": {"at": "3 steps", "do": "click"}},
             {"wait": "✓ List project files"},
@@ -1608,8 +1609,7 @@ while True:
             {"wait": "    unknown option --help"},
             {"keys": ["Up"] * 9},
             {"wait": "✓ List project files"},
-            {"keys": ["C-o"]},
-            {"keys": ["Down"]},
+            {"mouse": {"at": "List project files", "do": "click"}},
             {"wait": "    Bash succeeded. Exit code: 0."},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"] * 3},

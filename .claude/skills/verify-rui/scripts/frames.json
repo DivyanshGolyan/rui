@@ -3349,14 +3349,10 @@
           "wait": "\u2713 List project files"
         },
         {
-          "keys": [
-            "C-o"
-          ]
-        },
-        {
-          "keys": [
-            "Down"
-          ]
+          "mouse": {
+            "at": "List project files",
+            "do": "click"
+          }
         },
         {
           "wait": "    Bash succeeded. Exit code: 0."
@@ -3397,7 +3393,7 @@
         "46x30",
         "140x40"
       ],
-      "note": "10b-tool-open-two: click the group header open, open the literal excerpt, scroll twelve rows from the narrow tail to select List, then show both quiet stored results before and after the sidebar appears",
+      "note": "10b-tool-open-two: click the group header open, open the literal excerpt, scroll back up and click List, then show both quiet stored results before and after the sidebar appears",
       "absent": [
         " \u00b7 exit 127",
         " \u00b7 exit 1",
