@@ -37,7 +37,6 @@ pub fn Watched(comptime Visitor: type) type {
         visitor: Visitor,
         failed: bool = false,
 
-        // The one place that records a visitor failure; every forwarded call reports its result here.
         fn observe(w: *@This(), result: anytype) @TypeOf(result) {
             return result catch |err| {
                 w.failed = true;
@@ -205,8 +204,7 @@ const ListPage = struct {
     more: bool = false,
     failure: ?error{CorruptStore} = null,
 
-    // The one place that sets `more`: a candidate arrived after the page filled.
-    // Returns the slot the next ref goes into, or null when the page is full.
+    // A candidate that finds the page full means another page follows.
     fn nextSlot(page: *ListPage) ?*change_ring.Id {
         if (page.count < page.refs.len) return &page.refs[page.count];
         page.more = true;

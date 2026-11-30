@@ -408,7 +408,7 @@ const ContentCapture = struct {
         self.sealed = try std.Io.Dir.openFileAbsolute(self.options.io, self.path[0..self.path_len], .{});
         self.sink.file.close(self.options.io);
         try std.Io.Dir.deleteFileAbsolute(self.options.io, self.path[0..self.path_len]);
-        self.transferred = true; // the one place custody of the sealed file leaves this capture
+        self.transferred = true;
         return .{
             .state = .value,
             .file = self.sealed.?,

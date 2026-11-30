@@ -240,8 +240,7 @@ const OwnedFile = struct {
 
     const Disposition = enum { deleted, adopted };
 
-    // The one place a file becomes published: its bytes left the scratch
-    // budget only when deleted; an adopted file's charge moved to the spill.
+    // An adopted file's charge moves to its spill instead of back to the budget.
     fn settle(self: *OwnedFile, scratch: Scratch, disposition: Disposition) void {
         if (disposition == .deleted) scratch.budget.release(self.charged);
         self.charged = 0;
