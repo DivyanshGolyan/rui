@@ -163,6 +163,7 @@ One landing rule serves the CLI, the `/reload-tools` notice and the TypeScript c
 A status with no row for an asked server, or `last` of `never` once landed, is invalid.
 
 `POST /v1/model-list` returns each served connection's `source` and `models` with `known`; an unlisted model runs with default limits.
+A connection's `models.allow`, when set, filters each source; `known` describes catalog facts and does not establish credential access.
 The ChatGPT device sign-in has no list, and a key connection that does not declare `models.list` as `openai` has none either; both answer `catalog` with the catalog's OpenAI IDs.
 The execution owner's HTTP/2 Client fetches provider lists (`GET BASE/models`, a ChatGPT plan's `GET https://api.openai.com/v1/models`) and the unauthenticated `https://models.dev/api.json` at Host start and on every model-list request, unless already in flight; each has its own stream beyond Active Capacity and reserves no model slot.
 The plan's GET borrows a lease from the Host's one sign-in worker only when no model slot waits for it, never waits for a refresh and forces none on a 401; without a usable sign-in the lease fails.

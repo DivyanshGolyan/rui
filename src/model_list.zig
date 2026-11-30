@@ -120,6 +120,7 @@ pub const List = union(Source) {
 pub const Entry = struct {
     provider: connection.Name,
     list: List,
+    policy: ?*const connection.Connection = null,
 };
 
 pub fn writeProviders(out: *std.Io.Writer, facts: []const catalog.Entry, entries: []const Entry) !void {
@@ -131,10 +132,15 @@ pub fn writeProviders(out: *std.Io.Writer, facts: []const catalog.Entry, entries
         switch (entry.list) {
             .live => |live| {
                 var ids = live.iterator();
-                while (ids.next()) |id| try writeModel(out, facts, id, &first);
+                while (ids.next()) |id| {
+                    if (entry.policy) |policy| if (!connection.allows(policy, id)) continue;
+                    try writeModel(out, facts, id, &first);
+                }
             },
             .catalog, .pending, .catalog_fallback => for (facts) |row| {
-                if (row.openai_listed) try writeModel(out, facts, row.id, &first);
+                if (!row.openai_listed) continue;
+                if (entry.policy) |policy| if (!connection.allows(policy, row.id)) continue;
+                try writeModel(out, facts, row.id, &first);
             },
         }
         try out.writeAll("]}");
