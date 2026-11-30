@@ -48,10 +48,10 @@ pub const Stop = enum(u8) { none, end_turn, tool_use, refusal, max_tokens, model
 
 pub const Stream = struct {
     operation: codec_abi.Operation,
-    phase: enum(u8) { before_start, started, in_block, between_blocks, stopping, stopped } = .before_start,
+    phase: Phase = .before_start,
     document: u64 = 0,
     next_index: u64 = 0,
-    block: enum(u8) { none, text, thinking, redacted, tool_use } = .none,
+    block: BlockType = undefined,
     block_index: u64 = 0,
     signature: bool = false,
     arguments: u64 = 0,
@@ -97,8 +97,23 @@ pub fn effortChangeRefused(scratch: *const ClassifyScratch, status: u16, body: [
     return false;
 }
 
+const Messages = enum(u8) {
+    unopened,
+    first,
+    comma,
+
+    const Event = enum { history_start, message };
+
+    fn next(messages: Messages, event: Event) Messages {
+        return switch (event) {
+            .history_start => if (messages == .unopened) .first else messages,
+            .message => .comma,
+        };
+    }
+};
+
 pub const Carry = struct {
-    messages: enum(u8) { unopened, first, comma } = .unopened,
+    messages: Messages = .unopened,
     open: Open = .none,
     block: enum(u8) { first, comma } = .first,
     tools_open: bool = false,
@@ -270,9 +285,9 @@ pub const Encoder = struct {
                 self.effort_seen = true;
             },
             .declare_open, .declared_tool, .declare_close => return error.Declined,
-            .history_start => if (self.carry.messages == .unopened) {
-                out.literal(",\"messages\":[");
-                self.carry.messages = .first;
+            .history_start => {
+                if (self.carry.messages == .unopened) out.literal(",\"messages\":[");
+                self.carry.messages = self.carry.messages.next(.history_start);
             },
             .history_end => {},
             .compaction_trigger => return error.Declined,
@@ -336,7 +351,7 @@ pub const Encoder = struct {
             .none => unreachable,
         });
         self.carry.open = role;
-        self.carry.messages = .comma;
+        self.carry.messages = self.carry.messages.next(.message);
         self.carry.block = .comma;
     }
 
@@ -624,6 +639,34 @@ fn rangeBytes(data: []const u8, range: Range) []const u8 {
 const EventType = enum { message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, @"error", ping };
 const BlockType = enum { text, thinking, redacted_thinking, tool_use };
 
+/// The stream's phase. `next` is the one table of which event each phase takes and where it goes.
+const Phase = enum(u8) {
+    before_start,
+    started,
+    in_block,
+    between_blocks,
+    stopping,
+    stopped,
+
+    fn next(phase: Phase, event: EventType) ?Phase {
+        return switch (phase) {
+            .before_start => if (event == .message_start) .started else null,
+            .started, .between_blocks => switch (event) {
+                .content_block_start => .in_block,
+                .message_delta => .stopping,
+                else => null,
+            },
+            .in_block => switch (event) {
+                .content_block_delta => .in_block,
+                .content_block_stop => .between_blocks,
+                else => null,
+            },
+            .stopping => if (event == .message_stop) .stopped else null,
+            .stopped => null,
+        };
+    }
+};
+
 fn invalidText(reason: Reason) []const u8 {
     @setEvalBranchQuota(100_000);
     return switch (reason) {
@@ -682,7 +725,7 @@ fn normalizeEvent(stream: *Stream, data: []const u8, out: *codec_abi.Normalized)
 
 fn messageStart(stream: *Stream, data: []const u8) anyerror!void {
     const scan = &stream.scan;
-    if (stream.phase != .before_start) return orderError(stream);
+    const next = stream.phase.next(.message_start) orelse return orderError(stream);
     const id = try contents(scan, .message_id);
     if (id.length == 0) return reasonError(.empty_provider_identity);
     if (id.length > max_id_bytes) return reasonError(.provider_value_too_long);
@@ -694,7 +737,7 @@ fn messageStart(stream: *Stream, data: []const u8) anyerror!void {
     stream.input = (try optionalCount(scan, .message_input));
     stream.cache_write = try optionalCount(scan, .message_cache_write);
     stream.cache_read = try optionalCount(scan, .message_cache_read);
-    stream.phase = .started;
+    stream.phase = next;
 }
 
 fn optionalCount(scan: *const Scan, slot: Slot) anyerror!?u64 {
@@ -704,7 +747,7 @@ fn optionalCount(scan: *const Scan, slot: Slot) anyerror!?u64 {
 
 fn blockStart(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
     const scan = &stream.scan;
-    if (stream.phase != .started and stream.phase != .between_blocks) return orderError(stream);
+    const next = stream.phase.next(.content_block_start) orelse return orderError(stream);
     try expectIndex(scan, .index, stream.next_index);
     const block_member = try required(scan, .block_type);
     if (block_member.kind != .string) return reasonError(.expected_json_string);
@@ -714,19 +757,16 @@ fn blockStart(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) any
             const body = try contents(scan, .block_text);
             emitLiteral(stream, out, "{\"type\":\"text\",\"text\":\"");
             emitCopy(stream, out, body);
-            stream.block = .text;
         },
         .thinking => {
             const body = try contents(scan, .block_thinking);
             emitLiteral(stream, out, "{\"type\":\"thinking\",\"thinking\":\"");
             emitCopy(stream, out, body);
-            stream.block = .thinking;
         },
         .redacted_thinking => {
             _ = try contents(scan, .block_data);
             const block = scan.values.getPtrConst(.content_block);
             emitCopy(stream, out, block.range);
-            stream.block = .redacted;
         },
         .tool_use => {
             const id = try contents(scan, .block_id);
@@ -737,13 +777,13 @@ fn blockStart(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) any
             emitLiteral(stream, out, "\",\"name\":\"");
             emitCopy(stream, out, name);
             emitLiteral(stream, out, "\",\"input_json\":\"");
-            stream.block = .tool_use;
         },
     }
+    stream.block = kind;
     stream.block_index = stream.next_index;
     stream.signature = false;
     stream.arguments = 0;
-    stream.phase = .in_block;
+    stream.phase = next;
     _ = data;
 }
 
@@ -776,13 +816,13 @@ fn blockDelta(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) any
             emitCopy(stream, out, body);
             stream.arguments += body.length;
         },
-        .redacted, .none => return reasonError(.unsupported_content_block),
+        .redacted_thinking => return reasonError(.unsupported_content_block),
     }
     _ = data;
 }
 
 fn blockStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!void {
-    if (stream.phase != .in_block) return orderError(stream);
+    const next = stream.phase.next(.content_block_stop) orelse return orderError(stream);
     try expectIndex(&stream.scan, .index, stream.block_index);
     switch (stream.block) {
         .text => emitLiteral(stream, out, "\"}"),
@@ -790,20 +830,18 @@ fn blockStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!void {
             if (!stream.signature) return reasonError(.missing_provider_field);
             emitLiteral(stream, out, "\"}");
         },
-        .redacted => {},
+        .redacted_thinking => {},
         .tool_use => emitLiteral(stream, out, if (stream.arguments == 0) "{}\"}" else "\"}"),
-        .none => return orderError(stream),
     }
     out.whole = true;
     stream.document = 0;
     stream.next_index += 1;
-    stream.block = .none;
-    stream.phase = .between_blocks;
+    stream.phase = next;
 }
 
 fn messageDelta(stream: *Stream, data: []const u8) anyerror!void {
     const scan = &stream.scan;
-    if (stream.phase != .started and stream.phase != .between_blocks) return orderError(stream);
+    const next = stream.phase.next(.message_delta) orelse return orderError(stream);
     const stop_member = try required(scan, .delta_stop_reason);
     if (stop_member.kind != .string) return reasonError(.expected_json_string);
     const word = stop_member.decoded() orelse "";
@@ -829,7 +867,7 @@ fn messageDelta(stream: *Stream, data: []const u8) anyerror!void {
     stream.stop = stop;
     stream.output = try optionalCount(scan, .usage_output);
     stream.details = details;
-    stream.phase = .stopping;
+    stream.phase = next;
 }
 
 fn detailCopy(comptime Buf: type, data: []const u8, scan: *const Scan, slot: Slot) anyerror!?Buf {
@@ -843,13 +881,13 @@ fn detailCopy(comptime Buf: type, data: []const u8, scan: *const Scan, slot: Slo
 }
 
 fn messageStop(stream: *Stream, out: *codec_abi.Normalized) anyerror!void {
-    if (stream.phase != .stopping) return orderError(stream);
+    const next = stream.phase.next(.message_stop) orelse return orderError(stream);
     var writer: std.Io.Writer = .fixed(&stream.tail);
     writeCompleted(stream, &writer) catch return reasonError(.provider_value_too_long);
     out.literal(writer.buffered());
     out.whole = true;
     stream.document = 0;
-    stream.phase = .stopped;
+    stream.phase = next;
 }
 
 fn writeCompleted(stream: *const Stream, writer: *std.Io.Writer) std.Io.Writer.Error!void {
@@ -1322,4 +1360,73 @@ test "MSG-16 an HTTP error body classifies by the table the stream's error event
     try std.testing.expect(!out.context_overflow);
     try std.testing.expectEqual(@as(?codec_abi.Refusal, null), out.refusal);
     try std.testing.expectEqual(@as(?codec_abi.ReportRange, null), out.report.code);
+}
+
+fn streamProbes(comptime index: u8) [8][]const u8 {
+    return .{
+        "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-x\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}",
+        std.fmt.comptimePrint("{{\"type\":\"content_block_start\",\"index\":{d},\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}", .{index}),
+        std.fmt.comptimePrint("{{\"type\":\"content_block_delta\",\"index\":{d},\"delta\":{{\"type\":\"text_delta\",\"text\":\"Hi\"}}}}", .{index}),
+        std.fmt.comptimePrint("{{\"type\":\"content_block_stop\",\"index\":{d}}}", .{index}),
+        "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}",
+        "{\"type\":\"message_stop\"}",
+        "{\"type\":\"ping\"}",
+        "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}",
+    };
+}
+
+const probes_at_0 = streamProbes(0);
+const probes_at_1 = streamProbes(1);
+const accepted = "accepted";
+const contradictory = "{\"type\":\"rui.invalid\",\"reason\":\"contradictory_provider_output\"}";
+const late = "{\"type\":\"rui.invalid\",\"reason\":\"late_provider_output\"}";
+
+/// The literal a normalized event wrote when the stream refused it, or `accepted`.
+fn streamOutcome(out: *const codec_abi.Normalized) []const u8 {
+    for (out.slice()) |fragment| switch (fragment) {
+        .literal => |bytes| if (std.mem.startsWith(u8, bytes, "{\"type\":\"rui.invalid\"")) return bytes,
+        .copy => {},
+    };
+    return accepted;
+}
+
+test "MSG-17 the history opens once, at its start, and an instruction after it is a message in the array" {
+    try expectEncoding(&.{
+        step(settingsItem(1), 0b1, .{ "m", "", "" }),
+        step(.history_start, 0, no_strings),
+        step(.{ .message = .instruction }, 0b1, .{ "be brief", "", "" }),
+        step(.tools_start, 0, no_strings),
+        step(.request_end, 0, no_strings),
+    }, "{\"model\":\"m\",\"max_tokens\":1,\"stream\":true,\"cache_control\":{\"type\":\"ephemeral\"}," ++
+        "\"messages\":[{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"be brief\"}]}]}");
+}
+
+test "CM-79 each stream event is accepted only in the phase that allows it, and any other names its order fault" {
+    // Columns: message_start, content_block_start, content_block_delta, content_block_stop, message_delta, message_stop, ping, error.
+    const Row = struct { prefix: []const []const u8, probes: *const [8][]const u8, expect: [8][]const u8 };
+    const p = probes_at_0;
+    const rows = [_]Row{
+        .{ .prefix = &.{}, .probes = &probes_at_0, .expect = .{ accepted, contradictory, contradictory, contradictory, contradictory, contradictory, accepted, accepted } },
+        .{ .prefix = &.{p[0]}, .probes = &probes_at_0, .expect = .{ contradictory, accepted, contradictory, contradictory, accepted, contradictory, accepted, accepted } },
+        .{ .prefix = &.{ p[0], p[1] }, .probes = &probes_at_0, .expect = .{ contradictory, contradictory, accepted, accepted, contradictory, contradictory, accepted, accepted } },
+        .{ .prefix = &.{ p[0], p[1], p[3] }, .probes = &probes_at_1, .expect = .{ contradictory, accepted, contradictory, contradictory, accepted, contradictory, accepted, accepted } },
+        .{ .prefix = &.{ p[0], p[4] }, .probes = &probes_at_0, .expect = .{ contradictory, contradictory, contradictory, contradictory, contradictory, accepted, accepted, accepted } },
+        .{ .prefix = &.{ p[0], p[4], p[5] }, .probes = &probes_at_0, .expect = .{ late, late, late, late, late, late, accepted, accepted } },
+    };
+    for (rows) |row| {
+        for (row.expect, row.probes, 0..) |want, probe, column| {
+            var stream = begin(.assistant_response);
+            for (row.prefix) |event| {
+                var out: codec_abi.Normalized = .{};
+                normalize(&stream, event, &out);
+                try std.testing.expectEqualStrings(accepted, streamOutcome(&out));
+            }
+            var out: codec_abi.Normalized = .{};
+            normalize(&stream, probe, &out);
+            std.testing.expectEqualStrings(want, streamOutcome(&out)) catch |err| {
+                std.debug.print("CM-79 row prefix={d} column={d}\n", .{ row.prefix.len, column });
+                return err;
+            };
+        }
+    }
 }

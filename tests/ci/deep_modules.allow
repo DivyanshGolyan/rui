@@ -196,9 +196,6 @@ scattered-transition app_input.State.layer
 scattered-transition call_classification.BashParser.phase
 scattered-transition clipboard_paste.Transaction.Read.outcome
 scattered-transition clipboard_paste.Transaction.phase
-scattered-transition codecs/messages.Carry.messages
-scattered-transition codecs/messages.Stream.block
-scattered-transition codecs/messages.Stream.phase
 scattered-transition codecs/responses.Carry.input
 scattered-transition codex_credential_policy.Record.state
 scattered-transition command_input.ToolsField.state
