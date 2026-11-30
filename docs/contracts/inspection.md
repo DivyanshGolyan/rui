@@ -209,9 +209,10 @@ A compound Message observation binds its content identity to the saved command a
 
 All waits observe work; they never start or resume it, and later activity cannot retarget one.
 `request wait` selects its original request key in its captured or explicit Store and returns when the request `state` is terminal, `rejected` or `waiting_for_permission`; the adapter Session waits select the active Turn, otherwise the oldest queued admission, and the terminal-only wait ignores `waiting_for_permission`.
-`client.waitCommand` owns the one poll loop and passes the last full reply's `since` token to `observeCommand`, where `not_modified` retains the prior observation.
-Host-unavailable replies retry within the timeout; the Host adds no thread or resident waiter and a client adds none.
-The [live line](#live-line) is the one held connection and holds no waiter or saved fact.
+`src/command_wait.zig` owns the wait: once a read names the command's Session it follows that Session through `host_link` on at most one background [live line](#live-line), and re-reads only when the line says the Session changed, or on the command poll schedule when the line is refused.
+Until the Session is known, and whenever the link cannot read, it reads the command directly on that schedule; `src/request_wait.zig` owns the schedule and that choice.
+Every read passes the last full reply's `since` token to `observeCommand`, where `not_modified` retains the prior observation.
+Host-unavailable replies retry within the timeout; the Host adds no thread or resident waiter, and the line holds no waiter or saved fact.
 Timeout or interruption leaves work unchanged and prints the latest full observation, never the opaque `since`.
 Attention does not create a Session phase or imply that progressing siblings are blocked.
 
@@ -317,7 +318,7 @@ Complete upload alone is not admission, a lost state-changing reply recovers thr
 | --- | --- | --- |
 | [Typed Message and Action Resolution parts](#typed-message-and-action-resolution-parts) | `public-parts-integration`, `store/tests/public_parts.zig`, Host test INS-11 | Text routes refuse a parts value with `ContentIsParts`; every other reader projects it with its owner (INS-12, SH-51) |
 | [Live line](#live-line) client: every Host change to a watched target is eventually read, a change during a read owes one more read and never cancels it | `python3 tests/formal/check.py` (TLC over `tests/formal/host_link/HostLink.tla`, mirroring `src/host_link.zig`); each guard's mutation must break a named rule | Bounded: one target, one tracked write at a time (any write, including after an earlier one was read), one Host restart (after a stop, a Store failure or an upgrade), one line death and one refusal; writes are unbounded. The model abstracts redial delays, `host_restart.decide` and the watch set's contents |
-| [Request and adapter waits](#work-state-and-wait-conditions) | `request_wait_integration.py`, client tests for poll schedule and exit mapping | Waits never start, resume or retarget work. Permission returns do not replace exact-target validation. Timing alone is not evidence of a token-tier hit |
+| [Request and adapter waits](#work-state-and-wait-conditions) | `request_wait_integration.py` (line wake and the refused-line fallback), `request_wait.zig` tests for the poll schedule, the direct-read choice and exit mapping | Waits never start, resume or retarget work. Permission returns do not replace exact-target validation. Timing alone is not evidence of a token-tier hit |
 | Current selection, pending count, ten recent Messages | `'Current facts'`, `current-facts-integration` | Suppressing callbacks beyond 128 rows must fail the complete count. Fixed storage is not process memory or Mac evidence |
 | [Per-key outcomes as data](#outcomes-and-observation-errors) | `human_cli_integration.py` | Composed reads may span commits. A timeout proves neither rejection nor work failure |
 | Allowed and loaded intent versus the frozen model offer | `store/tests/tool_set.zig`, `human_cli_integration.py tool-intent` | The 129-name offer at the 128-name configured limit has its own test |

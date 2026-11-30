@@ -264,6 +264,33 @@ def tier_two(state):
         reply_release.set()
 
 
+def line_wake(state):
+    # Once the wait follows its Session on the line, an unchanged command costs no reads. A
+    # three-second wait still polling directly would read at 0, 250, 750 and 1750 ms; one on the
+    # line reads only while it names the Session and settles the line, well inside the first
+    # second. A second wait then ends on the line's change.
+    release = threading.Event()
+    try:
+        with running(state, "line-wake", [(answer("line wake answer"), release)]) as (home, store, endpoint, host, diagnostics):
+            pending(home, store, endpoint, "line-wake")
+            reads = []
+            proxy = canonical.ReplyProxy(host, "/v1/observe-command", lambda response: reads.append(time.monotonic()) or response)
+            try:
+                with waiter(store, "line-wake", seconds=3) as process:
+                    result(process, 5, "processing")
+                late = [round(at - reads[0], 3) for at in reads if at - reads[0] >= 1]
+                assert not late, f"reads of an unchanged command at {late} s: the wait polled instead of following the line"
+                count = len(reads)
+                with waiter(store, "line-wake") as process:
+                    fixture.wait_for(lambda: len(reads) >= count + 2, "second wait follows the line")
+                    release.set()
+                    result(process, 0, "completed")
+            finally:
+                proxy.close()
+    finally:
+        release.set()
+
+
 def restarted_bash(state):
     case = recovery.start_case(state, "wait-restart", "action.result_ready",
                                lambda marker: f"cat >> {marker}", stdin="x")
@@ -336,9 +363,9 @@ def main():
                          lambda root: attached_creation(RUI, root / "attached-store", root, os.environ),
                          completion, permission, timeout_and_absent, stopped_host,
                          lambda root: interrupted(root, signal.SIGINT),
-                         lambda root: interrupted(root, signal.SIGTERM), tier_two, restarted_bash):
+                         lambda root: interrupted(root, signal.SIGTERM), line_wake, tier_two, restarted_bash):
             scenario(state)
-    print("request wait: completion, permission, timeout, absent, stopped Host, signals, tier 2 and Bash recovery passed")
+    print("request wait: completion, permission, timeout, absent, stopped Host, signals, line wake, tier 2 and Bash recovery passed")
 
 
 if __name__ == "__main__":

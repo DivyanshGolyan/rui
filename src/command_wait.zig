@@ -2,7 +2,7 @@
 //! Session, it follows that Session through `host_link`, re-reading only when the Host's live
 //! line says the Session changed, or on host_link's polling schedule when the line is refused.
 //! While host_link cannot read (before the Session is known, or while it recovers a line), the
-//! wait reads the command directly on its old 250 ms to 2 s schedule.
+//! wait reads the command directly (`request_wait.DirectReads` decides when).
 const std = @import("std");
 const client = @import("client.zig");
 const host_link = @import("host_link.zig");
@@ -41,8 +41,7 @@ pub fn wait(io: std.Io, paths: *const platform.Paths, key: []const u8, timeout_s
             try waiter.step(.{ .interest = .command(waiter.session.?) });
             continue;
         }
-        waiter.scheduleDirect();
-        if (waiter.direct_due != null and nowNs(io) >= waiter.direct_due.?) {
+        if (waiter.direct.due(nowMs(io), waiter.following and host_link.reads(&waiter.link))) {
             try waiter.readDirect();
             continue;
         }
@@ -72,9 +71,7 @@ const Waiter = struct {
     session: ?line_wire.Id = null,
     following: bool = false,
     result: ?WaitResult = null,
-    // Plain reads, paced 250 ms doubling to 2 s, while host_link cannot read for this wait.
-    direct_due: ?i128 = 0,
-    direct_delay: u32 = policy.first_poll_ms,
+    direct: policy.DirectReads = .{},
 
     fn later(self: *const Waiter) WaitResult {
         return .{ .observed = .{ .disposition = .later, .observation = self.latest } };
@@ -185,26 +182,14 @@ const Waiter = struct {
         return .{ .closed = self.line_ticket orelse return null };
     }
 
-    /// host_link recovers a line for clients that stay; `rui wait` only reads. Until the Session is
-    /// known, and whenever the link cannot read (held, recovering a Store, or looking for a lost
-    /// Host), the wait reads the command directly, as its plain poll did: a settled, failed or
-    /// unreachable read ends it, and an unavailable Host is read again later.
-    fn scheduleDirect(self: *Waiter) void {
-        if (self.following and host_link.reads(&self.link)) {
-            self.direct_due = null;
-            self.direct_delay = policy.first_poll_ms;
-        } else if (self.direct_due == null) {
-            self.direct_due = nowNs(self.io) + @as(i128, self.direct_delay) * std.time.ns_per_ms;
-        }
-    }
-
+    /// A direct read: a settled, failed or unreachable read ends the wait, and an unavailable
+    /// Host is read again later.
     fn readDirect(self: *Waiter) !void {
         switch (try self.observe(null)) {
             .settled => |result| self.result = result,
             .pending, .unavailable => {},
         }
-        self.direct_due = nowNs(self.io) + @as(i128, self.direct_delay) * std.time.ns_per_ms;
-        self.direct_delay = policy.nextPoll(self.direct_delay);
+        self.direct.read(nowMs(self.io));
     }
 
     /// Sleeps until the line has bytes, host_link's deadline, or 100 ms (to see a cancellation).
@@ -212,7 +197,7 @@ const Waiter = struct {
         const now = nowNs(self.io);
         var until = self.until;
         if (host_link.deadline(&self.link)) |ms| until = @min(until, @as(i128, ms) * std.time.ns_per_ms);
-        if (self.direct_due) |due| until = @min(until, due);
+        if (self.direct.dueAt()) |ms| until = @min(until, @as(i128, ms) * std.time.ns_per_ms);
         const left_ms = @max(0, @divTrunc(until - now + std.time.ns_per_ms - 1, std.time.ns_per_ms));
         const timeout: c_int = @intCast(@min(100, left_ms));
         var fds: [1]std.c.pollfd = .{.{ .fd = -1, .events = std.c.POLL.IN, .revents = 0 }};

@@ -11,6 +11,7 @@ const std = @import("std");
 const host_restart = @import("host_restart.zig");
 const line = @import("line.zig");
 const line_wire = @import("line_wire.zig");
+const request_wait = @import("request_wait.zig");
 const ticket_ledger = @import("ticket_ledger.zig");
 
 const max_chats = 4;
@@ -26,8 +27,6 @@ const redial_min_ms = 250;
 const redial_max_ms = 4_000;
 const list_poll_ms = 1_000;
 const chat_poll_ms = 250;
-const command_poll_first_ms = 250;
-const command_poll_max_ms = 2_000;
 
 pub const Slot = enum { line, host_read, target0, target1, target2, target3, target4, target5, target6, target7, target8 };
 const target_slots = [max_targets]Slot{ .target0, .target1, .target2, .target3, .target4, .target5, .target6, .target7, .target8 };
@@ -846,7 +845,7 @@ fn pollIntervalMs(target: Target, polls: u8) u64 {
     return switch (target) {
         .list => list_poll_ms,
         .chat => chat_poll_ms,
-        .command => @min(command_poll_max_ms, @as(u64, command_poll_first_ms) << @min(polls, 4)),
+        .command => request_wait.pollDelayMs(polls),
     };
 }
 
