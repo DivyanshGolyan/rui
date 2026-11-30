@@ -416,7 +416,7 @@ test "SUI-237 the chrome draws its status, facts and marker in its caps' styles 
     var facade: AppScreen.Content = .{ .shown = transcript.widget() };
     var screen: AppScreen.Session = .{ .content = &facade, .input = input.widget(), .userdata = &recorder, .on_event = Recorder.event };
     const focuses = [_]?Target{ null, .back, .model, .effort, .info, .latest, .details, .needs, .stop };
-    for ([_]Caps.Depth{ .none, .direct }) |depth| for (focuses) |focused| for ([_]bool{ false, true }) |browsing| {
+    for (std.enums.values(Caps.Depth)) |depth| for (focuses) |focused| for ([_]bool{ false, true }) |browsing| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const caps: Caps = .{ .unicode = true, .width = .unicode, .depth = depth };
@@ -461,6 +461,10 @@ test "SUI-237 the chrome draws its status, facts and marker in its caps' styles 
         try std.testing.expectEqualDeep(if (footer == .model) selected else quiet, Found.find(frame, self.facts.model.widget()).?.readCell(0, 0).style);
         try std.testing.expectEqualDeep(if (footer == .effort) selected else quiet, Found.find(frame, self.facts.effort.widget()).?.readCell(0, 0).style);
         try std.testing.expectEqual(browsing, Found.find(frame, self.marker.widget()) != null);
+        // The marker draws reversed whether or not it holds focus, and the info chip is a click target with no cells of its own,
+        // so their focus is visible only through the chip state the focus ring reads.
+        if (browsing) try std.testing.expectEqualDeep(vaxis.Style{ .reverse = true }, Found.find(frame, self.marker.widget()).?.readCell(0, 0).style);
+        try std.testing.expect(Found.find(frame, self.info.widget()) == null);
     };
 }
 
