@@ -5,6 +5,7 @@ const Bounded = @import("bounded.zig").Bounded;
 const session_line = @import("session_line.zig");
 const attention = @import("attention.zig");
 const change_ring = @import("change_ring.zig");
+const host_link = @import("host_link.zig");
 const failure_class = @import("failure_class.zig");
 const state_marks = @import("marks.zig");
 const say_text = @import("testing/say_text.zig");
@@ -422,6 +423,10 @@ pub const Event = union(enum) {
     open: Reference,
 
     host: ?Host,
+    /// What a Host read means for the link; follows `host` after every `read_host`.
+    host_seen: HostSeen,
+    /// What happened to the shell's line: dialed, a frame, or closed.
+    link: host_link.Event,
 
     memory: Memory,
 
@@ -443,6 +448,13 @@ pub const Event = union(enum) {
     clicked: struct { target: Click, upgrade_admitted: bool = true, at_ms: ?u64 = null },
 
     unconfirmed: Unconfirmed,
+};
+
+pub const HostSeen = struct {
+    seen: @import("host_restart.zig").Seen,
+    instance: ?[16]u8,
+    /// Whether the shell could start the Host now.
+    start_available: bool,
 };
 
 pub const Click = union(enum) {
@@ -967,10 +979,8 @@ const Startup = struct {
 };
 
 const WalkEvent = union(enum) {
-    /// The clock reached this time.
-    due: u64,
-    /// Something changed that the next listing should show.
-    soon,
+    /// host_link asks for the roster: a walk starts and answers this ticket when it ends.
+    start: host_link.Ticket,
     /// A page named a Host instance this Overview does not read, or rows from one.
     page_rejected: struct { answered: bool },
     failed,
@@ -984,69 +994,73 @@ const WalkEvent = union(enum) {
 const WalkEffect = struct {
     start: ?ListRequest = null,
     became_stale: bool = false,
+    /// The walk ended: host_link's read of the roster is done (`read`) or must be retried (`failed`).
+    ended: ?struct { ticket: host_link.Ticket, read: bool } = null,
 };
 
-/// The roster walk: which listing is under way, whether the last one can still be trusted, and when the next starts. Every change goes through `apply`.
+/// The roster walk: which listing is under way and whether the last one can still be trusted.
+/// host_link decides when a walk starts; every change goes through `apply`.
 const Walk = struct {
     phase: union(enum) {
         idle,
         /// `since`: the walk asked for changes since a token and may be asked to start over. `wanted`: false once its answer must be dropped.
-        walking: struct { since: bool, wanted: bool },
+        walking: struct { since: bool, wanted: bool, ticket: host_link.Ticket },
     } = .idle,
     /// A listing was committed at least once.
     listed: bool = false,
     /// The last walk failed or was refused after the Host stopped being trusted, so what the rows show may be out of date.
     stale: bool = false,
-    next_ms: u64 = 0,
     token: ?Token = null,
     /// Rows of the walk under way, staged until its answer commits them.
     pending: Vec(Row) = .{},
 
     fn apply(self: *Walk, event: WalkEvent) WalkEffect {
-        switch (event) {
-            .due => |now_ms| {
-                if (self.phase == .walking or now_ms < self.next_ms) return .{};
-                self.phase = .{ .walking = .{ .since = self.token != null, .wanted = true } };
-                self.next_ms = now_ms + list_interval_ms;
-                return .{ .start = .{ .since = self.token, .archive = .active } };
+        const effect: WalkEffect = switch (event) {
+            // host_link keeps one read of a target in flight, so a start never meets a walk.
+            .start => |ticket| blk: {
+                std.debug.assert(self.phase == .idle);
+                self.phase = .{ .walking = .{ .since = self.token != null, .wanted = true, .ticket = ticket } };
+                break :blk .{ .start = .{ .since = self.token, .archive = .active } };
             },
-            .soon => self.next_ms = 0,
-            .page_rejected => |page| {
+            .page_rejected => |page| blk: {
                 self.pending.items.len = 0;
                 self.token = null;
-                if (page.answered) self.phase = .idle else self.phase.walking.wanted = false;
-                return self.goStale();
-            },
-            .failed => {
-                std.debug.assert(self.phase == .walking);
-                self.phase = .idle;
-                self.pending.items.len = 0;
-                return self.goStale();
-            },
-            .answered => |since| {
-                const wanted = self.phase.walking.wanted;
-                self.phase = .idle;
-                if (!wanted) {
-                    self.next_ms = 0;
-                    return .{};
+                if (!page.answered) {
+                    self.phase.walking.wanted = false;
+                    break :blk self.goStale();
                 }
+                var effect = self.goStale();
+                effect.ended = self.ended(false);
+                break :blk effect;
+            },
+            .failed => blk: {
+                self.pending.items.len = 0;
+                var effect = self.goStale();
+                effect.ended = self.ended(false);
+                break :blk effect;
+            },
+            // A dropped answer still owes host_link a read, so it ends as failed and is read again.
+            .answered => |since| if (!self.phase.walking.wanted) .{ .ended = self.ended(false) } else blk: {
                 self.pending.items.len = 0;
                 self.token = since;
                 self.listed = true;
                 self.stale = false;
+                break :blk .{ .ended = self.ended(true) };
             },
-            .restart => {
+            .restart => blk: {
                 self.pending.items.len = 0;
                 self.phase.walking.since = false;
-                return .{ .start = .{ .since = null, .archive = .active } };
+                break :blk .{ .start = .{ .since = null, .archive = .active } };
             },
-            .host_changed => {
+            .host_changed => blk: {
                 self.pending.items.len = 0;
                 self.token = null;
                 if (self.phase == .walking) self.phase.walking.wanted = false;
+                break :blk .{};
             },
-        }
-        return .{};
+        };
+        if (effect.ended != null) self.phase = .idle;
+        return effect;
     }
 
     fn goStale(self: *Walk) WalkEffect {
@@ -1054,9 +1068,9 @@ const Walk = struct {
         return .{ .became_stale = !self.stale };
     }
 
-    /// The time the next walk is due, or null while one is under way.
-    fn wakeAt(self: *const Walk) ?u64 {
-        return if (self.phase == .walking) null else self.next_ms;
+    /// How the walk under way ends: host_link's ticket, and whether the roster was read.
+    fn ended(self: *const Walk, read: bool) @FieldType(WalkEffect, "ended") {
+        return .{ .ticket = self.phase.walking.ticket, .read = read };
     }
 
     fn discarding(self: *const Walk) bool {
@@ -1154,6 +1168,10 @@ pub const ListRequest = struct { since: ?Token, archive: ArchiveFilter };
 
 pub const Effect = union(enum) {
     list: ListRequest,
+    /// host_link asks what the Host is: read its status, then answer with `host` and `host_seen`.
+    read_host,
+    /// A line effect of host_link for the shell to run: dial, send the watch set, close, or start the Host.
+    link: host_link.Effect,
     read_first_lines: Reads,
     read_archived: ArchivedRead,
 
@@ -1230,7 +1248,7 @@ pub const IntentAdmission = enum { admitted, refused };
 pub const Effects = struct {
     browse_open: bool = false,
     intent_admission: IntentAdmission = .refused,
-    items: [4]Effect = undefined,
+    items: [8]Effect = undefined,
     len: usize = 0,
 
     pub fn slice(self: *const Effects) []const Effect {
@@ -1443,6 +1461,13 @@ pub const State = struct {
 
     walk: Walk = .{},
     full_restarts: u32 = 0,
+    /// The view's connection to the Host's live line: when the roster is read, and whether to start the Host.
+    link: host_link.State = .{},
+    /// host_link's Host read in flight; the next `host_seen` answers it.
+    probe: ?host_link.Ticket = null,
+    /// When the Host's facts (memory, pause, slots) are next read for display. They are not
+    /// Session data, so they keep their own cadence beside the roster's.
+    facts_due_ms: u64 = 0,
 
     seen: Vec(Seen) = .{},
 
@@ -1565,22 +1590,64 @@ pub const State = struct {
         return self.walk.listed;
     }
 
-    fn walked(self: *State, event: WalkEvent) WalkEffect {
+    fn walked(self: *State, event: WalkEvent, effects: *Effects) WalkEffect {
         const effect = self.walk.apply(event);
         if (effect.became_stale) self.presentation_revision +%= 1;
+        if (effect.ended) |ended| self.linked(if (ended.read) .{ .read_done = ended.ticket } else .{ .read_failed = ended.ticket }, effects);
         return effect;
+    }
+
+    fn askModels(self: *State, effects: *Effects, event: Models.Transition) void {
+        if (self.left or self.holdsHost()) return;
+        if (self.models.apply(self.gpa, event)) effects.add(.list_models);
+    }
+
+    /// The one place the view feeds host_link and runs what it asks: a roster read starts a
+    /// walk, a Host read is answered by the next `host_seen`, and the line effects go to the shell.
+    fn linked(self: *State, event: host_link.Event, effects: *Effects) void {
+        var out: host_link.Effects = .{};
+        host_link.update(&self.link, event, self.now_ms, &out);
+        for (out.slice()) |effect| switch (effect) {
+            .reread => |read| switch (read.target) {
+                .list => if (self.walked(.{ .start = read.ticket }, effects).start) |list| {
+                    effects.add(.{ .list = list });
+                    self.askModels(effects, .refresh);
+                },
+                .chat, .command => unreachable,
+            },
+            .read_host => |ticket| {
+                self.probe = ticket;
+                effects.add(.read_host);
+            },
+            else => effects.add(.{ .link = effect }),
+        };
+    }
+
+    /// What the view keeps current through host_link: the roster, until the Overview is left.
+    fn interest(self: *const State) host_link.Interest {
+        return .{ .list = !self.left };
     }
 
     fn started(self: *State, event: StartupEvent) void {
         if (self.startup.apply(event)) self.presentation_revision +%= 1;
     }
 
-    fn listSoon(self: *State) void {
-        _ = self.walked(.soon);
+    /// A local change the roster should show: host_link reads it again even without a line.
+    pub fn listSoon(self: *State, effects: *Effects) void {
+        self.linked(.{ .changed = .list }, effects);
     }
 
+    /// The next instant the view must be ticked: host_link's next act, the Host facts read, or its own timers.
     pub fn wakeAt(self: *const State) ?u64 {
-        var at: ?u64 = self.walk.wakeAt();
+        var at = self.ownWakeAt();
+        if (host_link.deadline(&self.link)) |due| at = @min(at orelse due, due);
+        if (!self.left) at = @min(at orelse self.facts_due_ms, self.facts_due_ms);
+        return at;
+    }
+
+    /// The view's own timers: held keys, row flashes and retries, and a band's reset.
+    fn ownWakeAt(self: *const State) ?u64 {
+        var at: ?u64 = null;
         if (self.key_until_ms > self.now_ms) at = @min(at orelse self.key_until_ms, self.key_until_ms);
         for (self.rows.items) |*row| {
             if (!row.listed) continue;
@@ -2022,7 +2089,10 @@ const RowPresentation = struct {
 
 pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
     const selected_before = state.cursor.selected;
-    const effects = try stepEvent(state, event);
+    const upgrading_before = state.upgrading();
+    var effects = try stepEvent(state, event);
+    // host_link follows a running Upgrade's custody of the Host, whatever changed it.
+    if (upgrading_before != state.upgrading()) state.linked(.{ .upgrade = if (state.upgrading()) .holds else .released }, &effects);
     const moved = !std.meta.eql(selected_before, state.cursor.selected);
     if (event == .clicked or (event != .viewport and moved)) state.viewport = null;
     return effects;
@@ -2030,7 +2100,7 @@ pub fn step(state: *State, event: Event) error{OutOfMemory}!Effects {
 
 fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
     switch (event) {
-        .tick, .list, .host, .memory, .observed, .first_line, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_presence => {},
+        .tick, .list, .host, .host_seen, .link, .memory, .observed, .first_line, .layout, .launch_size, .launch_poll, .presentation_start, .presentation_presented, .presentation_tick, .list_settled, .list_presence => {},
         else => state.presentation_revision +%= 1,
     }
     switch (event) {
@@ -2076,7 +2146,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .list => |reply| {
             switch (reply) {
                 .page => |page| try listPage(state, page, &effects),
-                .failed => _ = state.walked(.failed),
+                .failed => _ = state.walked(.failed, &effects),
             }
             state.started(.{ .listed = .{ .listed = state.walk.listed, .stale = state.walk.stale } });
         },
@@ -2192,7 +2262,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                     state.say(.attention, "{s} pin unsure; recover {s}.", .{ &ref, handle });
                 },
             }
-            state.listSoon();
+            state.listSoon(&effects);
         },
         .archive => |result| {
             const kind: @FieldType(Request, "kind") = if (result.request.archived) .archive else .unarchive;
@@ -2209,7 +2279,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                     state.say(.attention, "{s} {s} unsure; recover {s}.", .{ &ref, if (result.request.archived) "archive" else "restore", handle });
                 },
             }
-            state.listSoon();
+            state.listSoon(&effects);
         },
         .stop => |result| {
             const at = state.pendingAt(.stop, result.reference).?;
@@ -2224,7 +2294,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                     state.say(.attention, "{s} stop unsure; details on exit", .{&result.reference});
                 },
             }
-            state.listSoon();
+            state.listSoon(&effects);
         },
         .created => |result| {
             state.started(.created);
@@ -2235,8 +2305,8 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                     state.answer(at, .done, created.handle);
                     if (state.left) return effects;
                     selectCursor(state, .{ .row = created.reference });
-                    state.listSoon();
                     effects.add(.{ .open = created.reference });
+                    state.listSoon(&effects);
                 },
                 .failed => |code| {
                     state.answer(at, .failed, code);
@@ -2251,7 +2321,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 },
                 .unconfirmed => |handle| {
                     state.answer(at, .unknown, handle);
-                    state.listSoon();
+                    state.listSoon(&effects);
                     state.say(.attention, "Creation unsure; details on exit", .{});
                 },
             }
@@ -2259,6 +2329,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .leave => {
             state.left = true;
             _ = state.models.apply(state.gpa, .release);
+            state.linked(.{ .interest = state.interest() }, &effects);
         },
         .layout => |frame| {
             state.size = frame.size;
@@ -2312,18 +2383,25 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
             state.host = facts;
             if (facts) |host| {
                 if (state.read_instance) |known| if (!std.mem.eql(u8, &known, &host.instance)) {
-                    _ = state.walked(.host_changed);
+                    _ = state.walked(.host_changed, &effects);
                 };
                 state.read_instance = host.instance;
             }
         },
+        .host_seen => |read| if (state.probe) |ticket| {
+            state.probe = null;
+            // Until an Upgrade's outcome is reobserved, the Host is not restarted.
+            const start_available = read.start_available and !state.holdsHost();
+            state.linked(.{ .host_read = .{ .ticket = ticket, .seen = read.seen, .instance = read.instance, .start_available = start_available } }, &effects);
+        },
+        .link => |link| state.linked(link, &effects),
         .memory => |memory| {
             if (!std.meta.eql(state.memory, @as(?Memory, memory))) state.presentation_revision +%= 1;
             state.memory = memory;
         },
         .upgrade => |run| {
             state.upgrade.stand(run);
-            if (run == .ended) state.listSoon();
+            if (run == .ended) state.listSoon(&effects);
         },
         .models => |read| if (state.models.apply(state.gpa, .{ .answered = .{ .read = read, .left = state.left } })) {
             effects.add(.list_models);
@@ -2337,7 +2415,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .signed_in => |signed| {
             if (signed.binding) |binding| state.default = binding;
             state.login_at = signed.at_s;
-            state.listSoon();
+            state.listSoon(&effects);
             if (signed.default_failed) state.say(.failure, "Sign-in saved; couldn't save default", .{});
         },
         .available_upgrade => |available| state.upgrade.available = available,
@@ -2347,9 +2425,9 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
     for (effects.slice()) |effect| switch (effect) {
         .open => |reference| {
             if (state.entryOf(reference)) |entry| state.want(entry, attention.Status.opened(entry.status), false);
-            askModels(state, &effects, .ask);
+            state.askModels(&effects, .ask);
         },
-        .open_settings => askModels(state, &effects, .ask),
+        .open_settings => state.askModels(&effects, .ask),
         else => {},
     };
     return effects;
@@ -2422,9 +2500,12 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
     if (changed and !released) try arrange(state);
     if (redraw or !std.meta.eql(trouble, band(state))) state.presentation_revision +%= 1;
     if (state.archived.failed and now_ms >= state.archived.retry_ms) state.archived.failed = false;
-    if (state.walked(.{ .due = now_ms }).start) |request| {
-        effects.add(.{ .list = request });
-        askModels(state, effects, .refresh);
+    // The roster is wanted from the first tick until the Overview is left.
+    state.linked(.{ .interest = state.interest() }, effects);
+    state.linked(.tick, effects);
+    if (!state.left and now_ms >= state.facts_due_ms) {
+        state.facts_due_ms = now_ms + list_interval_ms;
+        effects.add(.read_host);
     }
 }
 
@@ -2439,11 +2520,6 @@ fn settleConfigureModels(state: *State, _: *Effects, destination: ?@import("conn
     if (!state.left) if (destination) |name| state.models.refresh.move(name);
 }
 
-fn askModels(state: *State, effects: *Effects, event: Models.Transition) void {
-    if (state.left or state.holdsHost()) return;
-    if (state.models.apply(state.gpa, event)) effects.add(.list_models);
-}
-
 pub fn admitsDefaultsEdit(state: *const State) bool {
     return !state.left and !state.upgrade.held();
 }
@@ -2451,28 +2527,25 @@ pub fn admitsDefaultsEdit(state: *const State) bool {
 fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!void {
     std.debug.assert(state.walk.phase == .walking);
     if (state.walk.discarding()) {
-        if (page.answer) |answer| {
-            _ = state.walked(.{ .answered = answer.since });
-            try tick(state, state.now_ms, effects);
-        }
+        if (page.answer) |answer| _ = state.walked(.{ .answered = answer.since }, effects);
         return;
     }
     if (page.answer) |answer| if (!state.accepts(answer.since)) {
-        rejectPage(state, page);
+        rejectPage(state, page, effects);
         return;
     };
     if (page.restarts) state.walk.pending.items.len = 0;
     try state.walk.pending.ensure(state.gpa, state.walk.pending.items.len + page.rows.len);
     for (page.rows) |listed| {
         if (!state.accepts(listed.read_version)) {
-            rejectPage(state, page);
+            rejectPage(state, page, effects);
             return;
         }
         state.walk.pending.appendAssumeCapacity(try pendingRow(state, listed));
     }
     const answer = page.answer orelse return;
     if (answer.delta == .full and state.walk.asksChangesOnly()) {
-        const restart = state.walked(.restart);
+        const restart = state.walked(.restart, effects);
         state.full_restarts +%= 1;
         restartArchivedAtHead(state);
         effects.add(.{ .list = restart.start.? });
@@ -2480,7 +2553,7 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
     }
     try readListing(state);
     try commit(state, answer);
-    _ = state.walked(.{ .answered = answer.since });
+    _ = state.walked(.{ .answered = answer.since }, effects);
     const held = state.holdsHost();
     state.upgrade.reobserved();
     if (held != state.holdsHost()) state.presentation_revision +%= 1;
@@ -2488,8 +2561,8 @@ fn listPage(state: *State, page: Page, effects: *Effects) error{OutOfMemory}!voi
     if (answer.delta == .full) restartArchivedAtHead(state);
 }
 
-fn rejectPage(state: *State, page: Page) void {
-    _ = state.walked(.{ .page_rejected = .{ .answered = page.answer != null } });
+fn rejectPage(state: *State, page: Page, effects: *Effects) void {
+    _ = state.walked(.{ .page_rejected = .{ .answered = page.answer != null } }, effects);
 }
 
 fn readListing(state: *State) error{OutOfMemory}!void {
@@ -4337,11 +4410,66 @@ const Age = union(enum) {
 
 const test_now_s = 1_792_937_000;
 
+/// A view whose Host is known and whose roster host_link polls, as a Host without a line
+/// makes it: the first walk has started, and each later one is due a poll interval apart.
 fn testState() error{OutOfMemory}!State {
     var state: State = undefined;
     try state.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
-    _ = try step(&state, .{ .host = .{ .instance = testToken(0).instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } });
+    errdefer state.deinit();
+    try testPolling(&state, test_now_s * 1000, .{ .instance = testToken(0).instance, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 });
     return state;
+}
+
+/// Test support: tells the view its Host and gives it its first tick at `now_ms`, then answers
+/// the dial as a Host without a line route and the Host read that follows, so host_link polls
+/// the roster and its first walk starts.
+pub fn testPolling(state: *State, now_ms: u64, facts: Host) error{OutOfMemory}!void {
+    _ = try step(state, .{ .host = facts });
+    const dial = dialOf(try step(state, .{ .tick = now_ms })).?;
+    _ = try step(state, .{ .link = .{ .dialed = .{ .ticket = dial, .outcome = .{ .refused = .no_line_route } } } });
+    _ = try step(state, .{ .host_seen = .{ .seen = .up, .instance = facts.instance, .start_available = false } });
+    std.debug.assert(state.walk.phase == .walking);
+}
+
+/// The ticket of a dial among `effects`, which the shell answers with `dialed`.
+fn dialOf(effects: Effects) ?host_link.Ticket {
+    for (effects.slice()) |effect| if (effect == .link and effect.link == .dial) return effect.link.dial.ticket;
+    return null;
+}
+
+/// Test support: the instant host_link next acts (a poll or a retry falls due).
+pub fn testLinkDue(state: *const State) u64 {
+    return host_link.deadline(&state.link).?;
+}
+
+/// Test support: starts a roster walk now, as a local change does, playing the shell through
+/// whatever host_link asks first (after a failed read it asks after the Host, waits out its
+/// backoff and dials again). Returns the effects of the step that started the walk.
+pub fn testWalk(state: *State) error{OutOfMemory}!Effects {
+    var last: Effects = .{};
+    if (state.walk.phase == .walking) return last;
+    state.listSoon(&last);
+    for (0..8) |_| {
+        if (state.walk.phase == .walking) return last;
+        if (state.probe != null) {
+            last = try step(state, .{ .host_seen = .{ .seen = .up, .instance = state.read_instance.?, .start_available = false } });
+        } else if (state.link.link == .idle) {
+            last = try step(state, .{ .tick = state.now_ms });
+        } else if (dialOf(last)) |dial| {
+            last = try step(state, .{ .link = .{ .dialed = .{ .ticket = dial, .outcome = .{ .refused = .no_line_route } } } });
+        } else if (host_link.deadline(&state.link)) |due| {
+            last = try step(state, .{ .tick = @max(due, state.now_ms) });
+        } else break;
+    }
+    std.debug.assert(state.walk.phase == .walking);
+    return last;
+}
+
+/// Asks for the roster now, as a local change does.
+fn listNow(state: *State) !Effects {
+    var effects: Effects = .{};
+    state.listSoon(&effects);
+    return effects;
 }
 
 fn testToken(generation: u64) Token {
@@ -4420,7 +4548,6 @@ fn ago(seconds: u64) WorkState.Since {
 fn opened(rows: []const Listed) !State {
     var state = try testState();
     errdefer state.deinit();
-    try expectEffects(&.{.{ .list = .{ .since = null, .archive = .active } }}, try step(&state, .{ .tick = test_now_s * 1000 }));
     _ = try respond(&state, .full, testToken(1), rows);
     return state;
 }
@@ -4449,19 +4576,24 @@ fn answerWalk(state: *State, delta: Delta, since: Token, rows: []const Listed) !
     }
 }
 
-/// Leaves the roster stale or trusted the way a Host does: a walk that fails, or one that answers with nothing changed.
+/// Test support: leaves the roster stale or trusted the way a Host does: a walk that fails, or one that answers with nothing changed.
 /// The walk starts at the current time, because moving the clock settles rows and changes what the test draws.
-fn walkTo(state: *State, stale: bool) !void {
+pub fn testWalkTo(state: *State, stale: bool) !void {
     if (state.walk.stale == stale) return;
-    state.walk.next_ms = 0;
-    _ = try step(state, .{ .tick = state.now_ms });
+    // Finding the Host again after a failed walk waits out a redial delay; what the test draws stays at its time.
+    const now_ms = state.now_ms;
+    _ = try testWalk(state);
+    state.now_ms = now_ms;
     if (stale) _ = try step(state, .{ .list = .failed }) else _ = try respond(state, .not_modified, state.walk.token.?, &.{});
 }
 
+/// Answers the next roster walk: the one under way, or the next poll's (after a failure,
+/// once host_link has found the Host again).
 fn refresh(state: *State, delta: Delta, since: Token, rows: []const Listed) !Effects {
-    const asked = try step(state, .{ .tick = state.now_ms + list_interval_ms });
-    try std.testing.expectEqual(@as(usize, 1), asked.len);
-    try std.testing.expect(asked.items[0] == .list);
+    if (state.walk.phase != .walking) {
+        const asked = if (host_link.reads(&state.link)) try step(state, .{ .tick = state.now_ms + list_interval_ms }) else try testWalk(state);
+        try std.testing.expect(hasEffect(asked, .list));
+    }
     return respond(state, delta, since, rows);
 }
 
@@ -4472,6 +4604,20 @@ fn press(state: *State, action: Action) !Effects {
 }
 fn submit(state: *State) !Effects {
     return step(state, .{ .input = .{ .key = .enter } });
+}
+
+/// Ticks at `now_ms` and returns the effects besides the Host facts read, which a tick
+/// asks for exactly when the facts fall due.
+fn tickPast(state: *State, now_ms: u64) !Effects {
+    const facts_due = !state.left and now_ms >= state.facts_due_ms;
+    const all = try step(state, .{ .tick = now_ms });
+    var rest: Effects = .{};
+    var facts = false;
+    for (all.slice()) |effect| {
+        if (effect == .read_host and facts_due and !facts) facts = true else rest.add(effect);
+    }
+    try std.testing.expectEqual(facts_due, facts);
+    return rest;
 }
 
 fn expectEffects(expected: []const Effect, actual: Effects) !void {
@@ -4503,7 +4649,7 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
                 try std.testing.expectEqualStrings(&request.reference, &got.archive.reference);
                 try std.testing.expectEqual(request.archived, got.archive.archived);
             },
-            .list_models, .cancel_upgrade, .open_settings, .focus_chat, .new_session, .exit => {},
+            .list_models, .cancel_upgrade, .open_settings, .focus_chat, .new_session, .exit, .read_host, .link => {},
             .create => |binding| {
                 try std.testing.expectEqual(binding == null, got.create == null);
                 if (binding) |expected_binding| try std.testing.expect(expected_binding.eql(&got.create.?));
@@ -5231,7 +5377,7 @@ test "App header preserves provider recovery without a counts or Host-stopped ba
     defer arena.deinit();
     var state = try opened(&.{failedRow("aaaaaa", 60, "provider_http_401", null)});
     defer state.deinit();
-    try walkTo(&state, true);
+    try testWalkTo(&state, true);
     const segments = try headerSegments(arena.allocator(), &state, 100, .{});
     try std.testing.expectEqual(Background.band, (try styleOf(segments, "Sign-in expired. Run ")).background);
     const text = try segmentText(arena.allocator(), segments);
@@ -5296,7 +5442,7 @@ test "OVM-5 a working row spins while live, and every other active row holds its
     for (kind_cases) |case| for ([_]bool{ false, true }) |is_yours| for ([_]bool{ false, true }) |stale| for (caps_domain) |caps| {
         var state = try opened(&.{session("aaaaaa", case.state, .{ .label = "Write the notes", .yours = is_yours })});
         defer state.deinit();
-        try walkTo(&state, stale);
+        try testWalkTo(&state, stale);
         const kind = classOf(&state, &state.rows.items[0]).kind;
         const held_word: ?[]const u8 = switch (kind) {
             .working, .bash => "working",
@@ -5374,8 +5520,8 @@ test "OVM-4 stop gestures follow the work state" {
         try std.testing.expect(std.mem.indexOf(u8, text, "ctrl+x yes") == null);
         try expectEffects(&.{}, try press(&state, .stop));
         try expectNotice(&state, "k7m2qx: Stopping");
-        try expectEffects(&.{}, try step(&state, .{ .stop = .{ .reference = "k7m2qx".*, .outcome = .stopped } }));
-        try std.testing.expectEqual(@as(u64, 0), state.walk.next_ms);
+        // The stop's outcome lists the roster again at once.
+        try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .stop = .{ .reference = "k7m2qx".*, .outcome = .stopped } }));
     };
 }
 
@@ -5428,7 +5574,7 @@ fn stopCase1() !void {
     try expectNotice(&state, "k7m2qx: Stopping");
     try expectSaid("k7m2qx: Stopping", false, conversation(&state, ref, true));
     try expectEffects(&.{}, try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .other } }));
-    try expectEffects(&.{}, try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .failed = "session_not_found" } } }));
+    try expectOnlyListing(try step(&state, .{ .stop = .{ .reference = ref, .outcome = .{ .failed = "session_not_found" } } }));
     try expectNotice(&state, "! k7m2qx not stopped: session_not_found");
     try std.testing.expect(conversation(&state, ref, true).stoppable and !conversation(&state, ref, false).stoppable);
     try expectEffects(&.{}, try step(&state, .{ .conversed = .{ .reference = ref, .work = .finished, .input = .{ .stop = false } } }));
@@ -5657,10 +5803,11 @@ test "only a Host handshake rebases read revisions and rejects old traversals an
     const finished: session_work.Work = fixtureWork(.{ .state = .{ .finished = ago(0) } });
     _ = try step(&state, .{ .observed = .{ .read_version = next, .reference = ref, .work = finished, .opening = false } });
     _ = try step(&state, .{ .observed = .{ .read_version = testToken(200), .reference = ref, .work = stopped, .opening = false } });
+    _ = try testWalk(&state);
     _ = try respond(&state, .not_modified, testToken(200), &.{});
     try std.testing.expect(state.walk.token == null);
     try std.testing.expectEqualDeep(finished, state.workOf(state.find(ref).?));
-    _ = try step(&state, .{ .tick = state.walk.next_ms });
+    _ = try testWalk(&state);
     _ = try respond(&state, .full, next, &.{session(&ref, finished.state, .{})});
     try std.testing.expectEqualDeep(next, state.walk.token.?);
     try std.testing.expectEqualDeep(finished, state.workOf(state.find(ref).?));
@@ -5835,7 +5982,7 @@ fn stopCase2() !void {
         var notice: [128]u8 = undefined;
         const recover = try std.fmt.bufPrint(&notice, "! {s} stop unsure; details on exit", .{ref});
         try expectEffects(&.{.{ .stop = ref.* }}, try press(&state, .stop));
-        try expectEffects(&.{}, try step(&state, .{ .stop = .{ .reference = ref.*, .outcome = .{ .unconfirmed = handle } } }));
+        try expectOnlyListing(try step(&state, .{ .stop = .{ .reference = ref.*, .outcome = .{ .unconfirmed = handle } } }));
         try expectNotice(&state, recover);
         try std.testing.expectEqual(Kind.stopping, classOf(&state, state.find(ref.*).?).kind);
         state.notice = null;
@@ -5874,7 +6021,6 @@ test "session resume opens its Session through the overview, which then keeps it
     var state = try testState();
     defer state.deinit();
     try expectEffects(&.{ .{ .open = "c3d4e5".* }, .list_models }, try step(&state, .{ .open = "c3d4e5".* }));
-    try expectEffects(&.{.{ .list = .{ .since = null, .archive = .active } }}, try step(&state, .{ .tick = test_now_s * 1000 }));
     _ = try respond(&state, .full, testToken(1), &mixed);
     try expectSelected(&state, "c3d4e5");
 }
@@ -6252,107 +6398,81 @@ test "SUI-130 Active roster walks commit one complete listing at a time" {
 }
 
 test "the roster walk owner decides every phase and freshness against every event" {
-    const Phase = enum { idle, walking, discarded };
+    const Phase = enum { idle, walking, since_walking, discarding };
     const Freshness = enum { never, fresh, stale_never, stale_listed };
-    const Happening = enum { due_early, due, soon, rejected_page, rejected_answer, failed, answered_changed, answered_full, host_changed };
-    const other_host: [16]u8 = @splat(0xcd);
-    const foreign: Token = .{ .instance = @splat(0xee), .generation = 9 };
+    const Happening = enum { start, rejected_page, rejected_answer, failed, answered, restart, host_changed };
+    const ticket: host_link.Ticket = .{ .slot = .target0, .epoch = 7 };
+    const known: Token = testToken(3);
+    const good: Token = testToken(9);
     for (std.enums.values(Phase)) |phase| for (std.enums.values(Freshness)) |freshness| for (std.enums.values(Happening)) |happening| {
-        var state = try testState();
-        defer state.deinit();
-        if (freshness != .never) _ = try step(&state, .{ .tick = state.walk.next_ms });
-        switch (freshness) {
-            .never => {},
-            .fresh, .stale_listed => _ = try respond(&state, .full, testToken(1), &.{}),
-            .stale_never => _ = try step(&state, .{ .list = .failed }),
+        const listed_before = freshness == .fresh or freshness == .stale_listed;
+        const stale_before = freshness == .stale_never or freshness == .stale_listed;
+        var walk: Walk = .{ .listed = listed_before, .stale = stale_before, .token = if (phase == .since_walking) known else null };
+        switch (phase) {
+            .idle => {},
+            .walking, .since_walking => walk.phase = .{ .walking = .{ .since = phase == .since_walking, .wanted = true, .ticket = ticket } },
+            .discarding => walk.phase = .{ .walking = .{ .since = false, .wanted = false, .ticket = ticket } },
         }
-        if (freshness == .stale_listed) {
-            _ = try step(&state, .{ .tick = state.walk.next_ms });
-            _ = try step(&state, .{ .list = .failed });
-        }
-        if (phase != .idle) _ = try step(&state, .{ .tick = state.walk.next_ms });
-        if (phase == .discarded) _ = try step(&state, .{ .host = .{ .instance = other_host, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } });
         const idle = phase == .idle;
-        const lost = phase == .discarded;
-        const next_ms = state.walk.next_ms;
-        if (idle and (happening == .rejected_page or happening == .rejected_answer or happening == .failed or happening == .answered_changed or happening == .answered_full)) continue;
-        if (happening == .due_early and next_ms == 0) continue;
-        const was = state.walk;
-        const revision = state.presentation_revision;
-        const good: Token = .{ .instance = state.read_instance.?, .generation = 9 };
-        var rows: [1]Listed = .{session("zzzzzz", .{ .idle = ago(1) }, .{ .read_version = foreign })};
-        const effects = switch (happening) {
-            .due_early => try step(&state, .{ .tick = next_ms - 1 }),
-            .due => try step(&state, .{ .tick = next_ms }),
-            .soon => try step(&state, .{ .signed_in = .{ .at_s = test_now_s, .binding = null, .default_failed = false } }),
-            .rejected_page => try step(&state, .{ .list = .{ .page = .{ .rows = &rows, .answer = null } } }),
-            .rejected_answer => try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = foreign } } } }),
-            .failed => try step(&state, .{ .list = .failed }),
-            .answered_changed => try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .changed, .since = good } } } }),
-            .answered_full => try step(&state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .full, .since = good } } } }),
-            .host_changed => try step(&state, .{ .host = .{ .instance = other_host, .started_at = test_now_s, .slots = 2, .slots_in_use = 0 } }),
-        };
+        // host_link keeps one read in flight, and only a walk can answer, fail or restart.
+        if (happening != .host_changed and idle != (happening == .start)) continue;
+        if (happening == .restart and phase != .since_walking) continue;
+        errdefer std.debug.print("phase={s} freshness={s} happening={s}\n", .{ @tagName(phase), @tagName(freshness), @tagName(happening) });
 
-        const since_walk = !idle and was.token != null;
-        var walking = !idle;
-        var stale = was.stale;
-        var listed = was.listed;
-        var token = was.token;
+        const effect = walk.apply(switch (happening) {
+            .start => .{ .start = ticket },
+            .rejected_page => .{ .page_rejected = .{ .answered = false } },
+            .rejected_answer => .{ .page_rejected = .{ .answered = true } },
+            .failed => .failed,
+            .answered => .{ .answered = good },
+            .restart => .restart,
+            .host_changed => .host_changed,
+        });
+
+        const Ended = @FieldType(WalkEffect, "ended");
         var started: ?ListRequest = null;
-        var went_stale = false;
+        var ended: Ended = null;
+        var walking = !idle;
+        var wanted = phase != .discarding;
+        var stale = stale_before;
+        var listed = listed_before;
+        var token: ?Token = if (phase == .since_walking) known else null;
         switch (happening) {
-            .due_early, .soon => {},
-            .due => if (idle) {
-                walking = true;
-                started = .{ .since = was.token, .archive = .active };
-            },
-            .rejected_page, .rejected_answer => if (!lost) {
-                walking = happening == .rejected_page;
-                went_stale = !was.stale;
+            .start => started = .{ .since = token, .archive = .active },
+            .rejected_page => {
+                wanted = false;
                 stale = true;
                 token = null;
-            } else if (happening == .rejected_answer) {
-                walking = true;
-                started = .{ .since = null, .archive = .active };
             },
-            .failed => {
+            .rejected_answer, .failed => {
                 walking = false;
-                went_stale = !was.stale;
                 stale = true;
+                if (happening == .rejected_answer) token = null;
+                ended = .{ .ticket = ticket, .read = false };
             },
-            .answered_changed, .answered_full => if (lost) {
-                walking = true;
-                started = .{ .since = was.token, .archive = .active };
-            } else if (happening == .answered_full and since_walk) {
-                started = .{ .since = null, .archive = .active };
-            } else {
+            .answered => {
                 walking = false;
-                stale = false;
-                listed = true;
-                token = good;
+                ended = .{ .ticket = ticket, .read = phase != .discarding };
+                if (phase != .discarding) {
+                    stale = false;
+                    listed = true;
+                    token = good;
+                }
             },
-            .host_changed => token = null,
-        }
-
-        errdefer std.debug.print("phase={s} freshness={s} happening={s}\n", .{ @tagName(phase), @tagName(freshness), @tagName(happening) });
-        var asked: ?ListRequest = null;
-        for (effects.slice()) |effect| switch (effect) {
-            .list => |request| {
-                try std.testing.expect(asked == null);
-                asked = request;
+            .restart => started = .{ .since = null, .archive = .active },
+            .host_changed => {
+                token = null;
+                if (walking) wanted = false;
             },
-            else => {},
-        };
-        try std.testing.expectEqual(started, asked);
-        try std.testing.expectEqual(walking, state.wakeAt() == null);
-        try std.testing.expectEqual(stale, state.walk.stale);
-        try std.testing.expectEqual(listed, state.listedOnce());
-        try std.testing.expectEqualDeep(token, state.walk.token);
-        if (happening == .soon and idle) try std.testing.expectEqual(@as(?u64, 0), state.wakeAt());
-        switch (happening) {
-            .failed, .rejected_page, .rejected_answer => try std.testing.expectEqual(went_stale, state.presentation_revision != revision),
-            else => {},
         }
+        try std.testing.expectEqual(started, effect.start);
+        try std.testing.expectEqual(ended, effect.ended);
+        try std.testing.expectEqual(stale and !stale_before, effect.became_stale);
+        try std.testing.expectEqual(walking or happening == .start, walk.phase == .walking);
+        if (walk.phase == .walking) try std.testing.expectEqual(wanted, walk.phase.walking.wanted);
+        try std.testing.expectEqual(stale, walk.stale);
+        try std.testing.expectEqual(listed, walk.listed);
+        try std.testing.expectEqualDeep(token, walk.token);
     };
 }
 
@@ -6387,7 +6507,7 @@ fn activeRosterPaging() !void {
 
     var nine: [9]Listed = undefined;
     for (&nine, 0..) |*row, n| row.* = session(&[6]u8{ 'e', 'e', 'e', 'e', 'e', '0' + @as(u8, @intCast(n)) }, .{ .idle = ago(n) }, .{ .label = "E" });
-    var asked = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    var asked = try tickPast(&state, state.now_ms + list_interval_ms);
     try expectEffects(&.{.{ .list = .{ .since = testToken(2), .archive = .active } }}, asked);
     _ = try step(&state, .{ .list = .{ .page = .{ .rows = nine[0..8], .answer = null } } });
     try expectEachOnce(&state, &.{ "aaaaaa", "bbbbbb", "cccccc", "dddddd" });
@@ -6399,7 +6519,7 @@ fn activeRosterPaging() !void {
     try expectEachOnce(&state, &.{ "aaaaaa", "bbbbbb", "cccccc", "eeeee0", "eeeee8" });
     try std.testing.expectEqual(testToken(6), state.walk.token.?);
 
-    asked = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    asked = try tickPast(&state, state.now_ms + list_interval_ms);
     try expectEffects(&.{.{ .list = .{ .since = testToken(6), .archive = .active } }}, asked);
     _ = try respond(&state, .not_modified, testToken(6), &.{});
     try expectEachOnce(&state, &.{ "aaaaaa", "bbbbbb", "cccccc", "eeeee0", "eeeee8" });
@@ -6433,7 +6553,7 @@ fn activeRosterDuplicates() !void {
 
     var rows: [10]Listed = undefined;
     for (&rows, 0..) |*row, n| row.* = session(&[6]u8{ 'r', 'r', 'r', 'r', 'r', '0' + @as(u8, @intCast(n)) }, .{ .idle = ago(n) }, .{ .label = "R" });
-    try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .tick = state.now_ms + list_interval_ms }));
+    try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try tickPast(&state, state.now_ms + list_interval_ms));
     _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..8], .answer = null } } });
     _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[0..8], .answer = null } } });
     const restart = try step(&state, .{ .list = .{ .page = .{ .rows = rows[8..], .answer = .{ .delta = .full, .since = testToken(2) } } } });
@@ -6448,35 +6568,42 @@ test "the overview says when it next needs a tick" {
     var state = try testState();
     defer state.deinit();
     const start = test_now_s * 1000;
-    try std.testing.expectEqual(@as(?u64, 0), state.wakeAt());
-    _ = try step(&state, .{ .tick = start });
-    try std.testing.expectEqual(@as(?u64, null), state.wakeAt());
+    // The Host's facts are read every second, whatever else is due.
+    try std.testing.expectEqual(start + list_interval_ms, state.facts_due_ms);
+    // Without a line, host_link's next roster poll is the next wake, even while a walk is under way.
+    try std.testing.expectEqual(@as(?u64, start + list_interval_ms), state.wakeAt());
     const quota = failedRow("q1q1q1", 60, "provider_quota", test_now_s + 300);
     _ = try respond(&state, .full, testToken(1), &.{ retryRow("r1r1r1", "provider_temporary_http_429", 12), quota });
     try std.testing.expectEqual(@as(?u64, start + list_interval_ms), state.wakeAt());
-    _ = try step(&state, .{ .tick = start + list_interval_ms });
-    try std.testing.expectEqual(@as(?u64, start + 12_000), state.wakeAt());
+    const polled = try step(&state, .{ .tick = start + list_interval_ms });
+    try std.testing.expect(hasEffect(polled, .read_host) and hasEffect(polled, .list));
+    try std.testing.expectEqual(start + 2 * list_interval_ms, state.facts_due_ms);
+    // A failed walk sends host_link after the Host, which times nothing, so beside the facts read a row's retry is next.
     _ = try step(&state, .{ .list = .failed });
+    try std.testing.expectEqual(@as(?u64, start + 2 * list_interval_ms), state.wakeAt());
+    try std.testing.expectEqual(@as(?u64, start + 12_000), state.ownWakeAt());
     _ = try step(&state, .{ .tick = start + 12_000 });
     try std.testing.expect(state.find("r1r1r1".*).?.state == .pending);
-    try std.testing.expectEqual(@as(?u64, (test_now_s + 300) * 1000), state.wakeAt());
+    try std.testing.expectEqual(@as(?u64, (test_now_s + 300) * 1000), state.ownWakeAt());
+    _ = try testWalk(&state);
     _ = try respond(&state, .full, testToken(2), &.{failedRow("q1q1q1", 60, "provider_quota", std.math.maxInt(i64))});
-    _ = try step(&state, .{ .tick = start + 16_000 });
-    try std.testing.expectEqual(@as(?u64, std.math.maxInt(u64)), state.wakeAt());
+    try std.testing.expectEqual(@as(?u64, @min(testLinkDue(&state), state.facts_due_ms)), state.wakeAt());
 }
 
 fn activeRosterRetry() !void {
     var state = try testState();
     defer state.deinit();
     const start = test_now_s * 1000;
-    try expectEffects(&.{.{ .list = .{ .since = null, .archive = .active } }}, try step(&state, .{ .tick = start }));
-    try expectEffects(&.{}, try step(&state, .{ .tick = start + 2 * list_interval_ms }));
-    _ = try respond(&state, .full, testToken(1), &mixed);
-    try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .tick = start + 2 * list_interval_ms }));
-    try expectEffects(&.{}, try step(&state, .{ .tick = start + 2 * list_interval_ms + 500 }));
-    try expectEffects(&.{}, try step(&state, .{ .list = .failed }));
-    try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .tick = start + 3 * list_interval_ms }));
-    try expectEffects(&.{}, try step(&state, .{ .list = .failed }));
+    // A poll that falls due during a walk owes one more, which starts as soon as the walk answers.
+    try expectEffects(&.{}, try tickPast(&state, start + 2 * list_interval_ms));
+    try std.testing.expect(hasEffect(try respond(&state, .full, testToken(1), &mixed), .list));
+    try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
+    try expectEffects(&.{}, try tickPast(&state, start + 2 * list_interval_ms + 500));
+    // A failed walk sends host_link after the Host; once found, the next walk asks for changes again.
+    try expectEffects(&.{.read_host}, try step(&state, .{ .list = .failed }));
+    try std.testing.expect(hasEffect(try testWalk(&state), .list));
+    try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
+    try expectEffects(&.{.read_host}, try step(&state, .{ .list = .failed }));
     try expectScreenLine(&state, 0, " + New chat");
     var screen = try Frame.of(&state, 80, 24, .{}, 0);
     defer screen.deinit();
@@ -6529,14 +6656,14 @@ test "provider bands derive from the same conversation work as rows" {
             revision += 1;
             _ = try step(&state, .{ .observed = .{ .read_version = testToken(revision), .reference = ref, .work = fixtureWork(.{ .state = settled }), .opening = false } });
             try std.testing.expectEqual(@as(?Band, null), band(&state));
-            try std.testing.expectEqual(@as(?u64, null), state.wakeAt());
+            try std.testing.expectEqual(@as(?u64, null), state.ownWakeAt());
         }
         for ([_][]const u8{ "provider_quota", "provider_http_401" }) |code| {
             const failed = failedRow(&ref, 0, code, test_now_s + 120);
             revision += 1;
             _ = try step(&state, .{ .observed = .{ .read_version = testToken(revision), .reference = ref, .work = fixtureWork(.{ .state = failed.state }), .opening = false } });
             try std.testing.expect(band(&state) != null);
-            try std.testing.expectEqual(@as(?u64, (test_now_s + 120) * 1000), state.wakeAt());
+            try std.testing.expectEqual(@as(?u64, (test_now_s + 120) * 1000), state.ownWakeAt());
         }
         _ = try step(&state, .{ .conversation = null });
         try std.testing.expect(band(&state) != null);
@@ -7763,7 +7890,7 @@ fn activeRosterFullFallback() !void {
     const archived = session("bbbbbb", .{ .stopped = .{ .since = test_now_s - 9, .cause = .stop } }, .{ .label = "archived", .archive_state = .archived, .archive_seq = 9 });
     var state = try opened(&.{live});
     defer state.deinit();
-    const asked = try step(&state, .{ .tick = state.now_ms + list_interval_ms });
+    const asked = try tickPast(&state, state.now_ms + list_interval_ms);
     try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, asked);
 
     const walked = try answerWalk(&state, .full, testToken(2), &.{archived});
@@ -8201,10 +8328,10 @@ test "an Upgrade's end lists again at once, whatever it leaves Host intents" {
     try state.init(std.testing.allocator, .{ .cwd = "/w", .home = "/h" });
     defer state.deinit();
     for ([_]session_upgrade.Outcome{ .unchanged, .incompatible, .unchanged, .compatible }, [_]session_upgrade.After{ .reobserving, .blocked, .blocked, .reobserving }) |outcome, after| {
-        state.walk.next_ms = 10_000;
         _ = try step(&state, .start_upgrade);
+        try std.testing.expect(state.link.link == .held);
         _ = try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = outcome } } });
-        try std.testing.expect(state.upgrade.after == after and state.walk.next_ms == 0);
+        try std.testing.expect(state.upgrade.after == after and state.link.link != .held);
     }
 }
 
@@ -8389,7 +8516,7 @@ test "overview long name truncates while mark and state age remain visible" {
     defer arena.deinit();
     const first = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments;
     try std.testing.expectEqualStrings("   abcdefghijklmnopqrstuvwxyzABCDE… now ", try segmentText(arena.allocator(), first));
-    try walkTo(&state, true);
+    try testWalkTo(&state, true);
     const faded = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), 40, .{}, 0)).?.segments;
     try std.testing.expectEqual(Colour.strong, (try styleOf(faded, "abcdefghijklmnopqrstuvwxyzABCDE…")).colour);
 }
@@ -8454,7 +8581,7 @@ test "shared model reads are admitted by core openings and deduplicated across f
         try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .pending }}) } }));
-        try expectEffects(&.{ .{ .list = .{ .since = testToken(1), .archive = .active } }, .list_models }, try step(&state, .{ .tick = state.walk.next_ms }));
+        try expectEffects(&.{ .{ .list = .{ .since = testToken(1), .archive = .active } }, .list_models }, try tickPast(&state, testLinkDue(&state)));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } }));
         try std.testing.expect(models(&state).ready);
@@ -8481,13 +8608,19 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
         }
         if (hold != .active) {
             try expectEffects(&.{}, try step(&state, .start_upgrade));
-            if (hold != .checking) try expectEffects(&.{}, try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = if (hold == .blocked) .incompatible else .unchanged } } }));
+            if (hold != .checking) try std.testing.expect(!hasEffect(try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = if (hold == .blocked) .incompatible else .unchanged } } }), .list_models));
         }
         const wanted = hold == .active and answer != .complete;
         try expectEffects(if (wanted) &.{ .open_settings, .list_models } else &.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
         try expectEffects(&.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
-        const ticked = try step(&state, .{ .tick = state.walk.next_ms });
-        try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, ticked);
+        // A running Upgrade holds the Host, so the roster waits for its end.
+        if (hold == .checking) {
+            try std.testing.expect(state.link.link == .held);
+            continue;
+        }
+        const ticked = try testWalk(&state);
+        try std.testing.expect(hasEffect(ticked, .list));
+        try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
         if (hold == .reobserving) {
             _ = try respond(&state, .full, testToken(2), &.{});
             try std.testing.expect(!state.holdsHost());
@@ -8511,6 +8644,11 @@ test "list input has no text domain and ignored printable or slash input preserv
     try std.testing.expect(state.notice != null);
     try say_text.expect("retained notice", state.notice.?.said());
     try std.testing.expectEqual(@as(usize, 0), state.request_count);
+}
+
+/// A write's outcome asks only for the roster again: at once, or after a walk under way.
+fn expectOnlyListing(effects: Effects) !void {
+    for (effects.slice()) |effect| try std.testing.expect(effect == .list);
 }
 
 fn hasEffect(effects: Effects, tag: std.meta.Tag(Effect)) bool {
@@ -8548,7 +8686,7 @@ test "creation accepted opens its known reference and rejected creation permits 
     try std.testing.expect(!state.creating());
     try say_text.expect("! Not created: rejected", state.notice.?.said());
     try expectEffects(&.{.{ .create = null }}, try submit(&state));
-    try expectEffects(&.{ .{ .open = "n3w5es".* }, .list_models }, try step(&state, .{ .created = .{ .created = .{ .reference = "n3w5es".*, .handle = "capture" } } }));
+    try expectEffects(&.{ .{ .open = "n3w5es".* }, .{ .list = .{ .since = testToken(1), .archive = .active } }, .list_models }, try step(&state, .{ .created = .{ .created = .{ .reference = "n3w5es".*, .handle = "capture" } } }));
     try std.testing.expectEqualStrings("n3w5es", &state.cursor.selected.session);
     try std.testing.expect(!state.creating());
 }
@@ -9866,7 +10004,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         defer std.testing.allocator.free(asked);
         try std.testing.expectEqualStrings(spinner[1], markOf(asked, "Mine, thinking"));
         for ([_]Caps{ .{ .unicode = false }, .{ .depth = .none }, .{ .unicode = false, .depth = .none }, .{} }, 0..) |caps, at| {
-            if (at == 3) try walkTo(&state, true);
+            if (at == 3) try testWalkTo(&state, true);
             const first = try screenText(&state, 80, 24, caps);
             defer std.testing.allocator.free(first);
             for (1..spinner.len + 1) |frame| {
@@ -9980,7 +10118,7 @@ test "OVM-2 overview redraw deadlines follow visible changing content" {
         });
         defer state.deinit();
         state.now_ms += 250;
-        try walkTo(&state, screen == .stale);
+        try testWalkTo(&state, screen == .stale);
         const caps: Caps = .{ .unicode = screen != .ascii, .depth = if (screen == .colourless) .none else if (screen == .indexed) .indexed else .direct };
         const row_age = position(&state, "age000".*).?;
         const row_work = position(&state, "work00".*).?;
@@ -10176,7 +10314,13 @@ test "launch core creation outcomes reveal or open exactly once" {
             .refused => .{ .failed = "model_required" },
             .unconfirmed => .{ .unconfirmed = "unknown-create" },
         } });
-        try expectEffects(if (outcome == .accepted) &.{ .{ .open = "abcdef".* }, .list_models } else &.{}, answered);
+        // A created or unsure Session lists the roster again at once.
+        const listed: Effect = .{ .list = .{ .since = testToken(1), .archive = .active } };
+        try expectEffects(switch (outcome) {
+            .accepted => &.{ .{ .open = "abcdef".* }, listed, .list_models },
+            .refused => &.{},
+            .unconfirmed => &.{listed},
+        }, answered);
         try std.testing.expect(!state.hidesOverview());
         try std.testing.expectEqual(.done, state.launchPhase());
         switch (outcome) {
@@ -10454,8 +10598,7 @@ fn startupObserved(state: *const State, start: StartupStart) !void {
 /// Pages only arrive for a walk the Overview asked for, so a state whose walk was answered asks again first.
 fn startupAsksAgain(state: *State, start: StartupStart) !void {
     if (start.launch != .creating and !(start.held == .released and !start.fell_back)) return;
-    const effects = try step(state, .{ .tick = test_now_s * 1000 + 3_600_000 });
-    try std.testing.expect(effects.len > 0 and effects.slice()[0] == .list);
+    try std.testing.expect(hasEffect(try step(state, .{ .tick = test_now_s * 1000 + 3_600_000 }), .list));
 }
 
 fn startupDrive(state: *State, spec: *StartupSpec, start: StartupStart, stimulus: StartupStimulus) !void {
@@ -10991,7 +11134,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
             const same_ref = selected_ref orelse fixture[0].listed.reference;
             const other_ref = if (D.same(same_ref, fixture[0].listed.reference)) fixture[1].listed.reference else fixture[0].listed.reference;
             for ([_]?Reference{ null, same_ref, other_ref, D.absent }) |conversing| for ([_]bool{ false, true }) |focused| for (caps_domain) |caps| for ([_]bool{ false, true }) |stale| {
-                try walkTo(&state, stale);
+                try testWalkTo(&state, stale);
                 state.cursor.selected = selected;
                 state.conversing = conversing;
                 const bold_ref = conversing orelse selected_ref;
@@ -11382,22 +11525,21 @@ test "signing in records the login, schedules a walk and says only a failed defa
         if (had_notice) _ = try step(&state, .{ .conversed = .{ .reference = "k7m2qx".*, .work = .finished, .input = .{ .stop = false } } });
         const before = state.default;
         const revision = state.presentation_revision;
-        _ = try step(&state, .{ .signed_in = .{ .at_s = test_now_s + 5, .binding = case.binding, .default_failed = case.failed } });
+        const signed = try step(&state, .{ .signed_in = .{ .at_s = test_now_s + 5, .binding = case.binding, .default_failed = case.failed } });
         try std.testing.expect(state.presentation_revision != revision);
         try std.testing.expectEqual(@as(?u64, test_now_s + 5), state.login_at);
         try std.testing.expect(std.meta.eql(if (case.binding) |binding| binding else before, state.default));
         try expectNotice(&state, case.said orelse if (had_notice) "k7m2qx is already finished." else null);
         if (case.said != null) try std.testing.expectEqual(Colour.failure, state.notice.?.colour);
-        try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .tick = test_now_s * 1000 }));
+        try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, signed);
     };
 }
 
-test "an unscheduled walk waits until a sign-in makes it due" {
+test "a walk not yet due starts at once on a sign-in" {
     var state = try opened(&.{});
     defer state.deinit();
     try expectEffects(&.{}, try step(&state, .{ .tick = test_now_s * 1000 + 1 }));
-    _ = try step(&state, .{ .signed_in = .{ .at_s = test_now_s, .binding = null, .default_failed = false } });
-    try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .tick = test_now_s * 1000 + 1 }));
+    try expectEffects(&.{.{ .list = .{ .since = testToken(1), .archive = .active } }}, try step(&state, .{ .signed_in = .{ .at_s = test_now_s, .binding = null, .default_failed = false } }));
 }
 
 test "the model query shows the menu once read, and is ready only when nothing is asked or loading" {
@@ -11454,7 +11596,7 @@ test "the model menu owner asks once per unanswered need and counts a revision o
         const list: Effect = .{ .list = .{ .since = testToken(1), .archive = .active } };
         switch (next) {
             .open => try expectEffects(if (asks) &.{ .{ .open = "models".* }, .list_models } else &.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* })),
-            .tick => try expectEffects(if (prior == .loading) &.{ list, .list_models } else &.{list}, try step(&state, .{ .tick = test_now_s * 1000 + list_interval_ms })),
+            .tick => try expectEffects(if (prior == .loading) &.{ list, .list_models } else &.{list}, try tickPast(&state, test_now_s * 1000 + list_interval_ms)),
             .loading_menu, .complete_menu => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = if (next == .loading_menu) .pending else .{ .live = .{ .bytes = "model-a\n" } } }}) } }),
             .invalid => _ = try step(&state, .{ .models = .invalid }),
             .unanswered => _ = try step(&state, .{ .models = .unanswered }),

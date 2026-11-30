@@ -16,6 +16,8 @@ const Hover = @import("widgets/Hover.zig");
 const host_identity = @import("host_identity.zig");
 const platform = @import("platform.zig");
 const host_restart = @import("host_restart.zig");
+const host_link = @import("host_link.zig");
+const line_client = @import("line_client.zig");
 const OverviewLines = @import("OverviewLines.zig");
 const client = @import("client.zig");
 const configure_input = @import("configure_input.zig");
@@ -155,9 +157,13 @@ pub const Operations = struct {
     models: *const fn (*Self, client.Requests, std.mem.Allocator, ModelWork) anyerror!ModelBody,
     confirm: *const fn (*Self) anyerror!void,
     open: *const fn (*Self, *vxfw.EventContext) anyerror!void,
+    /// Opens the live line. Test doubles keep the default, which polls as an older Host would make it.
+    dial: *const fn (*Self, client.Requests, ?*const [16]u8) anyerror!Dialed = refuseLine,
 };
 
-pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .create = createSession, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession };
+pub const Dialed = union(enum) { line: line_client.Line, refused: host_link.Refusal };
+
+pub const client_operations: Operations = .{ .host = hostFacts, .start_host = startHost, .list = listPage, .window = windowPage, .first_line = firstLine, .create = createSession, .stop = stopSession, .archive = archiveSession, .pin = pinSession, .models = listModels, .confirm = confirmSession, .open = openSession, .dial = dialLine };
 
 pub const Left = struct {
     session: view.Reference,
@@ -302,6 +308,7 @@ const CreationSnapshot = struct {
 const Job = union(enum) {
     host,
     start_host,
+    dial: struct { ticket: host_link.Ticket, instance: ?[16]u8 },
     list,
     archived: view.ArchivedRead,
     lines: view.Reads,
@@ -316,7 +323,7 @@ const Job = union(enum) {
 
     fn quiescence(self: Job) Quiescence {
         return switch (self) {
-            .host, .list, .archived, .lines, .models => .cancel_read,
+            .host, .dial, .list, .archived, .lines, .models => .cancel_read,
             .start_host, .create, .stop, .archive, .pin, .defaults => .settle_effect,
         };
     }
@@ -333,6 +340,7 @@ const Answer = union(enum) {
     none,
     host: HostRead,
     start_host: struct { read: HostRead, launch: HostLaunch },
+    dialed: Dialed,
     page: protocol_reply.SessionListPage,
     archived: protocol_reply.ArchivedWindowPage,
     lines: [view.max_first_line_reads]Line,
@@ -394,7 +402,11 @@ memory_override: ?view.Memory,
 host_observation: HostObservation = .unread,
 connections_seen: ?AppSettings.ConnectionsSnapshot = null,
 host_launch: ?HostLaunch = null,
-restart_allowance: host_restart.Allowance = .unspent,
+/// The live line host_link holds, and the ticket of the dial that opened it.
+line: ?line_client.Line = null,
+line_ticket: ?host_link.Ticket = null,
+/// The line broke while the shell wrote to it; the next tick tells host_link.
+line_lost: ?host_link.Ticket = null,
 upgrade_report: ?std.Io.Writer.Allocating = null,
 relaunch_build: ?[]const u8 = null,
 upgrade_guidance: bool = false,
@@ -545,6 +557,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
             try app.vx.queryColor(app.tty.writer(), .bg);
         },
         .tick => {
+            try self.pumpLine(ctx);
             if (self.state.pointer_over and (!self.root.listVisible() or self.root.input.layer != .main)) {
                 self.app_sessions.forgetPosition();
                 try self.appNext(ctx, try self.event(.{ .list_presence = .{ .at_ms = self.realMs(), .pointer_over = false } }));
@@ -1369,6 +1382,7 @@ fn destroy(self: *Self) void {
     if (self.upgrade_report) |*report| report.deinit();
     self.job.deinit(self.init.gpa);
     for (self.jobs[0..self.job_count]) |job| job.deinit(self.init.gpa);
+    self.closeLine();
     if (self.scratch) |file| file.close(self.init.io);
     self.state.deinit();
     self.answer.deinit(self.init.gpa);
@@ -1392,6 +1406,11 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
         self.host_observation = .unavailable;
         self.queueHost();
     }
+    return self.runEffects(effects);
+}
+
+/// Runs what the view asked for: queues the reads and writes, and runs host_link's line effects.
+fn runEffects(self: *Self, effects: view.Effects) !EventResult {
     var next: ?Next = null;
     for (effects.slice()) |effect| switch (effect) {
         .open_settings => next = .open_settings,
@@ -1401,10 +1420,10 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
             self.traversal = .init(request.since);
             self.traversal.archive = request.archive;
             self.walk_since = request.since != null;
-            if (self.state.listedOnce()) self.queueHost();
             self.queue(.list);
-            if (!self.state.listedOnce()) self.queueHost();
         },
+        .read_host => self.queueHost(),
+        .link => |link| self.runLink(link),
         .read_first_lines => |reads| self.queue(.{ .lines = reads }),
         .read_archived => |read| self.queue(.{ .archived = read }),
         .create => |binding| self.queue(.{ .create = self.creationSnapshot(binding) }),
@@ -1482,6 +1501,10 @@ fn runJob(self: *Self, context: client.ReadContext) !void {
     std.debug.assert(self.answer == .none);
     switch (self.job) {
         .host => self.answer = .{ .host = self.ops.host(self) },
+        .dial => |dial| {
+            self.answer = .{ .dialed = .{ .refused = .other } };
+            self.answer.dialed = try self.ops.dial(self, requests, if (dial.instance) |*id| id else null);
+        },
         .start_host => {
             const launch = self.ops.start_host(self);
             self.answer = .{ .start_host = .{ .launch = launch, .read = self.ops.host(self) } };
@@ -1583,6 +1606,18 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
             return next;
         },
         .host => return self.takeHostRead(answer.host),
+        .dial => |dial| {
+            const dialed: host_link.DialOutcome = if (outcome) |_| switch (answer.dialed) {
+                .line => |line| blk: {
+                    self.closeLine();
+                    self.line = line;
+                    self.line_ticket = dial.ticket;
+                    break :blk .open;
+                },
+                .refused => |why| .{ .refused = why },
+            } else |_| .unreachable_host;
+            return self.event(.{ .link = .{ .dialed = .{ .ticket = dial.ticket, .outcome = dialed } } });
+        },
         .list => {
             outcome catch return self.event(.{ .list = .failed });
             var rows: [view.max_page_rows]view.Listed = undefined;
@@ -1838,21 +1873,83 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure) !
 }
 
 fn takeHostRead(self: *Self, read: HostRead) !?Next {
-    const previous = self.host_observation;
     self.host_observation = read.observation;
     self.connections_seen = read.connections;
     if (read.observation == .ready) self.host_launch = null;
-    const restart = host_restart.decide(.{
-        .previous = previous.restartSeen(),
-        .next = read.observation.restartSeen(),
-        .allowance = self.restart_allowance,
-        .upgrade_holds = self.state.holdsHost(),
-        .start_available = !self.hostStarting() and self.launchNext() != null,
-    });
-    self.restart_allowance = restart.allowance;
-    if (restart.start) self.queueHostStart();
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
-    return self.event(.{ .host = read.observation.facts() });
+    if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
+    // host_link decides whether to start the Host, from what this read says.
+    return self.event(.{ .host_seen = .{
+        .seen = read.observation.restartSeen(),
+        .instance = if (read.observation.facts()) |host| host.instance else null,
+        .start_available = !self.hostStarting() and self.launchNext() != null,
+    } });
+}
+
+/// Runs a line effect of host_link. A write that fails closes the line; the next tick says so.
+fn runLink(self: *Self, effect: host_link.Effect) void {
+    switch (effect) {
+        .dial => |dial| {
+            self.closeLine();
+            self.queue(.{ .dial = .{ .ticket = dial.ticket, .instance = dial.instance } });
+        },
+        .send_watch => |watch| {
+            const line = &(self.line orelse return);
+            const sent = switch (watch) {
+                .all => line.watch(.all, &.{}),
+                .sessions => |ids| line.watch(.{ .sessions = ids.slice().len }, ids.slice()),
+            };
+            sent catch {
+                self.line_lost = self.line_ticket;
+                self.closeLine();
+            };
+        },
+        .close_line => self.closeLine(),
+        .start_host => self.queueHostStart(),
+        .reread, .read_host => unreachable,
+    }
+}
+
+fn closeLine(self: *Self) void {
+    if (self.line) |*line| line.close();
+    self.line = null;
+}
+
+/// Reads what the line holds without waiting, once a frame, and hands each frame to the view.
+fn pumpLine(self: *Self, ctx: *vxfw.EventContext) !void {
+    if (self.line_lost) |ticket| {
+        self.line_lost = null;
+        try self.appNext(ctx, try self.event(.{ .link = .{ .closed = ticket } }));
+    }
+    const line = &(self.line orelse return);
+    var fds: [1]std.c.pollfd = .{.{ .fd = line.fd(), .events = std.c.POLL.IN, .revents = 0 }};
+    if (std.c.poll(&fds, 1, 0) <= 0) return;
+    const ticket = self.line_ticket.?;
+    const count = line.read() catch 0;
+    if (count == 0) {
+        self.closeLine();
+        return self.appNext(ctx, try self.event(.{ .link = .{ .closed = ticket } }));
+    }
+    while (self.line) |*open| {
+        const frame = (open.next() catch {
+            self.closeLine();
+            return self.appNext(ctx, try self.event(.{ .link = .{ .closed = ticket } }));
+        }) orelse return;
+        try self.appNext(ctx, try self.event(.{ .link = .{ .frame = .{ .ticket = ticket, .frame = frame } } }));
+    }
+}
+
+fn dialLine(self: *Self, requests: client.Requests, instance: ?*const [16]u8) !Dialed {
+    const paths = try client.resolveClientPaths(self.init.io, self.options.store);
+    const until = std.Io.Clock.Timestamp.now(self.init.io, .awake).raw.nanoseconds + 2 * std.time.ns_per_s;
+    return switch (try line_client.open(requests, until, paths.socket.slice(), instance, .interactive)) {
+        .line => |line| .{ .line = line },
+        .refused => |failure| .{ .refused = line_client.refusal(failure) },
+    };
+}
+
+fn refuseLine(_: *Self, _: client.Requests, _: ?*const [16]u8) !Dialed {
+    return .{ .refused = .no_line_route };
 }
 
 fn hostStarting(self: *const Self) bool {
@@ -2353,6 +2450,13 @@ const Shown = struct {
     }
 };
 
+/// Test support: the roster changed, so the view asks for it again now.
+fn walkSoon(overview: *Self) !void {
+    var effects: view.Effects = .{};
+    overview.state.listSoon(&effects);
+    _ = try overview.runEffects(effects);
+}
+
 const Rig = struct {
     environ: std.process.Environ.Map,
     init: std.process.Init = undefined,
@@ -2474,6 +2578,20 @@ const Rig = struct {
         }
     }
 
+    /// Runs the startup reads until the roster's is queued next: the dial, which test doubles
+    /// refuse as a Host without a line would, then the Host read that tells host_link the Host.
+    fn untilListQueued(rig: *Rig) !void {
+        const overview = rig.overview;
+        for (0..8) |_| {
+            if (overview.job_count != 0 and overview.jobs[0] == .list) return;
+            try overview.dispatch(.all);
+            if (overview.worker.thread == null) return error.TestUnexpectedResult;
+            try rig.answered();
+            _ = try overview.complete();
+        }
+        return error.TestUnexpectedResult;
+    }
+
     fn answered(rig: *Rig) !void {
         const Worker = struct {
             fn completed(overview: *Self) !bool {
@@ -2497,13 +2615,18 @@ const Rig = struct {
     }
 };
 
-test "initial list is queued before Host observation" {
+test "the first tick dials the live line, and without one the roster is read once a Host read names the Host" {
     var cancellation: client.Cancellation = .{};
     const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, fake_operations, &cancellation);
     defer rig.close();
     _ = try rig.overview.event(.{ .tick = test_now_s * 1000 });
-    try std.testing.expectEqual(Job.list, std.meta.activeTag(rig.overview.jobs[0]));
+    // The dial goes first; the Host facts read follows and also answers host_link once the line is refused.
+    try std.testing.expectEqual(Job.dial, std.meta.activeTag(rig.overview.jobs[0]));
     try std.testing.expectEqual(Job.host, std.meta.activeTag(rig.overview.jobs[1]));
+    try std.testing.expectEqual(@as(usize, 2), rig.overview.job_count);
+    try rig.untilListQueued();
+    try std.testing.expectEqual(@as(usize, 1), Seen.now.hosts);
+    try std.testing.expectEqual(@as(usize, 0), Seen.now.lists);
 }
 
 test "initial presentation release restores focus only to the active Session" {
@@ -2890,7 +3013,7 @@ test "idle overview polls real Host reads without requesting unchanged frames" {
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for (0..3) |_| {
-        overview.state.walk.next_ms = overview.realMs();
+        try walkSoon(overview);
         while (true) {
             if (overview.worker.thread != null) try rig.answered();
             ctx.redraw = false;
@@ -2910,7 +3033,7 @@ test "idle overview polls real Host reads without requesting unchanged frames" {
     _ = try overview.event(.{ .memory = .{ .rui = 38 * view.mib, .tools = null } });
     try std.testing.expectEqual(memory_revision, overview.state.presentation_revision);
     Seen.now.working = 1;
-    overview.state.walk.next_ms = overview.realMs();
+    try walkSoon(overview);
     var changed = false;
     while (true) {
         if (overview.worker.thread != null) try rig.answered();
@@ -3187,6 +3310,7 @@ test "while a conversation holds the terminal its stop goes first, the listing g
     defer rig.close();
     const overview = rig.overview;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
+    try rig.untilListQueued();
     overview.opened = "k7m2qx".*;
     try overview.dispatch(.lent);
     try std.testing.expectEqual(Job.list, std.meta.activeTag(overview.job));
@@ -3195,7 +3319,7 @@ test "while a conversation holds the terminal its stop goes first, the listing g
     try std.testing.expectEqual(Job.stop, std.meta.activeTag(overview.job));
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(2)), overview, Lent.answered);
     try std.testing.expectEqual(@as(usize, 1), Seen.now.stops);
-    try std.testing.expectEqual(Job.host, std.meta.activeTag(overview.job));
+    try std.testing.expect(overview.job != .stop);
     try rig.lend();
     try std.testing.expect(Seen.now.hosts >= 1 and Seen.now.lists >= 1);
     try std.testing.expectEqual(@as(usize, 0), overview.job_count);
@@ -3209,6 +3333,7 @@ test "while a conversation holds the terminal its stop goes first, the listing g
     const failing = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
     defer failing.close();
     try std.testing.expect(try failing.overview.event(.{ .tick = test_now_s * 1000 }) == null);
+    try failing.untilListQueued();
     try failing.overview.dispatch(.all);
     try std.testing.expectEqual(Job.list, std.meta.activeTag(failing.overview.job));
     failing.overview.opened = "k7m2qx".*;
@@ -3510,7 +3635,8 @@ test "a stop answered under a conversation says so there, and goes before a list
     try std.testing.expect(try finished.overview.event(.{ .tick = test_now_s * 1000 + view.list_interval_ms }) == null);
     finished.overview.opened = "k7m2qx".*;
     try finished.lend();
-    try std.testing.expectEqual(@as(usize, 2), Seen.now.lists);
+    // The first listing, the poll that fell due, and the one the stop's answer asks for.
+    try std.testing.expectEqual(@as(usize, 3), Seen.now.lists);
     try say_text.expect(unsure, conversationLine(finished.overview, true).notice.?);
 
     const queued = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
@@ -3524,7 +3650,7 @@ test "a stop answered under a conversation says so there, and goes before a list
     try std.testing.expectEqual(Job.stop, std.meta.activeTag(queued.overview.job));
     try queued.lend();
     try std.testing.expectEqual(@as(usize, 1), Seen.now.stops);
-    try std.testing.expectEqual(@as(usize, 2), Seen.now.lists);
+    try std.testing.expectEqual(@as(usize, 3), Seen.now.lists);
     try say_text.expect(unsure, conversationLine(queued.overview, true).notice.?);
 }
 
@@ -3569,7 +3695,15 @@ const HostRecovery = struct {
         ops.host = host;
         ops.start_host = start;
         ops.open = openSession;
+        ops.list = list;
         return ops;
+    }
+    /// The roster reads as the fake does while the Host is up, and fails while it is not.
+    fn list(overview: *Self, requests: client.Requests, cursor: protocol_reply.SessionListCursor, archive: protocol.SessionArchiveFilter, page: *protocol_reply.SessionListPage) !?protocol_reply.ReadFailure {
+        return switch (availability) {
+            .ready, .paused => fake_operations.list(overview, requests, cursor, archive, page),
+            else => readFailure("host_not_serving"),
+        };
     }
     fn host(_: *Self) HostRead {
         return .{ .observation = switch (availability) {
@@ -3626,8 +3760,7 @@ test "Host line appears once in overview and chat at wide and narrow widths, nev
         if (open) try std.testing.expect(try rig.next(.{ .open = .{ .reference = "k7m2qx".* } }) == null);
         overview.ops.list = UnavailableList.read;
         HostRecovery.availability = availability;
-        overview.state.walk.next_ms = 0;
-        try std.testing.expect(try overview.event(.{ .tick = (test_now_s + 1) * 1000 }) == null);
+        try walkSoon(overview);
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expect(overview.state.walk.stale);
         try std.testing.expectEqual(@as(usize, 0), HostRecovery.starts);
@@ -4003,7 +4136,7 @@ test "Host recovery waits across upgrade swap and reobservation before offering 
     overview.state.upgrade.after = .reobserving;
     try std.testing.expectEqual(HostState.stopped, overview.hostState());
     try std.testing.expect(!try requestHostStart(overview, &ctx));
-    _ = try view.step(&overview.state, .{ .tick = @max(overview.state.now_ms, overview.state.walk.next_ms) });
+    _ = try view.testWalk(&overview.state);
     try std.testing.expect(try overview.event(.{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .full, .since = .{ .instance = @splat(1), .generation = 1 } } } } }) == null);
     try std.testing.expect(!overview.state.holdsHost());
     try std.testing.expectEqual(HostState.paused, overview.hostState());
@@ -4154,6 +4287,9 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
     };
 }
 
+/// Reads the Host once for the Overview's facts. A Host that is not up fails the roster's
+/// next read too, which sends host_link after the Host; its read decides a restart, which is
+/// queued but not run.
 fn readHostOnce(rig: *Rig) !void {
     const overview = rig.overview;
     std.debug.assert(overview.job_count == 0 and overview.worker.thread == null);
@@ -4161,6 +4297,14 @@ fn readHostOnce(rig: *Rig) !void {
     try overview.dispatch(.all);
     try rig.answered();
     try std.testing.expect(try rig.next(try overview.complete()) == null);
+    if (overview.host_observation == .ready) return;
+    try walkSoon(overview);
+    for (0..6) |_| {
+        if (overview.job_count == 0 or overview.jobs[0] == .start_host) return;
+        try overview.dispatch(.all);
+        try rig.answered();
+        try std.testing.expect(try rig.next(try overview.complete()) == null);
+    }
 }
 
 test "a Host that stopped unasked starts again once by itself; any other stop waits for a click" {
@@ -4366,6 +4510,7 @@ test "a listing failure under a conversation ends the overview once the terminal
     rig.overview.hooks.scratch = Scratch.scratch;
     const overview = rig.overview;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
+    try rig.untilListQueued();
     try overview.dispatch(.all);
     try std.testing.expectEqual(Job.list, std.meta.activeTag(overview.job));
     try rig.answered();
@@ -4763,13 +4908,14 @@ test "overview archive effects preserve server filter, pending visibility, and r
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(protocol.SessionArchiveFilter.active, Seen.now.archive_filter);
     try std.testing.expectEqual(@as(usize, 1), overview.state.rows.items.len);
+    // The Host lists the session as active once it answers the restore, and the answer asks for the roster at once.
+    Listing.archive_state = .active;
     _ = try overview.event(.{ .conversed = .{ .reference = "k7m2qx".*, .work = .stopped, .input = .unarchive } });
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 2), Seen.now.archives);
     try std.testing.expect(!Seen.now.archive_requested);
     try std.testing.expectEqual(@as(usize, 0), Seen.now.creates);
     try std.testing.expectEqual(@as(usize, 1), overview.state.rows.items.len);
-    Listing.archive_state = .active;
     try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + 3 * view.list_interval_ms }) == null);
     try std.testing.expect(try rig.settle() == null);
     try std.testing.expectEqual(@as(usize, 1), overview.state.rows.items.len);
@@ -5324,18 +5470,6 @@ test "a Session link that fails to open for another reason still ends the app, n
     overview.app_session = null;
 }
 
-/// Leaves the roster stale or trusted through a walk that fails or answers unchanged. A sign-in schedules the walk at once.
-fn walkStale(state: *view.State, stale: bool) !void {
-    if (state.walk.stale == stale) return;
-    _ = try view.step(state, .{ .signed_in = .{ .at_s = state.now_ms / 1000, .binding = null, .default_failed = false } });
-    _ = try view.step(state, .{ .tick = state.now_ms });
-    if (stale) {
-        _ = try view.step(state, .{ .list = .failed });
-    } else {
-        _ = try view.step(state, .{ .list = .{ .page = .{ .rows = &.{}, .answer = .{ .delta = .not_modified, .since = state.walk.token.? } } } });
-    }
-}
-
 test "App overview schedules spinning rows only while Root shows the list" {
     const session: vxfw.Text = .{ .text = "Session" };
     for ([_]bool{ false, true }) |spinning| {
@@ -5347,7 +5481,6 @@ test "App overview schedules spinning rows only while Root shows the list" {
         Seen.now.working = @intFromBool(spinning);
         try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 }) == null);
         try std.testing.expect(try rig.settle() == null);
-        overview.state.walk.next_ms = std.math.maxInt(u64);
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
@@ -5377,12 +5510,10 @@ test "App overview schedules spinning rows only while Root shows the list" {
             const quiet = view.nextRedrawAt(&overview.state, drawn, overview.caps, awake_ms);
             try std.testing.expect(if (quiet) |at| at > awake_ms + view.spin_interval_ms else true);
             overview.caps = caps;
-            try walkStale(&overview.state, true);
-            overview.state.walk.next_ms = std.math.maxInt(u64);
+            try view.testWalkTo(&overview.state, true);
             const stale = view.nextRedrawAt(&overview.state, drawn, overview.caps, awake_ms);
             try std.testing.expect(if (stale) |at| at > awake_ms + view.spin_interval_ms else true);
-            try walkStale(&overview.state, false);
-            overview.state.walk.next_ms = std.math.maxInt(u64);
+            try view.testWalkTo(&overview.state, false);
             const row_state = overview.state.rows.items[0].state;
             overview.state.rows.items[0].state = .{ .idle = .{ .since = test_now_s } };
             const idle = view.nextRedrawAt(&overview.state, drawn, overview.caps, awake_ms);
@@ -5529,7 +5660,7 @@ test "SUI-41 sidebar stays live and wheels route to their pane" {
     try std.testing.expectEqualDeep(scrolled, overview.app_sessions.list.scroll);
     Seen.now.listed = 2;
     Seen.now.full_answers = true;
-    overview.state.walk.next_ms = 0;
+    try walkSoon(overview);
     const revision = overview.state.presentation_revision;
     _ = try service(overview);
     try rig.answered();
@@ -5829,8 +5960,7 @@ test "App list clicks validate present and removed targets with open and closed 
             } else unreachable;
             if (!present) {
                 Seen.now.listed = 1;
-                overview.state.walk.next_ms = 0;
-                try std.testing.expect(try overview.event(.{ .tick = (test_now_s + 1) * 1000 }) == null);
+                try walkSoon(overview);
                 try std.testing.expect(try rig.settle() == null);
                 try std.testing.expect(overview.state.find("b4n8wd".*) == null);
             }
@@ -7814,8 +7944,10 @@ const EmptySessionOwner = struct {
     }
 
     fn refresh(self: *EmptySessionOwner) !void {
-        const state = &self.rig.overview.state;
-        _ = try self.rig.overview.event(.{ .tick = @max(state.now_ms + 1, state.walk.next_ms) });
+        // A freshly mounted Overview wants the roster from its first frame.
+        const overview = self.rig.overview;
+        if (overview.state.link.link == .idle) _ = try overview.event(.{ .tick = overview.state.now_ms });
+        try walkSoon(overview);
         try std.testing.expect(try self.rig.settle() == null);
     }
 
@@ -7824,9 +7956,7 @@ const EmptySessionOwner = struct {
         try std.testing.expect(try self.rig.settle() == null);
         const reference = self.rig.overview.app_session.?.session;
         try std.testing.expect(canonical(&reference).first_message == null);
-        try self.expectVisible(&.{});
         try self.readCurrent();
-        try self.expectVisible(&.{});
         try self.refresh();
         try std.testing.expect(self.rig.overview.root.session.?.eql(self.frontend().widget()));
         try std.testing.expectEqualStrings("", self.frontend().input.composition().bytes);
@@ -8246,7 +8376,8 @@ test "App list selection consumes the core projection through arrivals covered S
     try std.testing.expect(try rig.press("\x1b[H\r") == null);
     try std.testing.expect(try rig.settle() == null);
     const first = overview.app_session.?.session;
-    try std.testing.expect(view.Lines.named(&overview.state) == null);
+    // The creation's answer asks for the roster at once, so the new Session has already arrived.
+    try std.testing.expect(view.Lines.named(&overview.state) != null);
     try Check.draw(rig);
     try fixture.readCurrent();
     try Check.draw(rig);
@@ -9411,6 +9542,29 @@ test "SUI-108 App overview keyboard and pointer precedence" {
     try keyboardOriginCase();
 }
 
+/// Polls with the first roster page answered and the archived view opened while it was read;
+/// the Host facts read runs, leaving the archived window and the rest of the walk queued.
+fn pollIntoArchived(rig: *Rig) !void {
+    const overview = rig.overview;
+    // The poll reads the roster, then the Host's facts.
+    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + view.list_interval_ms }) == null);
+    try overview.dispatch(.all);
+    try std.testing.expect(overview.job == .list);
+    try rig.answered();
+    try std.testing.expect(try overview.event(.{ .clicked = .{ .target = .archived } }) == null);
+    try std.testing.expectEqual(@as(usize, 2), overview.job_count);
+    try std.testing.expect(overview.jobs[0] == .host);
+    try std.testing.expect(overview.jobs[1] == .archived);
+    try std.testing.expect(try overview.complete() == null);
+    try std.testing.expectEqual(@as(usize, 8), overview.state.walk.pending.items.len);
+    try std.testing.expect(overview.jobs[2] == .list);
+
+    try overview.dispatch(.all);
+    try std.testing.expect(overview.job == .host);
+    try rig.answered();
+    try std.testing.expect(try overview.complete() == null);
+}
+
 fn archivedLaterWindowCase() !void {
     const Script = struct {
         const host: [16]u8 = @splat(1);
@@ -9486,22 +9640,7 @@ fn archivedLaterWindowCase() !void {
     overview.ops.list = Script.list;
     overview.ops.window = Script.window;
 
-    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + view.list_interval_ms }) == null);
-    try overview.dispatch(.all);
-    try std.testing.expect(overview.job == .host);
-    try rig.answered();
-    try std.testing.expect(try overview.complete() == null);
-
-    try overview.dispatch(.all);
-    try std.testing.expect(overview.job == .list);
-    try rig.answered();
-    try std.testing.expect(try overview.event(.{ .clicked = .{ .target = .archived } }) == null);
-    try std.testing.expectEqual(@as(usize, 1), overview.job_count);
-    try std.testing.expect(overview.jobs[0] == .archived);
-    try std.testing.expect(try overview.complete() == null);
-    try std.testing.expectEqual(@as(usize, 8), overview.state.walk.pending.items.len);
-    try std.testing.expect(overview.jobs[0] == .archived);
-    try std.testing.expect(overview.jobs[1] == .list);
+    try pollIntoArchived(rig);
 
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .archived);
@@ -9604,21 +9743,7 @@ fn archivedLaterRestoreCase() !void {
     overview.ops.list = Script.list;
     overview.ops.window = Script.window;
 
-    try std.testing.expect(try overview.event(.{ .tick = test_now_s * 1000 + view.list_interval_ms }) == null);
-    try overview.dispatch(.all);
-    try std.testing.expect(overview.job == .host);
-    try rig.answered();
-    try std.testing.expect(try overview.complete() == null);
-    try overview.dispatch(.all);
-    try std.testing.expect(overview.job == .list);
-    try rig.answered();
-    try std.testing.expect(try overview.event(.{ .clicked = .{ .target = .archived } }) == null);
-    try std.testing.expectEqual(@as(usize, 1), overview.job_count);
-    try std.testing.expect(overview.jobs[0] == .archived);
-    try std.testing.expect(try overview.complete() == null);
-    try std.testing.expectEqual(@as(usize, 8), overview.state.walk.pending.items.len);
-    try std.testing.expect(overview.jobs[0] == .archived);
-    try std.testing.expect(overview.jobs[1] == .list);
+    try pollIntoArchived(rig);
 
     try overview.dispatch(.all);
     try std.testing.expect(overview.job == .archived);

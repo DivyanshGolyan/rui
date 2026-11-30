@@ -144,7 +144,7 @@ const Waiter = struct {
                         self.line = line;
                         break :blk .open;
                     },
-                    .refused => |failure| .{ .refused = refusalOf(failure) },
+                    .refused => |failure| .{ .refused = line_client.refusal(failure) },
                 } } };
             },
             .send_watch => |watch| {
@@ -231,13 +231,6 @@ const Waiter = struct {
         }
     }
 };
-
-fn refusalOf(failure: protocol_reply.ReadFailure) host_link.Refusal {
-    if (failure.diagnostic.code.eql("line_capacity_exhausted")) return .capacity;
-    if (failure.diagnostic.code.eql("host_instance_changed")) return .instance_changed;
-    if (failure.status == 404) return .no_line_route;
-    return .other;
-}
 
 fn hostRead(io: std.Io, paths: *const platform.Paths, ticket: host_link.Ticket, until: i128) host_link.HostRead {
     const status = client.hostStatusAt(io, paths, until);

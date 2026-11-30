@@ -1,6 +1,7 @@
 const std = @import("std");
 const line_wire = @import("line_wire.zig");
 const client = @import("client.zig");
+const host_link = @import("host_link.zig");
 const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
 // Test-only: the server side and the ring the round trip drives.
@@ -59,6 +60,14 @@ pub const Line = struct {
         client.closeLine(self.socket);
     }
 };
+
+/// What a refused upgrade means for host_link.
+pub fn refusal(failure: protocol_reply.ReadFailure) host_link.Refusal {
+    if (failure.diagnostic.code.eql("line_capacity_exhausted")) return .capacity;
+    if (failure.diagnostic.code.eql("host_instance_changed")) return .instance_changed;
+    if (failure.status == 404) return .no_line_route;
+    return .other;
+}
 
 pub const Opened = union(enum) {
     line: Line,
