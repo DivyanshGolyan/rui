@@ -103,7 +103,7 @@ def assert_round_trip_history(streams, capacity, rounds, answers, sessions):
     requests = {text: (stream, body) for _, stream, text, body in streams}
     assert len(sessions) == capacity, "history session population"
     for index in range(capacity):
-        prompt = dispatch.model_instructions(dispatch.ROOT, store=None, session=sessions[index], model="gpt-6-sol")
+        prompt = dispatch.model_instructions(dispatch.WORKSPACE, store=None, session=sessions[index], model="gpt-6-sol")
         baseline = {"role": "developer", "content": [{"type": "input_text", "text": prompt}]}
         expected = [baseline]
         for wave in range(rounds):
@@ -163,7 +163,7 @@ def round_trip(root, endpoint, capacity, ca_file, rounds=2, *, observe=None):
                 if round_number == 0:
                     configured = requests.call(
                         "configure", key=f"config-{capacity}-{index}",
-                        session="", configuration=codex_wait_configuration(dispatch.ROOT),
+                        session="", configuration=codex_wait_configuration(dispatch.WORKSPACE),
                     )
                     assert configured["answer"]["status"] == "accepted", configured
                     sessions.append(configured["answer"]["session"])
@@ -307,7 +307,7 @@ def held_population(root):
                 if round_number == 0:
                     configured = requests.call(
                         "configure", key=f"held-config-{index}",
-                        session="", configuration=codex_wait_configuration(dispatch.ROOT),
+                        session="", configuration=codex_wait_configuration(dispatch.WORKSPACE),
                     )
                     assert configured["answer"]["status"] == "accepted", configured
                     sessions.append(configured["answer"]["session"])

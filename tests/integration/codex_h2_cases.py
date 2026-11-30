@@ -90,7 +90,7 @@ def run(*, observed=False, intake=100):
         diagnostics = HostDiagnostics(host)
         configuration = fixture.command(
             "session", "configure", "--store", store, "--record", root / "config.json", "--key", "config",
-            "--workspace", fixture.ROOT, "--connection", "codex",
+            "--workspace", fixture.WORKSPACE, "--connection", "codex",
             "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configuration["answer"]["status"] == "accepted"
@@ -242,7 +242,7 @@ def openai_base_url_run(*, catalog_available=False):
         assert len(held_gets) == 1, held_gets
         configuration = fixture.command(
             "session", "configure", "--store", store, "--record", root / "config.json", "--key", "config",
-            "--workspace", fixture.ROOT, "--connection", "openai", "--model", "gpt-6-sol", "--tools", "none",
+            "--workspace", fixture.WORKSPACE, "--connection", "openai", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configuration["answer"]["status"] == "accepted", configuration
         session = configuration["answer"]["session"]
@@ -371,7 +371,7 @@ def named_sign_in_connections_run():
         def configure(name, connection_name):
             configuration = fixture.command(
                 "session", "configure", "--store", store, "--record", root / f"{name}-config.json", "--key", f"{name}-config",
-                "--workspace", fixture.ROOT, "--connection", connection_name, "--model", "gpt-6-sol", "--tools", "none",
+                "--workspace", fixture.WORKSPACE, "--connection", connection_name, "--model", "gpt-6-sol", "--tools", "none",
             )
             assert configuration["answer"]["status"] == "accepted", configuration
             return configuration["answer"]["session"]
@@ -459,7 +459,7 @@ def named_key_connections_run():
         def configure(name, connection_name, model):
             configuration = fixture.command(
                 "session", "configure", "--store", store, "--record", root / f"{name}-config.json", "--key", f"{name}-config",
-                "--workspace", fixture.ROOT, "--connection", connection_name, "--model", model, "--tools", "none",
+                "--workspace", fixture.WORKSPACE, "--connection", connection_name, "--model", model, "--tools", "none",
             )
             assert configuration["answer"]["status"] == "accepted", configuration
             return configuration["answer"]["session"]
@@ -622,7 +622,7 @@ def saved_catalog_run():
 
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", root / "changed.json", "--key", "changed",
-            "--workspace", fixture.ROOT, "--connection", "openai", "--model", shipped, "--tools", "none",
+            "--workspace", fixture.WORKSPACE, "--connection", "openai", "--model", shipped, "--tools", "none",
             "--reasoning-effort", changed_effort, "--compaction-trigger", str(window),
         )
         assert configured["answer"]["status"] == "accepted", configured
