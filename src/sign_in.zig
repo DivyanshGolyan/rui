@@ -68,6 +68,22 @@ pub const Input = union(enum) {
     connected,
     invalid: Field,
 };
+/// Where the bytes of an open bracketed paste go. Focus loss mid-paste ignores the rest of it.
+pub const Paste = union(enum) {
+    none,
+    ignore,
+    field: Field,
+    callback,
+    /// paste_start carries the target the focus gives this paste.
+    pub const Event = union(enum) { reset, focus_out, paste_start: Paste, paste_end };
+    pub fn next(self: Paste, what: Event) Paste {
+        return switch (what) {
+            .reset, .paste_end => .none,
+            .focus_out => if (self == .none) .none else .ignore,
+            .paste_start => |target| target,
+        };
+    }
+};
 pub const Effect = union(enum) { none, start: Attempt, cancel, close, copy: Code, copy_text: []const u8, open: Link, callback };
 pub const State = struct {
     page: Page = .account,
@@ -193,6 +209,25 @@ pub const State = struct {
 
 fn act(state: *State, action: Action) Effect {
     return state.step(.{ .activate = .{ .attempt = state.attempt, .page = std.meta.activeTag(state.page), .action = action } });
+}
+
+test "SUI-235 Sign-in paste transition over every paste state and event" {
+    const states = [_]Paste{ .none, .ignore, .{ .field = .base }, .{ .field = .key }, .{ .field = .model }, .callback };
+    const Row = struct { event: Paste.Event, expect: [states.len]Paste };
+    const rows = [_]Row{
+        .{ .event = .reset, .expect = .{ .none, .none, .none, .none, .none, .none } },
+        .{ .event = .paste_end, .expect = .{ .none, .none, .none, .none, .none, .none } },
+        .{ .event = .focus_out, .expect = .{ .none, .ignore, .ignore, .ignore, .ignore, .ignore } },
+        .{ .event = .{ .paste_start = .callback }, .expect = .{ .callback, .callback, .callback, .callback, .callback, .callback } },
+        .{ .event = .{ .paste_start = .{ .field = .key } }, .expect = .{ .{ .field = .key }, .{ .field = .key }, .{ .field = .key }, .{ .field = .key }, .{ .field = .key }, .{ .field = .key } } },
+        .{ .event = .{ .paste_start = .ignore }, .expect = .{ .ignore, .ignore, .ignore, .ignore, .ignore, .ignore } },
+    };
+    var covered = std.EnumSet(std.meta.Tag(Paste.Event)).empty;
+    for (rows) |row| {
+        covered.insert(std.meta.activeTag(row.event));
+        for (states, row.expect) |state, expected| try std.testing.expectEqual(expected, state.next(row.event));
+    }
+    try std.testing.expect(covered.eql(.full));
 }
 
 test "SUI-8 Sign-in guided cancellation settles publication" {

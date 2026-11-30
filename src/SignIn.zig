@@ -180,7 +180,7 @@ const Form = struct {
     }
 };
 const Frozen = struct { intent: selection.Intent, provider: core.Provider, model: []const u8, key: host_start.ConnectionKey, endpoint: host_start.EndpointEdit };
-const Paste = union(enum) { none, ignore, field: core.Field, callback };
+const Paste = core.Paste;
 const Hit = struct { row: u16, start: u16, end: u16, action: core.Action };
 const Drawn = struct {
     attempt: u64 = 0,
@@ -204,7 +204,6 @@ reporting_failure: ?anyerror = null,
 userdata: ?*anyopaque = null,
 on_done: ?*const fn (*anyopaque, *vxfw.EventContext, Activation) anyerror!void = null,
 on_close: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
-unicode: bool = true,
 caps: *const Caps = &default_caps,
 form: ?pages.Mapped(Form) = null,
 issue: ?[]const u8 = null,
@@ -226,6 +225,14 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
+/// `intent` is what a retry asks the Host for; `target` is the Store the panel reads and saves.
+/// A first run leaves `intent.store` unset so a Store chosen meanwhile still applies.
+pub fn open(self: *Self, intent: selection.Intent, target: []const u8) !void {
+    self.selectors = intent;
+    try self.reset();
+    try self.target.set(target);
+}
+
 pub fn reset(self: *Self) !void {
     std.debug.assert(self.task.thread == null and self.browser == null);
     self.closeForm();
@@ -235,7 +242,7 @@ pub fn reset(self: *Self) !void {
     self.saved = null;
     self.frozen = null;
     self.issue = null;
-    self.paste = .none;
+    self.paste = self.paste.next(.reset);
     self.drawn = .{};
     self.scroll = 0;
     if (self.selectors.store) |store| try self.target.set(store);
@@ -308,8 +315,8 @@ noinline fn stageReceipt(self: *Self, fault: ?ReceiptFault) !void {
     if (receipt.len > max_deferred_bytes - end) return self.retainFailure(.{ .unavailable = error.SignInReceiptLimit });
     const init_ = self.init orelse return self.retainFailure(.{ .internal = error.SignInReceiptUnavailable });
     if (self.receipts == null) {
-        const open = self.scratch orelse return self.retainFailure(.{ .internal = error.SignInReceiptUnavailable });
-        const file = open(init_) catch |err| return self.retainFailure(.{ .unavailable = err });
+        const make = self.scratch orelse return self.retainFailure(.{ .internal = error.SignInReceiptUnavailable });
+        const file = make(init_) catch |err| return self.retainFailure(.{ .unavailable = err });
         self.receipts = .{ .file = file };
     }
     const kept = &self.receipts.?;
@@ -393,27 +400,36 @@ fn cancelled() bool {
 fn publish() bool {
     return current.gate.cmpxchgStrong(.cancellable, .publishing, .acq_rel, .acquire) == null;
 }
-fn display(code: []const u8) !void {
+const Shown = union(enum) {
+    code: []const u8,
+    link: []const u8,
+    stray_paste: u16,
+    failed: plan_login.Failure,
+};
+fn publishShown(shown: Shown) !void {
     const self = current;
     self.task.mutex.lockUncancelable(self.init.?.io);
     defer self.task.mutex.unlock(self.init.?.io);
-    try self.code.set(code);
-    self.shown_pending = true;
-}
-fn show(shown: plan_login.Shown) !void {
-    const self = current;
-    self.task.mutex.lockUncancelable(self.init.?.io);
-    defer self.task.mutex.unlock(self.init.?.io);
-    const browser_ = self.browser.?.value;
     switch (shown) {
-        .link => |link_| try browser_.link.set(link_),
+        .code => |code| try self.code.set(code),
+        .link => |link_| try self.browser.?.value.link.set(link_),
         .stray_paste => {
-            browser_.stray = true;
-            browser_.checking = false;
+            self.browser.?.value.stray = true;
+            self.browser.?.value.checking = false;
         },
-        .failed => |failure| browser_.failure = browserFailure(failure),
+        .failed => |failure| self.browser.?.value.failure = browserFailure(failure),
     }
     self.shown_pending = true;
+}
+fn display(code: []const u8) !void {
+    return publishShown(.{ .code = code });
+}
+fn show(shown: plan_login.Shown) !void {
+    return publishShown(switch (shown) {
+        .link => |link_| .{ .link = link_ },
+        .stray_paste => |count| .{ .stray_paste = count },
+        .failed => |failure| .{ .failed = failure },
+    });
 }
 fn pasted(buffer: []u8) ?usize {
     const self = current;
@@ -874,18 +890,19 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const focused_action = self.focusedAction();
     if (input == .focus_out and self.paste != .none) {
         if (self.paste == .field) try self.formEvent(self.paste.field, input, false);
-        self.paste = .ignore;
+        self.paste = self.paste.next(.focus_out);
         ctx.redraw = true;
         return;
     }
     if (input == .paste_start) {
-        self.paste = if (self.activeField()) |field| .{ .field = field } else if (focused_action != null and focused_action.? == .callback) .callback else .ignore;
+        const target: Paste = if (self.activeField()) |field| .{ .field = field } else if (focused_action != null and focused_action.? == .callback) .callback else .ignore;
+        self.paste = self.paste.next(.{ .paste_start = target });
         if (self.paste == .field) try self.formEvent(self.paste.field, input, true);
         return;
     }
     if (input == .paste_end) {
         if (self.paste == .field) try self.formEvent(self.paste.field, input, false);
-        self.paste = .none;
+        self.paste = self.paste.next(.paste_end);
         ctx.redraw = true;
         return;
     }
@@ -1162,7 +1179,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .props = .{
             .title = title,
             .subtitle = if (self.state.page == .account) "Sign in to begin. Your sign-in never enters a chat." else null,
-            .unicode = self.unicode,
+            .unicode = self.caps.unicode,
             .fields = fields,
             .actions = labels,
             .action_gap = 1,
@@ -1244,9 +1261,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 }
 
 fn palette(self: *const Self) Dialog.Look {
-    var caps = self.caps.*;
-    caps.unicode = self.unicode;
-    return .of(caps);
+    return .of(self.caps.*);
 }
 
 const default_caps: Caps = .{};
@@ -2101,6 +2116,61 @@ test "Sign-in browser shows URL rejects stray long callback and switches only af
     try std.testing.expectEqual(reported, report.written().len);
 }
 
+fn tickRedraws(rig: *BrowserRig) !bool {
+    rig.ctx.redraw = false;
+    try rig.page.widget().handleEvent(&rig.ctx, .tick);
+    return rig.ctx.redraw;
+}
+
+test "SUI-234 a code, link, stray paste or failure from the sign-in worker is shown once on the next tick, and a reset forgets it" {
+    const Case = enum { device_code, browser_link, stray_paste, browser_failure };
+    for ([_]Case{ .device_code, .browser_link, .stray_paste, .browser_failure }) |case| {
+        var rig: BrowserRig = undefined;
+        try rig.open();
+        defer rig.close();
+        try rig.send("\r");
+        if (case == .device_code) try rig.send("\t");
+        try rig.send("\r");
+        switch (case) {
+            .device_code => try rig.wait(BrowserRig.deviceCode),
+            .browser_link, .stray_paste, .browser_failure => try rig.wait(BrowserRig.linked),
+        }
+        if (case == .stray_paste) {
+            try std.testing.expect(try tickRedraws(&rig));
+            try std.testing.expect(!try tickRedraws(&rig));
+            try rig.send("\x1b[200~not-the-address\x1b[201~\r");
+            try rig.wait(BrowserRig.strayed);
+        }
+        if (case == .browser_failure) {
+            rig.page.state.focus = .callback;
+            const wrong = try std.fmt.allocPrint(rig.arena.allocator(), "http://127.0.0.1:{s}/auth/callback?code=wrong&state=not-this-login", .{try rig.port()});
+            rig.page.editAddress(.{ .append = wrong });
+            rig.page.editAddress(.confirm);
+            try rig.wait(testingCompleted);
+        }
+        try std.testing.expect(try tickRedraws(&rig));
+        try std.testing.expect(!try tickRedraws(&rig));
+        const frame = try testingDraw(&rig.page, rig.ctx.alloc, 90, 28);
+        const text = try testingText(frame, rig.ctx.alloc);
+        const expected: []const u8 = switch (case) {
+            .device_code => "BDL9-KI88H",
+            .browser_link => "127.0.0.1:1",
+            .stray_paste => "Not the sign-in address. Paste again.",
+            .browser_failure => "Sign-in answer not valid.",
+        };
+        try std.testing.expect(std.mem.indexOf(u8, text, expected) != null);
+        if (rig.page.task.thread != null) {
+            rig.page.cancel();
+            try rig.wait(testingCompleted);
+            _ = try tickRedraws(&rig);
+        }
+        var departure: std.Io.Writer.Allocating = .init(rig.arena.allocator());
+        rig.page.stopTo(&departure.writer) catch |err| try std.testing.expectEqual(error.Reported, err);
+        try rig.page.reset();
+        try std.testing.expect(!BrowserRig.deviceCode(&rig.page) and rig.page.browser == null);
+    }
+}
+
 test "SUI-7 Sign-in Escape cancels waiting browser and device journeys and returns to the method frame" {
     for ([_]core.Method{ .browser, .device }) |method| {
         var rig: BrowserRig = undefined;
@@ -2334,25 +2404,33 @@ test "Sign-in scoped retry keeps admitted model Store and pair instead of old se
     try std.testing.expectEqual(core.Provider.codex, page.frozen.?.provider);
 }
 
-test "Sign-in focus loss closes paste editor but orphaned paste cannot edit or act" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    var page: Self = .{ .state = .{ .page = .api, .focus = .key } };
-    defer page.closeForm();
-    _ = try page.ensureForm();
-    try testingSend(&page, &ctx, "\x1b[200~sk-prefix", 90, 28);
-    try std.testing.expect(page.form.?.value.key.pasting());
-    try page.widget().handleEvent(&ctx, .focus_out);
-    try std.testing.expect(!page.form.?.value.key.pasting());
-    try std.testing.expect(page.paste == .ignore);
-    try testingSend(&page, &ctx, "discarded\t\r\x1b[201~", 90, 28);
-    try std.testing.expect(page.paste == .none);
-    try std.testing.expectEqualStrings("sk-prefix", page.form.?.value.key.text());
-    try std.testing.expect(page.state.page == .api and page.task.thread == null);
-    try testingSend(&page, &ctx, "X", 90, 28);
-    try std.testing.expectEqualStrings("sk-prefixX", page.form.?.value.key.text());
-    try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
+test "Sign-in paste goes to the target focused at paste start; focus loss ignores its rest; paste end closes it" {
+    const PasteRow = struct { focus: core.Control, text: []const u8, lose_focus: bool, expect: []const u8 };
+    const rows = [_]PasteRow{
+        .{ .focus = .key, .text = "sk-prefix", .lose_focus = false, .expect = "sk-prefix" },
+        .{ .focus = .key, .text = "sk-prefix", .lose_focus = true, .expect = "sk-prefix" },
+        .{ .focus = .key, .text = "sk-prefix\n", .lose_focus = true, .expect = "sk-prefix\n" },
+        .{ .focus = .connect, .text = "sk-prefix", .lose_focus = false, .expect = "" },
+    };
+    for (rows) |row| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        var page: Self = .{ .state = .{ .page = .api, .focus = row.focus } };
+        defer page.closeForm();
+        _ = try page.ensureForm();
+        try testingSend(&page, &ctx, try std.fmt.allocPrint(arena.allocator(), "\x1b[200~{s}", .{row.text}), 90, 28);
+        if (row.lose_focus) {
+            try page.widget().handleEvent(&ctx, .focus_out);
+            try std.testing.expect(!page.form.?.value.key.pasting());
+            try testingSend(&page, &ctx, "discarded\t\r", 90, 28);
+        }
+        try testingSend(&page, &ctx, "\x1b[201~", 90, 28);
+        try std.testing.expect(page.paste == .none);
+        try std.testing.expectEqualStrings(row.expect, page.form.?.value.key.text());
+        try std.testing.expect(page.state.page == .api and page.task.thread == null);
+        try std.testing.expectEqual(@as(usize, 0), ctx.cmds.items.len);
+    }
 }
 
 fn testingScratch(init_: std.process.Init) !std.Io.File {
@@ -2765,6 +2843,7 @@ test "Sign-in native departure contextualizes deferred read and current output f
 }
 
 test "Sign-in every guided page and focused control stays bounded and masked over resize" {
+    var caps: Caps = .{};
     const Check = struct {
         fn surface(value: vxfw.Surface, unicode: bool) !void {
             if (value.cursor) |cursor| {
@@ -2779,7 +2858,7 @@ test "Sign-in every guided page and focused control stays bounded and masked ove
             }
         }
     };
-    var page: Self = .{};
+    var page: Self = .{ .caps = &caps };
     defer page.closeForm();
     const form = try page.ensureForm();
     _ = form.key.set("never-render-this-key", "never-render-this-key".len);
@@ -2790,7 +2869,7 @@ test "Sign-in every guided page and focused control stays bounded and masked ove
     const heights = [_]u16{ 0, 1, 2, 3, 4, 7, 12, 24 };
     for ([_]bool{ false, true }) |unicode| for (pages_) |page_| {
         page.state.page = page_;
-        page.unicode = unicode;
+        caps.unicode = unicode;
         for (page.state.controls()) |focus| {
             page.state.focus = focus;
             for (widths) |width| for (heights) |height| {
@@ -2807,7 +2886,8 @@ test "Sign-in every guided page and focused control stays bounded and masked ove
 }
 
 test "Sign-in lays every cell of its dialog on its own ground on every page, focus and size" {
-    var page: Self = .{};
+    var caps: Caps = .{};
+    var page: Self = .{ .caps = &caps };
     defer page.closeForm();
     const form = try page.ensureForm();
     _ = form.key.set("key", 3);
@@ -2817,7 +2897,7 @@ test "Sign-in lays every cell of its dialog on its own ground on every page, foc
     const sizes = [_]vxfw.Size{ .{ .width = 140, .height = 40 }, .{ .width = 80, .height = 24 }, .{ .width = 46, .height = 30 }, .{ .width = 40, .height = 10 }, .{ .width = 39, .height = 24 }, .{ .width = 80, .height = 9 } };
     for ([_]bool{ false, true }) |unicode| for (pages_) |page_| {
         page.state.page = page_;
-        page.unicode = unicode;
+        caps.unicode = unicode;
         for (page.state.controls()) |focus| {
             page.state.focus = focus;
             for (sizes) |size| {
