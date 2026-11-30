@@ -1118,79 +1118,6 @@ test "streaming literal outer code owns double closer before independent code" {
     }
 }
 
-test "single opener with double closer recovers before independent code" {
-    const input = "`value`` then `ok`";
-    for (0..input.len + 1) |split| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        try renderer.feed(input[0..split]);
-        try renderer.feed(input[split..]);
-        try renderer.finish();
-        try std.testing.expectEqualStrings("`value`` then \x1b[94mok\x1b[0m", output.written());
-    }
-}
-
-test "multi-tick opener recovers locally before independent code" {
-    const input = "``value`` then `ok`";
-    for (0..input.len + 1) |split| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        try renderer.feed(input[0..split]);
-        for (input[split..]) |byte| try renderer.feed(&.{byte});
-        try renderer.finish();
-        try std.testing.expectEqualStrings("``value`` then \x1b[94mok\x1b[0m", output.written());
-    }
-}
-
-test "overwide star closers stay literal before independent supported spans" {
-    inline for (.{
-        .{ "**value*** then **ok**", "**value*** then \x1b[1mok\x1b[0m" },
-        .{ "*value** then *ok*", "*value** then \x1b[3mok\x1b[0m" },
-    }) |case| {
-        for (0..case[0].len + 1) |split| {
-            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer output.deinit();
-            var renderer: Renderer = .{ .out = &output.writer };
-            try renderer.feed(case[0][0..split]);
-            for (case[0][split..]) |byte| try renderer.feed(&.{byte});
-            try renderer.finish();
-            try std.testing.expectEqualStrings(case[1], output.written());
-        }
-    }
-}
-
-test "provisional closers finalize at boundaries and leave lookahead to prose" {
-    inline for (.{
-        .{ "*v*", "\x1b[3mv\x1b[0m" },
-        .{ "**v**\n", "\x1b[1mv\x1b[0m\n" },
-        .{ "*v**", "*v**" },
-        .{ "**v***\n", "**v***\n" },
-        .{ "**a*b**", "\x1b[1ma*b\x1b[0m" },
-        .{ "*v*`ok`", "\x1b[3mv\x1b[0m\x1b[94mok\x1b[0m" },
-        .{ "**v**\\*literal*", "\x1b[1mv\x1b[0m\\*literal*" },
-        .{ "**v**\x1b\xe2\x82", "\x1b[1mv\x1b[0m\\x1b\\xe2\\x82" },
-        .{ "# **v*** then **ok**\n", "\x1b[1m**v*** then ok\x1b[0m\n" },
-        .{ "``\n`ok`", "``\n\x1b[94mok\x1b[0m" },
-        .{ "``*ok*", "``\x1b[3mok\x1b[0m" },
-        .{ "**a ``**", "\x1b[1ma ``\x1b[0m" },
-        .{ "**`a``b`**", "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m\x1b[0m\x1b[1m\x1b[94mb\x1b[0m\x1b[1m\x1b[0m" },
-        .{ "**`a```**", "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m``\x1b[0m" },
-        .{ "**a\\***", "\x1b[1ma\\*\x1b[0m" },
-    }) |case| {
-        for (0..case[0].len + 1) |split| {
-            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer output.deinit();
-            var renderer: Renderer = .{ .out = &output.writer };
-            try renderer.feed(case[0][0..split]);
-            for (case[0][split..]) |byte| try renderer.feed(&.{byte});
-            try renderer.finish();
-            try std.testing.expectEqualStrings(case[1], output.written());
-        }
-    }
-}
-
 test "provisional closer at exact and overflowing bounds owns all run bytes" {
     inline for (.{ "*", "**" }) |marker| {
         inline for (.{ 0, 1 }) |overflow| {
@@ -1369,78 +1296,6 @@ test "payload overflow does not turn its closer into an opener" {
     }
 }
 
-test "outer code preserves literal backslashes across every feed split and finish" {
-    const cases = .{
-        .{ "`C:\\`", "\x1b[94mC:\\\x1b[0m" },
-        .{ "`C:\\` tail\n", "\x1b[94mC:\\\x1b[0m tail\n" },
-        .{ "`C:\\tmp` then *ok*", "\x1b[94mC:\\tmp\x1b[0m then \x1b[3mok\x1b[0m" },
-        .{ "`C:\\", "`C:\\" },
-    };
-    inline for (cases) |case| {
-        for (0..case[0].len + 2) |split| {
-            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer output.deinit();
-            var renderer: Renderer = .{ .out = &output.writer };
-            if (split <= case[0].len) {
-                try renderer.feed(case[0][0..split]);
-                try renderer.feed(case[0][split..]);
-            } else {
-                for (case[0]) |byte| try renderer.feed(&.{byte});
-            }
-            try renderer.finish();
-            try std.testing.expectEqualStrings(case[1], output.written());
-        }
-    }
-}
-
-test "escaped star cannot close a strong candidate" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("**a\\**\n**a\\***\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("**a\\**\n\x1b[1ma\\*\x1b[0m\n", output.written());
-}
-
-test "unsupported consecutive star runs stay literal before later strong markup" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("foo *****\n***value*** then **ok**\nfoo***bar***baz\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("foo *****\n***value*** then \x1b[1mok\x1b[0m\nfoo***bar***baz\n", output.written());
-}
-
-test "nested code composes with strong and heading without exposing delimiters" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("- **`README.md`** — after\n# **before `a**b` after** tail\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[1m-\x1b[0m \x1b[1m\x1b[0m\x1b[1m\x1b[94mREADME.md\x1b[0m\x1b[1m\x1b[0m — after\n" ++
-        "\x1b[1mbefore \x1b[0m\x1b[1m\x1b[94ma**b\x1b[0m\x1b[1m after tail\x1b[0m\n", output.written());
-}
-
-test "unsupported asterisk runs preserve bytes and later supported markup" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("foo *****\n***x*** then **ok**\nfoo***bar***baz\nfoo **\\***\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("foo *****\n***x*** then \x1b[1mok\x1b[0m\n" ++
-        "foo***bar***baz\nfoo \x1b[1m\\*\x1b[0m\n", output.written());
-}
-
-test "italic code restores parent style and flushes incomplete UTF-8 at transitions" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("*before `x**y` after*\n**bad \xe2\x82`code` good**\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[3mbefore \x1b[0m\x1b[3m\x1b[94mx**y\x1b[0m\x1b[3m after\x1b[0m\n" ++
-        "\x1b[1mbad \\xe2\\x82\x1b[0m\x1b[1m\x1b[94mcode\x1b[0m\x1b[1m good\x1b[0m\n", output.written());
-}
-
 test "unclosed nested code and full candidate retain every original byte" {
     var output = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer output.deinit();
@@ -1487,38 +1342,6 @@ test "overflow before nested opener preserves both abandoned delimiter pairs" {
     try std.testing.expectEqualStrings(&expected, output.written());
 }
 
-test "empty nested backticks remain literal within styled text" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("**a `` b** and *x `` y*\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[1ma `` b\x1b[0m and \x1b[3mx `` y\x1b[0m\n", output.written());
-}
-
-test "empty nested backticks beside the outer closer stay literal across chunk splits" {
-    const input = "**a ``** then *ok*\n";
-    const expected = "\x1b[1ma ``\x1b[0m then \x1b[3mok\x1b[0m\n";
-    for (0..input.len + 1) |split| {
-        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-        defer output.deinit();
-        var renderer: Renderer = .{ .out = &output.writer };
-        try renderer.feed(input[0..split]);
-        try renderer.feed(input[split..]);
-        try renderer.finish();
-        try std.testing.expectEqualStrings(expected, output.written());
-    }
-}
-
-test "escaped star interrupts a strong closer and backslash in code does not escape its tick" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    try renderer.feed("**a*\\**\n**`a\\`b**\n");
-    try renderer.finish();
-    try std.testing.expectEqualStrings("**a*\\**\n\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\\\x1b[0m\x1b[1mb\x1b[0m\n", output.written());
-}
-
 test "overflow recovery requires adjacent unescaped strong closer" {
     const suffix = "*\\*** then **ok**";
     var input: [span_limit + suffix.len]u8 = undefined;
@@ -1538,26 +1361,6 @@ test "overflow recovery requires adjacent unescaped strong closer" {
         try renderer.finish();
         try std.testing.expectEqualStrings(&expected, output.written());
     }
-}
-
-test "adjacent nonempty nested code spans close and reopen" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("**`a``b`**\n*`x``y`*\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m\x1b[0m\x1b[1m\x1b[94mb\x1b[0m\x1b[1m\x1b[0m\n" ++
-        "\x1b[3m\x1b[0m\x1b[3m\x1b[94mx\x1b[0m\x1b[3m\x1b[0m\x1b[3m\x1b[94my\x1b[0m\x1b[3m\x1b[0m\n", output.written());
-}
-
-test "empty pair after nonempty nested code stays in the outer style" {
-    var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer output.deinit();
-    var renderer: Renderer = .{ .out = &output.writer };
-    for ("**`a```**\n*`b```*\n") |byte| try renderer.feed(&.{byte});
-    try renderer.finish();
-    try std.testing.expectEqualStrings("\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m``\x1b[0m\n" ++
-        "\x1b[3m\x1b[0m\x1b[3m\x1b[94mb\x1b[0m\x1b[3m``\x1b[0m\n", output.written());
 }
 
 test "indented fences render code without marker lines or reverse video" {
@@ -2152,7 +1955,23 @@ test "terminal table padding measures emitted safe text without viewport-only es
     try std.testing.expectEqualStrings("  A     X\n  \u{200b}      X\n  雪    X\n  \\x01  X\n", output.written());
 }
 
-test "SUI-214 markdown escapes, links and fence-like lines render the same whether the bytes arrive whole or one at a time" {
+fn expectSplitRendering(input: []const u8, expected: []const u8) !void {
+    for (0..input.len + 1) |split| {
+        inline for (.{ false, true }) |bytewise| {
+            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+            defer output.deinit();
+            var renderer: Renderer = .{ .out = &output.writer };
+            try renderer.feed(input[0..split]);
+            if (bytewise) {
+                for (input[split..]) |byte| try renderer.feed(&.{byte});
+            } else try renderer.feed(input[split..]);
+            try renderer.finish();
+            try std.testing.expectEqualStrings(expected, output.written());
+        }
+    }
+}
+
+test "SUI-214 escapes, inline spans, links and fence-like lines render the same at every feed split" {
     var fence_at_limit: [129]u8 = undefined;
     @memcpy(fence_at_limit[0..3], "```");
     @memset(fence_at_limit[3..128], 'x');
@@ -2172,17 +1991,44 @@ test "SUI-214 markdown escapes, links and fence-like lines render the same wheth
         .{ .input = &fence_at_limit, .expected = &fence_at_limit },
         .{ .input = "```", .expected = "```" },
         .{ .input = "````x\n", .expected = "````x\n" },
+        .{ .input = "`value`` then `ok`", .expected = "`value`` then \x1b[94mok\x1b[0m" },
+        .{ .input = "``value`` then `ok`", .expected = "``value`` then \x1b[94mok\x1b[0m" },
+        .{ .input = "**value*** then **ok**", .expected = "**value*** then \x1b[1mok\x1b[0m" },
+        .{ .input = "*value** then *ok*", .expected = "*value** then \x1b[3mok\x1b[0m" },
+        .{ .input = "*v*", .expected = "\x1b[3mv\x1b[0m" },
+        .{ .input = "**v**\n", .expected = "\x1b[1mv\x1b[0m\n" },
+        .{ .input = "*v**", .expected = "*v**" },
+        .{ .input = "**v***\n", .expected = "**v***\n" },
+        .{ .input = "**a*b**", .expected = "\x1b[1ma*b\x1b[0m" },
+        .{ .input = "*v*`ok`", .expected = "\x1b[3mv\x1b[0m\x1b[94mok\x1b[0m" },
+        .{ .input = "**v**\\*literal*", .expected = "\x1b[1mv\x1b[0m\\*literal*" },
+        .{ .input = "**v**\x1b\xe2\x82", .expected = "\x1b[1mv\x1b[0m\\x1b\\xe2\\x82" },
+        .{ .input = "# **v*** then **ok**\n", .expected = "\x1b[1m**v*** then ok\x1b[0m\n" },
+        .{ .input = "``\n`ok`", .expected = "``\n\x1b[94mok\x1b[0m" },
+        .{ .input = "``*ok*", .expected = "``\x1b[3mok\x1b[0m" },
+        .{ .input = "**a ``**", .expected = "\x1b[1ma ``\x1b[0m" },
+        .{ .input = "**`a``b`**", .expected = "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m\x1b[0m\x1b[1m\x1b[94mb\x1b[0m\x1b[1m\x1b[0m" },
+        .{ .input = "**`a```**", .expected = "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m``\x1b[0m" },
+        .{ .input = "**a\\***", .expected = "\x1b[1ma\\*\x1b[0m" },
+        .{ .input = "`C:\\`", .expected = "\x1b[94mC:\\\x1b[0m" },
+        .{ .input = "`C:\\` tail\n", .expected = "\x1b[94mC:\\\x1b[0m tail\n" },
+        .{ .input = "`C:\\tmp` then *ok*", .expected = "\x1b[94mC:\\tmp\x1b[0m then \x1b[3mok\x1b[0m" },
+        .{ .input = "`C:\\", .expected = "`C:\\" },
+        .{ .input = "**a\\**\n**a\\***\n", .expected = "**a\\**\n\x1b[1ma\\*\x1b[0m\n" },
+        .{ .input = "foo *****\n***value*** then **ok**\nfoo***bar***baz\n", .expected = "foo *****\n***value*** then \x1b[1mok\x1b[0m\nfoo***bar***baz\n" },
+        .{ .input = "- **`README.md`** — after\n# **before `a**b` after** tail\n", .expected = "\x1b[1m-\x1b[0m \x1b[1m\x1b[0m\x1b[1m\x1b[94mREADME.md\x1b[0m\x1b[1m\x1b[0m — after\n" ++
+            "\x1b[1mbefore \x1b[0m\x1b[1m\x1b[94ma**b\x1b[0m\x1b[1m after tail\x1b[0m\n" },
+        .{ .input = "foo *****\n***x*** then **ok**\nfoo***bar***baz\nfoo **\\***\n", .expected = "foo *****\n***x*** then \x1b[1mok\x1b[0m\n" ++
+            "foo***bar***baz\nfoo \x1b[1m\\*\x1b[0m\n" },
+        .{ .input = "*before `x**y` after*\n**bad \xe2\x82`code` good**\n", .expected = "\x1b[3mbefore \x1b[0m\x1b[3m\x1b[94mx**y\x1b[0m\x1b[3m after\x1b[0m\n" ++
+            "\x1b[1mbad \\xe2\\x82\x1b[0m\x1b[1m\x1b[94mcode\x1b[0m\x1b[1m good\x1b[0m\n" },
+        .{ .input = "**a `` b** and *x `` y*\n", .expected = "\x1b[1ma `` b\x1b[0m and \x1b[3mx `` y\x1b[0m\n" },
+        .{ .input = "**a ``** then *ok*\n", .expected = "\x1b[1ma ``\x1b[0m then \x1b[3mok\x1b[0m\n" },
+        .{ .input = "**a*\\**\n**`a\\`b**\n", .expected = "**a*\\**\n\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\\\x1b[0m\x1b[1mb\x1b[0m\n" },
+        .{ .input = "**`a``b`**\n*`x``y`*\n", .expected = "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m\x1b[0m\x1b[1m\x1b[94mb\x1b[0m\x1b[1m\x1b[0m\n" ++
+            "\x1b[3m\x1b[0m\x1b[3m\x1b[94mx\x1b[0m\x1b[3m\x1b[0m\x1b[3m\x1b[94my\x1b[0m\x1b[3m\x1b[0m\n" },
+        .{ .input = "**`a```**\n*`b```*\n", .expected = "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m``\x1b[0m\n" ++
+            "\x1b[3m\x1b[0m\x1b[3m\x1b[94mb\x1b[0m\x1b[3m``\x1b[0m\n" },
     };
-    for (cases) |case| {
-        inline for (.{ false, true }) |one_at_a_time| {
-            var output = std.Io.Writer.Allocating.init(std.testing.allocator);
-            defer output.deinit();
-            var renderer: Renderer = .{ .out = &output.writer };
-            if (one_at_a_time) {
-                for (case.input) |byte| try renderer.feed(&.{byte});
-            } else try renderer.feed(case.input);
-            try renderer.finish();
-            try std.testing.expectEqualStrings(case.expected, output.written());
-        }
-    }
+    for (cases) |case| try expectSplitRendering(case.input, case.expected);
 }
