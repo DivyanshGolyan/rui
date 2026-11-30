@@ -75,6 +75,7 @@ test "detached launcher reports exec failure before claiming Host readiness" {
 }
 
 pub fn main(init: std.process.Init) !void {
+    if (init.environ_map.get("RUI_X86_TRIAL_CRASH") != null) @panic("x86 release debug companion witness");
     run(init) catch |err| {
         if (recordRestartUncertainty(err)) std.process.exit(@backingInt(exit_status));
         const code = caller_error.of(err);

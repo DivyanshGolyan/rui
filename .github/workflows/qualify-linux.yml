@@ -18,10 +18,82 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'resources' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  release_backend:
+    if: ${{ !github.event.repository.private && inputs.suite == 'resources' }}
+    name: Cold release backend (${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [llvm, zig-x86]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          cold: 'true'
+          targets: '["host-memory", "cli-image-integration", "current-facts-integration"]'
+      - name: Build and package the release target
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          echo "Source SHA $sha, compiler $(zig version)"
+          grep -m1 'model name' /proc/cpuinfo
+          nproc
+          git tag v0.999.0 "$sha"
+          options=()
+          if [ "$BACKEND" = zig-x86 ]; then options+=(-Dtrial-x86-link=true); fi
+          output="$RUNNER_TEMP/rui-0.999.0-linux-x86_64"
+          time -p zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu.2.34 \
+            "${options[@]}" --prefix "$output" --summary all
+          mkdir -p "$RUNNER_TEMP/companion/$(basename "$output")/bin" "$RUNNER_TEMP/release-trial"
+          exe="$output/bin/rui"
+          debug="$RUNNER_TEMP/companion/$(basename "$output")/bin/rui.debug"
+          objcopy --only-keep-debug "$exe" "$debug"
+          objcopy --strip-all "--add-gnu-debuglink=$debug" "$exe"
+          tar -czf "$RUNNER_TEMP/$(basename "$output")-debug.tar.gz" -C "$RUNNER_TEMP/companion" "$(basename "$output")"
+          tar -czf "$RUNNER_TEMP/$(basename "$output").tar.gz" -C "$RUNNER_TEMP" "$(basename "$output")"
+          wc -c "$exe" "$debug" "$RUNNER_TEMP/$(basename "$output")"*.tar.gz | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$("$exe" --version)" = "rui 0.999.0 ($sha)"
+          maximum_glibc=$(readelf --version-info "$exe" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "Minimum glibc follows symbol version $maximum_glibc" | tee -a "$GITHUB_STEP_SUMMARY"
+          test "$maximum_glibc" = GLIBC_2.34
+          PYTHONPATH=tests/ci python3 -B -c 'from pathlib import Path; import sys; from release_under_test import linux_debug_file; linux_debug_file(Path(sys.argv[1]))' "$exe"
+      - name: Verify real Host, provider and resource behavior
+        run: |
+          set -euo pipefail
+          exe="$RUNNER_TEMP/rui-0.999.0-linux-x86_64/bin/rui"
+          time -p python3 -B tests/integration/current_facts_integration.py "$exe"
+          time -p python3 -B tests/integration/cli_image_integration.py "$exe"
+          export RUI_HOST_MEMORY_NOTES="$RUNNER_TEMP/release-trial/host-memory.md"
+          time -p python3 -B tests/ci/host_memory.py "$exe"
+      - name: Recover source lines from the actual packaged debug companion
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          exe="$RUNNER_TEMP/rui-0.999.0-linux-x86_64/bin/rui"
+          test -x "$exe"
+          ulimit -c 0
+          crash="$RUNNER_TEMP/release-trial/crash.log"
+          if RUI_X86_TRIAL_CRASH=1 "$exe" --version > "$crash" 2>&1; then exit 1; fi
+          grep -F 'x86 release debug companion witness' "$crash"
+          grep -E 'src/cli\.zig:[0-9]+:[0-9]+' "$crash"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: release-trial-${{ matrix.backend }}
+          path: ${{ runner.temp }}/release-trial
+          retention-days: 2

@@ -52,7 +52,16 @@ pub fn build(b: *std.Build) void {
     product.addDependencyCacheSeed(b, target, pinned_transport);
 
     const test_pauses = b.option(bool, "test-pauses", "Enable test pause points in the product executable") orelse false;
-    const rui = if (test_pauses) product.addPauseRui(b, target, optimize, "rui", pinned_transport) else product.addRui(b, target, optimize, "rui", pinned_transport);
+    const trial_x86_link = b.option(bool, "trial-x86-link", "Compile the release product object with the Zig x86 backend and link with LLD") orelse false;
+    const rui = if (trial_x86_link) linked: {
+        if (target.result.cpu.arch != .x86_64 or target.result.os.tag != .linux or optimize != .safe or test_pauses)
+            @panic("This trial requires a Linux x86_64 ReleaseSafe product");
+        const core = product.addPrActorCore(b, target, pinned_transport);
+        const executable = product.linkPrActor(b, core, "rui", product.buildIdentity(b));
+        executable.use_llvm = true;
+        executable.use_lld = true;
+        break :linked executable;
+    } else if (test_pauses) product.addPauseRui(b, target, optimize, "rui", pinned_transport) else product.addRui(b, target, optimize, "rui", pinned_transport);
     b.installArtifact(rui);
     b.installFile("THIRD_PARTY_NOTICES.md", "THIRD_PARTY_NOTICES.md");
 
