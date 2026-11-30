@@ -152,5 +152,23 @@ jobs:
                       print("\n".join(line for line in tree.splitlines()
                                       if "Materialize" in line or "context_session" in line)[:1800])
                       print("First runtime row", tree.splitlines()[0])
+                  if len(compared) != 1:
+                      continue
+                  loop_count = 100
+                  timing_tag = "__rui_context_timing__"
+                  for arm in ("text", "prepared", "prepared", "text"):
+                      setup = ""
+                      query = control
+                      if arm == "prepared":
+                          setup = ("SET @context_sql=CONVERT(X'" + control.encode().hex() + "' USING utf8mb4);"
+                                   "PREPARE compiled_context FROM @context_sql;")
+                          query = "EXECUTE compiled_context"
+                      block = prefix + "START TRANSACTION READ ONLY;" + setup + (query + ";") * 3
+                      block += "SET @witness_start=UTC_TIMESTAMP(6);" + (query + ";") * loop_count
+                      block += "SELECT '" + timing_tag + "',TIMESTAMPDIFF(MICROSECOND,@witness_start,UTC_TIMESTAMP(6));ROLLBACK;"
+                      result = mysql(block).splitlines()
+                      assert result[-1].startswith(timing_tag + "\t")
+                      assert result[:-1] == results[0].splitlines() * (loop_count + 3)
+                      print("reuse", label, arm, loop_count, "elapsed_us", result[-1].split("\t")[1])
           assert compared, "No matching complete selected-context SQL found"
           PY_INNER
