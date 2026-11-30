@@ -21,8 +21,9 @@ pub fn actionContent(comptime action: []const u8) rules.Expr {
     return rules.of("coalesce({action}.background_content_id,{action}.resolution_content_id)", .{ .action = action });
 }
 
-pub fn resolutionPublicationSql(comptime action: []const u8, comptime publication: []const u8) []const u8 {
-    return "CASE WHEN " ++ action ++ ".acceptance_position=" ++ comptime rules.render(actionPosition(action)) ++ " THEN " ++ publication ++ " END";
+/// The publication of an Action's resolution, given only while its acceptance is the position the Action is published at.
+pub fn resolutionPublication(comptime action: []const u8, comptime publication: rules.Expr) rules.Expr {
+    return rules.of("CASE WHEN {action}.acceptance_position={position} THEN {publication} END", .{ .action = action, .position = actionPosition(action), .publication = publication });
 }
 
 test "tool-fulfillment rules render the text the fulfillment statements were built from" {
@@ -30,5 +31,5 @@ test "tool-fulfillment rules render the text the fulfillment statements were bui
     try std.testing.expectEqualStrings("coalesce(c.rejection_content_id,a.background_content_id,a.resolution_content_id)", comptime rules.render(content("c", "a")));
     try std.testing.expectEqualStrings("coalesce(a.background_position,a.acceptance_position)", comptime rules.render(actionPosition("a")));
     try std.testing.expectEqualStrings("coalesce(a.background_content_id,a.resolution_content_id)", comptime rules.render(actionContent("a")));
-    try std.testing.expectEqualStrings("CASE WHEN a.acceptance_position=coalesce(a.background_position,a.acceptance_position) THEN p.publication END", resolutionPublicationSql("a", "p.publication"));
+    try std.testing.expectEqualStrings("CASE WHEN a.acceptance_position=coalesce(a.background_position,a.acceptance_position) THEN p.publication END", comptime rules.render(resolutionPublication("a", rules.of("p.publication", .{}))));
 }
