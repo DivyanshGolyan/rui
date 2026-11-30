@@ -40,12 +40,13 @@ pub fn bashLimits(io: std.Io) Limits {
     return .{ .bytes = 256 * 1024, .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(100), .clock = .awake }) };
 }
 
-/// A door reads at most this many directories: 32 places, each a few levels below its repository root.
-const max_directories = 256;
+/// The Store answers at most this many directories in one read, so a door with more asks in batches.
+const query_batch = 256;
 
 /// The AGENTS.md files governing `places`, or the Session's Workspace when null, that `session` has not captured. The
-/// Store answers for exactly the directories visited, so a captured file is never opened or charged to `limits`. Null
-/// when the Session is gone.
+/// Store answers for exactly the directories visited, so a captured file is never opened or charged to `limits`, and
+/// every visited directory is asked about, so a command that visits many makes progress on each touch. Batches stop at
+/// the deadline. Null when the Session is gone.
 pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []const u8, places: ?[]const []const u8, limits: Limits) !?[]const store.AgentsMdCandidate {
     const query = try arena.create(store.Store.AgentsMdQuery);
     query.* = .{};
@@ -57,16 +58,22 @@ pub fn unshown(arena: Allocator, io: std.Io, database: *store.Store, session: []
         break :paths &.{try arena.dupe(u8, query.workspace.slice())};
     };
     const directories = try governingDirectories(arena, io, paths);
-    const digests = try arena.alloc([32]u8, directories.len);
-    for (directories, digests) |directory, *digest| digest.* = store.agentsMdDigest(directory);
-    query.directories = digests;
-    query.captured = try arena.alloc(store.Store.AgentsMdCaptured, directories.len);
-    database.readAgentsMd(session, query) catch |err| switch (err) {
-        error.SessionNotFound => return null,
-        else => return err,
-    };
+    const batch_len = @min(directories.len, query_batch);
+    const digests = try arena.alloc([32]u8, batch_len);
+    const captured = try arena.alloc(store.Store.AgentsMdCaptured, batch_len);
     var unseen: std.ArrayList([]const u8) = .empty;
-    for (directories, 0..) |directory, index| if (!query.isCaptured(index)) try unseen.append(arena, directory);
+    var start: usize = 0;
+    while (start < directories.len and !limits.reached(io, 0)) : (start += batch_len) {
+        const batch = directories[start..@min(start + batch_len, directories.len)];
+        for (batch, digests[0..batch.len]) |directory, *digest| digest.* = store.agentsMdDigest(directory);
+        query.directories = digests[0..batch.len];
+        query.captured = captured[0..batch.len];
+        database.readAgentsMd(session, query) catch |err| switch (err) {
+            error.SessionNotFound => return null,
+            else => return err,
+        };
+        for (batch, 0..) |directory, index| if (!query.isCaptured(index)) try unseen.append(arena, directory);
+    }
     return try read(arena, io, unseen.items, limits);
 }
 
@@ -86,7 +93,6 @@ fn governingDirectories(arena: Allocator, io: std.Io, paths: []const []const u8)
             else => continue,
         };
         for (chain_directories) |directory| {
-            if (directories.items.len == max_directories) return directories.items;
             if ((try visited.getOrPut(arena, directory)).found_existing) continue;
             try directories.append(arena, directory);
         }
@@ -431,4 +437,34 @@ test "agents md reads stop between files at the byte limit or the deadline, leav
 
     const passed = std.Io.Clock.Timestamp.now(io, .awake);
     try std.testing.expectEqual(@as(usize, 0), (try read(arena, io, directories, .{ .deadline = passed })).len);
+}
+
+test "agents md unshown asks the Store about every directory a door visits, past one batch, from either door" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "AGENTS.md", "root rules");
+    const levels = query_batch + 44;
+    const deep_relative = try arena.alloc(u8, levels * 2 - 1);
+    for (deep_relative, 0..) |*byte, index| byte.* = if (index % 2 == 0) 'd' else '/';
+    try writeFixture(tmp.dir, try std.fs.path.join(arena, &.{ deep_relative, "AGENTS.md" }), "deep rules");
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const deep = try std.fs.path.join(arena, &.{ root, deep_relative });
+    try std.testing.expectEqual(@as(usize, levels + 1), (try governingDirectories(arena, io, &.{deep})).len);
+
+    var database: store.Store = undefined;
+    try store.testingStoreWith(&.{ .engine = .sqlite }, &database, &tmp, io, .{});
+    defer database.close() catch unreachable;
+    var create = try store.testingCompleteConfiguration("agents-deep", "", deep, "model-a");
+    const session = (try database.configure(&create, .{})).accepted.session;
+    for ([_]?[]const []const u8{ &.{deep}, null }) |places| {
+        const found = (try unshown(arena, io, &database, session.slice(), places, .{})).?;
+        try std.testing.expectEqual(@as(usize, 2), found.len);
+        try std.testing.expectEqualStrings(root, found[0].directory);
+        try std.testing.expectEqualStrings(deep, found[1].directory);
+    }
 }
