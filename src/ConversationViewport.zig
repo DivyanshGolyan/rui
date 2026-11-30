@@ -16,6 +16,10 @@ pub const column_width = 84;
 pub const bubble_text_width = 56;
 /// Tinted cells either side of a bubble's text.
 const bubble_padding = 2;
+/// Bytes from which a sent message's widest line is measured once, when the document's text settles. Messages are disjoint
+/// spans of the text, so a document of `limit` bytes holds at most `limit / measured_message_bytes` of them; a shorter message
+/// is measured from its own few lines each time it is laid out.
+const measured_message_bytes = 64;
 pub const Span = struct { x: u16, width: u16 };
 /// Where one printed line sits in a pane `width` wide. Pure; draw, lineRows and selection reach it only via printLine.
 pub const Box = struct { band: Span, text: Span, note_x: u16 };
@@ -180,6 +184,42 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         sidenotes: bool = false,
         quotes: bool = false,
         replacements: u32 = 0,
+        measured: Measured = .{},
+
+        /// The sent messages of at least `measured_message_bytes` bytes in the settled text, in document order: each one's line
+        /// span and the cells of its widest shown line. It describes the text only while `escapeOwed()` is false.
+        const Measured = struct {
+            const most = if (styled) limit / measured_message_bytes else 0;
+            comptime {
+                std.debug.assert(limit <= std.math.maxInt(u32));
+            }
+            count: usize = 0,
+            heads: [most]u32 = undefined,
+            ends: [most]u32 = undefined,
+            cells: [most]u16 = undefined,
+
+            fn add(self: *Measured, head: usize, end: usize, cells: u16) void {
+                if (most == 0) unreachable;
+                std.debug.assert(self.count < most and (self.count == 0 or self.ends[self.count - 1] <= head));
+                self.heads[self.count] = @intCast(head);
+                self.ends[self.count] = @intCast(end);
+                self.cells[self.count] = cells;
+                self.count += 1;
+            }
+
+            /// The widest line of the measured message whose span holds `offset`, or null when no measured message does.
+            fn cellsAt(self: *const Measured, offset: usize) ?u16 {
+                if (most == 0) return null;
+                var low: usize = 0;
+                var high = self.count;
+                while (low < high) {
+                    const middle = low + (high - low) / 2;
+                    if (self.heads[middle] <= offset) low = middle + 1 else high = middle;
+                }
+                if (low == 0 or offset >= self.ends[low - 1]) return null;
+                return self.cells[low - 1];
+            }
+        };
 
         pub fn append(self: *Self, input: []const u8) !void {
             if (!styled) return self.appendText(input);
@@ -372,8 +412,33 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn prepare(self: *Self) !void {
-            if (self.escapeOwed()) try self.escape();
+            if (!self.escapeOwed()) return;
+            try self.escape();
+            self.settle();
+        }
+
+        /// Records the resident text as escaped under the current mark and measures its long sent messages. Every change to
+        /// the text ends here or changes the mark, so `measured` is current whenever no escape is owed. The one exception,
+        /// closing the last message, marks the text's last byte user_end_bit, where every walk of that message already ends.
+        fn settle(self: *Self) void {
             self.escaped = self.currentMark();
+            if (!styled) return;
+            self.measured.count = 0;
+            var head: ?usize = null;
+            var line: ?usize = if (self.text().len == 0) null else 0;
+            while (line) |start| : (line = self.nextLine(start)) {
+                const sent = self.lineKind(start, self.lineMarker(start)) == .user_message;
+                if (head) |opened| if (!sent or self.lineHas(start, user_start_bit)) {
+                    self.measureMessage(opened, start);
+                    head = null;
+                };
+                if (sent and head == null) head = start;
+            }
+            if (head) |opened| self.measureMessage(opened, self.text().len);
+        }
+
+        fn measureMessage(self: *Self, head: usize, end: usize) void {
+            if (end - head >= measured_message_bytes) self.measured.add(head, end, self.widestFrom(head));
         }
 
         fn escape(self: *Self) !void {
@@ -529,24 +594,33 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return cells;
         }
 
-        /// Cells of the sent message holding the line at `offset`: the widest shown line of the message, up to `bubble_text_width`.
-        /// Walks the message's lines only, from its user_start_bit line to its user_end_bit line (or the last user line).
+        /// Cells of the sent message holding the line at `offset`: the widest shown line of the message.
+        /// A message of `measured_message_bytes` or more was measured when the text settled; a shorter one walks its lines.
         fn messageCells(self: *const Self, offset: usize) u16 {
+            if (!self.escapeOwed()) if (self.measured.cellsAt(offset)) |cells| return cells;
             var head = offset;
-            while (!self.lineHas(head, user_start_bit)) {
-                const previous = self.previousLine(head) orelse break;
-                if (self.lineKind(previous, self.lineMarker(previous)) != .user_message) break;
-                head = previous;
-            }
+            while (!self.headsMessage(head)) head = self.previousLine(head).?;
+            return self.widestFrom(head);
+        }
+
+        /// Whether the sent line at `offset` begins its message: it holds user_start_bit, or no sent line precedes it.
+        fn headsMessage(self: *const Self, offset: usize) bool {
+            if (self.lineHas(offset, user_start_bit)) return true;
+            const previous = self.previousLine(offset) orelse return true;
+            return self.lineKind(previous, self.lineMarker(previous)) != .user_message;
+        }
+
+        /// The widest shown line from the message head at `head` through its user_end_bit line, or through the last sent line.
+        fn widestFrom(self: *const Self, head: usize) u16 {
             var widest: usize = 0;
             var line: ?usize = head;
             while (line) |start| {
                 widest = @max(widest, self.shownCells(start, self.lineEnd(start)));
-                if (widest >= bubble_text_width or self.lineHas(start, user_end_bit)) break;
+                if (self.lineHas(start, user_end_bit)) break;
                 line = self.nextLine(start);
                 if (line) |next| if (self.lineKind(next, self.lineMarker(next)) != .user_message) break;
             }
-            return @intCast(@min(widest, bubble_text_width));
+            return std.math.cast(u16, widest) orelse std.math.maxInt(u16);
         }
 
         fn timestampShown(self: *const Self, start: usize, end: usize) bool {
@@ -923,7 +997,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         pub fn adoptWidthMethod(self: *Self, method: gwidth.Method) void {
             std.debug.assert(!self.escapeOwed());
             self.width_method = method;
-            self.escaped = self.currentMark();
+            self.settle();
         }
 
         /// Retains the resident bytes [start, end), moved to the front. The text was escaped before, and a cut that keeps whole
@@ -934,7 +1008,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             std.mem.copyForwards(u8, &self.bytes, self.bytes[start..end]);
             if (styled) std.mem.copyForwards(RetainedStyle, &self.styles, self.styles[start..end]);
             self.length = end - start;
-            self.escaped = self.currentMark();
+            self.settle();
         }
 
         /// Replaces the resident span [start, end) with `added` bytes. The tail moves, then `fill` writes the opened gap with
@@ -956,7 +1030,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             }
             self.length = length;
             fill(context, self.bytes[start..new_end], self.styles[start..new_end]);
-            self.escaped = self.currentMark();
+            self.settle();
         }
 
         pub fn prepend(self: *Self, older: anytype, layout: Layout, height: usize) !bool {
@@ -1002,7 +1076,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             if (styled) self.styles[at] = 0;
             self.length = at + 1;
             self.width_method = source.width_method;
-            self.escaped = self.currentMark();
+            self.settle();
         }
     };
 }
@@ -2471,7 +2545,7 @@ test "SUI-245 the feed is one centred column and a sent message is a right bubbl
         .{ .width = 160, .gutter = 7, .column_x = 38 },
     };
     const Placed = struct { band: Span, text: Span, note_x: ?u16 };
-    // Hand-computed per combo: "› ok" is 4 cells; the 70-word and CJK messages are 72 and 62 cells, wrapping at 56; the two-line one is 20.
+    // Hand-computed per combo: "› ok" is 4 cells; the 70-word, 57-cell and CJK messages are 72, 57 and 62 cells, wrapping at 56; the two-line one is 20.
     const short = [_]Placed{
         .{ .band = .{ .x = 12, .width = 8 }, .text = .{ .x = 14, .width = 4 }, .note_x = null },
         .{ .band = .{ .x = 32, .width = 8 }, .text = .{ .x = 34, .width = 4 }, .note_x = null },
@@ -2499,10 +2573,11 @@ test "SUI-245 the feed is one centred column and a sent message is a right bubbl
         .{ .band = .{ .x = 98, .width = 24 }, .text = .{ .x = 100, .width = 20 }, .note_x = null },
         .{ .band = .{ .x = 98, .width = 24 }, .text = .{ .x = 100, .width = 20 }, .note_x = 124 },
     };
-    // `cjk` counts the 漢 and 字 glyphs the text must show whole.
-    const messages = [_]struct { body: []const u8, cjk: usize, placed: [7]Placed }{
+    // `cjk` counts the 漢 and 字 glyphs the text must show whole. `wrap` is the text a 56-cell bubble carries onto its second row.
+    const messages = [_]struct { body: []const u8, cjk: usize, placed: [7]Placed, wrap: ?[]const u8 = null }{
         .{ .body = "ok", .cjk = 0, .placed = short },
         .{ .body = "abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi ", .cjk = 0, .placed = wrapped },
+        .{ .body = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bcde", .cjk = 0, .placed = wrapped, .wrap = "bcde" },
         .{ .body = "first\n  second longer line", .cjk = 0, .placed = lines },
         .{ .body = "漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字漢字", .cjk = 30, .placed = wrapped },
     };
@@ -2563,6 +2638,13 @@ test "SUI-245 the feed is one centred column and a sent message is a right bubbl
                 if (std.mem.eql(u8, grapheme, "漢") or std.mem.eql(u8, grapheme, "字")) glyphs += 1;
             };
             try testing.expectEqual(message.cjk, glyphs);
+            // A 57-cell line keeps 56 cells on its first row and hangs the rest two cells in on the next.
+            if (message.wrap) |rest| if (placed.text.width == bubble_text_width) {
+                try testing.expectEqual(@as(u16, 4), user_rows);
+                try testing.expectEqualStrings("a", screen.readCell(placed.text.x + 2, 1).?.char.grapheme);
+                try testing.expectEqualStrings("a", screen.readCell(placed.text.x + 51, 1).?.char.grapheme);
+                for (rest, 0..) |byte, index| try testing.expectEqualStrings(&.{byte}, screen.readCell(placed.text.x + 2 + @as(u16, @intCast(index)), 2).?.char.grapheme);
+            };
             // The untinted answer line lies in the column at its left edge.
             try testing.expectEqualStrings("a", screen.readCell(combo.column_x, user_rows).?.char.grapheme);
             try testing.expectEqualStrings("r", screen.readCell(combo.column_x + 5, user_rows).?.char.grapheme);
@@ -2574,4 +2656,271 @@ test "SUI-245 the feed is one centred column and a sent message is a right bubbl
             };
         }
     };
+}
+
+test "SUI-245 a sent bubble hugs its message's widest resident line after every change to the text" {
+    const testing = std.testing;
+    // One printed line of the model: `id` names its sent message (null for an answer line), and `inside` puts its newline in the message.
+    const Line = struct { id: ?u32, text: []const u8, inside: bool };
+    const Shown = struct { id: ?u32, cells: u16 };
+    const Model = struct {
+        lines: [96]Line = undefined,
+        count: usize = 0,
+        pool: [8192]u8 = undefined,
+        used: usize = 0,
+
+        fn generate(self: *@This(), random: std.Random, first_id: u32, most: usize) void {
+            var id = first_id;
+            var bytes: usize = 0;
+            while (self.count + 6 < self.lines.len) {
+                const sent = random.boolean();
+                const count = if (sent) random.intRangeAtMost(usize, 1, 5) else 1;
+                const inside = random.boolean();
+                const start = self.count;
+                for (0..count) |index| {
+                    const last = index + 1 == count;
+                    const length = random.intRangeAtMost(usize, @intFromBool(sent and last and !inside), 80);
+                    if (bytes + length + 1 > most) break;
+                    const text = self.pool[self.used..][0..length];
+                    for (text) |*byte| byte.* = if (random.uintLessThan(u8, 8) == 0) ' ' else 'a' + random.uintLessThan(u8, 26);
+                    self.used += length;
+                    bytes += length + 1;
+                    self.lines[self.count] = .{ .id = if (sent) id else null, .text = text, .inside = inside };
+                    self.count += 1;
+                } else {
+                    id += 1;
+                    continue;
+                }
+                self.count = start;
+                return;
+            }
+        }
+
+        fn entries(self: *const @This()) []const Line {
+            return self.lines[0..self.count];
+        }
+
+        /// Appends `lines` as the writer does; with `closed` false the last sent message is left open.
+        fn write(lines: []const Line, document: anytype, closed: bool) !void {
+            var index: usize = 0;
+            while (index < lines.len) {
+                const line = lines[index];
+                const id = line.id orelse {
+                    try document.append(TerminalText.body_on);
+                    try document.append(line.text);
+                    try document.append(TerminalText.body_off ++ "\n");
+                    index += 1;
+                    continue;
+                };
+                try document.append(TerminalText.user_message_on);
+                while (index < lines.len and lines[index].id == id) : (index += 1) {
+                    try document.append(lines[index].text);
+                    const last = index + 1 == lines.len or lines[index + 1].id != id;
+                    if (!last or lines[index].inside) try document.append("\n");
+                }
+                if (!closed and index == lines.len) return;
+                try document.append(TerminalText.user_message_off);
+                if (!lines[index - 1].inside) try document.append("\n");
+            }
+        }
+
+        fn shown(lines: []const Line, out: []Shown) []Shown {
+            for (lines, out[0..lines.len]) |line, *value| value.* = .{ .id = line.id, .cells = @intCast(line.text.len) };
+            return out[0..lines.len];
+        }
+
+        /// Byte offset of line `index` in the text `write` leaves.
+        fn offset(lines: []const Line, index: usize) usize {
+            var at: usize = 0;
+            for (lines[0..index]) |line| at += line.text.len + 1;
+            return at;
+        }
+    };
+    const Check = struct {
+        const band_colour: vaxis.Color = .{ .index = 8 };
+
+        /// The span the line at `offset` tints on its first drawn row of a 160-cell pane; empty when it draws no bubble.
+        fn band(document: anytype, offset: usize) Span {
+            var cells: [160 * 2]vaxis.Cell = @splat(.{});
+            var screen: vaxis.Screen = .{ .width = 160, .height = 2, .width_method = .unicode, .buf = &cells };
+            const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = 160, .height = 2, .screen = &screen };
+            _ = document.draw(window, .{ .offset = offset }, true, true, .{ .bg = .{ .index = 1 } }, .{ .user_band = band_colour });
+            var first: ?u16 = null;
+            var width: u16 = 0;
+            for (0..160) |column| if (std.meta.eql(screen.readCell(@intCast(column), 0).?.style.bg, band_colour)) {
+                if (first == null) first = @intCast(column);
+                width += 1;
+            };
+            return .{ .x = first orelse 0, .width = width };
+        }
+
+        /// Every line of `document` draws the bubble of its message's widest line in `shown`, both from the widths
+        /// measured when its text settled and from a walk of its lines in an unsettled copy.
+        fn bubbles(document: anytype, shown: []const Shown) !void {
+            try testing.expect(!document.escapeOwed());
+            var walked = document.*;
+            walked.escaped = null;
+            var line: ?usize = if (document.text().len == 0) null else 0;
+            var index: usize = 0;
+            while (line) |offset| : ({
+                line = document.nextLine(offset);
+                index += 1;
+            }) {
+                if (index >= shown.len) return error.TestUnexpectedResult;
+                errdefer std.debug.print("line {d} at {d}: \"{s}\"\n", .{ index, offset, document.text()[offset..document.lineEnd(offset)] });
+                const expected: Span = if (shown[index].id) |id| expected: {
+                    var first = index;
+                    while (first > 0 and shown[first - 1].id == id) first -= 1;
+                    var widest: u16 = 0;
+                    for (shown[first..]) |other| {
+                        if (other.id != id) break;
+                        widest = @max(widest, other.cells);
+                    }
+                    break :expected box(160, 0, widest).band;
+                } else .{ .x = 0, .width = 0 };
+                try testing.expectEqual(expected, band(document, offset));
+                try testing.expectEqual(expected, band(&walked, offset));
+            }
+            try testing.expectEqual(shown.len, index);
+        }
+    };
+    const Fill = struct {
+        source: []const u8,
+        styles: []const RetainedStyle,
+        fn write(self: @This(), bytes: []u8, styles: []RetainedStyle) void {
+            @memcpy(bytes, self.source);
+            @memcpy(styles, self.styles);
+        }
+    };
+    const Long = Sized(4096, true);
+    var shown_buffer: [192]Shown = undefined;
+    var prng: std.Random.DefaultPrng = .init(245);
+    const random = prng.random();
+    for (0..60) |_| {
+        var model: Model = .{};
+        model.generate(random, 0, 3000);
+        const lines = model.entries();
+        const document = try testing.allocator.create(Long);
+        defer testing.allocator.destroy(document);
+
+        // Written then settled, and again with its last message still open and then closed.
+        document.* = .{};
+        try Model.write(lines, document, true);
+        try document.prepare();
+        try Check.bubbles(document, Model.shown(lines, &shown_buffer));
+        if (lines.len != 0 and lines[lines.len - 1].id != null) {
+            document.* = .{};
+            try Model.write(lines, document, false);
+            try document.prepare();
+            try Check.bubbles(document, Model.shown(lines, &shown_buffer));
+            // Closing marks the last byte without changing the mark, so the settled widths stay current.
+            try document.append(TerminalText.user_message_off);
+            try Check.bubbles(document, Model.shown(lines, &shown_buffer));
+            if (!lines[lines.len - 1].inside) {
+                try document.append("\n");
+                try document.prepare();
+                try Check.bubbles(document, Model.shown(lines, &shown_buffer));
+            }
+        }
+
+        // Retained between two line starts, and with its front discarded.
+        if (lines.len >= 2) {
+            const from = random.uintLessThan(usize, lines.len);
+            const to = random.intRangeAtMost(usize, from + 1, lines.len);
+            document.* = .{};
+            try Model.write(lines, document, true);
+            try document.prepare();
+            document.retain(Model.offset(lines, from), Model.offset(lines, to));
+            try Check.bubbles(document, Model.shown(lines[from..to], &shown_buffer));
+            document.* = .{};
+            try Model.write(lines, document, true);
+            try document.prepare();
+            document.discardFront(Model.offset(lines, from));
+            try document.prepare();
+            try Check.bubbles(document, Model.shown(lines[from..], &shown_buffer));
+        }
+
+        // Whole entries of a second document spliced over whole entries of the first, and that document prepended.
+        var other: Model = .{};
+        other.generate(random, 1000, 900);
+        const others = other.entries();
+        const source = try testing.allocator.create(Long);
+        defer testing.allocator.destroy(source);
+        source.* = .{};
+        try Model.write(others, source, true);
+        try source.prepare();
+        {
+            var from = random.uintAtMost(usize, lines.len);
+            while (from > 0 and from < lines.len and lines[from].id != null and lines[from - 1].id == lines[from].id) from -= 1;
+            var to = random.intRangeAtMost(usize, from, lines.len);
+            while (to < lines.len and to > 0 and lines[to].id != null and lines[to - 1].id == lines[to].id) to += 1;
+            var added_from = random.uintAtMost(usize, others.len);
+            while (added_from > 0 and added_from < others.len and others[added_from].id != null and others[added_from - 1].id == others[added_from].id) added_from -= 1;
+            const added_to = others.len;
+            document.* = .{};
+            try Model.write(lines, document, true);
+            try document.prepare();
+            const added_start = Model.offset(others, added_from);
+            const added_end = Model.offset(others, added_to);
+            document.splice(Model.offset(lines, from), Model.offset(lines, to), added_end - added_start, Fill{ .source = source.bytes[added_start..added_end], .styles = source.styles[added_start..added_end] }, Fill.write);
+            var spliced: [192]Line = undefined;
+            const kept = lines[0..from].len;
+            @memcpy(spliced[0..kept], lines[0..from]);
+            @memcpy(spliced[kept..][0 .. added_to - added_from], others[added_from..added_to]);
+            @memcpy(spliced[kept + added_to - added_from ..][0 .. lines.len - to], lines[to..]);
+            try Check.bubbles(document, Model.shown(spliced[0 .. kept + added_to - added_from + lines.len - to], &shown_buffer));
+        }
+        {
+            document.* = .{};
+            try Model.write(lines, document, true);
+            try document.prepare();
+            _ = try document.prepend(source, .{ .width = 160, .method = .unicode }, 20);
+            var joined: [192]Line = undefined;
+            @memcpy(joined[0..others.len], others);
+            @memcpy(joined[others.len..][0..lines.len], lines);
+            try Check.bubbles(document, Model.shown(joined[0 .. others.len + lines.len], &shown_buffer));
+        }
+
+        // Each line copied out in turn, with a tail on it, over a written message and then over the line copied before.
+        document.* = .{};
+        try Model.write(lines, document, true);
+        try document.prepare();
+        var copy: Sized(512, true) = .{};
+        try copy.append(TerminalText.user_message_on ++ "wwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwww" ++ TerminalText.user_message_off ++ "\n");
+        try copy.prepare();
+        try Check.bubbles(&copy, &.{.{ .id = 0, .cells = 90 }});
+        for (lines, 0..) |_, index| {
+            const start = Model.offset(lines, index);
+            copy.copyLine(document, start, document.lineEnd(start), &.{ " · ", "r" });
+            const cells: u16 = @intCast(lines[index].text.len + 4);
+            // The copied line leaves its newline behind, so an empty sent line keeps no sent byte.
+            const id = if (lines[index].text.len == 0) null else lines[index].id;
+            try Check.bubbles(&copy, &.{.{ .id = id, .cells = cells }});
+        }
+    }
+
+    // A full document drops whole graphemes from its front, splitting a line, and an escape rewrites a control byte.
+    var model: Model = .{};
+    model.generate(random, 0, 3000);
+    const lines = model.entries();
+    var small: Sized(1024, true) = .{};
+    try Model.write(lines, &small, true);
+    try small.prepare();
+    const dropped: usize = @intCast(small.origin);
+    var first: usize = 0;
+    while (Model.offset(lines, first + 1) <= dropped) first += 1;
+    var resident: [96]Shown = undefined;
+    const shown = Model.shown(lines[first..], &resident);
+    shown[0].cells -= @intCast(@min(shown[0].cells, dropped - Model.offset(lines, first)));
+    if (shown[0].id != null and shown[0].cells == 0 and !lines[first].inside and (first + 1 == lines.len or lines[first + 1].id != lines[first].id)) shown[0].id = null;
+    try Check.bubbles(&small, shown);
+
+    var escaped: Sized(1024, true) = .{};
+    const control = "\x01xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    try escaped.append(TerminalText.user_message_on ++ control ++ "\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy" ++ TerminalText.user_message_off ++ "\n");
+    try escaped.prepare();
+    var cluster: display_text.Cluster = .{ .raw = "\x01", .method = escaped.width_method };
+    var control_cells: u16 = 0;
+    while (cluster.next()) |piece| control_cells += piece.cells;
+    try Check.bubbles(&escaped, &.{ .{ .id = 0, .cells = control_cells + 60 }, .{ .id = 0, .cells = 59 } });
 }
