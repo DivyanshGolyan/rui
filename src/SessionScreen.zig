@@ -88,7 +88,7 @@ pub fn liveApproval(self: *const Self, command_blocked: bool) ConsentPolicy.Appr
 
 pub fn browse(self: *Self, down: bool, page: bool) void {
     std.debug.assert(self.view != .feed);
-    self.viewed().browse(self.textLayout(), down, if (page) self.height else 1, self.height, null);
+    self.shownPage().browse(self.textLayout(), down, if (page) self.height else 1, self.height, null);
 }
 
 pub fn scrollFeed(self: *Self, rows: i32) void {
@@ -132,10 +132,15 @@ pub fn leaveMessage(self: *Self) !void {
 }
 
 /// The documents a frame draws: the page is the message on the message view and the browsing document otherwise; the consent card previews the browsing document whichever view is open.
-pub const Frame = struct { page: *Document, preview: *Document };
+pub const Frame = struct { page: *const Document, preview: *const Document };
 
 pub fn frame(self: *Self) Frame {
-    return .{ .page = if (self.view == .message) &self.staging else &self.browsing, .preview = &self.browsing };
+    return .{ .page = self.shownPage(), .preview = &self.browsing };
+}
+
+/// Continues the consent preview from `next`, where its last frame stopped.
+pub fn continuePreview(self: *Self, next: Position) void {
+    self.browsing.top = next;
 }
 
 pub fn prepare(self: *Self) !void {
@@ -143,9 +148,8 @@ pub fn prepare(self: *Self) !void {
     try self.staging.prepare();
 }
 
-fn viewed(self: *Self) *Document {
-    std.debug.assert(self.view != .feed);
-    return self.frame().page;
+fn shownPage(self: *Self) *Document {
+    return if (self.view == .message) &self.staging else &self.browsing;
 }
 
 pub fn latest(self: *Self) !void {
@@ -409,6 +413,9 @@ test "every screen verb moves the view as the view table says, reopening a held 
         const pages = screen.frame();
         try std.testing.expectEqual(if (to == .message) &screen.staging else &screen.browsing, pages.page);
         try std.testing.expectEqual(&screen.browsing, pages.preview);
+        screen.continuePreview(.{ .offset = 4 });
+        try std.testing.expectEqual(@as(usize, 4), screen.frame().preview.top.?.offset);
+        try std.testing.expectEqual(pages.page, screen.frame().page);
         // Reopening the held Action keeps how far it was read; opening an Action starts it unread.
         if (want == .reopen_action) try std.testing.expectEqual(@as(usize, 3), screen.action_seen.offset);
         if (want == .open and want.open == .action) try std.testing.expectEqual(@as(usize, 0), screen.action_seen.offset);

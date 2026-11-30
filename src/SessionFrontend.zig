@@ -2958,7 +2958,7 @@ fn dropMessageRequest(self: *Self) void {
 fn expand(self: *Self) !?[session_id.bytes]u8 {
     self.expansion.queued = .none;
     if (self.app_consent.request != null and self.screen.view == .action) {
-        if (self.app_preview.continuation()) |next| self.screen.frame().preview.top = next;
+        if (self.app_preview.continuation()) |next| self.screen.continuePreview(next);
         return null;
     }
     if (self.pagePlace() == .elsewhere) {
