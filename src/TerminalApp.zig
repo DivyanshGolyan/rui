@@ -9,7 +9,8 @@ output: [4096]u8 = undefined,
 previous: [Signals.handled.len]std.posix.Sigaction = undefined,
 attention: Attention = undefined,
 
-pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !void {
+/// Returns the terminal side channel, valid until deinit.
+pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !*Attention {
     self.* = .{};
     Signals.stopped.store(false, .release);
     const action: std.posix.Sigaction = .{
@@ -21,6 +22,7 @@ pub fn init(self: *Self, io: std.Io, environ: *std.process.Environ.Map) !void {
     errdefer self.restoreSignals(.all);
     self.app = try .init(io, std.heap.page_allocator, environ, &self.output);
     self.attention = .{ .vx = &self.app.vx, .out = self.app.tty.writer() };
+    return &self.attention;
 }
 
 pub fn deinit(self: *Self) void {
@@ -94,6 +96,17 @@ pub const Attention = struct {
         if (!self.statuses_shown) return;
         try self.vx.clearProgramStatus(self.out, "rui");
         self.statuses_shown = false;
+    }
+
+    /// Asks for the terminal background colour; `reset` first drops the one Rui painted, as a scheme change needs.
+    pub fn queryGround(self: *Attention, reset: bool) !void {
+        if (reset) try self.out.writeAll(vaxis.ctlseqs.osc11_reset);
+        try self.vx.queryColor(self.out, .bg);
+    }
+
+    /// Puts bytes on the system clipboard through the terminal (OSC 52).
+    pub fn copy(self: *Attention, gpa: std.mem.Allocator, bytes: []const u8) !void {
+        try self.vx.copyToSystemClipboard(self.out, bytes, gpa);
     }
 };
 
@@ -225,4 +238,26 @@ test "App memory reuses replacement text and links across rendered frames" {
         try std.testing.expect(memory.peak <= 32 * 1024 * 1024);
     }
     try std.testing.expectEqual(@as(usize, 0), memory.used);
+}
+
+test "TerminalApp Attention queries the ground and copies through the terminal's bytes" {
+    const allocator = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(allocator);
+    defer environment.deinit();
+    var discard_bytes: [4096]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_bytes);
+    var vx = try vaxis.init(std.testing.io, allocator, &environment, .{});
+    defer vx.deinit(allocator, &discard.writer);
+    var bytes: [128]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    var attention: Attention = .{ .vx = &vx, .out = &out };
+
+    try attention.queryGround(false);
+    try std.testing.expectEqualStrings("\x1b]11;?\x1b\\", out.buffered());
+    out.end = 0;
+    try attention.queryGround(true);
+    try std.testing.expectEqualStrings("\x1b]111\x1b\\\x1b]11;?\x1b\\", out.buffered());
+    out.end = 0;
+    try attention.copy(allocator, "hi");
+    try std.testing.expectEqualStrings("\x1b]52;c;aGk=\x1b\\", out.buffered());
 }
