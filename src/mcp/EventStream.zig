@@ -29,54 +29,74 @@ pub const Step = struct {
     dispatched: bool,
 };
 
+/// What one byte did: the state it leaves the stream in, and whether it closed an event.
+const Move = struct {
+    state: State,
+    dispatched: bool = false,
+};
+
+/// The only writer of `state`: each byte is one transition, and it is assigned here once.
 pub fn next(self: *EventStream, input: []const u8, data: *std.Io.Writer) Error!Step {
     var at: usize = 0;
     while (at < input.len) {
         const byte = input[at];
         at += 1;
+        var state = self.state;
         if (self.bom_read != 3) {
             if (byte == bom[self.bom_read]) {
                 self.bom_read += 1;
                 continue;
             }
             if (self.bom_read != 0) {
-                self.state = .name;
+                state = .name;
                 self.name_len = 0;
                 for (bom[0..self.bom_read]) |mark| self.addName(mark);
             }
             self.bom_read = 3;
         }
-        if (self.after_cr) {
-            self.after_cr = false;
-            if (byte == '\n') continue;
-        }
-        if (byte == '\r' or byte == '\n') {
-            self.after_cr = byte == '\r';
-            if (try self.endLine(data)) return .{ .used = at, .dispatched = true };
-            continue;
-        }
-        switch (self.state) {
-            .line_start => switch (byte) {
-                ':' => self.state = .skip,
-                else => {
-                    self.state = .name;
-                    self.name_len = 0;
-                    self.addName(byte);
-                },
-            },
-            .name => if (byte == ':') {
-                self.startValue(data) catch return error.EventTooLarge;
-                if (self.data_field) self.state = .value_start;
-            } else self.addName(byte),
-            .value_start => {
-                self.state = .value;
-                if (byte != ' ') try self.addValue(data, byte);
-            },
-            .value => try self.addValue(data, byte),
-            .skip => {},
-        }
+        const move = try self.transition(state, byte, data);
+        self.state = move.state;
+        if (move.dispatched) return .{ .used = at, .dispatched = true };
     }
     return .{ .used = at, .dispatched = false };
+}
+
+/// The one decision table for a byte in each state.
+fn transition(self: *EventStream, state: State, byte: u8, data: *std.Io.Writer) Error!Move {
+    if (self.after_cr) {
+        self.after_cr = false;
+        if (byte == '\n') return .{ .state = state };
+    }
+    if (byte == '\r' or byte == '\n') {
+        self.after_cr = byte == '\r';
+        return self.endLine(state, data);
+    }
+    switch (state) {
+        .line_start => switch (byte) {
+            ':' => return .{ .state = .skip },
+            else => {
+                self.name_len = 0;
+                self.addName(byte);
+                return .{ .state = .name };
+            },
+        },
+        .name => {
+            if (byte != ':') {
+                self.addName(byte);
+                return .{ .state = .name };
+            }
+            return .{ .state = try self.startValue(data) };
+        },
+        .value_start => {
+            if (byte != ' ') try self.addValue(data, byte);
+            return .{ .state = .value };
+        },
+        .value => {
+            try self.addValue(data, byte);
+            return .{ .state = .value };
+        },
+        .skip => return .{ .state = .skip },
+    }
 }
 
 fn addName(self: *EventStream, byte: u8) void {
@@ -88,14 +108,13 @@ fn isData(self: *const EventStream) bool {
     return self.name_len == 4 and std.mem.eql(u8, self.name[0..4], "data");
 }
 
-fn startValue(self: *EventStream, data: *std.Io.Writer) std.Io.Writer.Error!void {
+/// Opens the value of a field whose name is complete; returns the state the line continues in.
+fn startValue(self: *EventStream, data: *std.Io.Writer) Error!State {
     self.data_field = self.isData();
-    if (!self.data_field) {
-        self.state = .skip;
-        return;
-    }
-    if (self.has_data) try data.writeByte('\n');
+    if (!self.data_field) return .skip;
+    if (self.has_data) data.writeByte('\n') catch return error.EventTooLarge;
     self.has_data = true;
+    return .value_start;
 }
 
 fn addValue(self: *EventStream, data: *std.Io.Writer, byte: u8) Error!void {
@@ -103,22 +122,20 @@ fn addValue(self: *EventStream, data: *std.Io.Writer, byte: u8) Error!void {
     data.writeByte(byte) catch return error.EventTooLarge;
 }
 
-fn endLine(self: *EventStream, data: *std.Io.Writer) Error!bool {
-    defer self.state = .line_start;
-    switch (self.state) {
+/// A line ends the stream at line_start; a blank line at line_start closes the pending event.
+fn endLine(self: *EventStream, state: State, data: *std.Io.Writer) Error!Move {
+    switch (state) {
         .line_start => {
-            if (!self.has_data) return false;
+            if (!self.has_data) return .{ .state = .line_start };
             self.has_data = false;
-            return true;
+            return .{ .state = .line_start, .dispatched = true };
         },
-        .name => {
-            self.startValue(data) catch return error.EventTooLarge;
-            if (self.state == .skip) self.state = .line_start;
-        },
+        // The line ends here, so the value state startValue returns is not needed.
+        .name => _ = try self.startValue(data),
         .value_start, .value, .skip => {},
     }
     self.data_field = false;
-    return false;
+    return .{ .state = .line_start };
 }
 
 fn collect(body: []const u8, split: usize, out: *std.Io.Writer) !void {
@@ -175,4 +192,81 @@ test "an event larger than the writer is refused" {
     stream = .{};
     data = .fixed(&buffer);
     try std.testing.expectError(error.EventTooLarge, stream.next("data: 1234\ndata\n\n", &data));
+}
+
+const Event = enum { colon, letter, space, line_end };
+
+fn eventByte(event: Event) u8 {
+    return switch (event) {
+        .colon => ':',
+        .letter => 'a',
+        .space => ' ',
+        .line_end => '\n',
+    };
+}
+
+/// Each row feeds `prefix` (which leaves the stream in `from`), then one byte of `event`.
+const Row = struct {
+    from: State,
+    prefix: []const u8,
+    event: Event,
+    state: State,
+    dispatched: bool,
+    /// Everything the stream has written, prefix included.
+    data: []const u8,
+};
+
+const rows = [_]Row{
+    .{ .from = .line_start, .prefix = "", .event = .colon, .state = .skip, .dispatched = false, .data = "" },
+    .{ .from = .line_start, .prefix = "", .event = .letter, .state = .name, .dispatched = false, .data = "" },
+    .{ .from = .line_start, .prefix = "", .event = .space, .state = .name, .dispatched = false, .data = "" },
+    .{ .from = .line_start, .prefix = "", .event = .line_end, .state = .line_start, .dispatched = false, .data = "" },
+    .{ .from = .name, .prefix = "data", .event = .colon, .state = .value_start, .dispatched = false, .data = "" },
+    .{ .from = .name, .prefix = "data", .event = .letter, .state = .name, .dispatched = false, .data = "" },
+    .{ .from = .name, .prefix = "data", .event = .space, .state = .name, .dispatched = false, .data = "" },
+    .{ .from = .name, .prefix = "data", .event = .line_end, .state = .line_start, .dispatched = false, .data = "" },
+    .{ .from = .name, .prefix = "dat", .event = .colon, .state = .skip, .dispatched = false, .data = "" },
+    .{ .from = .name, .prefix = "dat", .event = .letter, .state = .name, .dispatched = false, .data = "" },
+    .{ .from = .name, .prefix = "dat", .event = .space, .state = .name, .dispatched = false, .data = "" },
+    .{ .from = .name, .prefix = "dat", .event = .line_end, .state = .line_start, .dispatched = false, .data = "" },
+    .{ .from = .value_start, .prefix = "data:", .event = .colon, .state = .value, .dispatched = false, .data = ":" },
+    .{ .from = .value_start, .prefix = "data:", .event = .letter, .state = .value, .dispatched = false, .data = "a" },
+    .{ .from = .value_start, .prefix = "data:", .event = .space, .state = .value, .dispatched = false, .data = "" },
+    .{ .from = .value_start, .prefix = "data:", .event = .line_end, .state = .line_start, .dispatched = false, .data = "" },
+    .{ .from = .value, .prefix = "data:v", .event = .colon, .state = .value, .dispatched = false, .data = "v:" },
+    .{ .from = .value, .prefix = "data:v", .event = .letter, .state = .value, .dispatched = false, .data = "va" },
+    .{ .from = .value, .prefix = "data:v", .event = .space, .state = .value, .dispatched = false, .data = "v " },
+    .{ .from = .value, .prefix = "data:v", .event = .line_end, .state = .line_start, .dispatched = false, .data = "v" },
+    .{ .from = .line_start, .prefix = "data:v\n", .event = .line_end, .state = .line_start, .dispatched = true, .data = "v" },
+    .{ .from = .skip, .prefix = ":", .event = .colon, .state = .skip, .dispatched = false, .data = "" },
+    .{ .from = .skip, .prefix = ":", .event = .letter, .state = .skip, .dispatched = false, .data = "" },
+    .{ .from = .skip, .prefix = ":", .event = .space, .state = .skip, .dispatched = false, .data = "" },
+    .{ .from = .skip, .prefix = ":", .event = .line_end, .state = .line_start, .dispatched = false, .data = "" },
+};
+
+test "EXR-117 transition rows: each state takes each byte to its row" {
+    for (rows) |row| {
+        var buffer: [16]u8 = undefined;
+        var data: std.Io.Writer = .fixed(&buffer);
+        var stream: EventStream = .{};
+        const prefix = try stream.next(row.prefix, &data);
+        try std.testing.expectEqual(row.prefix.len, prefix.used);
+        try std.testing.expect(!prefix.dispatched);
+        try std.testing.expectEqual(row.from, stream.state);
+
+        var byte = [_]u8{eventByte(row.event)};
+        const step = try stream.next(&byte, &data);
+        try std.testing.expectEqual(@as(usize, 1), step.used);
+        try std.testing.expectEqual(row.dispatched, step.dispatched);
+        try std.testing.expectEqual(row.state, stream.state);
+        try std.testing.expectEqualStrings(row.data, data.buffered());
+    }
+}
+
+test "EXR-117 coverage: every state and event pair has a row" {
+    for (std.meta.tags(State)) |from| for (std.meta.tags(Event)) |event| {
+        var covered = false;
+        for (rows) |row| covered = covered or (row.from == from and row.event == event);
+        try std.testing.expect(covered);
+    };
 }
