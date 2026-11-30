@@ -58,9 +58,41 @@ jobs:
           RUI_TEST_REQUIRE_ENGINES=sqlite python3 -B tests/ci/live_engine_step.py export mysql \
             "$socket_dir/mysqld.sock" "$mysql_password" "$RUNNER_TEMP/mysql-dialect-check-record"
           python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started"
+      - name: Record the live server baseline
+        run: |
+          set -euo pipefail
+          echo "Runner logical CPUs: $(nproc)"
+          docker exec rui-mysql cat /sys/fs/cgroup/cpu.stat
+          export MYSQL_PWD="$RUI_TEST_MYSQL_ROOT_PASSWORD"
+          docker exec -e MYSQL_PWD rui-mysql mysql -uroot -NB -e "
+            SHOW GLOBAL VARIABLES WHERE Variable_name IN ('innodb_buffer_pool_size',
+              'table_open_cache','table_definition_cache','table_open_cache_instances','thread_cache_size');
+            SHOW GLOBAL STATUS WHERE Variable_name IN ('Connections','Threads_created',
+              'Innodb_buffer_pool_reads','Innodb_buffer_pool_read_requests','Innodb_log_waits',
+              'Opened_tables','Opened_table_definitions','Table_open_cache_hits',
+              'Table_open_cache_misses','Table_open_cache_overflows');"
       - name: Run the full Store gate with live MySQL
         run: |
           set -euo pipefail
           time -p zig build test-store -Dcpu=baseline \
             "-Dci-artifacts=$RUNNER_TEMP/compiled/bin" --summary all
           python3 -B tests/ci/live_engine_step.py verify mysql
+      - name: Attribute the Store run to server CPU, statements and cache churn
+        if: ${{ always() && env.RUI_TEST_MYSQL_ROOT_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          docker exec rui-mysql cat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.peak
+          export MYSQL_PWD="$RUI_TEST_MYSQL_ROOT_PASSWORD"
+          docker exec -e MYSQL_PWD rui-mysql mysql -uroot -NB -e "
+            SHOW GLOBAL STATUS WHERE Variable_name IN ('Connections','Threads_created',
+              'Innodb_buffer_pool_reads','Innodb_buffer_pool_read_requests','Innodb_log_waits',
+              'Opened_tables','Opened_table_definitions','Table_open_cache_hits',
+              'Table_open_cache_misses','Table_open_cache_overflows');
+            SELECT CASE
+              WHEN DIGEST_TEXT IS NULL THEN '(unclassified)'
+              WHEN DIGEST_TEXT LIKE '%touched_oracle%' THEN 'oracle'
+              WHEN DIGEST_TEXT LIKE '%obligation_walk%' THEN 'obligation'
+              ELSE SUBSTRING_INDEX(DIGEST_TEXT, ' ', 1)
+            END AS family, SUM(COUNT_STAR), ROUND(SUM(SUM_TIMER_WAIT) / 1e12, 3)
+            FROM performance_schema.events_statements_summary_by_digest
+            GROUP BY family ORDER BY SUM(SUM_TIMER_WAIT) DESC;"
