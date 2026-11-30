@@ -6063,7 +6063,7 @@ test "Host selection round trips every Store placement and interface through def
             var lease_paths = paths;
             lease_paths.host_directory.len = 0;
             lease_paths.store_identity = result.outcome.ready.facts.store;
-            lease_paths.retainReachableDirectory(io, dir);
+            platform.retainReachableDirectory(&lease_paths, io, dir);
             try std.testing.expectEqualStrings(dir, lease_paths.selector());
             var binding: new_session_selection.Binding = .{};
             try binding.provider.set("openai");
