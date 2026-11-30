@@ -3,6 +3,7 @@ import os
 import pathlib
 import re
 import os_semantics
+import socket
 import socketserver
 import subprocess
 import threading
@@ -73,6 +74,30 @@ class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
 
 
 class Exchange(socketserver.BaseRequestHandler):
+    def splice(self, first):
+        """Passes a live-line upgrade through untouched, both ways, until either side closes."""
+        self.request.settimeout(None)
+        with os_semantics.unix_stream() as backend:
+            backend.connect(str(self.server.backend))
+            backend.sendall(first)
+
+            def pump(source, sink):
+                try:
+                    while part := source.recv(65536):
+                        sink.sendall(part)
+                except OSError:
+                    pass
+                for side in (source, sink):
+                    try:
+                        side.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+            back = threading.Thread(target=pump, args=(backend, self.request))
+            back.start()
+            pump(self.request, backend)
+            back.join(timeout=5)
+
     def handle(self):
         self.request.settimeout(15)
         data = b""
@@ -82,6 +107,8 @@ class Exchange(socketserver.BaseRequestHandler):
             data += part
         head, body = data.split(b"\r\n\r\n", 1)
         fields = dict(line.split(b": ", 1) for line in head.split(b"\r\n")[1:])
+        if b"Upgrade" in fields:
+            return self.splice(head + b"\r\n\r\n" + body)
         length = int(fields[b"Content-Length"])
         while len(body) < length:
             part = self.request.recv(length - len(body))

@@ -5,7 +5,6 @@ const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
 // Test-only: the server side and the ring the round trip drives.
 const intake = @import("line_intake.zig");
-const product_defaults = @import("product_defaults.zig");
 const change_ring = @import("change_ring.zig");
 const socket_fixture = @import("socket_fixture.zig");
 
@@ -224,7 +223,7 @@ test "a line opened through open round trips with the pool: hello, one watched c
     try expectUpgradeHead(try readHead(accepted.socket.handle, &request), &instance, .interactive);
 
     var pool: intake.Pool = .{};
-    pool.attach(wake[1], product_defaults.line_capacity);
+    pool.attach(wake[1], 4);
     defer pool.deinit();
     const index = try pool.open(allocator, instance, accepted.socket.handle, "", .interactive, 0);
     owned = null;

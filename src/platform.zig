@@ -160,13 +160,23 @@ pub const StoreLease = struct {
     pub const LastStop = @import("host_restart.zig").LastStop;
 
     pub fn lastStop(io: std.Io, supplied_path: []const u8) LastStop {
-        const asked = stopRecord(io, supplied_path).wasAsked() orelse return .unknown;
+        const selected = resolveClientSelection(supplied_path);
+        const paths = selected.paths(io) catch return .unknown;
+        return lastStopAt(io, &paths);
+    }
+
+    pub fn lastStopAt(io: std.Io, paths: *const Paths) LastStop {
+        const asked = stopRecordAt(io, paths).wasAsked() orelse return .unknown;
         return if (asked) .asked else .unasked;
     }
 
     pub fn stopRecord(io: std.Io, supplied_path: []const u8) @import("host_drain.zig").Record {
         const selected = resolveClientSelection(supplied_path);
         const paths = selected.paths(io) catch return .unreadable;
+        return stopRecordAt(io, &paths);
+    }
+
+    fn stopRecordAt(io: std.Io, paths: *const Paths) @import("host_drain.zig").Record {
         const directory = if (paths.kind == .mysql) paths.runtimeHint().? else paths.store_identity.slice();
         var dir = std.Io.Dir.cwd().openDir(io, directory, .{}) catch return .unreadable;
         defer dir.close(io);

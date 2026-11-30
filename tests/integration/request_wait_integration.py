@@ -14,6 +14,7 @@ import bash_fixture as bash
 import bash_fixture as recovery
 import canonical_fixture as canonical
 import host_process
+import os_semantics
 import model_fixture as fixture
 from request_routing_cases import capture_routing
 from attached_creation_cases import attached_creation
@@ -29,7 +30,7 @@ def answer(name):
 
 
 @contextlib.contextmanager
-def running(state, name, responses):
+def running(state, name, responses, *host_extra):
     home = state / name
     home.mkdir(mode=0o700)
     store = home / "store"
@@ -39,7 +40,7 @@ def running(state, name, responses):
     host = None
     try:
         host = fixture.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses",
-                                  "--test-phase-trace", observations="request_wait")
+                                  "--test-phase-trace", *host_extra, observations="request_wait")
         yield home, store, endpoint, host, HostDiagnostics(host)
     finally:
         dispose_all(
@@ -201,12 +202,35 @@ def interrupted(state, signum):
         release.set()
 
 
+@contextlib.contextmanager
+def held_line(host):
+    """Holds one interactive live line, so a one-line pool refuses `rui wait` its line."""
+    path = host.rui_ready_fields["socket"]
+    held = os_semantics.unix_stream()
+    try:
+        held.connect(path)
+        held.sendall(("GET /v1/line HTTP/1.1\r\nHost: local\r\nConnection: Upgrade\r\nUpgrade: rui-line/1\r\n"
+                      f"X-Rui-Wire-Version: {host_process.WIRE_VERSION}\r\n\r\n").encode())
+        head = b""
+        while b"\r\n\r\n" not in head:
+            chunk = held.recv(4096)
+            assert chunk, head
+            head += chunk
+        assert head.startswith(b"HTTP/1.1 101 "), head
+        yield
+    finally:
+        held.close()
+
+
 def tier_two(state):
+    # With the only line held, the wait falls back to host_link's polling, whose re-reads
+    # carry the since token; a sibling commit then answers not_modified.
     model_release = threading.Event()
     reply_release = threading.Event()
     first_reply = threading.Event()
     try:
-        with running(state, "tier-two", [(answer("tier two answer"), model_release)]) as (home, store, endpoint, host, diagnostics):
+        with running(state, "tier-two", [(answer("tier two answer"), model_release)],
+                     "--set", "interface.lineCapacity=1") as (home, store, endpoint, host, diagnostics), held_line(host):
             pending(home, store, endpoint, "tier-two")
             observed = []
 

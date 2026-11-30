@@ -64,6 +64,13 @@ pub const Interest = struct {
     list: bool = false,
     chats: Ids(max_chats) = .{},
     commands: Ids(max_commands) = .{},
+
+    /// Following one command: re-read it whenever its Session changes.
+    pub fn command(session: line_wire.Id) Interest {
+        var interest: Interest = .{};
+        interest.commands.add(session);
+        return interest;
+    }
 };
 
 pub const Watch = union(enum) {
