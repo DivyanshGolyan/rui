@@ -555,3 +555,224 @@ test "signal results are independent facts" {
     lifecycle.recordSignal(.delivered);
     try std.testing.expect(lifecycle.signal_failure and lifecycle.group_permission_denied);
 }
+
+const Tag = std.meta.Tag(Process);
+const Setup = enum { running, grace, observed_grace, reaping, observed_reaping, checking_group, gone };
+const PipeSetup = enum { reading, tail, closed };
+const Event = enum {
+    stop,
+    deadline,
+    leader_exit,
+    grace_reached,
+    group_only_leader,
+    reap_same,
+    reap_other,
+    group_absent,
+    pipe_end,
+    pipe_bytes,
+    pipe_failed,
+    seal_failure,
+    signal_failed,
+};
+
+const Expect = struct {
+    process: Tag,
+    stop: StopReason,
+    stdout: Pipe = .reading,
+    capture: CaptureFailure = .none,
+    signal: ?Signal = null,
+    expired: bool = false,
+    status_changed: bool = false,
+    signal_failed: bool = false,
+    retired: bool = false,
+};
+
+const Row = struct { from: Setup, pipe: PipeSetup = .reading, event: Event, expect: Expect };
+
+// Every row is one (state, event) pair the public API accepts. `grace` is a lifecycle
+// stopped before its leader was observed; `observed_grace` saw the leader exit and waits
+// for the group; `reaping` and `observed_reaping` follow the same split. stderr is closed
+// in every row, so `retired` follows stdout alone. Pairs whose call asserts a precondition
+// (observeLeader off a leader-unobserved state, reaped off reaping, and so on) are not rows.
+const owner_rows = [_]Row{
+    .{ .from = .running, .event = .stop, .expect = .{ .process = .grace, .stop = .stopped, .signal = .terminate_group } },
+    .{ .from = .grace, .event = .stop, .expect = .{ .process = .grace, .stop = .stopped } },
+    .{ .from = .observed_grace, .event = .stop, .expect = .{ .process = .grace, .stop = .stopped } },
+    .{ .from = .reaping, .event = .stop, .expect = .{ .process = .reaping, .stop = .stopped } },
+    .{ .from = .observed_reaping, .event = .stop, .expect = .{ .process = .reaping, .stop = .stopped } },
+    .{ .from = .checking_group, .event = .stop, .expect = .{ .process = .checking_group, .stop = .stopped } },
+    .{ .from = .gone, .event = .stop, .expect = .{ .process = .gone, .stop = .stopped } },
+
+    .{ .from = .running, .event = .deadline, .expect = .{ .process = .grace, .stop = .timed_out, .signal = .terminate_group, .expired = true } },
+    .{ .from = .grace, .event = .deadline, .expect = .{ .process = .grace, .stop = .stopped } },
+    .{ .from = .observed_grace, .event = .deadline, .expect = .{ .process = .grace, .stop = .none } },
+    .{ .from = .reaping, .event = .deadline, .expect = .{ .process = .reaping, .stop = .stopped } },
+    .{ .from = .observed_reaping, .event = .deadline, .expect = .{ .process = .reaping, .stop = .none } },
+    .{ .from = .checking_group, .event = .deadline, .expect = .{ .process = .checking_group, .stop = .none } },
+    .{ .from = .gone, .event = .deadline, .expect = .{ .process = .gone, .stop = .none } },
+
+    .{ .from = .running, .event = .leader_exit, .expect = .{ .process = .grace, .stop = .none, .signal = .terminate_group } },
+    .{ .from = .grace, .event = .leader_exit, .expect = .{ .process = .grace, .stop = .stopped } },
+
+    .{ .from = .running, .event = .grace_reached, .expect = .{ .process = .running, .stop = .none } },
+    .{ .from = .grace, .event = .grace_reached, .expect = .{ .process = .reaping, .stop = .stopped, .signal = .kill_group_and_leader } },
+    .{ .from = .observed_grace, .event = .grace_reached, .expect = .{ .process = .reaping, .stop = .none, .signal = .kill_group } },
+    .{ .from = .reaping, .event = .grace_reached, .expect = .{ .process = .reaping, .stop = .stopped } },
+    .{ .from = .observed_reaping, .event = .grace_reached, .expect = .{ .process = .reaping, .stop = .none } },
+    .{ .from = .checking_group, .event = .grace_reached, .expect = .{ .process = .checking_group, .stop = .none } },
+    .{ .from = .gone, .event = .grace_reached, .expect = .{ .process = .gone, .stop = .none } },
+
+    .{ .from = .observed_grace, .event = .group_only_leader, .expect = .{ .process = .reaping, .stop = .none, .signal = .kill_group } },
+
+    .{ .from = .reaping, .event = .reap_same, .expect = .{ .process = .checking_group, .stop = .stopped } },
+    .{ .from = .observed_reaping, .event = .reap_same, .expect = .{ .process = .checking_group, .stop = .none } },
+    .{ .from = .reaping, .event = .reap_other, .expect = .{ .process = .checking_group, .stop = .stopped } },
+    .{ .from = .observed_reaping, .event = .reap_other, .expect = .{ .process = .checking_group, .stop = .none, .status_changed = true } },
+
+    .{ .from = .checking_group, .event = .group_absent, .expect = .{ .process = .gone, .stop = .none } },
+
+    .{ .from = .running, .event = .seal_failure, .expect = .{ .process = .running, .stop = .none, .capture = .seal } },
+    .{ .from = .grace, .event = .seal_failure, .expect = .{ .process = .grace, .stop = .stopped, .capture = .seal } },
+    .{ .from = .observed_grace, .event = .seal_failure, .expect = .{ .process = .grace, .stop = .none, .capture = .seal } },
+    .{ .from = .reaping, .event = .seal_failure, .expect = .{ .process = .reaping, .stop = .stopped, .capture = .seal } },
+    .{ .from = .observed_reaping, .event = .seal_failure, .expect = .{ .process = .reaping, .stop = .none, .capture = .seal } },
+    .{ .from = .checking_group, .event = .seal_failure, .expect = .{ .process = .checking_group, .stop = .none, .capture = .seal } },
+    .{ .from = .gone, .event = .seal_failure, .expect = .{ .process = .gone, .stop = .none, .capture = .seal } },
+
+    .{ .from = .running, .event = .signal_failed, .expect = .{ .process = .running, .stop = .none, .signal_failed = true } },
+    .{ .from = .grace, .event = .signal_failed, .expect = .{ .process = .grace, .stop = .stopped, .signal_failed = true } },
+    .{ .from = .observed_grace, .event = .signal_failed, .expect = .{ .process = .grace, .stop = .none, .signal_failed = true } },
+    .{ .from = .reaping, .event = .signal_failed, .expect = .{ .process = .reaping, .stop = .stopped, .signal_failed = true } },
+    .{ .from = .observed_reaping, .event = .signal_failed, .expect = .{ .process = .reaping, .stop = .none, .signal_failed = true } },
+    .{ .from = .checking_group, .event = .signal_failed, .expect = .{ .process = .checking_group, .stop = .none, .signal_failed = true } },
+    .{ .from = .gone, .event = .signal_failed, .expect = .{ .process = .gone, .stop = .none, .signal_failed = true, .retired = false } },
+
+    .{ .from = .running, .event = .pipe_end, .expect = .{ .process = .running, .stop = .none, .stdout = .{ .closed = .eof } } },
+    .{ .from = .grace, .event = .pipe_end, .expect = .{ .process = .grace, .stop = .stopped, .stdout = .{ .closed = .eof } } },
+    .{ .from = .observed_grace, .event = .pipe_end, .expect = .{ .process = .grace, .stop = .none, .stdout = .{ .closed = .eof } } },
+    .{ .from = .reaping, .event = .pipe_end, .expect = .{ .process = .reaping, .stop = .stopped, .stdout = .{ .closed = .eof } } },
+    .{ .from = .observed_reaping, .event = .pipe_end, .expect = .{ .process = .reaping, .stop = .none, .stdout = .{ .closed = .eof } } },
+    .{ .from = .checking_group, .event = .pipe_end, .expect = .{ .process = .checking_group, .stop = .none, .stdout = .{ .closed = .eof } } },
+    .{ .from = .gone, .event = .pipe_end, .expect = .{ .process = .gone, .stop = .none, .stdout = .{ .closed = .eof }, .retired = true } },
+
+    .{ .from = .running, .event = .pipe_failed, .expect = .{ .process = .grace, .stop = .capture_failed, .stdout = .{ .closed = .failed }, .capture = .write, .signal = .terminate_group } },
+    .{ .from = .grace, .event = .pipe_failed, .expect = .{ .process = .grace, .stop = .stopped, .stdout = .{ .closed = .failed }, .capture = .write } },
+    .{ .from = .observed_grace, .event = .pipe_failed, .expect = .{ .process = .grace, .stop = .capture_failed, .stdout = .{ .closed = .failed }, .capture = .write } },
+    .{ .from = .reaping, .event = .pipe_failed, .expect = .{ .process = .reaping, .stop = .stopped, .stdout = .{ .closed = .failed }, .capture = .write } },
+    .{ .from = .observed_reaping, .event = .pipe_failed, .expect = .{ .process = .reaping, .stop = .capture_failed, .stdout = .{ .closed = .failed }, .capture = .write } },
+    .{ .from = .checking_group, .event = .pipe_failed, .expect = .{ .process = .checking_group, .stop = .capture_failed, .stdout = .{ .closed = .failed }, .capture = .write } },
+    .{ .from = .gone, .event = .pipe_failed, .expect = .{ .process = .gone, .stop = .capture_failed, .stdout = .{ .closed = .failed }, .capture = .write, .retired = true } },
+
+    .{ .from = .running, .pipe = .tail, .event = .pipe_bytes, .expect = .{ .process = .running, .stop = .none, .stdout = .{ .tail = 2 } } },
+    .{ .from = .gone, .pipe = .tail, .event = .pipe_bytes, .expect = .{ .process = .gone, .stop = .none, .stdout = .{ .tail = 2 } } },
+    .{ .from = .running, .pipe = .tail, .event = .pipe_end, .expect = .{ .process = .running, .stop = .none, .stdout = .{ .closed = .failed }, .capture = .read } },
+    .{ .from = .gone, .pipe = .tail, .event = .pipe_end, .expect = .{ .process = .gone, .stop = .none, .stdout = .{ .closed = .failed }, .capture = .read, .retired = true } },
+    .{ .from = .running, .pipe = .tail, .event = .pipe_failed, .expect = .{ .process = .running, .stop = .none, .stdout = .{ .closed = .failed }, .capture = .write } },
+
+    .{ .from = .gone, .pipe = .closed, .event = .signal_failed, .expect = .{ .process = .gone, .stop = .none, .stdout = .{ .closed = .eof }, .signal_failed = true, .retired = true } },
+};
+
+fn setUp(setup: Setup, pipe: PipeSetup) Self {
+    var lifecycle = Self.start(at(0), 100);
+    switch (setup) {
+        .running => {},
+        .grace => _ = lifecycle.requestTermination(.stopped, at(0)),
+        .observed_grace => _ = lifecycle.observeLeader(.{ .exited = 0 }, at(0)),
+        .reaping => {
+            _ = lifecycle.requestTermination(.stopped, at(0));
+            _ = lifecycle.expireGrace(at(100));
+        },
+        .observed_reaping => {
+            _ = lifecycle.observeLeader(.{ .exited = 0 }, at(0));
+            _ = lifecycle.groupHoldsOnlyLeader();
+        },
+        .checking_group => {
+            _ = lifecycle.observeLeader(.{ .exited = 0 }, at(0));
+            _ = lifecycle.groupHoldsOnlyLeader();
+            lifecycle.reaped(.{ .exited = 0 }) catch unreachable;
+        },
+        .gone => {
+            _ = lifecycle.observeLeader(.{ .exited = 0 }, at(0));
+            _ = lifecycle.groupHoldsOnlyLeader();
+            lifecycle.reaped(.{ .exited = 0 }) catch unreachable;
+            lifecycle.groupAbsent();
+        },
+    }
+    switch (pipe) {
+        .reading => {},
+        .tail => lifecycle.beginTail(.stdout, 3),
+        .closed => _ = lifecycle.observePipe(.stdout, .end, at(0)),
+    }
+    _ = lifecycle.observePipe(.stderr, .end, at(0));
+    return lifecycle;
+}
+
+const Got = struct {
+    process: Tag,
+    stop: StopReason,
+    stdout: Pipe,
+    capture: CaptureFailure,
+    signal: ?Signal,
+    expired: bool,
+    status_changed: bool,
+    signal_failed: bool,
+    retired: bool,
+};
+
+fn fire(lifecycle: *Self, event: Event) Got {
+    var signal: ?Signal = null;
+    var expired = false;
+    var status_changed = false;
+    switch (event) {
+        .stop => signal = lifecycle.requestTermination(.stopped, at(10)),
+        .deadline => if (lifecycle.expireDeadline(at(100))) |expiry| {
+            expired = true;
+            signal = expiry.signal;
+        },
+        .leader_exit => signal = lifecycle.observeLeader(.{ .exited = 0 }, at(10)),
+        .grace_reached => signal = lifecycle.expireGrace(at(100)),
+        .group_only_leader => signal = lifecycle.groupHoldsOnlyLeader(),
+        .reap_same => lifecycle.reaped(.{ .exited = 0 }) catch |err| switch (err) {
+            error.BashStatusChanged => status_changed = true,
+        },
+        .reap_other => lifecycle.reaped(.{ .exited = 4 }) catch |err| switch (err) {
+            error.BashStatusChanged => status_changed = true,
+        },
+        .group_absent => lifecycle.groupAbsent(),
+        .pipe_end => signal = lifecycle.observePipe(.stdout, .end, at(10)),
+        .pipe_bytes => signal = lifecycle.observePipe(.stdout, .{ .bytes = 1 }, at(10)),
+        .pipe_failed => signal = lifecycle.observePipe(.stdout, .{ .failed = .write }, at(10)),
+        .seal_failure => lifecycle.recordSealFailure(),
+        .signal_failed => lifecycle.recordSignal(.failed),
+    }
+    return .{
+        .process = std.meta.activeTag(lifecycle.process),
+        .stop = lifecycle.stop_reason,
+        .stdout = lifecycle.pipes.get(.stdout),
+        .capture = lifecycle.capture_failure,
+        .signal = signal,
+        .expired = expired,
+        .status_changed = status_changed,
+        .signal_failed = lifecycle.signalFailed(),
+        .retired = lifecycle.retired(),
+    };
+}
+
+test "EXR-115 every lifecycle state and event lands in its table row" {
+    for (owner_rows, 0..) |row, index| {
+        errdefer std.debug.print("EXR-115 row {d}: from {s}, pipe {s}, event {s}\n", .{
+            index, @tagName(row.from), @tagName(row.pipe), @tagName(row.event),
+        });
+        var lifecycle = setUp(row.from, row.pipe);
+        const got = fire(&lifecycle, row.event);
+        try std.testing.expectEqual(row.expect.process, got.process);
+        try std.testing.expectEqual(row.expect.stop, got.stop);
+        try std.testing.expectEqual(row.expect.stdout, got.stdout);
+        try std.testing.expectEqual(row.expect.capture, got.capture);
+        try std.testing.expectEqual(row.expect.signal, got.signal);
+        try std.testing.expectEqual(row.expect.expired, got.expired);
+        try std.testing.expectEqual(row.expect.status_changed, got.status_changed);
+        try std.testing.expectEqual(row.expect.signal_failed, got.signal_failed);
+        try std.testing.expectEqual(row.expect.retired, got.retired);
+    }
+}
