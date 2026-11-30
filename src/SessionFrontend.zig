@@ -3352,19 +3352,10 @@ fn showStaged(self: *Self) !void {
         inserted += 1;
     }
     if (!complete and inserted == 0) self.reading.fills = self.reading.fills.failed(read, page);
+    window.settle(if (backward) .backward else .forward, read == .opening, .{ .complete = complete, .low = result.low, .high = result.high, .at_start = result.at_start, .at_end = result.at_end });
     if (backward) {
-        window.low = if (complete) result.low else if (window.count != 0) window.entries[0].key else window.low;
-        window.at_start = complete and result.at_start;
-        if (read == .opening) {
-            window.high = result.high;
-            window.at_end = result.at_end;
-            window.forward_partial = false;
-        }
         self.screen.anchor.prepend(window.layoutEntriesWith(self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     } else {
-        window.high = if (complete) result.high else if (window.count != 0) window.entries[window.count - 1].key else window.high;
-        window.at_end = complete and result.at_end;
-        window.forward_partial = !window.at_end;
         self.screen.anchor.append(window.layoutEntriesWith(self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     }
     self.reading.output_started = self.reading.output_started or result.row_count != 0;
@@ -3429,10 +3420,7 @@ fn seedFeed(screen: *Screen, bytes: []const u8) !void {
     try document.prepare();
     const key: feed_window.Key = .{ .position = if (screen.feed.high) |high| high.position + 1 else 1 };
     try screen.feed.append(&.{.{ .key = key, .text = feed_window.Text.fromDocument(document) }});
-    screen.feed.high = key;
-    if (screen.feed.low == null) screen.feed.low = key;
-    screen.feed.at_start = true;
-    screen.feed.at_end = true;
+    screen.feed.settle(.backward, true, .{ .complete = true, .low = screen.feed.low orelse key, .high = key, .at_start = true, .at_end = true });
 }
 
 fn joinReader(self: *Self) ReadEnd {

@@ -81,13 +81,8 @@ field-leak client.StatusFacts.instance
 field-leak codex_credentials.Lease.record
 field-leak connection.Connection.credential
 field-leak core_tools.ReadTranscript.kinds
-field-leak feed_window.Window.at_end
-field-leak feed_window.Window.at_start
 field-leak feed_window.Window.document
 field-leak feed_window.Window.entries
-field-leak feed_window.Window.forward_partial
-field-leak feed_window.Window.high
-field-leak feed_window.Window.low
 field-leak feed_window.Window.opened
 field-leak feed_window.Window.tail_rows
 field-leak find_tools.Call.words
