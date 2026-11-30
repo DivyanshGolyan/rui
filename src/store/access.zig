@@ -115,6 +115,57 @@ const Borrowed = if (poisons) struct {
     fn check(_: *const Borrowed) void {}
 };
 
+const Binding = struct {
+    const Guard = union(enum) {
+        none,
+        exact: u64,
+        at_most: u64,
+        counted,
+    };
+
+    uses_now: bool,
+    guard: Guard,
+    statementFor: *const fn (*engine.Engine) Failure!?engine.Statement,
+    fits: *const fn (*engine.Engine, *const anyopaque, i64) Failure!bool,
+    bind: *const fn (*engine.Engine, ?engine.Statement, *const anyopaque, i64) Failure!void,
+    borrowed: *const fn (*const anyopaque) Borrowed,
+
+    fn of(comptime S: type) *const Binding {
+        const Typed = struct {
+            fn statementFor(e: *engine.Engine) Failure!?engine.Statement {
+                return e.statementFor(S);
+            }
+
+            fn fits(e: *engine.Engine, opaque_args: *const anyopaque, now: i64) Failure!bool {
+                const args: *const S.Args = @ptrCast(@alignCast(opaque_args));
+                return e.fits(S, args, now);
+            }
+
+            fn bind(e: *engine.Engine, statement: ?engine.Statement, opaque_args: *const anyopaque, now: i64) Failure!void {
+                const args: *const S.Args = @ptrCast(@alignCast(opaque_args));
+                return e.bind(statement, S, args, now);
+            }
+
+            fn borrowed(opaque_args: *const anyopaque) Borrowed {
+                const args: *const S.Args = @ptrCast(@alignCast(opaque_args));
+                return .of(S.Args, args);
+            }
+        };
+        return &.{
+            .uses_now = S.uses_now,
+            .guard = if (S.kind == .write and S.guarded) switch (S.expect) {
+                .exact => |exact| .{ .exact = exact.rows },
+                .at_most => |rows| .{ .at_most = rows },
+                .counted => .counted,
+            } else .none,
+            .statementFor = Typed.statementFor,
+            .fits = Typed.fits,
+            .bind = Typed.bind,
+            .borrowed = Typed.borrowed,
+        };
+    }
+};
+
 const TestCount = if (@import("builtin").is_test) u32 else u0;
 
 fn bump(count: *TestCount) void {
@@ -563,9 +614,16 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
         }
 
         fn queueStatement(a: *Self, comptime S: type, args: *const S.Args, runner: Runner, target: @FieldType(Queued, "target")) bool {
+            return a.queueBoundStatement(Binding.of(S), args, runner, target);
+        }
+
+        // A statement needs typed binding and result decoding. Queue ownership,
+        // flushing and transaction timing are shared by all statements in this access.
+        noinline fn queueBoundStatement(a: *Self, binding: *const Binding, args: *const anyopaque, runner: Runner, target: @FieldType(Queued, "target")) bool {
             a.ensureOpen();
             if (a.failure != null) return false;
-            const statement = a.store.engine.statementFor(S) catch |err| {
+            const e = &a.store.engine;
+            const statement = binding.statementFor(e) catch |err| {
                 a.failure = err;
                 return false;
             };
@@ -573,27 +631,27 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
                 a.pass();
                 break;
             };
-            const now = if (S.uses_now) store_core.transactionSecond(a.store) catch |err| {
+            const now = if (binding.uses_now) store_core.transactionSecond(a.store) catch |err| {
                 a.failure = err;
                 return false;
             } else 0;
-            const fits = a.store.engine.fits(S, args, now) catch |err| {
+            const fits = binding.fits(e, args, now) catch |err| {
                 a.failure = err;
                 return false;
             };
             if (pass_plan.flushBefore(0, max_queued, false, fits)) a.pass();
             const slot = a.reserve() orelse return false;
             slot.* = .{ .statement = statement, .run = runner, .target = target };
-            a.store.engine.bind(statement, S, args, now) catch |err| {
-                a.store.engine.discard(statement);
+            binding.bind(e, statement, args, now) catch |err| {
+                e.discard(statement);
                 a.failure = err;
                 return false;
             };
-            slot.borrowed = .of(S.Args, args);
-            if (comptime S.kind == .write and !reads_only and S.guarded) {
-                const e = &a.store.engine;
-                const bound = switch (S.expect) {
-                    .exact => |exact| e.guard(false, exact.rows),
+            if (poisons) slot.borrowed = binding.borrowed(args);
+            if (!reads_only) {
+                const bound = switch (binding.guard) {
+                    .none => false,
+                    .exact => |rows| e.guard(false, rows),
                     .at_most => |rows| e.guard(true, rows),
                     .counted => e.guard(false, target.counted),
                 };

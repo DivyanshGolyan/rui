@@ -27,17 +27,17 @@ jobs:
       suite: ${{ inputs.suite }}
   release_backend:
     if: ${{ !github.event.repository.private && inputs.suite == 'resources' }}
-    name: Cold release backend (${{ matrix.backend }})
+    name: Cold x86 release with ${{ matrix.queue }} statement queue
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
-        backend: [llvm, zig-x86]
+        queue: [original, shared]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ matrix.queue == 'original' && '1e4e43c392d91d7f1e57d79c8a9c207ec2b6ed70' || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup
         with:
@@ -45,8 +45,6 @@ jobs:
           cold: 'true'
           targets: '["host-memory", "cli-image-integration", "current-facts-integration"]'
       - name: Build and package the release target
-        env:
-          BACKEND: ${{ matrix.backend }}
         run: |
           set -euo pipefail
           sha=$(git rev-parse HEAD)
@@ -54,14 +52,18 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           nproc
           git tag v0.999.0 "$sha"
-          options=()
-          if [ "$BACKEND" = zig-x86 ]; then options+=(-Dtrial-x86-link=true); fi
           output="$RUNNER_TEMP/rui-0.999.0-linux-x86_64"
           time -p zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu.2.34 \
-            "${options[@]}" --prefix "$output" --summary all
+            -Dtrial-x86-link=true --prefix "$output" --summary all
           mkdir -p "$RUNNER_TEMP/companion/$(basename "$output")/bin" "$RUNNER_TEMP/release-trial"
           exe="$output/bin/rui"
           debug="$RUNNER_TEMP/companion/$(basename "$output")/bin/rui.debug"
+          size -A "$exe" | tee "$RUNNER_TEMP/release-trial/sections.txt"
+          nm --defined-only -S --radix=d "$exe" | awk '
+            $3 ~ /^[tT]$/ && $4 ~ /^store\./ { bytes += $2; count++ }
+            $3 ~ /^[tT]$/ && $4 ~ /^store\.access\..*queue(Bound)?Statement/ { queue += $2; entries++ }
+            END { printf "Store text %d bytes across %d symbols; queue text %d bytes across %d symbols\n", bytes, count, queue, entries }
+          ' | tee "$RUNNER_TEMP/release-trial/store-symbols.txt"
           objcopy --only-keep-debug "$exe" "$debug"
           objcopy --strip-all "--add-gnu-debuglink=$debug" "$exe"
           tar -czf "$RUNNER_TEMP/$(basename "$output")-debug.tar.gz" -C "$RUNNER_TEMP/companion" "$(basename "$output")"
@@ -94,6 +96,6 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
-          name: release-trial-${{ matrix.backend }}
+          name: release-trial-${{ matrix.queue }}
           path: ${{ runner.temp }}/release-trial
           retention-days: 2
