@@ -268,9 +268,8 @@ fi
         destination = self.root / 'extracted'
         destination.mkdir()
         actor = build_artifact.fetch_native_release('345', 'darwin-arm64', '0.80.0', destination)
-        with patch.object(build_artifact.platform, 'system', return_value='Darwin'):
-            build_artifact.restore(['101'], ['test'], release_actor=actor)
         binaries = build_artifact.roots()['binaries']
+        build_artifact.install_release_actor(actor, binaries, linux=False)
         self.assertEqual((binaries / build_artifact.RELEASE_EXECUTABLE).read_bytes(), release.read_bytes())
         self.assertFalse((binaries / 'rui.debug').exists())
 
