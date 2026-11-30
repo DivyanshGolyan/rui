@@ -40,9 +40,9 @@ test "a pending forward to a gone target is never picked" {
     try std.testing.expect(try storage.deliverChildEnding(ending.turn_id, .{}));
     const forward = (try nextWork(&storage)).?.forward;
     try deleteSessionRow(&storage, parent.slice());
-    try std.testing.expect(try nextWork(&storage) == null);
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
     try std.testing.expect(!try storage.deliverSessionForward(forward, .{}));
-    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(false, storage.isFenced());
 }
 
 test "a child ending owed to a gone parent settles nothing and never fences" {
@@ -57,10 +57,10 @@ test "a child ending owed to a gone parent settles nothing and never fences" {
     try settleChildAnswer(&storage, &tmp, child.slice());
     const ending = (try nextWork(&storage)).?.ending;
     try deleteSessionRow(&storage, parent.slice());
-    try std.testing.expect(try nextWork(&storage) == null);
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
     try std.testing.expect(!try storage.deliverChildEnding(ending.turn_id, .{}));
-    try std.testing.expect(try nextWork(&storage) == null);
-    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
+    try std.testing.expectEqual(false, storage.isFenced());
 }
 
 test "an owed stop of a gone child is skipped and later core work runs" {
@@ -83,8 +83,8 @@ test "an owed stop of a gone child is skipped and later core work runs" {
     try std.testing.expectEqualStrings(later.slice(), next.session.slice());
     var later_stop = try completeSessionStop(next.key.slice(), next.session.slice());
     try std.testing.expect(storage.stopOwedSession(&later_stop, .{}) == .accepted);
-    try std.testing.expect(try nextWork(&storage) == null);
-    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
+    try std.testing.expectEqual(false, storage.isFenced());
 }
 
 test "an owed stop whose cause is gone still stops the child" {
@@ -102,10 +102,10 @@ test "an owed stop whose cause is gone still stops the child" {
     const owed = (try nextWork(&storage)).?.stop;
     try std.testing.expectEqualStrings(child.slice(), owed.session.slice());
     var child_stop = try completeSessionStop(owed.key.slice(), owed.session.slice());
-    try std.testing.expect(storage.stopOwedSession(&child_stop, .{}) == .accepted);
+    try std.testing.expectEqual(.accepted, storage.stopOwedSession(&child_stop, .{}));
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT settled FROM session_stop_owed WHERE child_ref=?1", .{child.slice()}));
-    try std.testing.expect(try nextWork(&storage) == null);
-    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
+    try std.testing.expectEqual(false, storage.isFenced());
 }
 
 test "a Turn ending under a gone parent queues no forward" {
@@ -122,6 +122,6 @@ test "a Turn ending under a gone parent queues no forward" {
     try deleteSessionRow(&storage, parent.slice());
     try settleItemsForTesting(&storage, &tmp, model, &.{answer_item}, "preserved answer");
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_forward", .{}));
-    try std.testing.expect(try nextWork(&storage) == null);
-    try std.testing.expect(!storage.isFenced());
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
+    try std.testing.expectEqual(false, storage.isFenced());
 }
