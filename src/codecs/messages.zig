@@ -1450,30 +1450,44 @@ test "CM-85 an event is whole, ready to emit alone, exactly when it closes a blo
     const text_start = "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}";
     const text_delta = "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}";
     const block_stop = "{\"type\":\"content_block_stop\",\"index\":0}";
+    const message_delta = "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":1}}";
     const message_stop = "{\"type\":\"message_stop\"}";
     const ping = "{\"type\":\"ping\"}";
     const error_event = "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}";
-    const Row = struct { data: []const u8, whole: bool };
-    const rows = [_]Row{
-        .{ .data = start_message, .whole = false },
-        .{ .data = ping, .whole = false },
-        .{ .data = text_start, .whole = false },
-        .{ .data = text_delta, .whole = false },
-        .{ .data = block_stop, .whole = true },
-        .{ .data = message_stop, .whole = true },
+    const malformed = "{\"type\":\"content_block_stop\",\"index\":0}{";
+    const Event = struct { data: []const u8, outcome: []const u8, whole: bool };
+    const sequences = [_][]const Event{
+        &.{
+            .{ .data = start_message, .outcome = accepted, .whole = false },
+            .{ .data = ping, .outcome = accepted, .whole = false },
+            .{ .data = text_start, .outcome = accepted, .whole = false },
+            .{ .data = text_delta, .outcome = accepted, .whole = false },
+            .{ .data = block_stop, .outcome = accepted, .whole = true },
+            .{ .data = message_delta, .outcome = accepted, .whole = false },
+            .{ .data = message_stop, .outcome = accepted, .whole = true },
+            .{ .data = text_start, .outcome = late, .whole = true },
+        },
+        &.{
+            .{ .data = start_message, .outcome = accepted, .whole = false },
+            .{ .data = message_stop, .outcome = contradictory, .whole = true },
+        },
+        &.{
+            .{ .data = start_message, .outcome = accepted, .whole = false },
+            .{ .data = error_event, .outcome = accepted, .whole = true },
+        },
     };
-    var stream = begin(.assistant_response);
-    for (rows) |row| {
-        var out: codec_abi.Normalized = .{};
-        normalize(&stream, row.data, &out);
-        try std.testing.expectEqual(row.whole, out.whole);
+    for (sequences) |sequence| {
+        var stream = begin(.assistant_response);
+        for (sequence) |step_| {
+            var out: codec_abi.Normalized = .{};
+            normalize(&stream, step_.data, &out);
+            try std.testing.expectEqualStrings(step_.outcome, streamOutcome(&out));
+            try std.testing.expectEqual(step_.whole, out.whole);
+        }
     }
     var fault_stream = begin(.assistant_response);
     var fault: codec_abi.Normalized = .{};
-    normalize(&fault_stream, "{", &fault);
+    normalize(&fault_stream, malformed, &fault);
+    try std.testing.expect(!std.mem.eql(u8, accepted, streamOutcome(&fault)));
     try std.testing.expectEqual(true, fault.whole);
-    var error_stream = begin(.assistant_response);
-    var stream_error: codec_abi.Normalized = .{};
-    normalize(&error_stream, error_event, &stream_error);
-    try std.testing.expectEqual(true, stream_error.whole);
 }
