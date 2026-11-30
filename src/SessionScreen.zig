@@ -451,7 +451,7 @@ test "SUI-242 the screen's view follows message, file, latest and action events,
     try std.testing.expectEqual(ViewKind.action, screen.view);
 }
 
-test "SUI-242 a frame's measured size is recorded, and the drawn document is only recorded off the feed" {
+test "SessionScreen records a frame's measured size, and the drawn document only off the feed" {
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
     var tmp = std.testing.tmpDir(.{});
