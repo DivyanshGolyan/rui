@@ -2,7 +2,6 @@
 #   zig build deep-modules -- --update-allow tests/ci/deep_modules.allow
 # An entry whose diagnostic is gone is stale and fails; a diagnostic not listed here fails.
 # The policy ratchet tests/ci/deep_modules_allowance.py fails any growth past trusted main.
-module-cycle call_classification,command_reply,host_settings,mcp,message_agent_arguments,mysql_url_value,protocol,server_mcp_settings,session_list_reply,session_report_reply,store,tool_record
 module-cycle store/Store,store/access,store/domain,store/engine,store/mysql_testing,store/testing,store/tests,store/transition,store/write_batch
 module-cycle store/domain/action,store/domain/action_control,store/domain/action_stop,store/domain/archive_membership,store/domain/command,store/domain/configuration,store/domain/historical,store/domain/model_admission,store/domain/model_settlement,store/domain/reads,store/domain/report,store/domain/skills,store/domain/sourced_input,store/domain/turn
 module-cycle store/mysql_literal,store/rsql,store/schema,store/sqlite
@@ -246,12 +245,12 @@ shallow-module SessionInput
 shallow-module SessionSubmission
 shallow-module app_input
 shallow-module cli_grammar
+shallow-module codecs/json_document
 shallow-module codex_credential_policy
 shallow-module execution
 shallow-module feed_window
 shallow-module history_memo
 shallow-module host_reply
-shallow-module mcp/document
 shallow-module output_format
 shallow-module platform
 shallow-module provider_name
