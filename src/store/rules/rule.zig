@@ -348,8 +348,14 @@ fn Parser(comptime Holes: type) type {
             return terms;
         }
 
+        /// One ORDER BY term. A bare integer would name a projected column by position, and a parameter, text or NULL orders
+        /// nothing, so a term must be an expression the evaluator orders by its value.
         fn orderTerm(self: *Self) Order {
             const value = self.operand();
+            switch (value) {
+                .int, .param, .text, .null_value => self.fail("an ORDER BY term orders by a value; a position or a constant is refused"),
+                else => {},
+            }
             return .{ .value = value, .desc = self.eat(" DESC") };
         }
 
