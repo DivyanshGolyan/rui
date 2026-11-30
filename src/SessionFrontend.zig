@@ -1257,11 +1257,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const queued_note: ?Say = if (message_note) |note| note: {
         if (local_preview) break :note null;
         const key = self.submission.messageKey() orelse break :note null;
-        for (screen.feed.entries[0..screen.feed.count]) |entry| {
-            const entry_key = entry.message_key orelse continue;
-            if (entry.length == 0 and std.mem.eql(u8, &entry_key, &key)) break :note note;
-        }
-        break :note null;
+        break :note if (screen.feed.holdsPlaceholder(key)) note else null;
     } else null;
     self.app_document.present(.{ .caps = caps, .document = if (screen.view == .message) &screen.staging else &screen.browsing });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
@@ -2985,11 +2981,10 @@ fn expand(self: *Self) !?[session_id.bytes]u8 {
 }
 
 fn toggleTool(self: *Self, key: feed_window.Key) void {
-    const open = !self.screen.feed.opened.has(key);
-    if (open and self.screen.feed.opened.full()) {
+    const open = self.screen.feed.toolToggle(key) catch {
         self.notice = Say.attention("64 tool rows are open; close one to open another.");
         return;
-    }
+    };
     self.expansion.queued = .{ .ready = .{ .target = .{ .tool = .{ .key = key, .open = open } }, .asked = self.pageAsked() } };
     if (open) self.notice = Say.quiet("Opening tool output…");
 }
@@ -3353,19 +3348,17 @@ fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Doc
 
 fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
     const window = &self.screen.feed;
-    window.opened.set(key, open);
     const document = try self.init.gpa.create(viewport.Document);
     defer self.init.gpa.destroy(document);
     try self.stagedRow(&self.job.result.rows[0], document);
     while (true) {
-        const index = window.indexOf(key) orelse return;
-        if (window.replace(key, feed_window.Text.fromDocument(document))) |_| {
+        if (window.showTool(key, open, feed_window.Text.fromDocument(document))) |shown| {
+            const index = shown orelse return;
             self.screen.anchor.replace(window.heights(self.screen.textLayout())[index]);
             break;
         } else |_| {}
         const trim = self.screen.anchor.trim(window.heights(self.screen.textLayout()), self.screen.height, window.count -| 1);
         if (trim.drop_front == 0 and trim.drop_back == 0) {
-            window.opened.set(key, !open);
             self.shown_notice.show(Say.attention("Tool output does not fit this view; scroll and try again."), self.nowMs());
             break;
         }
