@@ -134,6 +134,47 @@ const recent_messages = rsql.Read(.{
     .cardinality = .each,
 });
 
+/// One branch of the background list: unresolved background Actions found through `index`, a partial index
+/// whose rows are only live Actions, so the read costs what is running, not the Session's history.
+fn backgroundBranchSql(comptime index: []const u8) []const u8 {
+    return "SELECT a.action_id,a.background_position,a.background_at,a.attempt_at,@payload(call_name) AS tool_name,call_name.digest AS name_digest," ++
+        action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
+        "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at,value.byte_length AS latest_length,value.digest AS latest_digest " ++
+        "FROM action_operation a @index(" ++ index ++ ") " ++
+        "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
+        "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
+        "CROSS JOIN content call_name ON call_name.content_id=tool_call.name_content_id " ++ reads_domain.call_subject_join("tool_call", "call_subject") ++ " " ++
+        "LEFT JOIN action_value latest ON latest.action_id=a.action_id AND latest.ordinal=(SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=a.action_id) " ++
+        "LEFT JOIN content value ON value.content_id=latest.content_id " ++
+        "WHERE a.session_ref=?1 AND a.background_position IS NOT NULL AND a.resolution_code IS NULL";
+}
+
+const background_actions = rsql.Read(.{
+    .sql = backgroundBranchSql("action_operation_unresolved_attempt") ++ " AND a.attempt_ordinal=1 UNION ALL " ++
+        backgroundBranchSql("action_operation_background_ready") ++ " AND a.authorized=1 AND a.attempt_ordinal=0 ORDER BY background_position",
+    .compound = true,
+    .Args = struct { session: []const u8 },
+    .Row = struct {
+        action_id: rsql.Positive,
+        background_position: rsql.Positive,
+        background_at: rsql.Positive,
+        attempt_at: ?rsql.Positive,
+        tool_name: Bounded(tool_defs.max_name_bytes),
+        name_digest: [32]u8,
+        server: ?Bounded(64),
+        call_tool: ?reads_domain.CallTool,
+        call_rejection: ?tool_proposal.Rejection,
+        call_label: ?Description,
+        call_subject: ?reads_domain.CallSubject,
+        call_subject_label: ?Bounded(tool_presentation.max_label_bytes),
+        latest_ordinal: ?rsql.Positive,
+        latest_at: ?rsql.Positive,
+        latest_length: ?u64,
+        latest_digest: ?[32]u8,
+    },
+    .cardinality = .each,
+});
+
 const unresolved_actions = rsql.Read(.{
     .sql = "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.permission_revision,a.authorized,revision.permission_mode,@payload(call_name) AS tool_name," ++
         "call_id.byte_length AS call_id_length,call_id.digest AS call_id_digest,arguments.byte_length AS arguments_length,arguments.digest AS arguments_digest," ++
@@ -268,6 +309,7 @@ pub const current_failures = .{
     .{ selected_queued, error.MessageAdmissionReadFailed },
     .{ recent_messages, error.TurnReadFailed },
     .{ unresolved_actions, error.ActionReadFailed },
+    .{ background_actions, error.ActionReadFailed },
     .{ resolved_actions, error.ActionReadFailed },
     .{ rejected_calls, error.CallReadFailed },
     .{ actionable_permissions, error.ActionReadFailed },
@@ -422,6 +464,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     try readList(a, .resolved_actions, resolved_actions, .{ .session = session_ref }, all, counted.actions != 0, resolvedRow, watched);
     try readList(a, .rejected_calls, rejected_calls, .{ .session = session_ref }, all, counted.rejected != 0, rejectedRow, watched);
     try readList(a, .actionable_permissions, actionable_permissions, .{ .session = session_ref }, all, counted.actions != 0, actionableRow, watched);
+    try readList(a, .background_actions, background_actions, .{ .session = session_ref }, all, true, backgroundRow, watched);
     try watched.call("end", .{});
 }
 
@@ -470,6 +513,38 @@ fn ListRead(comptime Row: type, comptime values: anytype, comptime Watcher: type
 
 fn recentRow(row: *const recent_messages.Row) ValuesError!session_report.Row {
     return .{ .recent_messages = .{ .turn = row.turn_id.get(), .message = row.command_key.slice(), .outcome = row.outcome_code.slice() } };
+}
+
+/// The reported name of a call's tool: an MCP tool's own name under its server, or a built-in's.
+fn reportedTool(tool: []const u8, digest: *const [32]u8, server: ?[]const u8) ValuesError!struct { name: []const u8, built_in: ?built_in_tool.BuiltInTool } {
+    const built_in = actionTool(digest);
+    if (server) |name| {
+        if (!tool_name.valid(name) or built_in != null or !tool_name.valid(tool)) return error.CorruptStore;
+        return .{ .name = tool, .built_in = null };
+    }
+    return .{ .name = @tagName(built_in orelse return error.CorruptStore), .built_in = built_in };
+}
+
+fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.Row {
+    const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
+    const tool = try reportedTool(row.tool_name.slice(), &row.name_digest, server);
+    const latest: ?session_report.Background.Value = if (row.latest_ordinal) |ordinal| .{
+        .ordinal = ordinal.get(),
+        .published_at = (row.latest_at orelse return error.CorruptStore).get(),
+        .text = .{ .length = row.latest_length orelse return error.CorruptStore, .digest = row.latest_digest orelse return error.CorruptStore },
+    } else null;
+    return .{
+        .background_actions = .{
+            .action = row.action_id.get(),
+            .tool = tool.name,
+            .server = server,
+            .presentation = try reads_domain.presentationOf(.{ .tool = row.call_tool, .rejection = row.call_rejection, .label = row.call_label, .subject = row.call_subject, .subject_label = row.call_subject_label }, .{}, null, true, null),
+            .attempted_at = if (row.attempt_at) |at| at.get() else null,
+            .background_at = row.background_at.get(),
+            .values = if (latest) |value| value.ordinal else 0,
+            .latest_value = latest,
+        },
+    };
 }
 
 fn unresolvedRow(row: *const unresolved_actions.Row) ValuesError!session_report.Row {
