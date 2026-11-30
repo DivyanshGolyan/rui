@@ -892,7 +892,7 @@ pub const CurrentReply = union(enum) {
     pub fn decode(io: std.Io, file: std.Io.File, session: []const u8, reply: ReportReply) !CurrentReply {
         return switch (reply) {
             .command => |command| .{ .failure = try decodeReadFailure(command, false) },
-            .report => |report| Current.read(io, file, report.bytes, session, NoAttention{}) catch return error.InvalidObservation,
+            .report => |report| Current.read(io, file, report.bytes, session, null) catch return error.InvalidObservation,
         };
     }
 
@@ -1051,7 +1051,18 @@ pub const Current = struct {
     }
 
     pub fn traverse(self: *const Current, io: std.Io, file: std.Io.File, sink: anytype) !void {
-        _ = try read(io, file, self.bytes, self.settings.reference.slice(), sink);
+        const Sink = @TypeOf(sink);
+        const Adapter = struct {
+            fn visit(context: *anyopaque, item: *const Attention) anyerror!void {
+                const receiver: *Sink = @ptrCast(@alignCast(context));
+                return receiver.*.visit(item.*);
+            }
+        };
+        var receiver = sink;
+        _ = try read(io, file, self.bytes, self.settings.reference.slice(), .{
+            .context = @ptrCast(&receiver),
+            .visit = Adapter.visit,
+        });
     }
 
     pub fn writeJson(self: *const Current, io: std.Io, file: std.Io.File, writer: *std.Io.Writer) !void {
@@ -1103,7 +1114,7 @@ pub const Current = struct {
         try writer.writeAll("]");
     }
 
-    fn read(io: std.Io, file: std.Io.File, bytes: u64, session: []const u8, sink: anytype) !CurrentReply {
+    noinline fn read(io: std.Io, file: std.Io.File, bytes: u64, session: []const u8, visitor: ?AttentionVisitor) !CurrentReply {
         const RecentRows = struct {
             rows: [10]Recent = undefined,
             count: usize = 0,
@@ -1151,7 +1162,7 @@ pub const Current = struct {
         var token_allocator = std.heap.FixedBufferAllocator.init(&token_storage);
         var reader = std.json.Reader.init(scanner_allocator.allocator(), &body.interface);
         defer reader.deinit();
-        var source: CurrentSource(@TypeOf(sink)) = .{ .reader = &reader, .sink = sink };
+        var source: CurrentSource = .{ .reader = &reader, .visitor = visitor };
         const wire = try std.json.parseFromTokenSourceLeaky(Wire, token_allocator.allocator(), &source, .{ .ignore_unknown_fields = true });
         if (body.remaining != .nothing or !wire.version.eql(protocol.wire_version) or wire.since != null) return error.InvalidObservation;
         const execution = wire.execution;
@@ -1202,8 +1213,9 @@ pub const Current = struct {
     }
 };
 
-const NoAttention = struct {
-    fn visit(_: @This(), _: Current.Attention) !void {}
+const AttentionVisitor = struct {
+    context: *anyopaque,
+    visit: *const fn (*anyopaque, *const Current.Attention) anyerror!void,
 };
 
 fn ReportNumber(comptime allow_zero: bool) type {
@@ -1250,27 +1262,25 @@ const ReportTools = struct {
     }
 };
 
-fn CurrentSource(comptime Sink: type) type {
-    return struct {
-        reader: *std.json.Reader,
-        sink: Sink,
-        pub const NextError = anyerror;
-        pub const PeekError = anyerror;
-        pub const AllocError = anyerror;
-        pub fn next(self: *@This()) !std.json.Token {
-            return self.reader.next();
-        }
-        pub fn peekNextTokenType(self: *@This()) !std.json.TokenType {
-            return self.reader.peekNextTokenType();
-        }
-        pub fn nextAllocMax(self: *@This(), allocator: std.mem.Allocator, when: std.json.AllocWhen, limit: usize) !std.json.Token {
-            return self.reader.nextAllocMax(allocator, when, limit);
-        }
-        pub fn skipValue(self: *@This()) !void {
-            return self.reader.skipValue();
-        }
-    };
-}
+const CurrentSource = struct {
+    reader: *std.json.Reader,
+    visitor: ?AttentionVisitor,
+    pub const NextError = anyerror;
+    pub const PeekError = anyerror;
+    pub const AllocError = anyerror;
+    pub fn next(self: *CurrentSource) !std.json.Token {
+        return self.reader.next();
+    }
+    pub fn peekNextTokenType(self: *CurrentSource) !std.json.TokenType {
+        return self.reader.peekNextTokenType();
+    }
+    pub fn nextAllocMax(self: *CurrentSource, allocator: std.mem.Allocator, when: std.json.AllocWhen, limit: usize) !std.json.Token {
+        return self.reader.nextAllocMax(allocator, when, limit);
+    }
+    pub fn skipValue(self: *CurrentSource) !void {
+        return self.reader.skipValue();
+    }
+};
 
 fn AttentionRows(comptime tag: std.meta.Tag(Current.Attention)) type {
     return struct {
@@ -1308,7 +1318,10 @@ fn AttentionRows(comptime tag: std.meta.Tag(Current.Attention)) type {
                     result.indeterminate += 1;
                     if (result.first_indeterminate == null) result.first_indeterminate = row.action.value;
                 }
-                try source.sink.visit(@unionInit(Current.Attention, @tagName(tag), row));
+                if (source.visitor) |visitor| {
+                    const item = @unionInit(Current.Attention, @tagName(tag), row);
+                    try visitor.visit(visitor.context, &item);
+                }
                 result.count += 1;
             }
             _ = try source.next();
