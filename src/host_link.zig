@@ -11,6 +11,7 @@ const std = @import("std");
 const host_restart = @import("host_restart.zig");
 const line = @import("line.zig");
 const line_wire = @import("line_wire.zig");
+const request_wait = @import("request_wait.zig");
 const ticket_ledger = @import("ticket_ledger.zig");
 
 const max_chats = 4;
@@ -26,8 +27,6 @@ const redial_min_ms = 250;
 const redial_max_ms = 4_000;
 const list_poll_ms = 1_000;
 const chat_poll_ms = 250;
-const command_poll_first_ms = 250;
-const command_poll_max_ms = 2_000;
 
 pub const Slot = enum { line, host_read, target0, target1, target2, target3, target4, target5, target6, target7, target8 };
 const target_slots = [max_targets]Slot{ .target0, .target1, .target2, .target3, .target4, .target5, .target6, .target7, .target8 };
@@ -64,6 +63,13 @@ pub const Interest = struct {
     list: bool = false,
     chats: Ids(max_chats) = .{},
     commands: Ids(max_commands) = .{},
+
+    /// Following one command: re-read it whenever its Session changes.
+    pub fn command(session: line_wire.Id) Interest {
+        var interest: Interest = .{};
+        interest.commands.add(session);
+        return interest;
+    }
 };
 
 pub const Watch = union(enum) {
@@ -420,7 +426,7 @@ pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
 
 /// The next instant `update(.tick)` must run, or null when nothing is timed.
 pub fn deadline(state: *const State) ?u64 {
-    const failed_due = if (readable(state)) retryDue(state) else null;
+    const failed_due = if (reads(state)) retryDue(state) else null;
     return earliest(failed_due, switch (state.link) {
         .open => |open| open.last_frame_ms + line.ping_interval_ms + silence_grace_ms,
         .backoff => |retry| retry.until_ms,
@@ -445,7 +451,9 @@ fn admits(state: *const State, ticket: Ticket) bool {
     return state.tickets.admit(ticket, .read) == .apply;
 }
 
-fn readable(state: *const State) bool {
+/// Whether the link issues reads now: over an open line, or on its polling schedule. Otherwise
+/// (dialing, held, a lost Host, a failed Store, idle) a caller that must not wait reads itself.
+pub fn reads(state: *const State) bool {
     return switch (state.link) {
         .open, .polling => true,
         else => false,
@@ -501,7 +509,7 @@ fn settleProbe(state: *State, out: *Effects) void {
 // A read is sent only once the instance is known, so no answer can come from a Host the
 // link has not identified.
 fn flushDirty(state: *State, now_ms: u64, out: *Effects) void {
-    if (!readable(state)) return;
+    if (!reads(state)) return;
     const instance = state.instance orelse return;
     for (target_slots, 0..) |slot, index| {
         if (state.watched[index]) |*watched| {
@@ -594,7 +602,7 @@ fn onHolds(state: *State, now_ms: u64, out: *Effects) void {
 }
 
 fn onTick(state: *State, now_ms: u64, out: *Effects) void {
-    if (readable(state)) {
+    if (reads(state)) {
         for (&state.watched) |*slot| {
             if (slot.*) |*watched| watched.on(.retry_due, now_ms);
         }
@@ -837,7 +845,7 @@ fn pollIntervalMs(target: Target, polls: u8) u64 {
     return switch (target) {
         .list => list_poll_ms,
         .chat => chat_poll_ms,
-        .command => @min(command_poll_max_ms, @as(u64, command_poll_first_ms) << @min(polls, 4)),
+        .command => request_wait.pollDelayMs(polls),
     };
 }
 
@@ -904,8 +912,8 @@ fn chatInterest(id: line_wire.Id) Interest {
 
 fn expectInvariants(state: *const State, effects: Effects) !void {
     if (state.watched[0]) |watched| {
-        if (watched.phase == .dirty) try std.testing.expect(!readable(state) or state.instance == null);
-        if (watched.phase == .failed and readable(state)) {
+        if (watched.phase == .dirty) try std.testing.expect(!reads(state) or state.instance == null);
+        if (watched.phase == .failed and reads(state)) {
             try std.testing.expect((deadline(state) orelse return error.TestUnexpectedResult) <= watched.retry_ms);
         }
     }
@@ -1271,17 +1279,17 @@ test "no read is sent before the instance is known, and each read is bound to th
 
         // Host A is replaced: A's read is refused by B, the probe finds B, and every read A
         // still owes is dropped while the next ones are bound to B.
-        var reads: [2]Ticket = undefined;
+        var rereads: [2]Ticket = undefined;
         var n: usize = 0;
         for (learned.slice()) |effect| {
             if (effect == .reread) {
-                reads[n] = effect.reread.ticket;
+                rereads[n] = effect.reread.ticket;
                 n += 1;
             }
         }
-        const host = readHostTicket(step(&state, .{ .read_failed = reads[0] }, 2)) orelse return error.TestUnexpectedResult;
+        const host = readHostTicket(step(&state, .{ .read_failed = rereads[0] }, 2)) orelse return error.TestUnexpectedResult;
         _ = step(&state, .{ .host_read = .{ .ticket = host, .seen = .up, .instance = instance_b, .start_available = true } }, 3);
-        try std.testing.expect(!admits(&state, reads[1]));
+        try std.testing.expect(!admits(&state, rereads[1]));
         const redial = deadline(&state) orelse return error.TestUnexpectedResult;
         const again = dialTicket(step(&state, .tick, redial)) orelse return error.TestUnexpectedResult;
         const polled = step(&state, .{ .dialed = .{ .ticket = again, .outcome = outcome } }, redial);

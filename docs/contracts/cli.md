@@ -17,7 +17,9 @@ Renaming adds no runtime entity or authority, deeper hierarchy or compatibility 
 The live human conversation mode handles input, approvals and resume while attached.
 The non-interactive mode serves agents and scripts: mutations return admission receipts, reads observe once and content reads explicitly stream saved bytes.
 There is no compatibility waiting mode.
-`request wait` is a client-side observation loop for one fixed request, not a Host waiting route: it never starts, resumes or retargets work and holds no capture record or Host resource between reads.
+`request wait` is a client-side observation loop for one fixed request, not a Host waiting route: it never starts, resumes or retargets work and holds no capture record between reads.
+Between reads it holds at most one background live line watching the request's Session, and re-reads only when that Session changes; when the Host refuses the line (the pool's interactive reserve) or has none, it re-reads on a 250 ms to 2 s schedule instead ([inspection](inspection.md)).
+A Host that has stopped ends the wait as a failed read, since `request wait` never starts one.
 Sessions should use Message delivery and end their turn rather than hold a Bash execution slot waiting.
 
 `request` means a submitted caller command, not a provider model request.
