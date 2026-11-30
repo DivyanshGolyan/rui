@@ -28,8 +28,7 @@ pub const Places = struct {
         places.used = 0;
         places.word = .{ .len = 0 };
         var quote: Quote = .none;
-        var enclosing: [max_nesting]Quote = undefined;
-        var depth: usize = 0;
+        var substitutions: Substitutions = .{};
         var index: usize = 0;
         while (index < command.len and places.count < max_paths) {
             const byte = command[index];
@@ -41,24 +40,22 @@ pub const Places = struct {
                     places.word.add(command[index]);
                     index += 1;
                 }
-            } else if (byte == '$' and index < command.len and command[index] == '(') {
+            } else if (substitutions.opener(command, index - 1)) |closer| {
                 // The text before a substitution joins its output, so it names no fixed place.
                 places.word = .{ .len = 0 };
-                index += 1;
-                if (depth < max_nesting) enclosing[depth] = quote;
-                depth += 1;
+                if (closer == ')') index += 1;
+                substitutions.open(quote, closer);
                 quote = .none;
             } else if (quote == .double) {
                 if (byte == '"') quote = .none else places.word.add(byte);
-            } else if (byte == ')' and depth > 0) {
+            } else if (substitutions.closes(byte)) {
                 places.keepWord(workspace, home);
-                depth -= 1;
-                quote = if (depth < max_nesting) enclosing[depth] else .none;
+                quote = substitutions.close();
                 places.word.expanded = true;
             } else switch (byte) {
                 '\'' => quote = .single,
                 '"' => quote = .double,
-                ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')', '<', '>', '`' => places.keepWord(workspace, home),
+                ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')', '<', '>' => places.keepWord(workspace, home),
                 else => places.word.add(byte),
             }
         }
@@ -94,10 +91,44 @@ pub const Places = struct {
     }
 };
 
-/// Substitutions nested deeper than this lose their enclosing quote, which only changes how far one word runs.
+/// Substitutions nested deeper than this lose their enclosing quote and closer, which only changes how far one word runs.
 const max_nesting = 8;
 
 const Quote = enum { none, single, double };
+
+/// The open command substitutions, `$(…)` and `` `…` ``, innermost last: each keeps the quote it opened in, which its
+/// closer restores, so a substitution's command is scanned in both forms, quoted or not.
+const Substitutions = struct {
+    depth: usize = 0,
+    stack: [max_nesting]Open = undefined,
+
+    const Open = struct { quote: Quote, closer: u8 };
+
+    /// The closer of a substitution that opens at `command[at]`, or null. A backtick closes an open backtick
+    /// substitution rather than opening one, as backticks nest only when escaped.
+    fn opener(substitutions: *const Substitutions, command: []const u8, at: usize) ?u8 {
+        if (command[at] == '`') return if (substitutions.closes('`')) null else '`';
+        if (command[at] == '$' and at + 1 < command.len and command[at + 1] == '(') return ')';
+        return null;
+    }
+
+    fn open(substitutions: *Substitutions, quote: Quote, closer: u8) void {
+        if (substitutions.depth < max_nesting) substitutions.stack[substitutions.depth] = .{ .quote = quote, .closer = closer };
+        substitutions.depth += 1;
+    }
+
+    fn closes(substitutions: *const Substitutions, byte: u8) bool {
+        if (substitutions.depth == 0) return false;
+        if (substitutions.depth > max_nesting) return byte == ')' or byte == '`';
+        return substitutions.stack[substitutions.depth - 1].closer == byte;
+    }
+
+    /// Closes the innermost substitution and returns the quote it opened in.
+    fn close(substitutions: *Substitutions) Quote {
+        substitutions.depth -= 1;
+        return if (substitutions.depth < max_nesting) substitutions.stack[substitutions.depth].quote else .none;
+    }
+};
 
 /// The word being lexed. A word longer than any place is dropped whole, as is one joined to a substitution's output.
 const Word = struct {
@@ -198,6 +229,14 @@ const rows = [_]Row{
     .{ .command = "cat \"$(cat a/b)\"/suffix e/f", .expected = &.{ "/w/a/b", "/w/e/f" } },
     .{ .command = "echo \"$(cat \"$(ls x/y)\" 'p q/r')\" z/w", .expected = &.{ "/w/x/y", "/w/p q/r", "/w/z/w" } },
     .{ .command = "`cat a/b`", .expected = &.{"/w/a/b"} },
+    .{ .command = "echo \"`cat a/b`\"", .expected = &.{"/w/a/b"} },
+    .{ .command = "echo \"`cat a/b`\"; cat c/d", .expected = &.{ "/w/a/b", "/w/c/d" } },
+    .{ .command = "cat \"`cat a/b`\"/suffix e/f", .expected = &.{ "/w/a/b", "/w/e/f" } },
+    .{ .command = "cat `cat a/b`/suffix e/f", .expected = &.{ "/w/a/b", "/w/e/f" } },
+    .{ .command = "x/y`cat a/b`", .expected = &.{"/w/a/b"} },
+    .{ .command = "echo \"$(cat `ls a/b` c/d)\" e/f", .expected = &.{ "/w/a/b", "/w/c/d", "/w/e/f" } },
+    .{ .command = "echo \"`cat \"p q/r\"`\" z/w", .expected = &.{ "/w/p q/r", "/w/z/w" } },
+    .{ .command = "cat '`x`/y'", .expected = &.{"/w/`x`/y"} },
     .{ .command = "cat $HOME/x", .expected = &.{} },
     .{ .command = "cat ${D}/x", .expected = &.{} },
     .{ .command = "ls *.zig", .expected = &.{} },
