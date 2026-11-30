@@ -229,7 +229,7 @@ test "EXR-100 each connection's model list is published and rendered on its own"
 }
 
 test "EXR-100 model-list asks before one take fold into one true take" {
-    var lists: Self = .init(std.testing.io, std.testing.allocator, &providers_module.none);
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &providers_module.none, &.{});
     defer lists.deinit();
     try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
     _ = lists.request(null);

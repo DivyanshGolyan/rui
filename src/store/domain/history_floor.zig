@@ -6,6 +6,7 @@ const model_capability = @import("../../model_capability.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const rsql = @import("../rsql.zig");
 const tool_fulfillment = @import("tool_fulfillment.zig");
+const rules = @import("../rules/rule.zig");
 const content_parts = @import("content_parts.zig");
 const content_domain = @import("content.zig");
 const store_core = @import("../Store.zig");
@@ -128,8 +129,8 @@ const units = rsql.Read(.{
         "JOIN conversation_entry e @index(conversation_entry_history) ON e.session_ref=current.session_ref " ++
         "JOIN content ON content.content_id=e.content_id " ++
         "WHERE current.operation_id=?1 AND e.session_position<?2 AND e.session_position>?3 AND e.entry_kind=1 AND e.session_position!=?4 UNION ALL " ++
-        "SELECT o.admission_position,NULL,(SELECT max(result.form) FROM action_operation a JOIN content result ON result.content_id=" ++ tool_fulfillment.actionContentSql("a") ++ " WHERE a.parent_operation_id=o.operation_id),NULL,NULL,(" ++ item_bytes_sql ++ " WHERE i.operation_id=o.operation_id)+" ++
-        "coalesce((SELECT sum(result.byte_length) FROM action_operation a JOIN content result ON result.content_id=" ++ tool_fulfillment.actionContentSql("a") ++ " " ++
+        "SELECT o.admission_position,NULL,(SELECT max(result.form) FROM action_operation a JOIN content result ON result.content_id=" ++ rules.render(tool_fulfillment.actionContent("a")) ++ " WHERE a.parent_operation_id=o.operation_id),NULL,NULL,(" ++ item_bytes_sql ++ " WHERE i.operation_id=o.operation_id)+" ++
+        "coalesce((SELECT sum(result.byte_length) FROM action_operation a JOIN content result ON result.content_id=" ++ rules.render(tool_fulfillment.actionContent("a")) ++ " " ++
         "WHERE a.parent_operation_id=o.operation_id),0) FROM model_operation current " ++
         "JOIN model_operation o @index(model_operation_context_history) ON o.session_ref=current.session_ref " ++
         "WHERE current.operation_id=?1 AND o.admission_position<?2 AND o.admission_position>?3 AND o.admission_position>?5 AND " ++
@@ -145,7 +146,7 @@ const result_parts = rsql.Read(.{
     .sql = "SELECT a.action_id,c.content_id,c.form,c.digest,c.byte_length FROM model_operation current " ++
         "JOIN model_operation parent ON parent.session_ref=current.session_ref AND parent.admission_position=?2 " ++
         "JOIN action_operation a ON a.parent_operation_id=parent.operation_id " ++
-        "JOIN content c ON c.content_id=" ++ tool_fulfillment.actionContentSql("a") ++ " " ++
+        "JOIN content c ON c.content_id=" ++ rules.render(tool_fulfillment.actionContent("a")) ++ " " ++
         "WHERE current.operation_id=?1 AND a.action_id>?3 AND c.form<>0 ORDER BY a.action_id LIMIT 16",
     .Args = struct { operation: u64, position: u64, after: u64 },
     .Row = struct { action_id: u64, content_id: u64, form: u8, digest: [32]u8, byte_length: u64 },

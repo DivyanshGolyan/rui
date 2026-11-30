@@ -43,6 +43,7 @@ pub const Seen = struct {
     connections: u32 = 0,
     rst_received: u32 = 0,
     pings_received: u32 = 0,
+    ping_acks: u32 = 0,
     max_stream_window: i32 = 0,
     max_connection_window: i32 = 0,
 };
@@ -462,6 +463,12 @@ pub fn reset(self: *Peer, stream: *Stream, code: u32) void {
     _ = c.nghttp2_submit_rst_stream(stream.connection.session, c.NGHTTP2_FLAG_NONE, stream.id, code);
 }
 
+/// A PING whose acknowledgement shows the client has read every frame sent before it.
+pub fn ping(self: *Peer, connection: *Connection) void {
+    _ = self;
+    _ = c.nghttp2_submit_ping(connection.session, c.NGHTTP2_FLAG_NONE, null);
+}
+
 pub fn goaway(self: *Peer, connection: *Connection, last_stream_id: i32, code: u32) void {
     _ = self;
     _ = c.nghttp2_submit_goaway(connection.session, c.NGHTTP2_FLAG_NONE, last_stream_id, code, null, 0);
@@ -550,6 +557,8 @@ fn onFrameRecv(session: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, u
         c.NGHTTP2_RST_STREAM => peer.seen.rst_received += 1,
         c.NGHTTP2_PING => if (frame.*.hd.flags & c.NGHTTP2_FLAG_ACK == 0) {
             peer.seen.pings_received += 1;
+        } else {
+            peer.seen.ping_acks += 1;
         },
         c.NGHTTP2_HEADERS, c.NGHTTP2_DATA => if (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM != 0) {
             const stream = streamOf(session, frame.*.hd.stream_id) orelse return 0;

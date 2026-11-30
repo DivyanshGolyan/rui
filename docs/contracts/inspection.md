@@ -167,7 +167,8 @@ A connection's `models.allow`, when set, filters each source; `known` describes 
 The ChatGPT device sign-in has no list, and a key connection that does not declare `models.list` as `openai` has none either; both answer `catalog` with the catalog's OpenAI IDs.
 The execution owner's HTTP/2 Client fetches provider lists (`GET BASE/models`, a ChatGPT plan's `GET https://api.openai.com/v1/models`) and the unauthenticated `https://models.dev/api.json` at Host start and on every model-list request, unless already in flight; each has its own stream beyond Active Capacity and reserves no model slot.
 The plan's GET borrows a lease from the Host's one sign-in worker only when no model slot waits for it, never waits for a refresh and forces none on a 401; without a usable sign-in the lease fails.
-A source is `pending` while the initial fetch runs, `live` with the provider's IDs (at most 512, 16 KiB per connection, held in Host memory), or `catalog_fallback` when the fetch or lease failed, answered otherwise or exceeded the bound; a refresh keeps the previous provider source in flight.
+A source is `pending` while the initial fetch runs and `live` with the provider's IDs (at most 512, 16 KiB per connection, held in Host memory) after success.
+An unsuccessful initial fetch or lease publishes `catalog_fallback`. A refresh of an existing live list retains its source and IDs while in flight and after failure.
 The reply signals refresh, then reads one Store fact generation and renders it with the retained provider lists without waiting for the network; the Host retains no fact snapshot between requests.
 
 The models.dev fetch sends `If-None-Match` with the saved ETag (at most 512 bytes; an oversized or duplicate response ETag refuses the refresh) and caps its body at 16 MiB.

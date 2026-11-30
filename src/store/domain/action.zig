@@ -23,6 +23,7 @@ const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const turn_domain = @import("turn.zig");
 const forward_domain = @import("forward.zig");
+const session_link = @import("session_link.zig");
 const ContentReference = content_domain.ContentReference;
 const Faults = store_core.Faults;
 
@@ -166,25 +167,33 @@ fn nonBashCallSql(comptime first: u8) []const u8 {
     return "(" ++ coreCallSql(first) ++ " OR EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.notDefaultTest("tool.owner", "tool.name") ++ "))";
 }
 
-fn messageDeclinesApprovalWithIndexSql(comptime action: []const u8, comptime index: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM message_admission m" ++ index ++ " WHERE m.session_ref=" ++ action ++ ".session_ref AND " ++ rules.render(sourced_input.message("m")) ++ " AND m.admission_position>" ++ action ++ ".approval_position)";
+/// A person's or peer's Message arrived after the approval was asked, which declines it; `index` names the hint the statement reads it by.
+fn messageDeclinesApproval(comptime action: []const u8, comptime index: ?[]const u8) rules.Expr {
+    return rules.of("EXISTS(SELECT 1 FROM message_admission m @index({index}) WHERE m.session_ref={action}.session_ref AND {message} AND m.admission_position>{action}.approval_position)", .{
+        .index = index,
+        .action = action,
+        .message = sourced_input.message("m"),
+    });
 }
 
-pub fn messageDeclinesApprovalSql(comptime action: []const u8) []const u8 {
-    return messageDeclinesApprovalWithIndexSql(action, "");
+/// An approval can still take a person's decision: unauthorized, unresolved, its Turn open or the Action backgrounded, and no Message declined it.
+pub fn externalDecisionEligible(comptime action: []const u8, comptime turn: []const u8) rules.Expr {
+    return rules.of("{action}.authorized=0 AND {action}.resolution_code IS NULL AND ({turn}.outcome_code IS NULL OR {action}.background_position IS NOT NULL) AND NOT {declines}", .{
+        .action = action,
+        .turn = turn,
+        .declines = messageDeclinesApproval(action, "message_admission_position"),
+    });
 }
 
-test "automatic Message denial keeps its original selection predicate" {
-    const actual = comptime messageDeclinesApprovalSql("action");
+test "approval rules render the text the approval statements were built from" {
     try std.testing.expectEqualStrings(
         "EXISTS(SELECT 1 FROM message_admission m WHERE m.session_ref=action.session_ref AND m.source_kind IN (1,2) AND m.admission_position>action.approval_position)",
-        actual,
+        comptime rules.render(messageDeclinesApproval("action", null)),
     );
-}
-
-pub fn externalDecisionEligibleSql(comptime action: []const u8, comptime turn: []const u8) []const u8 {
-    return action ++ ".authorized=0 AND " ++ action ++ ".resolution_code IS NULL AND (" ++ turn ++ ".outcome_code IS NULL OR " ++ action ++ ".background_position IS NOT NULL) AND NOT " ++
-        messageDeclinesApprovalWithIndexSql(action, " @index(message_admission_position)");
+    try std.testing.expectEqualStrings(
+        "a.authorized=0 AND a.resolution_code IS NULL AND (t.outcome_code IS NULL OR a.background_position IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM message_admission m @index(message_admission_position) WHERE m.session_ref=a.session_ref AND m.source_kind IN (1,2) AND m.admission_position>a.approval_position)",
+        comptime rules.render(externalDecisionEligible("a", "t")),
+    );
 }
 
 fn stopSelects(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
@@ -278,7 +287,7 @@ const next_core_action = rsql.Read(.{
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL " ++
         "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
-        "AND " ++ messageDeclinesApprovalSql("action") ++ " " ++
+        "AND " ++ rules.render(messageDeclinesApproval("action", null)) ++ " " ++
         "UNION ALL SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,0 AS auto_deny,'read_image' AS tool " ++
         "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
@@ -343,15 +352,15 @@ pub const ending_stop_sql = "EXISTS(SELECT 1 FROM session_stop st WHERE st.selec
     "(e.suppress_message=1 OR EXISTS(SELECT 1 FROM session_stop st WHERE st.selected_turn_id=e.source_id AND st.parent_caused=1)) AS quiet";
 
 const owed_ending = rsql.Read(.{
-    .sql = "SELECT e.source_id AS turn_id,t.session_ref,child.parent_ref,t.outcome_code,t.outcome_content_id,c.byte_length,c.digest," ++ ending_stop_sql ++ " " ++
+    .sql = "SELECT e.source_id AS turn_id,t.session_ref,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.byte_length,c.digest," ++ ending_stop_sql ++ " " ++
         "FROM session_forward e @index(session_forward_message) JOIN turn t ON t.turn_id=e.source_id JOIN session child ON child.session_ref=t.session_ref " ++
         "LEFT JOIN content c ON c.content_id=t.outcome_content_id " ++
-        "WHERE e.message_delivered=0 ORDER BY e.source_id LIMIT 1",
+        "WHERE e.message_delivered=0 AND " ++ session_link.forwardPresent("e") ++ " ORDER BY e.source_id LIMIT 1",
     .Args = struct {},
     .Row = struct {
         turn_id: rsql.Positive,
         session_ref: Bounded(session_id.bytes),
-        parent_ref: ?Bounded(session_id.bytes),
+        parent: Bounded(session_id.bytes),
         outcome_code: Bounded(outcome_code.max_bytes),
         outcome_content_id: ?rsql.Positive,
         byte_length: ?u64,
@@ -363,7 +372,7 @@ const owed_ending = rsql.Read(.{
 });
 
 const owed_stop = rsql.Read(.{
-    .sql = "SELECT child_ref,cause_ref,cause_position FROM session_stop_owed WHERE settled=0 ORDER BY child_ref LIMIT 1",
+    .sql = "SELECT child_ref,cause_ref,cause_position FROM session_stop_owed owed WHERE settled=0 AND " ++ session_link.owedStopPresent("owed") ++ " ORDER BY child_ref LIMIT 1",
     .Args = struct {},
     .Row = struct { child_ref: Bounded(session_id.bytes), cause_ref: Bounded(session_id.bytes), cause_position: u64 },
     .cardinality = .optional,
@@ -438,7 +447,7 @@ pub fn nextCoreWork(a: anytype, capacity: Capacity) !?CoreWork {
         return .{ .ending = .{
             .turn_id = owed.turn_id.get(),
             .child = owed.session_ref,
-            .parent = owed.parent_ref orelse return error.CorruptStore,
+            .parent = owed.parent,
             .ending = outcome.ending(owed.stopped),
             .answer = if (outcome == .completed) .{ .length = owed.byte_length orelse return error.CorruptStore, .digest = owed.digest orelse return error.CorruptStore } else null,
             .quiet = owed.quiet,

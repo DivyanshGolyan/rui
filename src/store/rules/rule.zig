@@ -13,6 +13,7 @@ pub const Expr = union(enum) {
     any: []const Expr,
     one_of: OneOf,
     coalesce: []const Expr,
+    case: Case,
     exists: *const Select,
     count: *const Select,
     between: Between,
@@ -21,6 +22,9 @@ pub const Expr = union(enum) {
     call: Call,
     param: u8,
 
+    /// The searched form only: `CASE WHEN when THEN then ... [ELSE otherwise] END`; the first arm whose `when` is true gives its value.
+    pub const Case = struct { arms: []const Arm, otherwise: ?*const Expr };
+    pub const Arm = struct { when: Expr, then: Expr };
     pub const Between = struct { value: *const Expr, low: *const Expr, high: *const Expr };
     pub const InList = struct { value: *const Expr, items: []const Expr };
     pub const Call = struct {
@@ -225,6 +229,7 @@ fn Parser(comptime Holes: type) type {
                 self.expect(")");
                 return .{ .exists = &query };
             }
+            if (std.mem.eql(u8, name, "CASE")) return self.case();
             if (self.eat("(")) {
                 if (std.mem.eql(u8, name, "coalesce")) return .{ .coalesce = self.list() };
                 inline for (std.meta.tags(Expr.Call.Name)) |tag| {
@@ -238,6 +243,25 @@ fn Parser(comptime Holes: type) type {
             }
             if (self.eat(".")) return .{ .col = .{ .alias = name, .name = self.word() } };
             return .{ .col = .{ .alias = "", .name = name } };
+        }
+
+        /// The arms after `CASE`, then the optional ELSE, then `END`; the `CASE` word is already read.
+        fn case(self: *Self) Expr {
+            var arms: []const Expr.Arm = &.{};
+            while (self.eat(" WHEN ")) {
+                const when = self.disjunction();
+                self.expect(" THEN ");
+                const then = self.disjunction();
+                arms = arms ++ &[_]Expr.Arm{.{ .when = when, .then = then }};
+            }
+            if (arms.len == 0) self.fail("expected a WHEN after CASE");
+            if (self.eat(" ELSE ")) {
+                const otherwise = self.disjunction();
+                self.expect(" END");
+                return .{ .case = .{ .arms = arms, .otherwise = &otherwise } };
+            }
+            self.expect(" END");
+            return .{ .case = .{ .arms = arms, .otherwise = null } };
         }
 
         fn number(self: *Self, comptime T: type) T {
@@ -329,6 +353,7 @@ pub fn render(comptime expr: Expr) []const u8 {
             .any => |parts| joined(parts, " OR "),
             .one_of => |s| oneOfText(s),
             .coalesce => |parts| "coalesce(" ++ joinedPlain(parts, ",") ++ ")",
+            .case => |c| "CASE" ++ armsText(c.arms) ++ (if (c.otherwise) |otherwise| " ELSE " ++ render(otherwise.*) else "") ++ " END",
             .between => |b| operand(b.value.*) ++ " BETWEEN " ++ operand(b.low.*) ++ " AND " ++ operand(b.high.*),
             .in_list => |l| operand(l.value.*) ++ " IN (" ++ joinedPlain(l.items, ",") ++ ")",
             .group => |inner| "(" ++ render(inner.*) ++ ")",
@@ -341,7 +366,7 @@ pub fn render(comptime expr: Expr) []const u8 {
 
 fn operand(comptime expr: Expr) []const u8 {
     return switch (expr) {
-        .col, .int, .text, .null_value, .param, .coalesce, .count, .exists, .call, .group => render(expr),
+        .col, .int, .text, .null_value, .param, .coalesce, .case, .count, .exists, .call, .group => render(expr),
         .all, .any, .not, .cmp, .is_null, .is_not_null, .one_of, .between, .in_list => "(" ++ render(expr) ++ ")",
     };
 }
@@ -363,6 +388,15 @@ fn joinedPlain(comptime parts: []const Expr, comptime separator: []const u8) []c
         if (parts.len == 0) @compileError("rule: a call, coalesce or IN list needs a member");
         var out: []const u8 = "";
         for (parts, 0..) |part, index| out = out ++ (if (index == 0) "" else separator) ++ render(part);
+        return out;
+    }
+}
+
+fn armsText(comptime arms: []const Expr.Arm) []const u8 {
+    comptime {
+        if (arms.len == 0) @compileError("rule: a CASE needs a WHEN arm");
+        var out: []const u8 = "";
+        for (arms) |arm| out = out ++ " WHEN " ++ render(arm.when) ++ " THEN " ++ render(arm.then);
         return out;
     }
 }
@@ -446,5 +480,23 @@ test "a hole splices a rule value, an integer, an alias or a set" {
     try std.testing.expectEqualStrings(
         "s.session_ref=m.session_ref AND m.id<=s.cutoff AND m.kind IN ('x','y') AND m.n<=5",
         comptime render(of("s.session_ref={m}.session_ref AND {inner} AND {m}.kind IN {kinds} AND {m}.n<={most}", .{ .m = "m", .inner = inner, .kinds = &[_][]const u8{ "x", "y" }, .most = 5 })),
+    );
+}
+
+test "SH-180 a searched CASE renders the text it parses from, arms in order, with an optional ELSE and as an operand" {
+    const texts = .{
+        "CASE WHEN t.a=1 THEN t.b END",
+        "CASE WHEN t.a IS NULL THEN 0 WHEN t.a>2 THEN t.a ELSE -1 END",
+        "CASE WHEN t.a=1 AND t.b=2 THEN 'x' WHEN NOT (t.c IN ('p','q')) THEN NULL END=1",
+        "CASE WHEN t.a=1 THEN coalesce(t.b,t.c) ELSE t.a END IS NULL",
+    };
+    inline for (texts) |text| try std.testing.expectEqualStrings(text, comptime render(of(text, .{})));
+}
+
+test "SH-180 a CASE hole splices a rule value, an alias and a set into its arms" {
+    const inner = comptime of("m.id<=s.cutoff", .{});
+    try std.testing.expectEqualStrings(
+        "CASE WHEN m.kind IN ('x','y') THEN m.id<=s.cutoff ELSE m.n END=1",
+        comptime render(of("CASE WHEN {m}.kind IN {kinds} THEN {inner} ELSE {m}.n END=1", .{ .m = "m", .inner = inner, .kinds = &[_][]const u8{ "x", "y" } })),
     );
 }

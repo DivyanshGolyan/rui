@@ -1642,8 +1642,8 @@ test "SH-8 MySQL schema export emits bootstrap and requested migrations" {
 
 const catalog = @import("catalog.zig");
 const rules = @import("rules/rule.zig");
-pub const retry_allowance_open_sql = catalog.retry_allowance_open_sql;
-pub const retry_exhausted_sql = catalog.retry_exhausted_sql;
+pub const retryAllowanceOpen = catalog.retryAllowanceOpen;
+pub const retryExhausted = catalog.retryExhausted;
 pub const oneOf = catalog.oneOf;
 pub const accepted_resolutions = catalog.accepted_resolutions;
 pub const resolutionIs = catalog.resolutionIs;

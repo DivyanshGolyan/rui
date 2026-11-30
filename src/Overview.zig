@@ -483,8 +483,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
 }
 
 fn stopApp(self: *Self) void {
-    self.root.closeMainPresentation();
-    self.root.settings_page.cancelChoice();
+    self.root.closePresentations();
     self.sign_in.cancel();
     if (self.app_session) |left| if (left.frontend) |frontend| frontend.stop();
     self.worker.cancel();
@@ -601,7 +600,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
                 _ = try self.event(.presentation_presented);
                 ctx.redraw = true;
             }
-            if (!self.root.input.layer.settingsOpen()) try self.root.settings_page.widget().handleEvent(ctx, .tick);
+            try self.root.tickHiddenSettings(ctx);
             if (self.state.presentation_revision != revision or self.hostState() != host_state or !std.meta.eql(self.host_launch, host_launch) or self.wantsFrame()) ctx.redraw = true;
             const open: ?[]const u8 = if (self.app_session) |shown| if (shown.frontend) |frontend| frontend.titleName() else null else null;
             if (self.title.next(open, self.state.summary.counts.needs_you)) |text| try ctx.setTitle(text);
@@ -699,8 +698,7 @@ fn carryPointer(self: *Self, ctx: *vxfw.EventContext, value: view.Pointer) !void
 fn appNext(self: *Self, ctx: *vxfw.EventContext, next: ?Next) !void {
     switch (next orelse return) {
         .leave => {
-            self.root.closeMainPresentation();
-            self.root.settings_page.cancelChoice();
+            self.root.closePresentations();
             ctx.quit = true;
         },
         .open_settings => try self.root.openSettings(ctx),
@@ -1148,7 +1146,6 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     if (part == .whole) _ = try view.step(&self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = size.width >= Root.split_at } });
     self.caps.width = self.attention.vx.caps.unicode;
     const normal = @import("widget_style.zig").of(self.caps, .{});
-    self.sign_in.unicode = self.caps.unicode;
     self.app_screen.style = normal;
     if (self.signInIsFirstRun() or (part == .whole and self.state.hidesOverview())) {
         const ground = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
@@ -1248,8 +1245,8 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
         .interrupted = interrupted,
     };
     self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
-    self.sign_in = .{ .init = init, .selectors = options.selectors, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
-    try self.sign_in.target.set(options.store);
+    self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
+    try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();
     self.paintDivider();
     self.app_screen = .{ .content = &self.app_sessions, .input = self.bottomWidget(), .userdata = self, .on_event = appEvent };
@@ -1271,10 +1268,9 @@ fn closeMainPresentation(raw: *anyopaque) void {
 fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.sign_in.task.thread != null) return;
     if (!view.admitsDefaultsEdit(&self.state) or self.defaults_save == .pending) return error.DefaultsUnavailable;
-    try self.sign_in.reset();
-    self.sign_in.selectors = self.options.selectors;
-    self.sign_in.selectors.store = self.options.store;
-    try self.sign_in.target.set(self.options.store);
+    var intent = self.options.selectors;
+    intent.store = self.options.store;
+    try self.sign_in.open(intent, self.options.store);
     try self.root.openSignIn(ctx);
 }
 

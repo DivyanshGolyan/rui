@@ -23,8 +23,17 @@ on_select: ?*const fn (*anyopaque, *vxfw.EventContext, commands.Shown.Pick) anye
 hover: Hover = .{},
 first: usize = 0,
 
-pub fn setCaps(self: *Self, caps: Caps) void {
+/// What a frame presents: the caps it draws with and the most rows it may take.
+pub const Presentation = struct {
+    caps: Caps,
+    max_height: u16 = std.math.maxInt(u16),
+};
+
+/// Takes this frame's presentation; the palette's styles derive from its caps.
+pub fn present(self: *Self, frame: Presentation) void {
+    const caps = frame.caps;
     self.caps = caps;
+    self.max_height = frame.max_height;
     self.style = widget_style.of(caps, .{ .background = .ground });
     self.quiet = widget_style.of(caps, .{ .colour = .quiet, .background = .ground });
     self.matched = widget_style.of(caps, .{ .bold = true, .background = .ground });
@@ -296,7 +305,7 @@ test "Palette selection uses the shared ink wash for plain and matching cells in
             shown.list.entries[0].description = "retained description";
             shown.list.entries[0].matches = .{ .name = .{ .start = 1, .len = 3 }, .description = .{ .start = 0, .len = 2 } };
             var palette: Self = .{ .menu = &menu, .on_select = Select.select };
-            palette.setCaps(caps);
+            palette.present(.{ .caps = caps });
             try std.testing.expectEqual(widget_style.of(caps, .{}), palette.style);
             try std.testing.expectEqual(widget_style.of(caps, .{ .colour = .quiet }), palette.quiet);
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -456,14 +465,8 @@ test "Palette panel keeps every selected row visible across tiny bounds budgets 
                     defer arena.deinit();
                     shown.highlight = selected;
                     const caps: Caps = .{ .unicode = unicode, .depth = .none, .width = .unicode };
-                    var palette: Self = .{
-                        .menu = &menu,
-                        .caps = caps,
-                        .style = widget_style.of(caps, .{ .background = .ground }),
-                        .quiet = widget_style.of(caps, .{ .colour = .quiet, .background = .ground }),
-                        .max_height = @intCast(budget),
-                        .on_select = Select.select,
-                    };
+                    var palette: Self = .{ .menu = &menu, .on_select = Select.select };
+                    palette.present(.{ .caps = caps, .max_height = @intCast(budget) });
                     const surface = try palette.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = @intCast(height) }, .cell_size = .{} });
                     const available = @min(height, budget);
                     if (width <= 2 or available == 0) {

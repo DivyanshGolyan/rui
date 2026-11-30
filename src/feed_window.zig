@@ -173,6 +173,25 @@ pub const Window = struct {
         return .{ .start = self.at_start, .end = self.at_end };
     }
 
+    pub const Settled = struct { complete: bool, low: ?Key, high: ?Key, at_start: bool, at_end: bool };
+
+    /// Records the edges a staged page reached; an incomplete page keeps the edge of the last entry it stored.
+    pub fn settle(self: *Window, direction: enum { backward, forward }, opening: bool, page: Settled) void {
+        if (direction == .backward) {
+            self.low = if (page.complete) page.low else if (self.count != 0) self.entries[0].key else self.low;
+            self.at_start = page.complete and page.at_start;
+            if (opening) {
+                self.high = page.high;
+                self.at_end = page.at_end;
+                self.forward_partial = false;
+            }
+        } else {
+            self.high = if (page.complete) page.high else if (self.count != 0) self.entries[self.count - 1].key else self.high;
+            self.at_end = page.complete and page.at_end;
+            self.forward_partial = !self.at_end;
+        }
+    }
+
     pub fn prepend(self: *Window, entries: []const Entry) Error!void {
         try self.splice(0, 0, entries);
     }
@@ -685,13 +704,57 @@ test "feed_window caps oversized rows at their head and counts omitted lines" {
     try testing.expect(std.mem.endsWith(u8, head.bytes, "\n┄ 1 more line\n"));
 }
 
+test "SUI-238 a staged page moves only the edge it read, and an incomplete page stops at the last entry it stored" {
+    const Row = struct {
+        backward: bool,
+        opening: bool,
+        complete: bool,
+        non_empty: bool,
+        low: u64,
+        high: u64,
+        at_start: bool,
+        at_end: bool,
+        forward_partial: bool,
+    };
+    const rows = [_]Row{
+        .{ .backward = true, .opening = false, .complete = true, .non_empty = false, .low = 3, .high = 9, .at_start = true, .at_end = false, .forward_partial = true },
+        .{ .backward = true, .opening = false, .complete = true, .non_empty = true, .low = 3, .high = 9, .at_start = true, .at_end = false, .forward_partial = true },
+        .{ .backward = true, .opening = false, .complete = false, .non_empty = false, .low = 1, .high = 9, .at_start = false, .at_end = false, .forward_partial = true },
+        .{ .backward = true, .opening = false, .complete = false, .non_empty = true, .low = 10, .high = 9, .at_start = false, .at_end = false, .forward_partial = true },
+        .{ .backward = true, .opening = true, .complete = true, .non_empty = false, .low = 3, .high = 7, .at_start = true, .at_end = true, .forward_partial = false },
+        .{ .backward = true, .opening = true, .complete = true, .non_empty = true, .low = 3, .high = 7, .at_start = true, .at_end = true, .forward_partial = false },
+        .{ .backward = true, .opening = true, .complete = false, .non_empty = false, .low = 1, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
+        .{ .backward = true, .opening = true, .complete = false, .non_empty = true, .low = 10, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
+        .{ .backward = false, .opening = false, .complete = true, .non_empty = false, .low = 1, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
+        .{ .backward = false, .opening = false, .complete = true, .non_empty = true, .low = 1, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
+        .{ .backward = false, .opening = false, .complete = false, .non_empty = false, .low = 1, .high = 9, .at_start = false, .at_end = false, .forward_partial = true },
+        .{ .backward = false, .opening = false, .complete = false, .non_empty = true, .low = 1, .high = 20, .at_start = false, .at_end = false, .forward_partial = true },
+        .{ .backward = false, .opening = true, .complete = true, .non_empty = false, .low = 1, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
+        .{ .backward = false, .opening = true, .complete = true, .non_empty = true, .low = 1, .high = 7, .at_start = false, .at_end = true, .forward_partial = false },
+        .{ .backward = false, .opening = true, .complete = false, .non_empty = false, .low = 1, .high = 9, .at_start = false, .at_end = false, .forward_partial = true },
+        .{ .backward = false, .opening = true, .complete = false, .non_empty = true, .low = 1, .high = 20, .at_start = false, .at_end = false, .forward_partial = true },
+    };
+    for (rows) |row| {
+        var window: Window = .{};
+        // Pre-state: low 1, high 9, neither edge reached, forward_partial set by the forward settle.
+        window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 1 }, .high = .{ .position = 9 }, .at_start = false, .at_end = false });
+        window.settle(.forward, false, .{ .complete = true, .low = null, .high = .{ .position = 9 }, .at_start = false, .at_end = false });
+        if (row.non_empty) try window.append(&.{ testEntry(10, "a"), .{ .key = .{ .position = 20 }, .text = .{ .bytes = "b" }, .provisional = true } });
+        const provisional = window.firstProvisional();
+        window.settle(if (row.backward) .backward else .forward, row.opening, .{ .complete = row.complete, .low = .{ .position = 3 }, .high = .{ .position = 7 }, .at_start = true, .at_end = true });
+        try testing.expectEqualDeep(@as(?Key, .{ .position = row.low }), window.low);
+        try testing.expectEqualDeep(@as(?Key, .{ .position = row.high }), window.high);
+        try testing.expectEqual(row.at_start, window.edges().start);
+        try testing.expectEqual(row.at_end, window.edges().end);
+        try testing.expectEqual(row.forward_partial, window.forward_partial);
+        try testing.expectEqualDeep(provisional, window.firstProvisional());
+    }
+}
+
 test "feed_window open keys survive trimming either edge and reloading" {
     var window: Window = .{};
     try window.append(&.{ testEntry(10, "old tool"), testEntry(20, "middle"), testEntry(30, "new tool") });
-    window.at_start = true;
-    window.at_end = true;
-    window.low = .{ .position = 10 };
-    window.high = .{ .position = 30 };
+    window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 10 }, .high = .{ .position = 30 }, .at_start = true, .at_end = true });
     for ([_]u64{ 10, 30 }) |position| window.opened.set(.{ .position = position }, true);
     window.trim(1, 1);
     try testing.expect(!window.at_start and !window.at_end);

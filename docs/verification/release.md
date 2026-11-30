@@ -30,6 +30,8 @@ Promotion selects them over its whole batch: native Mac runs its core targets pl
 Scheduled promotion applies that selection to each batch since `stable`, so every merge that touches compile inputs is type-checked for macOS within hours.
 Darwin-only linking and settings live in `build/darwin.zig`, a Mac path.
 The [previous installed-release upgrade](../../.github/workflows/previous-release-upgrade.yml) runs on both systems in every promotion.
+Each platform starts once its own release archive is ready.
+When the selector includes `upgrade-integration` and promotion has verified Darwin archive custody, the macOS upgrade worker runs that native lifecycle suite after its installed-release witnesses. Without the archive, the native suite remains in the ordinary macOS acceptance job for source diagnostics.
 The startup check restores the verified baseline screen observer on hosted runners and builds the observer locally on a cache miss.
 In the same job and suite, `--running-host` starts the pinned v0.88.0 release on a private Store, saves a completed provider answer and Session configuration, and leaves the Host running while the candidate's rendered `release/install.sh` runs.
 In a promotion the candidate is that promotion's own release executable; elsewhere it is the existing `upgrade-fixture` production actor with a synthetic numeric release identity (ordinary untagged source builds report `unreleased`). Archive transport is local, but checksum verification, extraction, publication and restart use the real release installer.
@@ -135,7 +137,7 @@ Do not rerun the promotion for it: push to each named PR, or rerun that PR's fai
 [release.py](../../tests/ci/release.py) skips a SHA only when a verified public release already includes it, and can repair a missed pointer update without rebuilding.
 Drafts and orphan tags reserve a version for their exact SHA; recovery reuses that identity rather than skipping incomplete publication.
 A newer main SHA gets a newer version; one release covers a whole promotion batch.
-Each platform's native runner builds the tagged commit with empty caches and ReleaseSafe, while release-independent qualification runs.
+Each platform's native runner starts with empty project and dependency caches and builds the tagged commit in ReleaseSafe while release-independent qualification runs. It can reuse the stock Zig command driver from trusted cache maintenance for the exact compiler and native host.
 Its archives live as run artifacts for seven days, so a promotion's failed jobs must be rerun within that window, and a commit an earlier promotion qualified publishes without rebuilding for that long, less two hours' margin; after that Promote qualifies main HEAD again.
 The targets are portable: a baseline CPU, glibc 2.34 on Linux and macOS 15 on Apple Silicon.
 Each build must report the version and exact SHA from `rui --version`.

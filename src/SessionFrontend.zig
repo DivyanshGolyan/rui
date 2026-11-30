@@ -11,6 +11,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const AppScreen = @import("AppScreen.zig");
 const InputArea = @import("InputArea.zig");
+const Composer = @import("Composer.zig");
 const DocumentView = @import("DocumentView.zig");
 const FeedView = @import("FeedView.zig");
 const Root = @import("Root.zig");
@@ -353,7 +354,7 @@ pub const Outcome = departure.Outcome;
 pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []const u8, directory: []const u8, files: Files, command: Command, requests: Requests, status: Status, screen: *Screen, interrupted: *client.Cancellation, lender: Lender) void {
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender, .colour = screen.colour };
     self.startInput();
-    self.submission = .{ .io = init.io, .store = store, .session = session, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map } };
+    self.submission = .{ .io = init.io, .store = store, .session = session, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = &self.input.editors[self.input.active] } };
     self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
@@ -421,14 +422,14 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
     const self: *Self = @ptrCast(@alignCast(raw));
     const candidates = [_]Root.Candidate{
         .{ .target = .input, .widget = self.app_input.composer.widget() },
-        .{ .target = .back, .widget = self.chrome.facts.back.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .model, .widget = self.chrome.facts.model.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .effort, .widget = self.chrome.facts.effort.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .info, .widget = self.chrome.info.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .latest, .widget = self.chrome.marker.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .details, .widget = self.chrome.details.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .needs, .widget = self.chrome.status.key.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .stop, .widget = self.chrome.status.stop.widget(), .activate = @import("Chip.zig").activate },
+        .{ .target = .back, .widget = self.chrome.focusWidget(.back).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .model, .widget = self.chrome.focusWidget(.model).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .effort, .widget = self.chrome.focusWidget(.effort).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .info, .widget = self.chrome.focusWidget(.info).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .latest, .widget = self.chrome.focusWidget(.latest).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .details, .widget = self.chrome.focusWidget(.details).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .needs, .widget = self.chrome.focusWidget(.needs).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .stop, .widget = self.chrome.focusWidget(.stop).?, .activate = @import("Chip.zig").activate },
     };
     @memcpy(items[0..candidates.len], &candidates);
     return .{ .len = candidates.len, .modal = self.info_open or self.app_info.standaloneOpen() };
@@ -447,6 +448,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     self.screen.setWidth(self.viewCaps().width);
     self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
+    self.app_palette = .{ .menu = &self.menu, .userdata = self, .on_select = appSelectCommand };
     self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
     return self.widget();
 }
@@ -1200,7 +1202,6 @@ fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
     }
     try self.screen.browsing.prepare();
     try self.screen.staging.prepare();
-    self.app_input.composer.editor = &self.input.editors[self.input.active];
     try self.depart(ctx);
 }
 
@@ -1219,8 +1220,7 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
         const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, false);
         if (blurred == .editor and blurred.editor == .refused) self.notice = refusedNotice(blurred.editor.refused);
         try self.keepDraft();
-        self.app_consent.withdraw();
-        self.app_card.ready_pending = false;
+        self.app_card.withdraw();
         self.stop();
         try self.app_hooks.leave(self.app_hooks.context, ctx, outcome);
     }
@@ -1245,18 +1245,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const quiet = style.of(caps, .{ .colour = .quiet });
     const attention = style.of(caps, .{ .colour = .attention });
     const failure = style.of(caps, .{ .colour = .failure });
-    const hover = style.of(caps, .{ .background = .hover });
-    const facts_style = quiet;
     self.app_screen.style = normal;
-    self.app_input.composer.caret = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
-    self.app_input.composer.setCaps(caps, self.input.image() != null);
-    self.app_input.composer.placeholder = if (self.line.read != null and self.line.folder != null) "What shall we work on?" else "";
-    self.app_input.composer.editor = &self.input.editors[self.input.active];
-    self.app_card.style = normal;
-    self.app_card.quiet = quiet;
-    self.app_card.hover_style = hover;
-    self.app_card.method = caps.width;
-    self.app_card.caps = caps;
+    self.app_card.present(caps);
     self.app_preview.present(.{ .caps = caps, .document = &screen.browsing });
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
@@ -1276,14 +1266,17 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_document.present(.{ .caps = caps, .document = if (screen.view == .message) &screen.staging else &screen.browsing });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(self.menuSource());
-    self.app_input.composer.known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown);
+    self.app_input.composer.present(.{
+        .caps = caps,
+        .image_attached = self.input.image() != null,
+        .caret = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input,
+        .placeholder = if (self.line.read != null and self.line.folder != null) "What shall we work on?" else "",
+        .editor = &self.input.editors[self.input.active],
+        .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
+    });
     var palette: ?vxfw.Widget = null;
     if (self.app_consent.request == null) if (menu_frame != null) {
-        self.app_palette.menu = &self.menu;
-        self.app_palette.setCaps(caps);
-        self.app_palette.max_height = @max(1, ctx.max.height.? / 3 -| 1);
-        self.app_palette.userdata = self;
-        self.app_palette.on_select = appSelectCommand;
+        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1) });
         palette = self.app_palette.widget();
     };
     const now_ms = self.nowMs();
@@ -1296,36 +1289,30 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         line.* = queued_line.local(self.submission.messageText().?, self.submission.messageHasImage());
         break :preview .{ .line = line.slice(), .count = 1 };
     } else null;
-    chrome.activity.present(.{
-        .live = self.live.view,
-        .work = if (self.app_consent.request != null) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
-        .queued = self.queueWaiting(presentation.durable),
-        .local_queued = local_waiting,
-        .queued_note = if (local_preview) message_note else null,
-        .method = caps.width,
-        .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
-    });
     self.app_content.present(.{
         .caps = caps,
         .welcome = self.line.read != null and self.line.folder != null and self.line.first == null and self.submission.messageText() == null,
         .message_note = if (message_note) |note| .{ .key = self.submission.messageKey().?, .say = note } else null,
-        .tail = chrome.activity.widget(),
+        .tail = chrome.activityWidget(),
         .latest_ending = self.live.latest_ending,
         .retry_actionable = self.retryable() != null,
     });
-    chrome.status.method = caps.width;
-    chrome.status.quiet = quiet;
-    chrome.status.attention = attention;
-    chrome.facts.method = caps.width;
-    chrome.facts.style = facts_style;
-    chrome.facts.selected = style.of(caps, .{ .colour = .normal, .background = .selection });
-    chrome.facts.focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null;
-    chrome.marker.method = caps.width;
-    chrome.marker.style = .{ .reverse = true };
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     const list_visible = self.app_hooks.root.listVisible();
     self.app_screen.content_gutter = if (list_visible) 2 else 1;
     var chrome_view: SessionChrome.View = .{
+        .caps = caps,
+        .footer_focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null,
+        .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input),
+        .activity = .{
+            .live = self.live.view,
+            .work = if (self.app_consent.request != null) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
+            .queued = self.queueWaiting(presentation.durable),
+            .local_queued = local_waiting,
+            .queued_note = if (local_preview) message_note else null,
+            .method = caps.width,
+            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
+        },
         .list_visible = list_visible,
         .choice = if (!self.app_info.standaloneOpen()) .closed else if (self.app_info.hasChoice()) .pick else if (self.app_info.standaloneUnconfirmed()) .edit else .retry,
         .browsing = browsing,
@@ -1354,15 +1341,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
     self.app_info.narrow = !list_visible;
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
-    const focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input);
-    self.chrome.facts.back.focused = focused == .back;
-    self.chrome.info.focused = focused == .info;
-    self.chrome.marker.focused = focused == .latest;
-    self.chrome.details.focused = focused == .details;
-    self.chrome.status.key.focused = focused == .needs;
-    self.chrome.status.stop.focused = focused == .stop;
     var surface = try self.app_screen.widget().draw(ctx);
-    if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.activity.noteVisible() or browsing)) {
+    if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.noteVisible() or browsing)) {
         if (self.heldOriginal()) |original| if (session_notice.key(original) != null) {
             chrome_view.notice_priority = .recovery;
             chrome_view.notice = Say.quiet(session_notice.presentation(false, false, original).recovery_notice);
@@ -1372,10 +1352,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     }
     if (screen.view == .feed) self.feed_origin = surfaceOrigin(surface, self.app_content.widget(), 0, 0) orelse .{};
     const size = if (self.app_consent.request != null) self.app_preview.size else if (screen.view == .feed) self.app_content.size else self.app_document.size;
-    screen.height = size.height;
-    screen.vx.screen.width = size.width;
+    screen.measured(size, if (screen.view == .feed) null else if (self.app_consent.request != null) self.app_preview.first else self.app_document.first);
     self.observeFeed();
-    if (screen.view != .feed) screen.drawn = .{ .first = if (self.app_consent.request != null) self.app_preview.first else self.app_document.first, .rows = screen.height };
     surface.widget = self.widget();
     return surface;
 }
@@ -2513,9 +2491,8 @@ pub fn atRest(self: *const Self) bool {
 fn quiesceUpgrade(self: *Self) !void {
     std.debug.assert(!self.inspectionQueued());
     self.upgrade_stale = true;
-    self.submission.retry = null;
-    self.submission.cancel();
-    if (self.submission.task.thread != null and self.submission.task.completed()) {
+    self.submission.quiesce();
+    if (self.submission.finished()) {
         const end = self.submission.join();
         try self.followAdmission(end);
         if (end.failure()) |err| if (err != error.Cancelled) return err;
@@ -3153,7 +3130,6 @@ fn beginSubmission(self: *Self, intent: Submission.Intent) !bool {
         self.notice = session_upgrade.refusal(phase);
         return false;
     }
-    self.submission.retain_message = true;
     const before = if (self.queuedRow() != null) self.queueFacts() else null;
     try self.submission.begin(intent, before);
     return true;
@@ -3352,19 +3328,10 @@ fn showStaged(self: *Self) !void {
         inserted += 1;
     }
     if (!complete and inserted == 0) self.reading.fills = self.reading.fills.failed(read, page);
+    window.settle(if (backward) .backward else .forward, read == .opening, .{ .complete = complete, .low = result.low, .high = result.high, .at_start = result.at_start, .at_end = result.at_end });
     if (backward) {
-        window.low = if (complete) result.low else if (window.count != 0) window.entries[0].key else window.low;
-        window.at_start = complete and result.at_start;
-        if (read == .opening) {
-            window.high = result.high;
-            window.at_end = result.at_end;
-            window.forward_partial = false;
-        }
         self.screen.anchor.prepend(window.layoutEntriesWith(self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     } else {
-        window.high = if (complete) result.high else if (window.count != 0) window.entries[window.count - 1].key else window.high;
-        window.at_end = complete and result.at_end;
-        window.forward_partial = !window.at_end;
         self.screen.anchor.append(window.layoutEntriesWith(self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     }
     self.reading.output_started = self.reading.output_started or result.row_count != 0;
@@ -3429,10 +3396,7 @@ fn seedFeed(screen: *Screen, bytes: []const u8) !void {
     try document.prepare();
     const key: feed_window.Key = .{ .position = if (screen.feed.high) |high| high.position + 1 else 1 };
     try screen.feed.append(&.{.{ .key = key, .text = feed_window.Text.fromDocument(document) }});
-    screen.feed.high = key;
-    if (screen.feed.low == null) screen.feed.low = key;
-    screen.feed.at_start = true;
-    screen.feed.at_end = true;
+    screen.feed.settle(.backward, true, .{ .complete = true, .low = screen.feed.low orelse key, .high = key, .at_start = true, .at_end = true });
 }
 
 fn joinReader(self: *Self) ReadEnd {
@@ -3721,6 +3685,25 @@ fn testEnsureQueue(self: *Self) void {
     _ = self.submission.observe(.{ .begin = .{ .key = key, .before = null } });
 }
 
+/// Draws the composer alone at `width`, as the frame last presented it.
+fn composerFrame(arena: std.mem.Allocator, composer: *Composer, width: u16) !vxfw.Surface {
+    const ctx: vxfw.DrawContext = .{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 3 }, .cell_size = .{} };
+    return composer.widget().draw(ctx);
+}
+
+/// Whether the composer's drawn frame shows the caret.
+fn composerShowsCaret(arena: std.mem.Allocator, composer: *Composer, width: u16) !bool {
+    return (try composerFrame(arena, composer, width)).cursor != null;
+}
+
+/// The composer's prompt row as drawn, where the placeholder appears.
+fn composerPromptRow(arena: std.mem.Allocator, composer: *Composer, width: u16) ![]const u8 {
+    const frame = try composerFrame(arena, composer, width);
+    var text: std.ArrayList(u8) = .empty;
+    for (0..width) |col| try text.appendSlice(arena, frame.readCell(col, 1).char.grapheme);
+    return text.items;
+}
+
 const HeldFrontend = struct {
     self: Self,
     screen: *Screen,
@@ -4006,11 +3989,12 @@ test "App Session binds the hover role to every widget it owns with a hover styl
                 bound += 1;
             }
         }
-        // FeedView and DocumentView derive their hover role into `look` from the props they are presented, so the scan above cannot see it.
+        // FeedView, DocumentView and PermissionCard derive their hover role into `look` from the props or caps they are presented, so the scan above cannot see it.
         try std.testing.expectEqualDeep(role, held.self.app_content.look.hover_style);
         try std.testing.expectEqualDeep(role, held.self.app_preview.look.hover_style);
         try std.testing.expectEqualDeep(role, held.self.app_document.look.hover_style);
-        bound += 3;
+        try std.testing.expectEqualDeep(role, held.self.app_card.look.hover_style);
+        bound += 4;
         try std.testing.expectEqual(5, bound);
     }
 }
@@ -5902,11 +5886,14 @@ test "app settings starts the overview's run and keeps the original submission; 
     self.submission.retry = @splat('K');
     for ([_]session_upgrade.After{ .open, .blocked }) |after| {
         overview.state.upgrade = .{ .after = after };
+        self.submission.retry = @splat('K');
         _ = try overview_view.step(&overview.state, .start_upgrade);
         try std.testing.expect(overview.state.upgrade.run.? == .checking);
         try std.testing.expectEqualStrings("", self.input.composition().bytes);
         try std.testing.expect(self.input.queuedCommand() == null);
         try std.testing.expectEqual(session_upgrade.Phase.quiescing, self.upgradePhase());
+        try held.settle();
+        try std.testing.expect(self.submission.retry == null);
         const said = self.lender.line(self.lender.context, false);
         try std.testing.expect(said.notice == null);
         _ = try overview_view.step(&overview.state, .start_upgrade);
@@ -7060,8 +7047,7 @@ const ChromeFixture = struct {
 
     fn press(fixture: *ChromeFixture, key: vaxis.Key) !void {
         testEnsureQueue(fixture.self);
-        fixture.root.session = fixture.widget;
-        fixture.root.session_keys = fixture.self.keyOwner();
+        if (fixture.root.session == null) try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
         fixture.ctx.consume_event = false;
         const phase = fixture.ctx.phase;
         defer fixture.ctx.phase = phase;
@@ -7918,8 +7904,7 @@ test "App Session footer takes list visibility from Root across desktop and phon
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
-    fixture.root.session = fixture.widget;
-    fixture.root.session_keys = fixture.self.keyOwner();
+    try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
     for ([_]struct { width: u16, list: bool }{
         .{ .width = 140, .list = true },
         .{ .width = 46, .list = false },
@@ -12118,7 +12103,7 @@ test "App Session Left on an empty draft alone focuses the list while Esc leaves
         if (to_list) {
             try std.testing.expectEqual(@as(?Outcome, null), held.left);
             _ = try held.draw();
-            try std.testing.expect(!held.self.app_input.composer.caret);
+            try std.testing.expect(!try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
             try std.testing.expect(held.root.session != null);
         } else if (empty) {
             try std.testing.expectEqual(@as(?Outcome, .returned), held.left);
@@ -12160,20 +12145,19 @@ test "empty chat composer placeholder follows current no-message facts" {
     for ([_]u16{ 46, 140 }) |width| {
         const ctx: vxfw.DrawContext = .{ .arena = fixture.arena.allocator(), .cell_arena = fixture.arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} };
         _ = try fixture.widget.draw(ctx);
-        try std.testing.expectEqualStrings("What shall we work on?", fixture.self.app_input.composer.placeholder);
-        const composer = try fixture.self.app_input.composer.widget().draw(ctx.withConstraints(.{}, .{ .width = width, .height = 3 }));
-        var text: std.ArrayList(u8) = .empty;
-        for (0..width) |col| try text.appendSlice(fixture.arena.allocator(), composer.readCell(col, 1).char.grapheme);
-        try std.testing.expect(std.mem.indexOf(u8, text.items, "What shall we work on?") != null);
+        const shown = try composerPromptRow(fixture.arena.allocator(), &fixture.self.app_input.composer, width);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "What shall we work on?") != null);
         fixture.self.line.folder = null;
         _ = try fixture.widget.draw(ctx);
-        try std.testing.expectEqualStrings("", fixture.self.app_input.composer.placeholder);
+        const hidden = try composerPromptRow(fixture.arena.allocator(), &fixture.self.app_input.composer, width);
+        try std.testing.expect(std.mem.indexOf(u8, hidden, "What shall we work on?") == null);
         fixture.self.line.folder = .{};
         try fixture.self.line.folder.?.set("/work");
     }
     fixture.self.line.read = null;
     _ = try fixture.draw();
-    try std.testing.expectEqualStrings("", fixture.self.app_input.composer.placeholder);
+    const bare = try composerPromptRow(fixture.arena.allocator(), &fixture.self.app_input.composer, 140);
+    try std.testing.expect(std.mem.indexOf(u8, bare, "What shall we work on?") == null);
 }
 
 test "App Session Tab projection visits only drawn input and chrome controls at both widths" {
@@ -12205,7 +12189,7 @@ test "App Session Tab projection visits only drawn input and chrome controls at 
                 index = (index + (if (reverse) order.len - 1 else @as(usize, 1))) % order.len;
                 try std.testing.expectEqual(order[index], focus.currentFocus(held.root.input));
                 _ = try held.root.widget().draw(ctx);
-                try std.testing.expectEqual(order[index] == .input, held.self.app_input.composer.caret);
+                try std.testing.expectEqual(order[index] == .input, try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
                 try std.testing.expectEqualStrings("draft", held.self.input.composition().bytes);
             }
         }
@@ -12298,7 +12282,7 @@ test "App Session composer click recovers submission from every drawn focus targ
             try std.testing.expectEqualStrings("click recovered draft", held.self.input.composition().bytes);
             try std.testing.expect(held.self.submission.intent == null);
             _ = try held.root.widget().draw(draw_ctx);
-            try std.testing.expect(held.self.app_input.composer.caret);
+            try std.testing.expect(try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
             try held.keys("\r");
             try std.testing.expect(held.self.submission.intent != null);
             try std.testing.expect(held.self.submission.intent.? == .message);
@@ -12518,8 +12502,7 @@ test "App Session quote gesture preserves the caret and cancels under Escape mod
         var fixture: ChromeFixture = undefined;
         try fixture.init();
         defer fixture.deinit();
-        fixture.root.session = fixture.widget;
-        fixture.root.session_keys = fixture.self.keyOwner();
+        try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
         const self = fixture.self;
         self.screen.feed.trim(self.screen.feed.count, 0);
         var document: viewport.Sized(128, true) = .{};
@@ -12741,13 +12724,13 @@ pub fn sui4DraftHandoff() !void {
         var ctx = held.context();
         try held.root.openSettings(&ctx);
         _ = try held.draw();
-        try std.testing.expect(!held.self.app_input.composer.caret);
+        try std.testing.expect(!try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
         try held.keys(if (escape) "\x1b" else "x");
         try std.testing.expectEqual(@import("app_input.zig").Layer.main, held.root.input.layer);
         try std.testing.expectEqualStrings(if (escape) "draft" else "drxaft", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, if (escape) 2 else 3), held.self.input.composition().cursor);
         _ = try held.draw();
-        try std.testing.expect(held.self.app_input.composer.caret);
+        try std.testing.expect(try composerShowsCaret(held.arena.allocator(), &held.self.app_input.composer, held.size.width.?));
     };
 }
 

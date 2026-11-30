@@ -135,6 +135,9 @@ test {
     _ = @import("store/domain/sourced_input.zig");
     _ = @import("store/domain/action_read.zig");
     _ = @import("store/domain/history_floor.zig");
+    _ = @import("store/domain/model_admission.zig");
+    _ = @import("store/domain/tool_fulfillment.zig");
+    _ = @import("store/catalog.zig");
     _ = @import("store/tests.zig");
     _ = @import("store/engine_contract.zig");
     _ = @import("store/tests/access_rules.zig");
@@ -193,6 +196,7 @@ test {
     _ = @import("store/sqlite_tests/forwarding.zig");
     _ = @import("store/sqlite_tests/full.zig");
     _ = @import("store/sqlite_tests/historical.zig");
+    _ = @import("store/sqlite_tests/link_absent.zig");
     _ = @import("store/sqlite_tests/mcp.zig");
     _ = @import("store/sqlite_tests/message.zig");
     _ = @import("store/sqlite_tests/migration.zig");

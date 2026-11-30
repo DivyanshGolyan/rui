@@ -174,8 +174,8 @@ const unresolved_actions = rsql.Read(.{
 const Description = Bounded(tool_presentation.max_description_bytes);
 
 const publications_sql = "WITH publications AS (SELECT operation.operation_id," ++
-    "CASE WHEN count(*)=count(" ++ tool_fulfillment.positionSql("sibling", "sibling_action") ++ ") " ++
-    "THEN max(" ++ tool_fulfillment.positionSql("sibling", "sibling_action") ++ ") END AS publication " ++
+    "CASE WHEN count(*)=count(" ++ rules.render(tool_fulfillment.position("sibling", "sibling_action")) ++ ") " ++
+    "THEN max(" ++ rules.render(tool_fulfillment.position("sibling", "sibling_action")) ++ ") END AS publication " ++
     "FROM turn active @index(turn_one_active_per_session) " ++
     "CROSS JOIN model_operation operation @index(model_operation_turn_history) ON operation.turn_id=active.turn_id " ++
     "CROSS JOIN model_tool_call sibling ON sibling.operation_id=operation.operation_id " ++
@@ -257,7 +257,7 @@ const rejected_calls = rsql.Read(.{
 const actionable_permissions = rsql.Read(.{
     .sql = "SELECT action.action_id,action.permission_revision FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
-        "WHERE action.session_ref=?1 AND " ++ action_domain.externalDecisionEligibleSql("action", "active") ++ " AND NOT " ++ rules.render(action_domain.actionStopped("action", "operation")) ++ " ORDER BY action.action_id",
+        "WHERE action.session_ref=?1 AND " ++ rules.render(action_domain.externalDecisionEligible("action", "active")) ++ " AND NOT " ++ rules.render(action_domain.actionStopped("action", "operation")) ++ " ORDER BY action.action_id",
     .Args = struct { session: []const u8 },
     .Row = struct { action_id: rsql.Positive, permission_revision: rsql.Positive },
     .cardinality = .each,

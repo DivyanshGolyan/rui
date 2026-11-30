@@ -1200,6 +1200,11 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(result["native_targets"], native, path)
             self.assertEqual(result["targets"], sorted(native + ["deep-modules"]), path)
 
+    def test_model_list_owner_selects_the_plan_refresh_fixture(self):
+        result = select(["src/ModelLists.zig"], "review", AVAILABLE)
+        self.assertIn("chatgpt-plan-integration", result["targets"])
+        self.assertIn("chatgpt-plan-integration", result["native_targets"])
+
     def test_codex_credential_values_keep_portable_and_native_owner_checks(self):
         for path in ("src/codex_credential_policy.zig", "src/codex_token_wire.zig"):
             result = select([path], "review", AVAILABLE)
@@ -1807,6 +1812,12 @@ fi
                     self.assertEqual(bisect.count("publish-caches: 'false'"), 1)
                     self.assertEqual(bisect.count('uses: ./.github/actions/setup'), 1)
                     workflow = workflow.replace(bisect, bisect.replace("publish-caches: 'false'", ''), 1)
+                if path.name == 'cache-maintenance.yml':
+                    stock = re.search(r'(?ms)^  stock_maker_arm:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
+                    self.assertEqual(stock.count("publish-caches: 'false'"), 1)
+                    self.assertIn("publish-maker: 'true'", stock)
+                    self.assertNotIn("save-only:", stock)
+                    workflow = workflow.replace(stock, stock.replace("publish-caches: 'false'", ''), 1)
                 self.assertNotIn('publish-caches', workflow, f'{path.name} native checks must keep publishing')
         self.assertNotIn('actions/cache', Path('.github/actions/setup/action.yml').read_text())
         setup = Path('.github/actions/setup/caches/action.yml').read_text()

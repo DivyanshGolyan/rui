@@ -7,6 +7,7 @@ const transition = @import("../transition.zig");
 const Store = store_core.Store;
 const action_domain = @import("../domain/action.zig");
 const sourced_input = @import("../domain/sourced_input.zig");
+const tool_fulfillment = @import("../domain/tool_fulfillment.zig");
 const rules = @import("../rules/rule.zig");
 const evaluator = @import("../rules/eval.zig");
 const sqlite = @import("../sqlite.zig");
@@ -599,8 +600,20 @@ fn countWhere(comptime from: []const u8, comptime rule: rules.Expr, comptime neg
     return rules.of("(SELECT count(*) FROM " ++ from ++ " WHERE " ++ prefix ++ "{r})", .{ .r = rule });
 }
 
+/// Plain SQLite cannot read the `@index(...)` hints that rsql translates, so the SQLite side runs the text without them.
+fn sqliteText(comptime rendered: []const u8) []const u8 {
+    comptime var out: []const u8 = "";
+    comptime var rest: []const u8 = rendered;
+    comptime while (std.mem.indexOf(u8, rest, " @index(")) |start| {
+        const close = std.mem.indexOfScalarPos(u8, rest, start, ')') orelse @compileError("an @index hint with no closing parenthesis");
+        out = out ++ rest[0..start];
+        rest = rest[close + 1 ..];
+    };
+    return out ++ rest;
+}
+
 fn sqlOf(comptime expr: rules.Expr) [:0]const u8 {
-    return comptime std.fmt.comptimePrint("SELECT {s}", .{rules.render(expr)});
+    return comptime std.fmt.comptimePrint("SELECT {s}", .{sqliteText(rules.render(expr))});
 }
 
 fn countSqlite(statement: *c.sqlite3_stmt, end: ?i64, bind_end: bool) !i64 {
@@ -877,4 +890,243 @@ test "SH-180 the consistent-input rule answers every small world as SQLite does"
     try std.testing.expect(kind4_yes > 0);
     try std.testing.expect(resolved_yes > 0);
     try std.testing.expectEqual(@as(usize, 7644), worlds);
+}
+
+// SH-180: the external-decision rule, over the outer Approval row, the Turn row it reads and the Message that may decline it.
+// The Approval and Turn rows are always present; the Message row is absent or one row.
+
+/// admission_position: NULL, or 1, 2 or 3 around the Approval's position 2, so a NULL position never declines.
+const approval_message_position_domain = [_]?i64{ null, 1, 2, 3 };
+/// approval_position: NULL or 2, so the admission rule compares against an absent position too.
+const approval_position_domain = [_]?i64{ null, 2 };
+
+/// authorized is only tested against 0.
+const approval_authorized_domain = [_]?i64{ 0, 1 };
+
+/// Approval: authorized, resolution_code, background_position, session_ref, approval_position.
+const approval_domains = [_][]const ?i64{ &approval_authorized_domain, &consistent_flag_domain, &consistent_flag_domain, &consistent_fixed_domain, &approval_position_domain };
+/// Turn: outcome_code.
+const approval_turn_domains = [_][]const ?i64{&consistent_flag_domain};
+/// Message: session_ref, source_kind, admission_position.
+const approval_message_domains = [_][]const ?i64{ &consistent_ref_domain, &consistent_kind_domain, &approval_message_position_domain };
+
+const ApprovalOuter = StopRelation("outer_approval", &.{ "authorized", "resolution_code", "background_position", "session_ref", "approval_position" });
+const ApprovalTurn = StopRelation("outer_turn", &.{"outcome_code"});
+const ApprovalMessage = StopRelation("message_admission", &.{ "session_ref", "source_kind", "admission_position" });
+
+const ApprovalWorld = struct {
+    approval: ApprovalOuter,
+    turn: ApprovalTurn,
+    message: ApprovalMessage,
+
+    fn open(database: *c.sqlite3) !ApprovalWorld {
+        return .{
+            .approval = try ApprovalOuter.open(database),
+            .turn = try ApprovalTurn.open(database),
+            .message = try ApprovalMessage.open(database),
+        };
+    }
+
+    fn close(self: *ApprovalWorld) void {
+        self.approval.close();
+        self.turn.close();
+        self.message.close();
+    }
+
+    fn tables(self: *const ApprovalWorld) [3]evaluator.Table {
+        return .{ self.approval.table(), self.turn.table(), self.message.table() };
+    }
+
+    fn dump(self: *const ApprovalWorld) void {
+        self.approval.dump();
+        self.turn.dump();
+        self.message.dump();
+        std.debug.print("\n", .{});
+    }
+};
+
+/// The Approval conjuncts the Message does not touch: unauthorized, unresolved, and its Turn open or the Action backgrounded.
+fn approvalOpen(approval: [5]?i64, turn: [1]?i64) bool {
+    return approval[0] == 0 and approval[1] == null and (turn[0] == null or approval[2] != null);
+}
+
+/// A person's or peer's Message (source_kind 1 or 2) of the Approval's Session, admitted after its position (the rule's NOT EXISTS).
+fn messageDeclines(approval: [5]?i64, message: ?[3]?i64) bool {
+    const row = message orelse return false;
+    const kind = row[1] orelse return false;
+    const admitted = row[2] orelse return false;
+    const asked = approval[4] orelse return false;
+    return sameCell(row[0], approval[3]) and (kind == 1 or kind == 2) and admitted > asked;
+}
+
+test "SH-180 the external-decision rule answers every small world as SQLite does" {
+    var raw: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    defer _ = c.sqlite3_close(database);
+    var world = try ApprovalWorld.open(database);
+    defer world.close();
+    const rule = comptime action_domain.externalDecisionEligible("a", "t");
+    // The SQLite side strips the hint, so first prove the hint is present, exactly once, for the strip to remove.
+    if (comptime std.mem.count(u8, rules.render(rule), " @index(message_admission_position)") != 1) @compileError("the external-decision rule should carry its message_admission_position hint exactly once");
+    const Probe = StopProbe("outer_approval a LEFT JOIN outer_turn t ON 1=1", rule);
+    var probe = try Probe.open(database);
+    defer probe.close();
+
+    // 16 Approval rows (2 x 2 x 2 x 1 x 2) x 2 Turn rows x 33 Message rows (absent, or 2 x 4 x 4 = 32): 1056 worlds.
+    const approval_count = cellCount(&approval_domains);
+    const turn_count = cellCount(&approval_turn_domains);
+    const message_count = cellCount(&approval_message_domains) + 1;
+    var family = [3]usize{ 0, 0, 0 };
+    // Answers of no where the Approval is otherwise open and an admitted Message alone declines it.
+    var declined_only: usize = 0;
+    var worlds: usize = 0;
+    for (0..approval_count) |a| for (0..turn_count) |t| for (0..message_count) |m| {
+        const approval = cellsOver(&approval_domains, a);
+        const turn = cellsOver(&approval_turn_domains, t);
+        const message = optionalCellsOver(&approval_message_domains, m);
+        try world.approval.set(approval);
+        try world.turn.set(turn);
+        try world.message.set(message);
+        const answer = try probe.answer(&world, null, false);
+        family[@backingInt(answer)] += 1;
+        if (answer == .no and approvalOpen(approval, turn) and messageDeclines(approval, message)) declined_only += 1;
+        worlds += 1;
+    };
+    try expectSplit(family);
+    try std.testing.expect(declined_only > 0);
+    try std.testing.expectEqual(@as(usize, 1056), worlds);
+}
+
+// SH-180: the tool-fulfillment rule, over the outer tool-call row and the Action row its result is published through.
+// The call row is always present; the Action row is absent or one row, so the LEFT JOIN reads NULLs for an absent Action.
+
+/// call: acceptance_position, rejection_content_id.
+const tool_call_domains = [_][]const ?i64{ &cell_domain, &cell_domain };
+/// Action: background_position, acceptance_position, background_content_id, resolution_content_id.
+const tool_action_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &cell_domain };
+
+const ToolCall = StopRelation("outer_call", &.{ "acceptance_position", "rejection_content_id" });
+const ToolAction = StopRelation("outer_action", &.{ "background_position", "acceptance_position", "background_content_id", "resolution_content_id" });
+
+const ToolWorld = struct {
+    call: ToolCall,
+    action: ToolAction,
+
+    fn open(database: *c.sqlite3) !ToolWorld {
+        return .{
+            .call = try ToolCall.open(database),
+            .action = try ToolAction.open(database),
+        };
+    }
+
+    fn close(self: *ToolWorld) void {
+        self.call.close();
+        self.action.close();
+    }
+
+    fn tables(self: *const ToolWorld) [2]evaluator.Table {
+        return .{ self.call.table(), self.action.table() };
+    }
+
+    fn dump(self: *const ToolWorld) void {
+        self.call.dump();
+        self.action.dump();
+        std.debug.print("\n", .{});
+    }
+};
+
+test "SH-180 the tool-fulfillment rule answers every small world as SQLite does" {
+    var raw: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    defer _ = c.sqlite3_close(database);
+    var world = try ToolWorld.open(database);
+    defer world.close();
+    // The result is published after the bound position, at content above it, each taken through the Action's fallbacks.
+    const rule = comptime rules.of("{p}>?1 AND {c}>?1", .{
+        .p = tool_fulfillment.position("c", "a"),
+        .c = tool_fulfillment.content("c", "a"),
+    });
+    const Probe = StopProbe("outer_call c LEFT JOIN outer_action a ON 1=1", rule);
+    var probe = try Probe.open(database);
+    defer probe.close();
+
+    // 9 call rows (3 x 3), each with the Action absent or one of 81 rows (3 x 3 x 3 x 3): 9 x 82 = 738 worlds.
+    const call_count = cellCount(&tool_call_domains);
+    const action_count = cellCount(&tool_action_domains) + 1;
+    var family = [3]usize{ 0, 0, 0 };
+    // Yes answers where the call's acceptance position is NULL, so the Action's fallback supplies the position.
+    var fallback_yes: usize = 0;
+    var worlds: usize = 0;
+    for (0..call_count) |call_index| for (0..action_count) |action_index| {
+        const call_cells = cellsOver(&tool_call_domains, call_index);
+        const action_cells = optionalCellsOver(&tool_action_domains, action_index);
+        try world.call.set(call_cells);
+        try world.action.set(action_cells);
+        const answer = try probe.answer(&world, 1, true);
+        family[@backingInt(answer)] += 1;
+        if (answer == .yes and call_cells[0] == null) fallback_yes += 1;
+        worlds += 1;
+    };
+    try expectSplit(family);
+    try std.testing.expect(family[@backingInt(StopAnswer.unknown)] > 0);
+    try std.testing.expect(fallback_yes > 0);
+    try std.testing.expectEqual(@as(usize, 738), worlds);
+}
+
+// SH-180: the CASE rule, over one outer row with three nullable columns; an absent row is unknown for both wrappers.
+
+/// a, b and c: NULL, 0, 1, 2 or 3, so the first arm, its unknown fall-through and the ELSE all occur.
+const case_domain = [_]?i64{ null, 0, 1, 2, 3 };
+const case_domains = [_][]const ?i64{ &case_domain, &case_domain, &case_domain };
+
+const CaseOuter = StopRelation("outer_case", &.{ "a", "b", "c" });
+
+const CaseWorld = struct {
+    outer: CaseOuter,
+
+    fn open(database: *c.sqlite3) !CaseWorld {
+        return .{ .outer = try CaseOuter.open(database) };
+    }
+
+    fn close(self: *CaseWorld) void {
+        self.outer.close();
+    }
+
+    fn tables(self: *const CaseWorld) [1]evaluator.Table {
+        return .{self.outer.table()};
+    }
+
+    fn dump(self: *const CaseWorld) void {
+        self.outer.dump();
+        std.debug.print("\n", .{});
+    }
+};
+
+test "SH-180 a CASE rule answers every small world as SQLite does" {
+    var raw: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    defer _ = c.sqlite3_close(database);
+    var world = try CaseWorld.open(database);
+    defer world.close();
+    const rule = comptime rules.of("CASE WHEN o.a=1 THEN o.b WHEN o.a IS NULL THEN 0 ELSE o.c END>1", .{});
+    const Probe = StopProbe("outer_case o", rule);
+    var probe = try Probe.open(database);
+    defer probe.close();
+
+    // 5 x 5 x 5 rows of the outer table, or no row: 126 worlds.
+    const row_count = cellCount(&case_domains) + 1;
+    var family = [3]usize{ 0, 0, 0 };
+    var worlds: usize = 0;
+    for (0..row_count) |index| {
+        try world.outer.set(optionalCellsOver(&case_domains, index));
+        const answer = try probe.answer(&world, null, false);
+        family[@backingInt(answer)] += 1;
+        worlds += 1;
+    }
+    try expectSplit(family);
+    try std.testing.expect(family[@backingInt(StopAnswer.unknown)] > 0);
+    try std.testing.expectEqual(@as(usize, 126), worlds);
 }

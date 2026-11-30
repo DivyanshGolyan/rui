@@ -615,7 +615,7 @@ pub fn firstApprovalSql(comptime session: []const u8) []const u8 {
         "JOIN model_operation source_operation ON source_operation.operation_id=approval.parent_operation_id " ++
         "JOIN turn source_turn ON source_turn.turn_id=source_operation.turn_id " ++
         "WHERE approval.session_ref=" ++ session ++ " AND " ++
-        action_domain.externalDecisionEligibleSql("approval", "source_turn") ++ " AND " ++
+        rules.render(action_domain.externalDecisionEligible("approval", "source_turn")) ++ " AND " ++
         "NOT " ++ rules.render(action_domain.actionStopped("approval", "source_operation")) ++ " ORDER BY approval.action_id LIMIT 1";
 }
 

@@ -94,7 +94,6 @@ const next_action_attempt_sql = action_domain.next_action_attempt_sql;
 const pending_message_count_sql = command_domain.pending_message_count_sql;
 const retry_admission_page_rows = model_admission_domain.retry_admission_page_rows;
 const retry_admission_select_sql = model_admission_domain.retry_admission_select_sql;
-const retry_exhausted_sql = store_schema.retry_exhausted_sql;
 const runnable_selection_sql = model_admission_domain.runnable_selection_sql;
 const schema_version = store_schema.schema_version;
 const session_stop_cutoff_sql = command_domain.session_stop_cutoff_sql;
@@ -111,6 +110,7 @@ test {
     _ = @import("creator_tests.zig");
     _ = @import("domain/configuration.zig");
     _ = @import("domain/session_obligation.zig");
+    _ = @import("domain/session_link.zig");
     _ = @import("rsql.zig");
     _ = @import("column_rules_tests.zig");
     _ = @import("check_run.zig");

@@ -1,0 +1,176 @@
+const tests = @import("../tests.zig");
+const std = @import("std");
+const protocol = @import("../../protocol.zig");
+const action_domain = @import("../domain/action.zig");
+const store_core = @import("../Store.zig");
+const Store = store_core.Store;
+const store_testing = @import("../testing.zig");
+const sqlite = @import("../sqlite.zig");
+const completeSessionStop = tests.completeSessionStop;
+const configureTestSession = store_testing.configureTestSession;
+const settleItemsForTesting = store_testing.settleItemsForTesting;
+const submitTestMessage = store_testing.submitTestMessage;
+const testingStore = store_testing.testingSqliteStore;
+const expectOnlyForwardsThenIdle = @import("../sqlite_tests.zig").expectOnlyForwardsThenIdle;
+
+const answer_item = "{\"type\":\"message\",\"id\":\"link-absent-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"preserved answer\"}]}";
+
+fn nextWork(storage: *Store) !?action_domain.CoreWork {
+    return storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true });
+}
+
+// Foreign keys stay off after the delete: the rows that still name the gone Session are what a plain Store holds, and
+// a strict test Store would refuse the Host's later writes to them.
+fn deleteSessionRow(storage: *Store, session: []const u8) !void {
+    try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
+    try store_testing.sqlite_only.exec(storage, "DELETE FROM session WHERE session_ref=?1", .{session});
+}
+
+fn settleChildAnswer(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8, child: []const u8) !void {
+    try submitTestMessage(storage, tmp, key, key, child, "answer");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try settleItemsForTesting(storage, tmp, model, &.{answer_item}, "preserved answer");
+}
+
+const ForwardKind = enum { approval, ending };
+const GoneEnd = enum { none, target, child, both };
+const Deletion = enum { before_pick, after_pick };
+const SessionRef = protocol.Bounded(protocol.max_session_bytes);
+const LinkPair = struct { parent: SessionRef, child: SessionRef };
+
+fn forwardPair(storage: *Store, tmp: *std.testing.TmpDir, kind: ForwardKind, comptime name: []const u8) !LinkPair {
+    const pair: LinkPair = .{
+        .parent = try configureTestSession(storage, name ++ "-parent"),
+        .child = switch (kind) {
+            .approval => try tests.configureTestSessionAsk(storage, name ++ "-child"),
+            .ending => try configureTestSession(storage, name ++ "-child"),
+        },
+    };
+    try store_testing.sqlite_only.exec(storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ pair.parent.slice(), pair.child.slice() });
+    switch (kind) {
+        .approval => {
+            try submitTestMessage(storage, tmp, name ++ "-input", name ++ "-input", pair.child.slice(), "propose");
+            const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try tests.settleTwoActionsForTesting(storage, tmp, model, name ++ "-calls");
+        },
+        .ending => try settleChildAnswer(storage, tmp, name ++ "-input", pair.child.slice()),
+    }
+    return pair;
+}
+
+fn deliverEndings(storage: *Store) !void {
+    while (try nextWork(storage)) |work| {
+        if (work != .ending) return;
+        try std.testing.expect(try storage.deliverChildEnding(work.ending.turn_id, .{}));
+    }
+}
+
+fn unplacedForwardsFrom(storage: *Store, child: []const u8) !u64 {
+    return store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session_forward WHERE child_ref=?1 AND position IS NULL", .{child});
+}
+
+test "a forward with a gone endpoint is never picked or delivered and later forwards run" {
+    for (std.enums.values(ForwardKind)) |kind| for (std.enums.values(GoneEnd)) |gone| for (std.enums.values(Deletion)) |deletion| {
+        errdefer std.debug.print("kind={s} gone={s} deletion={s}\n", .{ @tagName(kind), @tagName(gone), @tagName(deletion) });
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const absent = try forwardPair(&storage, &tmp, kind, "link-absent-a");
+        const present = try forwardPair(&storage, &tmp, kind, "link-absent-b");
+        try deliverEndings(&storage);
+        const absent_forwards = try unplacedForwardsFrom(&storage, absent.child.slice());
+        try std.testing.expect(absent_forwards > 0);
+        const picked: ?u64 = if (deletion == .after_pick) (try nextWork(&storage)).?.forward else null;
+        if (gone == .target or gone == .both) try deleteSessionRow(&storage, absent.parent.slice());
+        if (gone == .child or gone == .both) try deleteSessionRow(&storage, absent.child.slice());
+        if (picked) |forward| try std.testing.expectEqual(gone == .none, try storage.deliverSessionForward(forward, .{}));
+        try expectOnlyForwardsThenIdle(&storage);
+        try std.testing.expectEqual(@as(u64, 0), try unplacedForwardsFrom(&storage, present.child.slice()));
+        try std.testing.expectEqual(if (gone == .none) 0 else absent_forwards, try unplacedForwardsFrom(&storage, absent.child.slice()));
+        try std.testing.expectEqual(false, storage.isFenced());
+    };
+}
+
+test "a child ending owed to a gone parent settles nothing and never fences" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const parent = try configureTestSession(&storage, "link-absent-ending-parent");
+    const child = try configureTestSession(&storage, "link-absent-ending-child");
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+    try settleChildAnswer(&storage, &tmp, "link-absent-input", child.slice());
+    const ending = (try nextWork(&storage)).?.ending;
+    try deleteSessionRow(&storage, parent.slice());
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
+    try std.testing.expect(!try storage.deliverChildEnding(ending.turn_id, .{}));
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
+    try std.testing.expectEqual(false, storage.isFenced());
+}
+
+test "an owed stop of a gone child is skipped and later core work runs" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const parent = try configureTestSession(&storage, "link-absent-skip-parent");
+    const first = try configureTestSession(&storage, "link-absent-skip-first");
+    const second = try configureTestSession(&storage, "link-absent-skip-second");
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), first.slice() });
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), second.slice() });
+    var stop = try completeSessionStop("link-absent-skip-stop", parent.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+    const picked = (try nextWork(&storage)).?.stop;
+    const later = if (std.mem.eql(u8, picked.session.slice(), first.slice())) second else first;
+    try deleteSessionRow(&storage, picked.session.slice());
+    const next = (try nextWork(&storage)).?.stop;
+    try std.testing.expectEqualStrings(later.slice(), next.session.slice());
+    var later_stop = try completeSessionStop(next.key.slice(), next.session.slice());
+    try std.testing.expect(storage.stopOwedSession(&later_stop, .{}) == .accepted);
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
+    try std.testing.expectEqual(false, storage.isFenced());
+}
+
+test "an owed stop whose cause is gone still stops the child" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const parent = try configureTestSession(&storage, "link-absent-cause-parent");
+    const child = try configureTestSession(&storage, "link-absent-cause-child");
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+    var stop = try completeSessionStop("link-absent-cause-stop", parent.slice());
+    try std.testing.expect(storage.stopSession(&stop, .{}) == .accepted);
+    try deleteSessionRow(&storage, parent.slice());
+    const owed = (try nextWork(&storage)).?.stop;
+    try std.testing.expectEqualStrings(child.slice(), owed.session.slice());
+    var child_stop = try completeSessionStop(owed.key.slice(), owed.session.slice());
+    const reply = storage.stopOwedSession(&child_stop, .{});
+    try std.testing.expectEqualStrings("accepted", @tagName(reply));
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT settled FROM session_stop_owed WHERE child_ref=?1", .{child.slice()}));
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
+    try std.testing.expectEqual(false, storage.isFenced());
+}
+
+test "a Turn ending under a gone parent queues no forward" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const parent = try configureTestSession(&storage, "link-absent-turn-parent");
+    const child = try configureTestSession(&storage, "link-absent-turn-child");
+    try store_testing.sqlite_only.exec(&storage, "UPDATE session SET parent_ref=?1 WHERE session_ref=?2", .{ parent.slice(), child.slice() });
+    try submitTestMessage(&storage, &tmp, "link-absent-turn-input", "link-absent-turn-input", child.slice(), "answer");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try deleteSessionRow(&storage, parent.slice());
+    try settleItemsForTesting(&storage, &tmp, model, &.{answer_item}, "preserved answer");
+    try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM session_forward", .{}));
+    try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
+    try std.testing.expectEqual(false, storage.isFenced());
+}
