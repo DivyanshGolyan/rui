@@ -1248,7 +1248,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     };
     self.root = .{ .settings_control = self.app_settings_line.widget(), .settings_activate = OverviewLines.Settings.activate, .main_presentation = .{ .context = self, .close = closeMainPresentation }, .presentation_hold = .{ .context = self, .held = holdInitialPresentation }, .pointer_free = .{ .context = self, .free = appPointerFree }, .overview = self.widget(), .overview_keys = .{ .context = self, .take = appKey }, .list = self.listWidget(), .settings_page = .{ .backend = self.settingsBackend(), .version = @import("build_identity.zig").version() }, .input = .{ .area = .list, .layer = if (options.sign_in) .{ .sign_in = .{ .over = .main } } else .main } };
     self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
-    try self.sign_in.open(signInIntent(options));
+    try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();
     self.paintDivider();
     self.app_screen = .{ .content = &self.app_sessions, .input = self.bottomWidget(), .userdata = self, .on_event = appEvent };
@@ -1267,16 +1267,12 @@ fn closeMainPresentation(raw: *anyopaque) void {
     if (self.app_session) |left| if (left.frontend) |frontend| frontend.closePresentation();
 }
 
-fn signInIntent(options: Options) new_session_selection.Intent {
-    var intent = options.selectors;
-    intent.store = options.store;
-    return intent;
-}
-
 fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.sign_in.task.thread != null) return;
     if (!view.admitsDefaultsEdit(&self.state) or self.defaults_save == .pending) return error.DefaultsUnavailable;
-    try self.sign_in.open(signInIntent(self.options));
+    var intent = self.options.selectors;
+    intent.store = self.options.store;
+    try self.sign_in.open(intent, self.options.store);
     try self.root.openSignIn(ctx);
 }
 

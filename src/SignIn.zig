@@ -225,9 +225,12 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
-pub fn open(self: *Self, intent: selection.Intent) !void {
+/// `intent` is what a retry asks the Host for; `target` is the Store the panel reads and saves.
+/// A first run leaves `intent.store` unset so a Store chosen meanwhile still applies.
+pub fn open(self: *Self, intent: selection.Intent, target: []const u8) !void {
     self.selectors = intent;
     try self.reset();
+    try self.target.set(target);
 }
 
 pub fn reset(self: *Self) !void {
