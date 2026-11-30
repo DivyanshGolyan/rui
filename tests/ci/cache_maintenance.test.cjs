@@ -550,7 +550,7 @@ function workflowSteps(source) {
   return source.split(/(?=^ {6}- )/m).slice(1);
 }
 
-test('maintenance warms both producer parts on both platforms using the consumer commands', () => {
+test('maintenance warms the qualification fixtures and the separate Linux unit part', () => {
   const root = `${__dirname}/../..`;
   const jobs = workflowJobs(readFileSync(`${root}/.github/workflows/cache-maintenance.yml`, 'utf8'));
   const consumers = workflowJobs(readFileSync(`${root}/.github/workflows/check.yml`, 'utf8'));
@@ -559,8 +559,12 @@ test('maintenance warms both producer parts on both platforms using the consumer
   assert.match(jobs.compiled, /check-part: \$\{\{ matrix.part \}\}/);
   assert.match(jobs.compiled, /matrix.part == 'compiled-unit' && 'unit' \|\| matrix.runner == 'macos-15' && 'all' \|\| 'rest'/);
   const command = 'python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART"';
-  assert.ok(jobs.compiled.includes(command));
+  assert.match(jobs.compiled, /if \[ "\$PART" != unit \]; then options\+=\(--external-release\); fi/);
+  assert.ok(jobs.compiled.includes(`${command} "\${options[@]}"`));
   assert.ok(consumers.linux_build.includes(command));
+  for (const producer of ['linux_build', 'macos_build']) {
+    assert.match(consumers[producer], /if \[ -n "\$RELEASE_VERSION" \]; then\s+options\+=\(--external-release\)/);
+  }
   assert.match(consumers.linux_build_unit, /build_artifact.py build "\$TARGETS" --part unit/);
   assert.match(consumers.linux_build, /check-part: compiled\s/);
   assert.match(consumers.linux_build_unit, /check-part: compiled-unit\s/);
