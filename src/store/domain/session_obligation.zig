@@ -2,6 +2,7 @@ const std = @import("std");
 const Bounded = @import("../../bounded.zig").Bounded;
 const session_id = @import("../../session_id.zig");
 const rsql = @import("../rsql.zig");
+const session_link = @import("session_link.zig");
 
 pub const read = rsql.Read(.{
     .sql = "SELECT (SELECT obligation_since FROM session WHERE session_ref=?1) AS owed_since",
@@ -16,9 +17,13 @@ pub fn firstChildSql(comptime parent: []const u8, comptime exclusion: []const u8
         exclusion ++ " ORDER BY obligation_since,session_ref LIMIT 1)";
 }
 
+// A gone parent ends the walk as a root does; otherwise the walk never reaches a NULL parent and reads as a cycle.
+fn presentParent(comptime column: []const u8) []const u8 {
+    return "CASE WHEN " ++ session_link.present(column) ++ " THEN " ++ column ++ " END";
+}
 const path_sql = "WITH RECURSIVE obligation_walk(origin_ref,session_ref,parent_ref) AS (" ++
-    "SELECT session_ref,session_ref,parent_ref FROM session WHERE session_ref IN (?1,?2,?3,?4) UNION " ++
-    "SELECT p.origin_ref,s.session_ref,s.parent_ref FROM session s JOIN obligation_walk p ON s.session_ref=p.parent_ref)," ++
+    "SELECT origin.session_ref,origin.session_ref," ++ presentParent("origin.parent_ref") ++ " FROM session origin WHERE origin.session_ref IN (?1,?2,?3,?4) UNION " ++
+    "SELECT p.origin_ref,s.session_ref," ++ presentParent("s.parent_ref") ++ " FROM session s JOIN obligation_walk p ON s.session_ref=p.parent_ref)," ++
     "obligation_path(session_ref,parent_ref) AS (SELECT DISTINCT session_ref,parent_ref FROM obligation_walk) ";
 const projection_sql = path_sql[0 .. path_sql.len - 1] ++ "," ++
     "obligation_inputs(session_ref,since) AS (" ++
