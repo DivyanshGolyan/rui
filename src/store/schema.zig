@@ -2845,18 +2845,71 @@ test "a leading index's MySQL table computes its first column" {
     try std.testing.expect(std.mem.indexOf(u8, comptime ddl(.sqlite), "CREATE INDEX session_stop_unpositioned ON session_stop(session_ref) WHERE position IS NULL;") != null);
 }
 
-test "the plain MySQL DDL keys every column list the strict form's foreign keys index" {
+const mysql_plain_slot: Table = .{
+    .name = "slot",
+    .columns = &.{
+        .{ .name = "p", .type = .int },
+        .{ .name = "q", .type = .int },
+    },
+    .primary_key = &.{ "p", "q" },
+};
+const mysql_plain_loan: Table = .{
+    .name = "loan",
+    .columns = &.{
+        .{ .name = "owner", .type = .int },
+        .{ .name = "made", .type = .int },
+        .{ .name = "x", .type = .int },
+        .{ .name = "y", .type = .int },
+        .{ .name = "z", .type = .int },
+    },
+    .primary_key = &.{ "owner", "made" },
+    .foreign_keys = &.{
+        references("owner", "slot", &.{"p"}),
+        references("z", "slot", &.{"q"}),
+        references("x", "slot", &.{"p"}),
+        .{ .columns = &.{ "x", "y" }, .references = "slot", .referenced = &.{ "p", "q" } },
+    },
+};
+const mysql_plain_hold: Table = .{
+    .name = "hold",
+    .columns = &.{
+        .{ .name = "id", .type = .int },
+        .{ .name = "owner", .type = .int },
+        .{ .name = "made", .type = .int },
+        .{ .name = "note", .type = .{ .text = .{ .max = 8 } }, .nullable = true },
+    },
+    .primary_key = &.{"id"},
+    .foreign_keys = &.{references("owner", "slot", &.{"p"})},
+};
+
+test "a plain MySQL table keys each foreign key no existing key leads, once" {
+    const rendered = comptime mysqlObjects(
+        &[_]Table{ mysql_plain_slot, mysql_plain_loan, mysql_plain_hold },
+        &.{.{ .name = "by_owner", .table = "hold", .columns = &.{ "owner", "made" } }},
+        .plain,
+    ).objects;
+    try std.testing.expectEqual(4, rendered.len);
+    // slot: no foreign key, so no KEY line.
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE slot(\n p BIGINT NOT NULL,\n q BIGINT NOT NULL,\n PRIMARY KEY(p,q)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        rendered[0].sql,
+    );
+    // loan: owner is a leading prefix of the primary key (no KEY); z is uncovered (KEY(z)); x is a prefix of (x,y),
+    // so only KEY(x,y) remains.
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE loan(\n owner BIGINT NOT NULL,\n made BIGINT NOT NULL,\n x BIGINT NOT NULL,\n y BIGINT NOT NULL,\n z BIGINT NOT NULL,\n" ++
+            " PRIMARY KEY(owner,made),\n KEY(z),\n KEY(x,y)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        rendered[1].sql,
+    );
+    // hold: owner leads the explicit index by_owner (no KEY); the index renders as its own CREATE INDEX object.
+    try std.testing.expectEqualStrings(
+        "CREATE TABLE hold(\n id BIGINT NOT NULL,\n owner BIGINT NOT NULL,\n made BIGINT NOT NULL,\n note TEXT,\n PRIMARY KEY(id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
+        rendered[2].sql,
+    );
+    try std.testing.expectEqualStrings("CREATE INDEX by_owner ON hold(owner,made)", rendered[3].sql);
     const plain = comptime ddlIn(.mysql, .plain);
     try std.testing.expect(std.mem.indexOf(u8, plain, "FOREIGN KEY") == null);
     try std.testing.expect(std.mem.indexOf(u8, plain, " CHECK(") == null);
-    inline for (tables) |table| {
-        if (comptime !table.engines.on(.mysql)) continue;
-        const start = std.mem.indexOf(u8, plain, "CREATE TABLE " ++ table.name ++ "(\n") orelse return error.TestUnexpectedResult;
-        const end = std.mem.indexOfPos(u8, plain, start, "\n) ENGINE") orelse return error.TestUnexpectedResult;
-        inline for (comptime implicitForeignKeyIndexes(&indexes, table)) |columns| {
-            try std.testing.expect(std.mem.indexOf(u8, plain[start..end], " KEY(" ++ comptime list(columns) ++ ")") != null);
-        }
-    }
 }
 
 test "a catalog line names each table, column, index, foreign key and CHECK count MySQL keeps" {
