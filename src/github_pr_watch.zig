@@ -366,10 +366,12 @@ pub const Watch = struct {
         std.debug.assert(run_count <= max_check_runs);
 
         const previous = self.pending_check_runs[0..self.pending_check_run_count];
+        var failed = false;
         for (checks) |check| {
             if (check.source == .check_run and check.state == .failure and
-                std.mem.indexOfScalar(u64, previous, check.id) != null) return true;
+                std.mem.indexOfScalar(u64, previous, check.id) != null) failed = true;
         }
+        // Always replace the pending set, so a failure is reported once, not again on every later poll.
         self.pending_check_run_count = 0;
         for (checks) |check| {
             if (check.source == .check_run and check.state == .pending) {
@@ -377,7 +379,7 @@ pub const Watch = struct {
                 self.pending_check_run_count += 1;
             }
         }
-        return false;
+        return failed;
     }
 
     fn polled(self: *const Watch) Decision {
@@ -892,7 +894,7 @@ test "a pending Check Run failing reports a change on a same-head watch whose ch
     );
 }
 
-test "only a previously pending Check Run ID counts as a new failure" {
+test "only a previously pending Check Run ID counts as a new failure, and each failure is reported once" {
     const head: Digest = @splat(0xab);
     const historical = checkRun(1, .failure);
     const pending = checkRun(2, .pending);
@@ -908,6 +910,10 @@ test "only a previously pending Check Run ID counts as a new failure" {
     const next_run = checkRun(4, .pending);
     try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, next_run })) == .wait_ms);
     _ = try expectReport(try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure) }));
+    try std.testing.expect(state.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure) })) == .wait_ms);
+    try std.testing.expect((try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure), checkRun(5, .pending) })) == .wait_ms);
+    _ = try expectReport(try observeChecks(&state, head, .open, .complete, &.{ historical, checkRun(4, .failure), checkRun(5, .failure) }));
 }
 
 test "a failed Check Run wakes only after the same ID was pending on the current head" {

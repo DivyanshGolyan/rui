@@ -137,8 +137,9 @@ const Worker = struct {
         }
     }
 
-    /// Publishes one change as a value of this call. A refusal other than a full backlog means the call is
-    /// stopping or already settled, so the worker stops and the dispatch side settles it.
+    /// Publishes one change as a value of this call. Any refusal other than a full backlog means nobody will
+    /// hear the value, so the change ends the watch as its result, exactly as while the call is held; a stop
+    /// the dispatch side sees still settles the call cancelled instead.
     fn report(self: *Worker, latest: watch.Latest) error{Cancelled}!watch.Watch.Report {
         comptime std.debug.assert(watch.max_resolution_bytes <= @import("action_value_limits.zig").max_value_bytes);
         var text: [watch.max_resolution_bytes]u8 = undefined;
@@ -150,7 +151,7 @@ const Worker = struct {
         )) {
             .delivered => .delivered,
             .held => .held,
-            .refused => |reason| if (reason == .backlog_full) .deferred else error.Cancelled,
+            .refused => |reason| if (reason == .backlog_full) .deferred else .held,
             .fenced => error.Cancelled,
         };
     }
