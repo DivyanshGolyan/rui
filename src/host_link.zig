@@ -124,13 +124,16 @@ pub const Effects = struct {
 
 pub const View = enum { live, polling, reconnecting, host_lost, store_failed, idle };
 
-const Phase = enum { clean, dirty, reading, reading_dirty };
+// `failed` owes a read that waits for `retry_ms`, so a read that keeps failing is paced.
+const Phase = enum { clean, dirty, reading, reading_dirty, failed };
 
 const Watched = struct {
     target: Target,
     phase: Phase = .dirty,
     polls: u8 = 0,
     poll_due_ms: u64 = 0,
+    failures: u8 = 0,
+    retry_ms: u64 = 0,
 };
 
 const Link = union(enum) {
@@ -161,7 +164,7 @@ pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
         .dialed => |dialed| if (admits(state, dialed.ticket)) onDialed(state, dialed.outcome, now_ms, out),
         .closed => |ticket| if (admits(state, ticket)) onClosed(state, out),
         .read_done => |ticket| if (admits(state, ticket)) readDone(state, ticket),
-        .read_failed => |ticket| if (admits(state, ticket)) readFailed(state, ticket, out),
+        .read_failed => |ticket| if (admits(state, ticket)) readFailed(state, ticket, now_ms, out),
         .host_read => |read| if (admits(state, read.ticket)) onHostRead(state, read, now_ms, out),
         .upgrade => |upgrade| switch (upgrade) {
             .holds => onHolds(state, out),
@@ -174,13 +177,14 @@ pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
 
 /// The next instant `update(.tick)` must run, or null when nothing is timed.
 pub fn deadline(state: *const State) ?u64 {
-    return switch (state.link) {
+    const failed_due = if (readable(state)) retryDue(state) else null;
+    return earliest(failed_due, switch (state.link) {
         .open => |open| open.last_frame_ms + line.ping_interval_ms + silence_grace_ms,
         .backoff => |retry| retry.until_ms,
         .polling => |polling| earliest(polling.retry_line_ms, polledDue(state)),
         .store_failed => |failed| failed.probe_at_ms,
         .idle, .dialing, .probing, .held => null,
-    };
+    });
 }
 
 pub fn view(state: *const State) View {
@@ -361,6 +365,13 @@ fn onHolds(state: *State, out: *Effects) void {
 }
 
 fn onTick(state: *State, now_ms: u64, out: *Effects) void {
+    if (readable(state)) {
+        for (&state.watched) |*slot| {
+            if (slot.*) |*watched| {
+                if (watched.phase == .failed and watched.retry_ms <= now_ms) watched.phase = .dirty;
+            }
+        }
+    }
     switch (state.link) {
         .store_failed => |failed| {
             if (failed.probe_at_ms != null and now_ms >= failed.probe_at_ms.?) {
@@ -437,19 +448,25 @@ fn onHostRead(state: *State, read: HostRead, now_ms: u64, out: *Effects) void {
 fn readDone(state: *State, ticket: Ticket) void {
     const index = targetIndex(ticket.slot) orelse return;
     if (state.watched[index]) |*watched| {
+        watched.failures = 0;
         watched.phase = switch (watched.phase) {
             .reading => .clean,
             .reading_dirty => .dirty,
-            .clean, .dirty => watched.phase,
+            .clean, .dirty, .failed => watched.phase,
         };
     }
 }
 
+// The target owes a read after a backoff, so a read that keeps failing never retries at once.
 // While polling, a failed read is the only sign the Host went away, so it is treated like a
-// lost line. On an open line the line itself reports the loss, so the target only owes a read.
-fn readFailed(state: *State, ticket: Ticket, out: *Effects) void {
+// lost line. On an open line the line itself reports the loss.
+fn readFailed(state: *State, ticket: Ticket, now_ms: u64, out: *Effects) void {
     const index = targetIndex(ticket.slot) orelse return;
-    if (state.watched[index]) |*watched| watched.phase = .dirty;
+    if (state.watched[index]) |*watched| {
+        watched.retry_ms = now_ms + redialDelayMs(watched.failures);
+        watched.failures +|= 1;
+        watched.phase = .failed;
+    }
     if (std.meta.activeTag(state.link) == .polling) probe(state, out, 0);
 }
 
@@ -458,7 +475,10 @@ fn changedInstance(state: *State, instance: [16]u8) void {
     state.instance = instance;
     for (target_slots) |slot| state.tickets.supersede(slot);
     for (&state.watched) |*slot| {
-        if (slot.*) |*watched| watched.phase = .dirty;
+        if (slot.*) |*watched| {
+            watched.phase = .dirty;
+            watched.failures = 0;
+        }
     }
     if (std.meta.activeTag(state.link) == .open) state.link.open.sent = null;
 }
@@ -507,10 +527,12 @@ fn enterPolling(state: *State, now_ms: u64, retry_line_ms: ?u64) void {
     }
 }
 
+// A failed target's retry reads the latest state, so a change leaves it waiting.
 fn owe(watched: *Watched) void {
     watched.phase = switch (watched.phase) {
         .clean, .dirty => .dirty,
         .reading, .reading_dirty => .reading_dirty,
+        .failed => .failed,
     };
 }
 
@@ -609,6 +631,16 @@ fn targetCount(state: *const State) usize {
     return count;
 }
 
+fn retryDue(state: *const State) ?u64 {
+    var due: ?u64 = null;
+    for (state.watched) |slot| {
+        if (slot) |watched| {
+            if (watched.phase == .failed) due = earliest(due, watched.retry_ms);
+        }
+    }
+    return due;
+}
+
 fn polledDue(state: *const State) ?u64 {
     var due: ?u64 = null;
     for (state.watched) |slot| {
@@ -695,6 +727,9 @@ fn chatInterest(id: line_wire.Id) Interest {
 fn expectInvariants(state: *const State, effects: Effects) !void {
     if (state.watched[0]) |watched| {
         if (watched.phase == .dirty) try std.testing.expect(!readable(state));
+        if (watched.phase == .failed and readable(state)) {
+            try std.testing.expect((deadline(state) orelse return error.TestUnexpectedResult) <= watched.retry_ms);
+        }
     }
     var rereads: usize = 0;
     for (effects.slice()) |effect| {
@@ -971,6 +1006,28 @@ test "Upgrade custody retires an outstanding probe, and after release a crash st
         try std.testing.expectEqual(@as(usize, 1), countOf(after, .start_host));
         try std.testing.expectEqual(host_restart.Allowance.spent, state.allowance);
     }
+}
+
+test "a read that keeps failing on an open line retries after a doubling backoff, and a change does not hurry it" {
+    var state: State = .{};
+    const dial = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
+    var read = rereadTicket(step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .open } }, 0)) orelse return error.TestUnexpectedResult;
+    var now: u64 = 0;
+    for ([_]u64{ 250, 500, 1_000, 2_000, 4_000, 4_000 }) |delay| {
+        const failed = step(&state, .{ .read_failed = read }, now);
+        try std.testing.expectEqual(@as(usize, 0), countOf(failed, .reread));
+        try std.testing.expectEqual(@as(?u64, now + delay), deadline(&state));
+        const changed = step(&state, .{ .frame = .{ .ticket = dial, .frame = .{ .changed = alpha } } }, now);
+        try std.testing.expectEqual(@as(usize, 0), countOf(changed, .reread));
+        try std.testing.expectEqual(@as(usize, 0), countOf(step(&state, .{ .frame = .{ .ticket = dial, .frame = .resync } }, now), .reread));
+        try std.testing.expectEqual(@as(usize, 0), countOf(step(&state, .tick, now + delay - 1), .reread));
+        now += delay;
+        read = rereadTicket(step(&state, .tick, now)) orelse return error.TestUnexpectedResult;
+    }
+    _ = step(&state, .{ .read_done = read }, now);
+    const reset = rereadTicket(step(&state, .{ .frame = .{ .ticket = dial, .frame = .{ .changed = alpha } } }, now)) orelse return error.TestUnexpectedResult;
+    _ = step(&state, .{ .read_failed = reset }, now);
+    try std.testing.expectEqual(@as(?u64, now + redial_min_ms), deadline(&state));
 }
 
 test "while polling, a failed read probes the Host, so a crash starts it once and a replacement drops old reads" {
