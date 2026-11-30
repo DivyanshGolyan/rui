@@ -5151,8 +5151,13 @@ test "model refresh worker installs a successful reply" {
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqualStrings("old", view.models(&overview.state).menu.?.entries[0].id);
-    try std.Io.sleep(std.testing.io, .fromMilliseconds(110), .awake);
-    try overview.dispatch(.all);
+    const Observation = struct {
+        fn started(current: *Self) !bool {
+            try current.dispatch(.all);
+            return current.worker.thread != null;
+        }
+    };
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), overview, Observation.started);
     try rig.answered();
     _ = try overview.complete();
     try std.testing.expectEqualStrings("fresh", view.models(&overview.state).menu.?.entries[0].id);
