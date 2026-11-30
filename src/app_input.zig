@@ -221,10 +221,19 @@ pub const Effects = struct {
     };
 };
 
-pub const Pane = enum { overview, session };
+pub const Pane = enum { overview, session, settings, sign_in };
 
-/// The main-column pane shown under any overlay: the layer does not change it.
+/// The pane in front: a covering layer's page, or else the main column's pane.
 pub fn mainPane(state: State, session_open: bool, wide: bool) Pane {
+    return switch (state.layer) {
+        .main => backgroundPane(state, session_open, wide),
+        .settings => .settings,
+        .sign_in => .sign_in,
+    };
+}
+
+/// The main column's pane, which a covering layer draws over without changing.
+pub fn backgroundPane(state: State, session_open: bool, wide: bool) Pane {
     const chat_shown = session_open and (wide or switch (state.area) {
         .list, .settings_row => false,
         else => true,
@@ -588,7 +597,7 @@ pub fn sui4RootRouting() !void {
         var state: State = .{ .layer = Case.layer(layer), .pasting = pasting };
         const effects = step(&state, Case.facts(session, page, event), Case.input(event));
         const main_pane: Pane = if (session) .session else .overview;
-        try std.testing.expectEqual(main_pane, mainPane(state, session, true));
+        try std.testing.expectEqual(main_pane, backgroundPane(state, session, true));
         const tag = std.meta.activeTag(state.layer);
         if (effects.focus) |focus| try std.testing.expect(switch (focus) {
             .main, .list => tag == .main,
