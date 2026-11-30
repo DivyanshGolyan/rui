@@ -25,6 +25,8 @@ def main():
     materialization = parser.add_mutually_exclusive_group()
     materialization.add_argument("--ci-artifacts", help="Verified emitted executables from this run's producer")
     materialization.add_argument("--in-place", action="store_true", help="Compile and execute one Linux PR batch together")
+    materialization.add_argument("--rui-under-test", help="Verified release executable for the selected native target")
+    parser.add_argument("--screen-observer", help="Verified baseline screen observer for the native target")
     parser.add_argument("--parallel-clock-witnesses", action="store_true",
                         help="Run the two independent real-clock witnesses together when both are selected")
     parser.add_argument("--execution-processes-only", action="store_true",
@@ -40,20 +42,27 @@ def main():
         parser.error("Concurrent clock witnesses require verified compiled inputs")
     if args.execution_processes_only and args.check_part not in {"execution", "both"}:
         parser.error("The process portion requires the full execution part")
+    if args.screen_observer and (not args.rui_under_test or len(targets) != 1 or args.check_part != "all"):
+        parser.error("A prebuilt screen observer requires one native target and a release executable")
     batches = execution_batches(targets, args.check_part, parallel_clock_witnesses=args.parallel_clock_witnesses,
                                 execution_processes_only=args.execution_processes_only)
     if args.in_place:
         if not pr_ci() or args.check_part != "all" or len(batches) != 1:
             parser.error("In-place acceptance requires one whole Linux PR batch")
         refuse_stale_table()
+    build_options = []
+    if args.rui_under_test:
+        build_options.append(f"-Drui-under-test={args.rui_under_test}")
+    if args.screen_observer:
+        build_options.extend((f"-Dci-targets={targets[0]}", f"-Dci-screen-observer={args.screen_observer}"))
     for index, batch in enumerate(batches):
-        returncode, output = execute(batch, args.ci_artifacts, in_place=args.in_place)
+        returncode, output = execute(batch, args.ci_artifacts, in_place=args.in_place, build_options=build_options)
         if returncode and args.quarantine != "off" and (flakes := listed(output)):
             note = (f"{' '.join(batch)} failed only on listed flakes ({issues(flakes)}); "
                     "rerunning it once. A listed flake still needs its fix.")
             print(f"::warning::{note}", flush=True)
             summarize(note)
-            returncode, output = execute(batch, args.ci_artifacts, in_place=args.in_place)
+            returncode, output = execute(batch, args.ci_artifacts, in_place=args.in_place, build_options=build_options)
             if not returncode:
                 summarize(f"{' '.join(batch)} passed on its rerun after failing on listed flakes.")
             elif args.quarantine == "admission" and (again := listed(output)):
@@ -67,7 +76,7 @@ def main():
                     "A pass after this retry is a flake to fix, not a clean pass.")
             print(f"::warning::{note}", flush=True)
             summarize(note)
-            returncode, _ = execute(batch, args.ci_artifacts, in_place=args.in_place)
+            returncode, _ = execute(batch, args.ci_artifacts, in_place=args.in_place, build_options=build_options)
             if not returncode:
                 summarize(f"{' '.join(batch)} passed on its automatic retry after failing.")
         if returncode:
@@ -96,7 +105,7 @@ def summarize(line):
             print(line, file=summary)
 
 
-def command(batch, ci_artifacts=None, *, in_place=False):
+def command(batch, ci_artifacts=None, *, in_place=False, build_options=()):
     artifacts = ["-Dci-artifacts=" + ci_artifacts] if ci_artifacts else []
     if ci_artifacts:
         executable = Path(ci_artifacts) / RELEASE_EXECUTABLE
@@ -106,14 +115,15 @@ def command(batch, ci_artifacts=None, *, in_place=False):
         mode = [*compile_options(batch, pr_mode=True), "-Dci-fresh-tests=true"]
     else:
         mode = ["-Dpr-ci=true"] if pr_ci() else []
-    return ["zig", "build", *batch, *mode, *artifacts, "--summary", "all", "--test-timeout", TEST_TIMEOUT]
+    return ["zig", "build", *batch, *mode, *artifacts, *build_options, "--summary", "all", "--test-timeout", TEST_TIMEOUT]
 
 
-def execute(batch, ci_artifacts, *, in_place=False):
+def execute(batch, ci_artifacts, *, in_place=False, build_options=()):
     print("Executing: " + " ".join(batch), flush=True)
     start = time.monotonic()
     output = []
-    with subprocess.Popen(command(batch, ci_artifacts, in_place=in_place), env=dict(os.environ, RUI_UNIT_TEST_TIMEOUT=TEST_TIMEOUT),
+    argv = command(batch, ci_artifacts, in_place=in_place, build_options=build_options)
+    with subprocess.Popen(argv, env=dict(os.environ, RUI_UNIT_TEST_TIMEOUT=TEST_TIMEOUT),
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, errors="replace") as process:
         for line in process.stdout:
