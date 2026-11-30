@@ -528,25 +528,23 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 else => return,
             }
             if (held.purpose == .quote and
-                (!was_dragging or (value.button != .left and value.button != .none) or at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width)) return;
+                (!was_dragging or (value.button != .left and value.button != .none))) return;
             if (transition.effect == .finish_copy) held.head = try self.spotAt(ctx.alloc, at) orelse held.head;
             const anchor = self.resolved(held.anchor) orelse return;
             const head = self.resolved(held.head) orelse return;
-            if (held.purpose == .quote) {
-                const quote = handler.quote orelse return;
-                const result = try selecting.copyBody(ctx.alloc, self.window, .of(anchor, head));
-                switch (result) {
-                    .text => |text| {
-                        defer ctx.alloc.free(text.bytes);
-                        try quote.insert(handler.userdata, ctx, held.purpose.quote.target, text.bytes);
-                    },
-                    .too_large => try handler.on_notice(handler.userdata, ctx, "Quote is too large for the draft"),
-                    .nothing => {},
-                }
-                return;
-            }
             if (transition.effect == .finish_copy) {
                 const result = try selecting.copy(ctx.alloc, &self.window.document, .of(anchor, head));
+                if (held.purpose == .quote) {
+                    switch (result) {
+                        .text => |text| {
+                            defer ctx.alloc.free(text.bytes);
+                            if (handler.quote) |quote| try quote.insert(handler.userdata, ctx, held.purpose.quote.target, text.bytes);
+                        },
+                        .too_large => try handler.on_notice(handler.userdata, ctx, "Quote is too large for the draft"),
+                        .nothing => {},
+                    }
+                    return;
+                }
                 if (result == .text) try ctx.addCmd(.{ .copy_to_clipboard = result.text.bytes });
                 var buffer: [64]u8 = undefined;
                 if (selecting.notice(result, &buffer)) |text| try handler.on_notice(handler.userdata, ctx, text);
@@ -1367,7 +1365,7 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
     };
 }
 
-test "SUI-198 FeedView quote gesture latches press intent and preserves authored text" {
+test "SUI-198 FeedView quote gesture latches press intent and preserves selected text" {
     try quoteIntentWitness();
     try wrappedQuoteWitness();
 }
@@ -1425,7 +1423,7 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    const Case = enum { click, focus, cancel, resize, replace, append, evict, draft, caret, outside, wrong_button };
+    const Case = enum { click, focus, cancel, resize, replace, append, evict, draft, caret, wrong_button };
     for (std.enums.values(Case)) |case| {
         input.init();
         _ = input.append("leftRIGHT");
@@ -1452,12 +1450,11 @@ test "SUI-199 FeedView quote gesture discards invalid releases without side effe
                 _ = input.append("!");
             },
             .caret => input.editors[input.active].setCursor(0),
-            .outside, .wrong_button => {},
+            .wrong_button => {},
         }
         const draft = try arena.allocator().dupe(u8, input.composition().bytes);
         const caret = input.composition().cursor;
         try quoteReport(&view, &ctx, switch (case) {
-            .outside => "\x1b[<8;30;2m",
             .wrong_button => "\x1b[<10;4;2m",
             else => "\x1b[<8;4;2m",
         });

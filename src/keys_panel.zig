@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Panel = @import("widgets/Panel.zig");
@@ -13,7 +14,7 @@ const fields = blk: {
 };
 
 /// The full dialog palette, so the keys list's selection, hover and quiet tints match the dialog's.
-pub fn panel(caps: view.Caps) Panel.KeyList {
+pub fn panel(caps: Caps) Panel.KeyList {
     const look: Dialog.Look = .of(caps);
     return .{
         .fields = &fields,
@@ -120,8 +121,8 @@ test "Keys panel aligns strong keys and plain meanings over every width through 
 
 test "SUI-206 the keys panel takes the dialog palette at every colour depth, and a highlight keeps the ground's reverse and underline" {
     var blocks = [_]Panel.Block{ .{ .first = 0, .end = 1 }, .{ .first = 1, .end = 3 } };
-    for (std.enums.values(view.Caps.Depth)) |depth| for ([_]bool{ true, false }) |unicode| {
-        const caps: view.Caps = .{ .depth = depth, .unicode = unicode };
+    for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ true, false }) |unicode| {
+        const caps: Caps = .{ .depth = depth, .unicode = unicode };
         const look: Dialog.Look = .of(caps);
         var list = panel(caps);
         try std.testing.expect(std.meta.eql(look.ground, list.style.ground));

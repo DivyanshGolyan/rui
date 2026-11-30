@@ -130,6 +130,8 @@ class CauseTest(unittest.TestCase):
     def test_infra_steps_name_steps_that_exist(self):
         text = "\n".join(path.read_text() for path in WORKFLOWS)
         names = set(re.findall(r"(?m)^      - name: (.+)$", text))
+        engines = (ROOT / ".github/actions/linux-live-engines/action.yml").read_text()
+        names.update(re.findall(r"(?m)^    - name: (.+)$", engines))
         self.assertEqual(sorted(INFRA_STEPS - names - {"Set up job"}), [], "a renamed step stops counting as infra")
         uses = {use.split("@")[0] for use in re.findall(r"(?m)^      - uses: (\S+)", text)}
         self.assertEqual(sorted(set(INFRA_ACTIONS) - uses), [])
@@ -149,7 +151,8 @@ class WiringTest(unittest.TestCase):
         tier = (ROOT / ".github/workflows/qualification-tier.yml").read_text()
         for name in PROMOTE_AGGREGATES:
             body = re.search(rf"(?ms)^  {name}:\n(.*?)(?=^  [a-z_]+:|\Z)", tier)[1]
-            self.assertIn("needs: [release_build, selected, upgrade, renderer, memory]", body)
+            self.assertIn("needs: [release_plan, selected]", body)
+            self.assertIn("needs.selected.outputs.release-qualification || 'skipped'", body)
         text = (ROOT / ".github/workflows/promote.yml").read_text()
         release = re.search(r"(?ms)^  release:\n(.*?)(?=^  [a-z_]+:|\Z)", text)[1]
         self.assertIn("needs: [batch, qualify]", release, "a rerun's Release waits for the rerun verdict")

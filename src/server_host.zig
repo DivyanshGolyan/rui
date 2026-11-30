@@ -432,8 +432,7 @@ pub const Lifecycle = struct {
         return .{ .event = &self.dispatch_wake, .io = self.io };
     }
 
-    pub fn connectDispatchWake(self: *Lifecycle, reactor: ?*provider.Reactor, store: *store_module.Store) void {
-        if (reactor) |active| active.wake = &self.dispatch_wake;
+    pub fn connectDispatchWake(self: *Lifecycle, store: *store_module.Store) void {
         store.commitWake().store(&self.dispatch_wake, .release);
     }
 

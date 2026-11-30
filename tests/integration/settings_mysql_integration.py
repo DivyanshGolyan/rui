@@ -129,8 +129,6 @@ def main():
             if key is None:
                 sql(f"ALTER TABLE {database}.store_owner ADD COLUMN admission_probe BIGINT")
             else:
-                if key == "unexpected":
-                    sql(f"ALTER TABLE {database}.store_meta ALTER CHECK store_meta_chk_1 NOT ENFORCED")
                 sql(f"INSERT INTO {database}.store_meta VALUES('{key}','{value}')")
             before = admission_snapshot()
             refusal = frame_host.refusal(launch(good))
@@ -141,8 +139,6 @@ def main():
                 sql(f"ALTER TABLE {database}.store_owner DROP COLUMN admission_probe")
             else:
                 sql(f"DELETE FROM {database}.store_meta")
-                if key == "unexpected":
-                    sql(f"ALTER TABLE {database}.store_meta ALTER CHECK store_meta_chk_1 ENFORCED")
         host = launch(good)
         store_id = ready(host)
         discovered = frame_host.host_info(sock, "")

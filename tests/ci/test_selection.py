@@ -785,10 +785,17 @@ class SelectionTest(unittest.TestCase):
     def test_workflow_consumes_mysql_provisioning_and_postgres_condition(self):
         workflow = Path(".github/workflows/check.yml").read_text()
 
-        self.assertIn("LIVE_MYSQL: ${{ matrix.live_mysql }}", workflow)
-        self.assertIn("if: ${{ !cancelled() && matrix.mysql_dialect }}", workflow)
-        postgres = workflow.split("- name: Start Postgres 15", 1)[1].splitlines()[1]
-        self.assertEqual(postgres.strip(), "if: ${{ matrix.live_postgres }}")
+        workers = workflow.split("  linux_early_units:\n", 1)[1].split("  linux:\n", 1)[0]
+        units, processes = workers.split("  linux_suites:\n", 1)
+        self.assertIn("mysql: 'true'", units)
+        self.assertIn("postgres: 'true'", units)
+        self.assertIn("live_engine_step.py verify mysql", units)
+        self.assertIn("LIVE_MYSQL: ${{ matrix.live_mysql &&", processes)
+        self.assertIn("postgres: ${{ matrix.live_postgres && env.RUN_PART != 'processes' }}", processes)
+        self.assertIn("if: ${{ !cancelled() && matrix.mysql_dialect && env.RUN_PART != 'processes' }}", processes)
+        engines = Path(".github/actions/linux-live-engines/action.yml").read_text()
+        self.assertIn("if: ${{ inputs.postgres == 'true' }}", engines)
+        self.assertIn("if: ${{ inputs.mysql == 'true' }}", engines)
         self.assertEqual({target for target in LIVE_POSTGRES_TARGETS
                           if mysql_provisioning([target], "all", "linux", set())["live_postgres"]},
                          LIVE_POSTGRES_TARGETS)
@@ -1711,7 +1718,7 @@ fi
                              for batch in batches), 0)
 
     def test_requested_ref_cannot_publish_shared_caches(self):
-        read_only = ('qualify-macos.yml', 'previous-release-upgrade.yml', 'release.yml', 'release-build.yml',
+        read_only = ('qualify-macos.yml', 'previous-release-upgrade.yml', 'release.yml', 'release-build.yml', 'release-platform.yml',
                      'race-sweep.yml', 'statement-table.yml')
         for name in read_only:
             with self.subTest(workflow=name):
@@ -1783,11 +1790,11 @@ fi
                     self.assertEqual(pr_job.count("publish-caches: 'false'"), 1)
                     self.assertEqual(pr_job.count('uses: ./.github/actions/setup'), 1)
                     workflow = workflow.replace(pr_job, pr_job.replace("publish-caches: 'false'", ''), 1)
-                if path.name == 'qualification-tier.yml':
-                    memory = re.search(r'(?ms)^  memory:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
-                    self.assertEqual(memory.count("publish-caches: 'false'"), 1)
-                    self.assertEqual(memory.count('uses: ./.github/actions/setup'), 1)
-                    workflow = workflow.replace(memory, memory.replace("publish-caches: 'false'", ''), 1)
+                    for name in ('memory', 'linux_fallback', 'linux_early_units'):
+                        reader = re.search(r'(?ms)^  ' + name + r':\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
+                        self.assertEqual(reader.count("publish-caches: 'false'"), 1, name)
+                        self.assertEqual(reader.count('uses: ./.github/actions/setup'), 1, name)
+                        workflow = workflow.replace(reader, reader.replace("publish-caches: 'false'", ''), 1)
                 if path.name == 'promote.yml':
                     bisect = re.search(r'(?ms)^  bisect:\n(.*?)(?=^  [\w-]+:\n|\Z)', workflow)[1]
                     self.assertEqual(bisect.count("publish-caches: 'false'"), 1)

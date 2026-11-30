@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const activity_facts = @import("activity_facts.zig");
 const row_text = @import("testing/row_text.zig");
 const connection_names = @import("connection_names.zig");
@@ -185,7 +186,7 @@ test "a read freezes its viewport width method for live and historical answers" 
     try screen.init(std.testing.io, &environment, false);
     defer screen.deinit();
     var self: Self = .{ .init = undefined, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen, .colour = false };
-    var caps: overview_view.Caps = .{};
+    var caps: Caps = .{};
     self.app_hooks.caps = &caps;
     self.init.io = std.testing.io;
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor };
@@ -236,7 +237,7 @@ test "reader freezes borrowed HOME independently of process initialization" {
     defer screen.deinit();
     const self = try std.testing.allocator.create(Self);
     defer std.testing.allocator.destroy(self);
-    var caps: overview_view.Caps = .{};
+    var caps: Caps = .{};
     for ([_][]const u8{ "", "/home/a b" }) |home| {
         for (std.enums.values(ReadPhase)) |phase| {
             self.* = .{ .init = undefined, .home = home, .store = "unused", .session = "unused", .directory = "unused", .files = undefined, .command = undefined, .screen = screen, .colour = false };
@@ -373,7 +374,7 @@ pub const AppHooks = struct {
     host: ?HostAccess = null,
     configure: ?reads.Configure = null,
     drafts: ?*session_drafts.Drafts = null,
-    caps: *const overview_view.Caps,
+    caps: *const Caps,
     root: *Root,
     context: *anyopaque,
     leave: *const fn (*anyopaque, *vxfw.EventContext, Outcome) anyerror!void,
@@ -382,7 +383,7 @@ pub const AppHooks = struct {
     notice: ?Say = null,
 };
 
-fn viewCaps(self: *const Self) overview_view.Caps {
+fn viewCaps(self: *const Self) Caps {
     return self.app_hooks.caps.*;
 }
 
@@ -631,7 +632,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             const frontend = owner(raw);
             return frontend.shown_notice.showsPanelCopy(frontend.nowMs());
         }
-        fn caps(raw: *anyopaque) overview_view.Caps {
+        fn caps(raw: *anyopaque) Caps {
             return owner(raw).viewCaps();
         }
     };
@@ -1431,7 +1432,7 @@ test "App Session retains the draft across a permission card arriving during pas
         }
     };
     var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-    var caps: overview_view.Caps = .{ .depth = .none };
+    var caps: Caps = .{ .depth = .none };
     const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
     self.reading.opening = false;
     self.screen.feed.at_end = true;
@@ -1442,7 +1443,7 @@ test "App Session retains the draft across a permission card arriving during pas
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const draw_context: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} };
     try seedFeed(screen, "\x1b[2mtheme witness\x1b[0m");
-    for ([_]struct { caps: overview_view.Caps, ground: vaxis.Color, band: vaxis.Color }{
+    for ([_]struct { caps: Caps, ground: vaxis.Color, band: vaxis.Color }{
         .{ .caps = .{}, .ground = .{ .rgb = .{ 0x1b, 0x21, 0x36 } }, .band = .{ .rgb = .{ 0x24, 0x2b, 0x45 } } },
         .{ .caps = .{ .background = .{ 255, 255, 255 } }, .ground = .{ .rgb = .{ 0xf3, 0xee, 0xe2 } }, .band = .{ .rgb = .{ 0xea, 0xe2, 0xcf } } },
         .{ .caps = .{ .depth = .indexed }, .ground = .{ .index = 235 }, .band = .{ .index = 236 } },
@@ -1713,7 +1714,7 @@ test "App Session leaves from a permission card on Ctrl-C or Ctrl-D and keeps th
         };
         Hooks.left = null;
         var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-        var caps: overview_view.Caps = .{ .depth = .none };
+        var caps: Caps = .{ .depth = .none };
         const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
         self.reading.opening = false;
         self.screen.feed.at_end = true;
@@ -1778,7 +1779,7 @@ test "App Session link click leaves for the peer only where Esc would leave" {
     Hooks.opened = null;
     Hooks.left = null;
     var root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() };
-    var caps: overview_view.Caps = .{ .depth = .none };
+    var caps: Caps = .{ .depth = .none };
     const widget_ = self.attach(.{ .root = &root, .context = self, .leave = Hooks.leave, .copy = Hooks.copy, .on_open = Hooks.open, .caps = &caps });
     self.reading.opening = false;
     self.screen.feed.at_end = true;
@@ -3750,7 +3751,7 @@ const HeldFrontend = struct {
     peer_id: [session_id.bytes]u8 = @splat(0),
     root: Root = .{ .overview = empty_app_text.widget(), .list = empty_app_text.widget() },
     arena: std.heap.ArenaAllocator,
-    caps: overview_view.Caps = .{ .depth = .none },
+    caps: Caps = .{ .depth = .none },
     left: ?Outcome = null,
     upgrade: session_upgrade.Upgrade = .{},
     size: vxfw.MaxSize = .{ .width = 80, .height = 24 },
@@ -3953,7 +3954,7 @@ test "App Session request overflow opens in place with Ctrl-O or a continuation 
                     var ctx = held.context();
                     const preview = &held.self.app_preview;
                     const row: i16 = @intCast(preview.drawn.height);
-                    for ([_]overview_view.Caps.Depth{ .direct, .indexed, .none }) |depth| {
+                    for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
                         errdefer std.debug.print("depth={s}\n", .{@tagName(depth)});
                         held.caps = .{ .depth = depth };
                         _ = try held.draw();
@@ -4006,7 +4007,7 @@ test "App Session draws with the width method its Overview currently reports, no
 }
 
 test "App Session binds the hover role to every widget it owns with a hover style at every depth" {
-    for ([_]overview_view.Caps.Depth{ .direct, .indexed, .none }) |depth| {
+    for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
         errdefer std.debug.print("depth={s}\n", .{@tagName(depth)});
         const held = try HeldFrontend.create();
         defer held.destroy();
@@ -4266,11 +4267,11 @@ test "SUI-143 SessionFrontend selection routes Root targets while links and quot
     }
 }
 
-test "SUI-197 SessionFrontend uses the release cell for an in-feed quote and survives leaving until release" {
+test "SUI-197 SessionFrontend uses the same release endpoint for copy and quote across feed edges" {
     for (std.enums.values(DragEndpointPath)) |path| try dragEndpointWitness(path);
 }
 
-const DragEndpointPath = enum { inside, leave_and_return, release_outside };
+const DragEndpointPath = enum { inside, leave_and_return, release_outside, user_text };
 
 fn dragEndpointWitness(path: DragEndpointPath) !void {
     const Pointer = @import("testing/app_events.zig");
@@ -4288,7 +4289,10 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         const held = try HeldFrontend.create();
         defer held.destroy();
         held.size = .{ .width = 140, .height = 25 };
-        try seedFeed(held.screen, TerminalText.body_on ++ "abcdef\n" ++ TerminalText.body_off);
+        try seedFeed(held.screen, if (path == .user_text)
+            TerminalText.user_message_on ++ TerminalText.user_marker ++ "abcdef\n" ++ TerminalText.user_message_off
+        else
+            TerminalText.body_on ++ "abcdef\n" ++ TerminalText.body_off);
         _ = held.self.input.append("leftRIGHT");
         held.self.input.editors[held.self.input.active].setCursor(4);
         const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
@@ -4300,7 +4304,8 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         };
         var ctx = held.context();
 
-        try Reports.send(&ctx, frame, if (alt) 8 else 0, start, 'M');
+        const press: ScreenPoint = if (path == .release_outside) .{ .row = start.row, .col = start.col + 4 } else start;
+        try Reports.send(&ctx, frame, if (alt) 8 else 0, press, 'M');
         try std.testing.expect(held.self.feedState().selection_held);
         try std.testing.expect(!held.self.app_content.dragging());
         try Reports.send(&ctx, frame, 32, last_motion, 'M');
@@ -4309,7 +4314,7 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         try std.testing.expectEqualStrings("leftRIGHT", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
 
-        if (path != .inside) {
+        if (path == .leave_and_return or path == .release_outside) {
             try held.self.app_content.widget().handleEvent(&ctx, .mouse_leave);
             try Reports.send(&ctx, frame, 32, .{ .row = start.row, .col = Root.list_width }, 'M');
             try std.testing.expect(held.self.app_content.dragging());
@@ -4322,10 +4327,10 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         try std.testing.expect(!held.self.feedState().selection_held);
         try std.testing.expect(!held.self.app_content.dragging());
         try std.testing.expectEqual(@as(usize, if (alt) 0 else 1), clipboardCount(&ctx));
-        if (!alt and path != .release_outside) try std.testing.expectEqualStrings("abcde", lastClipboard(&ctx).?);
-        const expected_draft = if (alt and path != .release_outside) "left\n> abcde\nRIGHT" else "leftRIGHT";
+        if (!alt) try std.testing.expectEqualStrings("abcde", lastClipboard(&ctx).?);
+        const expected_draft = if (alt) "left\n> abcde\nRIGHT" else "leftRIGHT";
         try std.testing.expectEqualStrings(expected_draft, held.self.input.composition().bytes);
-        try std.testing.expectEqual(@as(usize, if (alt and path != .release_outside) "left\n> abcde\n".len else 4), held.self.input.composition().cursor);
+        try std.testing.expectEqual(@as(usize, if (alt) "left\n> abcde\n".len else 4), held.self.input.composition().cursor);
         try std.testing.expectEqual(null, held.self.input.submitted);
         try std.testing.expectEqual(null, held.self.submission.intent);
 
@@ -7007,7 +7012,7 @@ const ChromeFixture = struct {
     interrupted: client.Cancellation = .{},
     self: *Self,
     root: Root,
-    caps: overview_view.Caps = undefined,
+    caps: Caps = undefined,
     widget: vxfw.Widget = undefined,
     arena: std.heap.ArenaAllocator,
     ctx: vxfw.EventContext = undefined,
@@ -11140,7 +11145,7 @@ test "chat info repair details never overwrite the active reader staging file" {
 test "chat input stays untinted and bottom anchored with fixed rules at 140 and 46 columns" {
     for ([_]vxfw.Size{ .{ .width = 140, .height = 40 }, .{ .width = 46, .height = 30 } }) |size| {
         for ([_]?overview_view.Rgb{ null, .{ 255, 255, 255 } }) |background| {
-            for ([_]overview_view.Caps.Depth{ .direct, .indexed, .none }) |depth| {
+            for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
                 for ([_][]const u8{ "", "first line\nsecond line\nthird line" }) |draft| {
                     for ([_]bool{ false, true }) |list_focused| {
                         const held = try HeldFrontend.create();

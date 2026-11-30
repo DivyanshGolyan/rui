@@ -82,8 +82,11 @@ test "model resolution owner captures timings for success failure interruption s
                 var binding = try custody.attach(token, &admitted.permit);
                 var attached = true;
                 var used: std.atomic.Value(u64) = .init(0);
+                var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = io };
+                defer credentials.deinit();
                 var reactor: provider.Reactor = undefined;
                 try reactor.init(std.testing.allocator, io, .{
+                    .credentials = &credentials,
                     .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }),
                     .capacity = 1,
                     .inactivity_seconds = 1,

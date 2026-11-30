@@ -60,18 +60,27 @@ pub const Expr = union(enum) {
     pub const OneOf = struct { value: *const Expr, set: []const []const u8 };
 };
 
-pub const Join = struct { table: []const u8, alias: []const u8, on: Expr };
+pub const Join = struct {
+    pub const Kind = enum { inner, left };
 
+    table: []const u8,
+    alias: []const u8,
+    on: Expr,
+    kind: Kind = .left,
+};
+
+/// `index` is the base table's hint, written `@index(name)` after its alias; the rules read it not at all.
 pub const Select = struct {
     table: []const u8,
     alias: []const u8,
+    index: ?[]const u8 = null,
     joins: []const Join = &.{},
     where: Expr,
 };
 
 /// The rule value written as `text`, the Rui SQL `render` gives back byte for byte. A `{name}` hole takes `holes.name`:
 /// a rule value is spliced as a subtree, an integer is a literal, a string is a table alias (`{alias}.column`), and a list of
-/// strings is the set after `IN`. The text is refused at compile time unless it is written exactly as `render` writes it.
+/// strings is the set after `IN`, and `@index({name})` takes a string or a null (no hint). The text is refused at compile time unless it is written exactly as `render` writes it.
 pub fn of(comptime text: []const u8, comptime holes: anytype) Expr {
     comptime {
         @setEvalBranchQuota(20_000_000);
@@ -256,20 +265,34 @@ fn Parser(comptime Holes: type) type {
             }
         }
 
+        /// The name inside `@index(`: a word, or a `{hole}` whose value is the name (a null value writes no hint).
+        fn indexHint(self: *Self) ?[]const u8 {
+            const name: ?[]const u8 = if (self.eat("{")) blk: {
+                const hole = self.word();
+                self.expect("}");
+                if (!@hasField(Holes, hole)) self.fail("no hole is named " ++ hole);
+                break :blk @field(self.holes, hole);
+            } else self.word();
+            self.expect(")");
+            return name;
+        }
+
         fn select(self: *Self) Select {
             const table = self.word();
             self.expect(" ");
             const alias = self.word();
+            const index: ?[]const u8 = if (self.eat(" @index(")) self.indexHint() else null;
             var joins: []const Join = &.{};
-            while (self.eat(" LEFT JOIN ")) {
+            while (true) {
+                const kind: Join.Kind = if (self.eat(" LEFT JOIN ")) .left else if (self.eat(" JOIN ")) .inner else break;
                 const joined_table = self.word();
                 self.expect(" ");
                 const joined_alias = self.word();
                 self.expect(" ON ");
-                joins = joins ++ &[_]Join{.{ .table = joined_table, .alias = joined_alias, .on = self.disjunction() }};
+                joins = joins ++ &[_]Join{.{ .table = joined_table, .alias = joined_alias, .on = self.disjunction(), .kind = kind }};
             }
             self.expect(" WHERE ");
-            return .{ .table = table, .alias = alias, .joins = joins, .where = self.disjunction() };
+            return .{ .table = table, .alias = alias, .index = index, .joins = joins, .where = self.disjunction() };
         }
     };
 }
@@ -373,10 +396,14 @@ fn selectText(comptime projection: []const u8, comptime query: Select) []const u
         identifierOk(query.table);
         identifierOk(query.alias);
         var out: []const u8 = "SELECT " ++ projection ++ " FROM " ++ query.table ++ " " ++ query.alias;
+        if (query.index) |name| {
+            identifierOk(name);
+            out = out ++ " @index(" ++ name ++ ")";
+        }
         for (query.joins) |join| {
             identifierOk(join.table);
             identifierOk(join.alias);
-            out = out ++ " LEFT JOIN " ++ join.table ++ " " ++ join.alias ++ " ON " ++ render(join.on);
+            out = out ++ (if (join.kind == .left) " LEFT JOIN " else " JOIN ") ++ join.table ++ " " ++ join.alias ++ " ON " ++ render(join.on);
         }
         return out ++ " WHERE " ++ render(query.where);
     }
@@ -400,8 +427,18 @@ test "SH-181 rule text parses into the value it renders from, byte for byte: AND
         "?3 IS NULL OR t.a<=?3",
         "?1=?255",
         "a<>b AND a!=b",
+        "EXISTS(SELECT 1 FROM a x JOIN b y ON y.k=x.k WHERE y.v=1)",
+        "EXISTS(SELECT 1 FROM a x LEFT JOIN b y ON y.k=x.k JOIN c z ON z.k=y.k WHERE z.v IS NULL)",
+        "EXISTS(SELECT 1 FROM a x @index(a_by_k) WHERE x.k=1)",
     };
     inline for (texts) |text| try std.testing.expectEqualStrings(text, comptime render(of(text, .{})));
+}
+
+test "SH-181 an index hole renders the name it is given, and a null one writes no hint" {
+    const named = comptime of("EXISTS(SELECT 1 FROM a x @index({idx}) WHERE x.k=1)", .{ .idx = @as(?[]const u8, "a_by_k") });
+    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM a x @index(a_by_k) WHERE x.k=1)", comptime render(named));
+    const unnamed = comptime of("EXISTS(SELECT 1 FROM a x @index({idx}) WHERE x.k=1)", .{ .idx = null });
+    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM a x WHERE x.k=1)", comptime render(unnamed));
 }
 
 test "a hole splices a rule value, an integer, an alias or a set" {

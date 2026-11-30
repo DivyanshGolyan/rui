@@ -156,6 +156,7 @@ const Run = struct {
     custody: *execution.CustodyPool,
     auth_worker: ?*AuthWorker = null,
     scratch_budget: ?provider.ScratchBudget = null,
+    credentials: provider.Credentials = undefined,
     turn_states: turn_states_module.PerConnection = undefined,
     history_memos: model_adapter.HistoryMemos = .{},
     bash_work: []BashWork = &.{},
@@ -745,6 +746,8 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     };
     defer reactor_mapping.unmap();
     const reactor_storage = reactor_mapping.value;
+    run.credentials = .{ .allocator = run.shared.allocator, .io = run.shared.io };
+    defer run.credentials.deinit();
     const reactor: ?*provider.Reactor = reactor: {
         const any_listing = for (listing_urls.values) |url| {
             if (url != null) break true;
@@ -762,7 +765,9 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
             .observation = .{ .turn_state = run.turn_states.sink() },
             .scratch_path = run.shared.lease.paths.scratch.slice(),
             .budget = budget,
+            .credentials = &run.credentials,
             .listing_urls = listing_urls,
+            .wake = run.shared.lifecycle.childExitWake(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
                 listingFailed(&run, .catalog, err);
@@ -777,12 +782,12 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer if (reactor) |active| active.deinit();
     if (reactor) |active| startListings(&run, active, &workspace.listings);
     defer if (reactor) |active| {
-        for (listing_slot.ListingSlot.all) |kind| endListing(active, kind, workspace.listings.getPtr(kind));
+        for (listing_slot.ListingSlot.all) |kind| endListing(&run, active, kind, workspace.listings.getPtr(kind));
     };
-    run.shared.lifecycle.connectDispatchWake(reactor, run.shared.store);
+    run.shared.lifecycle.connectDispatchWake(run.shared.store);
     defer run.shared.store.commitWake().store(null, .release);
-    run.shared.store.queue().deferring.store(std.Thread.getCurrentId(), .monotonic);
-    defer run.shared.store.queue().deferring.store(0, .monotonic);
+    const deferral = run.shared.store.queue().deferOnThisThread();
+    defer deferral.end();
     const child_wake: child_exit_wake.Wake = run.shared.lifecycle.childExitWake();
     child_exit_wake.attach(&child_wake);
     defer child_exit_wake.detach(&child_wake);
@@ -1281,7 +1286,7 @@ fn listingCredential(run: *Run, kind: listing_slot.ListingSlot) ?providers.Crede
 
 fn startLeasedListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork, lease: ?*const providers.Lease) void {
     startListing(run, reactor, kind, work, lease) catch |err| {
-        endListing(reactor, kind, work);
+        endListing(run, reactor, kind, work);
         listingFailed(run, kind, err);
     };
 }
@@ -1292,7 +1297,7 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     var source: ?store_module.ModelCatalogSource = null;
     var fields: [1]h2.Field = undefined;
     const request_fields: []const h2.Field = if (listingCredential(run, kind)) |credential| fields: {
-        try credential.fields(work.url.?, run.settings.providers.ca_file, lease, &reactor.credentials, &headers);
+        try credential.fields(work.url.?, run.settings.providers.ca_file, lease, &run.credentials, &headers);
         work.credential = headers.takeCredential();
         break :fields headers.fields();
     } else fields: {
@@ -1313,7 +1318,7 @@ fn listingFailed(run: *Run, kind: listing_slot.ListingSlot, err: anyerror) void 
 }
 
 noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork) void {
-    defer endListing(reactor, kind, work);
+    defer endListing(run, reactor, kind, work);
     const stream = &reactor.finishedListing(kind).?.stream;
     if (stream.end().?.cause != .complete) return listingFailed(run, kind, error.ListingTransportFailed);
     if (stream.status() != 200 and !(kind == .catalog and stream.status() == 304)) return listingFailed(run, kind, error.ListingRefused);
@@ -1333,10 +1338,10 @@ noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, st
     try store.saveModelFacts(entries, if (work.fetch.etag) |*etag| etag.slice() else null);
 }
 
-fn endListing(reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork) void {
+fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork) void {
     reactor.endListing(kind);
     work.auth = .none;
-    if (work.credential) |shared| reactor.credentials.release(shared);
+    if (work.credential) |shared| run.credentials.release(shared);
     work.credential = null;
     if (work.response) |response| pages.unmapZeroed(response);
     work.response = null;
@@ -1596,9 +1601,9 @@ fn advanceBash(run: *Run, slots: []ExecutionSlot, workspace: *Workspace) bool {
     var made_progress = false;
     for (slots) |*slot| switch (slot.*) {
         .bash => |*active| {
-            const was_running = active.execution.lifecycle.process == .running;
+            const was_running = active.execution.lifecycle.view().phase == .running;
             const service = active.execution.service(bashScratch(run), &workspace.bash_window);
-            if (was_running and active.execution.lifecycle.process != .running) {
+            if (was_running and active.execution.lifecycle.view().phase != .running) {
                 run.shared.store.revokeActionSender(active.attempt.binding) catch |err| {
                     _ = failBash(run, slot, "Bash sender retirement", err);
                 };
@@ -2538,7 +2543,7 @@ fn launchPreparedRequest(
     const served = run.settings.providers.get(request.provider).?;
     var headers: providers.Headers = .{};
     defer headers.deinit();
-    served.credential.fields(served.endpoint, run.settings.providers.ca_file, lease, &reactor.credentials, &headers) catch |err| {
+    served.credential.fields(served.endpoint, run.settings.providers.ca_file, lease, &run.credentials, &headers) catch |err| {
         request.deinit(run.shared.io, run.scratch_budget.?);
         run.shared.lifecycle.fenceDispatch("provider preparation", err);
         finishCustodyNow(run, slot);
@@ -2812,7 +2817,10 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         run.shared.lease.paths.scratch.slice(),
         metadata_name,
         metadata_budget,
-        run.shared.probes.fails(.response_metadata_unlink),
+        .{
+            .unlink = run.shared.probes.fails(.response_metadata_unlink),
+            .writes = run.shared.probes.fails(.response_metadata),
+        },
         &retained_metadata,
     ) catch |err| {
         if (retained_metadata) |retained| {
@@ -2842,7 +2850,6 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     defer event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
     const operation = owner.purpose;
-    metadata.fail_writes = run.shared.probes.fails(.response_metadata);
     output_decode.interpret(&workspace.interpret, codec, run.shared.io, response.file, response.length, &metadata, event_data, operation, .{
         .openai = openai_model.slice(),
         .alternate = x_openai_model.slice(),
@@ -3343,6 +3350,8 @@ test "a leased model list waits behind every model slot, and its lease always go
     const chatgpt = provider_route.nameOf(.chatgpt);
     const kind = served.listingSlot(chatgpt).?;
     urls.set(kind, models_url);
+    run.credentials = .{ .allocator = std.testing.allocator, .io = io };
+    defer run.credentials.deinit();
     var reactor: provider.Reactor = undefined;
     try reactor.init(std.testing.allocator, io, .{
         .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = "http://127.0.0.1:1/v1/responses" }),
@@ -3350,13 +3359,14 @@ test "a leased model list waits behind every model slot, and its lease always go
         .inactivity_seconds = 1,
         .scratch_path = "/nonexistent",
         .budget = .{ .used = &used, .limit = 1 },
+        .credentials = &run.credentials,
         .listing_urls = urls,
     });
     defer reactor.deinit();
     var listings: listing_slot.ListingArray(ListingWork) = .initFill(.{ .fetch = undefined, .credential = null, .response = null });
     for (urls.values, &listings.values) |url, *work| work.url = url;
     const work = listings.getPtr(kind);
-    defer endListing(&reactor, kind, work);
+    defer endListing(&run, &reactor, kind, work);
     var request: provider.PreparedRequest = undefined;
     request.provider = provider_route.nameOf(.codex);
     const waiting: ExecutionSlot = .{ .model_authenticating = .{ .owner = .{ .token = undefined, .binding = undefined } } };
@@ -3398,7 +3408,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     try std.testing.expect(host.model_lists.live.get(chatgpt).? == .pending);
     startListings(&run, &reactor, &listings);
     try std.testing.expect(work.auth == .none);
-    endListing(&reactor, kind, work);
+    endListing(&run, &reactor, kind, work);
 
     work.url = "https://api.openai.com/v1/models";
     startListings(&run, &reactor, &listings);
@@ -3557,8 +3567,11 @@ test "HTTP error capture retires before execution custody" {
         const request_file = try tmp.dir.createFile(io, "request", .{ .read = true });
         try request_file.writeStreamingAll(io, "{}");
         try std.testing.expect(budget.charge(2));
+        var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = io };
+        defer credentials.deinit();
         var reactor: provider.Reactor = undefined;
         try reactor.init(std.testing.allocator, io, .{
+            .credentials = &credentials,
             .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }),
             .capacity = 1,
             .inactivity_seconds = 1,
@@ -3690,7 +3703,10 @@ test "forced refresh captures retire before custody publication across Store cla
                 .generation = 7,
             } },
         } };
+        fixture.run.credentials = .{ .allocator = std.testing.allocator, .io = io };
+        defer fixture.run.credentials.deinit();
         try fixture.reactor.init(std.testing.allocator, io, .{
+            .credentials = &fixture.run.credentials,
             .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }),
             .capacity = 1,
             .inactivity_seconds = 1,
@@ -4958,7 +4974,7 @@ test "provider metadata uses shared scratch reclamation without widening its lim
         root,
         "metadata",
         retention.sharedBudget(),
-        false,
+        .{},
         &retained_metadata,
     );
     try std.testing.expectError(
@@ -4983,7 +4999,7 @@ test "provider metadata uses shared scratch reclamation without widening its lim
         root,
         "limited-metadata",
         retention.sharedBudget().narrowed(103),
-        false,
+        .{},
         &retained_metadata,
     );
     defer limited.deinit();
@@ -5058,6 +5074,7 @@ test "an encode failure settles unanswered and releases request scratch" {
     const CountedEndpoint = struct {
         peer: *h2.testing.Peer,
         reactor: provider.Reactor,
+        credentials: provider.Credentials,
         requests: usize,
 
         fn init(self: *@This(), root: []const u8, budget: ScratchBudget) !void {
@@ -5074,17 +5091,20 @@ test "an encode failure settles unanswered and releases request scratch" {
                 }.received,
             });
             errdefer self.peer.stop();
+            self.credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
             try self.reactor.initForTesting(std.testing.allocator, std.testing.io, .{
                 .endpoints = provider.builtInEndpoints(.{ .codex = self.peer.url(), .openai = null, .chatgpt = null }),
                 .capacity = 1,
                 .inactivity_seconds = 5,
                 .scratch_path = root,
                 .budget = budget,
+                .credentials = &self.credentials,
             });
         }
 
         fn deinit(self: *@This()) void {
             self.reactor.deinit();
+            self.credentials.deinit();
             self.peer.stop();
         }
 
@@ -6218,8 +6238,10 @@ test "pending compound overflow advances round robin while another completion se
     try std.testing.expectEqual(@as(usize, 2), work.failure_after);
     try std.testing.expect(fixture.slots[1].model_failure_preparing.response.state(PendingFailure).floor.stage == .walk);
     const normal = try fixture.admit(2, "pending-normal", false);
+    var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer credentials.deinit();
     var reactor: provider.Reactor = undefined;
-    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 1, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
+    try reactor.initForTesting(std.testing.allocator, std.testing.io, .{ .credentials = &credentials, .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }), .capacity = 1, .inactivity_seconds = 1, .scratch_path = fixture.path(), .budget = fixture.budget() });
     defer reactor.deinit();
     const item = "{\"type\":\"message\",\"id\":\"normal-answer\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"normal completed\"}]}";
     const body = "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"normal-response\",\"status\":\"completed\",\"output\":[" ++ item ++ "]}}\n\n";
@@ -6314,9 +6336,12 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
         try fixture.init();
         defer fixture.deinit();
         const owner = try fixture.admit(0, if (transport == .http) "pending-http" else "pending-sse", true);
+        var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+        defer credentials.deinit();
         var reactor: provider.Reactor = undefined;
         try reactor.initForTesting(std.testing.allocator, std.testing.io, .{
             .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }),
+            .credentials = &credentials,
             .capacity = 1,
             .inactivity_seconds = 1,
             .scratch_path = fixture.path(),

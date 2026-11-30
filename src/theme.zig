@@ -165,43 +165,6 @@ const indexed = blk: {
     break :blk tables;
 };
 
-pub fn wordmark(utf8: bool, xtversion: ?[]const u8, term_program: ?[]const u8) []const u8 {
-    if (!utf8) return "rui";
-    if (xtversion) |version| if (version.len != 0) {
-        for ([_][]const u8{ "kitty", "ghostty", "wezterm", "iterm2", "apple_terminal" }) |name| {
-            if (std.ascii.startsWithIgnoreCase(version, name) and (version.len == name.len or version[name.len] == ' ' or version[name.len] == '(')) return "रुई rui";
-        }
-        return "rui";
-    };
-    const program = term_program orelse return "rui";
-    for ([_][]const u8{ "kitty", "ghostty", "wezterm", "iTerm.app", "Apple_Terminal" }) |name| {
-        if (std.ascii.eqlIgnoreCase(program, name)) return "रुई rui";
-    }
-    return "rui";
-}
-
-test "THM-5 wordmark requires a known terminal and UTF-8" {
-    const cases = [_]struct { version: ?[]const u8, program: ?[]const u8, expected: []const u8 }{
-        .{ .version = "kitty(0.35)", .program = null, .expected = "रुई rui" },
-        .{ .version = "Ghostty 1.0", .program = null, .expected = "रुई rui" },
-        .{ .version = "WezTerm 2024", .program = null, .expected = "रुई rui" },
-        .{ .version = "iTerm2 3.5", .program = null, .expected = "रुई rui" },
-        .{ .version = null, .program = "Apple_Terminal", .expected = "रुई rui" },
-        .{ .version = null, .program = "iTerm.app", .expected = "रुई rui" },
-        .{ .version = "", .program = "kitty", .expected = "रुई rui" },
-        .{ .version = null, .program = "ghostty", .expected = "रुई rui" },
-        .{ .version = null, .program = "WezTerm", .expected = "रुई rui" },
-        .{ .version = "xterm 1", .program = "Ghostty", .expected = "rui" },
-        .{ .version = "kitty-fake", .program = null, .expected = "rui" },
-        .{ .version = null, .program = "Alacritty", .expected = "rui" },
-        .{ .version = null, .program = null, .expected = "rui" },
-    };
-    for (cases) |case| {
-        try std.testing.expectEqualStrings(case.expected, wordmark(true, case.version, case.program));
-        try std.testing.expectEqualStrings("rui", wordmark(false, case.version, case.program));
-    }
-}
-
 test "THM-1 palette roles retain their cloth colours" {
     const cases = [_]struct { mode: Mode, backgrounds: [3]Rgb, texts: [6]Rgb, rule: Rgb }{
         .{ .mode = .dark, .backgrounds = .{ .{ 0x1b, 0x21, 0x36 }, .{ 0x24, 0x2b, 0x45 }, .{ 0x30, 0x37, 0x4f } }, .texts = .{ .{ 0xf4, 0xed, 0xdc }, .{ 0xdd, 0xd5, 0xc3 }, .{ 0xb7, 0xc2, 0xe8 }, .{ 0xa8, 0x9f, 0x8c }, .{ 0xe6, 0xb8, 0x4a }, .{ 0xe0, 0x8a, 0x72 } }, .rule = .{ 0x4b, 0x53, 0x75 } },

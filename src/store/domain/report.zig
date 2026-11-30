@@ -33,6 +33,7 @@ const store_access = @import("../access.zig");
 const page_slots = @import("../page_slots.zig");
 const Store = store_core.Store;
 const action_domain = @import("action.zig");
+const rules = @import("../rules/rule.zig");
 const sourced_input = @import("sourced_input.zig");
 const command_domain = @import("command.zig");
 const configuration_domain = @import("configuration.zig");
@@ -256,7 +257,7 @@ pub const FirstCandidates = struct {
 
 pub fn personMessageSql(comptime session: []const u8) []const u8 {
     return "SELECT admitted_at FROM message_admission @index(message_admission_person) " ++
-        "WHERE session_ref=" ++ session ++ " AND " ++ sourced_input.personSql("message_admission") ++ " ORDER BY admission_position DESC LIMIT 1";
+        "WHERE session_ref=" ++ session ++ " AND " ++ rules.render(sourced_input.person("message_admission")) ++ " ORDER BY admission_position DESC LIMIT 1";
 }
 
 pub const person_message = rsql.Read(.{
@@ -615,7 +616,7 @@ pub fn firstApprovalSql(comptime session: []const u8) []const u8 {
         "JOIN turn source_turn ON source_turn.turn_id=source_operation.turn_id " ++
         "WHERE approval.session_ref=" ++ session ++ " AND " ++
         action_domain.externalDecisionEligibleSql("approval", "source_turn") ++ " AND " ++
-        "NOT " ++ action_domain.actionStoppedSql("approval", "source_operation") ++ " ORDER BY approval.action_id LIMIT 1";
+        "NOT " ++ rules.render(action_domain.actionStopped("approval", "source_operation")) ++ " ORDER BY approval.action_id LIMIT 1";
 }
 
 test "optional approval index does not change MySQL prepared slots or tokens" {

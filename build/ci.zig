@@ -7,17 +7,23 @@ pub const CiCollection = struct {
     b: *std.Build,
     destination: *std.Build.Step,
     part: CiPart,
-    unit: []const *std.Build.Step.Compile,
     screen: ScreenEmulator,
+    unit_steps: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty,
     visited: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty,
     reached_unit: bool = false,
+
+    pub fn markUnit(collection: *CiCollection, source: *std.Build.Step) void {
+        const entry = collection.unit_steps.getOrPut(collection.b.allocator, source) catch @panic("OOM");
+        if (entry.found_existing or source.cast(std.Build.Step.Compile) != null) return;
+        for (source.dependencies.items) |dependency| collection.markUnit(dependency);
+    }
 
     pub fn collect(collection: *CiCollection, source: *std.Build.Step) void {
         const b = collection.b;
         const entry = collection.visited.getOrPut(b.allocator, source) catch @panic("OOM");
         if (entry.found_existing) return;
         if (source.cast(std.Build.Step.Compile)) |compile| {
-            const unit = std.mem.indexOfScalar(*std.Build.Step.Compile, collection.unit, compile) != null;
+            const unit = collection.unit_steps.contains(source);
             collection.reached_unit = collection.reached_unit or unit;
             const emit = switch (collection.part) {
                 .all => true,

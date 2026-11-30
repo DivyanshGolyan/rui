@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const vxfw = @import("vaxis").vxfw;
 const vaxis = @import("vaxis");
 const Palette = @import("Palette.zig");
@@ -55,8 +56,8 @@ test "the Palette bolds each row's match, in both its name and its description, 
         .{ .name = "triage", .description = "Ask for help sorting issues" },
     };
     for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |terminal| {
-        for ([_]view.Caps.Depth{ .direct, .indexed, .none }) |depth| {
-            const caps: view.Caps = .{ .background = terminal, .depth = depth };
+        for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
+            const caps: Caps = .{ .background = terminal, .depth = depth };
             var reads: skill_completion.Reads = .{};
             _ = reads.answer(reads.ask("").?.read, .{ .entries = &entries, .total = entries.len }, "");
             var menu: slash_menu.Menu = .{};
@@ -115,9 +116,9 @@ test "the Palette maps description matches through normalization and clipping wi
         .{ .source = "\t\x01\tVerify the project", .room = 2, .unicode_text = " …", .ascii_text = " .", .unicode_start = 0, .ascii_start = 0, .unicode_bold = 0, .ascii_bold = 0 },
     };
     for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |terminal| {
-        for ([_]view.Caps.Depth{ .direct, .indexed, .none }) |depth| {
+        for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
             for (std.enums.values(vaxis.gwidth.Method)) |method| for ([_]bool{ true, false }) |unicode| {
-                const caps: view.Caps = .{ .background = terminal, .depth = depth, .width = method, .unicode = unicode };
+                const caps: Caps = .{ .background = terminal, .depth = depth, .width = method, .unicode = unicode };
                 for (cases) |case| for (0..2) |selected| {
                     const entries = [_]skill_suggestions.Entry{
                         .{ .name = "alpha", .description = case.source },
