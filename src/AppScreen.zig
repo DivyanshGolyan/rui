@@ -319,7 +319,7 @@ test "App screens render the original composition with painted marker rows" {
             std.hash.autoHash(&hash, cell.style);
         }
     };
-    try std.testing.expectEqual(@as(u64, 8422807405579652963), hash.final());
+    try std.testing.expectEqual(@as(u64, 7577327331392200428), hash.final());
 }
 
 test "App screens update layout state through exhausted resizes for every optional row combination" {

@@ -6492,7 +6492,8 @@ test "malformed UTF-8 rejects its line, and typing after it reaches the draft" {
         try std.testing.expectEqual(null, held.self.input.submitted);
         try held.keys("hi");
         try held.settle();
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "› hi") != null);
+        try std.testing.expectEqualStrings("hi", held.self.input.composition().bytes);
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "hi") != null);
         try held.keys("\x15");
         try held.settle();
     }
@@ -6537,7 +6538,7 @@ test "unknown terminal sequences leave the Session draft usable" {
         try held.settle();
         try std.testing.expectEqualStrings("onetwo", held.self.input.composition().bytes);
         try std.testing.expectEqual(null, held.self.input.snapshot().rejected);
-        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "› onetwo") != null);
+        try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "onetwo") != null);
         try std.testing.expect(std.mem.indexOf(u8, try held.shown(), "Input rejected") == null);
         try std.testing.expectEqual(null, held.self.input.submitted);
     }
@@ -7408,8 +7409,12 @@ test "SessionFrontend Ctrl-X opening notice overrides progress until next key wi
         try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&resumed, "Opening… ─╯"));
         for (resumed) |line| try std.testing.expect(std.mem.indexOf(u8, line, "Session is opening.") == null);
         for (opening[0..21], resumed[0..21]) |before, after| try std.testing.expectEqualStrings(before, after);
-        try std.testing.expect(std.mem.indexOf(u8, opening[22], "› a") == null);
-        try std.testing.expect(std.mem.indexOf(u8, resumed[22], "› a") != null);
+        // The typing row closes on the box's right side, and the typed "a" is the last text before that side's padding.
+        const idle = std.mem.trimEnd(u8, opening[22], " ");
+        const typing = std.mem.trimEnd(u8, resumed[22], " ");
+        try std.testing.expect(std.mem.endsWith(u8, idle, "│") and std.mem.endsWith(u8, typing, "│"));
+        try std.testing.expect(!std.mem.endsWith(u8, std.mem.trimEnd(u8, idle[0 .. idle.len - "│".len], " "), "a"));
+        try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, typing[0 .. typing.len - "│".len], " "), "a"));
         try std.testing.expectEqualStrings("a", self.input.composition().bytes);
         try std.testing.expect(self.shown_notice.current(self.nowMs()) == null);
         try std.testing.expect(self.reading.opening);
@@ -7914,9 +7919,9 @@ test "App Session keeps its real draft browsing anchor and focused composer acro
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 26, .screen = &screen };
         try surface.render(window, focused);
         try std.testing.expect(screen.cursor_vis);
-        // The caret sits after the "› " prefix and the four typed cells, on the feed column of the pane it is in.
+        // The caret sits after the four typed cells, which start on the feed column of the pane it is in.
         const pane: u16 = if (width >= 100) width - 41 else width;
-        try std.testing.expectEqual(viewport.composerColumn(pane).x + 2 + "kept".len, screen.cursor.col - @as(u16, if (width >= 100) 41 else 0));
+        try std.testing.expectEqual(viewport.composerColumn(pane).x + "kept".len, screen.cursor.col - @as(u16, if (width >= 100) 41 else 0));
     }
 }
 
@@ -8214,10 +8219,7 @@ fn queuedAndTakenAcrossWork() !void {
         fn check(held: *HeldFrontend, draft: []const u8, queued: bool) !void {
             const shown = try held.shown();
             try std.testing.expectEqualStrings(draft, held.self.input.composition().bytes);
-            if (draft.len != 0) {
-                const prompt = try std.fmt.allocPrint(held.arena.allocator(), "› {s}", .{draft});
-                try std.testing.expect(std.mem.indexOf(u8, shown, prompt) != null);
-            }
+            if (draft.len != 0) try std.testing.expect(std.mem.indexOf(u8, shown, draft) != null);
             try std.testing.expect(std.mem.indexOf(u8, shown, "Tool call · rejected") != null);
             try std.testing.expect(std.mem.indexOf(u8, shown, "Thinking") != null);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "MIDTURN-HI"));
@@ -10432,7 +10434,9 @@ test "SessionFrontend huge person source keeps the following short answer bottom
             if (std.mem.eql(u8, std.mem.trimEnd(u8, line, " "), " " ++ answer)) answer_line = row;
         }
         try std.testing.expectEqual(@as(?usize, held.screen.height - 1), answer_line);
-        try std.testing.expect(std.mem.indexOf(u8, frame, "› ") != null);
+        // The open composer box is drawn below the answer: its top rule closes at ╮ and its footer row at ╯.
+        try std.testing.expect(std.mem.indexOf(u8, frame, "─╮") != null);
+        try std.testing.expect(std.mem.indexOf(u8, frame, "─╯") != null);
     }
 }
 
@@ -11186,10 +11190,13 @@ test "chat input stays untinted and bottom anchored with fixed rules at 140 and 
                         for (0..size.width) |col| {
                             for (first - 1..size.height) |row| try std.testing.expectEqual(plain.bg, rendered.readCell(@intCast(col), @intCast(row)).?.style.bg);
                         }
-                        // The prompt sits at the column's left edge; draft text starts after the two-cell prefix.
-                        const prompt = rendered.readCell(left, first).?;
-                        try std.testing.expectEqual(if (list_focused) plain.fg else ink.fg, prompt.style.fg);
-                        if (draft.len != 0) try std.testing.expectEqual(ink.fg, rendered.readCell(left + 2, first).?.style.fg);
+                        // The text starts at the box's left edge and keeps its ink in both focus states. This fixture has no placeholder, so an empty draft leaves that cell blank.
+                        const first_text = rendered.readCell(left, first).?;
+                        if (draft.len != 0) {
+                            try std.testing.expectEqual(ink.fg, first_text.style.fg);
+                        } else {
+                            try std.testing.expectEqualStrings(" ", first_text.char.grapheme);
+                        }
                     }
                 }
             }

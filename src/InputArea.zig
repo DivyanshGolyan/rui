@@ -115,8 +115,8 @@ test "InputArea seats the footer on the composer's bottom edge and lets a notice
     const box = small.children[0].surface.size.height;
     try std.testing.expectEqual(@as(u16, 3), box);
     try std.testing.expectEqual(box + 1, small.size.height);
-    // "six" sits after the two-cell prefix, so its third letter is at column 4.
-    try std.testing.expectEqualStrings("x", small.children[0].surface.readCell(4, 1).char.grapheme);
+    // "six" starts at the box's left edge, so its third letter is at column 2.
+    try std.testing.expectEqualStrings("x", small.children[0].surface.readCell(2, 1).char.grapheme);
     try std.testing.expectEqualStrings("n", small.children[1].surface.readCell(0, 0).char.grapheme);
     try std.testing.expectEqualStrings("N", small.children[2].surface.readCell(0, 0).char.grapheme);
 }
@@ -263,8 +263,8 @@ test "InputArea approval has one document title above a choice between composer 
         try std.testing.expectEqual(null, card.choice_row);
         const composed = drafting.children[0].surface.children[1];
         try std.testing.expect(composed.surface.widget.eql(input.composer.widget()));
-        // The caret is after the "› " prefix (two cells) and the four letters of "kept".
-        try std.testing.expectEqual(@as(u16, 6), composed.surface.cursor.?.col);
+        // The caret is after the four letters of "kept", which start at the box's left edge.
+        try std.testing.expectEqual(@as(u16, 4), composed.surface.cursor.?.col);
         try std.testing.expect(composed.origin.row > 0);
         try std.testing.expectEqualStrings("kept draft", editor.text());
         _ = consent.route(.escape);
