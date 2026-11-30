@@ -953,36 +953,62 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn copyLine(self: *Self, source: anytype, start: usize, end: usize, tail: []const []const u8) void {
-            self.copyLineAround(source, start, end, &.{}, tail);
+            self.length = 0;
+            self.place(source, start, end);
+            self.placePlain(tail);
+            self.placePlain(&.{"\n"});
+            self.seal(source.width_method);
         }
 
-        /// Copies source bytes start..end as one line, with plain head and tail pieces around them.
-        pub fn copyLineAround(self: *Self, source: anytype, start: usize, end: usize, head: []const []const u8, tail: []const []const u8) void {
+        /// Copies the tool heading at `offset` as one line with plain `head` and `tail` pieces around its text. The copy
+        /// keeps the heading's marker and, under an open heading, its output's marker on a second line, so lineKind reads
+        /// it as the same kind of line: an open heading draws its selection band and answers toolIsOpen.
+        /// Returns where the heading's text starts in the copy.
+        pub fn copyHeading(self: *Self, source: anytype, offset: usize, head: []const []const u8, tail: []const []const u8) usize {
+            const mark = source.lineMarker(offset).?;
+            std.debug.assert(mark.marker == .heading);
+            self.length = 0;
+            self.place(source, offset, mark.end);
+            self.placePlain(head);
+            const at = self.length;
+            self.place(source, mark.end, source.lineEnd(offset));
+            self.placePlain(tail);
+            self.placePlain(&.{"\n"});
+            if (source.headingOpen(offset)) {
+                const next = source.nextLine(offset).?;
+                self.place(source, next, source.lineMarker(next).?.end);
+                self.placePlain(&.{"\n"});
+            }
+            self.seal(source.width_method);
+            return at;
+        }
+
+        fn place(self: *Self, source: anytype, start: usize, end: usize) void {
             std.debug.assert(!source.escapeOwed());
-            const body = end - start;
-            var count = body;
-            for (head) |piece| count += piece.len;
-            for (tail) |piece| count += piece.len;
-            std.debug.assert(count < limit);
-            var at: usize = 0;
-            for (head) |piece| {
-                @memcpy(self.bytes[at..][0..piece.len], piece);
-                if (styled) @memset(self.styles[at..][0..piece.len], 0);
-                at += piece.len;
+            const count = end - start;
+            std.debug.assert(self.length + count <= limit);
+            @memcpy(self.bytes[self.length..][0..count], source.bytes[start..end]);
+            if (styled) @memcpy(self.styles[self.length..][0..count], source.styles[start..end]);
+            self.length += count;
+        }
+
+        fn placePlain(self: *Self, pieces: []const []const u8) void {
+            for (pieces) |piece| {
+                std.debug.assert(self.length + piece.len <= limit);
+                @memcpy(self.bytes[self.length..][0..piece.len], piece);
+                if (styled) @memset(self.styles[self.length..][0..piece.len], 0);
+                self.length += piece.len;
             }
-            @memcpy(self.bytes[at..][0..body], source.bytes[start..end]);
-            if (styled) @memcpy(self.styles[at..][0..body], source.styles[start..end]);
-            at += body;
-            for (tail) |piece| {
-                @memcpy(self.bytes[at..][0..piece.len], piece);
-                if (styled) @memset(self.styles[at..][0..piece.len], 0);
-                at += piece.len;
-            }
-            self.bytes[at] = '\n';
-            if (styled) self.styles[at] = 0;
-            self.length = at + 1;
-            self.width_method = source.width_method;
+        }
+
+        fn seal(self: *Self, width_method: gwidth.Method) void {
+            self.width_method = width_method;
             self.escaped = self.currentMark();
+        }
+
+        /// Cells of text a plain line spans in a pane `width` wide: its column from `box`, less any sidenote gutter.
+        pub fn textWidth(self: *const Self, width: u16) u16 {
+            return self.lineBox(width, false).text.width;
         }
 
         /// Cells in start..end that are drawn: hidden address bytes count nothing.

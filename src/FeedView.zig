@@ -698,7 +698,7 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
         if (open_row) {
             const rect: Hover.Rect = .{ .row = @intCast(row), .width = surface.size.width };
             try targets.append(arena, rect);
-            const open = fold == null and self.colour and self.window.document.toolIsOpen(position.offset);
+            const open = self.colour and self.window.toolOpenAt(position, self.layout(), self.presentation());
             if (!open and self.hover.contains(rect)) for (cells) |*cell| {
                 cell.style = Hover.look(cell.style, self.look.hover_style);
             };
@@ -1171,6 +1171,66 @@ test "FeedView open tool heading keeps its selection background under the pointe
     }
 }
 
+test "FeedView open grouped step row keeps its selection background under the pointer, as an open heading does" {
+    const Actions = struct {
+        fn tool(_: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {}
+        fn fold(_: *anyopaque, _: *vxfw.EventContext, _: resident.FoldHit) !void {}
+    };
+    const fold = @import("tool_fold.zig");
+    var read: viewport.Sized(256, true) = .{};
+    try read.append(fold.heading_marker ++ "Read the project configuration file\n");
+    try read.prepare();
+    var edit: viewport.Sized(256, true) = .{};
+    try edit.append(fold.heading_marker ++ "Edit b.zig\n" ++ fold.output_marker ++ "    edited\n");
+    try edit.prepare();
+    const selection: vaxis.Color = .{ .rgb = .{ 0x30, 0x37, 0x4f } };
+    const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
+    // Width 48 rows: user, the open header, the closed read step, the open edit step, its output, the answer.
+    const header = 1;
+    const closed_step = 2;
+    const open_step = 3;
+    for ([_]bool{ false, true }) |colour| {
+        const window = try testWindow();
+        defer std.testing.allocator.destroy(window);
+        try window.append(&.{
+            .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+            .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
+            .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 125, .step = .ok },
+            .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+        });
+        try window.toggleGroup(.{ .position = 20 });
+        window.opened = try window.opened.update(.{ .toggle = .{ .position = 30 } });
+        var anchor: Feed = .{};
+        var unused: u8 = 0;
+        var view: Self = .{
+            .window = window,
+            .anchor = &anchor,
+            .colour = colour,
+            .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+        };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none } });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        const initial = try testFrame(&view, arena.allocator(), 48, 6);
+        try std.testing.expectEqualStrings("▾", testCell(initial, open_step, 2));
+        for (0..48) |col| try std.testing.expectEqual(if (colour) selection else vaxis.Color.default, initial.readCell(@intCast(col), open_step).style.bg);
+        try view.widget().handleEvent(&ctx, .mouse_enter);
+        for ([_]u16{ header, closed_step, open_step }) |row| {
+            try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(row), .col = 6, .button = .none, .mods = .{}, .type = .motion } });
+            const hovered = try testFrame(&view, arena.allocator(), 48, 6);
+            for (0..48) |col| {
+                const before = initial.readCell(@intCast(col), row).style;
+                const after = hovered.readCell(@intCast(col), row).style;
+                if (!colour) {
+                    // Without colour no row has a selection look, so every fold row takes the hover look.
+                    try std.testing.expect(!std.meta.eql(before, after));
+                } else try std.testing.expectEqual(if (row == open_step) selection else hover, after.bg);
+            }
+        }
+    }
+}
+
 test "FeedView steps fold: a header click or Ctrl-O opens the group and a step click reports that step" {
     const Actions = struct {
         hits: usize = 0,
@@ -1271,14 +1331,14 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     defer arena.deinit();
     const alloc = arena.allocator();
 
-    // Width 40 rows: user, the open header, the read step, the open build step, its output, the answer.
+    // Width 48 rows (a 41-cell column): user, the open header, the read step, the open build step, its output, the answer.
     // Width 20 wraps the read step's heading: "  › Read the project", then "  configuration file".
     const Case = struct { width: u16, from: [2]u16, to: [2]u16, text: []const u8 };
     const cases = [_]Case{
-        .{ .width = 40, .from = .{ 2, 4 }, .to = .{ 2, 38 }, .text = "Read the project configuration file" },
-        .{ .width = 40, .from = .{ 2, 0 }, .to = .{ 3, 16 }, .text = "Read the project configuration file\nRun zig build" },
-        .{ .width = 40, .from = .{ 3, 8 }, .to = .{ 4, 9 }, .text = "zig build\n  build ok" },
-        .{ .width = 40, .from = .{ 1, 0 }, .to = .{ 2, 7 }, .text = "Read" },
+        .{ .width = 48, .from = .{ 2, 4 }, .to = .{ 2, 38 }, .text = "Read the project configuration file" },
+        .{ .width = 48, .from = .{ 2, 0 }, .to = .{ 3, 16 }, .text = "Read the project configuration file\nRun zig build" },
+        .{ .width = 48, .from = .{ 3, 8 }, .to = .{ 4, 9 }, .text = "zig build\n  build ok" },
+        .{ .width = 48, .from = .{ 1, 0 }, .to = .{ 2, 7 }, .text = "Read" },
         .{ .width = 20, .from = .{ 2, 4 }, .to = .{ 3, 19 }, .text = "Read the project configuration file" },
         .{ .width = 20, .from = .{ 3, 2 }, .to = .{ 4, 16 }, .text = "configuration file\nRun zig build" },
     };
@@ -1323,11 +1383,11 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
 
     // The production draw keeps a pin on a step's output on the run's header when the group closes.
     anchor.anchor = .{ .at = .{ .key = .{ .position = 30 }, .line = 1 } };
-    const open = try testFrame(&view, alloc, 40, 2);
+    const open = try testFrame(&view, alloc, 48, 2);
     try std.testing.expectEqualStrings(" ", testCell(open, 0, 0));
     try std.testing.expectEqualStrings("b", testCell(open, 0, 2));
     try window.toggleGroup(.{ .position = 20 });
-    const closed = try testFrame(&view, alloc, 40, 2);
+    const closed = try testFrame(&view, alloc, 48, 2);
     try std.testing.expectEqualStrings("✓", testCell(closed, 0, 0));
     try std.testing.expectEqualStrings("a", testCell(closed, 1, 0));
 }

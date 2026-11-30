@@ -123,7 +123,6 @@ const EndingLine = struct {
 };
 
 /// Fold text drawn in place of an entry's first line. Built at draw time from the window's facts; never stored.
-// Fold lines take the full width: their duration sits at the right edge, where a sidenote margin would wrap it.
 const FoldDoc = viewport.Sized(512, true);
 /// The longest step heading a step row can substitute; a longer heading draws its own text.
 const step_heading_limit = 200;
@@ -733,25 +732,30 @@ pub const Window = struct {
             .first => |head| if (head.open) .{
                 .shown_end = end,
                 .gap = gap,
-                .prefix = headerDoc(layout, presentation, head.group, true),
+                .prefix = self.headerDoc(layout, presentation, head.group, true),
                 .first = self.stepDoc(index, layout, presentation),
             } else .{
                 .shown_end = @min(self.document.lineEnd(entry.offset) + 1, end),
                 .gap = gap,
-                .first = .{ .doc = headerDoc(layout, presentation, head.group, false) },
+                .first = .{ .doc = self.headerDoc(layout, presentation, head.group, false) },
             },
         };
     }
 
     /// The group header, with the duration when it fits one row at this width.
-    fn headerDoc(layout: viewport.Layout, presentation: Presentation, group: tool_fold.Group, open: bool) FoldDoc {
-        const timed = buildHeader(presentation, group, open, true);
+    fn headerDoc(self: *const Window, layout: viewport.Layout, presentation: Presentation, group: tool_fold.Group, open: bool) FoldDoc {
+        const timed = self.buildHeader(presentation, group, open, true);
         if (timed.lineRows(layout, 0) == 1) return timed;
-        return buildHeader(presentation, group, open, false);
+        return self.buildHeader(presentation, group, open, false);
     }
 
-    fn buildHeader(presentation: Presentation, group: tool_fold.Group, open: bool, timed: bool) FoldDoc {
-        var doc: FoldDoc = .{ .quotes = true };
+    /// An empty fold line laid out as the window's own lines are: the same column and sidenote gutter.
+    fn foldDoc(self: *const Window) FoldDoc {
+        return .{ .sidenotes = self.document.sidenotes, .quotes = self.document.quotes };
+    }
+
+    fn buildHeader(self: *const Window, presentation: Presentation, group: tool_fold.Group, open: bool, timed: bool) FoldDoc {
+        var doc = self.foldDoc();
         var seconds: [8]u8 = undefined;
         const glyph: []const u8 = if (presentation.unicode) (if (open) "▾" else "✓") else (if (open) "v" else "+");
         appendFmt(&doc, "\x1b[90m{s} {d} steps", .{ glyph, group.count });
@@ -771,22 +775,37 @@ pub const Window = struct {
         if (end < start or end - start > step_heading_limit) return null;
         const open = self.opened.has(entry.key);
         const marker: []const u8 = if (presentation.unicode) (if (open) "  ▾ " else "  › ") else (if (open) "  v " else "  > ");
-        const copied: Copied = .{ .at = marker.len, .source = start, .len = end - start };
-        const doc = self.stepLine(index, start, end, marker, layout, true);
-        if (doc.lineRows(layout, 0) == 1) return .{ .doc = doc, .copied = copied };
-        return .{ .doc = self.stepLine(index, start, end, marker, layout, false), .copied = copied };
+        const timed = self.stepLine(index, start, end, marker, layout, true);
+        if (timed.doc.lineRows(layout, 0) == 1) return timed;
+        return self.stepLine(index, start, end, marker, layout, false);
     }
 
-    fn stepLine(self: *const Window, index: usize, start: usize, end: usize, marker: []const u8, layout: viewport.Layout, timed: bool) FoldDoc {
-        var doc: FoldDoc = .{ .quotes = true };
+    /// The step row's heading keeps its marker, so an open step reads as an open heading wherever lines are drawn.
+    /// The duration pads to the right edge of the column the row is drawn in.
+    fn stepLine(self: *const Window, index: usize, start: usize, end: usize, marker: []const u8, layout: viewport.Layout, timed: bool) FoldLine {
+        var doc = self.foldDoc();
         var seconds: [8]u8 = undefined;
         const duration: []const u8 = if (timed) tool_fold.span(tool_fold.stepSeconds(self.foldRows(), index), &seconds) else "";
         const used = marker_cells + self.document.cellsBetween(start, end) + duration.len;
-        const pad = @as(usize, layout.width) -| used;
+        const pad = @as(usize, doc.textWidth(layout.width)) -| used;
         const fits = timed and pad >= 1 and pad <= fold_pad.len;
         const tail: []const []const u8 = if (fits) &.{ fold_pad[0..pad], duration } else &.{};
-        doc.copyLineAround(&self.document, start, end, &.{marker}, tail);
-        return doc;
+        const at = doc.copyHeading(&self.document, self.entries[index].offset, &.{marker}, tail);
+        return .{ .doc = doc, .copied = .{ .at = at, .source = start, .len = end - start } };
+    }
+
+    /// Whether the row at `position` draws as an open tool heading: a fold row answers for the line it draws.
+    pub fn toolOpenAt(self: *const Window, position: viewport.Position, layout: viewport.Layout, presentation: Presentation) bool {
+        const point = self.pointAt(position.offset) orelse return false;
+        const index = self.indexOf(point.key).?;
+        if (position.offset == self.entries[index].offset) {
+            const fold = self.foldFor(index, layout, presentation);
+            var rows: u16 = 0;
+            if (fold.prefix) |*prefix| rows = prefix.lineRows(layout, 0);
+            if (position.row < rows) return false;
+            if (fold.first) |*first| return first.doc.toolIsOpen(0);
+        }
+        return self.document.toolIsOpen(position.offset);
     }
 
     /// The fold row a click or Ctrl-O at `position` targets, if the row is a group header or a step row.
@@ -1765,17 +1784,18 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     // Clicking the header (or Ctrl-O on it) opens the group: one row per step, each with its own duration when it fits.
     try window.toggleGroup(.{ .position = 20 });
     try testing.expect(window.groupOpen(.{ .position = 20 }));
-    try window.drawWith(.{ .first = 0 }, screen.window(40, 7), false, .{}, .{}, .{}, arena.allocator());
+    try window.drawWith(.{ .first = 0 }, screen.window(48, 7), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", screen.row(0, &storage));
     try testing.expectEqualStrings("▾ 3 steps · 1m · 1 failed", screen.row(1, &storage));
-    // 4 + 35 cells of heading plus the 3-cell duration is 42, over the 40-cell width, so this row has no duration.
+    // A 48-cell pane has a 41-cell column beside the 7-cell gutter. 4 + 35 cells of heading, a space and the 3-cell
+    // duration is 43, over the column, so this row has no duration.
     try testing.expectEqualStrings("  › Read the project configuration file", screen.row(2, &storage));
     const run = screen.row(3, &storage);
-    try testing.expectEqual(@as(usize, 40), try std.unicode.utf8CountCodepoints(run)); // cells: the marker and the duration are single-width
+    try testing.expectEqual(@as(usize, 41), try std.unicode.utf8CountCodepoints(run)); // cells: the marker and the duration are single-width
     try testing.expect(std.mem.startsWith(u8, run, "  › Run zig build "));
     try testing.expect(std.mem.endsWith(u8, run, " 5s"));
     const edited = screen.row(4, &storage);
-    try testing.expectEqual(@as(usize, 40), try std.unicode.utf8CountCodepoints(edited)); // cells: the marker and the duration are single-width
+    try testing.expectEqual(@as(usize, 41), try std.unicode.utf8CountCodepoints(edited)); // cells: the marker and the duration are single-width
     try testing.expect(std.mem.startsWith(u8, edited, "  › Edit b.zig "));
     try testing.expect(std.mem.endsWith(u8, edited, " 45s"));
     try testing.expectEqualStrings("assistant", screen.row(5, &storage));
@@ -1786,7 +1806,7 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     try testing.expectEqualStrings("user", narrow.row(0, &storage));
     try testing.expectEqualStrings("▾ 3 steps · 1 failed", narrow.row(1, &storage));
 
-    // Wide enough for every step's duration: each one ends in the last cell of its row, and the header keeps its text.
+    // Wide enough for every step's duration: each one ends in the last cell of the 77-cell column, and the header keeps its text.
     var wide: TestScreen = .{};
     try window.drawWith(.{ .first = 0 }, wide.window(84, 6), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("▾ 3 steps · 1m · 1 failed", wide.row(1, &storage));
@@ -1794,7 +1814,7 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     try testing.expect(std.mem.startsWith(u8, wide_read, "  › Read the project configuration file "));
     try testing.expect(std.mem.endsWith(u8, wide_read, " 10s"));
     const wide_run = wide.row(3, &storage);
-    try testing.expectEqual(@as(usize, 84), try std.unicode.utf8CountCodepoints(wide_run));
+    try testing.expectEqual(@as(usize, 77), try std.unicode.utf8CountCodepoints(wide_run));
     try testing.expect(std.mem.endsWith(u8, wide_run, " 5s"));
 
     // Header colour: the grey count and the red failure part differ, so a failed run reads at a glance.
@@ -1849,7 +1869,7 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
     defer arena.deinit();
     const presentation: Presentation = .{};
     var storage: [128]u8 = undefined;
-    for ([_]u16{ 20, 40, 84 }) |width| {
+    for ([_]u16{ 20, 48, 84 }) |width| {
         const layout: viewport.Layout = .{ .width = width, .method = .unicode };
         for ([_]bool{ false, true }) |group_open| for ([_]bool{ false, true }) |step_open| {
             var window: Window = .{};
@@ -1880,17 +1900,100 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             };
             try testing.expectEqualStrings(header, screen.row(1, &storage));
             try testing.expectEqualStrings("assistant", screen.row(@intCast(total - 1), &storage));
-            if (group_open and width == 40) {
+            if (group_open and width == 48) {
                 try testing.expectEqualStrings(if (step_open) "  ▾ Read the project configuration file" else "  › Read the project configuration file", screen.row(2, &storage));
             }
             if (group_open and width == 84) {
                 const read_row = screen.row(2, &storage);
                 try testing.expect(std.mem.startsWith(u8, read_row, if (step_open) "  ▾ Read the project configuration file " else "  › Read the project configuration file "));
                 try testing.expect(std.mem.endsWith(u8, read_row, " 10s"));
-                try testing.expectEqual(@as(usize, 84), try std.unicode.utf8CountCodepoints(read_row));
+                try testing.expectEqual(@as(usize, 77), try std.unicode.utf8CountCodepoints(read_row));
             }
         };
     }
+}
+
+test "feed_window grouped step rows lie in the feed column: durations end at its right edge and an open step draws the open heading band" {
+    const fold = @import("tool_fold.zig");
+    var read: viewport.Sized(256, true) = .{};
+    try read.append(fold.heading_marker ++ "Read the project configuration file\n");
+    try read.prepare();
+    var edit_shut: viewport.Sized(256, true) = .{};
+    try edit_shut.append(fold.heading_marker ++ "Edit b.zig\n");
+    try edit_shut.prepare();
+    var edit_open: viewport.Sized(256, true) = .{};
+    try edit_open.append(fold.heading_marker ++ "Edit b.zig\n" ++ fold.output_marker ++ "    edited\n");
+    try edit_open.prepare();
+    // Hand-computed from the contract: a column of at most 84 cells, a 7-cell sidenote gutter from 40 cells, centred.
+    // The band spans the column and its gutter.
+    const Column = struct { width: u16, x: u16, end: u16, band_end: u16 };
+    const columns = [_]Column{
+        .{ .width = 20, .x = 0, .end = 20, .band_end = 20 },
+        .{ .width = 40, .x = 0, .end = 33, .band_end = 40 },
+        .{ .width = 48, .x = 0, .end = 41, .band_end = 48 },
+        .{ .width = 84, .x = 0, .end = 77, .band_end = 84 },
+        .{ .width = 90, .x = 0, .end = 83, .band_end = 90 },
+        .{ .width = 100, .x = 8, .end = 92, .band_end = 99 },
+        .{ .width = 140, .x = 28, .end = 112, .band_end = 119 },
+        .{ .width = 160, .x = 38, .end = 122, .band_end = 129 },
+    };
+    const colours: viewport.Colours = .{ .quiet = .{ .rgb = .{ 120, 120, 120 } }, .band = .{ .rgb = .{ 30, 30, 50 } }, .selection = .{ .rgb = .{ 48, 55, 79 } } };
+    const edit_key: Key = .{ .position = 30 };
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const cells = try arena.allocator().alloc(vaxis.Cell, 160 * 8);
+    var storage: [512]u8 = undefined;
+    for (columns) |column| for ([_]bool{ false, true }) |step_open| for ([_]bool{ false, true }) |colour| {
+        const layout: viewport.Layout = .{ .width = column.width, .method = .unicode };
+        const edit = if (step_open) Text.fromDocument(&edit_open) else Text.fromDocument(&edit_shut);
+        var window: Window = .{};
+        try window.append(&.{
+            .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+            .{ .key = .{ .position = 20 }, .text = Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
+            .{ .key = edit_key, .text = edit, .tight = true, .at = 125, .step = .ok },
+            .{ .key = .{ .position = 40 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+        });
+        try window.toggleGroup(.{ .position = 20 });
+        if (step_open) window.setOpen(edit_key, true);
+        // The same heading as an ordinary row, not in a run: the band an open heading draws.
+        var plain: Window = .{};
+        try plain.append(&.{.{ .key = edit_key, .text = edit, .tight = true }});
+        if (step_open) plain.setOpen(edit_key, true);
+
+        var screen: vaxis.Screen = .{ .width = column.width, .height = 8, .width_method = .unicode, .buf = cells[0 .. @as(usize, column.width) * 8] };
+        const target: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = column.width, .height = 8, .screen = &screen };
+        _ = window.heights(layout);
+        try window.drawWith(.{ .first = 0 }, target, colour, .{}, colours, .{}, arena.allocator());
+        var reference_cells: [160]vaxis.Cell = undefined;
+        var reference: vaxis.Screen = .{ .width = column.width, .height = 1, .width_method = .unicode, .buf = reference_cells[0..column.width] };
+        _ = plain.heights(layout);
+        plain.draw(.{ .first = 0 }, .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = column.width, .height = 1, .screen = &reference }, colour, .{}, colours, arena.allocator());
+
+        var walk = window.rowsWith(.{ .first = 0 }, layout, .{});
+        var step_row: ?u16 = null;
+        var row: u16 = 0;
+        while (walk.next()) |position| : (row += 1) {
+            const at = position orelse continue;
+            if (at.offset == window.entries[window.indexOf(edit_key).?].offset and at.row == 0) step_row = row;
+            // Only the step row reads as an open heading; the header above the run never does.
+            try testing.expectEqual(step_open and at.offset == window.entries[window.indexOf(edit_key).?].offset, window.toolOpenAt(at, layout, .{}));
+        }
+        const step = step_row.?;
+        var line: TestScreen = .{ .screen = screen };
+        const shown = line.row(step, &storage);
+        try testing.expect(std.mem.startsWith(u8, shown[column.x..], if (step_open) "  ▾ Edit b.zig " else "  › Edit b.zig "));
+        // The duration's last cell is the column's last cell.
+        try testing.expectEqualStrings("15s", shown[shown.len - 3 ..]);
+        try testing.expectEqualStrings("s", screen.readCell(column.end - 1, step).?.char.grapheme);
+        if (column.end < column.width) try testing.expectEqualStrings(" ", screen.readCell(column.end, step).?.char.grapheme);
+        for (0..column.width) |col| {
+            const drawn = screen.readCell(@intCast(col), step).?.style.bg;
+            const ordinary = reference.readCell(@intCast(col), 0).?.style.bg;
+            try testing.expectEqual(ordinary, drawn);
+            try testing.expectEqual(colour and step_open and col >= column.x and col < column.band_end, std.meta.eql(drawn, colours.selection));
+        }
+        try testing.expectEqual(step_open, plain.toolOpenAt(.{ .offset = 0 }, layout, .{}));
+    };
 }
 
 test "feed_window group fold key survives trimming the rows above it" {
@@ -1915,7 +2018,7 @@ test "feed_window group fold key survives trimming the rows above it" {
     // Dropping the user row leaves the group's first step on top; its key is unchanged, so it stays open.
     window.trim(1, 0);
     try testing.expect(window.groupOpen(.{ .position = 20 }));
-    const layout: viewport.Layout = .{ .width = 40, .method = .unicode };
+    const layout: viewport.Layout = .{ .width = 48, .method = .unicode };
     const presentation: Presentation = .{};
     var total: u32 = 0;
     for (window.heightsWith(layout, presentation)) |entry| for (entry.lines) |rows| {
@@ -1927,7 +2030,7 @@ test "feed_window group fold key survives trimming the rows above it" {
     defer arena.deinit();
     var storage: [128]u8 = undefined;
     var screen: TestScreen = .{};
-    try window.drawWith(.{ .first = 0 }, screen.window(40, @intCast(total)), false, .{}, .{}, presentation, arena.allocator());
+    try window.drawWith(.{ .first = 0 }, screen.window(48, @intCast(total)), false, .{}, .{}, presentation, arena.allocator());
     // Top-edge group: its duration runs from its first step, 115 - 110 = 5s.
     try testing.expectEqualStrings("▾ 2 steps · 5s · 1 failed", screen.row(0, &storage));
     try testing.expectEqualStrings("assistant", screen.row(3, &storage));
