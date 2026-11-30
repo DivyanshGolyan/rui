@@ -66,7 +66,7 @@ jobs:
         run: |
           set -euo pipefail
           time -p zig build test-store -Dcpu=baseline \
-            "-Dci-artifacts=$RUNNER_TEMP/compiled" --summary all
+            "-Dci-artifacts=$RUNNER_TEMP/compiled/bin" --summary all
           python3 -B tests/ci/live_engine_step.py verify mysql
       - name: Count full projections, validations and ancestor reads
         if: ${{ always() && env.RUI_TEST_MYSQL_ROOT_PASSWORD != '' }}
