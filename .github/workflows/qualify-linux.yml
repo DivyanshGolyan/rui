@@ -3,6 +3,11 @@ run-name: Preview the release qualification graph without publishing
 on:
   workflow_dispatch:
     inputs:
+      mode:
+        description: Hosted qualification proof to run
+        type: choice
+        options: [graph, units]
+        default: graph
       ref:
         description: Exact comparison base passed to selection
         type: string
@@ -13,11 +18,13 @@ permissions:
   actions: read
   checks: read
   issues: read
+cache-mode: read
+
 jobs:
   graph:
     # This branch compares real release artifacts and the selected graph. It
     # has no status, issue, package or release write permission.
-    if: ${{ !github.event.repository.private && startsWith(github.ref, 'refs/heads/codex/ci-trial-linux-release-graph') }}
+    if: ${{ inputs.mode == 'graph' && !github.event.repository.private && startsWith(github.ref, 'refs/heads/codex/ci-trial-linux-release-graph') }}
     uses: ./.github/workflows/check.yml
     with:
       base: ${{ inputs.ref }}
@@ -25,3 +32,91 @@ jobs:
       promotion-head: ${{ github.sha }}
       release-version: 0.999.0
       upgrade-owns-startup: true
+  linux_build_unit:
+    # Unit roots compile in parallel without queueing behind other gates.
+    if: ${{ inputs.mode == 'units' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      artifact: ${{ steps.publish.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/setup
+        id: setup
+        with:
+          check-part: compiled-unit
+          publish-caches: 'false'
+      - name: Compile the unit test roots once, never test acceptance
+        id: compile
+        # Cache timing: green 480 s, run 43819213128; minimum margin 120 s.
+        # No measured save window fits; keep the existing job deadline only.
+        env:
+          TARGETS: '["check-full"]'
+        run: python3 -B tests/ci/build_artifact.py build "$TARGETS" --part unit
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: publish
+        with:
+          name: compiled-linux-unit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rui-compiled
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+  linux_early_units:
+    name: Linux full execution units
+    needs: linux_build_unit
+    if: ${{ !cancelled() && inputs.mode == 'units' && needs.linux_build_unit.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["check-full"]'
+          check-part: execution
+          cache-part: compiled-unit
+          publish-caches: 'false'
+      - uses: ./.github/actions/linux-live-engines
+        with:
+          mysql: 'true'
+          postgres: 'true'
+      - name: Restore the verified unit roots
+        env:
+          TARGETS: '["check-full"]'
+          UNIT_ARTIFACT_ID: ${{ needs.linux_build_unit.outputs.artifact }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tests/ci/build_artifact.py restore "$TARGETS" --unit-only --artifact-id "$UNIT_ARTIFACT_ID"
+      - uses: ./.github/actions/darwin-tmpdir
+      - name: Run the selected unit roots with the live databases
+        timeout-minutes: 35
+        env:
+          QUARANTINE: promotion
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
+        run: |
+          set -euo pipefail
+          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
+            || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
+          python3 -B tests/ci/run_selected.py '["check-full"]' --check-part units --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE"
+      - name: Require that the live MySQL dialect check ran
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 -B tests/ci/live_engine_step.py verify mysql | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Retain bounded failed-fixture diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failure-linux-full-execution-units-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rui-failure-artifacts
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Name the promotion suspects of each failed step
+        if: ${{ failure() }}
+        env:
+          BASE: ${{ inputs.ref }}
+          HEAD_SHA: ${{ github.sha }}
+        run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
