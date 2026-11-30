@@ -49,6 +49,7 @@ jobs:
           publish-caches: 'false'
           # Released bytes never come from shared build caches.
           cold: 'true'
+          reuse-release-maker: 'true'
       - name: Build and check the tagged release
         env:
           VERSION: ${{ inputs.version }}

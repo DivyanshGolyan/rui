@@ -15,6 +15,9 @@ inputs:
   cold:
     description: Use genuinely empty build, package and global compiler caches
     default: 'false'
+  reuse-release-maker:
+    description: Restore Zig's stock command driver before a cold release fetch
+    default: 'false'
   compiled:
     description: A verified same-run artifact supplies emitted executables and pinned package sources
     default: 'false'
@@ -97,11 +100,6 @@ runs:
         echo "$RUNNER_TEMP/rui-zig" >> "$GITHUB_PATH"
         echo "ZIG_GLOBAL_CACHE_DIR=$HOME/.cache/zig" >> "$GITHUB_ENV"
         mkdir -p .zig-cache/tmp "$HOME/.cache/zig/tmp"
-    - uses: ./.github/actions/setup/caches/maker
-      if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' && runner.arch == 'X64' && inputs.cold != 'true' && inputs.compiled == 'true' && (steps.caches.outputs.runner-match != 'true' || inputs.publish-maker == 'true') }}
-      continue-on-error: true
-      with:
-        publish: ${{ inputs.publish-maker }}
     - uses: ./.github/actions/setup/screen-cache
       id: screen-cache
       if: ${{ runner.environment == 'github-hosted' && steps.fixtures.outputs.screen == 'true' && inputs.cold != 'true' && inputs.compiled != 'true' && ((inputs.cache-part || inputs.check-part) == 'compiled' || inputs.reuse-screen-observer == 'true') }}
@@ -134,6 +132,11 @@ runs:
         echo "ZIG_LOCAL_CACHE_DIR=$root/local" >> "$GITHUB_ENV"
         echo "ZIG_GLOBAL_CACHE_DIR=$root/global" >> "$GITHUB_ENV"
         echo "ZIG_LOCAL_PKG_DIR=$root/packages" >> "$GITHUB_ENV"
+    - uses: ./.github/actions/setup/caches/maker
+      if: ${{ runner.environment == 'github-hosted' && (inputs.publish-maker == 'true' || (inputs.cold == 'true' && inputs.reuse-release-maker == 'true') || (runner.os == 'Linux' && runner.arch == 'X64' && inputs.cold != 'true' && inputs.compiled == 'true' && steps.caches.outputs.runner-match != 'true')) }}
+      continue-on-error: true
+      with:
+        publish: ${{ inputs.publish-maker }}
     - name: Fetch the existing pinned dependency graph
       if: ${{ inputs.compiled != 'true' && (inputs.cold == 'true' || steps.caches.outputs.packages-hit != 'true') }}
       shell: bash

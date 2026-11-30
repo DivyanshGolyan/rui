@@ -137,7 +137,7 @@ Do not rerun the promotion for it: push to each named PR, or rerun that PR's fai
 [release.py](../../tests/ci/release.py) skips a SHA only when a verified public release already includes it, and can repair a missed pointer update without rebuilding.
 Drafts and orphan tags reserve a version for their exact SHA; recovery reuses that identity rather than skipping incomplete publication.
 A newer main SHA gets a newer version; one release covers a whole promotion batch.
-Each platform's native runner builds the tagged commit with empty caches and ReleaseSafe, while release-independent qualification runs.
+Each platform's native runner starts with empty project and dependency caches and builds the tagged commit in ReleaseSafe while release-independent qualification runs. It can reuse the stock Zig command driver from trusted cache maintenance for the exact compiler and native host.
 Its archives live as run artifacts for seven days, so a promotion's failed jobs must be rerun within that window, and a commit an earlier promotion qualified publishes without rebuilding for that long, less two hours' margin; after that Promote qualifies main HEAD again.
 The targets are portable: a baseline CPU, glibc 2.34 on Linux and macOS 15 on Apple Silicon.
 Each build must report the version and exact SHA from `rui --version`.

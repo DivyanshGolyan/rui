@@ -38,7 +38,7 @@ concurrency:
 
 jobs:
   prune:
-    needs: [baseline, compiled, runner, previous_release]
+    needs: [baseline, compiled, runner, stock_maker_arm, previous_release]
     # Job completion includes explicit failure-safe saves. workflow_run
     # skips warming but still reconciles snapshots from failed producers.
     if: ${{ always() && !github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request') }}
@@ -210,6 +210,22 @@ jobs:
           save-only: 'true'
           setup-outcome: ${{ steps.setup.outcome == 'success' && steps.fetch.outcome == 'success' && 'success' || 'failure' }}
           work-outcome: ${{ steps.compile.outcome }}
+  stock_maker_arm:
+    # Release ARM64 has no shared project build to warm.
+    if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '[]'
+          compiled: 'true'
+          publish-caches: 'false'
+          publish-maker: 'true'
   previous_release:
     # Only trusted main publishes this historical fixture executable.
     if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
