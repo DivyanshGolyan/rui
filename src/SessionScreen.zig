@@ -48,8 +48,7 @@ pub fn setWidth(self: *Self, method: vaxis.gwidth.Method) void {
     self.vx.caps.unicode = method;
     self.vx.screen.width_method = method;
     inline for (.{ &self.browsing, &self.staging }) |document| {
-        document.width_method = method;
-        document.dirty = true;
+        document.setWidthMethod(method);
     }
     self.vx.queueRefresh();
 }
@@ -161,7 +160,7 @@ fn load(self: *Self, document: *Document, io: std.Io, file: std.Io.File) !bool {
         try document.append(buffer[0..wanted]);
         offset += wanted;
     }
-    document.width_method = self.vx.caps.unicode;
+    document.setWidthMethod(self.vx.caps.unicode);
     try document.prepare();
     return offset == length;
 }
