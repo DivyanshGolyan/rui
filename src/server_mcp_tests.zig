@@ -488,7 +488,12 @@ fn expectNextRequest(storage: *store.Store, tmp: *std.testing.TmpDir, binding: s
     while (true) {
         advances += 1;
         try expectHere(@src(), advances < 16384);
-        switch (preparation.advanceReading(storage, 16384, 64)) {
+        var progress = preparation.advance(16384, 64);
+        while (progress == .read) {
+            try storage.readRequestPage(&preparation.page);
+            progress = preparation.proceed();
+        }
+        switch (progress) {
             .read => unreachable,
             .pending => {},
             .failed => |err| return err,

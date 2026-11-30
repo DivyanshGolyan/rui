@@ -2263,7 +2263,11 @@ fn admitNewAttempt(
     }
     if (pending.pending() and !pending.pendingReady()) return .progress;
     const token = run.custody.reserve() orelse return .no_work;
-    const progress = preparation.admitStep(run.shared.store, kind, run.shared.probes.storeFaults(.attempt_admission), &run.history_memos, pending) catch |err| {
+    const progress = run.shared.store.admitModelAttemptStep(kind, run.shared.probes.storeFaults(.attempt_admission), .{
+        .view = &preparation.page,
+        .settings = &preparation.settings,
+        .remembered = model_adapter.remembered(&run.history_memos),
+    }, pending) catch |err| {
         run.custody.releaseUnused(token) catch unreachable;
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
@@ -2312,12 +2316,12 @@ fn beginAdmittedAttempt(
     started: bool,
 ) AdmissionProgress {
     const binding = attachSlot(run, slot, token, permit) catch |err| {
-        preparation.closePage(started);
+        if (started) preparation.page.close();
         run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("custody attachment", err);
         return .admitted;
     };
-    preparation.openPage(binding, started);
+    if (!started) preparation.page.open(binding);
     var retained_scratch: ?named_scratch.Owner = null;
     preparation.init(
         run.shared.io,
@@ -2359,7 +2363,14 @@ fn advanceModelPreparation(
         return true;
     }
     run.shared.probes.traceOperation("preparation_advance_started", owner.binding);
-    const progress = preparation.advanceReading(run.shared.store, byte_allowance, item_allowance);
+    var progress = preparation.advance(byte_allowance, item_allowance);
+    while (progress == .read) {
+        run.shared.store.readRequestPage(&preparation.page) catch |err| {
+            progress = .{ .failed = err };
+            break;
+        };
+        progress = preparation.proceed();
+    }
     const stats = preparation.advanceStats();
     switch (progress) {
         .read => unreachable,
