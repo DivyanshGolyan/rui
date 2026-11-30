@@ -18,10 +18,69 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'resources' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  release_backend:
+    if: ${{ !github.event.repository.private && inputs.suite == 'resources' }}
+    name: Compare both statement queues on the same runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 0b7db7098bf6bb2460a5a118f6117d78cc6517b8
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          cold: 'true'
+          targets: '["host-memory", "cli-image-integration", "current-facts-integration"]'
+      - name: Build both x86 ReleaseSafe executables with separate caches
+        run: |
+          set -euo pipefail
+          grep -m1 '^model name' /proc/cpuinfo
+          nproc
+          original=1e4e43c392d91d7f1e57d79c8a9c207ec2b6ed70
+          shared=0b7db7098bf6bb2460a5a118f6117d78cc6517b8
+          mkdir -p "$RUNNER_TEMP/release-trial"
+          for variant in original shared; do
+            sha=${!variant}
+            git checkout --detach --quiet "$sha"
+            git tag -f v0.999.0 "$sha"
+            root="$RUNNER_TEMP/$variant"
+            mkdir -p "$root/cache" "$root/global" "$root/companion"
+            echo "$variant source SHA $sha, compiler $(zig version)"
+            output="$root/rui-0.999.0-linux-x86_64"
+            cache=(--cache-dir "$root/cache" --global-cache-dir "$root/global")
+            time -p zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-linux-gnu.2.34 \
+              -Dtrial-x86-link=true "${cache[@]}" --prefix "$output" --summary all
+            exe="$output/bin/rui"
+            debug="$root/companion/rui.debug"
+            size -A "$exe" | tee "$RUNNER_TEMP/release-trial/$variant-sections.txt"
+            nm --defined-only -S --radix=d "$exe" | awk '
+              $3 ~ /^[tT]$/ && $4 ~ /^store\./ { bytes += $2; count++ }
+              $3 ~ /^[tT]$/ && $4 ~ /^store\.access\..*queue(Bound)?Statement/ { queue += $2; entries++ }
+              END { printf "Store text %d bytes across %d symbols; queue text %d bytes across %d symbols\n", bytes, count, queue, entries }
+            ' | tee "$RUNNER_TEMP/release-trial/$variant-store-symbols.txt"
+            objcopy --only-keep-debug "$exe" "$debug"
+            objcopy --strip-all "--add-gnu-debuglink=$debug" "$exe"
+            tar -czf "$root/release.tar.gz" -C "$root" "$(basename "$output")"
+            wc -c "$exe" "$debug" "$root/release.tar.gz" | tee -a "$GITHUB_STEP_SUMMARY"
+            test "$("$exe" --version)" = "rui 0.999.0 ($sha)"
+            time -p python3 -B tests/integration/current_facts_integration.py "$exe"
+            time -p python3 -B tests/integration/cli_image_integration.py "$exe"
+            export RUI_HOST_MEMORY_NOTES="$RUNNER_TEMP/release-trial/$variant-memory.md"
+            time -p python3 -B tests/ci/host_memory.py "$exe"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: release-trial-paired
+          path: ${{ runner.temp }}/release-trial
+          retention-days: 2
