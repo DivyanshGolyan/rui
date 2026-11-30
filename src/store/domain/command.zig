@@ -229,7 +229,7 @@ pub const MessageReads = struct {
     digest: [32]u8,
     saved: saved_command.Result = undefined,
     text: content_domain.Import,
-    bound: []const skills_domain.BoundSkill = &.{},
+    bound: skills_domain.Bound = .{},
 };
 
 fn readMessage(a: anytype, command: *const content_custody.MessageCommand, reads: *MessageReads) void {
@@ -414,7 +414,7 @@ pub const SubmitMessage = struct {
             null;
         if (rejection) |code| return t.refuse(r, code, null);
         if (t.input.captured) |captured| switch (captured.*) {
-            .failed => |failure| return t.refuse(r, failure.rejection(), failure.bytes),
+            .failed => |failed| return t.refuse(r, failed.skill.rejection(), failed.skill.bytes),
             .bound => |bound| message.bound = bound,
         };
         if (target.?.archive_state == .archived) archive_membership.restore(r, target.?.session);
@@ -515,7 +515,7 @@ pub const SubmitMessage = struct {
 
     noinline fn applyValidated(t: *SubmitMessage, r: *transition.Round(SubmitMessage)) !transition.Next(SubmitMessage) {
         if (t.input.captured) |captured| switch (captured.*) {
-            .failed => |failure| return t.refuse(r, failure.rejection(), failure.bytes),
+            .failed => |failed| return t.refuse(r, failed.skill.rejection(), failed.skill.bytes),
             .bound => |bound| t.reads().bound = bound,
         };
         return t.apply(r, null);
@@ -593,7 +593,7 @@ pub const SubmitMessage = struct {
         t.answer = .{ .accepted = true };
         try queueMessageCommand(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer);
         const admission_id = try sourced_input.queue(r, &t.head, .{ .person = command.key.slice() }, text_id);
-        t.later = .{ .skills = .{ .admission_id = admission_id, .bound = message.bound } };
+        t.later = .{ .skills = .of(admission_id, &t.head, &message.bound) };
         t.admission_id = admission_id;
         return t.saveSkills(r);
     }
@@ -632,11 +632,13 @@ pub const SubmitMessage = struct {
     }
 };
 
-fn boundOf(captured: ?*const skills_domain.MessageCapture) []const skills_domain.BoundSkill {
-    const value = captured orelse return &.{};
+const nothing_bound: skills_domain.Bound = .{};
+
+fn boundOf(captured: ?*const skills_domain.MessageCapture) *const skills_domain.Bound {
+    const value = captured orelse return &nothing_bound;
     return switch (value.*) {
-        .bound => |bound| bound,
-        .failed => &.{},
+        .bound => |*bound| bound,
+        .failed => |*failed| &failed.bound,
     };
 }
 
@@ -660,6 +662,8 @@ pub const DeliverAgentMessage = struct {
         target: []const u8,
         text: []const u8,
         captured: ?*const skills_domain.MessageCapture,
+        /// Held outside the transition value, which is at its size limit.
+        skills: *skills_domain.SavingBound,
     };
     pub const Result = AgentDelivery;
     pub const Ordinary = store_core.Ordinary.action_attempt;
@@ -677,7 +681,6 @@ pub const DeliverAgentMessage = struct {
     result: []const u8 = &.{},
     outcome: content_domain.Import = undefined,
     delivered: bool = false,
-    skills: skills_domain.SavingBound = .{},
 
     pub fn step(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage), ran: ?rounds.At) !transition.Next(DeliverAgentMessage) {
         const binding = t.input.binding;
@@ -702,11 +705,11 @@ pub const DeliverAgentMessage = struct {
                 const text_id = try content_parts.Saving.saveBytes(r, &t.message, t.input.text, r.faults());
                 const digest = sentDigest("rui/core/message_agent/v1", &content_string.digest(t.input.text));
                 const admission_id = try admitFromSession(r, &t.facts.?.session, &receiver.session, t.key, text_id, &digest, null, &.{ .accepted = true });
-                t.skills = .{ .admission_id = admission_id, .bound = boundOf(t.input.captured) };
+                t.input.skills.* = .of(admission_id, &receiver.session, boundOf(t.input.captured));
                 return t.saveSkills(r);
             },
             .skill => {
-                try t.skills.save(r, r.faults());
+                try t.input.skills.save(r, r.faults());
                 return t.saveSkills(r);
             },
         }
@@ -716,7 +719,7 @@ pub const DeliverAgentMessage = struct {
         if (t.facts.?.stopped) return .{ .done = .stopped };
         const target = t.input.target;
         const unreadable: ?skills_domain.MessageFailure = if (t.input.captured) |value| switch (value.*) {
-            .failed => |failure| failure,
+            .failed => |failed| failed.skill,
             .bound => null,
         } else null;
         t.delivered = t.receiver != null and t.receiver.?.archive_state != .archiving and t.saved == null and unreadable == null;
@@ -736,7 +739,7 @@ pub const DeliverAgentMessage = struct {
     }
 
     fn saveSkills(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage)) !transition.Next(DeliverAgentMessage) {
-        if (t.skills.lookupNext(r)) return .{ .round = .skill };
+        if (t.input.skills.lookupNext(r)) return .{ .round = .skill };
         return t.resolve(r);
     }
 
@@ -854,7 +857,7 @@ pub const DeliverChildEnding = struct {
                 };
                 const digest = sentDigest("rui/core/child_ending/v1", &content_digest);
                 const admission_id = try admitFromSession(r, &found.child, &parent.session, t.key, content_id, &digest, null, &.{ .accepted = true });
-                t.skills = .{ .admission_id = admission_id, .bound = boundOf(t.input.captured) };
+                t.skills = .of(admission_id, &parent.session, boundOf(t.input.captured));
             },
             .skill => try t.skills.save(r, r.faults()),
         }
@@ -980,7 +983,7 @@ pub const StartAgent = struct {
         if (t.later.taken != null) return t.fail(r, "Rui could not start the agent: its command key is already taken. Nothing was started.");
         if (try configuration_domain.inheritParent(configuration, creation)) |code| return t.fail(r, try t.refusalText(code));
         if (t.input.captured) |value| if (value.* == .failed)
-            return t.fail(r, std.fmt.bufPrint(buffer, "{s} Nothing was started.", .{@import("../../excerpt.zig").bytePrefix(value.failed.bytes, 150)}) catch unreachable);
+            return t.fail(r, std.fmt.bufPrint(buffer, "{s} Nothing was started.", .{@import("../../excerpt.zig").bytePrefix(value.failed.skill.bytes, 150)}) catch unreachable);
         t.later = .{ .saved = undefined };
         return t.validate(r, null);
     }
@@ -1061,7 +1064,7 @@ pub const StartAgent = struct {
         const digest = sentDigest("rui/core/start_agent/v1", &content_string.digest(task));
         t.answer = .{ .accepted = true, .revision = applied.revision, .created = true };
         t.admission_id = try admitFromSession(r, &t.facts.?.session, &applied.head, t.key, text_id, &digest, applied, &t.answer);
-        t.later = .{ .skills = .{ .admission_id = t.admission_id, .bound = boundOf(t.input.captured) } };
+        t.later = .{ .skills = .of(t.admission_id, &applied.head, boundOf(t.input.captured)) };
         return t.saveSkills(r);
     }
 

@@ -11,6 +11,7 @@ const rsql = @import("../rsql.zig");
 const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 const action_domain = @import("action.zig");
+const agents_md = @import("agents_md.zig");
 
 pub const Initial = union(enum) {
     ready: struct { encoded: []const u8, instruction: ?[]const u8 },
@@ -271,9 +272,23 @@ pub const Capture = union(enum) {
 
 pub const BoundSkill = struct { name: []const u8, bytes: []const u8 };
 
+/// What the Host read for one Message before its transaction: the skills the Message invokes, and the AGENTS.md files
+/// its Session had not captured when the Host looked.
+pub const Bound = struct {
+    skills: []const BoundSkill = &.{},
+    agents_md: []const agents_md.Candidate = &.{},
+};
+
 pub const MessageCapture = union(enum) {
-    bound: []const BoundSkill,
-    failed: MessageFailure,
+    bound: Bound,
+    failed: Failed,
+};
+
+/// A skill the Message invokes could not be read. A door that refuses the Message saves nothing; the child-ending door,
+/// which cannot refuse, still saves `bound`, the AGENTS.md files read beside the skills.
+pub const Failed = struct {
+    skill: MessageFailure,
+    bound: Bound = .{},
 };
 
 const insert_message_skill = rsql.Write(.{
@@ -282,29 +297,32 @@ const insert_message_skill = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
+/// Saves a Message's bound files beside its admission, one paged round each: skills first, then the AGENTS.md candidates
+/// `agents_md.Saving` decides.
 pub const SavingBound = struct {
     admission_id: u64 = 0,
-    bound: []const BoundSkill = &.{},
-    saved: usize = 0,
+    skills: []const BoundSkill = &.{},
+    saved: u32 = 0,
     body: content.Import = undefined,
+    agents_md: agents_md.Saving = .{},
+
+    pub fn of(admission_id: u64, session: *const rsql.SessionHead, bound: *const Bound) SavingBound {
+        return .{ .admission_id = admission_id, .skills = bound.skills, .agents_md = .of(session, bound.agents_md) };
+    }
 
     pub fn lookupNext(saving: *SavingBound, a: anytype) bool {
-        if (saving.saved == saving.bound.len) return false;
-        saving.body = .ofBytes(saving.bound[saving.saved].bytes, false);
+        if (saving.saved == saving.skills.len) return saving.agents_md.lookupNext(a);
+        saving.body = .ofBytes(saving.skills[saving.saved].bytes, false);
         content.lookup(a, &saving.body);
         return true;
     }
 
     pub fn save(saving: *SavingBound, a: anytype, faults: store_core.Faults) !void {
+        if (saving.saved == saving.skills.len) return saving.agents_md.save(a, faults);
         if (faults.content_import) return error.InjectedContentImportFailure;
-        const skill = saving.bound[saving.saved];
-        const body = &saving.body;
-        const content_id: u64 = if (body.found) |row| row.content_id.get() else a.insertedContent(&body.digest, body.length, false) orelse id: {
-            const id = try content.insertRow(a, body);
-            a.writeContent(id, skill.bytes);
-            break :id id;
-        };
+        const skill = saving.skills[saving.saved];
         saving.saved += 1;
+        const content_id = try content.importSequential(a, &saving.body, skill.bytes);
         a.write(insert_message_skill, .{ .admission_id = saving.admission_id, .position = saving.saved, .name = skill.name, .content_id = content_id });
     }
 };

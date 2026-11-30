@@ -41,6 +41,7 @@ const content_domain = @import("content.zig");
 const content_parts = @import("content_parts.zig");
 const content_value = @import("../../content_value.zig");
 const skills_domain = @import("skills.zig");
+const agents_md_domain = @import("agents_md.zig");
 const reads_domain = @import("reads.zig");
 const store_schema = @import("../schema.zig");
 const turn_domain = @import("turn.zig");
@@ -1869,7 +1870,7 @@ const full_conversation = rsql.Page(.{
         .alias = "e",
         .columns = "e.session_position,e.entry_kind,e.turn_id,coalesce(e.source_admission_id,e.source_skill_admission_id) AS source_admission_id,e.source_revision,e.source_catalog_position,e.source_skill_position,e.source_operation_id," ++
             "c.byte_length AS content_length,c.digest AS content_digest,c.form AS content_form," ++ reads_domain.publicEntryColumns("(e.entry_kind=2 AND (e.source_catalog_position IS NULL OR " ++ skills_domain.instructionConsistentSql("e") ++ ")) OR " ++
-            reads_domain.skill_entry_consistent),
+            reads_domain.skill_entry_consistent ++ agents_md_domain.entry_consistent_sql),
         .joins = reads_domain.public_entry_joins,
     }},
     .Row = struct {
@@ -1915,7 +1916,7 @@ pub const Conversation = struct {
     }
 
     pub fn values(_: *ReadAccess, row: *const S.Row, _: *ListState(@This())) error{CorruptStore}!session_report.FullRow {
-        if (row.entry_kind < 1 or row.entry_kind > 4 or !row.consistent) return error.CorruptStore;
+        if (row.entry_kind < 1 or row.entry_kind > 5 or !row.consistent) return error.CorruptStore;
         return .{
             .conversation = .{
                 .ordinal = row.entry_ordinal.get(),

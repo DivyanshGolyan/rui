@@ -27,6 +27,7 @@ const operation_effort = @import("operation_effort.zig");
 const historical_domain = @import("historical.zig");
 const content_parts = @import("content_parts.zig");
 const content_domain = @import("content.zig");
+const agents_md_domain = @import("agents_md.zig");
 const history_floor_domain = @import("history_floor.zig");
 const model_settlement_domain = @import("model_settlement.zig");
 const model_facts_domain = @import("model_facts.zig");
@@ -340,7 +341,7 @@ fn uncoveredBytesThroughSql(comptime session: []const u8, comptime usage_positio
 
 fn historyBytesSql(comptime session: []const u8, comptime usage_position: []const u8, comptime aggregate: []const u8) []const u8 {
     return "(SELECT " ++ aggregate ++ " FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
-        "WHERE e.session_ref=" ++ session ++ " AND e.entry_kind IN (1,2,4) AND e.session_position>" ++ usage_position ++ ")";
+        "WHERE e.session_ref=" ++ session ++ " AND e.entry_kind IN (1,2,4,5) AND e.session_position>" ++ usage_position ++ ")";
 }
 
 fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position: []const u8, comptime frontier: []const u8, comptime result_admission: []const u8, comptime cutoff: ?[]const u8, comptime entries: ?[]const u8, comptime pending: ?[]const u8, comptime require_parts: ?[]const u8) []const u8 {
@@ -364,7 +365,8 @@ fn uncoveredBytesUsingSql(comptime session: []const u8, comptime usage_position:
         pending orelse "(SELECT " ++ aggregate ++ " FROM message_admission m JOIN content c ON c.content_id=m.content_id " ++
             "WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ")",
         "(SELECT coalesce(sum(c.byte_length),0) FROM message_admission m JOIN message_skill k ON k.admission_id=m.admission_id " ++
-            "JOIN content c ON c.content_id=k.content_id WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ")",
+            "JOIN content c ON c.content_id=k.content_id WHERE m.session_ref=" ++ session ++ pending_prefix ++ " AND " ++ runnable_eligibility_sql ++ ") + " ++
+            agents_md_domain.pendingBytesSql(session),
         "(SELECT coalesce(sum(c.byte_length),0) FROM session_revision r JOIN content c ON c.content_id=r.instructions_content_id " ++
             "WHERE r.session_ref=" ++ session ++ " AND r.revision>coalesce((SELECT max(e.source_revision) FROM conversation_entry e WHERE e.session_ref=" ++ session ++ "),1) " ++
             "AND r.instructions_updated=1)",
@@ -382,7 +384,7 @@ fn baseCteSql(comptime session: []const u8, comptime boundary: []const u8) []con
 fn changedSinceBaseSql(comptime session: []const u8, comptime boundary: []const u8) []const u8 {
     return "NOT EXISTS(SELECT 1 FROM base " ++
         "WHERE NOT EXISTS(SELECT 1 FROM conversation_entry e WHERE e.session_ref=" ++ session ++ " " ++
-        "AND e.entry_kind IN (1,2,4) AND e.session_position>base.admission_position AND e.session_position<" ++ boundary ++ ") " ++
+        "AND e.entry_kind IN (1,2,4,5) AND e.session_position>base.admission_position AND e.session_position<" ++ boundary ++ ") " ++
         "AND NOT EXISTS(SELECT 1 FROM model_output_item item @index(model_output_history) " ++
         "CROSS JOIN model_operation suffix ON suffix.operation_id=item.operation_id " ++
         "WHERE item.session_ref=" ++ session ++ " AND suffix.session_ref=" ++ session ++ " AND suffix.purpose=0 " ++
@@ -445,7 +447,8 @@ fn factsColumnsSql(comptime session: []const u8) []const u8 {
         "s.tool_set_id,s.loaded_tool_set_id," ++ tool_offer.laneAppSetSql("s") ++ " AS app_tool_set_id," ++ tool_offer.stale_sql ++ " AS offer_stale," ++
         "latest.turn_id AS latest_turn,latest.outcome_code IS NULL AS latest_active,latest.first_admission_id AS latest_first," ++
         "current.operation_id AS latest_operation,current.purpose AS latest_compaction,current.resolution_code AS latest_resolution," ++ replay_wire.operationBindingAsSql("latest_revision", "latest") ++ "," ++
-        "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql(session, "s.revision") ++ ") AS instructions";
+        "(SELECT count(*) FROM session_revision r WHERE " ++ pendingInstructionsSql(session, "s.revision") ++ ") AS instructions," ++
+        agents_md_domain.pendingCountSql(session) ++ " AS agents_md";
 }
 
 fn factsJoinsSql(comptime session: []const u8) []const u8 {
@@ -526,6 +529,7 @@ const SelectedRow = struct {
     latest_codec: ?provider_name.Codec,
     latest_model: ?Bounded(model_capability.max_model_bytes),
     instructions: u64,
+    agents_md: u64,
     changed: bool,
     base_position: ?rsql.Positive,
     base_floor: ?rsql.Positive,
@@ -902,6 +906,9 @@ const project_skills = rsql.Write(.{
     .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
 });
 
+/// The Session's pending AGENTS.md captures, ahead of the admission's Messages so the model reads them first.
+const project_agents_md = agents_md_domain.project(lastOrdinalSql("@session(?1)"));
+
 const project_instructions = rsql.Write(.{
     .sql = entry_columns ++ "SELECT r.session_ref," ++ lastOrdinalSql("@session(?1)") ++ "+row_number() OVER (ORDER BY r.revision)," ++
         "?3+row_number() OVER (ORDER BY r.revision)-1,2,?2,NULL,NULL,r.revision,NULL,r.instructions_content_id,@now " ++
@@ -1073,6 +1080,7 @@ pub const AdmitModel = struct {
         shipped_context_window: u64,
         shipped_output_limit: u32,
         instructions: u64,
+        agents_md: u64,
         tool_set_id: u64,
         loaded_tool_set_id: ?u64,
         app_tool_set_id: ?u64,
@@ -1202,6 +1210,7 @@ pub const AdmitModel = struct {
             .shipped_context_window = model_capability.contextWindow(model_catalog.shipped, facts.model.slice()),
             .shipped_output_limit = model_capability.outputLimit(model_catalog.shipped, facts.model.slice()),
             .instructions = if (purpose == .compaction) 0 else facts.instructions,
+            .agents_md = if (purpose == .compaction) 0 else facts.agents_md,
             .tool_set_id = facts.tool_set_id.get(),
             .loaded_tool_set_id = if (facts.loaded_tool_set_id) |id| id.get() else null,
             .app_tool_set_id = if (facts.app_tool_set_id) |id| id.get() else null,
@@ -1253,6 +1262,11 @@ pub const AdmitModel = struct {
             r.write(continue_turn, .{ .turn_id = turn_id, .cutoff = cutoff, .operation_id = operation_id, .session = admitting.session });
         }
         const positions = try r.positions(admitting.session);
+        if (admitting.agents_md != 0) r.writeCount(project_agents_md, .{
+            .session = admitting.session,
+            .turn_id = turn_id,
+            .position_base = try positions.take(admitting.agents_md),
+        }, admitting.agents_md);
         if (selected != 0) {
             const inputs = selected + selection.skills;
             r.writeCount(bind_messages, .{ .turn_id = turn_id, .session = admitting.session, .cutoff = cutoff }, selected);

@@ -524,7 +524,7 @@ def prove_reused_session(state):
         assert fixture.read_result(store, "reuse-second") == b"second-turn-answer"
         assert len(endpoint.requests) == 4, endpoint.requests
         initial_request = json.loads(endpoint.requests[0])
-        prompt = fixture.model_instructions(fixture.ROOT, store=store, session=session, model="gpt-6-sol")
+        prompt = fixture.model_instructions(fixture.fixture_workspace(), store=store, session=session, model="gpt-6-sol")
         assert fixture.request_system_prompt(initial_request) == prompt, initial_request
         assert [item for item in initial_request["input"] if item.get("type") != "additional_tools"] == [
             {"role": "developer", "content": [{"type": "input_text", "text": prompt}]},

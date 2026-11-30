@@ -1549,12 +1549,15 @@ while True:
         for name in ("tool-open", "tool-open-two", "tool-open-long", "tool-open-nocolor"):
             self.assertEqual(states[name]["sizes"], [(46, 30), (140, 40)])
         keys = [key for step in states["tool-open-two"]["steps"] for key in step.get("keys", [])]
-        self.assertEqual(keys.count("C-o"), 2)
+        self.assertEqual(keys.count("C-o"), 1)
+        self.assertIn({"mouse": {"at": "List project files", "do": "click"}}, states["tool-open-two"]["steps"])
         self.assertIn("    output line 18", states["tool-open-long"]["expect"])
         self.assertIn("    … 14 more lines", states["tool-open-long"]["expect"])
         self.assertIn({"gone": "/details"}, states["slash"]["steps"])
         self.assertNotIn("help", states)
-        self.assertIn("× Fail with exit 127", states["chat"]["expect"])
+        self.assertIn("✓ 3 steps", states["chat"]["expect"])
+        self.assertIn("2 failed", states["chat"]["expect"])
+        self.assertIn("× Fail with exit 127", states["chat"]["absent"])
 
     def test_tool_frames_require_adjacent_rows_without_exit_fields(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -1564,8 +1567,9 @@ while True:
                 self.assertNotIn("exit 127", states[name]["expect"])
                 self.assertNotIn("exit 1", states[name]["expect"])
                 self.assertIn(r"× Fail with an excerpt[ \t]+exit 1[ \t]*$", states[name]["absent_regex"])
-                self.assertEqual(states[name]["expect_next"]["× Fail with exit 127"], "× Fail with an excerpt")
                 self.assertIn("Fail with exit 127 · 127", states[name]["absent"])
+                if name != "chat":
+                    self.assertEqual(states[name]["expect_next"]["× Fail with exit 127"], "× Fail with an excerpt")
 
     def test_slashlist_frames_cover_both_themes_sizes_and_matched_spans(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -1608,17 +1612,18 @@ while True:
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         state = next(state for state in scenario["states"] if state["name"] == "tool-open-two")
         self.assertEqual(state["sizes"], [(46, 30), (140, 40)])
-        self.assertEqual(state["steps"][:13], [
+        self.assertEqual(state["steps"][:14], [
             {"wait": "The project has a README"},
+            {"mouse": {"at": "3 steps", "do": "click"}},
+            {"wait": "✓ List project files"},
             {"keys": ["C-o"]},
             {"wait": "    stderr:"},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"]},
             {"wait": "    unknown option --help"},
-            {"keys": ["Up"] * 12},
+            {"keys": ["Up"] * 9},
             {"wait": "✓ List project files"},
-            {"gone": "× Fail with exit 127"},
-            {"keys": ["C-o"]},
+            {"mouse": {"at": "List project files", "do": "click"}},
             {"wait": "    Bash succeeded. Exit code: 0."},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"] * 3},

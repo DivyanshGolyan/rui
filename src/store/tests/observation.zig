@@ -347,6 +347,36 @@ test "activity since sibling commit preserves end and own commit returns new ite
     }.run);
 }
 
+test "activity page is not_modified exactly while its since token still matches the Session" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var create = try completeConfiguration("activity-flag-parent", "", workspace, "model-a");
+            const parent = (try storage.configure(&create, .{})).accepted.session;
+            var request: protocol.ActivityPage = .{};
+            try request.session.set(parent.slice());
+            var page: protocol.ActivityFacts = undefined;
+            try storage.activityPage(&request, &page);
+            try std.testing.expect(!page.not_modified);
+            const token = page.token.?;
+            request.position = page.end;
+            request.since = token;
+            try storage.activityPage(&request, &page);
+            try std.testing.expect(page.not_modified);
+            try std.testing.expectEqualDeep(token, page.token.?);
+            request.since = null;
+            try storage.activityPage(&request, &page);
+            try std.testing.expect(!page.not_modified);
+        }
+    }.run);
+}
+
 test "Current remains full when execution changes without a Session commit" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

@@ -848,6 +848,16 @@ export interface components {
                     content: components["schemas"]["ContentValue"];
                 };
             };
+        } | {
+            position: components["schemas"]["Decimal"];
+            ordinal: components["schemas"]["Decimal"];
+            at: components["schemas"]["Decimal"];
+            value: {
+                agents_md: {
+                    turn: components["schemas"]["Decimal"];
+                    content: components["schemas"]["ContentValue"];
+                };
+            };
         };
         ActivityPageReply: {
             /** @constant */
@@ -886,7 +896,7 @@ export interface components {
             /** @enum {string} */
             direction: "forward" | "backward";
             /** @description Each at most once, in the order the enum lists them. */
-            kinds: ("admission" | "user" | "assistant" | "call" | "tool_result" | "hosted_call" | "turn_ended" | "stop" | "received" | "approval_requested" | "session_changed" | "compacted" | "model_call" | "instruction" | "skill")[];
+            kinds: ("admission" | "user" | "assistant" | "call" | "tool_result" | "hosted_call" | "turn_ended" | "stop" | "received" | "approval_requested" | "session_changed" | "compacted" | "model_call" | "instruction" | "skill" | "agents_md")[];
             limit: components["schemas"]["Decimal"];
             since?: string | null;
         };
@@ -904,7 +914,7 @@ export interface components {
             position: components["schemas"]["Decimal"];
             ordinal: components["schemas"]["Decimal"];
             /** @enum {string} */
-            kind: "admission" | "user" | "assistant" | "call" | "tool_result" | "hosted_call" | "turn_ended" | "stop" | "received" | "approval_requested" | "session_changed" | "compacted" | "model_call" | "instruction" | "skill";
+            kind: "admission" | "user" | "assistant" | "call" | "tool_result" | "hosted_call" | "turn_ended" | "stop" | "received" | "approval_requested" | "session_changed" | "compacted" | "model_call" | "instruction" | "skill" | "agents_md";
             hits: components["schemas"]["ActivitySearchFactsHit"][];
         };
         ActivitySearchReply: {
@@ -924,7 +934,7 @@ export interface components {
             session: string;
             query: string;
             /** @description Each at most once, in the order the enum lists them. */
-            kinds?: ("admission" | "user" | "assistant" | "call" | "tool_result" | "hosted_call" | "turn_ended" | "stop" | "received" | "approval_requested" | "session_changed" | "compacted" | "model_call" | "instruction" | "skill")[];
+            kinds?: ("admission" | "user" | "assistant" | "call" | "tool_result" | "hosted_call" | "turn_ended" | "stop" | "received" | "approval_requested" | "session_changed" | "compacted" | "model_call" | "instruction" | "skill" | "agents_md")[];
             before_position?: components["schemas"]["Decimal"] | null;
             before_ordinal?: components["schemas"]["Decimal"] | null;
             limit?: components["schemas"]["Decimal"];
@@ -3604,7 +3614,7 @@ export interface components {
             ordinal: components["schemas"]["Decimal"];
             position: components["schemas"]["Decimal"];
             /** @enum {string} */
-            kind: "message" | "settings" | "assistant" | "skill";
+            kind: "message" | "settings" | "assistant" | "skill" | "agents_md";
             turn: components["schemas"]["Decimal"] | null;
             source_admission: components["schemas"]["Decimal"] | null;
             source_revision: components["schemas"]["Decimal"] | null;

@@ -171,9 +171,9 @@ test "a compaction's floor weighs compound Message parts and skills as one whole
         const png = @embedFile("../../codecs/fixtures/image-input/pixel.png");
         const first_body = "protected first Message skill";
         const newest_body = "protected newest Message skill";
-        const first_skills: skills.MessageCapture = .{ .bound = &.{.{ .name = "first", .bytes = first_body }} };
-        const middle_skills: skills.MessageCapture = .{ .bound = &.{.{ .name = "middle", .bytes = if (skill_heavy) large else "middle skill" }} };
-        const newest_skills: skills.MessageCapture = .{ .bound = &.{.{ .name = "newest", .bytes = newest_body }} };
+        const first_skills: skills.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "first", .bytes = first_body }} } };
+        const middle_skills: skills.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "middle", .bytes = if (skill_heavy) large else "middle skill" }} } };
+        const newest_skills: skills.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "newest", .bytes = newest_body }} } };
         try store_testing.submitTestMessagePartsWithSkills(&storage, &tmp, "compound-floor-first", session.slice(), &.{
             .{ .bytes = "first" },
             .{ .bytes = png, .kind = .{ .image = .{} } },
@@ -439,7 +439,7 @@ test "a compaction's floor weighs compound Action Resolutions as a whole Tool Re
                 .user => messages += 1,
                 .provider_output => outputs += 1,
                 .instruction, .operation => {},
-                .tool_results, .skill => return error.TestUnexpectedResult,
+                .tool_results, .skill, .agents_md => return error.TestUnexpectedResult,
             }
         }
         try std.testing.expectEqual(@as(usize, 2), messages);

@@ -170,6 +170,7 @@ A Message M admitted while C runs stays pending; accepting C's result makes its 
 
 Preparation lowers Message and Action Resolution parts in recorded order: Text becomes input text and PNG/JPEG bytes stream unchanged through the encoder, after any recorded peer sender facts.
 The frozen cutoff and history floor select whole Messages and their skills, and floors weigh a compound value by its parts.
+An `agents_md` entry renders as user input text, like a skill, and floors keep it like a System Instruction ([AGENTS.md](conversation.md#agentsmd)).
 Pressure counts uncovered Text bytes and, where sourced, exact-model image estimates separately; usage already covering an image is not counted again.
 Only OpenAI `gpt-6-astra` and `gpt-4.1` have sourced auto-detail estimates; other routes and ambiguous sizing stay unknown, and unknown images alone never trigger compaction.
 

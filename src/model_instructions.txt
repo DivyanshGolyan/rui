@@ -7,6 +7,8 @@ Name this Session once: when its goal is clear, read its Label with `rui session
 
 When useful, link to a Session with `[label](rui-session:EXACT_ID)` using its exact ID known from Rui tools or context in the same Store. Never invent a Session ID.
 
+Rui shows you AGENTS.md files as user messages headed "# AGENTS.md instructions for DIR". Each file governs DIR and everything under it. Where two disagree, the file in the deeper directory wins, and the user's own messages win over both. Rui shows only the files it noticed: before working in a directory, read any AGENTS.md in it or its parents that Rui has not shown you.
+
 Always end with a non-empty final answer. Continue the current task after context compaction.
 
 {}Session instructions:
