@@ -1430,40 +1430,42 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, action_domain.messageAfterLaunch(&access, binding, cutoff));
     }
 
-    pub fn settleActionAttempt(
-        self: *Store,
-        binding: ActionAttemptBinding,
-        code: ActionResolutionCode,
-        result: []const u8,
-        faults: Faults,
-    ) !ActionSettlement {
-        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, result, null, faults });
+    /// An Action's result: text, or parts captured on the Host.
+    pub const ActionValue = union(enum) { text: []const u8, parts: @import("../InputCapture.zig").Loan };
+
+    /// What an Action Attempt settles with: its result, and the AGENTS.md files the call reached, which commit with it.
+    pub const AttemptResult = struct {
+        value: ActionValue,
+        agents_md: []const agents_md_domain.Candidate = &.{},
+    };
+
+    pub fn settleActionAttempt(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, faults: Faults) !ActionSettlement {
+        return self.settleActionAttemptResult(binding, code, .{ .value = .{ .text = result } }, faults);
     }
 
-    fn settleActionAttemptHeld(
-        self: *Store,
-        binding: ActionAttemptBinding,
-        code: ActionResolutionCode,
-        result: []const u8,
-        parts: ?@import("../InputCapture.zig").Loan,
-        faults: Faults,
-    ) !ActionSettlement {
+    pub fn settleActionAttemptParts(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: @import("../InputCapture.zig").Loan, faults: Faults) !ActionSettlement {
+        return self.settleActionAttemptResult(binding, code, .{ .value = .{ .parts = result } }, faults);
+    }
+
+    pub fn settleActionAttemptResult(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
+        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, result, faults });
+    }
+
+    fn settleActionAttemptHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
         defer self.scratch_use = .none;
-        saving.* = try .init(if (parts) |captured| .{ .captured = captured } else .{ .text = .{ .slice = result } });
+        saving.* = try .init(switch (result.value) {
+            .text => |text| .{ .text = .{ .slice = text } },
+            .parts => |captured| .{ .captured = captured },
+        });
         if (saving.reference == .bytes and saving.reference.bytes.length == 0) return error.InvalidActionResult;
-        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = result, .saving = saving, .io = self.io }, faults);
-    }
-
-    pub fn settleActionAttemptParts(
-        self: *Store,
-        binding: ActionAttemptBinding,
-        code: ActionResolutionCode,
-        result: @import("../InputCapture.zig").Loan,
-        faults: Faults,
-    ) !ActionSettlement {
-        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, &.{}, result, faults });
+        const text = switch (result.value) {
+            .text => |text| text,
+            .parts => &.{},
+        };
+        var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
+        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io }, faults);
     }
 
     pub fn deliverChildEnding(self: *Store, turn_id: u64, faults: Faults) !bool {
@@ -1527,7 +1529,8 @@ pub const Store = struct {
     }
 
     fn deliverAgentMessageHeld(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !AgentDelivery {
-        return transition.apply(self, command_domain.DeliverAgentMessage, .{ .binding = binding, .target = target, .text = text, .captured = captured }, faults);
+        var skills: skills_domain.SavingBound = .{};
+        return transition.apply(self, command_domain.DeliverAgentMessage, .{ .binding = binding, .target = target, .text = text, .captured = captured, .skills = &skills }, faults);
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {

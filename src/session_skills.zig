@@ -120,19 +120,13 @@ pub fn prepareCreation(allocator: std.mem.Allocator, scratch_allocator: std.mem.
     const initial_value = try allocator.create(storage.InitialSkills);
     initial_value.* = try prepareInitial(allocator, scratch_allocator, io, workspace, home, &found);
     if (initial_value.* == .unavailable) return .{ .initial = initial_value };
-    return .{ .initial = initial_value, .captured = with(try bind(allocator, io, text, found), try agentsMdCandidates(allocator, io, workspace, null)) };
+    return .{ .initial = initial_value, .captured = with(try bind(allocator, io, text, found), try agents_md_chain.candidates(allocator, io, &.{workspace}, null, .{})) };
 }
 
 /// What a Message to an existing Session brings with it: the skills it invokes, and the AGENTS.md files of its
 /// Workspace chain that the Session has not captured.
 pub fn bindTo(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, text: Text) !?storage.MessageCapture {
-    const state = try allocator.create(storage.Store.AgentsMdState);
-    state.* = .{};
-    store.readAgentsMd(session, state) catch |err| switch (err) {
-        error.SessionNotFound => return null,
-        else => return err,
-    };
-    const agents_md = try agentsMdCandidates(allocator, io, state.workspace.slice(), &state.shown);
+    const agents_md = try agents_md_chain.unshown(allocator, io, store, session, null, .{}) orelse return null;
     var any: AnyReference = .{};
     try eachReference(allocator, io, text, &any);
     if (!any.found) return with(null, agents_md);
@@ -149,21 +143,6 @@ fn with(skills: ?storage.MessageCapture, agents_md: []const storage.AgentsMdCand
         .failed => |failed| .{ .failed = .{ .skill = failed.skill, .bound = .{ .agents_md = agents_md } } },
         .bound => |bound| .{ .bound = .{ .skills = bound.skills, .agents_md = agents_md } },
     };
-}
-
-/// The Workspace chain's AGENTS.md files as the model reads them, less the directories `shown` says the Session captured.
-/// A Workspace Rui cannot resolve has none. The Store decides again inside its writer; this only spares rereads.
-fn agentsMdCandidates(allocator: std.mem.Allocator, io: std.Io, workspace: []const u8, shown: ?*const storage.AgentsMdShown) ![]const storage.AgentsMdCandidate {
-    const files = agents_md_chain.chain(allocator, io, workspace) catch |err| switch (err) {
-        error.OutOfMemory => return err,
-        else => return &.{},
-    };
-    var candidates: std.ArrayList(storage.AgentsMdCandidate) = .empty;
-    for (files) |file| {
-        if (shown) |captured| if (captured.has(file.directory)) continue;
-        try candidates.append(allocator, .{ .directory = file.directory, .text = try agents_md_chain.render(allocator, file) });
-    }
-    return candidates.items;
 }
 
 pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog.Catalog) !?storage.MessageCapture {
@@ -765,27 +744,4 @@ test "CM-42 skill references are read from ordered text parts only" {
     var visitor: Visitor = .{ .output = .fixed(&bytes) };
     try eachReference(std.testing.allocator, std.testing.io, .{ .parts = loan }, &visitor);
     try std.testing.expectEqualStrings("alpha beta alpha ", visitor.output.buffered());
-}
-
-test "a Message door's AGENTS.md candidates skip directories the Session captured" {
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = std.testing.io;
-    try tmp.dir.createDirPath(io, ".git");
-    try tmp.dir.createDirPath(io, "sub");
-    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "root rules" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "sub/AGENTS.md", .data = "sub rules" });
-    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer memory.deinit();
-    const root = try catalog.fixturePath(memory.allocator(), tmp.dir);
-    const workspace = try std.fs.path.join(memory.allocator(), &.{ root, "sub" });
-    const all = try agentsMdCandidates(memory.allocator(), io, workspace, null);
-    try std.testing.expectEqual(@as(usize, 2), all.len);
-    try std.testing.expectEqualStrings(root, all[0].directory);
-    try std.testing.expectEqualStrings(workspace, all[1].directory);
-    var shown: storage.AgentsMdShown = .{};
-    try std.testing.expect(shown.visit(&.{ .directory_digest = all[0].digest() }));
-    const unseen = try agentsMdCandidates(memory.allocator(), io, workspace, &shown);
-    try std.testing.expectEqual(@as(usize, 1), unseen.len);
-    try std.testing.expectEqualStrings(all[1].text, unseen[0].text);
 }

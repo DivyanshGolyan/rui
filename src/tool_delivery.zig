@@ -1,11 +1,11 @@
 const std = @import("std");
 const store = @import("store.zig");
-const InputCapture = @import("InputCapture.zig");
 
-pub const Value = union(enum) { text: []const u8, parts: InputCapture.Loan };
+pub const Value = store.Store.ActionValue;
 
 pub const Delivery = union(enum) {
-    attempt: store.ActionAttemptBinding,
+    /// `agents_md` are the AGENTS.md files the call reached; they commit with its result.
+    attempt: struct { binding: store.ActionAttemptBinding, agents_md: []const store.AgentsMdCandidate = &.{} },
     core: store.ActionAttemptBinding,
 };
 
@@ -24,10 +24,10 @@ pub fn deliver(database: *store.Store, delivery: Delivery, code: store.ActionRes
             },
             .parts => unreachable,
         } },
-        .attempt => |binding| .{ .attempt = switch (value) {
-            .text => |text| try database.settleActionAttempt(binding, code, text, faults),
-            .parts => |loan| try database.settleActionAttemptParts(binding, code, loan, faults),
-        } },
+        .attempt => |attempt| .{ .attempt = try database.settleActionAttemptResult(attempt.binding, code, .{
+            .value = value,
+            .agents_md = attempt.agents_md,
+        }, faults) },
     };
 }
 

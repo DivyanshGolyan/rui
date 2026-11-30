@@ -662,6 +662,8 @@ pub const DeliverAgentMessage = struct {
         target: []const u8,
         text: []const u8,
         captured: ?*const skills_domain.MessageCapture,
+        /// Held outside the transition value, which is at its size limit.
+        skills: *skills_domain.SavingBound,
     };
     pub const Result = AgentDelivery;
     pub const Ordinary = store_core.Ordinary.action_attempt;
@@ -679,7 +681,6 @@ pub const DeliverAgentMessage = struct {
     result: []const u8 = &.{},
     outcome: content_domain.Import = undefined,
     delivered: bool = false,
-    skills: skills_domain.SavingBound = .{},
 
     pub fn step(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage), ran: ?rounds.At) !transition.Next(DeliverAgentMessage) {
         const binding = t.input.binding;
@@ -704,11 +705,11 @@ pub const DeliverAgentMessage = struct {
                 const text_id = try content_parts.Saving.saveBytes(r, &t.message, t.input.text, r.faults());
                 const digest = sentDigest("rui/core/message_agent/v1", &content_string.digest(t.input.text));
                 const admission_id = try admitFromSession(r, &t.facts.?.session, &receiver.session, t.key, text_id, &digest, null, &.{ .accepted = true });
-                t.skills = .of(admission_id, &receiver.session, boundOf(t.input.captured));
+                t.input.skills.* = .of(admission_id, &receiver.session, boundOf(t.input.captured));
                 return t.saveSkills(r);
             },
             .skill => {
-                try t.skills.save(r, r.faults());
+                try t.input.skills.save(r, r.faults());
                 return t.saveSkills(r);
             },
         }
@@ -738,7 +739,7 @@ pub const DeliverAgentMessage = struct {
     }
 
     fn saveSkills(t: *DeliverAgentMessage, r: *transition.Round(DeliverAgentMessage)) !transition.Next(DeliverAgentMessage) {
-        if (t.skills.lookupNext(r)) return .{ .round = .skill };
+        if (t.input.skills.lookupNext(r)) return .{ .round = .skill };
         return t.resolve(r);
     }
 

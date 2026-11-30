@@ -6,6 +6,7 @@ const platform = @import("platform.zig");
 const pages = @import("os/pages.zig");
 const system_path = @import("os/system_path.zig");
 const environment = @import("environment.zig");
+const bash_paths = @import("bash_paths.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
 const protocol = @import("protocol.zig");
 const BashLifecycle = @import("BashLifecycle.zig");
@@ -337,6 +338,7 @@ pub const Prepared = struct {
             input.readonly.?.close(self.scratch.io);
             input.readonly = null;
         }
+        const named = bash_paths.scan(arena, self.command.?, self.workspace.slice(), environment.childHome(self.base, facts)) catch &.{};
         self.releaseLaunchInputs();
         const stdout_capture = self.stdout_capture.?;
         const stderr_capture = self.stderr_capture.?;
@@ -358,6 +360,8 @@ pub const Prepared = struct {
             .timeout_ms = self.timeout_ms,
             .faults = self.faults,
             .stdin_capture = stdin_capture,
+            .session = self.session,
+            .places = .of(named),
         };
     }
 };
@@ -418,6 +422,9 @@ pub const Execution = struct {
     read_fault_used: bool = false,
     service_fault_used: bool = false,
     stdin_capture: ?OwnedFile = null,
+    /// The Session the command runs for, and the places its text names, for the AGENTS.md files it reaches.
+    session: protocol.Bounded(protocol.max_session_bytes) = .{},
+    places: bash_paths.Places = .{},
 
     pub const TerminationAttempt = struct {
         attempted: bool,

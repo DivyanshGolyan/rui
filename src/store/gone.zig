@@ -92,7 +92,6 @@ const expected = [_]struct { []const u8, Outcome }{
     .{ "model_operation(session_ref,settings_revision)->session_revision", .undecided },
     .{ "message_skill(admission_id)->message_admission", .undecided },
     .{ "message_skill(content_id)->content", .content_unavailable },
-    .{ "agents_md_capture(source_admission_id)->message_admission", .undecided },
     .{ "agents_md_capture(session_ref)->session", .session_not_found },
     .{ "agents_md_capture(content_id)->content", .content_unavailable },
     .{ "session_skill_catalog(session_ref)->session", .session_not_found },

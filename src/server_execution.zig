@@ -54,6 +54,8 @@ const find_tools = @import("find_tools.zig");
 const h2 = @import("h2");
 const read_transcript = @import("read_transcript.zig");
 const session_skills = @import("session_skills.zig");
+const agents_md = @import("agents_md.zig");
+const bash_paths = @import("bash_paths.zig");
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
 const AuthWorker = struct {
     io: std.Io,
@@ -2153,14 +2155,27 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const materialized = materializeBashResult(run, slot, result) orelse return;
     const code = materialized.code;
     const value = materialized.value;
+    var reached_memory: std.heap.ArenaAllocator = .init(run.shared.allocator);
+    defer reached_memory.deinit();
+    const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution);
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
-    const delivered = active.attempt.settle(.{ .result = .{ .code = code, .value = value, .retained = result } });
+    const delivered = active.attempt.settle(.{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached } });
     switch (delivered) {
         .delivered, .session_stop => if (comptime test_pause.enabled) reachAction(run, .action_result_committed, binding),
         .lost, .fenced => {},
     }
     closeBashDelivery(run, slot);
+}
+
+/// The AGENTS.md files the places a finished command names reach, read after it exits so a place it made counts. Best
+/// effort: a draining Host or any failure reads none, and the call's result settles either way.
+fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, finished: *const bash.Execution) []const store_module.AgentsMdCandidate {
+    var named: [bash_paths.max_paths][]const u8 = undefined;
+    const places = finished.places.list(&named);
+    if (places.len == 0 or !run.shared.lifecycle.launchAllowed()) return &.{};
+    const io = run.shared.io;
+    return (agents_md.unshown(arena, io, run.shared.store, finished.session.slice(), places, agents_md.bashLimits(io)) catch null) orelse &.{};
 }
 
 const MaterializedBashResult = struct {

@@ -269,6 +269,15 @@ pub fn importBytes(a: anytype, value: *Import, bytes: []const u8) !u64 {
     return @intCast(slot.id);
 }
 
+/// Imports `bytes` without recording them among the Access's inserted rows, which hold a fixed number: for doors that save
+/// a count of files the Store does not bound.
+pub fn importSequential(a: anytype, value: *Import, bytes: []const u8) !u64 {
+    std.debug.assert(bytes.len == value.length);
+    const slot = try acquireSlot(a, value, .sequential);
+    if (!slot.existing) a.writeContent(@intCast(slot.id), bytes);
+    return @intCast(slot.id);
+}
+
 pub fn openContentIdentity(self: *Store, reference: ContentReference, private: bool) !ContentLocation {
     return self.queue().run(openContentIdentityHeld, .{ self, reference, private });
 }

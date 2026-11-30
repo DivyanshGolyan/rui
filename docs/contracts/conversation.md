@@ -121,9 +121,12 @@ Each nonzero catalog snapshot must have its exact same-position System Instructi
 #### AGENTS.md
 
 Rui shows the model the AGENTS.md files that govern where it works, best effort, never by rewriting earlier history ([#2668](https://github.com/DivyanshGolyan/rui/issues/2668)).
-The Workspace chain is every `AGENTS.md` from the repository root (the nearest ancestor holding a `.git` directory or file) down to the Workspace, root first; with no repository it is the Workspace's own file (`agents_md.chain`).
-A capture belongs to the Session: every Message door reads the recipient's chain in the same Host step that binds skills (`session_skills`), skipping directories the Session already captured, and the Message's transaction appends each new file to the Session's captures (`agents_md_capture`, keyed by Session and sequence and found by the governed directory).
-The Store alone decides whether a file is new (`agents_md.admits`), inside the writer, so Messages racing outside it capture a directory once.
+A directory's chain is every `AGENTS.md` from the repository root (the nearest ancestor holding a `.git` directory or file) down to that directory, root first; with no repository it is the directory's own file (`agents_md.candidates`, which never opens a file the Session already captured).
+A capture belongs to the Session, and two doors bring files.
+Every Message door reads the recipient's Workspace chain in the same Host step that binds skills (`session_skills`), and the Message's transaction appends each new file to the Session's captures (`agents_md_capture`, keyed by Session and sequence and found by the governed directory).
+A Bash call reads the chains of the places its command names (`bash_paths.scan`: words containing `/` or starting with `~` or `.`, the text after a word's last `=`, less variables, globs and URLs, at most 32), a file counting as its directory.
+It scans at launch, reads after the command exits so places it made count, at most 256 KiB within 100 ms, and its settlement commits the new files with its unchanged result or not at all; files past the limits, or lost with a rolled-back settlement, wait for the next touch.
+The Store alone decides whether a file is new (`agents_md.admits`), inside the writer, so doors racing outside it capture a directory once.
 The next assistant-response request of any kind, compaction aside, projects every pending capture as its own Conversation entry (kind `agents_md`, naming its capture), ahead of the request's Messages, in Codex's wording: `# AGENTS.md instructions for <dir>` and the file's text inside `<INSTRUCTIONS>` tags. Pending is derived from the highest projected sequence, as pending System Instructions are.
 A file over 64 KiB or not UTF-8 is captured as a notice naming its size and asking the model to read it with Bash; an unreadable file is skipped.
 History floors never drop an `agents_md` entry, so a captured file stays shown for the Session's life; Activity has an `agents_md` row for each; the frame paragraph in `model_instructions.txt` gives the files' scope and precedence and asks the model to read any AGENTS.md Rui has not shown.

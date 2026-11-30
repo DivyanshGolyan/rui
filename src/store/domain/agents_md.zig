@@ -1,6 +1,6 @@
 //! The AGENTS.md files a Session captured, and when the model sees them.
 //!
-//! A door (a Message in PR 1) brings candidates the Host read outside the writer. Inside the writer one rule decides
+//! A door (a Message, or a settling Bash call) brings candidates the Host read outside the writer. Inside the writer one rule decides
 //! whether a candidate is new to the Session; a new one appends a capture row. The next assistant-response admission
 //! projects every capture not yet in the Conversation, in capture order. Pending is derived from the highest projected
 //! sequence, as pending System Instructions are from the highest projected revision.
@@ -9,6 +9,7 @@ const content_string = @import("../../content_string.zig");
 const change_ring = @import("../../change_ring.zig");
 const rsql = @import("../rsql.zig");
 const content = @import("content.zig");
+const store_core = @import("../Store.zig");
 const workspace_path = @import("../../workspace_path.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 
@@ -73,27 +74,51 @@ pub const captured = rsql.Read(.{
 });
 
 const insert_capture = rsql.Write(.{
-    .sql = "INSERT INTO agents_md_capture(session_ref,sequence,directory,directory_digest,content_id,source_admission_id,recorded_at) " ++
-        "SELECT s.session_ref,coalesce((SELECT max(c.sequence) FROM agents_md_capture c WHERE c.session_ref=s.session_ref),0)+1,?2,?3,?4,?5,@now FROM session s WHERE s.session_ref=@session(?1)",
-    .Args = struct { session: rsql.SessionHead, directory: []const u8, directory_digest: [32]u8, content_id: u64, admission_id: u64 },
+    .sql = "INSERT INTO agents_md_capture(session_ref,sequence,directory,directory_digest,content_id,recorded_at) " ++
+        "SELECT s.session_ref,coalesce((SELECT max(c.sequence) FROM agents_md_capture c WHERE c.session_ref=s.session_ref),0)+1,?2,?3,?4,@now FROM session s WHERE s.session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, directory: []const u8, directory_digest: [32]u8, content_id: u64 },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
 
-/// Queues the writer's check and the content lookup for `candidate`; the next round decides with `admits`.
-pub fn lookup(a: anytype, session: *const change_ring.Id, candidate: *const Candidate, body: *content.Import, found: *captured.Result) void {
-    body.* = .ofBytes(candidate.text, false);
-    content.lookup(a, body);
-    a.read(captured, .{ .session = session, .directory_digest = candidate.digest() }, found);
-}
+/// Saves a door's candidates to its Session's captures, one paged round each: a lookup, then `admits` and the append.
+/// A retried transition calls `begin` again, so it restarts from the first candidate.
+pub const Saving = struct {
+    candidates: []const Candidate = &.{},
+    session: rsql.SessionHead = undefined,
+    next: u32 = 0,
+    found: captured.Result = null,
+    body: content.Import = undefined,
+
+    pub fn of(session: *const rsql.SessionHead, candidates: []const Candidate) Saving {
+        return .{ .candidates = candidates, .session = session.* };
+    }
+
+    pub fn begin(saving: *Saving, session: *const rsql.SessionHead) void {
+        saving.* = .of(session, saving.candidates);
+    }
+
+    pub fn lookupNext(saving: *Saving, a: anytype) bool {
+        if (saving.next == saving.candidates.len) return false;
+        const candidate = &saving.candidates[saving.next];
+        saving.body = .ofBytes(candidate.text, false);
+        content.lookup(a, &saving.body);
+        a.read(captured, .{ .session = &saving.session.ref, .directory_digest = candidate.digest() }, &saving.found);
+        return true;
+    }
+
+    pub fn save(saving: *Saving, a: anytype, faults: store_core.Faults) !void {
+        if (faults.content_import) return error.InjectedContentImportFailure;
+        const candidate = &saving.candidates[saving.next];
+        saving.next += 1;
+        if (!admits(saving.found)) return;
+        const content_id = try content.importSequential(a, &saving.body, candidate.text);
+        a.write(insert_capture, .{ .session = saving.session, .directory = candidate.directory, .directory_digest = candidate.digest(), .content_id = content_id });
+    }
+};
 
 /// The one rule for whether a candidate is new to its Session: PR 1 captures a directory once.
-pub fn admits(found: captured.Result) bool {
+fn admits(found: captured.Result) bool {
     return found == null;
-}
-
-/// Appends an admitted candidate, whose text is saved as `content_id`, to the Session's captures.
-pub fn append(a: anytype, session: rsql.SessionHead, admission_id: u64, candidate: *const Candidate, content_id: u64) void {
-    a.write(insert_capture, .{ .session = session, .directory = candidate.directory, .directory_digest = candidate.digest(), .content_id = content_id, .admission_id = admission_id });
 }
 
 fn projectedSql(comptime session: []const u8) []const u8 {

@@ -9,7 +9,7 @@ const sqlite = @import("sqlite.zig");
 const c = sqlite.c;
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 103;
+pub const schema_version: u32 = 104;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -75,6 +75,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 101, .digest = 0xeec149791a5faa17 },
     .{ .schema_version = 102, .digest = 0xc54a184b57e67475 },
     .{ .schema_version = 103, .digest = 0xc4f776e770b8e96e },
+    .{ .schema_version = 104, .digest = 0x232cede0e4d3ed62 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1548,6 +1549,21 @@ pub const migrations = [_]Migration{
             "CREATE TABLE agents_md_capture(\n session_ref VARCHAR(6) NOT NULL,\n sequence BIGINT NOT NULL,\n directory TEXT NOT NULL,\n directory_digest VARBINARY(32) NOT NULL,\n content_id BIGINT NOT NULL,\n source_admission_id BIGINT NOT NULL,\n recorded_at BIGINT NOT NULL,\n PRIMARY KEY(session_ref,sequence),\n KEY(content_id),\n KEY(source_admission_id)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
             "CREATE INDEX agents_md_capture_directory ON agents_md_capture(session_ref,directory_digest)",
             "ALTER TABLE conversation_entry ADD COLUMN source_capture_sequence BIGINT AFTER recorded_at, ADD UNIQUE(session_ref,source_capture_sequence)",
+        },
+    },
+    // A capture belongs to its Session, not to the door that found it: a Bash call's capture has no Message to name, and
+    // nothing read source_admission_id. SQLite keeps exact table SQL, so the column's removal rebuilds the table.
+    .{
+        .from = 103,
+        .sqlite = &.{
+            "ALTER TABLE agents_md_capture RENAME TO agents_md_capture_before_104",
+            "CREATE TABLE agents_md_capture(\n session_ref TEXT NOT NULL,\n sequence INTEGER NOT NULL,\n directory TEXT NOT NULL,\n directory_digest BLOB NOT NULL,\n content_id INTEGER NOT NULL,\n recorded_at INTEGER NOT NULL,\n PRIMARY KEY(session_ref,sequence)\n) STRICT, WITHOUT ROWID",
+            "INSERT INTO agents_md_capture(session_ref,sequence,directory,directory_digest,content_id,recorded_at) SELECT session_ref,sequence,directory,directory_digest,content_id,recorded_at FROM agents_md_capture_before_104",
+            "DROP TABLE agents_md_capture_before_104",
+            "CREATE INDEX agents_md_capture_directory ON agents_md_capture(session_ref,directory_digest)",
+        },
+        .mysql = &.{
+            "ALTER TABLE agents_md_capture DROP COLUMN source_admission_id",
         },
     },
 };
