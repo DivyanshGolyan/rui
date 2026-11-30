@@ -365,8 +365,16 @@ test "a GOAWAY that carries an error code, then a dropped connection, fails the 
     var stream: h2.Stream = .idle;
     var sink: [8]u8 = undefined;
     try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
-    // The GOAWAY is read while the stream still runs, so the drop below is the loss.
-    try harness.runFor(20 * ns_per_ms);
+    // Wait until the client has read the GOAWAY while the stream still runs, so the drop below is the loss.
+    try harness.runUntil({}, struct {
+        fn done(h: *Harness, _: void) bool {
+            const engine = h2.test_access.engineOf(&h.client);
+            for (engine.connections[0..engine.connections_len]) |*connection| {
+                if (connection.state == .draining) return true;
+            }
+            return false;
+        }
+    }.done);
     harness.peer.closeConnection(harness.peer.connections.items[0]);
     try harness.runUntilFinished(1);
     try std.testing.expectEqual(h2.End{ .cause = .protocol_error, .request_sent = true }, try harness.collect(&stream));
