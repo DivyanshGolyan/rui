@@ -90,6 +90,7 @@ pub const Event = union(enum) {
     closed: Ticket,
     /// A re-read this machine issued finished. Failure does not change the phase.
     read_done: Ticket,
+    read_failed: Ticket,
     host_read: HostRead,
     upgrade: enum { holds, released },
     tick,
@@ -158,6 +159,7 @@ pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
         .dialed => |dialed| if (admits(state, dialed.ticket)) onDialed(state, dialed.outcome, now_ms, out),
         .closed => |ticket| if (admits(state, ticket)) onClosed(state, out),
         .read_done => |ticket| if (admits(state, ticket)) readDone(state, ticket),
+        .read_failed => |ticket| if (admits(state, ticket)) readFailed(state, ticket, out),
         .host_read => |read| if (admits(state, read.ticket)) onHostRead(state, read, now_ms, out),
         .upgrade => |upgrade| switch (upgrade) {
             .holds => onHolds(state, out),
@@ -428,6 +430,14 @@ fn readDone(state: *State, ticket: Ticket) void {
             .clean, .dirty => watched.phase,
         };
     }
+}
+
+// While polling, a failed read is the only sign the Host went away, so it is treated like a
+// lost line. On an open line the line itself reports the loss, so the target only owes a read.
+fn readFailed(state: *State, ticket: Ticket, out: *Effects) void {
+    const index = targetIndex(ticket.slot) orelse return;
+    if (state.watched[index]) |*watched| watched.phase = .dirty;
+    if (std.meta.activeTag(state.link) == .polling) probe(state, out, 0);
 }
 
 /// A new Host instance: every outstanding read is about the old one, and every watch must be sent again.
@@ -726,6 +736,8 @@ test "every event over every link and target phase keeps the invariants" {
             .{ .closed = stale_line },
             .{ .read_done = target },
             .{ .read_done = stale_target },
+            .{ .read_failed = target },
+            .{ .read_failed = stale_target },
             .{ .host_read = .{ .ticket = host, .seen = .{ .stopped = .unasked }, .instance = instance_b, .start_available = true } },
             .{ .host_read = .{ .ticket = host, .seen = .held, .instance = null, .start_available = false } },
             .{ .host_read = .{ .ticket = host, .seen = .{ .stopped = .asked }, .instance = instance_a, .start_available = true } },
@@ -934,4 +946,36 @@ test "Upgrade custody retires an outstanding probe, and after release a crash st
         try std.testing.expectEqual(@as(usize, 1), countOf(after, .start_host));
         try std.testing.expectEqual(host_restart.Allowance.spent, state.allowance);
     }
+}
+
+test "while polling, a failed read probes the Host, so a crash starts it once and a replacement drops old reads" {
+    const stopped: host_restart.Seen = .{ .stopped = .unasked };
+    const Refused = enum { capacity, no_line_route };
+    const Then = enum { stopped_once, replaced };
+    for (std.enums.values(Refused)) |refused| for (std.enums.values(Then)) |then| {
+        var state: State = .{ .instance = instance_a };
+        const dial = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
+        const why: Refusal = switch (refused) {
+            .capacity => .capacity,
+            .no_line_route => .no_line_route,
+        };
+        const read = rereadTicket(step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .{ .refused = why } } }, 0)) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(View.polling, view(&state));
+        const failed = step(&state, .{ .read_failed = read }, 1);
+        const host = readHostTicket(failed) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(@as(usize, 0), countOf(failed, .reread));
+        switch (then) {
+            .stopped_once => {
+                const started = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = instance_a, .start_available = true } }, 2);
+                try std.testing.expectEqual(@as(usize, 1), countOf(started, .start_host));
+                try std.testing.expectEqual(host_restart.Allowance.spent, state.allowance);
+            },
+            .replaced => {
+                const moved = step(&state, .{ .host_read = .{ .ticket = host, .seen = .up, .instance = instance_b, .start_available = true } }, 2);
+                try std.testing.expectEqual(@as(usize, 0), countOf(moved, .start_host));
+                try std.testing.expectEqual(host_restart.Allowance.unspent, state.allowance);
+                try std.testing.expect(!admits(&state, read));
+            },
+        }
+    };
 }
