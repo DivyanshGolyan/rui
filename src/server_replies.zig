@@ -172,7 +172,7 @@ pub const Replies = struct {
             .public_part_content => |*command| try Replies.replyPublicPartContent(self, reply, command),
             .activity_content => |*command| try Replies.replyActivityContent(self, reply, command),
             .skill_suggestions => |*command| try Replies.replySkillSuggestions(self, reply, command),
-            .model_list => try Replies.replyModelList(self, reply),
+            .model_list => |*model_request| try Replies.replyModelList(self, reply, model_request),
             .tools_reload => |*reload| try Replies.replyToolsReload(self, reply, reload),
             .tools_status => try Replies.replyToolsStatus(self, reply),
         }
@@ -545,8 +545,17 @@ pub const Replies = struct {
         try replyJsonGrowing(fd, 200, protocol.skill_suggestions_reply.max_bytes, host_reply.renderSkillSuggestions, .{&page});
     }
 
-    noinline fn replyModelList(self: *Replies, fd: *Reply) !void {
-        self.lists.ask();
+    noinline fn replyModelList(self: *Replies, fd: *Reply, request: *const @FieldType(wire_request.Request, "model_list")) !void {
+        if (request.mode == .list) {
+            _ = self.lists.request(null);
+            self.lifecycle.wakeDispatch();
+        }
+        var generation: u64 = request.generation orelse 0;
+        if (request.mode == .refresh) {
+            if (!self.lifecycle.launchAllowed()) return refuse(fd, 503, .host_unavailable, "dispatch_fenced");
+            generation = self.lists.request(request.connection.?) orelse return refuse(fd, 400, .invocation_error, "unknown_connection");
+            self.lifecycle.wakeDispatch();
+        }
         var arena: std.heap.ArenaAllocator = .init(self.allocator);
         defer arena.deinit();
         const facts = self.store.readModelCatalog(arena.allocator()) catch |err| {
@@ -554,7 +563,8 @@ pub const Replies = struct {
             self.lifecycle.fenceDispatch("model catalog", err);
             return refuse(fd, 500, .invocation_error, "canonical_store_failure");
         };
-        try replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts), renderModelList, .{ self, facts });
+        if (request.mode == .list) return replyJsonGrowing(fd, 200, protocol.model_list_reply.maxBytes(facts), renderModelList, .{ self.lists, facts });
+        return replyJsonGrowing(fd, 200, protocol.model_refresh_reply.maxBytes(facts), renderModelRefresh, .{ self.lists, self.instance, request, generation, facts });
     }
 
     pub fn readSkillSuggestions(self: *Replies, allocator: std.mem.Allocator, scope: @import("skill_suggestions.zig").Scope, prefix: []const u8) !@import("skill_suggestions.zig").Page {
@@ -792,10 +802,28 @@ test "settings readiness discovers the canonical Store only through host info" {
     }
 }
 
-fn renderModelList(out: protocol.JsonOut, self: *Replies, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
+fn renderModelList(out: protocol.JsonOut, lists: *ModelLists, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
     out.writer.writeAll(protocol.model_list_reply.head) catch return error.BufferTooLarge;
-    self.lists.render(out.writer, facts) catch return error.BufferTooLarge;
+    _ = lists.render(out.writer, facts, null) catch return error.BufferTooLarge;
     out.writer.writeAll(protocol.model_list_reply.tail) catch return error.BufferTooLarge;
+}
+
+fn renderModelRefresh(out: protocol.JsonOut, lists: *ModelLists, instance_id: protocol.InstanceId, request: *const @FieldType(wire_request.Request, "model_list"), generation: u64, facts: []const @import("model_catalog.zig").Entry) error{BufferTooLarge}!void {
+    const writer = out.writer;
+    writer.writeAll(protocol.model_refresh_reply.head) catch return error.BufferTooLarge;
+    var status: []const u8 = "accepted";
+    if (request.mode == .observe) {
+        if (!std.mem.eql(u8, &request.instance.?, &instance_id)) {
+            status = "stale_instance";
+            writer.writeAll("[]") catch return error.BufferTooLarge;
+        } else {
+            const result = lists.render(writer, facts, .{ .name = request.connection.?, .generation = generation }) catch return error.BufferTooLarge;
+            status = @tagName(result);
+            if (result != .succeeded and result != .failed) writer.writeAll("[]") catch return error.BufferTooLarge;
+        }
+    } else writer.writeAll("[]") catch return error.BufferTooLarge;
+    const instance = std.fmt.bytesToHex(instance_id, .lower);
+    writer.print(",\"instance\":\"{s}\",\"generation\":\"{d}\",\"status\":\"{s}\"}}", .{ &instance, generation, status }) catch return error.BufferTooLarge;
 }
 
 fn renderActionValueReceipt(out: protocol.JsonOut, receipt: anytype) !void {

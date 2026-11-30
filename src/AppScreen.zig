@@ -195,7 +195,8 @@ test "App screens compose content input facts status and an overlay without owni
     const document = try std.testing.allocator.create(@import("ConversationViewport.zig").Document);
     defer std.testing.allocator.destroy(document);
     document.* = .{};
-    var transcript: @import("DocumentView.zig") = .{ .document = document };
+    var transcript: @import("DocumentView.zig") = .{};
+    transcript.present(.{ .caps = .{ .width = .unicode }, .document = document });
     var events: usize = 0;
     const Handler = struct {
         fn event(raw: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) !void {
@@ -350,7 +351,8 @@ test "App screens update layout state through exhausted resizes for every option
     for (0..8) |flags| for (1..11) |small_height| {
         var all: []const GroupedList.Row = rows[0..3];
         var list: GroupedList = .{ .props = .{ .rows = .of(&all) } };
-        var transcript: @import("DocumentView.zig") = .{ .document = document };
+        var transcript: @import("DocumentView.zig") = .{};
+        transcript.present(.{ .caps = .{ .width = .unicode }, .document = document });
         var overview: Overview = .{ .content = &list, .input = input.widget(), .userdata = &list, .on_event = Row.event };
         var facade: Content = .{ .shown = transcript.widget() };
         var session: Session = .{ .content = &facade, .input = input.widget(), .userdata = &transcript, .on_event = Row.event };

@@ -296,7 +296,8 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     defer std.testing.allocator.destroy(document);
     document.* = .{};
     try document.append(row_text.user_line ++ "Port the overview\nI'll start.\n");
-    var transcript: @import("DocumentView.zig") = .{ .document = document };
+    var transcript: @import("DocumentView.zig") = .{};
+    transcript.present(.{ .caps = .{ .width = .unicode }, .document = document });
     var facade: AppScreen.Content = .{ .shown = transcript.widget() };
     var screen: AppScreen.Session = .{ .content = &facade, .input = input.widget(), .userdata = &recorder, .on_event = Recorder.event };
     self.activity.present(.{
@@ -340,7 +341,8 @@ test "SessionChrome puts notices in Footer without a state row and preserves nee
     const document = try std.testing.allocator.create(@import("ConversationViewport.zig").Document);
     defer std.testing.allocator.destroy(document);
     document.* = .{};
-    var transcript: @import("DocumentView.zig") = .{ .document = document };
+    var transcript: @import("DocumentView.zig") = .{};
+    transcript.present(.{ .caps = .{ .width = .unicode }, .document = document });
     var facade: AppScreen.Content = .{ .shown = transcript.widget() };
     var screen: AppScreen.Session = .{ .content = &facade, .input = input.widget(), .userdata = &recorder, .on_event = Recorder.event };
     const palette: vxfw.Text = .{ .text = "/setup" };
@@ -421,7 +423,8 @@ test "SessionChrome footer keeps identity left and active keys right, with back 
     const document = try std.testing.allocator.create(@import("ConversationViewport.zig").Document);
     defer std.testing.allocator.destroy(document);
     document.* = .{};
-    var transcript: @import("DocumentView.zig") = .{ .document = document };
+    var transcript: @import("DocumentView.zig") = .{};
+    transcript.present(.{ .caps = .{ .width = .unicode }, .document = document });
     var facade: AppScreen.Content = .{ .shown = transcript.widget() };
     var screen: AppScreen.Session = .{ .content = &facade, .input = input.widget(), .userdata = &recorder, .on_event = Recorder.event };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

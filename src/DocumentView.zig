@@ -9,17 +9,38 @@ const TerminalText = @import("TerminalText.zig");
 const Spot = selecting.Spot;
 const Self = @This();
 const Hover = @import("widgets/Hover.zig");
+const style = @import("widget_style.zig");
 
-document: *const viewport.Document,
+pub const Props = struct {
+    caps: Caps = .{},
+    document: *const viewport.Document,
+};
+
+const Look = struct {
+    style: vaxis.Style = .{},
+    hover_style: vaxis.Style = .{ .ul_style = .single },
+    colours: viewport.Colours = .{},
+    method: vaxis.gwidth.Method = .unicode,
+
+    fn of(caps: Caps) Look {
+        return .{
+            .style = style.of(caps, .{}),
+            .hover_style = style.of(caps, .{ .background = .hover }),
+            .colours = style.colours(caps),
+            .method = caps.width,
+        };
+    }
+};
+
+const empty_document: viewport.Document = .{};
+
+props: Props = .{ .document = &empty_document },
+look: Look = .{},
 first: viewport.Position = .{},
 next: viewport.Position = .end,
 size: vxfw.Size = .{},
-method: vaxis.gwidth.Method = .unicode,
 colour: bool = true,
-style: vaxis.Style = .{},
-hover_style: vaxis.Style = .{ .ul_style = .single },
 hover: Hover = .{},
-colours: viewport.Colours = .{},
 more: bool = false,
 handler: ?Handler = null,
 selection: ?Selection = null,
@@ -60,13 +81,20 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
+/// Takes this frame's inputs; the view is unmeasured until it draws.
+pub fn present(self: *Self, props: Props) void {
+    self.props = props;
+    self.look = .of(props.caps);
+    self.size = .{};
+}
+
 pub fn continuation(self: *const Self) ?viewport.Position {
-    if (self.drawn.document != self.document or self.drawn.replacements != self.document.replacements) return null;
+    if (self.drawn.document != self.props.document or self.drawn.replacements != self.props.document.replacements) return null;
     return self.drawn.continuation;
 }
 
 pub fn drawnNow(self: *const Self) bool {
-    return self.drawn.document == self.document and self.drawn.replacements == self.document.replacements and self.drawn.width != 0 and self.drawn.height != 0;
+    return self.drawn.document == self.props.document and self.drawn.replacements == self.props.document.replacements and self.drawn.width != 0 and self.drawn.height != 0;
 }
 
 pub fn dragging(self: *const Self) bool {
@@ -115,18 +143,18 @@ fn drawHover(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !void
         var peer_hover: selecting.PeerHover = .{};
         for (0..self.drawn.height) |row| {
             const cells = surface.buffer[row * surface.size.width ..][0..surface.size.width];
-            try peer_hover.row(self.document, cells, row, &self.hover, &targets, arena);
+            try peer_hover.row(self.props.document, cells, row, &self.hover, &targets, arena);
         }
         peer_hover.paint(surface);
     }
     if (handler.on_click != null) if (handler.action_at) |action_at| {
-        var rows = self.document.rowsFrom(self.layout(), self.laidFirst());
+        var rows = self.props.document.rowsFrom(self.layout(), self.laidFirst());
         for (0..self.drawn.height) |row| {
             const position = rows.next() orelse break;
             if (!action_at(handler.userdata, position)) continue;
             const rect: Hover.Rect = .{ .row = @intCast(row), .width = surface.size.width };
             try targets.append(arena, rect);
-            const open = self.colour and self.document.toolIsOpen(position.offset);
+            const open = self.colour and self.props.document.toolIsOpen(position.offset);
             if (!open and self.hover.contains(rect)) self.hovering(surface.buffer[row * surface.size.width ..][0..surface.size.width]);
         }
     };
@@ -139,7 +167,7 @@ fn drawHover(self: *Self, arena: std.mem.Allocator, surface: vxfw.Surface) !void
 }
 
 fn hovering(self: *const Self, cells: []vaxis.Cell) void {
-    for (cells) |*cell| cell.style = Hover.look(cell.style, self.hover_style);
+    for (cells) |*cell| cell.style = Hover.look(cell.style, self.look.hover_style);
 }
 
 fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) anyerror!void {
@@ -173,13 +201,13 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) anyerror!void
             const selection = self.selection orelse return;
             self.selection = null;
             ctx.consumeAndRedraw();
-            if (selection.dragging) return copy(ctx, handler, try selecting.copy(ctx.alloc, self.document, .of(selection.anchor, selection.head)));
+            if (selection.dragging) return copy(ctx, handler, try selecting.copy(ctx.alloc, self.props.document, .of(selection.anchor, selection.head)));
             if (!std.meta.eql(at, selection.press)) return;
             if (at.row == self.drawn.height) if (self.continuation()) |position| {
                 if (handler.on_click) |clicked| try clicked(handler.userdata, ctx, position);
                 return;
             };
-            if (selecting.opens(self.document, selection.anchor)) |id| return if (handler.on_open) |open| open(handler.userdata, ctx, id);
+            if (selecting.opens(self.props.document, selection.anchor)) |id| return if (handler.on_open) |open| open(handler.userdata, ctx, id);
             const clicked = handler.on_click orelse return;
             if (at.row >= 0 and at.row < self.drawn.height) if (self.rowPosition(self.laidFirst(), @intCast(at.row))) |position| try clicked(handler.userdata, ctx, position);
         },
@@ -194,22 +222,22 @@ fn copy(ctx: *vxfw.EventContext, handler: Handler, result: selecting.Copy) !void
 }
 
 fn layout(self: *const Self) viewport.Layout {
-    return .{ .width = self.drawn.width, .method = self.method };
+    return .{ .width = self.drawn.width, .method = self.look.method };
 }
 
 fn laidFirst(self: *const Self) viewport.Position {
-    const offset = selecting.relative(self.document, self.drawn.line) orelse return .{};
-    return self.document.clamp(self.layout(), .{ .offset = offset, .row = self.drawn.row });
+    const offset = selecting.relative(self.props.document, self.drawn.line) orelse return .{};
+    return self.props.document.clamp(self.layout(), .{ .offset = offset, .row = self.drawn.row });
 }
 
 fn rowPosition(self: *const Self, first: viewport.Position, row: u16) ?viewport.Position {
-    if (self.document.text().len == 0) return null;
-    if (self.document.measure(self.layout(), first, row +| 1).rows <= row) return null;
-    return self.document.down(self.layout(), first, row);
+    if (self.props.document.text().len == 0) return null;
+    if (self.props.document.measure(self.layout(), first, row +| 1).rows <= row) return null;
+    return self.props.document.down(self.layout(), first, row);
 }
 
 fn rowAt(self: *const Self, cells: []const vaxis.Cell, first: viewport.Position, index: u16) selecting.Row {
-    return .{ .document = self.document, .cells = cells, .line = if (self.rowPosition(first, index)) |position| self.document.selectionLine(self.layout(), position) else null };
+    return .{ .document = self.props.document, .cells = cells, .line = if (self.rowPosition(first, index)) |position| self.props.document.selectionLine(self.layout(), position) else null };
 }
 
 fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Point) !Spot {
@@ -221,9 +249,9 @@ fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Point) !Spot {
     defer gpa.free(cells);
     @memset(cells, .{});
     if (self.rowPosition(first, index)) |position| {
-        var screen: vaxis.Screen = .{ .width = self.drawn.width, .height = 1, .width_method = self.method, .buf = cells };
+        var screen: vaxis.Screen = .{ .width = self.drawn.width, .height = 1, .width_method = self.look.method, .buf = cells };
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = 1, .screen = &screen };
-        _ = self.document.draw(window, position, true, false, .{}, .{});
+        _ = self.props.document.draw(window, position, true, false, .{}, .{});
     }
     return self.rowAt(cells, first, index).spot(col);
 }
@@ -233,13 +261,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     self.hover.targets = &.{};
     const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), ctx.max.size());
     self.size = surface.size;
-    const shape: viewport.Layout = .{ .width = @max(1, self.size.width), .method = self.method };
-    self.first = self.document.first(shape, self.size.height);
-    @memset(surface.buffer, .{ .style = self.style });
+    const shape: viewport.Layout = .{ .width = @max(1, self.size.width), .method = self.look.method };
+    self.first = self.props.document.first(shape, self.size.height);
+    @memset(surface.buffer, .{ .style = self.look.style });
     var screen: vaxis.Screen = .{
         .width = surface.size.width,
         .height = surface.size.height,
-        .width_method = self.method,
+        .width_method = self.look.method,
         .buf = surface.buffer,
     };
     const window: vaxis.Window = .{
@@ -251,24 +279,24 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         .height = screen.height,
         .screen = &screen,
     };
-    const below = if (!self.more or self.size.height < 2) 0 else self.document.measure(shape, self.first, std.math.maxInt(u16)).rows;
+    const below = if (!self.more or self.size.height < 2) 0 else self.props.document.measure(shape, self.first, std.math.maxInt(u16)).rows;
     var text = window;
     if (below > self.size.height) text.height -= 1;
-    const drawn = self.document.draw(text, self.first, true, self.colour, self.style, self.colours);
+    const drawn = self.props.document.draw(text, self.first, true, self.colour, self.look.style, self.look.colours);
     self.next = drawn.next;
     if (below > self.size.height) {
-        var quiet = self.style;
-        quiet.fg = self.colours.quiet;
+        var quiet = self.look.style;
+        quiet.fg = self.look.colours.quiet;
         const remaining = try std.fmt.allocPrint(ctx.arena, "… {d} more lines", .{below - drawn.rows});
         _ = window.child(.{ .y_off = text.height, .height = 1 }).print(&.{.{ .text = remaining, .style = quiet }}, .{ .wrap = .none });
     }
-    if (self.drawn.document != self.document or self.drawn.replacements != self.document.replacements) self.selection = null;
+    if (self.drawn.document != self.props.document or self.drawn.replacements != self.props.document.replacements) self.selection = null;
     self.drawn = .{
-        .document = self.document,
-        .replacements = self.document.replacements,
+        .document = self.props.document,
+        .replacements = self.props.document.replacements,
         .width = surface.size.width,
         .height = text.height,
-        .line = self.document.origin + @min(self.first.offset, self.document.text().len),
+        .line = self.props.document.origin + @min(self.first.offset, self.props.document.text().len),
         .row = self.first.row,
         .continuation = if (below > self.size.height) drawn.next else null,
     };
@@ -284,11 +312,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         selection.view = self.first;
         const range: selecting.Range = .of(selection.anchor, selection.head);
         const columns = try ctx.arena.alloc(bool, width);
-        var rows = self.document.rowsFrom(self.layout(), self.first);
+        var rows = self.props.document.rowsFrom(self.layout(), self.first);
         for (0..height) |index| {
             const cells = surface.buffer[index * width ..][0..width];
-            const line = if (rows.next()) |position| self.document.selectionLine(self.layout(), position) else null;
-            (selecting.Row{ .document = self.document, .cells = cells, .line = line }).covered(range, columns);
+            const line = if (rows.next()) |position| self.props.document.selectionLine(self.layout(), position) else null;
+            (selecting.Row{ .document = self.props.document, .cells = cells, .line = line }).covered(range, columns);
             selecting.highlight(cells, columns);
         }
     };
@@ -313,35 +341,34 @@ test "DocumentView user text keeps theme contrast without terminal dim" {
     document.* = .{};
     try document.append("\x1b[2muser text\x1b[0m");
     for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |background| for ([_]Caps.Depth{ .direct, .indexed }) |depth| {
-        const quiet = widget_style.of(.{ .background = background, .depth = depth }, .{ .colour = .quiet });
-        const normal = widget_style.of(.{ .background = background, .depth = depth }, .{});
-        var transcript: Self = .{ .document = document, .style = normal, .colours = .{ .quiet = quiet.fg } };
+        const caps: Caps = .{ .width = .unicode, .background = background, .depth = depth };
+        const quiet = widget_style.of(caps, .{ .colour = .quiet });
+        var transcript: Self = .{};
+        transcript.present(.{ .caps = caps, .document = document });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const surface = try transcript.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 20, .height = 2 }, .cell_size = .{} });
-        const style = surface.readCell(0, 0).style;
-        try std.testing.expect(!style.dim);
-        try std.testing.expectEqual(quiet.fg, style.fg);
-        const fg = Check.luminance(Check.rgb(style.fg));
-        const bg = Check.luminance(Check.rgb(style.bg));
+        const cell_style = surface.readCell(0, 0).style;
+        try std.testing.expect(!cell_style.dim);
+        try std.testing.expectEqual(quiet.fg, cell_style.fg);
+        const fg = Check.luminance(Check.rgb(cell_style.fg));
+        const bg = Check.luminance(Check.rgb(cell_style.bg));
         try std.testing.expect((@max(fg, bg) + 0.05) / (@min(fg, bg) + 0.05) >= 4.5);
     };
 }
 
 test "DocumentView forwards foreground roles and keeps its overflow state quiet" {
+    const widget_style = @import("widget_style.zig");
     const document = try std.testing.allocator.create(viewport.Document);
     defer std.testing.allocator.destroy(document);
     document.* = .{};
     try document.append("\x1b[94mu\x1b[90mq\x1b[33ma\x1b[91mf\x1b[0m\n\x1b[2muser text\x1b[0m\nthird\nfourth");
     document.top = .{};
-    const colours: viewport.Colours = .{
-        .user = .{ .rgb = .{ 17, 34, 51 } },
-        .quiet = .{ .index = 102 },
-        .attention = .{ .index = 143 },
-        .failure = .{ .rgb = .{ 170, 187, 204 } },
-    };
-    const plain: vaxis.Style = .{ .fg = .{ .index = 255 }, .bg = .{ .index = 19 } };
-    var transcript: Self = .{ .document = document, .style = plain, .colours = colours, .more = true };
+    const caps: Caps = .{ .width = .unicode };
+    const colours = widget_style.colours(caps);
+    const plain = widget_style.of(caps, .{});
+    var transcript: Self = .{ .more = true };
+    transcript.present(.{ .caps = caps, .document = document });
     for ([_]bool{ true, false }) |colour| {
         transcript.colour = colour;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -358,12 +385,15 @@ test "DocumentView forwards foreground roles and keeps its overflow state quiet"
 }
 
 test "DocumentView draws only the requested rows and retains the first unread row" {
+    const widget_style = @import("widget_style.zig");
     const document = try std.testing.allocator.create(viewport.Document);
     defer std.testing.allocator.destroy(document);
     document.* = .{};
     try document.append("first\nsecond\nthird\nfourth");
     document.top = .{ .offset = 6 };
-    var transcript: Self = .{ .document = document, .style = .{ .bg = .{ .index = 19 } } };
+    const caps: Caps = .{ .width = .unicode };
+    var transcript: Self = .{};
+    transcript.present(.{ .caps = caps, .document = document });
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const surface = try transcript.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 8, .height = 2 }, .cell_size = .{} });
@@ -372,7 +402,8 @@ test "DocumentView draws only the requested rows and retains the first unread ro
     try std.testing.expectEqualStrings("t", surface.readCell(0, 1).char.grapheme);
     try std.testing.expectEqual(viewport.Position{ .offset = 19 }, transcript.next);
     try std.testing.expectEqualStrings("first\nsecond\nthird\nfourth", document.text());
-    for (surface.buffer) |cell| try std.testing.expectEqual(vaxis.Color{ .index = 19 }, cell.style.bg);
+    const plain = widget_style.of(caps, .{});
+    for (surface.buffer) |cell| try std.testing.expectEqual(plain.bg, cell.style.bg);
     for ([_]vxfw.Size{ .{ .width = 1, .height = 1 }, .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 } }) |size| {
         const resized = try transcript.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = size.width, .height = size.height }, .cell_size = .{} });
         try std.testing.expect(resized.size.width <= size.width and resized.size.height <= size.height);
@@ -385,6 +416,7 @@ test "DocumentView draws only the requested rows and retains the first unread ro
 
 const Harness = struct {
     document: *viewport.Document,
+    caps: Caps = .{ .width = .unicode },
     transcript: Self = undefined,
     arena: std.heap.ArenaAllocator,
     ctx: vxfw.EventContext,
@@ -401,7 +433,8 @@ const Harness = struct {
         self.document.* = .{ .sidenotes = true };
         try self.document.append(text);
         try self.document.prepare();
-        self.transcript = .{ .document = self.document, .handler = .{ .userdata = self, .on_open = open, .on_notice = notice, .on_scroll = scroll, .on_click = click } };
+        self.transcript = .{ .handler = .{ .userdata = self, .on_open = open, .on_notice = notice, .on_scroll = scroll, .on_click = click } };
+        self.transcript.present(.{ .caps = self.caps, .document = self.document });
         _ = try self.frame();
         return self;
     }
@@ -419,7 +452,9 @@ const Harness = struct {
         gpa.destroy(self);
     }
 
+    /// Presents the document the view already shows, as appDraw presents each frame.
     fn frame(self: *Harness) !vxfw.Surface {
+        self.transcript.present(.{ .caps = self.caps, .document = self.transcript.props.document });
         return self.transcript.widget().draw(.{ .arena = self.arena.allocator(), .cell_arena = self.arena.allocator(), .min = .{}, .max = .{ .width = self.size.width, .height = self.size.height }, .cell_size = .{} });
     }
 
@@ -483,7 +518,7 @@ const Harness = struct {
     fn scroll(raw: *anyopaque, _: *vxfw.EventContext, up: bool) anyerror!void {
         const self: *Harness = @ptrCast(@alignCast(raw));
         self.scrolls += if (up) -1 else 1;
-        const shape: viewport.Layout = .{ .width = self.size.width, .method = self.transcript.method };
+        const shape: viewport.Layout = .{ .width = self.size.width, .method = self.transcript.look.method };
         self.document.top = if (up) self.document.up(shape, self.transcript.first, 1) else self.document.down(shape, self.transcript.first, 1).min(self.document.bottom(shape, self.size.height));
     }
 };
@@ -705,7 +740,7 @@ test "a press or drag ends without copying when the pointer leaves or the conten
     page.* = .{};
     try page.append("page text\n");
     try h.drag(.{ 0, 0 }, .{ 4, 1 });
-    h.transcript.document = page;
+    h.transcript.present(.{ .caps = h.caps, .document = page });
     try std.testing.expectEqualStrings("................", Harness.reversed(try h.frame(), 0, &row));
     try h.send(.release, 4, 1);
     try std.testing.expectEqualStrings("", h.copies(&copied));
@@ -770,20 +805,21 @@ test "SUI-189 peer hover underlines one complete visible Session link" {
 }
 
 test "SUI-191 DocumentView continuation hovers and activates its painted row" {
+    const widget_style = @import("widget_style.zig");
     const h = try Harness.init("first\nsecond\nthird\nfourth\n", .{ .width = 24, .height = 3 });
     defer h.deinit();
     h.document.top = .{};
     h.transcript.more = true;
-    h.transcript.colours.selection = .{ .index = 2 };
-    h.transcript.hover_style = .{ .bg = .{ .index = 5 } };
     _ = try h.frame();
     try std.testing.expectEqualSlices(Hover.Rect, &.{.{ .row = 2, .width = 24 }}, h.transcript.hover.targets);
     try h.send(.motion, 3, 1);
     const outside = try h.frame();
-    try std.testing.expectEqual(h.transcript.style.bg, outside.readCell(3, 2).style.bg);
+    const plain = widget_style.of(h.caps, .{});
+    const hover = widget_style.of(h.caps, .{ .background = .hover });
+    try std.testing.expectEqual(plain.bg, outside.readCell(3, 2).style.bg);
     try h.send(.motion, 3, 2);
     const continuation_hover = try h.frame();
-    for (0..24) |col| try std.testing.expectEqual(h.transcript.hover_style.bg, continuation_hover.readCell(col, 2).style.bg);
+    for (0..24) |col| try std.testing.expectEqual(hover.bg, continuation_hover.readCell(col, 2).style.bg);
     try std.testing.expect(h.transcript.selection == null and h.clicks.items.len == 0);
     const next = h.transcript.continuation().?;
     try h.send(.press, 3, 2);
@@ -791,7 +827,7 @@ test "SUI-191 DocumentView continuation hovers and activates its painted row" {
     try std.testing.expectEqualSlices(viewport.Position, &.{next}, h.clicks.items);
     try h.transcript.widget().handleEvent(&h.ctx, .mouse_leave);
     const left = try h.frame();
-    try std.testing.expectEqual(h.transcript.style.bg, left.readCell(0, 2).style.bg);
+    try std.testing.expectEqual(plain.bg, left.readCell(0, 2).style.bg);
     h.transcript.handler.?.on_open = null;
     h.transcript.handler.?.on_click = null;
     _ = try h.frame();

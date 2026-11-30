@@ -800,7 +800,13 @@ fn RequestOf(comptime Custody: type) type {
         public_parts: PublicParts,
         public_part_content: PublicPartContent,
         skill_suggestions: ReadSkillSuggestions,
-        model_list: struct { store: Bounded(max_store_bytes) = .{} },
+        model_list: struct {
+            store: Bounded(max_store_bytes) = .{},
+            mode: enum { list, refresh, observe } = .list,
+            connection: ?@import("connection.zig").Name = null,
+            instance: ?InstanceId = null,
+            generation: ?u64 = null,
+        },
         tools_reload: struct { store: Bounded(max_store_bytes) = .{}, server: ?Bounded(@import("tool_record.zig").max_server_bytes) = null },
         tools_status: struct { store: Bounded(max_store_bytes) = .{} },
 
@@ -894,7 +900,7 @@ fn ParserOf(comptime Custody: type) type {
                 },
                 .model_list => {
                     out.* = .{ .model_list = .{ .store = store } };
-                    try self.endCommand(&members);
+                    try self.parseModelList(&out.model_list, &members);
                 },
                 .tools_reload => {
                     out.* = .{ .tools_reload = .{ .store = store } };
@@ -1239,6 +1245,34 @@ fn ParserOf(comptime Custody: type) type {
                     out.drain_seconds = seconds;
                 },
             };
+        }
+
+        fn parseModelList(self: *Parser, out: *@FieldType(Request, "model_list"), members: *Members) !void {
+            const Field = enum { mode, connection, instance, generation };
+            var seen: std.enums.EnumSet(Field) = .empty;
+            while (try self.nextCommandField(Field, members, &seen)) |field| switch (field) {
+                .mode => {
+                    var value: Bounded(16) = .{};
+                    try self.readSmallString(&value);
+                    out.mode = std.meta.stringToEnum(@FieldType(@FieldType(Request, "model_list"), "mode"), value.slice()) orelse return error.UnexpectedField;
+                },
+                .connection => {
+                    var value: Bounded(@import("connection.zig").max_name_bytes) = .{};
+                    try self.readSmallString(&value);
+                    out.connection = @import("connection.zig").Name.parse(value.slice()) orelse return error.InvalidIdentity;
+                },
+                .instance => {
+                    var value: Bounded(32) = .{};
+                    try self.readSmallString(&value);
+                    out.instance = parseInstanceId(value.slice()) catch return error.InvalidIdentity;
+                },
+                .generation => out.generation = try self.readCanonicalU64(),
+            };
+            switch (out.mode) {
+                .list => if (out.connection != null or out.instance != null or out.generation != null) return error.UnexpectedField,
+                .refresh => if (out.connection == null or out.instance != null or out.generation != null) return error.InvalidIdentity,
+                .observe => if (out.connection == null or out.instance == null or out.generation == null or out.generation.? == 0) return error.InvalidIdentity,
+            }
         }
 
         fn parseToolsReload(self: *Parser, out: *@FieldType(Request, "tools_reload"), members: *Members) !void {
@@ -2265,6 +2299,9 @@ pub const skill_suggestions_reply = struct {
     pub const max_bytes = shapeBytes(head) + jsonListBytes(24, shapeBytes(entry)) + tail.len;
 };
 pub const model_list_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, "}" };
+pub const model_refresh_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, ",\"mode\":\"refresh\",\"connection\":", Hole{ .string = @import("connection.zig").max_name_bytes }, "}" };
+pub const model_observe_request = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":", store_hole, ",\"mode\":\"observe\",\"connection\":", Hole{ .string = @import("connection.zig").max_name_bytes }, ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\"}" };
+
 pub const tools_reload_request = struct {
     pub const head = .{ "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"tools_reload\",\"store\":", store_hole };
     pub const server = .{ ",\"server\":", Hole{ .string = @import("tool_record.zig").max_server_bytes } };
@@ -2495,7 +2532,7 @@ pub const max_observe_command_request_bytes = shapeBytes(observe_command_request
 pub const max_host_info_request_bytes = shapeBytes(host_info_request);
 pub const max_host_stop_request_bytes = @max(shapeBytes(host_stop_request), shapeBytes(host_drain_request));
 pub const max_host_pause_request_bytes = shapeBytes(host_pause_request);
-pub const max_model_list_request_bytes = shapeBytes(model_list_request);
+pub const max_model_list_request_bytes = maxShapeBytes(.{ model_list_request, model_refresh_request, model_observe_request });
 pub const max_tools_reload_request_bytes = tools_reload_request.max_bytes;
 pub const max_tools_status_request_bytes = shapeBytes(tools_status_request);
 pub const max_read_result_request_bytes = shapeBytes(read_result_request);
@@ -2512,8 +2549,9 @@ pub const max_client_request_bytes = @max(max_inspect_session_request_bytes, max
     list_sessions_request.all,    read_action_request.all,           read_action_arguments_request,
     read_action_call_id_request,  activity_search_request.all,       activity_page_request.all,
     activity_content_request.all, skill_suggestions_session_request, skill_suggestions_workspace_request,
-    model_list_request,           public_parts_request,              public_part_content_request.all,
-    tools_reload_request.all,     tools_reload_request.named,        tools_status_request,
+    model_list_request,           model_refresh_request,             model_observe_request,
+    public_parts_request,         public_part_content_request.all,   tools_reload_request.all,
+    tools_reload_request.named,   tools_status_request,
 }));
 
 pub fn jsonListBytes(comptime count: usize, comptime item_bytes: usize) usize {
@@ -2790,6 +2828,14 @@ pub const model_list_reply = struct {
 
     pub fn maxBytes(facts: []const @import("model_catalog.zig").Entry) usize {
         return head.len + model_list.providersBytes(facts) + tail.len;
+    }
+};
+pub const ModelRefreshStatus = enum { accepted, pending, succeeded, failed, superseded, unknown, stale_instance };
+pub const model_refresh_reply = struct {
+    pub const head = "{\"version\":\"" ++ wire_version ++ "\",\"type\":\"model_refresh\",\"connections\":";
+    pub const tail = .{ ",\"instance\":\"", Hole{ .hex = @typeInfo(InstanceId).array.len }, "\",\"generation\":\"", Hole.decimal, "\",\"status\":\"", Hole{ .tag = ModelRefreshStatus }, "\"}" };
+    pub fn maxBytes(facts: []const @import("model_catalog.zig").Entry) usize {
+        return head.len + model_list.providersBytes(facts) + shapeBytes(tail);
     }
 };
 pub const tools_reload_reply = struct {
@@ -4035,4 +4081,24 @@ test "MCP tool reload and status replies bound one entry per configured server" 
     try status.append(tools_status_reply.tail);
     try std.testing.expect(try std.json.validate(std.testing.allocator, status.slice()));
     try std.testing.expect(tools_status_reply.maxBytes(2) > tools_status_reply.maxBytes(1));
+}
+
+test "model list refresh and observation require unambiguous selectors" {
+    const head = "{\"version\":\"" ++ wire_version ++ "\",\"kind\":\"model_list\",\"store\":\"s\"";
+    const cases = [_]struct { suffix: []const u8, failure: ?anyerror = null }{
+        .{ .suffix = "}" },
+        .{ .suffix = ",\"mode\":\"refresh\",\"connection\":\"alpha\"}" },
+        .{ .suffix = ",\"mode\":\"observe\",\"connection\":\"alpha\",\"instance\":\"abababababababababababababababab\",\"generation\":\"1\"}" },
+        .{ .suffix = ",\"mode\":\"refresh\"}", .failure = error.InvalidIdentity },
+        .{ .suffix = ",\"mode\":\"observe\",\"connection\":\"alpha\"}", .failure = error.InvalidIdentity },
+        .{ .suffix = ",\"connection\":\"alpha\"}", .failure = error.UnexpectedField },
+        .{ .suffix = ",\"mode\":\"refresh\",\"connection\":\"alpha\",\"generation\":\"1\"}", .failure = error.InvalidIdentity },
+    };
+    for (cases) |case| {
+        var buf: [512]u8 = undefined;
+        const json = try std.fmt.bufPrint(&buf, "{s}{s}", .{ head, case.suffix });
+        var source: MetadataSource = .{ .input = json };
+        var parser = Tested.Parser{ .source = &source };
+        if (case.failure) |err| try std.testing.expectError(err, parseForTest(&parser)) else _ = try parseForTest(&parser);
+    }
 }

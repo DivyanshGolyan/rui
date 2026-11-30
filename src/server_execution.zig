@@ -657,6 +657,7 @@ const ListingWork = struct {
     credential: ?*provider.SharedCredential,
     response: ?[]u8,
     url: ?[]const u8 = null,
+    generation: ?u64 = null,
     auth: enum { none, waiting, requested } = .none,
 };
 
@@ -733,7 +734,10 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         const served = found.served;
         const name = found.name;
         listing_urls.set(kind, std.fmt.allocPrint(run.shared.allocator, "{s}/models", .{providers.responsesBase(served.endpoint).?}) catch |err| {
-            run.shared.model_lists.publish(name, err);
+            if (run.shared.model_lists.request(name)) |_| {
+                if (run.shared.model_lists.startRefresh(name)) |generation|
+                    run.shared.model_lists.publishGeneration(name, generation, err);
+            }
             continue;
         });
     }
@@ -770,19 +774,25 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
             .wake = run.shared.lifecycle.childExitWake(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
-                listingFailed(&run, .catalog, err);
+                listingFailed(&run, .catalog, null, err);
                 break :reactor null;
             }
             run.shared.lifecycle.fenceDispatch("transport reactor initialization", err);
             return;
         };
-        if (reactor_storage.catalog_endpoint_error) |err| listingFailed(&run, .catalog, err);
+        if (reactor_storage.catalog_endpoint_error) |err| listingFailed(&run, .catalog, null, err);
         break :reactor reactor_storage;
     };
     defer if (reactor) |active| active.deinit();
-    if (reactor) |active| startListings(&run, active, &workspace.listings);
+    _ = run.shared.model_lists.request(null);
+    const initial_catalog = run.shared.model_lists.takeWork() orelse false;
+    startListings(&run, reactor, &workspace.listings, initial_catalog);
     defer if (reactor) |active| {
-        for (listing_slot.ListingSlot.all) |kind| endListing(&run, active, kind, workspace.listings.getPtr(kind));
+        for (listing_slot.ListingSlot.all) |kind| {
+            const work = workspace.listings.getPtr(kind);
+            if (work.generation != null) listingFailed(&run, kind, work.generation, error.ListingCancelled);
+            endListing(&run, active, kind, work);
+        }
     };
     run.shared.lifecycle.connectDispatchWake(run.shared.store);
     defer run.shared.store.commitWake().store(null, .release);
@@ -904,8 +914,8 @@ const NativeTurn = struct {
     }
 
     pub fn noteLifecycleOpportunity(self: *NativeTurn) void {
-        if (self.run.shared.model_lists.takeAsk()) {
-            if (self.reactor) |reactor| startListings(self.run, reactor, &self.workspace.listings);
+        if (self.run.shared.model_lists.takeWork()) |catalog| {
+            startListings(self.run, self.reactor, &self.workspace.listings, catalog);
         }
         const observed = self.now();
         if (self.measurement.last_service_at) |last| {
@@ -1267,15 +1277,32 @@ const NativeTurn = struct {
 
 const max_catalog_response_bytes = 16 * 1024 * 1024;
 
-noinline fn startListings(run: *Run, reactor: *provider.Reactor, works: *listing_slot.ListingArray(ListingWork)) void {
+noinline fn startListings(run: *Run, reactor: ?*provider.Reactor, works: *listing_slot.ListingArray(ListingWork), catalog: bool) void {
     for (listing_slot.ListingSlot.all) |kind| {
         const work = works.getPtr(kind);
-        if (reactor.listings.get(kind) != null or work.auth != .none or reactor.listing_endpoints.get(kind) == null) continue;
+        if (kind == .catalog and !catalog) continue;
+        if (kind != .catalog and run.settings.providers.listed(kind) == null) continue;
+        const active = reactor orelse {
+            if (run.settings.providers.listed(kind)) |found| {
+                if (run.shared.model_lists.startRefresh(found.name)) |generation|
+                    run.shared.model_lists.publishGeneration(found.name, generation, error.ListingUnavailable);
+            }
+            continue;
+        };
+        if (active.listings.get(kind) != null or work.auth != .none) continue;
+        if (run.settings.providers.listed(kind)) |found| {
+            work.generation = run.shared.model_lists.startRefresh(found.name) orelse continue;
+        }
+        if (active.listing_endpoints.get(kind) == null) {
+            if (kind != .catalog) listingFailed(run, kind, work.generation, error.ListingUnavailable);
+            work.generation = null;
+            continue;
+        }
         if (listingCredential(run, kind)) |credential| if (credential.leased()) {
             work.auth = .waiting;
             continue;
         };
-        startLeasedListing(run, reactor, kind, work, null);
+        startLeasedListing(run, active, kind, work, null);
     }
 }
 
@@ -1286,8 +1313,8 @@ fn listingCredential(run: *Run, kind: listing_slot.ListingSlot) ?providers.Crede
 
 fn startLeasedListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork, lease: ?*const providers.Lease) void {
     startListing(run, reactor, kind, work, lease) catch |err| {
+        listingFailed(run, kind, work.generation, err);
         endListing(run, reactor, kind, work);
-        listingFailed(run, kind, err);
     };
 }
 
@@ -1312,19 +1339,19 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     try reactor.startListing(kind, &work.fetch, request_fields, work.response.?);
 }
 
-fn listingFailed(run: *Run, kind: listing_slot.ListingSlot, err: anyerror) void {
-    if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publish(found.name, err);
+fn listingFailed(run: *Run, kind: listing_slot.ListingSlot, generation: ?u64, err: anyerror) void {
+    if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, generation, err);
     stderr.print("rui: models.dev catalog unavailable ({s}); the saved catalog stands\n", .{@errorName(err)});
 }
 
 noinline fn finishListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork) void {
     defer endListing(run, reactor, kind, work);
     const stream = &reactor.finishedListing(kind).?.stream;
-    if (stream.end().?.cause != .complete) return listingFailed(run, kind, error.ListingTransportFailed);
-    if (stream.status() != 200 and !(kind == .catalog and stream.status() == 304)) return listingFailed(run, kind, error.ListingRefused);
+    if (stream.end().?.cause != .complete) return listingFailed(run, kind, work.generation, error.ListingTransportFailed);
+    if (stream.status() != 200 and !(kind == .catalog and stream.status() == 304)) return listingFailed(run, kind, work.generation, error.ListingRefused);
     const body = work.response.?[0..@intCast(stream.responseLength())];
-    if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publish(found.name, body);
-    saveCatalogAnswer(run.shared.store, work, stream.status().?, body) catch |err| listingFailed(run, kind, err);
+    if (run.settings.providers.listed(kind)) |found| return run.shared.model_lists.publishGeneration(found.name, work.generation, body);
+    saveCatalogAnswer(run.shared.store, work, stream.status().?, body) catch |err| listingFailed(run, kind, work.generation, err);
 }
 
 noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, status: u16, body: []const u8) !void {
@@ -1341,6 +1368,7 @@ noinline fn saveCatalogAnswer(store: *store_module.Store, work: *ListingWork, st
 fn endListing(run: *Run, reactor: *provider.Reactor, kind: listing_slot.ListingSlot, work: *ListingWork) void {
     reactor.endListing(kind);
     work.auth = .none;
+    work.generation = null;
     if (work.credential) |shared| run.credentials.release(shared);
     work.credential = null;
     if (work.response) |response| pages.unmapZeroed(response);
@@ -2427,7 +2455,10 @@ noinline fn advanceListingAuthentication(run: *Run, reactor: *provider.Reactor, 
             defer worker.finish();
             startLeasedListing(run, reactor, kind, work, lease);
         },
-        .failed => |err| listingFailed(run, kind, err),
+        .failed => |err| {
+            listingFailed(run, kind, work.generation, err);
+            work.generation = null;
+        },
         .refreshed => unreachable,
     }
     return true;
@@ -3372,7 +3403,14 @@ test "a leased model list waits behind every model slot, and its lease always go
     const waiting: ExecutionSlot = .{ .model_authenticating = .{ .owner = .{ .token = undefined, .binding = undefined } } };
     var slots = [_]ExecutionSlot{waiting};
 
-    startListings(&run, &reactor, &listings);
+    _ = host.model_lists.request(null);
+    _ = host.model_lists.takeWork();
+    startListings(&run, &reactor, &listings, false);
+    const initial_generation = work.generation.?;
+    try std.testing.expectEqual(@as(?u64, initial_generation), host.model_lists.request(chatgpt));
+    _ = host.model_lists.takeWork();
+    startListings(&run, &reactor, &listings, false);
+    try std.testing.expectEqual(@as(?u64, initial_generation), work.generation);
     try std.testing.expect(work.auth == .waiting and !reactor.listingPending());
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &slots, &worker, &request, &listings));
     try std.testing.expect(slots[0].model_authenticating.requested and work.auth == .waiting);
@@ -3397,21 +3435,25 @@ test "a leased model list waits behind every model slot, and its lease always go
     worker.state = .idle;
     slots[0] = .free;
 
-    host.model_lists.set(chatgpt, .pending);
-    startListings(&run, &reactor, &listings);
+    _ = host.model_lists.request(chatgpt);
+    _ = host.model_lists.takeWork();
+    startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &slots, &worker, &request, &listings));
     try credentials.leaseInto(path, &worker.credential, &worker.work.credentials);
     worker.state = .ready;
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &slots, &worker, &request, &listings));
     try std.testing.expect(worker.state == .idle and work.auth == .none);
     try std.testing.expect(reactor.listings.get(kind) != null and work.credential != null);
-    try std.testing.expect(host.model_lists.live.get(chatgpt).? == .pending);
-    startListings(&run, &reactor, &listings);
+    try std.testing.expect(host.model_lists.live.get(chatgpt).? == .catalog_fallback);
+    startListings(&run, &reactor, &listings, false);
     try std.testing.expect(work.auth == .none);
+    listingFailed(&run, kind, work.generation, error.ListingCancelled);
     endListing(&run, &reactor, kind, work);
 
     work.url = "https://api.openai.com/v1/models";
-    startListings(&run, &reactor, &listings);
+    _ = host.model_lists.request(chatgpt);
+    _ = host.model_lists.takeWork();
+    startListings(&run, &reactor, &listings, false);
     try std.testing.expect(advanceCredentialWork(&run, &reactor, &slots, &worker, &request, &listings));
     try credentials.leaseInto(path, &worker.credential, &worker.work.credentials);
     worker.state = .ready;
