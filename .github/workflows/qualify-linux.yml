@@ -47,7 +47,7 @@ jobs:
       - name: Compile the Store gate
         run: |
           set -euo pipefail
-          rg -m 1 'model name' /proc/cpuinfo
+          grep -m 1 'model name' /proc/cpuinfo
           time -p zig build ci-build -Dci-targets=test-store -Dcpu=baseline \
             --prefix "$RUNNER_TEMP/compiled" --summary all
           ls -l "$RUNNER_TEMP/compiled/bin/"
