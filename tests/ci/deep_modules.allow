@@ -98,8 +98,6 @@ field-leak chat_info.chat_info.narrow
 field-leak client.CapturedRecord.saved
 field-leak client.HostControlObservation.facts
 field-leak client.StatusFacts.instance
-field-leak codecs/json.Reader.arrays
-field-leak codecs/json.Reader.text_bytes
 field-leak codex_credentials.Lease.record
 field-leak connection.Connection.credential
 field-leak core_tools.ReadTranscript.kinds
