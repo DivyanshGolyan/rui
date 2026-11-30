@@ -2703,7 +2703,7 @@ test "returning from a Session refreshes saved effort in facts and app settings"
         rig.overview.retired.deinit(std.testing.allocator);
     }
     _ = try preferences.update(home, .{ .reasoning_effort = .{ .set = .high } }, &.initFill(.configured));
-    rig.overview.app_session.?.frontend.?.leaving = .returned;
+    rig.overview.app_session.?.frontend.?.presence = .{ .leaving = .returned };
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     try appSessionLeft(rig.overview, &ctx, .returned);
@@ -5009,7 +5009,7 @@ test "a conversation's Upgrade waits for the conversation's running read, though
     var cancellation_line: [upgrade_status.max_line_bytes]u8 = undefined;
     try std.testing.expectEqualStrings("Upgrade cancelled; nothing changed", upgrade_status.line(overview.state.upgrade.run.?, &cancellation_line, .unicode).text);
     try std.testing.expect(overview.upgrade_report == null);
-    frontend.leaving = .returned;
+    frontend.presence = .{ .leaving = .returned };
     try appSessionLeft(overview, &ctx, .returned);
 }
 
