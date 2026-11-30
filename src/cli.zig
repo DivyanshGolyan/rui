@@ -846,8 +846,7 @@ noinline fn runUpgrade(init: std.process.Init, args: []const []const u8) !void {
     try upgrade.writeCheck(&output.interface, &checked);
     try output.flush();
     const upgrade_run = @import("upgrade_run.zig");
-    var resumed = checked.facts(if (checking) .check else .install);
-    resumed.resumed = true;
+    const resumed = checked.facts(if (checking) .check else .install, true);
     if (upgrade_run.next(resumed) == .end) switch (upgrade_run.exit(resumed)) {
         .done => return,
         .not_installable => {

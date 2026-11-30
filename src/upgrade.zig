@@ -79,12 +79,13 @@ pub const Check = struct {
     running_executable: [:0]const u8,
     path: installation_path.Observation = .{ .state = .unavailable },
 
-    pub fn facts(self: *const Check, mode: upgrade_run.Mode) upgrade_run.Facts {
+    pub fn facts(self: *const Check, mode: upgrade_run.Mode, resumed: bool) upgrade_run.Facts {
         return .{
             .mode = mode,
             .selection = .{ .ok = selectionOf(self.selected) },
             .release = .{ .ok = versionOf(self.candidate.version) },
             .census = .{ .ok = self.hosts.entries.len },
+            .resumed = resumed,
         };
     }
 
@@ -109,8 +110,7 @@ pub const Result = struct {
     }
 
     pub fn facts(self: *const Result, checked: *const Check) upgrade_run.Facts {
-        var value = checked.facts(.install);
-        value.resumed = true;
+        var value = checked.facts(.install, true);
         if (!upgrade_run.holdsRelease(value)) value.prepared = .{ .ok = {} };
         self.addFacts(&value);
         value.pinned = .{ .ok = {} };
@@ -228,11 +228,11 @@ pub fn check(init: std.process.Init, allocator: std.mem.Allocator, store: []cons
 }
 
 pub fn canInstall(checked: *const Check) bool {
-    return upgrade_run.installable(checked.facts(.install));
+    return upgrade_run.installable(checked.facts(.install, false));
 }
 
 pub fn holdsRelease(checked: *const Check) bool {
-    return upgrade_run.holdsRelease(checked.facts(.install));
+    return upgrade_run.holdsRelease(checked.facts(.install, false));
 }
 
 const ActivationProgress = struct {
@@ -251,8 +251,7 @@ const ActivationProgress = struct {
 
 pub fn install(init: std.process.Init, allocator: std.mem.Allocator, checked: *const Check, cancellation: ?*const client.Cancellation, progress: ?Progress, cleanup: *CleanupReceipts, diagnostic: *Download) !Result {
     try process.check(cancellation);
-    var facts = checked.facts(.install);
-    facts.resumed = true;
+    var facts = checked.facts(.install, true);
     if (upgrade_run.next(facts) == .end) return error.UpgradeIneligible;
     const store = try allocator.dupe(u8, checked.store);
     errdefer allocator.free(store);
@@ -366,8 +365,7 @@ pub fn hasGuidance(result: *const Result) bool {
 }
 
 pub fn writeInstalling(writer: *std.Io.Writer, checked: *const Check) !void {
-    var facts = checked.facts(.install);
-    facts.resumed = true;
+    const facts = checked.facts(.install, true);
     if (upgrade_run.holdsRelease(facts)) {
         const selected = facts.selection.?.ok.released;
         return writer.print("Rui 0.{d}.{d} is already selected; publishing it again and checking running Hosts...\n", .{ selected.schema, selected.patch });
@@ -546,6 +544,20 @@ test "SH-76 Upgrade fact conversions preserve every classified error and receipt
         try std.testing.expectEqualDeep(expected, full.published.?.ok);
         try std.testing.expectEqualDeep(expected, partial.published.?.ok);
         try std.testing.expectEqualDeep(full.hosts.?.ok, partial.hosts.?.ok);
-        try std.testing.expectEqualDeep(upgrade_run.Version{ .schema = 60, .patch = 1 }, check_value.facts(.install).release.?.ok);
+        try std.testing.expectEqualDeep(upgrade_run.Version{ .schema = 60, .patch = 1 }, check_value.facts(.install, false).release.?.ok);
     }
+}
+
+test "Check.facts reports the resumed flag its caller passes, whatever the mode" {
+    const check_value: Check = .{
+        .candidate = .{ .version = .{ .schema = 60, .patch = 1 }, .tag = "", .archive_name = "", .archive_url = "", .checksum_url = "", .sha256 = @splat(0) },
+        .selected = .{ .released = .{ .build = "/old", .version = .{ .schema = 59, .patch = 2 } } },
+        .home = "/home",
+        .store = "/store",
+        .running_executable = "/rui",
+    };
+    try std.testing.expect(check_value.facts(.install, true).resumed);
+    try std.testing.expect(check_value.facts(.check, true).resumed);
+    try std.testing.expect(!check_value.facts(.install, false).resumed);
+    try std.testing.expect(!check_value.facts(.check, false).resumed);
 }

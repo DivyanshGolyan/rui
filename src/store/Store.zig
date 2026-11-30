@@ -969,26 +969,29 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, reads_domain.inspectSession(&access, session_ref, out));
     }
 
+    const ActivityAnswer = union(enum) {
+        not_modified: change_ring.SessionToken,
+        read,
+    };
+
     pub fn activityPage(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !void {
         try request.validate();
-        if (self.unchangedSession(activitySince(request))) |token| {
-            out.not_modified = true;
-            out.token = token;
-            return;
+        const answer: ActivityAnswer = if (self.unchangedSession(activitySince(request))) |token| .{ .not_modified = token } else try self.queue().run(activityPageHeld, .{ self, request, out });
+        switch (answer) {
+            .not_modified => |token| {
+                out.not_modified = true;
+                out.token = token;
+            },
+            .read => out.not_modified = false,
         }
-        return self.queue().run(activityPageHeld, .{ self, request, out });
     }
 
-    fn activityPageHeld(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !void {
+    fn activityPageHeld(self: *Store, request: *const activity_read.ActivityPage, out: *activity_facts.Page) !ActivityAnswer {
         try request.validate();
         const entry = try enter(self, .none);
         defer entry.release();
         const generation = self.commitGeneration();
-        if (self.unchangedSessionHeld(activitySince(request), generation)) |token| {
-            out.not_modified = true;
-            out.token = token;
-            return;
-        }
+        if (self.unchangedSessionHeld(activitySince(request), generation)) |token| return .{ .not_modified = token };
         var access: ReadAccess = .open(&entry);
         defer access.deinit();
         try entry.finish(Ordinary.page, reads_domain.activityPage(&access, request, out));
@@ -998,6 +1001,7 @@ pub const Store = struct {
             .generation = generation,
             .session = request.session.slice()[0..session_id.bytes].*,
         };
+        return .read;
     }
 
     pub fn searchActivity(self: *Store, request: *const activity_read.ActivitySearch, out: *activity_facts.Search) !void {

@@ -223,9 +223,7 @@ const OwnedFile = struct {
             if (self.published) return;
             try self.file.?.setLength(io, 0);
             self.close(io);
-            scratch.budget.release(self.charged);
-            self.charged = 0;
-            self.published = true;
+            self.settle(scratch, .deleted);
             return;
         }
         self.close(io);
@@ -237,7 +235,15 @@ const OwnedFile = struct {
             error.FileNotFound => {},
             else => return err,
         };
-        scratch.budget.release(self.charged);
+        self.settle(scratch, .deleted);
+    }
+
+    const Disposition = enum { deleted, adopted };
+
+    // The one place a file becomes published: its bytes left the scratch
+    // budget only when deleted; an adopted file's charge moved to the spill.
+    fn settle(self: *OwnedFile, scratch: Scratch, disposition: Disposition) void {
+        if (disposition == .deleted) scratch.budget.release(self.charged);
         self.charged = 0;
         self.published = true;
     }
@@ -253,8 +259,7 @@ const CaptureAdoption = struct {
         if (self.capture.injectedCleanupFault(self.scratch)) return null;
         self.capture.close(self.scratch.io);
         const spill = output_retention.Spill.adopt(self.queue, self.capture.name.slice(), self.capture.charged) orelse return null;
-        self.capture.charged = 0;
-        self.capture.published = true;
+        self.capture.settle(self.scratch, .adopted);
         return spill;
     }
 };
@@ -1634,6 +1639,29 @@ test "a capture is sealed exactly when its file holds the bytes charged to it" {
         try std.testing.expect(budget.charge(case.charged));
         try std.testing.expectEqual(case.sealed, file.sealed(std.testing.io));
     }
+}
+
+test "a deleted owned file releases its charge and publishes, an adopted one keeps its charge" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var used: std.atomic.Value(u64) = .init(0);
+    const budget = ScratchBudget{ .used = &used, .limit = 64 };
+    const scratch: Scratch = .{ .io = std.testing.io, .path = root, .budget = budget };
+    var deleted = try createOwnedFile(scratch, .@"bash-stdout", 1, 1, .none);
+    try std.testing.expect(budget.charge(5));
+    deleted.charged = 5;
+    try deleted.cleanup(scratch);
+    try std.testing.expect(deleted.published);
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+    var adopted = try createOwnedFile(scratch, .@"bash-stdout", 2, 1, .none);
+    defer adopted.cleanup(scratch) catch {};
+    try std.testing.expect(budget.charge(5));
+    adopted.charged = 5;
+    adopted.settle(scratch, .adopted);
+    try std.testing.expect(adopted.published);
+    try std.testing.expectEqual(@as(u64, 5), used.load(.acquire));
 }
 
 test "retired execution is independent of outstanding capture reclamation" {
