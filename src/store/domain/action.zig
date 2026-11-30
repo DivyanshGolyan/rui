@@ -166,25 +166,33 @@ fn nonBashCallSql(comptime first: u8) []const u8 {
     return "(" ++ coreCallSql(first) ++ " OR EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.notDefaultTest("tool.owner", "tool.name") ++ "))";
 }
 
-fn messageDeclinesApprovalWithIndexSql(comptime action: []const u8, comptime index: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM message_admission m" ++ index ++ " WHERE m.session_ref=" ++ action ++ ".session_ref AND " ++ rules.render(sourced_input.message("m")) ++ " AND m.admission_position>" ++ action ++ ".approval_position)";
+/// A person's or peer's Message arrived after the approval was asked, which declines it; `index` names the hint the statement reads it by.
+fn messageDeclinesApproval(comptime action: []const u8, comptime index: ?[]const u8) rules.Expr {
+    return rules.of("EXISTS(SELECT 1 FROM message_admission m @index({index}) WHERE m.session_ref={action}.session_ref AND {message} AND m.admission_position>{action}.approval_position)", .{
+        .index = index,
+        .action = action,
+        .message = sourced_input.message("m"),
+    });
 }
 
-pub fn messageDeclinesApprovalSql(comptime action: []const u8) []const u8 {
-    return messageDeclinesApprovalWithIndexSql(action, "");
+/// An approval can still take a person's decision: unauthorized, unresolved, its Turn open or the Action backgrounded, and no Message declined it.
+pub fn externalDecisionEligible(comptime action: []const u8, comptime turn: []const u8) rules.Expr {
+    return rules.of("{action}.authorized=0 AND {action}.resolution_code IS NULL AND ({turn}.outcome_code IS NULL OR {action}.background_position IS NOT NULL) AND NOT {declines}", .{
+        .action = action,
+        .turn = turn,
+        .declines = messageDeclinesApproval(action, "message_admission_position"),
+    });
 }
 
-test "automatic Message denial keeps its original selection predicate" {
-    const actual = comptime messageDeclinesApprovalSql("action");
+test "approval rules render the text the approval statements were built from" {
     try std.testing.expectEqualStrings(
         "EXISTS(SELECT 1 FROM message_admission m WHERE m.session_ref=action.session_ref AND m.source_kind IN (1,2) AND m.admission_position>action.approval_position)",
-        actual,
+        comptime rules.render(messageDeclinesApproval("action", null)),
     );
-}
-
-pub fn externalDecisionEligibleSql(comptime action: []const u8, comptime turn: []const u8) []const u8 {
-    return action ++ ".authorized=0 AND " ++ action ++ ".resolution_code IS NULL AND (" ++ turn ++ ".outcome_code IS NULL OR " ++ action ++ ".background_position IS NOT NULL) AND NOT " ++
-        messageDeclinesApprovalWithIndexSql(action, " @index(message_admission_position)");
+    try std.testing.expectEqualStrings(
+        "a.authorized=0 AND a.resolution_code IS NULL AND (t.outcome_code IS NULL OR a.background_position IS NOT NULL) AND NOT EXISTS(SELECT 1 FROM message_admission m @index(message_admission_position) WHERE m.session_ref=a.session_ref AND m.source_kind IN (1,2) AND m.admission_position>a.approval_position)",
+        comptime rules.render(externalDecisionEligible("a", "t")),
+    );
 }
 
 fn stopSelects(comptime action: []const u8, comptime operation: []const u8) rules.Expr {
@@ -278,7 +286,7 @@ const next_core_action = rsql.Read(.{
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.authorized=0 AND action.resolution_code IS NULL AND action.approval_position IS NOT NULL " ++
         "AND ((active.outcome_code IS NULL AND active.operation_id=operation.operation_id) OR action.background_position IS NOT NULL) AND NOT " ++ rules.render(actionStopped("action", "operation")) ++ " " ++
-        "AND " ++ messageDeclinesApprovalSql("action") ++ " " ++
+        "AND " ++ rules.render(messageDeclinesApproval("action", null)) ++ " " ++
         "UNION ALL SELECT action.action_id,action.parent_operation_id,operation.turn_id,s.session_ref AS session,action.background_position IS NOT NULL AS background,0 AS auto_deny,'read_image' AS tool " ++
         "FROM action_operation action @index(action_operation_executable) JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
         "JOIN turn active ON active.turn_id=operation.turn_id JOIN session s ON s.session_ref=action.session_ref " ++

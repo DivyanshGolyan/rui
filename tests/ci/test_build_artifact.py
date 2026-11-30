@@ -239,7 +239,7 @@ fi
                                                 digest='sha256:' + hashlib.sha256(download).hexdigest()))
         destination = self.root / 'extracted'
         destination.mkdir()
-        actor = build_artifact.fetch_linux_release('345', version, destination)
+        actor = build_artifact.fetch_native_release('345', 'linux-x86_64', version, destination)
         # The ordinary fixture receipt cannot satisfy a separately supplied release.
         build_artifact.restore(['101'], ['test'], release_actor=actor)
         binaries = build_artifact.roots()['binaries']
@@ -249,7 +249,29 @@ fi
         self.assertEqual(self.gates(), ['consumer'])
         self.downloads['345'][1]['workflow_run']['id'] = 124
         with self.assertRaisesRegex(ValueError, 'Foreign or expired artifact'):
-            build_artifact.fetch_linux_release('345', version, destination)
+            build_artifact.fetch_native_release('345', 'linux-x86_64', version, destination)
+
+    def test_exact_darwin_release_installs_without_a_linux_companion(self):
+        name = 'rui-0.80.0-darwin-arm64'
+        release = self.root / 'rui'
+        release.write_text('#!/bin/sh\nprintf "rui 0.80.0 (source)\\n"\n')
+        release.chmod(0o755)
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode='w:gz') as archived:
+            archived.add(release, arcname=f'{name}/bin/rui')
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, 'w') as zipped:
+            zipped.writestr(name + '.tar.gz', payload.getvalue())
+        download = output.getvalue()
+        self.downloads['345'] = (download, dict(name='rui-darwin-arm64', expired=False, workflow_run=dict(id=123),
+                                                digest='sha256:' + hashlib.sha256(download).hexdigest()))
+        destination = self.root / 'extracted'
+        destination.mkdir()
+        actor = build_artifact.fetch_native_release('345', 'darwin-arm64', '0.80.0', destination)
+        binaries = build_artifact.roots()['binaries']
+        build_artifact.install_release_actor(actor, binaries, linux=False)
+        self.assertEqual((binaries / build_artifact.RELEASE_EXECUTABLE).read_bytes(), release.read_bytes())
+        self.assertFalse((binaries / 'rui.debug').exists())
 
     def test_stalled_download_retries_once_from_empty_then_verifies_producer(self):
         for failure in ('curl stall', 'subprocess timeout'):

@@ -1042,7 +1042,8 @@ def plan(selection, *, event_name, draft, promotion, change_kind, compile_only, 
         self.assertIn('linux_archive', job_needs(suites))
         self.assertIn('linux_fallback', job_needs(suites))
         self.assertEqual(job_needs(job(workflow, 'linux_early_units')), ['plan', 'linux_build_unit'])
-        self.assertNotIn('other_archives', job_needs(suites))
+        self.assertNotIn('linux_arm_archive', job_needs(suites))
+        self.assertNotIn('darwin_archive', job_needs(suites))
 
         def condition(body, needs, version):
             expression = re.search(r"(?m)^    if: \$\{\{ (.*) \}\}$", body)[1]
@@ -1244,6 +1245,19 @@ class JobGraphTest(unittest.TestCase):
 
 
 class ReleaseFlowTest(unittest.TestCase):
+    def test_successful_darwin_job_without_artifact_cannot_qualify_release(self):
+        collector = job(CHECK.read_text(), 'release_checks')
+        script = step_script(collector, 'Collect the required release results for the qualification verdict')
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / 'results'
+            results = dict(REQUIRED='success success success', PLANNED='success success success success',
+                           DARWIN_RESULT='success', VERSION='0.80.0', GITHUB_OUTPUT=str(output))
+            for artifact in ('', '123'):
+                with self.subTest(artifact=artifact):
+                    output.unlink(missing_ok=True)
+                    subprocess.run(['bash', '-euc', script], env=dict(results, DARWIN_ARTIFACT=artifact), check=True)
+                    self.assertEqual('failure' not in output.read_text(), bool(artifact))
+
     def test_no_second_promotion_authority_or_global_issue_hold_remains(self):
         for name in ('.github/workflows/auto-land.yml', 'tests/ci/auto_land.py',
                      'tests/ci/stable_hold.py', 'tests/ci/test_stable_hold.py'):
@@ -1357,7 +1371,8 @@ class ReleaseFlowTest(unittest.TestCase):
         self.assertIn("github.ref == 'refs/heads/main'", release_plan)
         self.assertEqual(job_needs(selected), ['release_plan'])
         build = job(check, 'release_build')
-        self.assertEqual(job_needs(build), ['linux_archive', 'other_archives'])
+        archives = ['linux_archive', 'linux_arm_archive', 'darwin_archive']
+        self.assertEqual(job_needs(build), archives)
         self.assertIn('uses: ./.github/workflows/release-build.yml', build)
         self.assertIn('sha: ${{ inputs.promotion-head }}', build)
         for name, workflow in (('upgrade', 'previous-release-upgrade.yml'), ('renderer', 'renderer-contracts.yml')):
@@ -1365,10 +1380,10 @@ class ReleaseFlowTest(unittest.TestCase):
             self.assertIn(f'uses: ./.github/workflows/{workflow}', body)
             self.assertIn('${{ inputs.promotion-head }}', body)
             self.assertIn('batch-base: ${{ inputs.base }}', body)
-            self.assertEqual(job_needs(body), ['linux_archive', 'other_archives'])
+            self.assertEqual(job_needs(body), archives)
             self.assertIn('release-version: ${{ inputs.release-version }}', body)
         outcomes = job(check, 'release_checks')
-        for gate in ('linux_archive', 'other_archives', 'release_build', 'upgrade', 'renderer', 'memory'):
+        for gate in (*archives, 'release_build', 'upgrade', 'renderer', 'memory'):
             self.assertIn(gate, job_needs(outcomes))
             self.assertIn(f'${{{{ needs.{gate}.result }}}}', outcomes)
         qualified = job(text, 'qualified')

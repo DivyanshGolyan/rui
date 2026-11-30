@@ -61,10 +61,14 @@ const continues_with_input_sql =
     "(" ++ store_schema.oneOf("current.resolution_code", &turn_policy.continues_with_input) ++ " OR (" ++ complete_tool_results_sql ++ "))";
 pub const continues_without_input_sql =
     "(" ++ store_schema.oneOf("current.resolution_code", &turn_policy.continues_without_input) ++ " OR (" ++ complete_tool_results_sql ++ "))";
-fn queuedInputSql(comptime message: []const u8) []const u8 {
-    return message ++ ".turn_id IS NULL AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("{m}.session_ref", .{ .m = message }), rules.of("{m}.admission_id<=source_stop.admission_cutoff", .{ .m = message })));
+/// Input waits for a Turn: no Turn has taken it, and no stop of its Session covers it.
+fn queuedInput(comptime message: []const u8) rules.Expr {
+    return rules.of("{m}.turn_id IS NULL AND NOT {stopped}", .{
+        .m = message,
+        .stopped = action_domain.sessionStopped(rules.of("{m}.session_ref", .{ .m = message }), rules.of("{m}.admission_id<=source_stop.admission_cutoff", .{ .m = message })),
+    });
 }
-const queued_input_sql = queuedInputSql("m");
+const queued_input_sql = rules.render(queuedInput("m"));
 const open_turn_takes_input_sql =
     "EXISTS(" ++
     " SELECT 1 FROM turn active JOIN model_operation current ON current.operation_id=active.operation_id AND current.session_ref=active.session_ref " ++
@@ -868,7 +872,7 @@ const continue_turn = rsql.Write(.{
 });
 
 const bind_messages = rsql.Write(.{
-    .sql = "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND admission_id<=?3 AND " ++ queuedInputSql("message_admission"),
+    .sql = "UPDATE message_admission SET turn_id=?1 WHERE session_ref=@session(?2) AND admission_id<=?3 AND " ++ rules.render(queuedInput("message_admission")),
     .Args = struct { turn_id: u64, session: rsql.SessionHead, cutoff: u64 },
     .expect = .{ .counted = .{ .otherwise = error.SelectionChanged } },
 });
@@ -876,8 +880,9 @@ const bind_messages = rsql.Write(.{
 const entry_columns = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_admission_id,source_kind," ++
     "source_revision,source_operation_id,content_id,recorded_at) ";
 
-fn selectedBeforeSql(comptime ahead: []const u8) []const u8 {
-    return "prior.session_ref=" ++ ahead ++ ".session_ref AND prior.turn_id=?2 AND prior.admission_id>=?4 AND prior.admission_id<" ++ ahead ++ ".admission_id";
+/// An earlier input of the same Turn's selection: same Session, bound to Turn ?2, from admission ?4 up to `ahead`.
+fn selectedBefore(comptime ahead: []const u8) rules.Expr {
+    return rules.of("prior.session_ref={ahead}.session_ref AND prior.turn_id=?2 AND prior.admission_id>=?4 AND prior.admission_id<{ahead}.admission_id", .{ .ahead = ahead });
 }
 
 const project_messages = rsql.Write(.{
@@ -887,7 +892,7 @@ const project_messages = rsql.Write(.{
     .Args = struct { session: rsql.SessionHead, turn_id: u64, position_base: u64, first_admission: u64 },
     .expect = .{ .counted = .{ .otherwise = error.ProjectionFailed } },
 });
-const prior_skills_sql = "(SELECT count(*) FROM message_admission prior JOIN message_skill k ON k.admission_id=prior.admission_id WHERE " ++ selectedBeforeSql("m") ++ ")";
+const prior_skills_sql = "(SELECT count(*) FROM message_admission prior JOIN message_skill k ON k.admission_id=prior.admission_id WHERE " ++ rules.render(selectedBefore("m")) ++ ")";
 
 const project_skills = rsql.Write(.{
     .sql = "INSERT INTO conversation_entry(session_ref,entry_ordinal,session_position,entry_kind,turn_id,source_skill_admission_id,source_skill_position,content_id,recorded_at) " ++
@@ -1529,4 +1534,9 @@ fn validateBlockedToolCalls(reader: anytype) !void {
 
 fn queueBlockedToolCalls(reader: anytype, check: *reads_domain.ToolOutcomeCheck) void {
     reader.readEach(blocked_tool_calls, .{}, std.math.maxInt(u64), check);
+}
+
+test "queued-input rules render the text the admission statements were built from" {
+    try std.testing.expectEqualStrings("m.turn_id IS NULL AND NOT (EXISTS(SELECT 1 FROM session_stop source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref=m.session_ref AND owed.settled=0))", comptime rules.render(queuedInput("m")));
+    try std.testing.expectEqualStrings("prior.session_ref=m.session_ref AND prior.turn_id=?2 AND prior.admission_id>=?4 AND prior.admission_id<m.admission_id", comptime rules.render(selectedBefore("m")));
 }
