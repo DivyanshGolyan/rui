@@ -25,6 +25,7 @@ pub const Props = struct {
     tail: ?vxfw.Widget = null,
     latest_ending: ?resident.LatestEnding = null,
     retry_actionable: bool = false,
+    steps_running: bool = false,
 };
 
 const Look = struct {
@@ -66,13 +67,14 @@ pub const Handler = struct {
     on_notice: *const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void,
     on_scroll: *const fn (*anyopaque, *vxfw.EventContext, up: bool) anyerror!void,
     on_click: ?*const fn (*anyopaque, *vxfw.EventContext, resident.Point) anyerror!void = null,
+    on_fold: ?*const fn (*anyopaque, *vxfw.EventContext, resident.FoldHit) anyerror!void = null,
     on_retry: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     quote: ?struct {
         begin: *const fn (*anyopaque) ?SessionInput.Insertion,
         insert: *const fn (*anyopaque, *vxfw.EventContext, SessionInput.Insertion, []const u8) anyerror!void,
     } = null,
 };
-pub const Openable = union(enum) { message: View.Collapsed, session: [6]u8, tool: resident.Key };
+pub const Openable = union(enum) { message: View.Collapsed, session: [6]u8, tool: resident.Key, fold: resident.FoldHit };
 const Cell = struct { row: i32, col: i32 };
 const Spot = struct { start: resident.Point, end: resident.Point };
 const QuoteFrame = struct {
@@ -124,7 +126,7 @@ pub fn present(self: *Self, props: Props) void {
 }
 
 pub fn presentation(self: *const Self) resident.Presentation {
-    return .{ .latest_ending = self.props.latest_ending, .retry_actionable = self.props.retry_actionable, .message_note = self.props.message_note };
+    return .{ .latest_ending = self.props.latest_ending, .retry_actionable = self.props.retry_actionable, .message_note = self.props.message_note, .unicode = self.props.caps.unicode, .steps_running = self.props.steps_running };
 }
 
 fn layout(self: *const Self) viewport.Layout {
@@ -284,6 +286,7 @@ pub fn openable(self: *Self, gpa: std.mem.Allocator) !?Openable {
     while (row > 0) {
         row -= 1;
         const position = positions[row] orelse continue;
+        if (self.foldHit(position)) |hit| return .{ .fold = hit };
         if (self.window.document.toolHeading(position.offset)) return .{ .tool = self.window.pointAt(position.offset).?.key };
         self.paintRow(cells, position);
         var column: usize = cells.len;
@@ -315,6 +318,10 @@ fn laidVisible(self: *const Self) Feed.Visible {
 
 fn rowPosition(self: *const Self, row: u16) ?viewport.Position {
     return self.window.positionAtWith(self.laidVisible(), row, self.layout(), self.presentation());
+}
+
+fn foldHit(self: *const Self, position: viewport.Position) ?resident.FoldHit {
+    return self.window.foldAt(position, self.presentation(), self.layout());
 }
 
 fn laidRows(self: *const Self) resident.Window.Rows {
@@ -578,6 +585,10 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 if (handler.on_open) |open| try open(handler.userdata, ctx, peer);
                 return;
             }
+            if (self.rowPosition(@intCast(at.row))) |position| if (self.foldHit(position)) |hit| {
+                if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit);
+                return;
+            };
             if (handler.on_click) |click| try click(handler.userdata, ctx, held.anchor.start);
         },
         .motion => {},
@@ -681,13 +692,14 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
     for (0..surface.size.height) |row| {
         const position = (rows.next() orelse break) orelse continue;
         const point = self.window.pointAt(position.offset);
-        const open_row = handler.on_click != null and (self.window.document.toolHeading(position.offset) or (if (point) |p| self.messageAt(p) != null else false));
+        const fold = if (handler.on_fold != null) self.foldHit(position) else null;
+        const open_row = fold != null or (handler.on_click != null and (self.window.document.toolHeading(position.offset) or (if (point) |p| self.messageAt(p) != null else false)));
         const retry = if (handler.on_retry != null) self.window.retryColumns(position, scratch, self.presentation()) else null;
         const cells = surface.buffer[row * surface.size.width ..][0..surface.size.width];
         if (open_row) {
             const rect: Hover.Rect = .{ .row = @intCast(row), .width = surface.size.width };
             try targets.append(arena, rect);
-            const open = self.colour and self.window.document.toolIsOpen(position.offset);
+            const open = fold == null and self.colour and self.window.document.toolIsOpen(position.offset);
             if (!open and self.hover.contains(rect)) for (cells) |*cell| {
                 cell.style = Hover.look(cell.style, self.look.hover_style);
             };
@@ -855,7 +867,7 @@ test "FeedView retry tail is frame-local, latest-key-only and gated by cause and
                 try expected.append(if (expected_hint) "× Provider unreachable · ctrl+r retries\n" else words);
                 try expected.prepare();
                 const rows = expected.lineRows(.{ .width = @intCast(width), .method = .unicode }, 0);
-                try std.testing.expectEqual(@as(u32, rows) + window.gapAfter(index), window.dimensions[index].lines[0]);
+                try std.testing.expectEqual(@as(u32, rows) + window.gapAfter(index, view.presentation()), window.dimensions[index].lines[0]);
                 var top: u32 = anchor.visible(window.dimensions[0..window.count], 180).pad;
                 for (window.dimensions[0..index]) |before| for (before.lines) |height| {
                     top += height;
@@ -1158,6 +1170,77 @@ test "FeedView open tool heading keeps its selection background under the pointe
         for (0..40) |col| try std.testing.expectEqual(case.bg, hovered.readCell(@intCast(col), case.row).style.bg);
         try std.testing.expectEqual(selection, hovered.readCell(0, 0).style.bg);
     }
+}
+
+test "FeedView steps fold: a header click or Ctrl-O opens the group and a step click reports that step" {
+    const Actions = struct {
+        hits: usize = 0,
+        last: ?resident.FoldHit = null,
+        fn fold(raw: *anyopaque, _: *vxfw.EventContext, hit: resident.FoldHit) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.hits += 1;
+            self.last = hit;
+        }
+    };
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    const fold = @import("tool_fold.zig");
+    var read: viewport.Sized(256, true) = .{};
+    try read.append(fold.heading_marker ++ "Read the project configuration file\n");
+    try read.prepare();
+    var build: viewport.Sized(256, true) = .{};
+    try build.append(fold.heading_marker ++ "Run zig build\n");
+    try build.prepare();
+    var edit: viewport.Sized(256, true) = .{};
+    try edit.append(fold.heading_marker ++ "Edit b.zig\n");
+    try edit.prepare();
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
+        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&build), .tight = true, .at = 115, .step = .failed },
+        .{ .key = .{ .position = 40 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 160, .step = .ok },
+        .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+    });
+    var anchor: Feed = .{};
+    var actions: Actions = .{};
+    var view: Self = .{
+        .window = window,
+        .anchor = &anchor,
+        .handler = .{ .userdata = &actions, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+    };
+    view.present(.{ .caps = .{ .width = .unicode } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+
+    // Closed: user, one header row, assistant. The steps are hidden, so Ctrl-O can only reach the group.
+    _ = try testFrame(&view, arena.allocator(), 40, 3);
+    try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, (try view.openable(arena.allocator())).?.fold);
+
+    // A click on the header opens the group.
+    try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .release);
+    try std.testing.expectEqual(@as(usize, 1), actions.hits);
+    try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, actions.last.?);
+
+    // Open: the steps are rows 2 to 4. A click on the read step reports that step.
+    try window.toggleGroup(.{ .position = 20 });
+    _ = try testFrame(&view, arena.allocator(), 40, 6);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 3 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 3 }, .release);
+    try std.testing.expectEqual(@as(usize, 2), actions.hits);
+    try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 20 } }, actions.last.?);
+
+    // Ctrl-O takes the lowest openable row, the edit step; the assistant row below it is not a target.
+    try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 40 } }, (try view.openable(arena.allocator())).?.fold);
+    try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .release);
+    try std.testing.expectEqual(@as(usize, 2), actions.hits);
+
+    // Closing the group from the header hides the steps again.
+    try window.toggleGroup(.{ .position = 20 });
+    _ = try testFrame(&view, arena.allocator(), 40, 3);
+    try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, (try view.openable(arena.allocator())).?.fold);
 }
 
 test "SUI-189 FeedView underlines a complete visible Session link" {

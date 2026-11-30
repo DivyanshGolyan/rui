@@ -355,7 +355,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender, .colour = screen.colour };
     self.startInput();
     self.submission = .{ .io = init.io, .store = store, .session = session, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
-    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
+    self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_fold = appFold, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = &self.input.editors[self.input.active] } };
     self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
@@ -879,6 +879,20 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !vo
     try self.afterInput(ctx);
 }
 
+fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.presence != .here or self.pagePlace() == .elsewhere) return;
+    self.shown_notice.dismiss();
+    if (self.upgradeHeld()) {
+        self.notice = session_upgrade.refusal(self.upgradePhase());
+    } else {
+        self.dropMessageRequest();
+        self.foldOpen(hit);
+    }
+    ctx.redraw = true;
+    try self.afterInput(ctx);
+}
+
 fn appRetry(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.retryable() == null) return;
@@ -1292,6 +1306,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .tail = chrome.activityWidget(),
         .latest_ending = self.live.latest_ending,
         .retry_actionable = self.retryable() != null,
+        .steps_running = self.live.work.state.progress() != null,
     });
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     const list_visible = self.app_hooks.root.listVisible();
@@ -2975,9 +2990,27 @@ fn expand(self: *Self) !?[session_id.bytes]u8 {
             self.toggleTool(key);
             return null;
         },
+        .fold => |hit| {
+            self.foldOpen(hit);
+            return null;
+        },
     };
     self.openCollapsed(target);
     return null;
+}
+
+fn foldOpen(self: *Self, hit: feed_window.FoldHit) void {
+    switch (hit) {
+        .step => |key| self.toggleTool(key),
+        .group => |key| self.toggleGroup(key),
+    }
+}
+
+fn toggleGroup(self: *Self, key: feed_window.Key) void {
+    self.screen.feed.toggleGroup(key) catch {
+        self.notice = Say.attention("64 groups are open; close one to open another.");
+        return;
+    };
 }
 
 fn toggleTool(self: *Self, key: feed_window.Key) void {
@@ -3303,7 +3336,7 @@ fn showStaged(self: *Self) !void {
                 target_count += 1;
             }
         }
-        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key };
+        const entry: feed_window.Entry = .{ .key = row.key, .text = feed_window.Text.fromDocument(document), .tight = row.tight, .provisional = row.provisional, .messages = targets[0..target_count], .message_key = row.message_key, .at = row.at, .step = row.step };
         if (!self.insertFeed(entry, backward)) {
             complete = false;
             break;
@@ -8725,7 +8758,7 @@ test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a pr
     _ = try held.draw();
     _ = try held.self.expand();
     try std.testing.expectEqualDeep(target, held.self.expansion.queued.ready.target.message);
-    held.screen.feed.opened.set(.{ .position = 40 }, true);
+    held.screen.feed.opened = try held.screen.feed.opened.update(.{ .toggle = .{ .position = 40 } });
     held.screen.feed.trim(1, 0);
     held.screen.anchor.anchor = .{ .at = .{ .key = .{ .position = 50 } } };
     try fixture.page(.fill_above, &.{.{ .key = 40, .text = summary, .target = target }}, true, false);
@@ -9523,6 +9556,28 @@ test "SessionFrontend capped answer Ctrl-O opens the whole authenticated source"
     try std.testing.expect(std.mem.indexOf(u8, held.screen.staging.text(), source) != null);
 }
 
+test "SessionFrontend steps fold: a group toggle starts no read and a step toggle queues its tool read" {
+    const held = try HeldFrontend.create();
+    defer held.destroy();
+    const self = &held.self;
+    const group: feed_window.Key = .{ .position = 20 };
+    const step: feed_window.Key = .{ .position = 40 };
+
+    self.foldOpen(.{ .group = group });
+    try std.testing.expect(self.screen.feed.groupOpen(group));
+    try std.testing.expect(self.expansion.queued == .none);
+
+    self.foldOpen(.{ .group = group });
+    try std.testing.expect(!self.screen.feed.groupOpen(group));
+    try std.testing.expect(self.expansion.queued == .none);
+
+    self.foldOpen(.{ .step = step });
+    try std.testing.expect(self.expansion.queued == .ready);
+    const opened = self.expansion.queued.ready.target.tool;
+    try std.testing.expect(opened.open);
+    try std.testing.expectEqual(step, opened.key);
+}
+
 test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, closes it, and reloads it open" {
     const io = std.testing.io;
     const held = try HeldFrontend.create();
@@ -9648,7 +9703,7 @@ test "SUI-126 SessionFrontend tool row Ctrl-O opens saved output in place, close
     try std.testing.expect(!window.opened.has(key));
     try std.testing.expect(!window.document.toolIsOpen(window.entries[window.indexOf(key).?].offset));
     var position: u64 = 100;
-    while (!window.opened.full()) : (position += 1) window.opened.set(.{ .position = position }, true);
+    while (!window.opened.full()) : (position += 1) window.opened = try window.opened.update(.{ .toggle = .{ .position = position } });
     try held.keys("\x0f");
     try held.settle();
     try std.testing.expect(self.expansion.queued == .none);

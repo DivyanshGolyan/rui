@@ -918,14 +918,26 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn copyLine(self: *Self, source: anytype, start: usize, end: usize, tail: []const []const u8) void {
+            self.copyLineAround(source, start, end, &.{}, tail);
+        }
+
+        /// Copies source bytes start..end as one line, with plain head and tail pieces around them.
+        pub fn copyLineAround(self: *Self, source: anytype, start: usize, end: usize, head: []const []const u8, tail: []const []const u8) void {
             std.debug.assert(!source.escapeOwed());
-            const head = end - start;
-            var count = head;
+            const body = end - start;
+            var count = body;
+            for (head) |piece| count += piece.len;
             for (tail) |piece| count += piece.len;
             std.debug.assert(count < limit);
-            @memcpy(self.bytes[0..head], source.bytes[start..end]);
-            if (styled) @memcpy(self.styles[0..head], source.styles[start..end]);
-            var at = head;
+            var at: usize = 0;
+            for (head) |piece| {
+                @memcpy(self.bytes[at..][0..piece.len], piece);
+                if (styled) @memset(self.styles[at..][0..piece.len], 0);
+                at += piece.len;
+            }
+            @memcpy(self.bytes[at..][0..body], source.bytes[start..end]);
+            if (styled) @memcpy(self.styles[at..][0..body], source.styles[start..end]);
+            at += body;
             for (tail) |piece| {
                 @memcpy(self.bytes[at..][0..piece.len], piece);
                 if (styled) @memset(self.styles[at..][0..piece.len], 0);
@@ -936,6 +948,17 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             self.length = at + 1;
             self.width_method = source.width_method;
             self.escaped = self.currentMark();
+        }
+
+        /// Cells in start..end that are drawn: hidden address bytes count nothing.
+        pub fn cellsBetween(self: *const Self, start: usize, end: usize) usize {
+            const text_bytes = self.bytes[start..end];
+            var cells: usize = 0;
+            var clusters = unicode.graphemeIterator(text_bytes);
+            while (clusters.next()) |cluster| {
+                if (!self.hidden(start + cluster.start)) cells += gwidth.gwidth(cluster.bytes(text_bytes), self.width_method);
+            }
+            return cells;
         }
     };
 }

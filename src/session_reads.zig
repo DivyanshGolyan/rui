@@ -44,7 +44,24 @@ pub const RenderedRow = struct {
     message_key: ?[36]u8 = null,
     excluded_key: ?[36]u8 = null,
     queue_terminal: bool = false,
+    at: u64 = 0,
+    step: ?tool_fold.Outcome = null,
 };
+
+/// The outcome a settled tool step contributes to a run of steps; needs_you and active rows are not steps.
+fn stepOutcome(value: anytype) ?tool_fold.Outcome {
+    const sign = switch (value) {
+        .tool_result => |result| result.presentation.sign,
+        .hosted_call => |hosted| hosted.presentation.sign,
+        else => return null,
+    };
+    return switch (sign) {
+        .finished, .sent => .ok,
+        .failed => .failed,
+        .stopped => .other,
+        .needs_you, .active => null,
+    };
+}
 
 pub const ConfigureAttempt = union(enum) { edit: ChatInfo.Edit, slash: []u8 };
 pub const Configure = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, ConfigureAttempt) anyerror!@import("configure_outcome.zig").Outcome;
@@ -560,6 +577,8 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             .length = 0,
             .tight = false,
             .provisional = pending,
+            .at = item.at,
+            .step = stepOutcome(item.value),
             .queue_terminal = switch (item.value) {
                 .user => |message| message.origin == .person and message.state == .applied,
                 .stop => true,
@@ -2022,7 +2041,7 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
             for (entries) |entry| try testing.expectEqualStrings(entry.text.bytes, window.text(entry.key).bytes);
             _ = window.heights(.{ .width = 40, .method = .unicode });
             @memset(&cells, .{});
-            window.draw(.{ .first = 0 }, pane, true, .{}, .{});
+            window.draw(.{ .first = 0 }, pane, true, .{}, .{}, null);
             var row: u16 = 0;
             for (order, 0..) |kind, at| {
                 if (at != 0 and !((kinds[order[at - 1]].packed_ and kinds[kind].packed_) or
