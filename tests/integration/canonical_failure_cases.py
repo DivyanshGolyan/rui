@@ -616,9 +616,9 @@ def permission_read_cases(state):
             os.write(master, b"\x0f")
             human.read_terminal(master, "host_busy", timeout=10)
             output = human.current_screen(master)
-            from human_cli_fixture import chat_footer_row
+            from human_cli_fixture import footer_text
             notice = "! Tool output unavailable. HTTP 503; type: busy; code: host_busy"
-            assert output.split("\n")[chat_footer_row(output)].endswith(notice), output
+            assert footer_text(output).endswith(notice), output
             assert output.count(notice) == 1, output
             assert caller.poll() is None, output
             os.write(master, b"\x03")

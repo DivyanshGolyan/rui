@@ -88,34 +88,41 @@ class TerminalProcessTest(unittest.TestCase):
                     self.assertFalse(capture.draft("", 2))
 
 
-    def test_composer_rules_follow_rendered_junctions(self):
-        from human_cli_fixture import composer_bounds, composer_line, chat_footer_row, footer_click, pane_content
+    def test_composer_box_follows_rendered_edges(self):
+        from human_cli_fixture import composer_bounds, composer_line, chat_footer_row, footer_click, footer_text, pane_content
+        from terminal_screen import BOX_BOTTOM, BOX_TOP, VERTICAL_DIVIDER
 
-        for horizontal, vertical, crossing, ending, prompt in (("┄", "┆", "┼", "┤", "›"), ("─", "│", "┼", "┤", "›"),
-                                                                  ("-", "|", "+", "+", ">")):
-            with self.subTest(horizontal=horizontal):
-                left = " " * 40
-                screen = "\n".join((horizontal * 40 + ending + " " * 20,
-                                    left + vertical + horizontal * 30,
-                                    left + vertical + " " + prompt + " literal │ and +",
-                                    horizontal * 40 + crossing + horizontal * 30,
-                                    left + vertical + " model · low"))
-                self.assertEqual(composer_bounds(screen), (1, 3))
-                self.assertEqual(composer_line(screen, 2), " " + prompt + " literal │ and +")
-                self.assertEqual(chat_footer_row(screen), 4)
-                self.assertEqual(footer_click(screen, marker="model"), b"\x1b[<0;43;5M\x1b[<0;43;5m")
-                self.assertEqual(footer_click(screen, column=70), b"\x1b[<0;71;5M\x1b[<0;71;5m")
-                with self.assertRaises(AssertionError):
-                    footer_click(screen, column=71)
-                self.assertEqual(pane_content(horizontal * 40 + ending + " " * 20), " " * 20)
-                self.assertIsNone(composer_bounds("\n".join((horizontal * 40 + ending + " " * 20,
-                                                              left + vertical + horizontal * 30))))
-                narrow = "\n".join((horizontal * 46, " " + prompt + " literal │ and +",
-                                     horizontal * 46, " model · low"))
-                self.assertEqual(composer_bounds(narrow), (0, 2))
-                self.assertEqual(composer_line(narrow, 1), " " + prompt + " literal │ and +")
-                self.assertEqual(chat_footer_row(narrow), 3)
-                self.assertIsNone(composer_bounds(horizontal * 20 + "x\n" + horizontal * 20))
+        # The closed box sits right of the list divider: plain corners, ▁ on the top row, ▔ on the bottom row,
+        # and the footer written over the bottom row's ▔ cells (left facts, right stop chip).
+        left = " " * 40
+
+        def line(pane):
+            return left + VERTICAL_DIVIDER + pane.ljust(32)
+
+        screen = "\n".join((
+            line(" feed text"),
+            line(" " + BOX_TOP * 30 + " "),
+            line(" › literal │ and +"),
+            line(" model · low" + BOX_BOTTOM * 8 + "▪ stop "),
+            line(" model · low"),
+        ))
+        self.assertEqual(composer_bounds(screen), (1, 3))
+        self.assertEqual(composer_line(screen, 2).rstrip(), " › literal │ and +")
+        self.assertEqual(chat_footer_row(screen), 3)
+        self.assertEqual(footer_text(screen), "model · low" + " " * 8 + "▪ stop")
+        self.assertEqual(footer_click(screen, marker="model"), b"\x1b[<0;43;4M\x1b[<0;43;4m")
+        self.assertEqual(footer_click(screen, column=70), b"\x1b[<0;71;4M\x1b[<0;71;4m")
+        with self.assertRaises(AssertionError):
+            footer_click(screen, column=73)
+        self.assertEqual(pane_content(BOX_TOP * 46), BOX_TOP * 46)
+        self.assertIsNone(composer_bounds("\n".join((line(" " + BOX_TOP * 30 + " "), line(" › draft")))))
+        narrow = "\n".join((" " + BOX_TOP * 44 + " ", " › literal │ and +", " " + BOX_BOTTOM * 2 + " model · low" +
+                             BOX_BOTTOM * 2 + " "))
+        self.assertEqual(composer_bounds(narrow), (0, 2))
+        self.assertEqual(composer_line(narrow, 1), " › literal │ and +")
+        self.assertEqual(chat_footer_row(narrow), 2)
+        self.assertEqual(footer_text(narrow), "model · low")
+        self.assertIsNone(composer_bounds(BOX_TOP * 20 + "x\n" + BOX_TOP * 20))
 
     def test_split_pane_row_handles_rendered_dividers_and_unsplit_text(self):
         from human_cli_fixture import split_pane_row

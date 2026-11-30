@@ -1,10 +1,10 @@
 # Working, queued, stopped and Host stopped
 
-A working chat shows **Thinking** or the running tool and offers **ctrl+x stop**. A follow-up can wait as a queued message. A settled stop shows **■ Stopped**. If the Host goes away, Overview and the open chat show **Host stopped**.
+A working chat shows **Thinking** or the running tool and offers **▪ stop** on the composer's bottom edge. A follow-up can wait as a queued message. A settled stop shows **■ Stopped**. If the Host goes away, Overview and the open chat show **Host stopped**.
 
 ## Sub-features
 
-- Ctrl-X stops work in the open chat or on the selected list row. Clicking the chat's **ctrl+x stop** hint uses the same action.
+- Ctrl-X stops work in the open chat or on the selected list row. Clicking the chat's **▪ stop** on the bottom edge uses the same action.
 - A queued follow-up shows **◌** and its text. Parallel tools have their own working marks.
 - The first settled stop frame and its list row agree; the old answer preview must not survive as the stop result.
 - An unreadable reply shows **× The model's reply didn't come through · ctrl+r retries**. Ctrl-R retries through the existing request handling.

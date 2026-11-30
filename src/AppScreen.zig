@@ -154,6 +154,8 @@ const Ground = struct {
             const height = @min(child.surface.size.height, size.height - top);
             const width = @min(child.surface.size.width, size.width - left);
             if (height == 0) continue;
+            // A child wholly inside rows an earlier sibling covered (a footer on a painted box's bottom edge) needs no ground.
+            if (top + height <= bottom) continue;
             std.debug.assert(top >= bottom);
             try self.strip(.{ .row = origin.row + bottom, .col = origin.col }, .{ .width = size.width, .height = top - bottom });
             try self.strip(.{ .row = origin.row + top, .col = origin.col }, .{ .width = left, .height = height });
@@ -217,7 +219,7 @@ test "App screens compose content input facts status and an overlay without owni
         const drawn = try screen.draw(ctx);
         try std.testing.expectEqual(@as(usize, 1), drawn.children.len);
         const column = drawn.children[0].surface;
-        try std.testing.expectEqual(@as(i17, 20), column.children[1].origin.row);
+        try std.testing.expectEqual(@as(i17, 21), column.children[1].origin.row);
         try std.testing.expect(column.children[1].surface.widget.eql(input.widget()));
         for ([_]vxfw.Size{ .{ .width = 1, .height = 1 }, .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 } }) |size| {
             const tiny = try screen.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height }));
@@ -239,20 +241,20 @@ test "App screens compose content input facts status and an overlay without owni
     const column = active.children[0].surface;
     const upper = column.children[0].surface;
     const lower = upper.children[1];
-    try std.testing.expectEqual(@as(i17, 18), lower.origin.row + lower.surface.children[2].origin.row);
+    try std.testing.expectEqual(@as(i17, 19), lower.origin.row + lower.surface.children[2].origin.row);
     const marker_row = lower.surface.children[1];
-    try std.testing.expectEqual(vxfw.RelativePoint{ .row = 17, .col = 0 }, vxfw.RelativePoint{ .row = lower.origin.row + marker_row.origin.row, .col = marker_row.origin.col });
+    try std.testing.expectEqual(vxfw.RelativePoint{ .row = 18, .col = 0 }, vxfw.RelativePoint{ .row = lower.origin.row + marker_row.origin.row, .col = marker_row.origin.col });
     try std.testing.expectEqual(@as(u16, 80), marker_row.surface.size.width);
     try std.testing.expectEqual(@as(i17, 78), marker_row.surface.children[0].origin.col);
     try std.testing.expectEqual(@as(u8, 1), marker_row.surface.children[0].z_index);
-    try std.testing.expectEqual(@as(u16, 16), lower.surface.children[0].surface.size.height);
-    try std.testing.expectEqual(@as(i17, 20), column.children[1].origin.row);
+    try std.testing.expectEqual(@as(u16, 17), lower.surface.children[0].surface.size.height);
+    try std.testing.expectEqual(@as(i17, 21), column.children[1].origin.row);
     session.tail = null;
     const browsing = try session.widget().draw(ctx);
     const browsing_lower = browsing.children[0].surface.children[0].surface.children[1];
     const browsing_marker = browsing_lower.surface.children[1];
-    try std.testing.expectEqual(vxfw.RelativePoint{ .row = 19, .col = 0 }, vxfw.RelativePoint{ .row = browsing_lower.origin.row + browsing_marker.origin.row, .col = browsing_marker.origin.col });
-    try std.testing.expectEqual(@as(u16, 18), browsing_lower.surface.children[0].surface.size.height);
+    try std.testing.expectEqual(vxfw.RelativePoint{ .row = 20, .col = 0 }, vxfw.RelativePoint{ .row = browsing_lower.origin.row + browsing_marker.origin.row, .col = browsing_marker.origin.col });
+    try std.testing.expectEqual(@as(u16, 19), browsing_lower.surface.children[0].surface.size.height);
     for ([_]vxfw.Size{ .{ .width = 1, .height = 1 }, .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 } }) |size| {
         const tiny = try session.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height }));
         try std.testing.expect(tiny.size.width <= size.width and tiny.size.height <= size.height);
@@ -317,7 +319,7 @@ test "App screens render the original composition with painted marker rows" {
             std.hash.autoHash(&hash, cell.style);
         }
     };
-    try std.testing.expectEqual(@as(u64, 17161666746937587859), hash.final());
+    try std.testing.expectEqual(@as(u64, 13795551116856837095), hash.final());
 }
 
 test "App screens update layout state through exhausted resizes for every optional row combination" {
@@ -433,6 +435,25 @@ test "SUI-35 App screens retain one pane of cells in the cell arena" {
             for (surface.children) |child| count += try cells(child.surface, storage);
             return count;
         }
+        // A sibling that paints over another (a footer on a composer's bottom edge) is an intended double count.
+        // Only siblings that hold their own cells count; a wrapper's rect is allocated in its descendants.
+        fn painted(surface: vxfw.Surface) usize {
+            var count: usize = 0;
+            for (surface.children, 0..) |a, i| {
+                for (surface.children[i + 1 ..]) |b| count += overlapArea(a, b);
+                count += painted(a.surface);
+            }
+            return count;
+        }
+        fn overlapArea(a: vxfw.SubSurface, b: vxfw.SubSurface) usize {
+            if (a.surface.buffer.len == 0 or b.surface.buffer.len == 0) return 0;
+            const top = @max(@as(i32, a.origin.row), @as(i32, b.origin.row));
+            const bottom = @min(@as(i32, a.origin.row) + a.surface.size.height, @as(i32, b.origin.row) + b.surface.size.height);
+            const left = @max(@as(i32, a.origin.col), @as(i32, b.origin.col));
+            const right = @min(@as(i32, a.origin.col) + a.surface.size.width, @as(i32, b.origin.col) + b.surface.size.width);
+            if (bottom <= top or right <= left) return 0;
+            return @as(usize, @intCast(bottom - top)) * @as(usize, @intCast(right - left));
+        }
     };
     var bytes = "draft".*;
     var editor: @import("DraftEditor.zig") = .initText(&bytes, &bytes, 0);
@@ -449,7 +470,7 @@ test "SUI-35 App screens retain one pane of cells in the cell arena" {
         var cell_arena: std.heap.FixedBufferAllocator = .init(storage);
         const widget = if (part == .whole) screen.widget() else screen.listWidget();
         const drawn = try widget.draw(.{ .arena = arena.allocator(), .cell_arena = cell_arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
-        try std.testing.expectEqual(@as(usize, width) * height, try Body.cells(drawn, storage));
+        try std.testing.expectEqual(@as(usize, width) * height, try Body.cells(drawn, storage) - Body.painted(drawn));
     };
 }
 

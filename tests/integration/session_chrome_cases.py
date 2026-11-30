@@ -1,4 +1,4 @@
-from terminal_screen import VERTICAL_DIVIDER
+from terminal_screen import BOX_BOTTOM, VERTICAL_DIVIDER
 import json
 import os
 import select
@@ -21,6 +21,7 @@ from human_cli_fixture import (
     composer_line,
     composer_bounds,
     chat_footer_row,
+    footer_text,
     conversation_text,
     keyed_frame,
     model_choice_frame,
@@ -50,7 +51,13 @@ def status(screen):
 
 
 def footer(screen):
-    return composer_line(screen, chat_footer_row(screen))
+    return footer_text(screen)
+
+
+def top_edge(screen):
+    bounds = composer_bounds(screen)
+    assert bounds is not None, ("composer rules", screen)
+    return composer_line(screen, bounds[0])
 
 
 def transcript_rows(screen):
@@ -198,7 +205,7 @@ def activity_case():
         master, caller, _ = chrome.open(session, lambda screen: "SEED-ANSWER" in screen)
         try:
             idle = settle_screen(master, quiet=0.5)
-            assert footer(idle).strip().startswith("‹ ") and "ctrl+x stop" not in footer(idle) and "◝" not in idle, idle
+            assert "‹ " in top_edge(idle) and "▪ stop" not in footer(idle) and "◝" not in idle, idle
             os.write(master, b"HOLD-QUESTION\r")
             release.set()
             running = chrome.frame(master, b"", lambda screen: "◝ Held call · " in screen)
@@ -209,7 +216,7 @@ def activity_case():
             assert transcript_rows(running)[bottom - 1].startswith("◝ Held call · ") and not rows(running)[bottom].strip(), running
             assert tail[-1].removeprefix("◝ Held call · ").rstrip("s").isdigit(), running
             last = footer(running)
-            assert last.strip().startswith("‹ ") and last.endswith("ctrl+x stop") and len(last.rstrip()) == 80, running
+            assert "‹ " in top_edge(running) and last.endswith("▪ stop") and len(composer_line(running, chat_footer_row(running)).rstrip()) == 79, running
             admissions = []
             for index in range(3):
                 text = f"WAITING-{index}\nsecond line {index}"
@@ -238,11 +245,11 @@ def activity_case():
                 assert f"› WAITING-{index}" not in waiting, waiting
                 assert f"second line {index}" not in waiting, waiting
             assert waiting.count("WAITING-2") == 1, waiting
-            assert footer(waiting).endswith("ctrl+x stop"), waiting
+            assert footer(waiting).endswith("▪ stop"), waiting
             (chrome.workspace / "release").write_text("")
             done = chrome.frame(master, b"", lambda screen: "HELD-DONE" in screen
                 and "◌" not in screen and "◝" not in screen, timeout=30)
-            assert footer(done).strip().startswith("‹ ") and "ctrl+x stop" not in footer(done), done
+            assert "‹ " in top_edge(done) and "▪ stop" not in footer(done), done
             order = [done.count(f"› WAITING-{i}") for i in range(3)]
             assert order == [1, 1, 1], done
             positions = [done.index(f"› WAITING-{i}") for i in range(3)]
@@ -253,7 +260,7 @@ def activity_case():
         finally:
             release.set()
             (chrome.workspace / "release").write_text("")
-    print("session chrome: the running call and its clock, ◌ 3 · the newest waiting Message, ctrl+x stop; waiting Messages appear only in the queue until applied, then once as bands", flush=True)
+    print("session chrome: the running call and its clock, ◌ 3 · the newest waiting Message, ▪ stop; waiting Messages appear only in the queue until applied, then once as bands", flush=True)
 
 
 
@@ -505,9 +512,10 @@ def assert_plain_panel(master, screen, *, left=None):
     assert prompt > bounds[0] + 1, ("panel between lifted rule and draft", screen)
     plain = frame.colors(pane_cells(prompt)[-1])[1]
     if left is not None:
-        assert composer_line(screen, chat_footer_row(screen)).split() == left.split() + ["esc"], screen
+        assert footer(screen).split() == left.split() + ["esc"], screen
         for cell in pane_cells(chat_footer_row(screen)):
-            assert frame.colors(cell)[1] == plain, screen
+            # The bottom edge's own fill keeps the edge colour; only the footer's text takes the plain style.
+            assert cell.data in (BOX_BOTTOM, " ") or frame.colors(cell)[1] == plain, screen
     backgrounds = set()
     for index in range(bounds[0] + 1, prompt):
         line = composer_line(screen, index)
@@ -567,9 +575,9 @@ def pages_case():
             assert rows(working)[-1].endswith("esc"), working
             returned = chrome.frame(master, b"\x1b", lambda screen:
                                     "◝ Held call · " in screen and marker(screen) is None
-                                    and footer(screen).endswith("ctrl+x stop")
+                                    and footer(screen).endswith("▪ stop")
                                     and "esc close" not in screen)
-            assert footer(returned).endswith("ctrl+x stop"), returned
+            assert footer(returned).endswith("▪ stop"), returned
             (chrome.workspace / "release").write_text("")
             chrome.frame(master, b"", lambda screen: latest(screen, "PAGES-DONE"), timeout=30)
             chrome.leave(master, caller)
@@ -698,7 +706,7 @@ def opening_case():
             master, caller, opened = chrome.open(session, lambda screen: "◌ 2 · WAITING-1" in screen and "◝ Held call · " in screen)
             tail = tail_rows(opened)
             assert tail[-2].startswith("◝ Held call · ") and tail[-1] == "◌ 2 · WAITING-1", opened
-            assert footer(opened).endswith("ctrl+x stop"), opened
+            assert footer(opened).endswith("▪ stop"), opened
             (chrome.workspace / "release").write_text("")
             chrome.frame(master, b"", lambda screen: latest(screen, "HELD-DONE") and "◌" not in screen, timeout=30)
             chrome.leave(master, caller)

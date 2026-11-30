@@ -12,6 +12,9 @@ HORIZONTAL_RULE = "─"
 VERTICAL_DIVIDER = "│"
 # Rules and dividers drawn before the solid glyphs; old recipes and frames still carry them.
 LEGACY_HORIZONTAL_RULE = "┄"
+# The closed composer box: its top edge is ▁ and its bottom edge ▔, the footer sitting on the bottom row.
+BOX_TOP = "▁"
+BOX_BOTTOM = "▔"
 LEGACY_VERTICAL_DIVIDER = "┆"
 RULE_GLYPHS = (HORIZONTAL_RULE, LEGACY_HORIZONTAL_RULE, "-")
 DIVIDER_GLYPHS = (VERTICAL_DIVIDER, LEGACY_VERTICAL_DIVIDER, "|")

@@ -3706,12 +3706,12 @@
           "wait": "Thinking"
         },
         {
-          "wait": "ctrl+x stop"
+          "wait": "\u25aa stop"
         }
       ],
       "expect": [
         "Thinking",
-        "ctrl+x stop"
+        "\u25aa stop"
       ],
       "cast": [
         {
@@ -3826,7 +3826,7 @@
           "wait": "Thinking"
         },
         {
-          "wait": "ctrl+x stop"
+          "wait": "\u25aa stop"
         },
         {
           "text": "and one more thing"
@@ -3877,13 +3877,13 @@
           "wait": "Run the slow tests"
         },
         {
-          "wait": "ctrl+x stop"
+          "wait": "\u25aa stop"
         }
       ],
       "expect": [
         "\u25dd Build the docs",
         "Run the slow tests",
-        "ctrl+x stop"
+        "\u25aa stop"
       ],
       "cast": [
         {
@@ -3993,7 +3993,7 @@
       "expect": "\u25aa Stopped",
       "absent": [
         "Stopping",
-        "ctrl+x stop"
+        "\u25aa stop"
       ],
       "sizes": [
         "46x30"

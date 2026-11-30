@@ -27,7 +27,7 @@ Typed `/` commands stay available for every chat action, even when the action is
 A terminal has few cells, and each word competes with the work.
 No label for the obvious: a number that is plainly memory needs no "rui" in front of it.
 No value at its normal level: context left appears only once half of it is used, and a finished row carries no mark.
-No fact twice on one screen: the chat footer never carries the chat's name, which the Session list and the terminal title already hold.
+No fact twice on one screen: the input box carries the chat's name on its top edge only while the Session list is hidden, the one place the list cannot hold it.
 A bare code is not a word; "exit 127" says what a lone "127" does not.
 
 ## 4. Nothing moves unless something happened
@@ -39,8 +39,8 @@ A clock that ticks every second is motion with no news, so times read "now" for 
 ## 5. Tint is what you said, lines are where you act
 
 A tinted message band means a message the person sent. List selection and hover use tint to show where the person can act.
-The two lines at the bottom of a chat hold the live area: the input, and any panel opened from it (the command list, chat info, Settings).
-Panels opened from the input appear between those two lines, on the plain background, with no box and no tint.
+The closed input box at the bottom of a chat holds the live area: its top and bottom edges are the lines, and the edge turns indigo while the keyboard is on the input.
+Panels opened from the input appear between those two edges, with no box of their own and no tint.
 So a glance answers two questions: what did I say (tint), and where do I type or choose (between the lines).
 
 Tint never touches text: leave at least two columns before it and at least one, preferably two, after it. Sent-message bands keep one blank tinted row above and below. List rows keep only the sideways inset so neighbours stay together. Plain rows keep the same inset, so selection and hover never move text.
