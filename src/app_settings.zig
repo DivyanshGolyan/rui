@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const setting_words = @import("setting_words.zig");
@@ -32,7 +33,7 @@ pub const Backend = struct {
     upgrade: *const fn (*anyopaque) anyerror!void,
     run: *const fn (*anyopaque) ?upgrade_status.Run,
     available: ?*const fn (*anyopaque) ?upgrade_status.Version = null,
-    caps: *const fn (*anyopaque) view.Caps,
+    caps: *const fn (*anyopaque) Caps,
     memory: ?*const fn (*anyopaque) ?view.Memory = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
     sign_in: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
@@ -195,7 +196,7 @@ fn bind(self: *Self) void {
         .selectable = row != .memory,
         .visible = row != .memory,
     };
-    const caps = if (self.backend) |b| b.caps(b.context) else view.Caps{};
+    const caps = if (self.backend) |b| b.caps(b.context) else Caps{};
     const look: @import("Dialog.zig").Look = .of(caps);
     self.model_choice.present(.{
         .unicode = caps.unicode,
@@ -399,7 +400,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.reference_open) {
-        const caps = if (self.backend) |backend| backend.caps(backend.context) else view.Caps{};
+        const caps = if (self.backend) |backend| backend.caps(backend.context) else Caps{};
         const keys = keys_panel.panel(caps);
         const next: Panel.KeyList = if (self.reference != .connections) keys else if (self.connection_facts) |snapshot| .{
             .fields = self.connection_rows.build(snapshot.facts.slice(), snapshot.now, caps.unicode),
@@ -499,7 +500,7 @@ const Fixture = struct {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return self.memory_value;
     }
-    fn caps(raw: *anyopaque) view.Caps {
+    fn caps(raw: *anyopaque) Caps {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return .{ .unicode = self.unicode, .background = self.background };
     }

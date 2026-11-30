@@ -44,9 +44,10 @@ MySQL open compares every forceable index's name and refuses a renamed one as `s
 This admission digest is computed, not stored, so tightening its comparison changes no format.
 
 `rui store schema --engine mysql` prints the canonical DDL for the DB team to apply to an empty database.
-The schema renders in two forms from one value: `strict` (every CHECK and FOREIGN KEY, what a new Store is created with) and `plain` (same tables, keys and indexes, no CHECK or FOREIGN KEY), which the v1 rebaseline will store, with the Host and `rui store check` holding the rules.
-Format 100 migrates a SQLite Store and format 102 a MySQL Store to the plain form; open admits either form on both engines and refuses a Store with only some constraints dropped. New Stores are still created strict.
-On MySQL the plain form keeps the index MySQL made for each foreign key, so a migrated Store keeps its query plans.
+The schema renders in two forms from one value: `strict` (every CHECK and FOREIGN KEY) and `plain` (same tables, keys and indexes, no CHECK or FOREIGN KEY), with the Host and `rui store check` holding the rules.
+A new Store is created plain, and `rui store schema --engine mysql` prints the plain form; unit tests create strict Stores, so CI still runs the Host against every constraint.
+Format 100 migrates a SQLite Store and format 102 a MySQL Store to the plain form; open admits either form on both engines and refuses a Store with only some constraints dropped.
+On MySQL the plain form keeps an index for each strict foreign key (the one MySQL made, on a migrated Store; a `KEY` line, on a new one), so both have the same catalog and query plans.
 `rui store check` runs one read-only count per rule or reference; with `--engine mysql` it only prints the statements, and the Host never connects to a MySQL Store for the check.
 `rui store schema --from N` prints the composed forward MySQL migrations from N (D223); the command never applies SQL.
 

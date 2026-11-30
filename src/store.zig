@@ -23,7 +23,7 @@ pub const BoundSkill = @import("store/domain/skills.zig").BoundSkill;
 pub const InitialSkills = @import("store/domain/skills.zig").Initial;
 pub const MysqlStartError = @import("store/engine/mysql_refusal.zig").StartError;
 
-pub const mysql_schema = store_schema.ddl(.mysql);
+pub const mysql_schema = store_schema.ddlIn(.mysql, .plain);
 pub const mysqlMigrationFrom = store_schema.mysqlMigrationFrom;
 
 pub const ActivityTool = reads_domain.ActivityTool;

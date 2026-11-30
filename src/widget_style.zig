@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const view = @import("overview_view.zig");
 const theme = @import("theme.zig");
@@ -7,14 +8,14 @@ const stitch = @import("widgets/Stitch.zig");
 
 pub const Line = stitch.Line;
 
-pub fn line(caps: view.Caps, which: Line) vaxis.Cell {
+pub fn line(caps: Caps, which: Line) vaxis.Cell {
     return stitch.cell(caps.unicode, which, of(caps, .{ .colour = .rule }));
 }
 
 test "line stitches use thread in every capability" {
     for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| {
-        for (std.enums.values(view.Caps.Depth)) |depth| for ([_]bool{ false, true }) |unicode| for (std.enums.values(Line)) |which| {
-            const caps: view.Caps = .{ .depth = depth, .unicode = unicode, .background = background };
+        for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ false, true }) |unicode| for (std.enums.values(Line)) |which| {
+            const caps: Caps = .{ .depth = depth, .unicode = unicode, .background = background };
             const cell = line(caps, which);
             const glyph = switch (which) {
                 .horizontal => if (unicode) "┄" else "-",
@@ -31,13 +32,13 @@ test "line stitches use thread in every capability" {
     }
 }
 
-pub fn backdrop(caps: view.Caps) vaxis.Style {
+pub fn backdrop(caps: Caps) vaxis.Style {
     return if (caps.depth == .none) .{ .dim = true } else of(caps, .{ .colour = .rule, .background = .scrim });
 }
 
 test "backdrop is the thread on a scrim darker than the ground and the raised card, or faint without colour" {
-    for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| for (std.enums.values(view.Caps.Depth)) |depth| {
-        const caps: view.Caps = .{ .depth = depth, .background = background };
+    for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| for (std.enums.values(Caps.Depth)) |depth| {
+        const caps: Caps = .{ .depth = depth, .background = background };
         const style = backdrop(caps);
         if (depth == .none) {
             try std.testing.expectEqual(vaxis.Style{ .dim = true }, style);
@@ -63,7 +64,7 @@ test "backdrop is the thread on a scrim darker than the ground and the raised ca
     };
 }
 
-pub fn terminalGround(caps: view.Caps) ?view.Rgb {
+pub fn terminalGround(caps: Caps) ?view.Rgb {
     if (caps.depth == .none) return null;
     return switch (of(caps, .{}).bg) {
         .rgb => |value| value,
@@ -73,8 +74,8 @@ pub fn terminalGround(caps: view.Caps) ?view.Rgb {
 }
 
 test "the terminal's own background is the RGB the ground cells show at every depth and skin" {
-    for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| for (std.enums.values(view.Caps.Depth)) |depth| {
-        const caps: view.Caps = .{ .depth = depth, .background = background };
+    for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| for (std.enums.values(Caps.Depth)) |depth| {
+        const caps: Caps = .{ .depth = depth, .background = background };
         const ground = terminalGround(caps);
         switch (depth) {
             .none => try std.testing.expectEqual(null, ground),
@@ -231,7 +232,7 @@ test "SUI-4 inactive pane dimming preserves cell data, contrast floor, reverse a
     try std.testing.expect(!drawn.buffer[3].style.dim);
 }
 
-pub fn segments(arena: std.mem.Allocator, caps: view.Caps, input: []const view.Segment, background: ?view.Background) std.mem.Allocator.Error![]vaxis.Segment {
+pub fn segments(arena: std.mem.Allocator, caps: Caps, input: []const view.Segment, background: ?view.Background) std.mem.Allocator.Error![]vaxis.Segment {
     const result = try arena.alloc(vaxis.Segment, input.len);
     for (input, result) |segment, *dest| {
         var role = segment.style;
@@ -246,8 +247,8 @@ test "segments preserve roles unless a background is supplied" {
         .{ .text = "one", .style = .{ .colour = .failure, .background = .band, .bold = true } },
         .{ .text = " two", .style = .{ .colour = .quiet, .background = .hover, .dim = true } },
     };
-    for (std.enums.values(view.Caps.Depth)) |depth| for ([_]?view.Background{ null, .selection, .hover }) |background| {
-        const caps: view.Caps = .{ .depth = depth };
+    for (std.enums.values(Caps.Depth)) |depth| for ([_]?view.Background{ null, .selection, .hover }) |background| {
+        const caps: Caps = .{ .depth = depth };
         const converted = try segments(std.testing.allocator, caps, &input, background);
         defer std.testing.allocator.free(converted);
         for (input, converted) |source, actual| {
@@ -259,7 +260,7 @@ test "segments preserve roles unless a background is supplied" {
     };
 }
 
-pub fn of(caps: view.Caps, role: view.Style) vaxis.Style {
+pub fn of(caps: Caps, role: view.Style) vaxis.Style {
     var style: vaxis.Style = .{ .bold = role.bold, .reverse = role.reverse, .dim = role.dim };
     if (caps.depth == .none) {
         style.bold = role.bold or role.background == .band;
@@ -322,7 +323,7 @@ test "widget styles resolve theme colours and preserve NO_COLOR" {
     try std.testing.expectEqual(vaxis.Color{ .rgb = .{ 0x62, 0x5a, 0x4c } }, selvedge.fg);
     const attention = of(.{ .depth = .indexed, .background = .{ 255, 255, 255 } }, .{ .colour = .attention, .background = .bar });
     try std.testing.expectEqual(vaxis.Color{ .index = 58 }, attention.fg);
-    for ([_]view.Caps.Depth{ .direct, .indexed, .none }) |depth| {
+    for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
         try std.testing.expect(of(.{ .depth = depth }, .{ .dim = true }).dim);
         try std.testing.expect(!of(.{ .depth = depth }, .{}).dim);
     }
@@ -343,8 +344,8 @@ test "widget styles resolve theme colours and preserve NO_COLOR" {
 
 test "hover differs from the ground, bar and selection it sits beside in every skin and depth" {
     for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |terminal| {
-        for ([_]view.Caps.Depth{ .direct, .indexed, .none }) |depth| {
-            const caps: view.Caps = .{ .depth = depth, .background = terminal };
+        for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
+            const caps: Caps = .{ .depth = depth, .background = terminal };
             const hover = of(caps, .{ .background = .hover });
             if (depth == .none) {
                 try std.testing.expectEqual(vaxis.Style.Underline.single, hover.ul_style);
@@ -362,8 +363,8 @@ test "hover differs from the ground, bar and selection it sits beside in every s
 
 test "input surface stays distinct from ink wash selection in both themes and depths" {
     for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |terminal| {
-        for ([_]view.Caps.Depth{ .direct, .indexed }) |depth| {
-            const caps: view.Caps = .{ .depth = depth, .background = terminal };
+        for ([_]Caps.Depth{ .direct, .indexed }) |depth| {
+            const caps: Caps = .{ .depth = depth, .background = terminal };
             const input = of(caps, .{ .background = .input_surface });
             try std.testing.expect(!std.meta.eql(input.bg, of(caps, .{ .background = .selection }).bg));
         }
@@ -416,7 +417,7 @@ test "widget text meets WCAG contrast on each used ground" {
                 else => unreachable,
             };
         }
-        fn check(caps: view.Caps, role: view.Style) !void {
+        fn check(caps: Caps, role: view.Style) !void {
             const style = of(caps, role);
             const a = theme.relativeLuminance(rgb(style.fg));
             const b = theme.relativeLuminance(rgb(style.bg));
@@ -426,8 +427,8 @@ test "widget text meets WCAG contrast on each used ground" {
         }
     };
     for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |terminal| {
-        for ([_]view.Caps.Depth{ .direct, .indexed }) |depth| {
-            const caps: view.Caps = .{ .depth = depth, .background = terminal };
+        for ([_]Caps.Depth{ .direct, .indexed }) |depth| {
+            const caps: Caps = .{ .depth = depth, .background = terminal };
             for ([_]view.Background{ .ground, .bar, .input_surface, .selection, .hover, .raised }) |ground| {
                 for ([_]view.Colour{ .strong, .ink, .normal, .quiet, .mark, .attention, .failure }) |colour| {
                     try Check.check(caps, .{ .colour = colour, .background = ground });

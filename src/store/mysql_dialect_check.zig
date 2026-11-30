@@ -839,6 +839,9 @@ test "a MySQL Store at the migration baseline with its rows takes every migratio
     ), false);
     try expectPlainOfStrict(migrated_database_sql, fresh_database_sql);
     try expectSameResults(comptime rowQueries(migrated_database_sql), comptime rowQueries(fresh_database_sql));
+    try setupNamed("DROP DATABASE " ++ fresh_database_sql ++ ";CREATE DATABASE " ++ fresh_database_sql);
+    try load(fresh_database_sql, schema.ddlIn(.mysql, .plain), false);
+    try expectCatalog(fresh_database_sql, .plain);
 
     const config = (try configured()).?;
     const probe = try std.testing.allocator.create(mysql_connection.Connection);

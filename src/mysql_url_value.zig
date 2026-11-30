@@ -1,6 +1,6 @@
 const std = @import("std");
 const Bounded = @import("bounded.zig").Bounded;
-const mysql_limits = @import("mysql_limits.zig");
+const mysql_limits = @import("mysql_limits");
 const url = @import("url");
 
 pub fn ValueWith(comptime ca_file_bytes: usize) type {

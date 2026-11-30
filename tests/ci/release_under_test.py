@@ -52,6 +52,10 @@ def fetch(run_id, repository, target, version, sha, destination, sleep=time.slee
         if len(versions) != 1:
             raise SystemExit(f"expected one release archive for {target}")
         version = versions[0]
+    return extract(target, version, sha, destination)
+
+
+def extract(target, version, sha, destination):
     name = f"rui-{version}-{target}"
     extracted = subprocess.run(["tar", "-xzf", str(destination / f"{name}.tar.gz"), "-C", str(destination)],
                                check=False, stdout=STDERR)

@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Editor = @import("DraftEditor.zig");
@@ -12,7 +13,7 @@ editor: *Editor,
 method: vaxis.gwidth.Method = .unicode,
 style: vaxis.Style = .{},
 quiet: vaxis.Style = .{ .dim = true },
-caps: view.Caps = .{},
+caps: Caps = .{},
 command_style: vaxis.Style = .{},
 known_word: ?commands.Span = null,
 placeholder: []const u8 = "",
@@ -22,7 +23,7 @@ caret: bool = true,
 panel: ?vxfw.Widget = null,
 max_rows: u16 = std.math.maxInt(u16),
 
-pub fn setCaps(self: *Self, caps: view.Caps, image_attached: bool) void {
+pub fn setCaps(self: *Self, caps: Caps, image_attached: bool) void {
     self.image_attached = image_attached;
     self.style = widget_style.of(caps, .{});
     self.quiet = widget_style.of(caps, .{ .colour = .quiet });
@@ -271,8 +272,8 @@ fn composerTheme() !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| {
-        for ([_]view.Caps.Depth{ .direct, .indexed, .none }) |depth| {
-            const caps: view.Caps = .{ .background = background, .depth = depth };
+        for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| {
+            const caps: Caps = .{ .background = background, .depth = depth };
             const input = widget_style.of(caps, .{});
             const ground = widget_style.of(caps, .{ .colour = .quiet });
             for ([_]u16{ 140, 46 }) |width| for ([_][]const u8{ "What shall we work on?", "" }) |placeholder| {
@@ -297,8 +298,8 @@ fn composerTheme() !void {
 }
 
 test "Composer colours the list owner's exact word without taking TextArea's layout" {
-    for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |terminal| for ([_]@TypeOf(@as(view.Caps, .{}).depth){ .direct, .none }) |depth| {
-        const caps: view.Caps = .{ .background = terminal, .depth = depth };
+    for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |terminal| for ([_]@TypeOf(@as(Caps, .{}).depth){ .direct, .none }) |depth| {
+        const caps: Caps = .{ .background = terminal, .depth = depth };
         const ink = widget_style.of(caps, .{ .colour = .ink });
         const body = widget_style.of(caps, .{});
         const Case = struct { typed: []const u8, word: ?commands.Span = null };

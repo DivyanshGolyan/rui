@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const commands = @import("slash_commands.zig");
@@ -11,7 +12,7 @@ const RowInset = @import("widgets/RowInset.zig");
 const description_gap = 2;
 
 menu: *slash_menu.Menu,
-caps: overview.Caps = .{ .width = .unicode },
+caps: Caps = .{ .width = .unicode },
 style: vaxis.Style = .{},
 quiet: vaxis.Style = .{ .dim = true },
 matched: vaxis.Style = .{ .bold = true },
@@ -22,7 +23,7 @@ on_select: ?*const fn (*anyopaque, *vxfw.EventContext, commands.Shown.Pick) anye
 hover: Hover = .{},
 first: usize = 0,
 
-pub fn setCaps(self: *Self, caps: overview.Caps) void {
+pub fn setCaps(self: *Self, caps: Caps) void {
     self.caps = caps;
     self.style = widget_style.of(caps, .{ .background = .ground });
     self.quiet = widget_style.of(caps, .{ .colour = .quiet, .background = .ground });
@@ -287,8 +288,8 @@ test "Palette selection uses the shared ink wash for plain and matching cells in
         fn select(_: *anyopaque, _: *vxfw.EventContext, _: commands.Shown.Pick) !void {}
     };
     for ([_]?overview.Rgb{ .{ 255, 255, 255 }, null }) |terminal| {
-        for ([_]overview.Caps.Depth{ .direct, .indexed, .none }) |depth| for ([_]bool{ true, false }) |unicode| {
-            const caps: overview.Caps = .{ .background = terminal, .depth = depth, .unicode = unicode };
+        for ([_]Caps.Depth{ .direct, .indexed, .none }) |depth| for ([_]bool{ true, false }) |unicode| {
+            const caps: Caps = .{ .background = terminal, .depth = depth, .unicode = unicode };
             var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 1, commands.conversation.listedForTests()) };
             const shown = &menu.shown.?;
             shown.list.count = 2;
@@ -454,7 +455,7 @@ test "Palette panel keeps every selected row visible across tiny bounds budgets 
                     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                     defer arena.deinit();
                     shown.highlight = selected;
-                    const caps: overview.Caps = .{ .unicode = unicode, .depth = .none, .width = .unicode };
+                    const caps: Caps = .{ .unicode = unicode, .depth = .none, .width = .unicode };
                     var palette: Self = .{
                         .menu = &menu,
                         .caps = caps,

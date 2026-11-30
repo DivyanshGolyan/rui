@@ -21,7 +21,7 @@ TEST_TIMEOUT = "5m"
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("targets", help="JSON array from the selector")
-    parser.add_argument("--check-part", choices=("all", "execution", "callers", "both"), default="all")
+    parser.add_argument("--check-part", choices=("all", "execution", "callers", "both", "units", "processes"), default="all")
     materialization = parser.add_mutually_exclusive_group()
     materialization.add_argument("--ci-artifacts", help="Verified emitted executables from this run's producer")
     materialization.add_argument("--in-place", action="store_true", help="Compile and execute one Linux PR batch together")

@@ -82,6 +82,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     openapi_emitter.root_module.addImport("url", product.addUrl(b));
+    openapi_emitter.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
     openapi_emitter.root_module.addImport("transport_environment", product.addTransportEnvironment(b));
     _ = product.useOs(b, openapi_emitter.root_module);
     const emit_openapi = b.addRunArtifact(openapi_emitter);
@@ -246,6 +247,7 @@ pub fn build(b: *std.Build) void {
     });
     product.configurePosix(b, read_client);
     read_client.addImport("url", product.addUrl(b));
+    read_client.addImport("mysql_limits", product.addMysqlLimits(b));
     session_list_client.root_module.addImport("rui_client", read_client);
     const session_list_integration = b.addSystemCommand(&.{"python3"});
     session_list_integration.addFileArg(b.path("tests/integration/session_list_integration.py"));
@@ -332,6 +334,7 @@ pub fn build(b: *std.Build) void {
     });
     product.configurePosix(b, preferences_module);
     preferences_module.addImport("url", product.addUrl(b));
+    preferences_module.addImport("mysql_limits", product.addMysqlLimits(b));
     preference_policy_actor.root_module.addImport("preferences", preferences_module);
     const preference_policy_integration = b.addSystemCommand(&.{"python3"});
     preference_policy_integration.addFileArg(b.path("tests/integration/preference_policy_integration.py"));
@@ -355,6 +358,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSafe,
         .link_libc = true,
     });
+    mysql_connection.addImport("mysql_limits", product.addMysqlLimits(b));
     if (product.addTlsClient(b, target, .ReleaseSafe, pinned_transport, product.addUrl(b), product.addOs(b))) |tls_client| {
         mysql_connection.addImport("tls_client", tls_client);
         mysql_connection.addImport("os", tls_client.import_table.get("os").?);
@@ -557,6 +561,8 @@ pub fn build(b: *std.Build) void {
         "Run routine native tests and process integrations serially (long witnesses are separate)",
     );
     const check_part = b.option(unit_module.Part, "check-part", "Isolated full-check part (default all)") orelse .all;
+    const full_execution = b.option(enum { all, units, processes }, "full-execution", "Run one part of full execution") orelse .all;
+    if (full_execution != .all and check_part != .execution) @panic("Only full execution has separate unit and process parts");
     const process_integrations = screen_module.screenCommand(b, screen, &.{"env"});
     process_integrations.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
     process_integrations.addPrefixedFileArg("RUI_TEST_PAUSE_BINARY=", ci.path(pause_rui));
@@ -574,15 +580,15 @@ pub fn build(b: *std.Build) void {
     process_integrations.addFileArg(ci.path(mysql_launch_admin));
     process_integrations.step.dependOn(&format.step);
     const native_gate = if (check_part == .execution) full_check_step else &process_integrations.step;
-    unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs);
-    if (unit_module.includes("check-full", check_part, .native_pair)) {
+    if (full_execution != .processes) unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs);
+    if (full_execution != .units and unit_module.includes("check-full", check_part, .native_pair)) {
         native_gate.dependOn(&units.run_renderer_allocation.step);
         native_gate.dependOn(&units.run_os_tests.step);
     }
     // A prebuilt ReleaseSafe executable is the product under test. Keep the
     // extra compile-mode check in the local graph and CI's source fallback.
     if (!pr_ci and rui_under_test == null) process_integrations.addFileInput(ci.path(release_small));
-    full_check_step.dependOn(&process_integrations.step);
+    if (full_execution != .units) full_check_step.dependOn(&process_integrations.step);
 
     const sqlite_shell = measurement_module.addCheck(b, ci, target, release_safe);
     cross_module.add(b, target, pinned_transport);
@@ -595,11 +601,14 @@ pub fn build(b: *std.Build) void {
 
     const ci_build = b.step("ci-build", "Compile selected CI gates without running tests");
     if (ci_targets) |selected| {
-        if (ci_part != .unit) {
+        if (ci_part != .rest) {
             const cpu_manifest = b.addWriteFiles().add("ci-cpu.json", ci_cpu);
             ci_build.dependOn(&b.addInstallBinFile(cpu_manifest, "ci-cpu.json").step);
         }
-        var collection: ci_module.CiCollection = .{ .b = b, .destination = ci_build, .part = ci_part, .unit = units.tests, .screen = screen_emulator };
+        var collection: ci_module.CiCollection = .{ .b = b, .destination = ci_build, .part = ci_part, .screen = screen_emulator };
+        for (unit_module.members("check-full", .execution)) |root| {
+            if (unit_runs.get(root)) |run| collection.markUnit(run);
+        }
         var names = std.mem.splitScalar(u8, selected, ',');
         while (names.next()) |name| {
             const root = b.top_level_steps.get(name) orelse @panic("Unknown CI target");
