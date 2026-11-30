@@ -557,6 +557,8 @@ pub fn build(b: *std.Build) void {
         "Run routine native tests and process integrations serially (long witnesses are separate)",
     );
     const check_part = b.option(unit_module.Part, "check-part", "Isolated full-check part (default all)") orelse .all;
+    const execution_trial = b.option(enum { both, units, processes }, "trial-full-execution", "Exercise one input closure of full execution") orelse .both;
+    if (execution_trial != .both and check_part != .execution) @panic("The trial slices the full execution part");
     const process_integrations = screen_module.screenCommand(b, screen, &.{"env"});
     process_integrations.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
     process_integrations.addPrefixedFileArg("RUI_TEST_PAUSE_BINARY=", ci.path(pause_rui));
@@ -573,16 +575,18 @@ pub fn build(b: *std.Build) void {
     process_integrations.addFileArg(ci.path(terminal_notice));
     process_integrations.addFileArg(ci.path(mysql_launch_admin));
     process_integrations.step.dependOn(&format.step);
-    const native_gate = if (check_part == .execution) full_check_step else &process_integrations.step;
-    unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs);
-    if (unit_module.includes("check-full", check_part, .native_pair)) {
-        native_gate.dependOn(&units.run_renderer_allocation.step);
-        native_gate.dependOn(&units.run_os_tests.step);
+    if (execution_trial != .processes) {
+        const native_gate = if (check_part == .execution) full_check_step else &process_integrations.step;
+        unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs);
+        if (unit_module.includes("check-full", check_part, .native_pair)) {
+            native_gate.dependOn(&units.run_renderer_allocation.step);
+            native_gate.dependOn(&units.run_os_tests.step);
+        }
     }
     // A prebuilt ReleaseSafe executable is the product under test. Keep the
     // extra compile-mode check in the local graph and CI's source fallback.
     if (!pr_ci and rui_under_test == null) process_integrations.addFileInput(ci.path(release_small));
-    full_check_step.dependOn(&process_integrations.step);
+    if (execution_trial != .units) full_check_step.dependOn(&process_integrations.step);
 
     const sqlite_shell = measurement_module.addCheck(b, ci, target, release_safe);
     cross_module.add(b, target, pinned_transport);

@@ -18,10 +18,60 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'resources' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  early_units:
+    if: ${{ !github.event.repository.private && inputs.suite == 'resources' }}
+    name: Full execution units before the release archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          cache-part: compiled-unit
+          targets: '["test-native", "test-store", "test-h2", "test-pg"]'
+      - name: Start the live MySQL and PostgreSQL fixtures
+        run: |
+          set -euo pipefail
+          socket_dir="$RUNNER_TEMP/mysql"
+          mkdir -p "$socket_dir"
+          mysql_password=$(openssl rand -hex 16)
+          RUI_TEST_MYSQL_ROOT_PASSWORD="$mysql_password" nohup python3 -B tests/integration/mysql_server.py \
+            start rui-mysql "$socket_dir" "$RUNNER_TEMP/mysql-started" > "$RUNNER_TEMP/mysql-start.log" 2>&1 &
+          RUI_TEST_REQUIRE_ENGINES=sqlite python3 -B tests/ci/live_engine_step.py export mysql \
+            "$socket_dir/mysqld.sock" "$mysql_password" "$RUNNER_TEMP/mysql-dialect-check-record"
+          certs="$RUNNER_TEMP/pg-certs"
+          mkdir -p "$certs"
+          openssl req -new -x509 -days 1 -nodes -sha256 -subj /CN=localhost -keyout "$certs/server.key" -out "$certs/server.crt"
+          sudo chown 999:999 "$certs/server.key" "$certs/server.crt"
+          sudo chmod 600 "$certs/server.key"
+          postgres_password=$(openssl rand -hex 16)
+          docker run -d --name rui-pg -p 127.0.0.1:5432:5432 -v "$certs:/certs:ro" \
+            -e POSTGRES_PASSWORD="$postgres_password" postgres:15 -c ssl=on \
+            -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
+          for _ in $(seq 60); do
+            docker exec rui-pg pg_isready -h 127.0.0.1 -p 5432 && break
+            sleep 1
+          done
+          docker exec rui-pg pg_isready -h 127.0.0.1 -p 5432
+          RUI_TEST_REQUIRE_ENGINES=sqlite,mysql \
+            python3 -B tests/ci/live_engine_step.py export postgres 5432 "$postgres_password" "$certs/server.crt"
+      - name: Run the independent full-execution unit closure
+        run: |
+          set -euo pipefail
+          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started"
+          missing="$RUNNER_TEMP/unavailable-release/bin/rui"
+          test ! -e "$missing"
+          time -p zig build check-full -Dcheck-part=execution -Dtrial-full-execution=units \
+            "-Drui-under-test=$missing" -Dcpu=baseline --summary all
+          python3 -B tests/ci/live_engine_step.py verify mysql
