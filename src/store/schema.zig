@@ -3960,14 +3960,16 @@ test "the format 101 MySQL step drops the constraints of every table the strict 
         }
         break :blk result;
     };
-    const step = migrations[migrations.len - 1];
-    var named: []const []const u8 = &.{};
-    for (step.mysql) |statement| {
-        const marker = "TABLE_NAME='";
-        const start = std.mem.indexOf(u8, statement, marker) orelse continue;
-        const rest = statement[start + marker.len ..];
-        named = named ++ .{rest[0..std.mem.indexOfScalar(u8, rest, '\'').?]};
-    }
+    const named = comptime blk: {
+        var result: []const []const u8 = &.{};
+        for (migrations[migrations.len - 1].mysql) |statement| {
+            const marker = "TABLE_NAME='";
+            const start = std.mem.indexOf(u8, statement, marker) orelse continue;
+            const rest = statement[start + marker.len ..];
+            result = result ++ .{rest[0..std.mem.indexOfScalar(u8, rest, '\'').?]};
+        }
+        break :blk result;
+    };
     try std.testing.expectEqual(constrained.len, named.len);
     for (constrained) |name| {
         var found: usize = 0;
