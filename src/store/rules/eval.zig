@@ -28,8 +28,9 @@ pub const Table = struct {
 pub const World = struct { tables: []const Table = &.{} };
 
 /// `TypeMismatch`: an integer compared with a text. SQLite and MySQL answer that differently (a number against a string coerces on MySQL),
-/// so a rule that does it is refused rather than answered one engine's way.
-pub const Error = error{ UnknownColumn, UnknownTable, ScopeTooDeep, MismatchedRow, BadCall, TypeMismatch, UnboundParameter };
+/// so a rule that does it is refused rather than answered one engine's way. `ScalarRows`: a scalar subquery without an ORDER BY
+/// matched two rows, and SQL would give either one's value.
+pub const Error = error{ UnknownColumn, UnknownTable, ScopeTooDeep, MismatchedRow, BadCall, TypeMismatch, UnboundParameter, ScalarRows };
 
 const max_frames = 16;
 
@@ -61,19 +62,20 @@ pub const Scope = struct {
         return next;
     }
 
+    /// A qualified name reads its alias's frame; a bare name reads the innermost frame that has the column, as SQL does.
     fn lookup(scope: Scope, alias: []const u8, name: []const u8) Error!Value {
         var at = scope.len;
         while (at > 0) {
             at -= 1;
             const frame = scope.frames[at];
-            if (!std.mem.eql(u8, frame.alias, alias)) continue;
+            if (alias.len != 0 and !std.mem.eql(u8, frame.alias, alias)) continue;
             for (frame.columns, 0..) |column, index| {
                 if (!std.mem.eql(u8, column, name)) continue;
                 const row = frame.row orelse return .null;
                 if (row.len != frame.columns.len) return error.MismatchedRow;
                 return row[index];
             }
-            return error.UnknownColumn;
+            if (alias.len != 0) return error.UnknownColumn;
         }
         return error.UnknownColumn;
     }
@@ -147,8 +149,22 @@ pub fn eval(expr: *const Expr, scope: Scope) Error!Value {
             return if (unknown) .null else Value.flag(false);
         },
         .call => |c| return callValue(c, scope),
-        .exists => |query| return Value.flag(try matches(query, scope, true) > 0),
-        .count => |query| return .{ .int = @intCast(try matches(query, scope, false)) },
+        .exists => |query| {
+            var sink: Sink = .{ .mode = .exists };
+            try matches(query, scope, &sink);
+            return Value.flag(sink.count > 0);
+        },
+        .count => |query| {
+            var sink: Sink = .{ .mode = .count };
+            try matches(query, scope, &sink);
+            return .{ .int = @intCast(sink.count) };
+        },
+        .scalar => |s| {
+            var sink: Sink = .{ .mode = .scalar, .order = s.order, .limit = s.limit, .value = &s.value };
+            try matches(&s.query, scope, &sink);
+            const best = sink.best orelse return .null;
+            return eval(&s.value, best);
+        },
     }
 }
 
@@ -202,35 +218,91 @@ fn compare(op: Expr.Op, left: Value, right: Value) Error!Value {
     });
 }
 
-fn matches(query: *const Select, scope: Scope, first_only: bool) Error!usize {
+/// What a query does with each row its FROM and JOINs and WHERE let through.
+const Sink = struct {
+    mode: enum { exists, count, scalar },
+    order: []const rule.Order = &.{},
+    limit: bool = false,
+    /// The scalar's value: tied rows that give the same value leave the answer defined.
+    value: ?*const Expr = null,
+    count: usize = 0,
+    best: ?Scope = null,
+
+    /// Takes one matched row; true when the query needs no more rows.
+    fn take(sink: *Sink, scope: Scope) Error!bool {
+        sink.count += 1;
+        switch (sink.mode) {
+            .exists => return true,
+            .count => return false,
+            .scalar => {
+                const current = sink.best orelse {
+                    sink.best = scope;
+                    return false;
+                };
+                // A second matched row is refused unless LIMIT 1 and an ORDER BY pick one: MySQL errors on a multi-row scalar
+                // subquery without LIMIT 1 where SQLite answers, and the row an unordered LIMIT 1 gives is unspecified. Rows tied
+                // on the ORDER BY may come in either order, so a tie is refused only when the tied rows give different values.
+                if (!sink.limit or sink.order.len == 0) return error.ScalarRows;
+                switch (try orderRows(sink.order, scope, current)) {
+                    .lt => sink.best = scope,
+                    .eq => if (try valueOrder(try eval(sink.value.?, scope), try eval(sink.value.?, current)) != .eq) return error.ScalarRows,
+                    .gt => {},
+                }
+                return false;
+            },
+        }
+    }
+};
+
+fn matches(query: *const Select, scope: Scope, sink: *Sink) Error!void {
     const table = try find(scope.world, query.table);
-    var found: usize = 0;
     for (table.rows) |row| {
         const base = try scope.with(.{ .alias = query.alias, .columns = table.columns, .row = row });
-        found += try joined(query, base, 0, first_only);
-        if (first_only and found > 0) return found;
+        if (try joined(query, base, 0, sink)) return;
     }
-    return found;
 }
 
-fn joined(query: *const Select, scope: Scope, at: usize, first_only: bool) Error!usize {
-    if (at == query.joins.len) return if ((try eval(&query.where, scope)).isTrue()) 1 else 0;
+/// Feeds each row that survives the remaining JOINs and the WHERE to the sink; true once the sink needs no more rows.
+fn joined(query: *const Select, scope: Scope, at: usize, sink: *Sink) Error!bool {
+    if (at == query.joins.len) {
+        if (!(try eval(&query.where, scope)).isTrue()) return false;
+        return sink.take(scope);
+    }
     const join = query.joins[at];
     const table = try find(scope.world, join.table);
-    var found: usize = 0;
     var any_match = false;
     for (table.rows) |row| {
         const next = try scope.with(.{ .alias = join.alias, .columns = table.columns, .row = row });
         if (!(try eval(&join.on, next)).isTrue()) continue;
         any_match = true;
-        found += try joined(query, next, at + 1, first_only);
-        if (first_only and found > 0) return found;
+        if (try joined(query, next, at + 1, sink)) return true;
     }
     if (!any_match and join.kind == .left) {
         const next = try scope.with(.{ .alias = join.alias, .columns = table.columns, .row = null });
-        found += try joined(query, next, at + 1, first_only);
+        return joined(query, next, at + 1, sink);
     }
-    return found;
+    return false;
+}
+
+/// Orders two matched rows by the ORDER BY terms in turn: `.lt` when `candidate` comes first. A DESC term reverses its own order.
+fn orderRows(order: []const rule.Order, candidate: Scope, best: Scope) Error!std.math.Order {
+    for (order) |term| {
+        const ordering = try valueOrder(try eval(&term.value, candidate), try eval(&term.value, best));
+        if (ordering == .eq) continue;
+        if (!term.desc) return ordering;
+        return if (ordering == .lt) .gt else .lt;
+    }
+    return .eq;
+}
+
+/// NULL sorts first, as it does on SQLite and MySQL ascending; an integer and a text do not order, so they are refused.
+fn valueOrder(left: Value, right: Value) Error!std.math.Order {
+    if (left == .null or right == .null) return std.math.order(@intFromBool(left != .null), @intFromBool(right != .null));
+    return switch (left) {
+        .int => |a| if (right == .int) std.math.order(a, right.int) else return error.TypeMismatch,
+        .text => |a| if (right == .text) std.mem.order(u8, a, right.text) else return error.TypeMismatch,
+        .null => unreachable,
+    };
 }
 
 fn find(world: World, name: []const u8) Error!Table {
@@ -461,4 +533,40 @@ test "SH-180 CASE takes the first true arm, and unknown is not true" {
     try std.testing.expect((try checks(as_predicate, &cols, &.{ i(1), i(2) })).isTrue());
     try std.testing.expect(!(try checks(as_predicate, &cols, &.{ i(1), i(3) })).isTrue());
     try std.testing.expectEqual(n, try checks(as_predicate, &cols, &.{ i(1), n }));
+}
+
+test "SH-180 a scalar subquery takes its first ordered row, NULL for none, and refuses two unordered rows" {
+    const parent_cols = [_][]const u8{"id"};
+    const child_cols = [_][]const u8{ "parent", "score" };
+    const world: World = .{ .tables = &.{
+        .{ .name = "parent", .columns = &parent_cols, .rows = &.{ &.{i(1)}, &.{i(2)}, &.{i(3)}, &.{i(4)}, &.{i(5)} } },
+        .{ .name = "child", .columns = &child_cols, .rows = &.{
+            &.{ i(1), i(5) }, &.{ i(1), i(3) }, &.{ i(2), i(7) }, &.{ i(4), i(9) }, &.{ i(4), i(9) }, &.{ i(5), n }, &.{ i(5), i(2) },
+        } },
+    } };
+    const lowest = comptime rule.of("(SELECT v.score FROM child v WHERE v.parent=p.id ORDER BY v.score LIMIT 1)", .{});
+    const highest = comptime rule.of("(SELECT v.score FROM child v WHERE v.parent=p.id ORDER BY v.score DESC LIMIT 1)", .{});
+    const bare = comptime rule.of("(SELECT score FROM child WHERE parent=p.id ORDER BY score LIMIT 1)", .{});
+    const unordered = comptime rule.of("(SELECT v.score FROM child v WHERE v.parent=p.id)", .{});
+    const unlimited = comptime rule.of("(SELECT v.score FROM child v WHERE v.parent=p.id ORDER BY v.score)", .{});
+    const one = Scope.ofRow(world, "p", &parent_cols, &.{i(1)});
+    const two = Scope.ofRow(world, "p", &parent_cols, &.{i(2)});
+    const three = Scope.ofRow(world, "p", &parent_cols, &.{i(3)});
+    const four = Scope.ofRow(world, "p", &parent_cols, &.{i(4)});
+    const five = Scope.ofRow(world, "p", &parent_cols, &.{i(5)});
+    try std.testing.expectEqual(i(3), try eval(&lowest, one));
+    try std.testing.expectEqual(i(5), try eval(&highest, one));
+    try std.testing.expectEqual(i(3), try eval(&bare, one));
+    try std.testing.expectEqual(i(7), try eval(&lowest, two));
+    try std.testing.expectEqual(i(7), try eval(&unordered, two));
+    try std.testing.expectEqual(n, try eval(&lowest, three));
+    try std.testing.expectEqual(i(9), try eval(&lowest, four));
+    try std.testing.expectEqual(i(9), try eval(&highest, four));
+    // Parents 2 and 4 tie on score>6, so the row a LIMIT 1 gives, and its parent, is unspecified.
+    const tie_differs = comptime rule.of("(SELECT v.parent FROM child v WHERE v.score>=5 ORDER BY (v.score>6) DESC LIMIT 1)", .{});
+    try std.testing.expectError(error.ScalarRows, eval(&tie_differs, one));
+    try std.testing.expectEqual(n, try eval(&lowest, five));
+    try std.testing.expectEqual(i(2), try eval(&highest, five));
+    try std.testing.expectError(error.ScalarRows, eval(&unordered, one));
+    try std.testing.expectError(error.ScalarRows, eval(&unlimited, one));
 }
