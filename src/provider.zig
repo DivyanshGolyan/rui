@@ -14,6 +14,7 @@ const transport_policy = @import("transport_policy.zig");
 const codec_abi = @import("codec_abi.zig");
 const codecs = @import("codecs.zig");
 const pages = @import("os/pages.zig");
+const child_exit_wake = @import("child_exit_wake.zig");
 
 pub const nghttp2_version = h2.nghttp2_version;
 pub const openssl_version = h2.openssl_version;
@@ -158,6 +159,7 @@ pub const Options = struct {
     scratch_path: []const u8,
     budget: ScratchBudget,
     listing_urls: ListingArray(?[]const u8) = .initFill(null),
+    wake: ?child_exit_wake.Wake = null,
 };
 
 pub const ListingFetch = struct {
@@ -282,7 +284,7 @@ pub const Reactor = struct {
     mutex: std.Io.Mutex = .init,
     stopping: bool = false,
     failure: ?h2.DriveError = null,
-    wake: ?*std.Io.Event = null,
+    wake: ?child_exit_wake.Wake,
 
     pub fn init(self: *Reactor, allocator: std.mem.Allocator, io: std.Io, options: Options) !void {
         return self.initWithProxy(allocator, io, options, h2.proxyFromEnvironment());
@@ -310,6 +312,7 @@ pub const Reactor = struct {
             .listing_endpoints = .initFill(null),
             .catalog_endpoint_error = null,
             .listings = .initFill(null),
+            .wake = options.wake,
         };
         var streams = options.capacity;
         for (options.listing_urls.values) |url| {
@@ -404,7 +407,7 @@ pub const Reactor = struct {
     }
 
     fn signalFinished(self: *Reactor) void {
-        if (self.wake) |wake| wake.set(self.io);
+        if (self.wake) |wake| wake.event.set(wake.io);
     }
 
     pub fn stop(self: *Reactor) void {
@@ -929,6 +932,26 @@ test "idle reactor reports zero finished transfers and no completion" {
     reactor.stop();
     transport.join();
     try std.testing.expectEqual(@as(?h2.DriveError, null), reactor.failed());
+}
+
+test "EXR-109 Reactor signals the dispatch wake it was given when a failure is recorded, and no other" {
+    for ([_]bool{ false, true }) |given| {
+        var used: std.atomic.Value(u64) = .init(0);
+        var event: std.Io.Event = .unset;
+        var reactor: Reactor = undefined;
+        try reactor.initForTesting(std.testing.allocator, std.testing.io, .{
+            .endpoints = .{},
+            .capacity = 1,
+            .inactivity_seconds = 1,
+            .scratch_path = "/nonexistent",
+            .budget = .{ .used = &used, .limit = 1 },
+            .wake = if (given) .{ .event = &event, .io = std.testing.io } else null,
+        });
+        defer reactor.deinit();
+        reactor.fail(error.PollFailed);
+        try std.testing.expectEqual(given, event.isSet());
+        try std.testing.expectEqual(@as(?h2.DriveError, error.PollFailed), reactor.failed());
+    }
 }
 
 test "Reactor registers every provider and independent listing subset without endpoint exhaustion" {

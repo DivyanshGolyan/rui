@@ -763,6 +763,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
             .scratch_path = run.shared.lease.paths.scratch.slice(),
             .budget = budget,
             .listing_urls = listing_urls,
+            .wake = run.shared.lifecycle.childExitWake(),
         }) catch |err| {
             if (!run.settings.providers.any()) {
                 listingFailed(&run, .catalog, err);
@@ -779,7 +780,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     defer if (reactor) |active| {
         for (listing_slot.ListingSlot.all) |kind| endListing(active, kind, workspace.listings.getPtr(kind));
     };
-    run.shared.lifecycle.connectDispatchWake(reactor, run.shared.store);
+    run.shared.lifecycle.connectDispatchWake(run.shared.store);
     defer run.shared.store.commitWake().store(null, .release);
     const deferral = run.shared.store.queue().deferOnThisThread();
     defer deferral.end();
