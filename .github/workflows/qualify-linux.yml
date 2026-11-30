@@ -18,10 +18,75 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'footprint' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  overlap_roots:
+    if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
+    name: Compare native and Store root execution on one runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      RUI_FOCUSED_DIAGNOSTIC: 'true'
+      RUI_UNIT_TEST_TIMEOUT: '5m'
+      RUI_STORE_MYSQL_ONLY: 'store.domain.action. store.domain.command. store.domain.forward. store.domain.session_link. store.domain.session_obligation. store.mysql_dialect_check. store.rsql_table. store.sqlite_tests.link_absent. store.tests. store.tests.access_rules. store.tests.action. store.tests.action_parts. store.tests.activity. store.tests.agent. store.tests.compaction. store.tests.configuration. store.tests.content. store.tests.context_window. store.tests.controls. store.tests.conversation. store.tests.full. store.tests.historical. store.tests.mcp. store.tests.message. store.tests.model_admission. store.tests.model_call. store.tests.model_facts. store.tests.model_settlement. store.tests.obligation. store.tests.observation. store.tests.preset. store.tests.public_parts. store.tests.report. store.tests.retry. store.tests.round_budget. store.tests.session. store.tests.session_list. store.tests.skills. store.tests.tool_set. store.tests.transition. store.tests.turn.'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          cache-part: compiled-unit
+          targets: '["test-native", "test-store"]'
+      - name: Compile the exact same two roots once for both arms
+        run: |
+          set -euo pipefail
+          grep -m 1 'model name' /proc/cpuinfo
+          printf 'source=%s cpus=%s\n' "$(git rev-parse HEAD)" "$(nproc)"
+          python3 -B tests/ci/build_artifact.py compile '["test-native", "test-store"]'
+      - name: Compare one Zig build entry with parallel fresh root executions
+        run: |
+          set -euo pipefail
+          args=(-Dpr-ci=true -Dci-artifacts=.zig-cache/o/ci-compiled --summary all --test-timeout 5m)
+          results="$RUNNER_TEMP/root-overlap"
+          mkdir -p "$results"
+          for arm in control overlap; do
+            dir="$results/$arm"
+            mkdir -p "$dir/socket"
+            export RUI_TEST_MYSQL_SOCKET="$dir/socket/mysqld.sock"
+            RUI_TEST_MYSQL_ROOT_PASSWORD=$(openssl rand -hex 16)
+            export RUI_TEST_MYSQL_ROOT_PASSWORD
+            echo "::add-mask::$RUI_TEST_MYSQL_ROOT_PASSWORD"
+            export RUI_TEST_REQUIRE_ENGINES=sqlite,mysql
+            export RUI_TEST_MYSQL_RECORD="$dir/dialect-record"
+            server="rui-mysql-$arm"
+            trap 'docker rm -f "$server" >/dev/null 2>&1 || true' EXIT
+            python3 -B tests/integration/mysql_server.py start "$server" "$dir/socket" "$dir/started"
+            python3 -B tests/integration/mysql_server.py wait "$server" "$dir/started"
+            echo "::group::$arm"
+            started=$SECONDS
+            status=0
+            if [ "$arm" = control ]; then
+              zig build test-native test-store "${args[@]}" || status=$?
+            else
+              zig build test-native "${args[@]}" > "$dir/native.log" 2>&1 &
+              native=$!
+              zig build test-store "${args[@]}" > "$dir/store.log" 2>&1 &
+              store=$!
+              wait "$native" || status=$?
+              wait "$store" || status=$?
+              cat "$dir/native.log" "$dir/store.log"
+            fi
+            echo "$arm wall_seconds=$((SECONDS - started)) exit=$status"
+            echo "::endgroup::"
+            test "$status" -eq 0
+            python3 -B tests/ci/live_engine_step.py verify mysql | tee "$dir/witness"
+            docker rm -f "$server" >/dev/null
+            trap - EXIT
+          done
+          cmp "$results/control/witness" "$results/overlap/witness"
