@@ -789,7 +789,7 @@ fn blockStart(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) any
 
 fn blockDelta(stream: *Stream, data: []const u8, out: *codec_abi.Normalized) anyerror!void {
     const scan = &stream.scan;
-    if (stream.phase != .in_block) return orderError(stream);
+    stream.phase = stream.phase.next(.content_block_delta) orelse return orderError(stream);
     try expectIndex(scan, .index, stream.block_index);
     const type_member = try required(scan, .delta_type);
     if (type_member.kind != .string) return reasonError(.expected_json_string);
