@@ -63,7 +63,7 @@ test "the Palette bolds each row's match, in both its name and its description, 
             var menu: slash_menu.Menu = .{};
             _ = menu.frame(.{ .draft = .{ .bytes = "/help", .caret = 5, .revision = 1, .skills = &reads } }).?;
             var palette: Palette = .{ .menu = &menu };
-            palette.setCaps(caps);
+            palette.present(.{ .caps = caps });
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 60, .height = 5 }, .cell_size = .{} };
@@ -131,7 +131,7 @@ test "the Palette maps description matches through normalization and clipping wi
                     const shown = menu.frame(.{ .draft = .{ .bytes = draft, .caret = draft.len, .revision = 1, .skills = &reads } }).?;
                     shown.highlight = selected;
                     var palette: Palette = .{ .menu = &menu };
-                    palette.setCaps(caps);
+                    palette.present(.{ .caps = caps });
                     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                     defer arena.deinit();
                     const column = 8;
