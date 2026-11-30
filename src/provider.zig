@@ -924,8 +924,11 @@ pub const validateEndpoint = @import("endpoint_value.zig").validateEndpoint;
 
 test "idle reactor reports zero finished transfers and no completion" {
     var used: std.atomic.Value(u64) = .init(0);
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer credentials.deinit();
     var reactor: Reactor = undefined;
     try reactor.init(std.testing.allocator, std.testing.io, .{
+        .credentials = &credentials,
         .endpoints = builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }),
         .capacity = 1,
         .inactivity_seconds = 1,
@@ -1084,8 +1087,11 @@ pub fn builtInEndpoints(fields: anytype) connection_names.NameArray([]const u8) 
 
 test "catalog endpoint setup failure leaves HTTP provider and listing usable" {
     var used: std.atomic.Value(u64) = .init(0);
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    defer credentials.deinit();
     var reactor: Reactor = undefined;
     const options: Options = .{
+        .credentials = &credentials,
         .endpoints = builtInEndpoints(.{ .codex = null, .openai = "http://127.0.0.1:1/responses", .chatgpt = null }),
         .ca_file = "/nonexistent/rui-catalog-ca.pem",
         .capacity = 1,
@@ -1355,8 +1361,11 @@ test "model timings start at handoff and capture only the first HTTP response ev
     var io = std.testing.io;
     io.vtable = &vtable;
     var used: std.atomic.Value(u64) = .init(0);
+    var credentials: Credentials = .{ .allocator = std.testing.allocator, .io = io };
+    defer credentials.deinit();
     var reactor: Reactor = undefined;
     try reactor.init(std.testing.allocator, io, .{
+        .credentials = &credentials,
         .endpoints = builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }),
         .capacity = 1,
         .inactivity_seconds = 1,

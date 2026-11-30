@@ -3567,8 +3567,11 @@ test "HTTP error capture retires before execution custody" {
         const request_file = try tmp.dir.createFile(io, "request", .{ .read = true });
         try request_file.writeStreamingAll(io, "{}");
         try std.testing.expect(budget.charge(2));
+        var credentials: provider.Credentials = .{ .allocator = std.testing.allocator, .io = io };
+        defer credentials.deinit();
         var reactor: provider.Reactor = undefined;
         try reactor.init(std.testing.allocator, io, .{
+            .credentials = &credentials,
             .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }),
             .capacity = 1,
             .inactivity_seconds = 1,
@@ -3700,7 +3703,10 @@ test "forced refresh captures retire before custody publication across Store cla
                 .generation = 7,
             } },
         } };
+        fixture.run.credentials = .{ .allocator = std.testing.allocator, .io = io };
+        defer fixture.run.credentials.deinit();
         try fixture.reactor.init(std.testing.allocator, io, .{
+            .credentials = &fixture.run.credentials,
             .endpoints = provider.builtInEndpoints(.{ .codex = "http://127.0.0.1:1/responses", .openai = null, .chatgpt = null }),
             .capacity = 1,
             .inactivity_seconds = 1,
