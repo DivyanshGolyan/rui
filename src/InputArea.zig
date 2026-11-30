@@ -37,18 +37,17 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const footer_rows = facts_rows + bottom.status_rows;
     const children = try ctx.arena.alloc(vxfw.SubSurface, 1 + facts_rows + @intFromBool(status != null));
     const room = size.height - footer_rows;
-    self.composer.panel = if (self.panel) |panel| switch (panel) {
+    const composer = self.composer.frame(if (self.panel) |panel| switch (panel) {
         .inline_panel, .full => |widget_| widget_,
-    } else null;
-    self.composer.max_rows = @import("draft_layout.zig").cap(size.height);
+    } else null, size.height);
     const permission = if (self.panel) |panel| switch (panel) {
         .inline_panel => self.permission,
         .full => null,
     } else self.permission;
     const content = if (permission) |card|
-        try card.drawInput(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }), if (card.consent.row == .draft) self.composer.widget() else null)
+        try card.drawInput(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }), if (card.consent.row == .draft) composer else null)
     else
-        try self.composer.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }));
+        try composer.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }));
     const row = ctx.withConstraints(.{ .width = size.width, .height = 1 }, .{ .width = size.width, .height = 1 });
     children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = content };
     const status_rows = footer_rows - facts_rows;

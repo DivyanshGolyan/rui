@@ -19,10 +19,6 @@ field-leak ClientTask.ClientTask.cancellation
 field-leak ClientTask.ClientTask.io
 field-leak ClientTask.ClientTask.mutex
 field-leak ClientTask.ClientTask.read_failure
-field-leak Composer.Composer.max_rows
-field-leak Composer.Composer.panel
-field-leak DraftEditor.DraftEditor.area
-field-leak DraftEditor.DraftEditor.rejected
 field-leak OverviewLines.SessionControls.caps
 field-leak OverviewLines.Settings.props
 field-leak Root.Root.bottom
