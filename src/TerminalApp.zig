@@ -108,6 +108,24 @@ pub const Attention = struct {
     pub fn copy(self: *Attention, gpa: std.mem.Allocator, bytes: []const u8) !void {
         try self.vx.copyToSystemClipboard(self.out, bytes, gpa);
     }
+
+    /// Paints the terminal's cursor or ground colour with `colour`.
+    pub fn paint(self: *Attention, target: enum { cursor, ground }, colour: [3]u8) !void {
+        switch (target) {
+            .cursor => try self.vx.setTerminalCursorColor(self.out, colour),
+            .ground => try self.vx.setTerminalBackgroundColor(self.out, colour),
+        }
+    }
+
+    /// The width method the terminal measures graphemes with.
+    pub fn widthMethod(self: *const Attention) vaxis.gwidth.Method {
+        return self.vx.caps.unicode;
+    }
+
+    /// Whether statuses must be sent: an unsettled list always does, a settled one only to clear a shown status.
+    pub fn statusesOwed(self: *const Attention, settled: bool) bool {
+        return !settled or self.statuses_shown;
+    }
 };
 
 pub fn interrupted() bool {
@@ -240,7 +258,7 @@ test "App memory reuses replacement text and links across rendered frames" {
     try std.testing.expectEqual(@as(usize, 0), memory.used);
 }
 
-test "TerminalApp Attention queries the ground and copies through the terminal's bytes" {
+test "TerminalApp Attention paints, queries and copies through the terminal's bytes" {
     const allocator = std.testing.allocator;
     var environment: std.process.Environ.Map = .init(allocator);
     defer environment.deinit();
@@ -260,4 +278,34 @@ test "TerminalApp Attention queries the ground and copies through the terminal's
     out.end = 0;
     try attention.copy(allocator, "hi");
     try std.testing.expectEqualStrings("\x1b]52;c;aGk=\x1b\\", out.buffered());
+    out.end = 0;
+    try attention.paint(.cursor, .{ 0x12, 0x34, 0x56 });
+    try std.testing.expectEqualStrings("\x1b]12;rgb:1212/3434/5656\x1b\\", out.buffered());
+    out.end = 0;
+    try attention.paint(.ground, .{ 0x12, 0x34, 0x56 });
+    try std.testing.expectEqualStrings("\x1b]11;rgb:1212/3434/5656\x1b\\", out.buffered());
+    vx.caps.unicode = .unicode;
+    try std.testing.expectEqual(vaxis.gwidth.Method.unicode, attention.widthMethod());
+}
+
+test "TerminalApp Attention owes statuses from a shown status until it clears them" {
+    const allocator = std.testing.allocator;
+    var environment: std.process.Environ.Map = .init(allocator);
+    defer environment.deinit();
+    var discard_bytes: [4096]u8 = undefined;
+    var discard: std.Io.Writer.Discarding = .init(&discard_bytes);
+    var vx = try vaxis.init(std.testing.io, allocator, &environment, .{});
+    defer vx.deinit(allocator, &discard.writer);
+    var bytes: [512]u8 = undefined;
+    var out = std.Io.Writer.fixed(&bytes);
+    var attention: Attention = .{ .vx = &vx, .out = &out };
+
+    try std.testing.expect(!attention.statusesOwed(true));
+    try std.testing.expect(attention.statusesOwed(false));
+    const session: [session_id.bytes]u8 = @splat('a');
+    _ = try attention.report(&session, "name", .working);
+    try std.testing.expect(attention.statusesOwed(true));
+    try std.testing.expect(attention.statusesOwed(false));
+    try attention.clear();
+    try std.testing.expect(!attention.statusesOwed(true));
 }

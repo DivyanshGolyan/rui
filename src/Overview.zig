@@ -509,19 +509,19 @@ fn paintCursor(self: *Self) !void {
     const theme = @import("theme.zig");
     const mode: theme.Mode = if (self.caps.skin() == .day) .light else .dark;
     const colour = theme.text(mode, .direct, .strong, .ground).direct;
-    try self.attention.vx.setTerminalCursorColor(self.attention.out, colour);
+    try self.attention.paint(.cursor, colour);
 }
 
 fn paintGround(self: *Self) !void {
     const colour = @import("widget_style.zig").terminalGround(self.caps) orelse return;
-    try self.attention.vx.setTerminalBackgroundColor(self.attention.out, colour);
+    try self.attention.paint(.ground, colour);
 }
 
 fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (input) {
         .init => {
-            self.caps.width = self.attention.vx.caps.unicode;
+            self.caps.width = self.attention.widthMethod();
             try self.attention.queryGround(false);
             try self.paintCursor();
             try ctx.requestFocus(self.widget());
@@ -1131,7 +1131,7 @@ fn appListDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!v
 fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
     if (part == .whole) _ = try view.step(&self.state, .{ .launch_size = .{ .size = .{ .width = size.width, .height = size.height }, .wide = size.width >= Root.split_at } });
-    self.caps.width = self.attention.vx.caps.unicode;
+    self.caps.width = self.attention.widthMethod();
     const normal = @import("widget_style.zig").of(self.caps, .{});
     self.app_screen.style = normal;
     if (self.signInIsFirstRun() or (part == .whole and self.state.hidesOverview())) {
@@ -1418,7 +1418,7 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
 fn sendStatuses(self: *Self) void {
     if (self.state.left) return;
     const out = self.attention;
-    if (self.state.statusesSettled() and !out.statuses_shown) return;
+    if (!out.statusesOwed(self.state.statusesSettled())) return;
     if (!(preferences.load(self.options.home) catch preferences.Values{}).notifications) {
         out.clear() catch return;
         self.state.statusesCleared();
