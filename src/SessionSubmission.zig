@@ -293,6 +293,15 @@ pub fn cancel(self: *Self) void {
     self.task.cancel();
 }
 
+pub fn quiesce(self: *Self) void {
+    self.retry = null;
+    self.cancel();
+}
+
+pub fn finished(self: *Self) bool {
+    return self.task.thread != null and self.task.completed();
+}
+
 pub fn join(self: *Self) End {
     if (self.task.thread == null) return .absent;
     const result = self.task.join();

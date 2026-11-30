@@ -39,9 +39,6 @@ field-leak SessionScreen.SessionScreen.feed
 field-leak SessionScreen.SessionScreen.height
 field-leak SessionScreen.SessionScreen.staging
 field-leak SessionScreen.SessionScreen.vx
-field-leak SessionSubmission.SessionSubmission.retain_message
-field-leak SessionSubmission.SessionSubmission.retry
-field-leak SessionSubmission.SessionSubmission.task
 field-leak TerminalApp.TerminalApp.app
 field-leak TerminalApp.TerminalApp.attention
 field-leak app_input.Frame.modal
@@ -55,13 +52,8 @@ field-leak client.StatusFacts.instance
 field-leak codex_credentials.Lease.record
 field-leak connection.Connection.credential
 field-leak core_tools.ReadTranscript.kinds
-field-leak feed_window.Window.at_end
-field-leak feed_window.Window.at_start
 field-leak feed_window.Window.document
 field-leak feed_window.Window.entries
-field-leak feed_window.Window.forward_partial
-field-leak feed_window.Window.high
-field-leak feed_window.Window.low
 field-leak feed_window.Window.opened
 field-leak feed_window.Window.tail_rows
 field-leak find_tools.Call.words
