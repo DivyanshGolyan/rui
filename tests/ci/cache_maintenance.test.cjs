@@ -477,6 +477,9 @@ test('cleanup follows every cache producer, including failed workflows with succ
   for (const name of ['compiled', 'runner', 'stock_maker_arm', 'previous_release']) {
     assert.match(jobs[name], /github\.event_name != 'workflow_run'/, name);
   }
+  assert.match(jobs.stock_maker_arm, /compiled: 'true'/);
+  assert.match(jobs.stock_maker_arm, /publish-maker: 'true'/);
+  assert.doesNotMatch(jobs.stock_maker_arm, /save-only|zig build/);
   assert.match(jobs.workflow_run, /types: \[completed\]/);
   assert.match(jobs.workflow_run, /branches: \[main\]/);
   assert.match(jobs.workflow_run, /workflows: \[Selected checks, Promote, Renderer contracts\]/);

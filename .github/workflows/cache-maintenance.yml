@@ -224,7 +224,6 @@ jobs:
         with:
           targets: '[]'
           compiled: 'true'
-          publish-caches: 'false'
           publish-maker: 'true'
   previous_release:
     # Only trusted main publishes this historical fixture executable.
