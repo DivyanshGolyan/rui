@@ -681,18 +681,22 @@ def setup_requirements(targets, *, compile_only=False):
     return {"go": bool(({"measurement-check"} | set(RESOURCES)).intersection(targets)), "node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": screen, "tmux": "upgrade-integration" in targets}
 
 
-def execution_batches(targets, check_part="all", *, parallel_clock_witnesses=False):
+def execution_batches(targets, check_part="all", *, parallel_clock_witnesses=False, execution_processes_only=False):
     if check_part != "all" and "check-full" not in targets:
         raise ValueError("A full-check part requires check-full in the selection")
     if check_part == "both":
-        return [*execution_batches(targets, "execution", parallel_clock_witnesses=parallel_clock_witnesses),
+        return [*execution_batches(targets, "execution", parallel_clock_witnesses=parallel_clock_witnesses,
+                                   execution_processes_only=execution_processes_only),
                 ["check-full", "-Dcheck-part=callers"]]
     if check_part in {"units", "processes"}:
         if targets != ["check-full"]:
             raise ValueError("An isolated execution part requires only check-full")
         return [["check-full", "-Dcheck-part=execution", f"-Dfull-execution={check_part}"]]
     if check_part == "execution":
-        return [["check-full", "-Dcheck-part=execution"],
+        full = ["check-full", "-Dcheck-part=execution"]
+        if execution_processes_only:
+            full.append("-Dfull-execution=processes")
+        return [full,
                 *execution_batches([target for target in targets if target != "check-full"],
                                    parallel_clock_witnesses=parallel_clock_witnesses)]
     if check_part not in {"all", "callers"}:

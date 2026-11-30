@@ -87,6 +87,7 @@ concurrency:
 jobs:
   # Archive consumers wait for their own platform while selection and fixture
   # compilation start immediately. Publication remains with Promote.
+  # Linux host_launch.c needs closefrom from glibc 2.34. Zig's macOS minimum is 15.
   linux_archive:
     name: release_build / build (linux-x86_64)
     if: ${{ inputs.release-version != '' }}
@@ -97,30 +98,28 @@ jobs:
       platform: linux-x86_64
       target: x86_64-linux-gnu.2.34
       runner: ubuntu-24.04
-  other_archives:
+  linux_arm_archive:
+    name: release_build / build (linux-arm64)
     if: ${{ inputs.release-version != '' }}
-    name: release_build / build (${{ matrix.platform }})
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          # Portable targets: baseline CPUs and the oldest libc each build links.
-          # host_launch.c needs closefrom from glibc 2.34; Zig's macOS minimum is 15.
-          - os: ubuntu-24.04-arm
-            platform: linux-arm64
-            target: aarch64-linux-gnu.2.34
-          - os: macos-15
-            platform: darwin-arm64
-            target: aarch64-macos
     uses: ./.github/workflows/release-platform.yml
     with:
       sha: ${{ inputs.promotion-head }}
       version: ${{ inputs.release-version }}
-      platform: ${{ matrix.platform }}
-      target: ${{ matrix.target }}
-      runner: ${{ matrix.os }}
+      platform: linux-arm64
+      target: aarch64-linux-gnu.2.34
+      runner: ubuntu-24.04-arm
+  darwin_archive:
+    name: release_build / build (darwin-arm64)
+    if: ${{ inputs.release-version != '' }}
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      sha: ${{ inputs.promotion-head }}
+      version: ${{ inputs.release-version }}
+      platform: darwin-arm64
+      target: aarch64-macos
+      runner: macos-15
   release_build:
-    needs: [linux_archive, other_archives]
+    needs: [linux_archive, linux_arm_archive, darwin_archive]
     if: ${{ inputs.release-version != '' }}
     uses: ./.github/workflows/release-build.yml
     with:
@@ -128,8 +127,8 @@ jobs:
       version: ${{ inputs.release-version }}
   upgrade:
     # Tests the release executables; without a planned release it compiles the candidate.
-    needs: [linux_archive, other_archives]
-    if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.other_archives.result == 'success')) }}
+    needs: [linux_archive, linux_arm_archive, darwin_archive]
+    if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.linux_arm_archive.result == 'success' && needs.darwin_archive.result == 'success')) }}
     permissions:
       contents: read
       actions: read
@@ -139,8 +138,8 @@ jobs:
       batch-base: ${{ inputs.base }}
       release-version: ${{ inputs.release-version }}
   renderer:
-    needs: [linux_archive, other_archives]
-    if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.other_archives.result == 'success')) }}
+    needs: [linux_archive, linux_arm_archive, darwin_archive]
+    if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.linux_arm_archive.result == 'success' && needs.darwin_archive.result == 'success')) }}
     permissions:
       contents: read
       actions: read
@@ -211,7 +210,7 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
   release_checks:
-    needs: [linux_archive, other_archives, release_build, upgrade, renderer, memory]
+    needs: [linux_archive, linux_arm_archive, darwin_archive, release_build, upgrade, renderer, memory]
     if: ${{ always() && inputs.promotion-head != '' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -223,10 +222,17 @@ jobs:
         id: results
         env:
           REQUIRED: ${{ needs.upgrade.result }} ${{ needs.renderer.result }} ${{ needs.memory.result }}
-          PLANNED: ${{ needs.linux_archive.result }} ${{ needs.other_archives.result }} ${{ needs.release_build.result }}
+          PLANNED: ${{ needs.linux_archive.result }} ${{ needs.linux_arm_archive.result }} ${{ needs.darwin_archive.result }} ${{ needs.release_build.result }}
+          DARWIN_RESULT: ${{ needs.darwin_archive.result }}
+          DARWIN_ARTIFACT: ${{ needs.darwin_archive.outputs.artifact }}
           VERSION: ${{ inputs.release-version }}
         run: |
-          if [ -n "$VERSION" ]; then REQUIRED="$REQUIRED $PLANNED"; fi
+          if [ -n "$VERSION" ]; then
+            REQUIRED="$REQUIRED $PLANNED"
+            if [ "$DARWIN_RESULT" = success ] && [ -z "$DARWIN_ARTIFACT" ]; then
+              REQUIRED="$REQUIRED failure"
+            fi
+          fi
           echo "results=$REQUIRED" >> "$GITHUB_OUTPUT"
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
@@ -902,11 +908,16 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.native_targets }}
           PROMOTION: ${{ inputs.promotion || false }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
           GH_TOKEN: ${{ github.token }}
         run: |
           sysctl hw.ncpu hw.memsize vm.swapusage
           options=()
-          if [ "$PROMOTION" = true ]; then options+=(--release-executable); fi
+          if [ -n "$RELEASE_VERSION" ]; then
+            options+=(--external-release)
+          elif [ "$PROMOTION" = true ]; then
+            options+=(--release-executable)
+          fi
           /usr/bin/time -l python3 -B tests/ci/build_artifact.py build "$TARGETS" --part all "${options[@]}"
           sysctl vm.swapusage
       - name: Save reusable caches even after failure
@@ -924,6 +935,37 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - uses: ./.github/actions/setup/fixtures
+        if: ${{ inputs.release-version != '' && contains(fromJSON(needs.plan.outputs.native_targets || '[]'), 'check-full') }}
+        with:
+          targets: '["test-native", "test-store"]'
+          check-part: execution
+      - name: Run release-independent macOS units
+        id: units
+        if: ${{ inputs.release-version != '' && contains(fromJSON(needs.plan.outputs.native_targets || '[]'), 'check-full') }}
+        env:
+          QUARANTINE: ${{ needs.plan.outputs.quarantine }}
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -B tests/ci/run_selected.py '["check-full"]' --check-part units \
+            --ci-artifacts "$RUNNER_TEMP/rui-compiled-build/bin" --quarantine "$QUARANTINE"
+      - name: Retain bounded failed-fixture diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failure-macos-full-execution-units-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rui-failure-artifacts
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Name the promotion suspects of each failed step
+        if: ${{ failure() && steps.units.outcome == 'failure' }}
+        env:
+          BASE: ${{ inputs.base }}
+          HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+        run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
   cache_execution:
     # Admission requires Linux when cache policy changes; promotion adds macOS.
     # Run alongside compilation rather than delaying its producers.
@@ -1189,7 +1231,7 @@ jobs:
         run: python3 -B tests/ci/failure_cause.py explain
   macos_suites:
     name: macos suites (${{ matrix.name }})
-    needs: [plan, mac_runner, macos_build]
+    needs: [plan, mac_runner, macos_build, darwin_archive]
     if: ${{ !cancelled() && needs.plan.outputs.native == 'true' && needs.macos_build.result == 'success' }}
     runs-on: ${{ fromJSON(needs.mac_runner.outputs.runs_on || '"macos-15"') }}
     # One job runs every native suite back to back (about 22 min, the sum of the three
@@ -1216,8 +1258,17 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.native_targets }}
           ARTIFACT_ID: ${{ needs.macos_build.outputs.artifact }}
+          DARWIN_RELEASE_ARTIFACT: ${{ needs.darwin_archive.result == 'success' && needs.darwin_archive.outputs.artifact || '' }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID"
+        run: |
+          options=()
+          if [ -n "$DARWIN_RELEASE_ARTIFACT" ]; then
+            options+=(--release-artifact "$DARWIN_RELEASE_ARTIFACT" --release-version "$RELEASE_VERSION")
+          elif [ -n "$RELEASE_VERSION" ]; then
+            echo '::warning::Darwin archive unavailable. Compile the candidate for failure diagnosis.'
+          fi
+          python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" "${options[@]}"
       - name: Configure the build runner before acceptance
         id: compile
         # Restore/rebuild can consume the job budget; do not cap this follow-up either.
@@ -1234,6 +1285,7 @@ jobs:
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
+          EXECUTION_PROCESSES_ONLY: ${{ inputs.release-version != '' && matrix.part == 'both' && '--execution-processes-only' || '' }}
           CLOCK_WITNESSES: ${{ inputs.promotion && runner.environment == 'github-hosted' && '--parallel-clock-witnesses' || '' }}
           RUI_UPGRADE_OWNS_STARTUP: ${{ inputs.promotion && inputs.upgrade-owns-startup }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
@@ -1244,7 +1296,8 @@ jobs:
           test "$(uname -m)" = arm64
           echo "Native execution CPUs: $(sysctl -n hw.logicalcpu); memory bytes: $(sysctl -n hw.memsize)"
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
-          python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES
+          python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled \
+            --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES $EXECUTION_PROCESSES_ONLY
       - name: Retain bounded failed-fixture diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
