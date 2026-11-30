@@ -1609,7 +1609,7 @@ while True:
             {"keys": ["Up"] * 9},
             {"wait": "✓ List project files"},
             {"keys": ["C-o"]},
-            {"keys": ["PgDn"]},
+            {"keys": ["Down"]},
             {"wait": "    Bash succeeded. Exit code: 0."},
             {"gone": "Opening tool output…"},
             {"keys": ["PgDn"] * 3},
