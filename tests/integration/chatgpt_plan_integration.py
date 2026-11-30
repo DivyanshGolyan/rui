@@ -62,12 +62,13 @@ class PlanHandler(fixture.SuccessHandler):
 
     def do_GET(self):
         with self.server.lock:
+            status, payload = self.server.models
             self.server.model_gets.append({
                 "path": self.path,
                 "authorization": self.headers.get("Authorization"),
                 "user_agent": self.headers.get("User-Agent"),
+                "status": status,
             })
-            status, payload = self.server.models
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
@@ -111,18 +112,35 @@ def start(store, endpoint):
     return host
 
 
-def plan_list(host, store):
+def model_list_request(host, store, **fields):
     head, body = raw_request(host.rui_ready_fields["socket"], "/v1/model-list", json.dumps({
-        "version": host_process.WIRE_VERSION, "kind": "model_list", "store": str(store),
+        "version": host_process.WIRE_VERSION, "kind": "model_list", "store": str(store), **fields,
     }).encode())
     assert b" 200 " in head, (head, body)
-    return next(entry for entry in json.loads(body)["connections"] if entry["connection"] == "chatgpt")
+    return json.loads(body)
+
+
+def plan_entry(reply):
+    return next(entry for entry in reply["connections"] if entry["connection"] == "chatgpt")
 
 
 def settled_list(host, store, source, description):
     return fixture.wait_for(
-        lambda: (entry if (entry := plan_list(host, store))["source"] == source else None),
+        lambda: (entry if (entry := plan_entry(model_list_request(host, store)))["source"] == source else None),
         description, timeout=20, interval=0.1)
+
+
+def refresh_list(host, store):
+    ticket = model_list_request(host, store, mode="refresh", connection="chatgpt")
+    assert ticket["status"] == "accepted", ticket
+
+    def observe():
+        reply = model_list_request(host, store, mode="observe", connection="chatgpt",
+                                   instance=ticket["instance"], generation=ticket["generation"])
+        assert reply["instance"] == ticket["instance"] and reply["generation"] == ticket["generation"], reply
+        return None if reply["status"] == "pending" else reply
+
+    return fixture.wait_for(observe, "the requested ChatGPT model list generation", timeout=20)
 
 
 def run():
@@ -186,7 +204,7 @@ def run():
         listed = settled_list(host, store, "live", "the plan's live model list")
         assert [model["id"] for model in listed["models"]] == ["gpt-6-terra", "gpt-6-sol"], listed
         assert endpoint.model_gets and all(get == {
-            "path": "/v1/models", "authorization": "Bearer " + second, "user_agent": expected_user_agent(),
+            "path": "/v1/models", "authorization": "Bearer " + second, "user_agent": expected_user_agent(), "status": 200,
         } for get in endpoint.model_gets), endpoint.model_gets
         assert len(endpoint.token_requests) == 1, endpoint.token_requests
 
@@ -218,11 +236,30 @@ def run():
         assert limited["binding"]["attempt"] == "1" and len(endpoint.requests) == 5, (limited, len(endpoint.requests))
 
         for status, body in ((500, b'{"error":"unavailable"}'), (401, b"stale token")):
-            endpoint.models = (200, PLAN_MODELS)
-            settled_list(host, store, "live", "the plan's live list again")
-            endpoint.models = (status, body)
-            fallback = settled_list(host, store, "catalog_fallback", f"catalog fallback after {status}")
+            with endpoint.lock:
+                endpoint.models = (200, PLAN_MODELS)
+            refreshed = refresh_list(host, store)
+            assert refreshed["status"] == "succeeded", refreshed
+            live = plan_entry(refreshed)
+            assert live["source"] == "live" and live["models"] == listed["models"], live
+
+            with endpoint.lock:
+                endpoint.models = (status, body)
+                before_refresh = len(endpoint.model_gets)
+            refused = refresh_list(host, store)
+            assert refused["status"] == "failed" and plan_entry(refused) == live, (status, refused, live)
+            with endpoint.lock:
+                assert [get["status"] for get in endpoint.model_gets[before_refresh:]] == [status], endpoint.model_gets
+
+            fixture.stop_host(host)
+            host = None
+            with endpoint.lock:
+                before_start = len(endpoint.model_gets)
+            host = start(store, url)
+            fallback = settled_list(host, store, "catalog_fallback", f"initial catalog fallback after {status}")
             assert fallback["models"] and all(model["known"] for model in fallback["models"]), fallback
+            with endpoint.lock:
+                assert any(get["status"] == status for get in endpoint.model_gets[before_start:]), endpoint.model_gets
         assert len(endpoint.token_requests) == 2, endpoint.token_requests
 
         fixture.stop_host(host)
@@ -248,7 +285,7 @@ def run():
         for secret in (second.encode(), third.encode(), b"plan-refresh-3"):
             assert not bash.rows(store, "SELECT 1 FROM content WHERE instr(payload, ?) > 0", (secret,))
         print("chatgpt plan passed: bearer only, codec 3, refresh at expiry and on a 401 over the plan wire, "
-              "a plan limit refused once, and a live model list that falls back without retrying")
+              "a plan limit refused once, and model refresh retention and initial catalog fallback")
         complete = True
     finally:
         incoming_error = sys.exc_info()[1]
