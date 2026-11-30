@@ -560,3 +560,42 @@ test "a Current report's work grows linearly in one Operation's calls, as main's
         };
     }
 }
+
+test "a gone lane root reads as no app tools in the child's report" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    var workspace: [protocol.max_workspace_bytes]u8 = undefined;
+    const workspace_path = try canonicalCwd(std.testing.io, &workspace);
+    const app_tools = "[{\"name\":\"ask\",\"description\":\"Ask.\",\"input_schema\":{\"type\":\"object\"}}]";
+
+    var root_command = try completeConfiguration("gone-lane-root", "", workspace_path, "model-a");
+    root_command.configuration.app_tools = .{ .state = .value, .borrowed = app_tools.ptr, .length = app_tools.len, .digest = protocol.contentDigest(app_tools) };
+    const root_reply = try storage.configure(&root_command, .{});
+    try std.testing.expect(root_reply == .accepted);
+    const root = root_reply.accepted.session.slice();
+
+    var child: wire_request.ConfigureCommand = .{};
+    try child.key.set("gone-lane-child");
+    child.configuration = try tests.testingAgentSpec(&.{}, "bypass");
+    child.configuration.parent.state = .value;
+    try child.configuration.parent.value.set(root);
+    const child_reply = try storage.configure(&child, .{});
+    try std.testing.expect(child_reply == .accepted);
+    const child_ref = child_reply.accepted.session.slice();
+
+    try store_testing.sqlite_only.exec(&storage, "PRAGMA foreign_keys=OFF", .{});
+    try store_testing.sqlite_only.exec(&storage, "DELETE FROM session WHERE session_ref=?1", .{root});
+    try store_testing.sqlite_only.exec(&storage, "PRAGMA foreign_keys=ON", .{});
+
+    const body = try testingSessionReport(&storage, &tmp, child_ref, 1024 * 1024);
+    defer std.testing.allocator.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, body, .{});
+    defer parsed.deinit();
+    const declared = parsed.value.object.get("session").?.object.get("app_tools");
+    const items = if (declared) |value| value.array.items else &.{};
+    try std.testing.expectEqual(@as(usize, 0), items.len);
+    try std.testing.expect(!storage.isFenced());
+}

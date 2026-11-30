@@ -19,7 +19,7 @@ Only attachment controls parent-caused stops, child-ending Messages and ancestor
 
 ### App lane
 
-A Session's `app_lane` names the lane root whose app tool declaration it runs on; a Session with no parent is its own root, and a root with no declaration offers no app tools.
+A Session's `app_lane` names the lane root whose app tool declaration it runs on; a Session with no parent is its own root, and a root with no declaration, or one whose row is gone, offers no app tools.
 Only a lane root declares app tools: `appTools` on a child is refused `app_tools_on_child`.
 Every Session in one tree shares its root's lane, attached or detached.
 The Store saves the lane at creation and never updates it, so configuring a child or replaying its creation leaves it unchanged.
