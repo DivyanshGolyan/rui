@@ -381,7 +381,7 @@ test {
     _ = Record;
     _ = Engine;
     _ = @import("Resolver.zig");
-    _ = @import("job.zig");
+    _ = @import("job_state.zig");
     _ = @import("proxy.zig");
     _ = @import("tls.zig");
     _ = @import("tests.zig");

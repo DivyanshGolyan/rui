@@ -22,15 +22,7 @@ const labels: action_attempt.Labels = .{
     .failure = "image read failure publication",
 };
 
-const PreparationFailure = union(enum) {
-    ordinary: result_fault.Failure,
-    result_creation: result_fault.Failure,
-
-    /// The first failure recorded for a preparation is the one it reports; a later record leaves it in place.
-    pub fn first(current: ?PreparationFailure, failure: PreparationFailure) PreparationFailure {
-        return current orelse failure;
-    }
-};
+const PreparationFailure = union(enum) { ordinary: result_fault.Failure, result_creation: result_fault.Failure };
 
 const Active = struct {
     attempt: action_attempt.Attempt = undefined,
@@ -46,14 +38,14 @@ const Active = struct {
     file_source: FileSource = undefined,
 
     fn recordFailure(self: *Active, failure: result_fault.Failure) anyerror {
-        self.preparation_failure = PreparationFailure.first(self.preparation_failure, .{ .ordinary = failure });
+        self.preparation_failure = .{ .ordinary = failure };
         return switch (failure) {
             inline else => |err| err,
         };
     }
 
     fn recordResultCreationFailure(self: *Active, err: anyerror) anyerror {
-        self.preparation_failure = PreparationFailure.first(self.preparation_failure, .{ .result_creation = .{ .capture = err } });
+        self.preparation_failure = .{ .result_creation = .{ .capture = err } };
         return err;
     }
 
@@ -259,7 +251,7 @@ noinline fn prepare(results: tool_result.Results, active: *Active) !void {
     active.deadline = now.addDuration(.{ .raw = .fromMilliseconds(@intCast(active.input.timeout_ms)), .clock = .awake });
     switch (active.attempt.launch(.effect, now, .{ .io = results.io, .active = active }, openSource)) {
         .started => {},
-        .authority, .handoff => |err| return active.recordFailure(.{ .store = err }),
+        .authority, .handoff => |err| return if (active.preparation_failure != null) err else active.recordFailure(.{ .store = err }),
     }
     active.length = (active.source.?.stat(results.io) catch |err| return active.recordFailure(.{ .source = err })).size;
     _ = image_intake.preflight(active.length, null, .{}) catch |err| return active.recordFailure(.{ .source = err });
@@ -283,18 +275,6 @@ fn unreachableOpen(_: anytype) !void {
 }
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
-
-test "a read_image preparation keeps the first failure recorded and takes only the first record into an empty slot" {
-    const ordinary: PreparationFailure = .{ .ordinary = .{ .source = error.InvalidImageArguments } };
-    const creation: PreparationFailure = .{ .result_creation = .{ .capture = error.OutOfMemory } };
-    const states = [_]?PreparationFailure{ null, ordinary, creation };
-    const records = [_]PreparationFailure{ ordinary, creation };
-    for (states) |state| {
-        for (records) |record| {
-            try std.testing.expectEqualDeep(state orelse record, PreparationFailure.first(state, record));
-        }
-    }
-}
 
 test "read_image custody owns snapshot publication stop background and recovery" {
     try testReadImage(&.{ .snapshot, .missing, .invalid, .oversized, .stop, .background, .source_io, .capture, .seal, .publication, .shutdown });
