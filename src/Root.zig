@@ -177,6 +177,15 @@ pub fn closeMainPresentation(self: *Self) void {
     if (self.main_presentation) |owner| owner.close(owner.context);
 }
 
+pub fn closePresentations(self: *Self) void {
+    self.closeMainPresentation();
+    self.settings_page.cancelChoice();
+}
+
+pub fn tickHiddenSettings(self: *Self, ctx: *vxfw.EventContext) !void {
+    if (!self.input.layer.settingsOpen()) try self.settings_page.widget().handleEvent(ctx, .tick);
+}
+
 pub fn openSession(self: *Self, ctx: *vxfw.EventContext, session: vxfw.Widget, keys: ?Keys) !void {
     std.debug.assert(self.session == null);
     self.focus_frame = .{};
@@ -207,8 +216,7 @@ pub fn openSettings(self: *Self, ctx: *vxfw.EventContext) !void {
 }
 
 pub fn openSignIn(self: *Self, ctx: *vxfw.EventContext) !void {
-    self.closeMainPresentation();
-    self.settings_page.cancelChoice();
+    self.closePresentations();
     try self.navigate(ctx, .open_sign_in);
 }
 
@@ -248,8 +256,7 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
         .close_reference => self.settings_page.reference_open = false,
         .cancel_choice => self.settings_page.cancelChoice(),
         .reset => {
-            self.closeMainPresentation();
-            self.settings_page.cancelChoice();
+            self.closePresentations();
             self.settings_page.reference_open = false;
         },
     }
@@ -1474,6 +1481,72 @@ test "Sign-in captures every mouse action above settings without background acti
     try root.widget().captureEvent(&ctx, .{ .mouse = .{ .row = @intCast(api.row), .col = @intCast(api.col), .button = .left, .type = .press, .mods = .{} } });
     try std.testing.expect(ctx.consume_event and page.state.page == .api);
     try std.testing.expect(root.input.layer.signInOpen() and root.input.layer.settingsOpen());
+}
+
+test "SUI-240 Root closes presentations and ticks hidden settings through its own owners" {
+    const Backend = struct {
+        fn read(_: *anyopaque) !@import("preferences.zig").Values {
+            return .{};
+        }
+        fn save(_: *anyopaque, _: @import("preferences.zig").Edit) !void {}
+        fn saveState(_: *anyopaque) AppSettings.SaveState {
+            return .saved;
+        }
+        fn upgrade(_: *anyopaque) !void {}
+        fn run(_: *anyopaque) ?@import("upgrade_status.zig").Run {
+            return null;
+        }
+        fn caps(_: *anyopaque) Caps {
+            return .{};
+        }
+    };
+    const Owner = struct {
+        closes: usize = 0,
+        fn close(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.closes += 1;
+        }
+    };
+    const empty: vxfw.Text = .{ .text = "" };
+    var data: u8 = 0;
+    var owner: Owner = .{};
+    var root: Self = .{ .overview = empty.widget(), .list = empty.widget(), .settings_page = .{ .backend = .{
+        .context = &data,
+        .read = Backend.read,
+        .save = Backend.save,
+        .save_state = Backend.saveState,
+        .upgrade = Backend.upgrade,
+        .run = Backend.run,
+        .caps = Backend.caps,
+    } } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+
+    // Hidden settings: the tick resolves the save in flight.
+    root.settings_page.saving_row = .notifications;
+    try root.tickHiddenSettings(&ctx);
+    try std.testing.expectEqual(@as(?@import("app_settings.zig").Row, null), root.settings_page.saving_row);
+    try std.testing.expect(ctx.redraw);
+
+    // Open settings: the hidden-page tick does nothing.
+    try root.openSettings(&ctx);
+    root.settings_page.saving_row = .notifications;
+    ctx.redraw = false;
+    try root.tickHiddenSettings(&ctx);
+    try std.testing.expectEqual(@as(?@import("app_settings.zig").Row, .notifications), root.settings_page.saving_row);
+    try std.testing.expect(!ctx.redraw);
+
+    // Closing presentations closes the main one and cancels the settings choice.
+    root.settings_page.saving_row = null;
+    root.settings_page.select(.permissions);
+    try root.settings_page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
+    try std.testing.expect(root.settings_page.hasChoice());
+    root.main_presentation = .{ .context = &owner, .close = Owner.close };
+    root.closePresentations();
+    try std.testing.expectEqual(@as(usize, 1), owner.closes);
+    try std.testing.expect(!root.settings_page.hasChoice());
+    try std.testing.expect(root.settings_page.reference_open == false);
 }
 
 test "Root navigation closes the composed main presentation before focusing another pane" {

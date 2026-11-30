@@ -23,8 +23,24 @@ caret: bool = true,
 panel: ?vxfw.Widget = null,
 max_rows: u16 = std.math.maxInt(u16),
 
-pub fn setCaps(self: *Self, caps: Caps, image_attached: bool) void {
-    self.image_attached = image_attached;
+/// What a frame presents: the caps derive the styles, and the rest are the frame's facts.
+pub const Props = struct {
+    caps: Caps,
+    image_attached: bool = false,
+    caret: bool = true,
+    placeholder: []const u8 = "",
+    editor: *Editor,
+    known_word: ?commands.Span = null,
+};
+
+/// Takes this frame's presentation; the composer draws from it until the next call.
+pub fn present(self: *Self, props: Props) void {
+    const caps = props.caps;
+    self.editor = props.editor;
+    self.image_attached = props.image_attached;
+    self.caret = props.caret;
+    self.placeholder = props.placeholder;
+    self.known_word = props.known_word;
     self.style = widget_style.of(caps, .{});
     self.quiet = widget_style.of(caps, .{ .colour = .quiet });
     self.caps = caps;
@@ -142,7 +158,7 @@ fn caretWidthMethods() !void {
         var bytes: [32]u8 = undefined;
         var editor: Editor = .initText(&bytes, draft, draft.len);
         var composer: Self = .{ .editor = &editor };
-        composer.setCaps(.{ .width = method }, false);
+        composer.present(.{ .caps = .{ .width = method }, .editor = &editor });
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const emoji: u16 = @intCast(vaxis.gwidth.gwidth("👩‍💻", method));
@@ -280,8 +296,8 @@ fn composerTheme() !void {
                 for ([_]bool{ false, true }) |has_draft| for ([_]bool{ false, true }) |caret| {
                     const text = if (has_draft) draft else "";
                     std.debug.assert(editor.set(text, text.len) == null);
-                    var composer: Self = .{ .editor = &editor, .placeholder = placeholder, .caret = caret };
-                    composer.setCaps(caps, false);
+                    var composer: Self = .{ .editor = &editor };
+                    composer.present(.{ .caps = caps, .editor = &editor, .placeholder = placeholder, .caret = caret });
                     const surface = try composer.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 10 }, .cell_size = .{} });
                     try std.testing.expectEqual(@as(u16, if (has_draft) 5 else 3), surface.size.height);
                     for (0..width) |col| {
@@ -318,8 +334,7 @@ test "Composer colours the list owner's exact word without taking TextArea's lay
                 var bytes: [128]u8 = undefined;
                 var editor: Editor = .initText(&bytes, typed, caret);
                 var composer: Self = .{ .editor = &editor };
-                composer.setCaps(caps, false);
-                composer.known_word = case.word;
+                composer.present(.{ .caps = caps, .editor = &editor, .known_word = case.word });
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                 defer arena.deinit();
                 const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 5 }, .cell_size = .{} };
