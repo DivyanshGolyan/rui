@@ -27,7 +27,8 @@ pub const Window = struct {
 pub const Final = struct { resolution: Resolution, window: Window };
 pub const page_items = 16;
 pub const page_bytes = @import("action_value_limits.zig").max_value_bytes;
-pub const Value = struct { ordinal: u64, key: Bounded(128), start: usize, length: usize };
+/// `published_at` is the Host second the value was saved.
+pub const Value = struct { ordinal: u64, key: Bounded(128), published_at: u64, start: usize, length: usize };
 pub const Values = struct {
     items: [page_items]Value = undefined,
     count: usize = 0,
