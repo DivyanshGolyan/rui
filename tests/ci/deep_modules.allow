@@ -34,11 +34,8 @@ field-leak ScratchBudget.ScratchBudget.reclaim_fn
 field-leak SessionInput.SessionInput.editors
 field-leak SessionScreen.SessionScreen.anchor
 field-leak SessionScreen.SessionScreen.browsing
-field-leak SessionScreen.SessionScreen.drawn
 field-leak SessionScreen.SessionScreen.feed
-field-leak SessionScreen.SessionScreen.height
 field-leak SessionScreen.SessionScreen.staging
-field-leak SessionScreen.SessionScreen.vx
 field-leak TerminalApp.TerminalApp.app
 field-leak TerminalApp.TerminalApp.attention
 field-leak app_input.Frame.modal
@@ -114,7 +111,6 @@ hand-set-flag wire_request.ContentCapture.transferred
 scattered-transition Overview.Overview.defaults_save
 scattered-transition Overview.Overview.host_launch
 scattered-transition Overview.Overview.host_observation
-scattered-transition SessionScreen.SessionScreen.view
 scattered-transition SessionSubmission.SessionSubmission.publication
 scattered-transition SessionSubmission.SessionSubmission.state
 scattered-transition activity_facts.Item.value
