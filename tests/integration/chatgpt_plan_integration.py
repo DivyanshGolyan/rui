@@ -256,7 +256,10 @@ def run():
             with endpoint.lock:
                 before_start = len(endpoint.model_gets)
             host = start(store, url)
-            fallback = settled_list(host, store, "catalog_fallback", f"initial catalog fallback after {status}")
+            initial = refresh_list(host, store)
+            assert initial["status"] == "failed", (status, initial)
+            fallback = plan_entry(initial)
+            assert fallback["source"] == "catalog_fallback", fallback
             assert fallback["models"] and all(model["known"] for model in fallback["models"]), fallback
             with endpoint.lock:
                 assert any(get["status"] == status for get in endpoint.model_gets[before_start:]), endpoint.model_gets
