@@ -18,10 +18,139 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'footprint' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  context_plan:
+    if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
+    name: Examine reused Session scope in live MySQL admission
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    env:
+      PROOF_SOURCE: e0981a6452b849373878285bab07faf48b7725f5
+      PROOF_PROMOTION: '46382731737'
+      FIXTURE_ID: '15359382440'
+      TARGETS: '["admission-debug-integration","chatgpt-login-integration","chatgpt-plan-integration","check-full","cli-image-integration","codex-credential-integration","codex-h2-integration","current-facts-integration","deep-modules","dispatch-debug-integration","host-status-integration","human-cli-integration","installer-integration","login-signal-integration","measurement-check","mysql-wire-integration","overview-integration","public-parts-integration","server-delivery-integration","settings-integration","skills-integration","test-full","test-logic","transport-h2-integration","ts-client","upgrade-integration"]'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 40
+      - name: Select the production fixture source
+        run: git switch --detach "$PROOF_SOURCE"
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          compiled: 'true'
+          targets: '["test-store"]'
+      - name: Verify the known production unit executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          GITHUB_RUN_ID="$PROOF_PROMOTION" GITHUB_RUN_ATTEMPT=1 PYTHONPATH=tests/ci python3 -B - <<'PY_INNER'
+          import json
+          import os
+          import build_artifact as artifact
+
+          artifact.clear(unit_only=True)
+          receipt = artifact.fetch(os.environ["FIXTURE_ID"], json.loads(os.environ["TARGETS"]))
+          artifact.verify([receipt], unit_only=True)
+          PY_INNER
+      - name: Capture a live admission statement and compare both planner choices
+        run: |
+          set -euo pipefail
+          server=rui-context-plan
+          trap 'docker rm -f "$server" >/dev/null 2>&1 || true' EXIT
+          mkdir -p "$RUNNER_TEMP/my-socket"
+          RUI_TEST_MYSQL_ROOT_PASSWORD=$(openssl rand -hex 16)
+          echo "::add-mask::$RUI_TEST_MYSQL_ROOT_PASSWORD"
+          export RUI_TEST_MYSQL_ROOT_PASSWORD
+          export MYSQL_PWD="$RUI_TEST_MYSQL_ROOT_PASSWORD"
+          export RUI_TEST_MYSQL_SOCKET="$RUNNER_TEMP/my-socket/mysqld.sock"
+          export RUI_TEST_MYSQL_RECORD="$RUNNER_TEMP/context-profile-record"
+          export RUI_TEST_REQUIRE_ENGINES=sqlite,mysql
+          export PYTHONPATH=tests/ci:tests/integration
+          python3 -B - "$server" "$RUNNER_TEMP/my-socket" <<'PY_INNER'
+          import os
+          import sys
+          import mysql_server
+
+          name, socket = sys.argv[1:]
+          mysql_server.start(name, socket, os.environ["RUI_TEST_MYSQL_ROOT_PASSWORD"], *mysql_server.UNIT_SERVER,
+                             command=(*mysql_server.UNIT_SERVER_COMMAND,
+                                      "--performance-schema-max-sql-text-length=32768",
+                                      "--performance-schema-events-statements-history-long-size=15000"))
+          mysql_server.wait_ready(name)
+          PY_INNER
+          docker exec -e MYSQL_PWD "$server" mysql -uroot -NB -e "UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME='events_statements_history_long';"
+          RUI_UNIT_ONLY='store.tests.effort.test.effort provenance excludes refused Operations' python3 -B -c '
+          import os, sys, host_process, store_shards
+          selected = os.environ["RUI_UNIT_ONLY"]
+          host_process.enter()
+          os.environ["RUI_UNIT_ONLY"] = selected
+          raise SystemExit(store_shards.main(sys.argv[1:]))
+          ' run .zig-cache/o/ci-compiled/unit-store-store_tests --timeout 1200
+          python3 -B - "$server" <<'PY_INNER'
+          import json
+          import re
+          import subprocess
+          import sys
+
+          server = sys.argv[1]
+
+          def mysql(sql):
+              return subprocess.run(
+                  ["docker", "exec", "-i", "-e", "MYSQL_PWD", server, "mysql", "-uroot", "-NBr"],
+                  input=sql, text=True, capture_output=True, check=True,
+              ).stdout
+
+          witness = mysql("""
+              SELECT CURRENT_SCHEMA, HEX(SQL_TEXT), ROWS_SENT
+              FROM performance_schema.events_statements_history_long
+              WHERE CURRENT_SCHEMA REGEXP '^rui_test_[0-9a-f]+$'
+                AND SQL_TEXT LIKE 'WITH admission_selection AS%'
+                AND ROWS_SENT = 1
+              ORDER BY TIMER_END DESC LIMIT 16;
+          """).splitlines()
+          assert witness, "No live admission statement was captured"
+          compared = set()
+          for record in witness:
+              name, encoded, _ = record.split("\t")
+              assert re.fullmatch(r"rui_test_[0-9a-f]+", name)
+              statement = bytes.fromhex(encoded).decode()
+              needle = "JOIN admission_selection chosen ON chosen.session_ref=s.session_ref)"
+              if statement.count(needle) != 1:
+                  continue
+              marker = "),context_session AS ("
+              assert statement.count(marker) == 1, "Unexpected admission scope shape"
+              head, scope = statement.split(marker, 1)
+              if head in compared or len(compared) >= 3:
+                  continue
+              compared.add(head)
+              capture = statement.rstrip().rstrip(";")
+              scoped = "WITH admission_selection AS (SELECT session_ref FROM session ORDER BY session_ref LIMIT 1" + marker + scope
+              for label, control in (("captured", capture), ("one existing Session", scoped.rstrip().rstrip(";"))):
+                  candidate = control.replace(needle, needle[:-1] + " LIMIT 1)")
+                  prefix = "USE `" + name + "`; SET SESSION sql_mode='ONLY_FULL_GROUP_BY,STRICT_ALL_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION,NO_BACKSLASH_ESCAPES'; "
+                  results = [mysql(prefix + query + ";") for query in (control, candidate)]
+                  assert results[0] == results[1], label
+                  if label == "one existing Session":
+                      assert results[0].splitlines(), "The populated scope selected no Session"
+                  print("case", len(compared), label, "row count", len(results[0].splitlines()))
+                  for arm, query in (("stock", control), ("limit", candidate)):
+                      plan = json.loads(mysql(prefix + "EXPLAIN FORMAT=JSON " + query + ";"))
+                      text = json.dumps(plan, sort_keys=True)
+                      tree = mysql(prefix + "EXPLAIN ANALYZE " + query + ";")
+                      print(arm, "context_session references", text.count("context_session"),
+                            "materialized_from_subquery nodes", text.count("materialized_from_subquery"),
+                            "shared materialization mentions", text.count("sharing_temporary_table_with"))
+                      print("\n".join(line for line in tree.splitlines()
+                                      if "Materialize" in line or "context_session" in line)[:1800])
+                      print("First runtime row", tree.splitlines()[0])
+          assert compared, "No matching complete selected-context SQL found"
+          PY_INNER
