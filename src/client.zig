@@ -105,7 +105,7 @@ pub const Requests = struct {
         return err;
     }
 
-    fn check(self: Requests) error{Cancelled}!void {
+    pub fn check(self: Requests) error{Cancelled}!void {
         if (self.cancellation) |token| if (token.stopped.load(.acquire)) return error.Cancelled;
     }
 

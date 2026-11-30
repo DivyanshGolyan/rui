@@ -256,9 +256,9 @@ test "word search streams across MySQL content chunk edges including split UTF-8
         }
         try std.testing.expect(connection.isReady());
         try std.testing.expectEqual(@as(usize, 2), rows);
-        matcher.finish();
-        try std.testing.expectEqual(@as(usize, 1), matcher.count);
-        const hit = matcher.hits[0];
+        const hits = matcher.finishHits();
+        try std.testing.expectEqual(@as(usize, 1), hits.len);
+        const hit = hits[0];
         try std.testing.expectEqual(start, hit.raw_offset);
         try std.testing.expectEqual(case.stored.len, hit.length);
         try std.testing.expect(std.unicode.utf8ValidateSlice(hit.snippet.slice()));

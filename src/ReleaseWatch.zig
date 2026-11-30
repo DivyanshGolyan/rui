@@ -69,7 +69,7 @@ fn releaseRead(self: *Self) void {
 
 fn work(raw: *anyopaque, task: *ClientTask) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    self.version = try upgrade.latestVersion(self.init, self.allocator, &task.cancellation, &self.download);
+    self.version = try upgrade.latestVersion(self.init, self.allocator, task.readContext().cancellation, &self.download);
 }
 
 fn gapMs(io: std.Io) u64 {
