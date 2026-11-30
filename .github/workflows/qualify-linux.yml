@@ -74,6 +74,10 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           retention-days: 1
+      - uses: ./.github/actions/setup/fixtures
+        with:
+          targets: '["test-native", "test-store"]'
+          check-part: execution
       - name: Run release-independent macOS units
         run: |
           set -euo pipefail
