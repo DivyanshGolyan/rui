@@ -6,6 +6,7 @@ const protocol_reply = @import("protocol_reply.zig");
 // Test-only: the server side and the ring the round trip drives.
 const intake = @import("line_intake.zig");
 const change_ring = @import("change_ring.zig");
+const socket_fixture = @import("socket_fixture.zig");
 
 pub const input_bytes = line_wire.max_frame_bytes + line_wire.prefix_bytes;
 
@@ -66,15 +67,8 @@ pub const Opened = union(enum) {
 
 pub fn open(socket: []const u8, instance: ?*const protocol.InstanceId) !Opened {
     const fd = try client.connectLine(socket);
-    client.sendLineUpgrade(fd, instance) catch |err| {
-        client.closeLine(fd);
-        return err;
-    };
-    return accept(fd);
-}
-
-fn accept(fd: std.posix.fd_t) !Opened {
     errdefer client.closeLine(fd);
+    try client.sendLineUpgrade(fd, instance);
     return switch (try client.readLineUpgrade(fd)) {
         .switched => .{ .line = .{ .socket = fd } },
         .refused => |failure| blk: {
@@ -94,13 +88,6 @@ fn peerWrite(fd: std.posix.fd_t, bytes: []const u8) !void {
     try std.testing.expectEqual(@as(isize, @intCast(bytes.len)), std.c.write(fd, bytes.ptr, bytes.len));
 }
 
-fn acceptLine(fd: std.posix.fd_t) !Line {
-    return switch (try accept(fd)) {
-        .line => |line| line,
-        .refused => error.TestExpectedSwitch,
-    };
-}
-
 // Polls without waiting, so an empty socket returns 0 instead of blocking the test.
 fn readAvailable(fd: std.posix.fd_t, out: []u8) usize {
     var ready = [_]std.c.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
@@ -118,11 +105,6 @@ fn step(pool: *intake.Pool, polls: *std.ArrayList(std.c.pollfd), now_ms: u64) !v
     pool.reap(now_ms);
 }
 
-fn openLine(pool: *intake.Pool, ring: *const change_ring.Ring, fd: std.posix.fd_t, now_ms: u64) !void {
-    const index = try pool.open(std.testing.allocator, @splat(0xab), fd, "", now_ms);
-    pool.admit(index, ring.newest);
-}
-
 fn record(ring: *change_ring.Ring, generation: u64, session: []const u8) void {
     var touched: change_ring.Touched = .{};
     touched.add(.{ .session = session[0..6].*, .workspace = 1 });
@@ -135,24 +117,122 @@ fn wakeIntake(pool: *intake.Pool, ring: *const change_ring.Ring) void {
     pool.onWake();
 }
 
-test "a line client round trips with the pool: hello, one watched change, resync, then failed" {
+const head_bytes = 512;
+
+// Reads the request head up to its blank line; a GET carries no body to wait for.
+fn readHead(fd: std.posix.fd_t, buffer: []u8) ![]const u8 {
+    var used: usize = 0;
+    while (std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n") == null) {
+        if (used == buffer.len) return error.RequestHeadTooLong;
+        const count = std.c.read(fd, buffer[used..].ptr, buffer.len - used);
+        if (count <= 0) return error.RequestEnded;
+        used += @intCast(count);
+    }
+    const end = std.mem.indexOf(u8, buffer[0..used], "\r\n\r\n").? + 4;
+    return buffer[0..end];
+}
+
+// The Host's side of one exchange: take the request, answer with the bytes given, then close.
+// Closing on every path lets a client blocked on its answer see end of file instead of waiting.
+fn answer(io: std.Io, listener: *std.Io.net.Server, request: []u8, reply: []const u8) ![]const u8 {
+    const stream = try listener.accept(io);
+    defer stream.close(io);
+    const head = try readHead(stream.socket.handle, request);
+    if (reply.len != 0) try peerWrite(stream.socket.handle, reply);
+    return head;
+}
+
+fn runOpen(path: []const u8, instance: ?*const protocol.InstanceId, outcome: *anyerror!Opened) void {
+    outcome.* = open(path, instance);
+}
+
+const Exchange = struct {
+    head: []const u8,
+    outcome: anyerror!Opened,
+};
+
+fn exchange(instance: ?*const protocol.InstanceId, reply: []const u8, request: []u8) !Exchange {
+    const io = std.testing.io;
+    var fixture = try socket_fixture.Directory.init();
+    defer fixture.cleanup();
+    var address_buffer: [socket_fixture.max_path_bytes]u8 = undefined;
+    const address = try fixture.address("line.sock", &address_buffer);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+    var outcome: anyerror!Opened = undefined;
+    const thread = try std.Thread.spawn(.{}, runOpen, .{ address.path, instance, &outcome });
+    const head = answer(io, &listener, request, reply) catch |err| {
+        thread.join();
+        return err;
+    };
+    thread.join();
+    return .{ .head = head, .outcome = outcome };
+}
+
+fn expectUpgradeHead(head: []const u8, instance: ?*const protocol.InstanceId) !void {
+    try std.testing.expect(std.mem.startsWith(u8, head, "GET /v1/line HTTP/1.1\r\n"));
+    const required = [_][]const u8{
+        "\r\nConnection: Upgrade\r\n",
+        "\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\n",
+        "\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n",
+    };
+    for (required) |needle| try std.testing.expect(std.mem.indexOf(u8, head, needle) != null);
+    const id = instance orelse {
+        try std.testing.expect(std.mem.indexOf(u8, head, "X-Rui-Host-Instance") == null);
+        return;
+    };
+    var expected: [64]u8 = undefined;
+    const line = try std.fmt.bufPrint(&expected, "\r\nX-Rui-Host-Instance: {s}\r\n", .{std.fmt.bytesToHex(id.*, .lower)});
+    try std.testing.expect(std.mem.indexOf(u8, head, line) != null);
+}
+
+test "a line opened through open round trips with the pool: hello, one watched change, resync, then failed" {
     const allocator = std.testing.allocator;
+    const io = std.testing.io;
     const wake = try socketPair();
     defer for (wake) |fd| {
         _ = std.c.close(fd);
     };
-    var pool: intake.Pool = .{};
-    pool.attach(wake[1]);
-    defer pool.deinit();
     var ring: change_ring.Ring = .{};
     var polls: std.ArrayList(std.c.pollfd) = .empty;
     defer polls.deinit(allocator);
 
-    // The pool owns pair[0]; the client's Line owns pair[1].
-    const pair = try socketPair();
-    try openLine(&pool, &ring, pair[0], 0);
+    var fixture = try socket_fixture.Directory.init();
+    defer fixture.cleanup();
+    var address_buffer: [socket_fixture.max_path_bytes]u8 = undefined;
+    const address = try fixture.address("line.sock", &address_buffer);
+    var listener = try address.listen(io, .{});
+    defer listener.deinit(io);
+
+    // open blocks until the Host answers 101, so it runs on its own thread while the test plays the pool.
+    const instance: protocol.InstanceId = @splat(0xab);
+    var outcome: anyerror!Opened = undefined;
+    const thread = try std.Thread.spawn(.{}, runOpen, .{ address.path, &instance, &outcome });
+    var joined = false;
+    defer if (!joined) thread.join();
+
+    var request: [head_bytes]u8 = undefined;
+    const accepted = try listener.accept(io);
+    var owned: ?std.posix.fd_t = accepted.socket.handle;
+    defer if (owned) |fd| {
+        _ = std.c.close(fd);
+    };
+    try expectUpgradeHead(try readHead(accepted.socket.handle, &request), &instance);
+
+    var pool: intake.Pool = .{};
+    pool.attach(wake[1]);
+    defer pool.deinit();
+    const index = try pool.open(allocator, instance, accepted.socket.handle, "", 0);
+    owned = null;
+    pool.admit(index, ring.newest);
     try step(&pool, &polls, 0);
-    var line = try acceptLine(pair[1]);
+    thread.join();
+    joined = true;
+
+    var line = switch (try outcome) {
+        .line => |opened| opened,
+        .refused => return error.TestExpectedSwitch,
+    };
     defer line.close();
 
     _ = try line.read();
@@ -203,26 +283,40 @@ test "a line client round trips with the pool: hello, one watched change, resync
     try std.testing.expectEqual(@as(usize, 0), try line.read());
 }
 
+test "open asks for the line upgrade with the Host instance only when one is given, and a 101 opens a line" {
+    const id: protocol.InstanceId = @splat(0x5c);
+    const reply = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\nConnection: Upgrade\r\n\r\n";
+    for ([_]?*const protocol.InstanceId{ null, &id }) |instance| {
+        var request: [head_bytes]u8 = undefined;
+        const exchanged = try exchange(instance, reply, &request);
+        try expectUpgradeHead(exchanged.head, instance);
+        var line = switch (try exchanged.outcome) {
+            .line => |opened| opened,
+            .refused => return error.TestExpectedSwitch,
+        };
+        line.close();
+    }
+}
+
 // Writes a 101 head, then a frame, in one write: the frame must survive the head's read.
 test "a 101 answer switches the line, and a frame sent with the head is kept" {
-    const pair = try socketPair();
-    defer _ = std.c.close(pair[0]);
-    var bytes: [512]u8 = undefined;
-    const head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: rui-line/1\r\nConnection: Upgrade\r\n\r\n";
-    @memcpy(bytes[0..head.len], head);
-    const length = line_wire.writeFrame(bytes[head.len..], "{\"type\":\"resync\"}");
-    try peerWrite(pair[0], bytes[0 .. head.len + length]);
-
-    var line = try acceptLine(pair[1]);
+    const head = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: " ++ line_wire.upgrade_token ++ "\r\nConnection: Upgrade\r\n\r\n";
+    var reply: [512]u8 = undefined;
+    @memcpy(reply[0..head.len], head);
+    const length = line_wire.writeFrame(reply[head.len..], "{\"type\":\"resync\"}");
+    var request: [head_bytes]u8 = undefined;
+    const exchanged = try exchange(null, reply[0 .. head.len + length], &request);
+    var line = switch (try exchanged.outcome) {
+        .line => |opened| opened,
+        .refused => return error.TestExpectedSwitch,
+    };
     defer line.close();
     _ = try line.read();
     try std.testing.expect(std.meta.activeTag((try line.next()).?) == .resync);
     try std.testing.expectEqual(@as(?line_wire.ServerFrame, null), try line.next());
 }
 
-fn expectRefusal(status_line: []const u8, code: []const u8) !void {
-    const pair = try socketPair();
-    defer _ = std.c.close(pair[0]);
+fn expectRefusal(instance: ?*const protocol.InstanceId, status_line: []const u8, code: []const u8) !void {
     var body: [256]u8 = undefined;
     const body_text = try std.fmt.bufPrint(&body, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"invocation_error\",\"code\":\"{s}\"}}", .{code});
     var head: [512]u8 = undefined;
@@ -234,26 +328,30 @@ fn expectRefusal(status_line: []const u8, code: []const u8) !void {
     var reply: [768]u8 = undefined;
     @memcpy(reply[0..head_text.len], head_text);
     @memcpy(reply[head_text.len..][0..body_text.len], body_text);
-    try peerWrite(pair[0], reply[0 .. head_text.len + body_text.len]);
-
-    switch (try accept(pair[1])) {
+    var request: [head_bytes]u8 = undefined;
+    const exchanged = try exchange(instance, reply[0 .. head_text.len + body_text.len], &request);
+    try expectUpgradeHead(exchanged.head, instance);
+    switch (try exchanged.outcome) {
         .line => return error.TestExpectedRefusal,
         .refused => |failure| try std.testing.expectEqualStrings(code, failure.diagnostic.code.slice()),
     }
 }
 
-test "a 503 refusal returns the line_capacity_exhausted code" {
-    try expectRefusal("HTTP/1.1 503 Service Unavailable", "line_capacity_exhausted");
+test "a 503 refusal returns the line_capacity_exhausted code, with or without a Host instance" {
+    const id: protocol.InstanceId = @splat(0xab);
+    for ([_]?*const protocol.InstanceId{ null, &id }) |instance| {
+        try expectRefusal(instance, "HTTP/1.1 503 Service Unavailable", "line_capacity_exhausted");
+    }
 }
 
 test "a 409 refusal returns the host_instance_changed code" {
-    try expectRefusal("HTTP/1.1 409 Conflict", "host_instance_changed");
+    const id: protocol.InstanceId = @splat(0xab);
+    try expectRefusal(&id, "HTTP/1.1 409 Conflict", "host_instance_changed");
 }
 
 test "a 200 answer instead of 101 is an error, not a line" {
-    const pair = try socketPair();
-    defer _ = std.c.close(pair[0]);
     const reply = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n{}";
-    try peerWrite(pair[0], reply);
-    try std.testing.expectError(error.InvalidResponse, accept(pair[1]));
+    var request: [head_bytes]u8 = undefined;
+    const exchanged = try exchange(null, reply, &request);
+    try std.testing.expectError(error.InvalidResponse, exchanged.outcome);
 }
