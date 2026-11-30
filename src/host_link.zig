@@ -498,6 +498,11 @@ fn wantsProbe(state: *const State) bool {
     };
 }
 
+/// Test support: the Host read the link waits on, as its `read_host` effect named it.
+pub fn testProbe(state: *const State) ?Ticket {
+    return state.probe;
+}
+
 fn settleProbe(state: *State, out: *Effects) void {
     const wanted = wantsProbe(state);
     if (wanted and state.probe == null) {

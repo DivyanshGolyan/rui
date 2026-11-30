@@ -306,7 +306,8 @@ const CreationSnapshot = struct {
 };
 
 const Job = union(enum) {
-    host,
+    /// Reads the Host's status; a read host_link asked for carries its ticket.
+    host: ?host_link.Ticket,
     start_host,
     dial: struct { ticket: host_link.Ticket, instance: ?[16]u8 },
     list,
@@ -486,7 +487,7 @@ pub fn run(init: std.process.Init, options: Options, hooks: Hooks) !?Relaunch {
     self.app = &app;
     self.attention = &app.attention;
     const ended = startup: {
-        _ = self.takeHostRead(self.ops.host(self)) catch |err| break :startup @as(anyerror!void, err);
+        _ = self.takeHostRead(self.ops.host(self), null) catch |err| break :startup @as(anyerror!void, err);
         break :startup app.run(self.root.widget());
     };
     self.stopApp();
@@ -1365,7 +1366,7 @@ fn settingsBackend(self: *Self) AppSettings.Backend {
             return owner(raw).connections_seen;
         }
         fn askConnections(raw: *anyopaque) void {
-            owner(raw).queueHost();
+            owner(raw).queueHost(null);
         }
     };
     return .{ .context = self, .read = Callbacks.read, .save = Callbacks.save, .save_state = Callbacks.saveState, .upgrade = Callbacks.upgrade, .run = Callbacks.run, .available = Callbacks.available, .caps = Callbacks.caps, .models = modelsSnapshot, .sign_in = Callbacks.signIn, .memory = memoryValue, .connections = Callbacks.connections, .ask_connections = Callbacks.askConnections, .seconds = Callbacks.seconds };
@@ -1404,7 +1405,7 @@ fn eventResult(self: *Self, value: view.Event) !EventResult {
     const effects = try view.step(&self.state, value);
     if (held_host and !self.state.holdsHost()) {
         self.host_observation = .unavailable;
-        self.queueHost();
+        self.queueHost(null);
     }
     return self.runEffects(effects);
 }
@@ -1422,7 +1423,7 @@ fn runEffects(self: *Self, effects: view.Effects) !EventResult {
             self.walk_since = request.since != null;
             self.queue(.list);
         },
-        .read_host => self.queueHost(),
+        .read_host => |ticket| self.queueHost(ticket),
         .link => |link| self.runLink(link),
         .read_first_lines => |reads| self.queue(.{ .lines = reads }),
         .read_archived => |read| self.queue(.{ .archived = read }),
@@ -1598,14 +1599,14 @@ fn deliver(self: *Self, outcome: anyerror!void) !?Next {
                 return null;
             };
             const launch = answer.start_host.launch;
-            const next = try self.takeHostRead(answer.start_host.read);
+            const next = try self.takeHostRead(answer.start_host.read, null);
             self.host_launch = switch (launch) {
                 .ready => null,
                 .failed => if (self.host_observation == .ready) null else launch,
             };
             return next;
         },
-        .host => return self.takeHostRead(answer.host),
+        .host => |ticket| return self.takeHostRead(answer.host, ticket),
         .dial => |dial| {
             const dialed: host_link.DialOutcome = if (outcome) |_| switch (answer.dialed) {
                 .line => |line| blk: {
@@ -1872,14 +1873,18 @@ fn leaveFinished(self: *Self, left: Left, settled: ?SessionFrontend.Departure) !
     };
 }
 
-fn takeHostRead(self: *Self, read: HostRead) !?Next {
+/// Applies a Host read. Only a read host_link asked for (`asked`) answers it, so a read already
+/// under way when host_link asked cannot answer for a Host that changed since.
+fn takeHostRead(self: *Self, read: HostRead, asked: ?host_link.Ticket) !?Next {
     self.host_observation = read.observation;
     self.connections_seen = read.connections;
     if (read.observation == .ready) self.host_launch = null;
     if (read.memory) |memory| _ = try self.event(.{ .memory = memory });
     if (try self.event(.{ .host = read.observation.facts() })) |next| return next;
     // host_link decides whether to start the Host, from what this read says.
+    const ticket = asked orelse return null;
     return self.event(.{ .host_seen = .{
+        .ticket = ticket,
         .seen = read.observation.restartSeen(),
         .instance = if (read.observation.facts()) |host| host.instance else null,
         .start_available = !self.hostStarting() and self.launchNext() != null,
@@ -2004,12 +2009,16 @@ fn hostLost(raw: *anyopaque) void {
     if (!hostHeld(self)) self.host_observation = .unavailable;
     if (self.state.upgrading()) return;
     if (self.worker.thread != null and self.job == .host) return;
-    self.queueHost();
+    self.queueHost(null);
 }
 
-fn queueHost(self: *Self) void {
-    for (self.jobs[0..self.job_count]) |job| if (job == .host) return;
-    self.queue(.host);
+/// Queues a Host read, or lets one already queued (not yet started) carry host_link's ticket.
+fn queueHost(self: *Self, asked: ?host_link.Ticket) void {
+    for (self.jobs[0..self.job_count]) |*job| if (job.* == .host) {
+        if (asked) |ticket| job.host = ticket;
+        return;
+    };
+    self.queue(.{ .host = asked });
 }
 
 fn hostNext(self: *const Self) ?HostLaunch.Next {
@@ -4030,7 +4039,7 @@ test "Host recovery paused shutting down and upgrading offer no start gesture" {
         try std.testing.expect(std.mem.indexOf(u8, text, "▪ Host paused") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "· start") == null);
         HostRecovery.availability = .ready;
-        overview.queue(.host);
+        overview.queue(.{ .host = null });
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expect(hostNotice(overview) == null);
         overview.host_observation = .{ .stopped = .asked };
@@ -4077,7 +4086,7 @@ test "Host recovery availability is independent of admission pause for the whole
         frontend.live.queued = .{ .count = 1, .oldest_position = 30, .newest_admission = 9, .newest_position = 30 };
         try frontend.files.action.writePositionalAll(std.testing.io, "pending permission\n", 0);
         frontend.reading.prepared_action = 0xa;
-        overview.queue(.host);
+        overview.queue(.{ .host = null });
         try rig.lend();
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
@@ -4085,7 +4094,7 @@ test "Host recovery availability is independent of admission pause for the whole
         try child.handleEvent(&ctx, .tick);
         try std.testing.expectEqual(@as(?u64, 0xa), frontend.app_consent.request);
         HostRecovery.availability = availability;
-        overview.queue(.host);
+        overview.queue(.{ .host = null });
         try rig.lend();
         const reachable = availability == .ready or availability == .paused;
         try std.testing.expectEqual(!reachable, hostHeld(overview));
@@ -4128,7 +4137,7 @@ test "Host recovery waits across upgrade swap and reobservation before offering 
     defer ctx.cmds.deinit(std.testing.allocator);
     try std.testing.expect(overview.state.upgrade.start());
     HostRecovery.availability = .stopped;
-    try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview)) == null);
+    try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview), null) == null);
     try std.testing.expect(hostHeld(overview));
     try std.testing.expectEqual(HostState.paused, overview.hostState());
     try std.testing.expect(!try requestHostStart(overview, &ctx));
@@ -4148,11 +4157,11 @@ test "Host recovery waits across upgrade swap and reobservation before offering 
     try std.testing.expectEqual(HostState.paused, overview.hostState());
     try std.testing.expect(!try requestHostStart(overview, &ctx));
     HostRecovery.availability = .ready;
-    try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview)) == null);
+    try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview), null) == null);
     try std.testing.expect(!hostHeld(overview));
     try std.testing.expect(hostNotice(overview) == null);
     HostRecovery.availability = .stopped;
-    try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview)) == null);
+    try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview), null) == null);
     try std.testing.expectEqual(HostState.stopped, overview.hostState());
     try std.testing.expectEqual(@as(usize, 0), HostRecovery.starts);
 }
@@ -4172,7 +4181,7 @@ test "Host recovery derives launch progress from job custody without copying rea
     var ctx = rig.context();
     defer ctx.cmds.deinit(std.testing.allocator);
     HostRecovery.availability = .stopped;
-    try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview)) == null);
+    try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview), null) == null);
     try overview.worker.start(std.testing.io, overview, Busy.run);
     defer {
         overview.worker.cancel();
@@ -4186,7 +4195,7 @@ test "Host recovery derives launch progress from job custody without copying rea
     for ([_]HostRecovery.Availability{ .paused, .ready }) |availability| {
         HostRecovery.availability = availability;
         const read = overview.ops.host(overview);
-        try std.testing.expect(try overview.takeHostRead(read) == null);
+        try std.testing.expect(try overview.takeHostRead(read, null) == null);
         try std.testing.expectEqual(read.observation.facts(), overview.state.host);
         try std.testing.expect(!hostHeld(overview));
         try std.testing.expect(overview.hostStarting());
@@ -4245,7 +4254,7 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
         const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
-        overview.queue(.host);
+        overview.queue(.{ .host = null });
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expect(try rig.hostStart() == null);
         try std.testing.expect(try rig.settle() == null);
@@ -4262,7 +4271,7 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
         const detail = case.words.len != 0 and after != .ready;
         const next: ?HostLaunch.Next = if (after != .stopped) null else if (failure) (if (case.retry) .retry else null) else .start;
         try std.testing.expectEqual(next, overview.hostNext());
-        overview.queue(.host);
+        overview.queue(.{ .host = null });
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqual(@as(usize, 1), HostRecovery.starts);
         for ([_]u16{ 140, 46 }) |width| {
@@ -4293,7 +4302,7 @@ test "SUI-133 Host recovery renders the launch result cause without confusing fa
 fn readHostOnce(rig: *Rig) !void {
     const overview = rig.overview;
     std.debug.assert(overview.job_count == 0 and overview.worker.thread == null);
-    overview.queue(.host);
+    overview.queue(.{ .host = null });
     try overview.dispatch(.all);
     try rig.answered();
     try std.testing.expect(try rig.next(try overview.complete()) == null);
@@ -4305,6 +4314,37 @@ fn readHostOnce(rig: *Rig) !void {
         try rig.answered();
         try std.testing.expect(try rig.next(try overview.complete()) == null);
     }
+}
+
+test "only the Host read host_link asked for answers it; a facts read that says up does not" {
+    const ops = HostRecovery.operations();
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    _ = try overview.event(.{ .tick = test_now_s * 1000 });
+    try std.testing.expect(try rig.settle() == null);
+    HostRecovery.availability = .stopped;
+    HostRecovery.last_stop = .unasked;
+    // The walk fails, so host_link asks after the Host and that read is queued with its ticket.
+    try walkSoon(overview);
+    try overview.dispatch(.all);
+    try std.testing.expect(overview.job == .list);
+    try rig.answered();
+    try std.testing.expect(try rig.next(try overview.complete()) == null);
+    try std.testing.expectEqual(@as(usize, 1), overview.job_count);
+    try std.testing.expect(overview.jobs[0].host != null);
+    // A read taken before host_link asked (here, while the Host was up) shows its facts and answers nothing.
+    HostRecovery.availability = .ready;
+    try std.testing.expect(try overview.takeHostRead(overview.ops.host(overview), null) == null);
+    try std.testing.expectEqual(@as(usize, 1), overview.job_count);
+    try std.testing.expect(overview.jobs[0] == .host);
+    // The asked read sees the Host stopped unasked, and host_link starts it.
+    HostRecovery.availability = .stopped;
+    try overview.dispatch(.all);
+    try rig.answered();
+    try std.testing.expect(try rig.next(try overview.complete()) == null);
+    try std.testing.expect(overview.job_count == 1 and overview.jobs[0] == .start_host);
 }
 
 test "a Host that stopped unasked starts again once by itself; any other stop waits for a click" {
@@ -6351,7 +6391,7 @@ test "App settings typed admission and Upgrade stay within the Overview owner" {
     try std.testing.expectError(error.OutOfMemory, refused);
     try std.testing.expectEqual(@as(usize, 0), overview.job_count);
     try std.testing.expectEqual(AppSettings.SaveState.idle, backend.save_state(backend.context));
-    @memset(&overview.jobs, .host);
+    @memset(&overview.jobs, .{ .host = null });
     overview.job_count = overview.jobs.len;
     try std.testing.expectError(error.DefaultsUnavailable, overview.saveDefaults(.{ .notifications = false }));
     overview.job_count = 0;
@@ -7105,7 +7145,7 @@ test "Overview mouse Host start and retry hover preserve foreground selection an
         defer rig.close();
         const overview = rig.overview;
         overview.caps.depth = depth;
-        overview.queue(.host);
+        overview.queue(.{ .host = null });
         try std.testing.expect(try rig.settle() == null);
         if (retry) {
             HostRecovery.fail_start = true;
@@ -7171,7 +7211,7 @@ test "Overview mouse Host line without a start or retry has no hover or click ac
         const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
         defer rig.close();
         const overview = rig.overview;
-        overview.queue(.host);
+        overview.queue(.{ .host = null });
         try std.testing.expect(try rig.settle() == null);
         switch (case) {
             .upgrading => overview.state.upgrade.after = .blocked,

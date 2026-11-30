@@ -451,6 +451,8 @@ pub const Event = union(enum) {
 };
 
 pub const HostSeen = struct {
+    /// The ticket of the `read_host` this read answers; host_link ignores one it no longer waits on.
+    ticket: host_link.Ticket,
     seen: @import("host_restart.zig").Seen,
     instance: ?[16]u8,
     /// Whether the shell could start the Host now.
@@ -1168,8 +1170,9 @@ pub const ListRequest = struct { since: ?Token, archive: ArchiveFilter };
 
 pub const Effect = union(enum) {
     list: ListRequest,
-    /// host_link asks what the Host is: read its status, then answer with `host` and `host_seen`.
-    read_host,
+    /// Read the Host's status and answer with `host`. A read host_link asked for carries its
+    /// ticket and is also answered with `host_seen`; the routine facts read carries none.
+    read_host: ?host_link.Ticket,
     /// A line effect of host_link for the shell to run: dial, send the watch set, close, or start the Host.
     link: host_link.Effect,
     read_first_lines: Reads,
@@ -1463,8 +1466,6 @@ pub const State = struct {
     full_restarts: u32 = 0,
     /// The view's connection to the Host's live line: when the roster is read, and whether to start the Host.
     link: host_link.State = .{},
-    /// host_link's Host read in flight; the next `host_seen` answers it.
-    probe: ?host_link.Ticket = null,
     /// When the Host's facts (memory, pause, slots) are next read for display. They are not
     /// Session data, so they keep their own cadence beside the roster's.
     facts_due_ms: u64 = 0,
@@ -1615,10 +1616,7 @@ pub const State = struct {
                 },
                 .chat, .command => unreachable,
             },
-            .read_host => |ticket| {
-                self.probe = ticket;
-                effects.add(.read_host);
-            },
+            .read_host => |ticket| effects.add(.{ .read_host = ticket }),
             else => effects.add(.{ .link = effect }),
         };
     }
@@ -2388,11 +2386,10 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                 state.read_instance = host.instance;
             }
         },
-        .host_seen => |read| if (state.probe) |ticket| {
-            state.probe = null;
+        .host_seen => |read| {
             // Until an Upgrade's outcome is reobserved, the Host is not restarted.
             const start_available = read.start_available and !state.holdsHost();
-            state.linked(.{ .host_read = .{ .ticket = ticket, .seen = read.seen, .instance = read.instance, .start_available = start_available } }, &effects);
+            state.linked(.{ .host_read = .{ .ticket = read.ticket, .seen = read.seen, .instance = read.instance, .start_available = start_available } }, &effects);
         },
         .link => |link| state.linked(link, &effects),
         .memory => |memory| {
@@ -2505,7 +2502,7 @@ fn tick(state: *State, now_ms: u64, effects: *Effects) error{OutOfMemory}!void {
     state.linked(.tick, effects);
     if (!state.left and now_ms >= state.facts_due_ms) {
         state.facts_due_ms = now_ms + list_interval_ms;
-        effects.add(.read_host);
+        effects.add(.{ .read_host = null });
     }
 }
 
@@ -4426,14 +4423,20 @@ fn testState() error{OutOfMemory}!State {
 pub fn testPolling(state: *State, now_ms: u64, facts: Host) error{OutOfMemory}!void {
     _ = try step(state, .{ .host = facts });
     const dial = dialOf(try step(state, .{ .tick = now_ms })).?;
-    _ = try step(state, .{ .link = .{ .dialed = .{ .ticket = dial, .outcome = .{ .refused = .no_line_route } } } });
-    _ = try step(state, .{ .host_seen = .{ .seen = .up, .instance = facts.instance, .start_available = false } });
+    const asked = probeOf(try step(state, .{ .link = .{ .dialed = .{ .ticket = dial, .outcome = .{ .refused = .no_line_route } } } })).?;
+    _ = try step(state, .{ .host_seen = .{ .ticket = asked, .seen = .up, .instance = facts.instance, .start_available = false } });
     std.debug.assert(state.walk.phase == .walking);
 }
 
 /// The ticket of a dial among `effects`, which the shell answers with `dialed`.
 fn dialOf(effects: Effects) ?host_link.Ticket {
     for (effects.slice()) |effect| if (effect == .link and effect.link == .dial) return effect.link.dial.ticket;
+    return null;
+}
+
+/// The ticket of the Host read host_link asks for among `effects`, which the shell answers with `host_seen`.
+fn probeOf(effects: Effects) ?host_link.Ticket {
+    for (effects.slice()) |effect| if (effect == .read_host) if (effect.read_host) |ticket| return ticket;
     return null;
 }
 
@@ -4451,8 +4454,8 @@ pub fn testWalk(state: *State) error{OutOfMemory}!Effects {
     state.listSoon(&last);
     for (0..8) |_| {
         if (state.walk.phase == .walking) return last;
-        if (state.probe != null) {
-            last = try step(state, .{ .host_seen = .{ .seen = .up, .instance = state.read_instance.?, .start_available = false } });
+        if (probeOf(last) orelse host_link.testProbe(&state.link)) |asked| {
+            last = try step(state, .{ .host_seen = .{ .ticket = asked, .seen = .up, .instance = state.read_instance.?, .start_available = false } });
         } else if (state.link.link == .idle) {
             last = try step(state, .{ .tick = state.now_ms });
         } else if (dialOf(last)) |dial| {
@@ -4614,11 +4617,14 @@ fn tickPast(state: *State, now_ms: u64) !Effects {
     var rest: Effects = .{};
     var facts = false;
     for (all.slice()) |effect| {
-        if (effect == .read_host and facts_due and !facts) facts = true else rest.add(effect);
+        if (effect == .read_host and effect.read_host == null and facts_due and !facts) facts = true else rest.add(effect);
     }
     try std.testing.expectEqual(facts_due, facts);
     return rest;
 }
+
+/// Stands for any ticket host_link issues, where `expectEffects` checks only that one was.
+const some_ticket: host_link.Ticket = .{ .slot = .host_read, .epoch = 0 };
 
 fn expectEffects(expected: []const Effect, actual: Effects) !void {
     const effects = actual.slice();
@@ -4649,7 +4655,9 @@ fn expectEffects(expected: []const Effect, actual: Effects) !void {
                 try std.testing.expectEqualStrings(&request.reference, &got.archive.reference);
                 try std.testing.expectEqual(request.archived, got.archive.archived);
             },
-            .list_models, .cancel_upgrade, .open_settings, .focus_chat, .new_session, .exit, .read_host, .link => {},
+            // Tickets are host_link's to issue; an expectation says only whether host_link asked.
+            .read_host => |ticket| try std.testing.expectEqual(ticket == null, got.read_host == null),
+            .list_models, .cancel_upgrade, .open_settings, .focus_chat, .new_session, .exit, .link => {},
             .create => |binding| {
                 try std.testing.expectEqual(binding == null, got.create == null);
                 if (binding) |expected_binding| try std.testing.expect(expected_binding.eql(&got.create.?));
@@ -6600,10 +6608,10 @@ fn activeRosterRetry() !void {
     try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
     try expectEffects(&.{}, try tickPast(&state, start + 2 * list_interval_ms + 500));
     // A failed walk sends host_link after the Host; once found, the next walk asks for changes again.
-    try expectEffects(&.{.read_host}, try step(&state, .{ .list = .failed }));
+    try expectEffects(&.{.{ .read_host = some_ticket }}, try step(&state, .{ .list = .failed }));
     try std.testing.expect(hasEffect(try testWalk(&state), .list));
     try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
-    try expectEffects(&.{.read_host}, try step(&state, .{ .list = .failed }));
+    try expectEffects(&.{.{ .read_host = some_ticket }}, try step(&state, .{ .list = .failed }));
     try expectScreenLine(&state, 0, " + New chat");
     var screen = try Frame.of(&state, 80, 24, .{}, 0);
     defer screen.deinit();
