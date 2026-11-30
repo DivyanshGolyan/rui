@@ -101,7 +101,7 @@ The comparison uses only the issues that existed before the run, so two new caus
 Issues filed before this change carry no escape label, so repeats start counting only after it lands.
 A red promotion publishes nothing and leaves `stable` where it is; fix forward on `main` through ordinary PRs and promote again.
 A suspect list never turns a promotion green, and a promotion never merges or reverts.
-From the start, beside the suites, [Release build](../../.github/workflows/release-build.yml) numbers the release and builds the cold versioned archives of main HEAD; it publishes nothing.
+The [qualification tier](../../.github/workflows/qualification-tier.yml) chooses the release version. [Selected checks](../../.github/workflows/check.yml) starts the cold [platform archives](../../.github/workflows/release-platform.yml) alongside release-independent checks. Linux qualification uses the exact x86 archive when it is ready. [Release build](../../.github/workflows/release-build.yml) packs the npm tarballs and records the release digests after the archives are ready.
 The upgrade check and renderer contracts consume those release executables through `-Drui-under-test` or the upgrade's `--candidate-release`. A manual bisect of a selected target compiles each commit's own Rui.
 A failed release build fails the promotion.
 Only when every tier passes, here or in the run that qualified the commit, does it call [Release](../../.github/workflows/release.yml) with the qualified SHA, the planned version and the run holding the archives, to publish them; it never rebuilds.
@@ -122,7 +122,7 @@ Keep cleanup and resource bounds, and do not retry failed required acceptance to
 
 ## Release publication
 
-[Release](../../.github/workflows/release.yml) runs only inside a green [promotion](#promote) and publishes the immutable main SHA qualified for it, from the archives the qualifying run's [Release build](../../.github/workflows/release-build.yml) made and its tiers tested: the promotion's own run, or the earlier scheduled or manual promotion run its green record names.
+[Release](../../.github/workflows/release.yml) runs only inside a green [promotion](#promote) and publishes the immutable main SHA qualified for it. It publishes the archives from the qualifying run, either the current promotion or the earlier run named by the green record.
 Release build records `SHA256SUMS` for every archive and npm tarball when it packs them; publication checks the downloaded files against that record and publishes it, so a byte that changed after the tests cannot ship.
 Only verified publication advances the `stable` pointer.
 To recover an interrupted publication, rerun the promotion's failed jobs: `gh run rerun <promotion run id> --failed`.
@@ -135,7 +135,7 @@ Do not rerun the promotion for it: push to each named PR, or rerun that PR's fai
 [release.py](../../tests/ci/release.py) skips a SHA only when a verified public release already includes it, and can repair a missed pointer update without rebuilding.
 Drafts and orphan tags reserve a version for their exact SHA; recovery reuses that identity rather than skipping incomplete publication.
 A newer main SHA gets a newer version; one release covers a whole promotion batch.
-Each platform's native runner builds the tagged commit with empty caches and ReleaseSafe, in Release build before qualification.
+Each platform's native runner builds the tagged commit with empty caches and ReleaseSafe, while release-independent qualification runs.
 Its archives live as run artifacts for seven days, so a promotion's failed jobs must be rerun within that window, and a commit an earlier promotion qualified publishes without rebuilding for that long, less two hours' margin; after that Promote qualifies main HEAD again.
 The targets are portable: a baseline CPU, glibc 2.34 on Linux and macOS 15 on Apple Silicon.
 Each build must report the version and exact SHA from `rui --version`.

@@ -67,6 +67,20 @@ pub const Queue = struct {
         return answer;
     }
 
+    pub const Deferral = struct {
+        queue: *Queue,
+
+        pub fn end(self: Deferral) void {
+            self.queue.deferring.store(0, .monotonic);
+        }
+    };
+
+    /// Until `end`, commits this thread finishes wait for another thread to hear them before settling.
+    pub fn deferOnThisThread(self: *Queue) Deferral {
+        self.deferring.store(std.Thread.getCurrentId(), .monotonic);
+        return .{ .queue = self };
+    }
+
     fn defers(self: *const Queue) bool {
         return std.Thread.getCurrentId() == self.deferring.load(.monotonic);
     }
@@ -453,13 +467,28 @@ test "a batch that lost its connection with nothing saved runs once more, whole 
     try std.testing.expectEqualStrings("rhbcdbcdww", probe.logged());
 }
 
+test "a deferral ends, and this thread settles its own commits again" {
+    const io = std.testing.io;
+    var batches: Batches = .{};
+    var queue: Queue = .init(io, batches.hooks());
+    queue.opened();
+    var probe: Probe = .{ .io = io };
+    const deferral = queue.deferOnThisThread();
+    try queue.run(Probe.note, .{ &probe, 'r' });
+    try std.testing.expectEqual(@as(u32, 0), batches.settles);
+    deferral.end();
+    try queue.run(Probe.note, .{ &probe, 's' });
+    try std.testing.expectEqual(@as(u32, 1), batches.settles);
+}
+
 test "commits settle once someone outside the deferring thread hears them, and a failed settle loses the batch" {
     const io = std.testing.io;
     var batches: Batches = .{};
     var queue: Queue = .init(io, batches.hooks());
     queue.opened();
     var probe: Probe = .{ .io = io };
-    queue.deferring.store(std.Thread.getCurrentId(), .monotonic);
+    const deferral = queue.deferOnThisThread();
+    defer deferral.end();
     try queue.write(Probe.note, .{ &probe, 'a' });
     try queue.run(Probe.note, .{ &probe, 'r' });
     try std.testing.expectEqual(@as(u32, 0), batches.settles);

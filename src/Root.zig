@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const provider_route = @import("provider_route.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -632,7 +633,7 @@ fn backgroundWidget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = draw };
 }
 
-fn appCaps(self: *const Self) @import("overview_view.zig").Caps {
+fn appCaps(self: *const Self) Caps {
     return if (self.settings_page.backend) |backend| backend.caps(backend.context) else .{};
 }
 
@@ -785,7 +786,7 @@ test "App root opens settings in both layouts and Escape closes the choice, then
         fn run(_: *anyopaque) ?@import("upgrade_status.zig").Run {
             return null;
         }
-        fn caps(_: *anyopaque) @import("overview_view.zig").Caps {
+        fn caps(_: *anyopaque) Caps {
             return .{};
         }
     };
@@ -901,7 +902,7 @@ test "App root gives Escape to a cancellable Upgrade after a choice and before c
             const self: *@This() = @ptrCast(@alignCast(raw));
             return self.run;
         }
-        fn caps(_: *anyopaque) @import("overview_view.zig").Caps {
+        fn caps(_: *anyopaque) Caps {
             return .{};
         }
         fn widget(self: *@This()) vxfw.Widget {
@@ -1148,7 +1149,7 @@ test "App root routes typed and pasted settings text only to the Model filter wi
         fn run(_: *anyopaque) ?@import("upgrade_status.zig").Run {
             return null;
         }
-        fn caps(_: *anyopaque) @import("overview_view.zig").Caps {
+        fn caps(_: *anyopaque) Caps {
             return .{};
         }
         fn widget(self: *@This()) vxfw.Widget {
@@ -1306,7 +1307,7 @@ test "Sign-in fades the covered screen onto the scrim of the caps app settings d
         fn run(_: *anyopaque) ?@import("upgrade_status.zig").Run {
             return null;
         }
-        fn caps(_: *anyopaque) @import("overview_view.zig").Caps {
+        fn caps(_: *anyopaque) Caps {
             return .{ .depth = .direct, .background = .{ 0xf4, 0xef, 0xe2 } };
         }
     };

@@ -51,10 +51,12 @@ def pr_ci():
     return ((event == "pull_request" or focused) and platform.system() == "Linux" and platform.machine() == "x86_64")
 
 
-def identity(targets, part):
-    return dict(format=5, pr_ci=pr_ci(), tree=git("rev-parse", "HEAD^{tree}"), targets=targets, part=part,
-                system=platform.system(), machine=platform.machine(),
-                compiler=digest(shutil.which("zig")))
+def identity(targets, part, external_release=False):
+    inputs = dict(format=5, pr_ci=pr_ci(), tree=git("rev-parse", "HEAD^{tree}"), targets=targets, part=part,
+                  system=platform.system(), machine=platform.machine(), compiler=digest(shutil.which("zig")))
+    if external_release and part != "unit":
+        inputs["external_release"] = True
+    return inputs
 
 
 def runner():
@@ -89,12 +91,11 @@ def competing_process(command, **options):
                     pass
 
 
-def install_release_actor(executable, prefix, linux):
-    binaries = prefix / "bin"
+def install_release_actor(executable, binaries, linux):
     if linux:
         debug = release_under_test.LINUX_DEBUG_FILE
         shutil.copy2(executable.with_name(debug), binaries / debug)
-    staged = prefix / "staged-release"
+    staged = binaries.parent / "staged-release"
     shutil.copy2(executable, staged)
     staged.replace(binaries / RELEASE_EXECUTABLE)
 
@@ -118,7 +119,7 @@ def compile_or_reuse_linux(command, prefix, sha):
                         pass
                 if fetch.poll() == 0:
                     try:
-                        install_release_actor(Path(fetch.stdout.read().strip()), prefix, linux=True)
+                        install_release_actor(Path(fetch.stdout.read().strip()), binaries, linux=True)
                     except OSError as error:
                         print(f"::warning::Cannot install the late release executable: {error}", flush=True)
                     else:
@@ -135,12 +136,15 @@ def compile_or_reuse_linux(command, prefix, sha):
     return binaries
 
 
-def build(targets, part="all", *, release_executable=False):
+def build(targets, part="all", *, release_executable=False, external_release=False):
     prefix = Path(os.environ["RUNNER_TEMP"]) / "rui-compiled-build"
     if prefix.exists():
         shutil.rmtree(prefix)
     command = [*compile_command(targets, part, pr_mode=pr_ci()), "--prefix", str(prefix), "--summary", "all"]
     binaries = prefix / "bin"
+    if external_release:
+        subprocess.run([*command, f"-Drui-under-test={binaries / RELEASE_EXECUTABLE}"], check=True)
+        return binaries
     if release_executable:
         target = release_under_test.PLATFORMS[(platform.system(), platform.machine())]
         linux = target == "linux-x86_64"
@@ -155,7 +159,7 @@ def build(targets, part="all", *, release_executable=False):
                                                       opportunistic=linux)
                 if linux:
                     release_under_test.linux_debug_file(executable)
-                install_release_actor(executable, prefix, linux)
+                install_release_actor(executable, binaries, linux)
             print("Using the same-run release executable for ReleaseSafe checks", flush=True)
             return binaries
         except (OSError, SystemExit, ValueError, tarfile.TarError, subprocess.SubprocessError) as error:
@@ -176,10 +180,10 @@ def linked_package_file(root, link):
     return target
 
 
-def package(targets, destination, binaries=None, part="all"):
+def package(targets, destination, binaries=None, part="all", *, external_release=False):
     destination.mkdir(parents=True, exist_ok=True)
     archive = destination / "compiled.tar.gz"
-    inputs = identity(targets, part)
+    inputs = identity(targets, part, external_release)
     executables = {}
     sources = roots()
     if binaries is not None:
@@ -216,11 +220,11 @@ def package(targets, destination, binaries=None, part="all"):
           f"{len(executables)} executable files")
 
 
-def unpack(archive, receipt, targets):
+def unpack(archive, receipt, targets, *, external_release=False):
     if ((receipt["run_id"], receipt["source_sha"]) != (int(os.environ["GITHUB_RUN_ID"]), git("rev-parse", "HEAD"))
             or not 1 <= receipt["run_attempt"] <= int(os.environ["GITHUB_RUN_ATTEMPT"])):
         raise Mismatch("Compiled origin differs: run, attempt or source SHA")
-    inputs = identity(targets, receipt["inputs"].get("part"))
+    inputs = identity(targets, receipt["inputs"].get("part"), external_release)
     if receipt["inputs"] != inputs:
         changed = sorted(key for key in receipt["inputs"].keys() | inputs.keys()
                          if receipt["inputs"].get(key) != inputs.get(key))
@@ -228,6 +232,8 @@ def unpack(archive, receipt, targets):
     if digest(archive) != receipt["archive"]:
         raise ValueError("Compiled archive digest mismatch")
     destinations = roots()
+    if receipt["inputs"]["part"] == "unit":
+        del destinations["packages"]
     present = {PurePosixPath(label, path.relative_to(root))
                for label, root in destinations.items() for path in root.rglob("*") if path.is_file()}
     directories = {parent for path in present for parent in path.parents}
@@ -262,8 +268,10 @@ def unpack(archive, receipt, targets):
             shutil.move(output, destination)
 
 
-def clear():
-    for root in roots().values():
+def clear(*, unit_only=False):
+    for label, root in roots().items():
+        if unit_only and label == "packages":
+            continue
         if root.is_symlink():
             raise ValueError("Compiled root is a symlink")
         if root.exists():
@@ -271,9 +279,10 @@ def clear():
         root.mkdir(parents=True)
 
 
-def verify(receipts):
+def verify(receipts, *, unit_only=False):
     parts = sorted(receipt["inputs"].get("part") for receipt in receipts)
-    if parts not in (["all"], ["rest", "unit"]):
+    valid_parts = (["unit"],) if unit_only else (["all"], ["rest", "unit"])
+    if parts not in valid_parts:
         raise ValueError(f"Compiled parts do not cover the selection: {parts}")
     expected = {}
     for receipt in receipts:
@@ -282,6 +291,8 @@ def verify(receipts):
         expected.update(receipt["executables"])
     actual = {}
     for label, root in roots().items():
+        if unit_only and label == "packages":
+            continue
         for directory, _, files in os.walk(root, followlinks=False):
             for name in files:
                 path = Path(directory) / name
@@ -314,28 +325,53 @@ def download_artifact(path, destination, *, opportunistic=False):
             print(f"::warning::Compiled artifact download failed ({error}); retrying once.", flush=True)
 
 
-def fetch(artifact_id, targets):
+@contextmanager
+def verified_zip(artifact_id, *, name=None):
     repository = os.environ["GITHUB_REPOSITORY"]
     artifact = api(f"repos/{repository}/actions/artifacts/{artifact_id}")
     if artifact["expired"] or artifact["workflow_run"]["id"] != int(os.environ["GITHUB_RUN_ID"]):
-        raise ValueError("Foreign or expired compiled artifact")
+        raise ValueError("Foreign or expired artifact")
+    if name is not None and artifact["name"] != name:
+        raise ValueError("Unexpected Actions artifact name")
     with tempfile.TemporaryDirectory() as directory:
         download = Path(directory) / "artifact.zip"
         download_artifact(f"repos/{repository}/actions/artifacts/{artifact_id}/zip", download)
         if artifact.get("digest") != "sha256:" + digest(download):
-            raise ValueError("GitHub compiled artifact digest mismatch")
+            raise ValueError("GitHub artifact digest mismatch")
         with zipfile.ZipFile(download) as zipped:
-            if sorted(zipped.namelist()) != ["compiled.json", "compiled.tar.gz"]:
-                raise ValueError("Unexpected compiled artifact inventory")
-            if zipped.getinfo("compiled.json").file_size > 1024 * 1024:
-                raise ValueError("Oversized compiled receipt")
-            receipt = json.loads(zipped.read("compiled.json"))
-            print(f"Runner images: producer {receipt.get('runner')}, this worker {runner()}", flush=True)
-            archive = Path(directory) / "compiled.tar.gz"
-            with zipped.open("compiled.tar.gz") as incoming, archive.open("wb") as outgoing:
-                shutil.copyfileobj(incoming, outgoing)
-        unpack(archive, receipt, targets)
+            yield zipped, Path(directory)
+
+
+def fetch(artifact_id, targets, *, external_release=False):
+    with verified_zip(artifact_id) as (zipped, directory):
+        if sorted(zipped.namelist()) != ["compiled.json", "compiled.tar.gz"]:
+            raise ValueError("Unexpected compiled artifact inventory")
+        if zipped.getinfo("compiled.json").file_size > 1024 * 1024:
+            raise ValueError("Oversized compiled receipt")
+        receipt = json.loads(zipped.read("compiled.json"))
+        print(f"Runner images: producer {receipt.get('runner')}, this worker {runner()}", flush=True)
+        archive = directory / "compiled.tar.gz"
+        with zipped.open("compiled.tar.gz") as incoming, archive.open("wb") as outgoing:
+            shutil.copyfileobj(incoming, outgoing)
+        unpack(archive, receipt, targets, external_release=external_release)
     return receipt
+
+
+def fetch_linux_release(artifact_id, version, destination):
+    if not artifact_id.isascii() or not artifact_id.isdecimal():
+        raise ValueError("Invalid Linux release artifact ID")
+    target = "linux-x86_64"
+    name = f"rui-{version}-{target}"
+    archives = [f"{name}-debug.tar.gz", f"{name}.tar.gz"]
+    with verified_zip(artifact_id, name=f"rui-{target}") as (zipped, _):
+        if sorted(zipped.namelist()) != archives:
+            raise ValueError("Unexpected Linux release archive inventory")
+        for archive in archives:
+            with zipped.open(archive) as incoming, (destination / archive).open("xb") as outgoing:
+                shutil.copyfileobj(incoming, outgoing)
+    executable = release_under_test.extract(target, version, git("rev-parse", "HEAD"), destination)
+    release_under_test.linux_debug_file(executable)
+    return executable
 
 
 def remove(root):
@@ -345,30 +381,37 @@ def remove(root):
         shutil.rmtree(root)
 
 
-def compile_here(targets):
+def compile_here(targets, *, external_release=False, part="all"):
     remove(roots()["binaries"])
-    shutil.copytree(build(targets), roots()["binaries"])
+    shutil.copytree(build(targets, part, external_release=external_release), roots()["binaries"])
 
 
-def rebuild(targets):
+def rebuild(targets, *, external_release=False, part="all"):
     remove(roots()["packages"])
     subprocess.run(["bash", "src/fetch_dependencies.sh"], check=True)
-    compile_here(targets)
+    compile_here(targets, external_release=external_release, part=part)
 
 
-def restore(artifact_ids, targets):
+def restore(artifact_ids, targets, *, release_actor=None, unit_only=False):
     named = ", ".join(artifact_ids)
     try:
-        clear()
-        verify([fetch(artifact_id, targets) for artifact_id in artifact_ids])
+        clear(unit_only=unit_only)
+        verify([fetch(artifact_id, targets, external_release=release_actor is not None) for artifact_id in artifact_ids],
+               unit_only=unit_only)
+        if release_actor is not None and (roots()["binaries"] / RELEASE_EXECUTABLE).exists():
+            raise ValueError("Fixture artifact already contains a release executable")
         message = f"Using verified producer artifact {named}; compiled only, gate acceptance not yet established"
     except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError,
             zipfile.BadZipFile, tarfile.TarError) as error:
         kind = "differs from this worker" if isinstance(error, Mismatch) else "was rejected"
         print(f"Producer artifact {named} {kind}: {error}. Its bytes are not executed; "
               "compiling this checkout locally before gates.", flush=True)
-        rebuild(targets)
+        rebuild(["check-full"] if unit_only else targets, external_release=release_actor is not None,
+                part="unit" if unit_only else "all")
         message = f"Compiled locally because producer artifact {named} {kind}: {error}"
+    if release_actor is not None:
+        install_release_actor(release_actor, roots()["binaries"], linux=True)
+        print(f"Using the verified portable Linux release executable for ReleaseSafe checks ({digest(release_actor)})")
     print(message, flush=True)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
@@ -391,22 +434,41 @@ def main():
                         help="A producer artifact; an empty value (an unsplit build) is ignored")
     parser.add_argument("--release-executable", action="store_true",
                         help="use this Promote run's production executable for ReleaseSafe integration actors")
+    parser.add_argument("--external-release", action="store_true", help="build fixtures that require a separately supplied release")
+    parser.add_argument("--linux-release-artifact", help="immutable artifact ID of the portable Linux release")
+    parser.add_argument("--linux-release-version", help="version that the portable release executable must report")
+    parser.add_argument("--unit-only", action="store_true", help="restore only the verified full-execution unit roots")
     args = parser.parse_args()
     if args.release_executable and (args.operation != "build" or args.part == "unit" or
                                     (platform.system(), platform.machine()) not in release_under_test.PLATFORMS):
         parser.error("--release-executable requires a native ReleaseSafe producer")
+    linux = (platform.system(), platform.machine()) == ("Linux", "x86_64")
+    if args.external_release and (args.operation != "build" or args.part == "unit" or args.release_executable or not linux):
+        parser.error("--external-release requires a Linux x86_64 fixture producer")
+    if bool(args.linux_release_artifact) != bool(args.linux_release_version) or (
+            args.linux_release_artifact and (args.operation != "restore" or not linux)):
+        parser.error("Linux release artifact and version must be supplied together on restore")
+    if args.unit_only and (args.operation != "restore" or args.linux_release_artifact):
+        parser.error("--unit-only requires a fixture restore without a release executable")
     targets = json.loads(args.targets)
     if args.operation != "restore":
         refuse_stale_table()
     try:
         if args.operation == "build":
             package(targets, Path(os.environ["RUNNER_TEMP"]) / "rui-compiled",
-                    build(targets, args.part, release_executable=args.release_executable), args.part)
+                    build(targets, args.part, release_executable=args.release_executable,
+                          external_release=args.external_release), args.part, external_release=args.external_release)
         elif args.operation == "compile":
             compile_here(targets)
             print("Compiled locally for this job's own gates; compiled only, acceptance not yet established", flush=True)
         else:
-            restore([artifact_id for artifact_id in args.artifact_id if artifact_id], targets)
+            artifact_ids = [artifact_id for artifact_id in args.artifact_id if artifact_id]
+            if args.linux_release_artifact:
+                with tempfile.TemporaryDirectory(prefix="rui-linux-release-") as directory:
+                    release_actor = fetch_linux_release(args.linux_release_artifact, args.linux_release_version, Path(directory))
+                    restore(artifact_ids, targets, release_actor=release_actor)
+            else:
+                restore(artifact_ids, targets, unit_only=args.unit_only)
     except subprocess.CalledProcessError as error:
         print(f"{' '.join(map(str, error.cmd))} failed with exit {error.returncode}; no gates executed.",
               file=sys.stderr)

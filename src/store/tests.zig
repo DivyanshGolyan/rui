@@ -361,7 +361,7 @@ pub fn settleCallsForTestingWithFaults(
         root_buffer[0..root_length],
         file_prefix,
         .{ .used = &metadata_used, .limit = try std.math.mul(u64, calls.len + 1, 64 * output_metadata_record_bytes) },
-        false,
+        .{},
         &retained_metadata,
     );
     defer metadata.deinit();

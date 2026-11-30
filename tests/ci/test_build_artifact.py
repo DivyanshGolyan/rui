@@ -36,8 +36,13 @@ class HandoffTest(unittest.TestCase):
         self.inputs = dict(format=5, pr_ci=False, tree='same-tree', targets=['test'], system='Linux', machine='x86_64',
                            compiler='b' * 64)
         self.enterContext(patch.object(build_artifact, 'git', return_value='source'))
-        self.enterContext(patch.object(build_artifact, 'identity',
-                                       side_effect=lambda _, part: dict(copy.deepcopy(self.inputs), part=part)))
+        def identity(_, part, external_release=False):
+            inputs = dict(copy.deepcopy(self.inputs), part=part)
+            if external_release and part != 'unit':
+                inputs['external_release'] = True
+            return inputs
+
+        self.enterContext(patch.object(build_artifact, 'identity', side_effect=identity))
         binary = build_artifact.roots()['binaries'] / 'test-tests'
         binary.parent.mkdir(parents=True)
         binary.write_text('#!/bin/sh\necho producer >> "$GATE_LOG"\nexit "$GATE_EXIT"\n')
@@ -211,6 +216,41 @@ fi
         self.assertFalse((self.root / 'compiled').exists())
         self.assertEqual((self.root / 'zig-pkg/pinned-source').read_text(), 'downloaded source')
 
+    def test_exact_linux_release_is_used_even_if_the_fixture_bundle_needs_rebuilding(self):
+        if sys.platform != 'linux' or not (shutil.which('cc') and shutil.which('objcopy')):
+            self.skipTest('Linux release fixture needs the native compiler and objcopy')
+        version = '0.80.0'
+        name = f'rui-{version}-linux-x86_64'
+        release = self.root / 'rui'
+        debug = self.root / 'rui.debug'
+        subprocess.run(['cc', '-g', '-x', 'c', '-o', str(release), '-'], check=True, text=True,
+                       input='#include <stdio.h>\nint main(void) { puts("rui 0.80.0 (source)"); }\n')
+        subprocess.run(['objcopy', '--only-keep-debug', str(release), str(debug)], check=True)
+        subprocess.run(['objcopy', '--strip-all', f'--add-gnu-debuglink={debug}', str(release)], check=True)
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, 'w') as zipped:
+            for suffix, path in (('.tar.gz', release), ('-debug.tar.gz', debug)):
+                payload = io.BytesIO()
+                with tarfile.open(fileobj=payload, mode='w:gz') as archived:
+                    archived.add(path, arcname=f'{name}/bin/{path.name}')
+                zipped.writestr(name + suffix, payload.getvalue())
+        download = output.getvalue()
+        self.downloads['345'] = (download, dict(name='rui-linux-x86_64', expired=False, workflow_run=dict(id=123),
+                                                digest='sha256:' + hashlib.sha256(download).hexdigest()))
+        destination = self.root / 'extracted'
+        destination.mkdir()
+        actor = build_artifact.fetch_linux_release('345', version, destination)
+        # The ordinary fixture receipt cannot satisfy a separately supplied release.
+        build_artifact.restore(['101'], ['test'], release_actor=actor)
+        binaries = build_artifact.roots()['binaries']
+        self.assertEqual((binaries / build_artifact.RELEASE_EXECUTABLE).read_bytes(), release.read_bytes())
+        self.assertEqual((binaries / 'rui.debug').read_bytes(), debug.read_bytes())
+        self.assertIn('-Drui-under-test=', (self.root / 'compiled').read_text())
+        self.assertEqual(self.gates(), ['consumer'])
+        self.downloads['345'][1]['workflow_run']['id'] = 124
+        with self.assertRaisesRegex(ValueError, 'Foreign or expired artifact'):
+            build_artifact.fetch_linux_release('345', version, destination)
+
     def test_stalled_download_retries_once_from_empty_then_verifies_producer(self):
         for failure in ('curl stall', 'subprocess timeout'):
             with self.subTest(failure=failure):
@@ -265,7 +305,7 @@ fi
             build_artifact.restore(['101'], ['test'])
         self.assertEqual(sum(call.args[0][0] == 'curl' for call in run.call_args_list), 1)
         self.assertNotIn('::warning::', output.getvalue())
-        self.assertIn('GitHub compiled artifact digest mismatch', output.getvalue())
+        self.assertIn('GitHub artifact digest mismatch', output.getvalue())
         self.assertEqual(self.gates(), ['consumer'])
 
     def test_download_has_stall_connection_and_total_timeouts_without_exposing_token(self):
@@ -341,8 +381,7 @@ fi
             binary = unit_root / name
             binary.write_text('#!/bin/sh\necho store >> "$GATE_LOG"\nexit 0\n')
             binary.chmod(0o751)
-        rest = build_artifact.roots()['binaries'] / 'ci-cpu.json'
-        rest.write_text('{}')
+        (unit_root / 'ci-cpu.json').write_text('{}')
         (build_artifact.roots()['binaries'] / 'test-logic_tests').write_text('#!/bin/sh\n')
         (build_artifact.roots()['binaries'] / 'test-logic_tests').chmod(0o755)
         for artifact, part, binaries in (('201', 'unit', unit_root), ('202', 'rest', None)):
@@ -366,6 +405,14 @@ fi
         self.assertEqual((self.root / 'zig-pkg/pinned-source').read_text(), 'downloaded source')
         self.assertTrue((build_artifact.roots()['binaries'] / 'test-logic_tests').exists())
 
+    def test_unit_consumer_uses_only_the_unit_artifact_and_retains_pinned_sources(self):
+        self.split_downloads()
+        build_artifact.restore(['201'], ['test'], unit_only=True)
+        self.assertEqual({path.name for path in build_artifact.roots()['binaries'].iterdir()},
+                         {'ci-cpu.json', 'unit-native-tests', 'unit-store-store_tests'})
+        self.assertEqual((self.root / 'zig-pkg/pinned-source').read_text(), 'downloaded source')
+        self.assertFalse((self.root / 'compiled').exists())
+
     def test_split_target_runs_its_restored_root(self):
         for target, root in (('test-native', 'unit-native-tests'), ('test-store', 'unit-store-store_tests')):
             with self.subTest(target=target):
@@ -376,7 +423,7 @@ fi
                 self.assertEqual(self.gates(targets=json.dumps([target])),
                                  ['producer' if target == 'test-native' else 'store'])
                 shutil.rmtree(self.root / 'unit-bin')
-                for name in ('unit-native-tests', 'unit-store-store_tests'):
+                for name in ('ci-cpu.json', 'unit-native-tests', 'unit-store-store_tests'):
                     (build_artifact.roots()['binaries'] / name).unlink()
 
     def test_split_rejects_tampered_or_missing_additional_unit_roots(self):

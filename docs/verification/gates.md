@@ -158,6 +158,8 @@ Extraction rejects traversal, special files, hardlinks and symlinks.
 On any mismatch or rejection the worker discards the artifact, fetches pinned packages and compiles its own checkout with `ci-build`, stating why; a failed local fetch or compile stops the worker with its exit status.
 The receipt records compilation, never a test result.
 Gates then execute through the existing driver with `-Dci-artifacts=.zig-cache/o/ci-compiled`. On macOS Promote, the producer compiles the other actors while Release build creates its archive. The producer uses the archive's executable for the ReleaseSafe gates once it reports the planned release version and exact commit. If the archive cannot be verified, the producer compiles the original gate executables locally.
+
+Linux promotion runs the Store, native, H2 and PostgreSQL units as soon as their verified unit artifact is available. That lane owns the live MySQL dialect receipt. The other Linux workers wait for the fixture artifact and their x86 release archive, then verify the archive ID, run, digest, candidate version and SHA, and GNU debug companion. A missing or failed archive schedules one shared source build for diagnosis and still blocks publication when a release was planned. A worker can rebuild rejected fixtures against the verified release executable it already has.
 Go tests, the string sanitizer and fixture C helpers compile fresh in their worker.
 Every selected gate executes on the run's own revision; no earlier result substitutes for execution.
 

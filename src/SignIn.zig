@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const provider_route = @import("provider_route.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
@@ -204,7 +205,7 @@ userdata: ?*anyopaque = null,
 on_done: ?*const fn (*anyopaque, *vxfw.EventContext, Activation) anyerror!void = null,
 on_close: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
 unicode: bool = true,
-caps: *const @import("overview_view.zig").Caps = &default_caps,
+caps: *const Caps = &default_caps,
 form: ?pages.Mapped(Form) = null,
 issue: ?[]const u8 = null,
 paste: Paste = .none,
@@ -1248,7 +1249,7 @@ fn palette(self: *const Self) Dialog.Look {
     return .of(caps);
 }
 
-const default_caps: @import("overview_view.zig").Caps = .{};
+const default_caps: Caps = .{};
 
 test "Sign-in paste source moves confirmed lines across reads, keeps typing, and wipes what it moved" {
     const mapped = try pages.Mapped(Browser).map();
@@ -2843,9 +2844,9 @@ test "Sign-in lays every cell of its dialog on its own ground on every page, foc
 }
 
 test "Sign-in draws its card in the app's current skin and depth, as the scrim beneath it does" {
-    var caps: @import("overview_view.zig").Caps = .{};
+    var caps: Caps = .{};
     var page: Self = .{ .caps = &caps };
-    for ([_]?@import("overview_view.zig").Rgb{ null, .{ 0xf4, 0xef, 0xe2 } }) |background| for ([_]@import("overview_view.zig").Caps.Depth{ .direct, .indexed }) |depth| {
+    for ([_]?@import("overview_view.zig").Rgb{ null, .{ 0xf4, 0xef, 0xe2 } }) |background| for ([_]Caps.Depth{ .direct, .indexed }) |depth| {
         caps.background = background;
         caps.depth = depth;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const Caps = @import("terminal.zig").Caps;
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const viewport = @import("ConversationViewport.zig");
@@ -311,7 +312,7 @@ test "DocumentView user text keeps theme contrast without terminal dim" {
     defer std.testing.allocator.destroy(document);
     document.* = .{};
     try document.append("\x1b[2muser text\x1b[0m");
-    for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |background| for ([_]view.Caps.Depth{ .direct, .indexed }) |depth| {
+    for ([_]?view.Rgb{ .{ 255, 255, 255 }, null }) |background| for ([_]Caps.Depth{ .direct, .indexed }) |depth| {
         const quiet = widget_style.of(.{ .background = background, .depth = depth }, .{ .colour = .quiet });
         const normal = widget_style.of(.{ .background = background, .depth = depth }, .{});
         var transcript: Self = .{ .document = document, .style = normal, .colours = .{ .quiet = quiet.fg } };
