@@ -37,7 +37,7 @@ jobs:
       FIXTURE_ID: '15358884059'
       RELEASE_ID: '15359847576'
       RELEASE_SHA256: 1d96354138e56cf9f989be8df1d9664f3b3413fe3451b271c72ded224cd3bc7a
-      SCHEDULE_SOURCE: b78b061b2cf725c8c2e81694e2e9969aab74ce82
+      SCHEDULE_SOURCE: 2af2664f783b9c09a3c0a477c50d8b24dbacc4f3
       PLAN_FIX_SOURCE: 186dec9d224691326cf2ccf11b3ccb6414d25020
       TARGETS: '["admission-debug-integration","chatgpt-login-integration","chatgpt-plan-integration","check-full","cli-image-integration","codex-credential-integration","codex-h2-integration","current-facts-integration","dispatch-debug-integration","installer-integration","measurement-check","overview-integration","public-parts-integration","server-delivery-integration","settings-integration","skills-integration","test-full","test-logic","transport-h2-integration","ts-client","upgrade-integration"]'
       BROAD_TARGETS: '["chatgpt-login-integration","chatgpt-plan-integration","cli-image-integration","codex-credential-integration","current-facts-integration","dispatch-debug-integration","installer-integration","measurement-check","overview-integration","public-parts-integration","settings-integration","skills-integration","test-logic","ts-client"]'
