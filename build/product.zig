@@ -127,18 +127,19 @@ pub fn addIntegrationRui(
     pr_ci: bool,
     identity: BuildIdentity,
 ) *std.Build.Step.Compile {
-    return withPrBackend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false, .ReleaseSafe), pr_ci);
+    return withX86Backend(addRuiWithIdentity(b, target, .ReleaseSafe, name, pinned_transport, identity, false, .ReleaseSafe), pr_ci);
 }
 
-/// The pause-enabled fixture exercises named test cuts. Native Mac CI can
-/// compile it in Debug and still use the same optimized SQLite library.
+/// The pause-enabled fixture exercises named test cuts. Native CI uses Debug
+/// on Mac and the Zig x86 backend on Linux, with optimized SQLite on both.
 pub fn addPauseIntegrationRui(b: *std.Build, target: std.Build.ResolvedTarget, name: []const u8, pinned_transport: ?PinnedTransport, pr_ci: bool, ci_mode: bool) *std.Build.Step.Compile {
     const optimize = darwin.pauseIntegrationOptimize(ci_mode, target);
-    return withPrBackend(addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true, .ReleaseSafe), pr_ci);
+    const linux_x86_ci = ci_mode and target.result.os.tag == .linux and target.result.cpu.arch == .x86_64;
+    return withX86Backend(addRuiWithIdentity(b, target, optimize, name, pinned_transport, buildIdentity(b), true, .ReleaseSafe), pr_ci or linux_x86_ci);
 }
 
-fn withPrBackend(executable: *std.Build.Step.Compile, pr_ci: bool) *std.Build.Step.Compile {
-    if (pr_ci) executable.use_llvm = false;
+fn withX86Backend(executable: *std.Build.Step.Compile, selected: bool) *std.Build.Step.Compile {
+    if (selected) executable.use_llvm = false;
     return executable;
 }
 
@@ -160,7 +161,7 @@ pub fn addPrActorCore(b: *std.Build, target: std.Build.ResolvedTarget, pinned: ?
         }),
     });
     configureRui(b, core, target, pinned, .{ .version = "unreleased", .revision = "linked", .linked = true }, false, .ReleaseSafe);
-    return withPrBackend(core, true);
+    return withX86Backend(core, true);
 }
 
 pub fn linkPrActor(
@@ -200,7 +201,7 @@ pub fn linkPrActor(
     });
     final.root_module.addObject(core);
     final.root_module.addObject(stamp);
-    return withPrBackend(final, true);
+    return withX86Backend(final, true);
 }
 
 var identity_memo: ?struct { owner: *std.Build, identity: BuildIdentity } = null;
