@@ -1,6 +1,7 @@
 const Bounded = @import("../../bounded.zig").Bounded;
 const session_id = @import("../../session_id.zig");
 const rsql = @import("../rsql.zig");
+const session_link = @import("session_link.zig");
 const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 
@@ -11,7 +12,7 @@ const insert = rsql.Write(.{
         "SELECT ?1,s.parent_ref,?2,?3,?4,NULL,0,NULL," ++
         "CASE WHEN ?3=2 AND s.session_ref=?2 AND NOT EXISTS(SELECT 1 FROM session_stop_owed WHERE child_ref=?2 AND settled=0) THEN 0 ELSE NULL END," ++
         "CASE WHEN ?3=2 AND s.session_ref=?2 AND EXISTS(SELECT 1 FROM session archived WHERE archived.session_ref=s.parent_ref AND archived.archive_seq IS NOT NULL) THEN 1 ELSE 0 END FROM session s WHERE s.session_ref=?5 AND s.parent_ref IS NOT NULL " ++
-        "AND NOT EXISTS(SELECT 1 FROM session_forward f WHERE f.target_ref=s.parent_ref AND f.kind=?3 AND f.source_id=?4)",
+        "AND " ++ session_link.present("s.parent_ref") ++ " AND NOT EXISTS(SELECT 1 FROM session_forward f WHERE f.target_ref=s.parent_ref AND f.kind=?3 AND f.source_id=?4)",
     .Args = struct { forward_id: u64, child: []const u8, kind: u8, source_id: u64, from: []const u8 },
     .expect = .{ .at_most = 1 },
 });
@@ -21,7 +22,7 @@ pub fn queue(a: anytype, from: []const u8, child: []const u8, kind: Kind, source
 }
 
 pub const next = rsql.Read(.{
-    .sql = "SELECT forward_id FROM session_forward @index(session_forward_open) WHERE position IS NULL ORDER BY forward_id LIMIT 1",
+    .sql = "SELECT forward_id FROM session_forward f @index(session_forward_open) WHERE position IS NULL AND " ++ session_link.forwardPresent("f") ++ " ORDER BY forward_id LIMIT 1",
     .Args = struct {},
     .Row = struct { forward_id: rsql.Positive },
     .cardinality = .optional,
@@ -29,7 +30,7 @@ pub const next = rsql.Read(.{
 
 const pending = rsql.Read(.{
     .sql = "SELECT s.session_ref,s.workspace_key,s.next_position,f.child_ref,f.kind,f.source_id " ++
-        "FROM session_forward f JOIN session s ON s.session_ref=f.target_ref WHERE f.forward_id=?1 AND f.position IS NULL",
+        "FROM session_forward f JOIN session s ON s.session_ref=f.target_ref WHERE f.forward_id=?1 AND f.position IS NULL AND " ++ session_link.forwardPresent("f"),
     .Args = struct { forward_id: u64 },
     .Row = struct { session: rsql.SessionHead, child_ref: Bounded(session_id.bytes), kind: u8, source_id: rsql.Positive },
     .cardinality = .optional,

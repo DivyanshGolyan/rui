@@ -357,20 +357,23 @@ def fetch(artifact_id, targets, *, external_release=False):
     return receipt
 
 
-def fetch_linux_release(artifact_id, version, destination):
+def fetch_native_release(artifact_id, target, version, destination):
     if not artifact_id.isascii() or not artifact_id.isdecimal():
-        raise ValueError("Invalid Linux release artifact ID")
-    target = "linux-x86_64"
+        raise ValueError("Invalid native release artifact ID")
     name = f"rui-{version}-{target}"
-    archives = [f"{name}-debug.tar.gz", f"{name}.tar.gz"]
+    linux = target == "linux-x86_64"
+    archives = [f"{name}.tar.gz"]
+    if linux:
+        archives.insert(0, f"{name}-debug.tar.gz")
     with verified_zip(artifact_id, name=f"rui-{target}") as (zipped, _):
         if sorted(zipped.namelist()) != archives:
-            raise ValueError("Unexpected Linux release archive inventory")
+            raise ValueError(f"Unexpected {target} release archive inventory")
         for archive in archives:
             with zipped.open(archive) as incoming, (destination / archive).open("xb") as outgoing:
                 shutil.copyfileobj(incoming, outgoing)
     executable = release_under_test.extract(target, version, git("rev-parse", "HEAD"), destination)
-    release_under_test.linux_debug_file(executable)
+    if linux:
+        release_under_test.linux_debug_file(executable)
     return executable
 
 
@@ -410,8 +413,10 @@ def restore(artifact_ids, targets, *, release_actor=None, unit_only=False):
                 part="unit" if unit_only else "all")
         message = f"Compiled locally because producer artifact {named} {kind}: {error}"
     if release_actor is not None:
-        install_release_actor(release_actor, roots()["binaries"], linux=True)
-        print(f"Using the verified portable Linux release executable for ReleaseSafe checks ({digest(release_actor)})")
+        linux = platform.system() == "Linux"
+        install_release_actor(release_actor, roots()["binaries"], linux)
+        system = "Linux" if linux else "macOS"
+        print(f"Using the verified portable {system} release executable for ReleaseSafe checks ({digest(release_actor)})")
     print(message, flush=True)
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
@@ -435,20 +440,19 @@ def main():
     parser.add_argument("--release-executable", action="store_true",
                         help="use this Promote run's production executable for ReleaseSafe integration actors")
     parser.add_argument("--external-release", action="store_true", help="build fixtures that require a separately supplied release")
-    parser.add_argument("--linux-release-artifact", help="immutable artifact ID of the portable Linux release")
-    parser.add_argument("--linux-release-version", help="version that the portable release executable must report")
+    parser.add_argument("--release-artifact", "--linux-release-artifact", help="immutable artifact ID of the native release")
+    parser.add_argument("--release-version", "--linux-release-version", help="version that the native release executable must report")
     parser.add_argument("--unit-only", action="store_true", help="restore only the verified full-execution unit roots")
     args = parser.parse_args()
-    if args.release_executable and (args.operation != "build" or args.part == "unit" or
-                                    (platform.system(), platform.machine()) not in release_under_test.PLATFORMS):
+    target = release_under_test.PLATFORMS.get((platform.system(), platform.machine()))
+    if args.release_executable and (args.operation != "build" or args.part == "unit" or not target):
         parser.error("--release-executable requires a native ReleaseSafe producer")
-    linux = (platform.system(), platform.machine()) == ("Linux", "x86_64")
-    if args.external_release and (args.operation != "build" or args.part == "unit" or args.release_executable or not linux):
-        parser.error("--external-release requires a Linux x86_64 fixture producer")
-    if bool(args.linux_release_artifact) != bool(args.linux_release_version) or (
-            args.linux_release_artifact and (args.operation != "restore" or not linux)):
-        parser.error("Linux release artifact and version must be supplied together on restore")
-    if args.unit_only and (args.operation != "restore" or args.linux_release_artifact):
+    if args.external_release and (args.operation != "build" or args.part == "unit" or args.release_executable or not target):
+        parser.error("--external-release requires a native fixture producer")
+    if bool(args.release_artifact) != bool(args.release_version) or (
+            args.release_artifact and (args.operation != "restore" or not target)):
+        parser.error("Native release artifact and version must be supplied together on restore")
+    if args.unit_only and (args.operation != "restore" or args.release_artifact):
         parser.error("--unit-only requires a fixture restore without a release executable")
     targets = json.loads(args.targets)
     if args.operation != "restore":
@@ -463,9 +467,9 @@ def main():
             print("Compiled locally for this job's own gates; compiled only, acceptance not yet established", flush=True)
         else:
             artifact_ids = [artifact_id for artifact_id in args.artifact_id if artifact_id]
-            if args.linux_release_artifact:
-                with tempfile.TemporaryDirectory(prefix="rui-linux-release-") as directory:
-                    release_actor = fetch_linux_release(args.linux_release_artifact, args.linux_release_version, Path(directory))
+            if args.release_artifact:
+                with tempfile.TemporaryDirectory(prefix="rui-native-release-") as directory:
+                    release_actor = fetch_native_release(args.release_artifact, target, args.release_version, Path(directory))
                     restore(artifact_ids, targets, release_actor=release_actor)
             else:
                 restore(artifact_ids, targets, unit_only=args.unit_only)

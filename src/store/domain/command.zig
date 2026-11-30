@@ -32,6 +32,7 @@ const command_input = @import("../../command_input.zig");
 const store_core = @import("../Store.zig");
 const Store = store_core.Store;
 const action_domain = @import("action.zig");
+const session_link = @import("session_link.zig");
 const rules = @import("../rules/rule.zig");
 const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");
@@ -758,9 +759,9 @@ fn childEndingKey(buffer: *[idempotency_key.max_bytes]u8, turn_id: u64) []const 
 }
 
 const owed_ending_facts = rsql.Read(.{
-    .sql = "SELECT child.session_ref,child.workspace_key,child.next_position,child.parent_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
+    .sql = "SELECT child.session_ref,child.workspace_key,child.next_position,e.target_ref AS parent,t.outcome_code,t.outcome_content_id,c.digest,c.byte_length," ++ turn_domain.report_columns ++ "," ++
         action_domain.ending_stop_sql ++ " FROM session_forward e JOIN turn t ON t.turn_id=e.source_id " ++
-        "JOIN session child ON child.session_ref=t.session_ref LEFT JOIN content c ON c.content_id=t.outcome_content_id WHERE e.source_id=?1 AND e.message_delivered=0",
+        "JOIN session child ON child.session_ref=t.session_ref LEFT JOIN content c ON c.content_id=t.outcome_content_id WHERE e.source_id=?1 AND e.message_delivered=0 AND " ++ session_link.forwardPresent("e"),
     .Args = struct { turn_id: u64 },
     .Row = struct {
         child: rsql.SessionHead,
@@ -2157,7 +2158,7 @@ const decision_action = rsql.Read(.{
 });
 
 const external_decision_eligible = rsql.Read(.{
-    .sql = "SELECT " ++ action_domain.externalDecisionEligibleSql("a", "t") ++ " AS eligible FROM action_operation a " ++
+    .sql = "SELECT " ++ rules.render(action_domain.externalDecisionEligible("a", "t")) ++ " AS eligible FROM action_operation a " ++
         "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id JOIN turn t ON t.turn_id=operation.turn_id WHERE a.action_id=?1",
     .Args = struct { action_id: u64 },
     .Row = struct { eligible: bool },

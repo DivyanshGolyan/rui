@@ -227,7 +227,7 @@ pub const Job = struct {
         rendering: bool = false,
         command_stderr_restored: bool = false,
         info_outcome: ?@import("configure_outcome.zig").Outcome = null,
-        configure_resolved: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Original = undefined,
+        configure_resolved: [@import("overview_view.zig").max_requests]@import("configure_outcome.zig").Resolved = undefined,
         configure_resolved_count: usize = 0,
         action: ?u64 = null,
         output_length: u64 = 0,
@@ -994,7 +994,7 @@ fn lastAnswer(requests: client.Requests, store: []const u8, session: []const u8)
     return .{ .position = item.position, .ordinal = item.ordinal, .content = .{ .bytes = text.length, .digest = text.digest } };
 }
 
-const ConfigureObservation = enum { resolved, absent, invalid };
+const ConfigureObservation = enum { accepted, rejected, absent, invalid };
 
 fn configureObservation(reply: protocol_reply.ObservationReply, original: @import("configure_outcome.zig").Original, store: []const u8, session: []const u8) ConfigureObservation {
     if (!original.store.eql(store)) return .invalid;
@@ -1004,7 +1004,7 @@ fn configureObservation(reply: protocol_reply.ObservationReply, original: @impor
             if (!facts.key.eql(&original.key)) break :blk .invalid;
             if (facts.status == .absent) break :blk .absent;
             if (facts.kind != .configure or facts.target == null or !facts.target.?.eql(session)) break :blk .invalid;
-            break :blk .resolved;
+            break :blk if (facts.status == .accepted) .accepted else .rejected;
         },
         .failure, .not_modified => .invalid,
     };
@@ -1029,7 +1029,7 @@ test "SUI-137 Configure observations settle only the exact saved key and Session
         facts.kind = .configure;
         facts.target = .{};
         try facts.target.?.set("k7m2qx");
-        try std.testing.expectEqual(ConfigureObservation.resolved, configureObservation(reply(facts), original, "/store-a", "k7m2qx"));
+        try std.testing.expectEqual(if (status == .accepted) ConfigureObservation.accepted else .rejected, configureObservation(reply(facts), original, "/store-a", "k7m2qx"));
         try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), other_original, "/store-a", "k7m2qx"));
         try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), original, "/store-b", "k7m2qx"));
         try std.testing.expectEqual(ConfigureObservation.invalid, configureObservation(reply(facts), original, "/store-a", "a1b2c3"));
@@ -1073,8 +1073,8 @@ test "SUI-137 a retargeted Store cannot reconcile another Store's same key" {
             var task: Task = .{ .io = io };
             try inspectPage(&job, &task);
             try std.testing.expectEqual(@as(usize, 1), job.result.configure_resolved_count);
-            try std.testing.expectEqual(key, job.result.configure_resolved[0].key);
-            try std.testing.expect(job.result.configure_resolved[0].store.eql(second.store_identity.slice()));
+            try std.testing.expectEqual(key, job.result.configure_resolved[0].original.key);
+            try std.testing.expect(job.result.configure_resolved[0].original.store.eql(second.store_identity.slice()));
             var bytes: [1024]u8 = undefined;
             const count = try page.readPositionalAll(io, &bytes, 0);
             try std.testing.expect(std.mem.indexOf(u8, bytes[0..count], "keys remain unconfirmed") != null);
@@ -1110,8 +1110,8 @@ pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
         };
         if (response == .failure and response.failure.err() == error.CanonicalStoreFailure) return task.requests().failRead(response.failure);
         switch (configureObservation(response, original, selected.store_identity.slice(), job.session)) {
-            .resolved => {
-                job.result.configure_resolved[job.result.configure_resolved_count] = original;
+            .accepted, .rejected => |verdict| {
+                job.result.configure_resolved[job.result.configure_resolved_count] = .{ .original = original, .accepted = verdict == .accepted };
                 job.result.configure_resolved_count += 1;
             },
             .absent => {},
@@ -2709,7 +2709,7 @@ test "SUI-16 session_reads recall passes over a Message the draft refuses in one
     };
 }
 
-test "SUI-56 quote extraction follows visible Message provenance" {
+test "SUI-56 selection extraction includes shown Messages and excludes undisplayed text" {
     const gpa = std.testing.allocator;
     var peer: protocol.NamedPeer = .{ .session = .{} };
     try peer.session.set("9f8e7d");
@@ -2749,13 +2749,16 @@ test "SUI-56 quote extraction follows visible Message provenance" {
         try document.append("Finished\n" ++ View.Mark.body ++ "unknown lookalike body\n" ++ View.Mark.reset);
         try document.prepare();
         try window.append(&.{.{ .key = .{ .position = 4 }, .text = feed_window.Text.fromDocument(document) }});
-        const result = try @import("transcript_selection.zig").copyBody(gpa, window, .{ .from = 0, .to = window.document.length });
-        if (case != .stopped) {
-            try std.testing.expect(result == .nothing);
-        } else {
-            defer gpa.free(result.text.bytes);
-            try std.testing.expectEqualStrings(source ++ "\n", result.text.bytes);
+        const result = try @import("transcript_selection.zig").copy(gpa, &window.document, .{ .from = 0, .to = window.document.length });
+        defer gpa.free(result.text.bytes);
+        const selected = result.text.bytes;
+        errdefer std.debug.print("selected={s}\n", .{selected});
+        try std.testing.expect(std.mem.indexOf(u8, selected, "Finished\nunknown lookalike body") != null);
+        for ([_][]const u8{ "雪e\u{301}", "body\n\n  last", "not sent" }) |visible| {
+            try std.testing.expectEqual(case == .stopped, std.mem.indexOf(u8, selected, visible) != null);
         }
+        if (case != .person) try std.testing.expect(std.mem.indexOf(u8, selected, "Other Session") != null);
+        try std.testing.expect(std.mem.indexOf(u8, selected, "rui-session:") == null);
     }
 }
 

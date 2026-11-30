@@ -291,8 +291,8 @@ pub const routes = [_]Route{
         .path = "/v1/model-list",
         .kind = .model_list,
         .summary = "The models each served connection offers.",
-        .variants = &.{variant(protocol.model_list_request, .{})},
-        .reply = jsonReply(.{.{ protocol.model_list_reply.head, ListOf(ModelListEntry), protocol.model_list_reply.tail }}),
+        .variants = &.{ variant(protocol.model_list_request, .{}), variant(protocol.model_refresh_request, .{}), variant(protocol.model_observe_request, .{}) },
+        .reply = jsonReply(.{ .{ protocol.model_list_reply.head, ListOf(ModelListEntry), protocol.model_list_reply.tail }, .{ protocol.model_refresh_reply.head, ListOf(ModelListEntry) } ++ protocol.model_refresh_reply.tail }),
     },
     .{
         .path = "/v1/control/tools-reload",
@@ -1481,6 +1481,10 @@ fn publishedRequestSchemas() !void {
         const schema = document.schemas.get(name).?.object;
         switch (route.kind) {
             .inspect_session, .skill_suggestions, .message => try std.testing.expect(schema.contains("anyOf")),
+            .model_list => {
+                try std.testing.expectEqual(@as(usize, 3), route.variants.len);
+                try std.testing.expect(schema.contains("anyOf"));
+            },
             .list_sessions, .host_stop, .tools_reload => {
                 try std.testing.expectEqual(@as(usize, 2), route.variants.len);
                 try std.testing.expect(schema.contains("anyOf"));

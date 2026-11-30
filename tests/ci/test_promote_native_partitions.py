@@ -82,6 +82,12 @@ sys.exit(1 if str(len(rows) - 1) == os.environ["FAIL_BATCH"] else 0)
         self.assertEqual(execution_batches(absent, "both", parallel_clock_witnesses=True),
                          execution_batches(absent, "both"))
 
+    def test_execution_after_the_unit_gate_keeps_every_other_batch(self):
+        selected = ["check-full", "server-delivery-integration", "test-full", "test-logic"]
+        normal = execution_batches(selected, "both", parallel_clock_witnesses=True)
+        processes = execution_batches(selected, "both", parallel_clock_witnesses=True, execution_processes_only=True)
+        self.assertEqual(processes, [[*normal[0], "-Dfull-execution=processes"], *normal[1:]])
+
 
 if __name__ == "__main__":
     unittest.main()

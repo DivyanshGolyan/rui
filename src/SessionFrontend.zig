@@ -547,7 +547,10 @@ fn reserveConfigure(self: *Self, intent: []const u8) !overview_view.IntentAdmiss
 
 fn finishConfigure(self: *Self, outcome: @import("configure_outcome.zig").Outcome) !void {
     if (self.info_effect != .configure) return;
-    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = outcome } });
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .completed = .{ .outcome = outcome, .connection = if (self.job.info_edit) |edit| switch (edit) {
+        .connection => |value| @import("connection.zig").Name.parse(value),
+        else => null,
+    } else null } } });
     self.info_effect = info_save.step(self.info_effect, .{ .edit_done = switch (outcome) {
         .accepted => .saved,
         .rejected, .not_sent => .failed,
@@ -3565,9 +3568,9 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
             self.inspection.status_requested = true;
             self.poll_at = 0;
         }
-        for (self.job.result.configure_resolved[0..self.job.result.configure_resolved_count]) |original| {
-            _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = original } });
-            self.app_info.clearUnconfirmed(original);
+        for (self.job.result.configure_resolved[0..self.job.result.configure_resolved_count]) |resolved| {
+            _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .configure = .{ .observed = resolved } });
+            self.app_info.clearUnconfirmed(resolved.original);
         }
     }
     if (observed) |read| try self.lender.observed(self.lender.context, read.snapshot, read.opening);
@@ -4264,11 +4267,11 @@ test "SUI-143 SessionFrontend selection routes Root targets while links and quot
     }
 }
 
-test "SUI-197 SessionFrontend uses the release cell for an in-feed quote and survives leaving until release" {
+test "SUI-197 SessionFrontend uses the same release endpoint for copy and quote across feed edges" {
     for (std.enums.values(DragEndpointPath)) |path| try dragEndpointWitness(path);
 }
 
-const DragEndpointPath = enum { inside, leave_and_return, release_outside };
+const DragEndpointPath = enum { inside, leave_and_return, release_outside, user_text };
 
 fn dragEndpointWitness(path: DragEndpointPath) !void {
     const Pointer = @import("testing/app_events.zig");
@@ -4286,7 +4289,10 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         const held = try HeldFrontend.create();
         defer held.destroy();
         held.size = .{ .width = 140, .height = 25 };
-        try seedFeed(held.screen, TerminalText.body_on ++ "abcdef\n" ++ TerminalText.body_off);
+        try seedFeed(held.screen, if (path == .user_text)
+            TerminalText.user_message_on ++ TerminalText.user_marker ++ "abcdef\n" ++ TerminalText.user_message_off
+        else
+            TerminalText.body_on ++ "abcdef\n" ++ TerminalText.body_off);
         _ = held.self.input.append("leftRIGHT");
         held.self.input.editors[held.self.input.active].setCursor(4);
         const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
@@ -4298,7 +4304,8 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         };
         var ctx = held.context();
 
-        try Reports.send(&ctx, frame, if (alt) 8 else 0, start, 'M');
+        const press: ScreenPoint = if (path == .release_outside) .{ .row = start.row, .col = start.col + 4 } else start;
+        try Reports.send(&ctx, frame, if (alt) 8 else 0, press, 'M');
         try std.testing.expect(held.self.feedState().selection_held);
         try std.testing.expect(!held.self.app_content.dragging());
         try Reports.send(&ctx, frame, 32, last_motion, 'M');
@@ -4307,7 +4314,7 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         try std.testing.expectEqualStrings("leftRIGHT", held.self.input.composition().bytes);
         try std.testing.expectEqual(@as(usize, 0), clipboardCount(&ctx));
 
-        if (path != .inside) {
+        if (path == .leave_and_return or path == .release_outside) {
             try held.self.app_content.widget().handleEvent(&ctx, .mouse_leave);
             try Reports.send(&ctx, frame, 32, .{ .row = start.row, .col = Root.list_width }, 'M');
             try std.testing.expect(held.self.app_content.dragging());
@@ -4320,10 +4327,10 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         try std.testing.expect(!held.self.feedState().selection_held);
         try std.testing.expect(!held.self.app_content.dragging());
         try std.testing.expectEqual(@as(usize, if (alt) 0 else 1), clipboardCount(&ctx));
-        if (!alt and path != .release_outside) try std.testing.expectEqualStrings("abcde", lastClipboard(&ctx).?);
-        const expected_draft = if (alt and path != .release_outside) "left\n> abcde\nRIGHT" else "leftRIGHT";
+        if (!alt) try std.testing.expectEqualStrings("abcde", lastClipboard(&ctx).?);
+        const expected_draft = if (alt) "left\n> abcde\nRIGHT" else "leftRIGHT";
         try std.testing.expectEqualStrings(expected_draft, held.self.input.composition().bytes);
-        try std.testing.expectEqual(@as(usize, if (alt and path != .release_outside) "left\n> abcde\n".len else 4), held.self.input.composition().cursor);
+        try std.testing.expectEqual(@as(usize, if (alt) "left\n> abcde\n".len else 4), held.self.input.composition().cursor);
         try std.testing.expectEqual(null, held.self.input.submitted);
         try std.testing.expectEqual(null, held.self.submission.intent);
 

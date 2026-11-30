@@ -326,7 +326,7 @@ fn readySignals(fd: std.posix.fd_t) !usize {
     return count;
 }
 
-test "SUI-235 a permission card draws with its caps' styles and signals readiness once per shown choice, never after it is withdrawn" {
+test "SUI-236 a permission card draws with its caps' styles and signals readiness once per shown choice, never after it is withdrawn" {
     const RuntimeHint = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;

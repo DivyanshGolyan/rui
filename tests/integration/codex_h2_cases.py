@@ -226,6 +226,19 @@ def openai_base_url_run(*, catalog_available=False):
                 return any(headers[b":method"] == b"GET" and headers[b":path"] == b"/custom/v1/models"
                            for headers in endpoint.request_headers)
         fixture.wait_for(models_received, "the initial OpenAI models GET", timeout=20)
+        def model_refresh(**fields):
+            return h2_fixture.closed_host_request(ready["socket"], store, "model_list", **fields)
+        first = model_refresh(mode="refresh", connection="openai")
+        second = model_refresh(mode="refresh", connection="openai")
+        assert first["status"] == second["status"] == "accepted", (first, second)
+        assert (first["instance"], first["generation"]) == (second["instance"], second["generation"]), (first, second)
+        observe = dict(mode="observe", connection="openai", instance=first["instance"], generation=first["generation"])
+        for _ in range(3):
+            assert model_refresh(**observe)["status"] == "pending"
+        assert model_refresh(**{**observe, "instance": "00" * 16})["status"] == "stale_instance"
+        with endpoint.lock:
+            held_gets = [headers for headers in endpoint.request_headers if headers[b":method"] == b"GET" and headers[b":path"] == b"/custom/v1/models"]
+        assert len(held_gets) == 1, held_gets
         configuration = fixture.command(
             "session", "configure", "--store", store, "--record", root / "config.json", "--key", "config",
             "--workspace", fixture.ROOT, "--connection", "openai", "--model", "gpt-6-sol", "--tools", "none",
@@ -239,6 +252,13 @@ def openai_base_url_run(*, catalog_available=False):
         assert model_list()[0]["source"] == "pending", model_list()
         assert len(endpoint.connections) == (3 if catalog_available else 2), endpoint.connections
         endpoint.models_release.set()
+        completed = fixture.wait_for(
+            lambda: (value if (value := model_refresh(**observe))["status"] == "succeeded" else None),
+            "the requested model generation", timeout=20)
+        assert any(model["id"] == "custom-model" for row in completed["connections"] if row["connection"] == "openai" for model in row["models"]), completed
+        with endpoint.lock:
+            completed_gets = [headers for headers in endpoint.request_headers if headers[b":method"] == b"GET" and headers[b":path"] == b"/custom/v1/models"]
+        assert len(completed_gets) == 1, completed_gets
         listed = fixture.wait_for(
             lambda: (value if (value := model_list())[0]["source"] != "pending" else None),
             "the OpenAI model list", timeout=20)
@@ -680,6 +700,12 @@ def saved_catalog_run():
         codex_list = h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]
         assert codex_list == [{"connection": "codex", "source": "catalog",
                                "models": [{"id": model, "known": True} for model in large_ids]}], codex_list
+        ticket = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="refresh", connection="codex")
+        assert ticket["status"] == "accepted", ticket
+        completion = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="observe", connection="codex", instance=ticket["instance"], generation=ticket["generation"])
+        assert completion["status"] == "succeeded", completion
+        assert completion["connections"] == codex_list, completion
+        assert len(json.dumps(completion).encode()) > 512 * 1024
         for headers in catalog_requests():
             assert b"authorization" not in headers and b"chatgpt-account-id" not in headers, headers
             assert headers[b"accept-encoding"] == b"identity", headers

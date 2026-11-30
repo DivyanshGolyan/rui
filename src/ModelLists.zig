@@ -13,10 +13,69 @@ providers: *const providers_module.Providers = &providers_module.none,
 mutex: std.Io.Mutex = .init,
 live: connection_names.NameArray(model_list.List) = .{},
 asked: std.atomic.Value(bool) = .init(false),
+catalog_asked: std.atomic.Value(bool) = .init(false),
+refreshes: connection_names.NameArray(Refresh) = .{},
+
+pub const Refresh = struct {
+    generation: u64 = 0,
+    phase: enum { idle, queued, running, succeeded, failed } = .idle,
+};
+
+/// Coalesce requests while a connection's discovery is queued or running.
+pub fn request(self: *Self, selected: ?connection.Name) ?u64 {
+    const name = selected orelse {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.refreshes.names[0..self.refreshes.len], self.refreshes.values[0..self.refreshes.len]) |each, *refresh| {
+            if (self.live.find(each) == null) continue;
+            switch (refresh.phase) {
+                .queued, .running => {},
+                .idle, .succeeded, .failed => {
+                    refresh.generation +%= 1;
+                    if (refresh.generation == 0) refresh.generation = 1;
+                    refresh.phase = .queued;
+                },
+            }
+        }
+        self.catalog_asked.store(true, .release);
+        self.asked.store(true, .release);
+        return null;
+    };
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const refresh = self.refreshes.findMut(name) orelse return null;
+    if (self.live.find(name) == null) {
+        refresh.generation +%= 1;
+        if (refresh.generation == 0) refresh.generation = 1;
+        refresh.phase = .succeeded;
+        return refresh.generation;
+    }
+    switch (refresh.phase) {
+        .queued, .running => {},
+        .idle, .succeeded, .failed => {
+            refresh.generation +%= 1;
+            if (refresh.generation == 0) refresh.generation = 1;
+            refresh.phase = .queued;
+        },
+    }
+    self.asked.store(true, .release);
+    return refresh.generation;
+}
+
+pub fn startRefresh(self: *Self, name: connection.Name) ?u64 {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const refresh = self.refreshes.findMut(name) orelse return null;
+    if (refresh.phase != .queued) return null;
+    refresh.phase = .running;
+    return refresh.generation;
+}
 
 pub fn init(io: std.Io, allocator: std.mem.Allocator, providers: *const providers_module.Providers) Self {
     var lists: Self = .{ .io = io, .allocator = allocator, .providers = providers };
     for (0..providers.table.len) |index| {
+        const name = providers.table.names[index];
+        lists.refreshes.set(name, .{}) catch unreachable;
         if (providers.listed(.ofConnection(index))) |found| lists.live.set(found.name, .pending) catch unreachable;
     }
     return lists;
@@ -30,23 +89,64 @@ pub fn deinit(self: *Self) void {
     self.* = .{};
 }
 
-pub fn set(self: *Self, name: connection.Name, list: model_list.List) void {
+pub fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, body: anyerror![]const u8) void {
+    const served = self.providers.liveList(name).?;
+    const bytes = keep(self.allocator, served.credential.listing().?, body) catch |err| {
+        stderr.print("rui: {s} model list unavailable ({s}); the last available models remain\n", .{ if (served.label.len != 0) served.label else name.slice(), @errorName(err) });
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.matches(name, generation)) return;
+        if (self.live.findMut(name)) |current| if (current.* == .pending) {
+            current.* = .catalog_fallback;
+        };
+        if (self.refreshes.findMut(name)) |refresh| if (refresh.phase == .running) {
+            refresh.phase = .failed;
+        };
+        return;
+    };
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    if (!self.matches(name, generation)) {
+        self.allocator.free(bytes);
+        return;
+    }
     if (self.live.findMut(name)) |old| switch (old.*) {
         .live => |ids| self.allocator.free(ids.bytes),
         else => {},
     };
-    self.live.set(name, list) catch unreachable;
+    self.live.set(name, .{ .live = .{ .bytes = bytes } }) catch unreachable;
+    if (self.refreshes.findMut(name)) |refresh| if (refresh.phase == .running) {
+        refresh.phase = .succeeded;
+    };
 }
 
-pub fn publish(self: *Self, name: connection.Name, body: anyerror![]const u8) void {
-    const served = self.providers.liveList(name).?;
-    const list: model_list.List = if (keep(self.allocator, served.credential.listing().?, body)) |bytes| .{ .live = .{ .bytes = bytes } } else |err| failed: {
-        stderr.print("rui: {s} model list unavailable ({s}); the picker shows Rui's models\n", .{ if (served.label.len != 0) served.label else name.slice(), @errorName(err) });
-        break :failed .catalog_fallback;
+fn matches(self: *Self, name: connection.Name, generation: ?u64) bool {
+    const refresh = self.refreshes.find(name) orelse return false;
+    if (generation) |expected| return refresh.phase == .running and refresh.generation == expected;
+    return refresh.phase == .idle;
+}
+
+pub const Observation = enum { pending, succeeded, failed, superseded, unknown };
+
+/// The status and menu are rendered under one lock so the list belongs to the observed generation.
+pub const Selector = struct { name: connection.Name, generation: u64 };
+pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry, selector: ?Selector) !Observation {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const selected = selector orelse {
+        try self.renderLocked(out, facts);
+        return .succeeded;
     };
-    self.set(name, list);
+    const refresh = self.refreshes.get(selected.name) orelse return .unknown;
+    if (selected.generation != refresh.generation) return .superseded;
+    const result: Observation = switch (refresh.phase) {
+        .idle => .unknown,
+        .queued, .running => .pending,
+        .succeeded => .succeeded,
+        .failed => .failed,
+    };
+    if (result == .succeeded or result == .failed) try self.renderLocked(out, facts);
+    return result;
 }
 
 noinline fn keep(allocator: std.mem.Allocator, listing: providers_module.Listing, body: anyerror![]const u8) ![]const u8 {
@@ -57,9 +157,7 @@ noinline fn keep(allocator: std.mem.Allocator, listing: providers_module.Listing
     return allocator.dupe(u8, parsed.bytes);
 }
 
-pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry) !void {
-    self.mutex.lockUncancelable(self.io);
-    defer self.mutex.unlock(self.io);
+fn renderLocked(self: *Self, out: *std.Io.Writer, facts: []const @import("model_catalog.zig").Entry) !void {
     var entries: [connection.max_served]model_list.Entry = undefined;
     for (self.providers.table.names[0..self.providers.table.len], entries[0..self.providers.table.len]) |name, *entry| {
         entry.* = .{ .provider = name, .list = self.live.get(name) orelse .catalog };
@@ -67,12 +165,9 @@ pub fn render(self: *Self, out: *std.Io.Writer, facts: []const @import("model_ca
     try model_list.writeProviders(out, facts, entries[0..self.providers.table.len]);
 }
 
-pub fn ask(self: *Self) void {
-    self.asked.store(true, .release);
-}
-
-pub fn takeAsk(self: *Self) bool {
-    return self.asked.swap(false, .acq_rel);
+pub fn takeWork(self: *Self) ?bool {
+    if (!self.asked.swap(false, .acq_rel)) return null;
+    return self.catalog_asked.swap(false, .acq_rel);
 }
 
 test "EXR-100 each connection's model list is published and rendered on its own" {
@@ -93,7 +188,7 @@ test "EXR-100 each connection's model list is published and rendered on its own"
     const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .openai_listed = true }};
     var bytes: [8192]u8 = undefined;
     var out = std.Io.Writer.fixed(&bytes);
-    try lists.render(&out, facts);
+    _ = try lists.render(&out, facts, null);
     const sol = "\"models\":[{\"id\":\"gpt-6-sol\",\"known\":true}]}";
     try std.testing.expectEqualStrings(
         "[{\"connection\":\"codex\",\"source\":\"catalog\"," ++ sol ++ "," ++
@@ -103,11 +198,11 @@ test "EXR-100 each connection's model list is published and rendered on its own"
             "{\"connection\":\"beta\",\"source\":\"catalog\"," ++ sol ++ "]",
         out.buffered(),
     );
-    lists.publish(chatgpt, "{\"models\":[{\"slug\":\"gpt-6-terra\",\"visibility\":\"list\"},{\"slug\":\"secret\",\"visibility\":\"hide\"},{\"slug\":\"gpt-6-sol\",\"visibility\":\"list\"}]}");
-    lists.publish(openai, error.ListingRefused);
-    lists.publish(alpha, "{\"data\":[{\"id\":\"gpt-6-sol\"},{\"id\":\"alpha-only\"}]}");
+    lists.publishGeneration(chatgpt, null, "{\"models\":[{\"slug\":\"gpt-6-terra\",\"visibility\":\"list\"},{\"slug\":\"secret\",\"visibility\":\"hide\"},{\"slug\":\"gpt-6-sol\",\"visibility\":\"list\"}]}");
+    lists.publishGeneration(openai, null, error.ListingRefused);
+    lists.publishGeneration(alpha, null, "{\"data\":[{\"id\":\"gpt-6-sol\"},{\"id\":\"alpha-only\"}]}");
     out = std.Io.Writer.fixed(&bytes);
-    try lists.render(&out, facts);
+    _ = try lists.render(&out, facts, null);
     try std.testing.expectEqualStrings(
         "[{\"connection\":\"codex\",\"source\":\"catalog\"," ++ sol ++ "," ++
             "{\"connection\":\"openai\",\"source\":\"catalog_fallback\"," ++ sol ++ "," ++
@@ -116,10 +211,10 @@ test "EXR-100 each connection's model list is published and rendered on its own"
             "{\"connection\":\"beta\",\"source\":\"catalog\"," ++ sol ++ "]",
         out.buffered(),
     );
-    lists.publish(chatgpt, "{\"data\":[{\"id\":\"gpt-6-luna\"}]}");
-    try std.testing.expect(lists.live.get(chatgpt).? == .catalog_fallback);
-    lists.publish(openai, "{\"data\":[{\"id\":\"gpt-6-luna\"}]}");
-    lists.publish(openai, "{\"data\":[{\"id\":\"gpt-6-mare\"}]}");
+    lists.publishGeneration(chatgpt, null, "{\"data\":[{\"id\":\"gpt-6-luna\"}]}");
+    try std.testing.expectEqualStrings("gpt-6-terra\ngpt-6-sol\n", lists.live.get(chatgpt).?.live.bytes);
+    lists.publishGeneration(openai, null, "{\"data\":[{\"id\":\"gpt-6-luna\"}]}");
+    lists.publishGeneration(openai, null, "{\"data\":[{\"id\":\"gpt-6-mare\"}]}");
     try std.testing.expectEqualStrings("gpt-6-mare\n", lists.live.get(openai).?.live.bytes);
     try std.testing.expect(lists.live.get(codex) == null);
     try std.testing.expect(lists.live.get(beta) == null);
@@ -129,9 +224,51 @@ test "EXR-100 each connection's model list is published and rendered on its own"
 test "EXR-100 model-list asks before one take fold into one true take" {
     var lists: Self = .init(std.testing.io, std.testing.allocator, &providers_module.none);
     defer lists.deinit();
-    try std.testing.expect(!lists.takeAsk());
-    lists.ask();
-    lists.ask();
-    try std.testing.expect(lists.takeAsk());
-    try std.testing.expect(!lists.takeAsk());
+    try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
+    _ = lists.request(null);
+    _ = lists.request(null);
+    try std.testing.expectEqual(@as(?bool, true), lists.takeWork());
+    try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
+}
+
+test "refresh requests coalesce per connection without affecting another" {
+    const a = connection.Name.parse("alpha").?;
+    const b = connection.Name.parse("beta").?;
+    var served: providers_module.Providers = .{};
+    for ([_]connection.Name{ a, b }) |name| try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .live_list = true });
+    const catalog_only = connection.Name.parse("catalog-only").?;
+    try served.table.set(catalog_only, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } } });
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
+    defer lists.deinit();
+    try std.testing.expectEqual(@as(?u64, 1), lists.request(catalog_only));
+    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .succeeded), lists.refreshes.get(catalog_only).?.phase);
+    try std.testing.expectEqual(@as(?bool, null), lists.takeWork());
+    try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
+    try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
+    try std.testing.expectEqual(@as(?u64, 1), lists.startRefresh(a));
+    try std.testing.expectEqual(@as(?u64, 1), lists.request(a));
+    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .idle), lists.refreshes.get(b).?.phase);
+    try std.testing.expectEqual(@as(?u64, 1), lists.request(b));
+    try std.testing.expectEqual(@as(?u64, null), lists.startRefresh(a));
+    lists.publishGeneration(a, 1, "{\"data\":[{\"id\":\"old\"}]}");
+    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .succeeded), lists.refreshes.get(a).?.phase);
+    try std.testing.expectEqual(@as(?u64, 2), lists.request(a));
+    try std.testing.expectEqual(@as(?u64, 2), lists.startRefresh(a));
+    lists.publishGeneration(a, 2, error.ListingRefused);
+    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .failed), lists.refreshes.get(a).?.phase);
+    try std.testing.expectEqualStrings("old\n", lists.live.get(a).?.live.bytes);
+    try std.testing.expectEqual(@as(?u64, 3), lists.request(a));
+    try std.testing.expectEqual(@as(?u64, 3), lists.startRefresh(a));
+    lists.publishGeneration(a, 2, "{\"data\":[{\"id\":\"stale\"}]}");
+    try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .running), lists.refreshes.get(a).?.phase);
+    try std.testing.expectEqualStrings("old\n", lists.live.get(a).?.live.bytes);
+    var buf: [4096]u8 = undefined;
+    var writer = std.Io.Writer.fixed(&buf);
+    try std.testing.expectEqual(Observation.superseded, try lists.render(&writer, &.{}, .{ .name = a, .generation = 2 }));
+    try std.testing.expectEqual(@as(usize, 0), writer.buffered().len);
+    try std.testing.expectEqual(Observation.pending, try lists.render(&writer, &.{}, .{ .name = a, .generation = 3 }));
+    lists.publishGeneration(a, 3, "{\"data\":[{\"id\":\"fresh\"}]}");
+    try std.testing.expectEqual(Observation.succeeded, try lists.render(&writer, &.{}, .{ .name = a, .generation = 3 }));
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "fresh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "stale") == null);
 }
