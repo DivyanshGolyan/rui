@@ -4,8 +4,9 @@ const Mode = std.builtin.OptimizeMode;
 const Step = std.Build.Step;
 
 pub fn build(b: *std.Build) void {
-    const verify = b.step("verify", "Only the native Mac CI pause actor uses Debug with ReleaseSafe SQLite");
+    const verify = b.step("verify", "Verify product and pause fixture modes and backends");
     const linux = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .linux });
+    const linux_arm = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .linux });
     const mac = b.resolveTargetQuery(.{ .cpu_arch = .aarch64, .os_tag = .macos });
     const Case = struct {
         description: []const u8,
@@ -19,7 +20,9 @@ pub fn build(b: *std.Build) void {
         .{ .description = "macOS CI pause actor", .artifact = product.addPauseIntegrationRui(b, mac, "mac-ci", null, false, true), .mode = .Debug },
         .{ .description = "macOS local pause actor", .artifact = product.addPauseIntegrationRui(b, mac, "mac-local", null, false, false) },
         .{ .description = "Linux PR pause actor", .artifact = product.addPauseIntegrationRui(b, linux, "linux-pr", null, true, true), .llvm = false },
-        .{ .description = "Linux promotion pause actor", .artifact = product.addPauseIntegrationRui(b, linux, "linux-promote", null, false, true) },
+        .{ .description = "Linux promotion pause actor", .artifact = product.addPauseIntegrationRui(b, linux, "linux-promote", null, false, true), .llvm = false },
+        .{ .description = "Linux local pause actor", .artifact = product.addPauseIntegrationRui(b, linux, "linux-local", null, false, false) },
+        .{ .description = "Linux arm64 CI pause actor", .artifact = product.addPauseIntegrationRui(b, linux_arm, "linux-arm-ci", null, false, true) },
         .{ .description = "local Debug product", .artifact = product.addRui(b, mac, .Debug, "mac-debug", null), .mode = .Debug, .sqlite = .Debug, .pauses = false },
         .{ .description = "local Debug product with pauses", .artifact = product.addPauseRui(b, mac, .Debug, "mac-explicit-pauses", null), .mode = .Debug, .sqlite = .Debug },
         .{ .description = "shipping macOS product", .artifact = product.addRui(b, mac, .ReleaseSafe, "mac-release", null), .pauses = false },
