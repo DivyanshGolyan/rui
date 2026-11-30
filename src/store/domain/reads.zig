@@ -481,7 +481,7 @@ fn entryRead(comptime hide_values: bool) type {
     return rsql.Read(.{
         .sql = publicEntryRead("e.content_id,e.turn_id,e.source_revision,CASE WHEN e.entry_kind=1 THEN m.admitted_at END AS admitted_at," ++
             "CASE WHEN e.entry_kind=1 THEN m.sender_session_ref END AS sender," ++
-            "CASE WHEN e.entry_kind=1 THEN " ++ sourced_input.actionIdSql("m") ++ " END AS source_action," ++
+            "CASE WHEN e.entry_kind=1 THEN " ++ rules.render(sourced_input.actionId("m")) ++ " END AS source_action," ++
             "CASE WHEN e.entry_kind=1 THEN e.source_admission_id END AS admission,e.source_skill_admission_id AS skill_admission,e.source_skill_position AS skill_position," ++
             "(SELECT skill.name FROM message_skill skill WHERE skill.admission_id=e.source_skill_admission_id AND skill.position=e.source_skill_position) AS skill_name,e.recorded_at", if (hide_values) "" else instruction_entry_consistent ++ skill_entry_consistent, "WHERE e.session_ref=?1 AND e.session_position=?2 AND e.entry_kind IN(" ++ (if (hide_values) "1,3" else "1,2,3,4") ++ ")" ++
             (if (hide_values) " AND " ++ visibleEntrySql("e") else "")),
@@ -1242,7 +1242,7 @@ const activity_message = rsql.Read(.{
         rules.render(sourced_input.consistent("m", "c")) ++ " " ++
         "AND (m.turn_id IS NULL OR (t.session_ref=m.session_ref AND EXISTS(SELECT 1 FROM conversation_entry e " ++
         "WHERE e.source_admission_id=m.admission_id AND e.session_ref=m.session_ref AND e.turn_id=m.turn_id AND e.content_id=m.content_id))) AS consistent," ++
-        "m.admitted_at,m.source_kind,m.sender_session_ref," ++ sourced_input.actionIdSql("m") ++ " AS source_action_id FROM message_admission m " ++
+        "m.admitted_at,m.source_kind,m.sender_session_ref," ++ rules.render(sourced_input.actionId("m")) ++ " AS source_action_id FROM message_admission m " ++
         "LEFT JOIN core_command c ON c.command_key=m.command_key LEFT JOIN turn t ON t.turn_id=m.turn_id " ++
         "WHERE m.session_ref=?1 AND m.admission_id=?3",
     .Args = struct { session: []const u8, end: u64, admission: u64 },

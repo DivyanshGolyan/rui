@@ -56,10 +56,13 @@ const session_work = @import("../../session_work.zig");
 const TurnOutcome = turn_domain.TurnOutcome;
 const failure_report = @import("../../failure_report.zig");
 
-pub fn sessionStopCutoffSql(comptime session: []const u8) []const u8 {
-    return "SELECT admission_cutoff FROM session_stop WHERE session_ref=" ++ session ++ " ORDER BY admission_cutoff DESC LIMIT 1";
+/// The admission cutoff of a Session's newest stop, NULL when it was never stopped.
+pub fn newestStopCutoff(comptime session: rules.Expr) rules.Expr {
+    return rules.of("(SELECT admission_cutoff FROM session_stop WHERE session_ref={session} ORDER BY admission_cutoff DESC LIMIT 1)", .{ .session = session });
 }
-pub const session_stop_cutoff_sql = sessionStopCutoffSql("?1");
+/// The newest stop's cutoff as a standalone statement: the subquery's own text, without its parentheses.
+const newest_stop_cutoff_rendered = rules.render(newestStopCutoff(rules.of("?1", .{})));
+pub const session_stop_cutoff_sql = newest_stop_cutoff_rendered[1 .. newest_stop_cutoff_rendered.len - 1];
 pub const pending_message_count_sql =
     "SELECT count(*) AS pending FROM message_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>?2";
 
@@ -2007,13 +2010,20 @@ const interruption_operation = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub fn pendingMessageAfterStopSql(comptime session: []const u8) []const u8 {
-    return "EXISTS(SELECT 1 FROM message_admission WHERE session_ref=" ++ session ++ " AND turn_id IS NULL AND admission_id>coalesce((" ++
-        sessionStopCutoffSql(session) ++ "),0))";
+/// Whether a Session holds a Message admitted after its newest stop that no Turn has taken yet.
+pub fn pendingMessageAfterStop(comptime session: rules.Expr) rules.Expr {
+    return rules.of("EXISTS(SELECT 1 FROM message_admission WHERE session_ref={session} AND turn_id IS NULL AND admission_id>coalesce({cutoff},0))", .{ .session = session, .cutoff = newestStopCutoff(session) });
+}
+
+test "stop cutoff and pending-after-stop rules render the text the stop statements were built from" {
+    try std.testing.expectEqualStrings("SELECT admission_cutoff FROM session_stop WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1", session_stop_cutoff_sql);
+    try std.testing.expectEqualStrings("(SELECT admission_cutoff FROM session_stop WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1)", comptime rules.render(newestStopCutoff(rules.of("work_session.session_ref", .{}))));
+    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM message_admission WHERE session_ref=?1 AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM session_stop WHERE session_ref=?1 ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingMessageAfterStop(rules.of("?1", .{}))));
+    try std.testing.expectEqualStrings("EXISTS(SELECT 1 FROM message_admission WHERE session_ref=work_session.session_ref AND turn_id IS NULL AND admission_id>coalesce((SELECT admission_cutoff FROM session_stop WHERE session_ref=work_session.session_ref ORDER BY admission_cutoff DESC LIMIT 1),0))", comptime rules.render(pendingMessageAfterStop(rules.of("work_session.session_ref", .{}))));
 }
 
 const applicable_pending = rsql.Read(.{
-    .sql = "SELECT " ++ pendingMessageAfterStopSql("?1") ++ " AS pending",
+    .sql = "SELECT " ++ rules.render(pendingMessageAfterStop(rules.of("?1", .{}))) ++ " AS pending",
     .Args = struct { session: []const u8 },
     .Row = struct { pending: bool },
     .cardinality = .one,
