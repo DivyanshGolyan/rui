@@ -363,9 +363,8 @@ pub const Selection = struct {
     names: *const command_input.ToolsField,
     digest: [32]u8,
     set: lookup_set.Result = null,
-    app_set: u64 = 0,
 
-    pub fn of(tool_set: *const tool_record.HostToolSet, names: *const command_input.ToolsField, app_set: u64) ?Selection {
+    pub fn of(tool_set: *const tool_record.HostToolSet, names: *const command_input.ToolsField) ?Selection {
         var digest: tool_record.SetDigest = .init();
         var each = names.iterator();
         while (each.next()) |name| switch (tool_set.resolve(name)) {
@@ -373,7 +372,7 @@ pub const Selection = struct {
             .app => |index| digest.add(&tool_set.app_digests[index]),
             .unknown_tool, .mcp_server_unavailable => return null,
         };
-        return .{ .names = names, .digest = digest.final(), .app_set = app_set };
+        return .{ .names = names, .digest = digest.final() };
     }
 };
 
@@ -440,13 +439,13 @@ pub fn lookupSelection(a: anytype, selection: *Selection) void {
     a.read(lookup_set, .{ .digest = selection.digest }, &selection.set);
 }
 
-pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64) !u64 {
+pub fn finishSelection(a: anytype, selection: *const Selection, source_set: u64, app_set: u64) !u64 {
     if (selection.set) |row| return row.tool_set_id.get();
     const set_id = try a.identity(.tool_set_id);
     a.write(insert_set, .{ .id = set_id, .digest = selection.digest, .count = selection.names.count });
     var names = selection.names.iterator();
     var ordinal: u64 = 0;
-    while (names.next()) |name| : (ordinal += 1) a.writeCount(insert_selected_member, .{ .set = set_id, .ordinal = ordinal, .source = source_set, .name = name, .app = selection.app_set }, 1);
+    while (names.next()) |name| : (ordinal += 1) a.writeCount(insert_selected_member, .{ .set = set_id, .ordinal = ordinal, .source = source_set, .name = name, .app = app_set }, 1);
     return set_id;
 }
 
@@ -589,4 +588,60 @@ fn listsName(list: []const u8, name: []const u8) bool {
     var names = std.mem.splitScalar(u8, list, ',');
     while (names.next()) |candidate| if (std.mem.eql(u8, candidate, name)) return true;
     return false;
+}
+
+const SelectedMemberRecorder = struct {
+    const Row = struct { set: u64, ordinal: u64, source: u64, name: []const u8, app: u64 };
+
+    count: usize = 0,
+    rows: [4]Row = undefined,
+
+    pub fn identity(self: *SelectedMemberRecorder, comptime column: anytype) !u64 {
+        _ = self;
+        _ = column;
+        return 41;
+    }
+
+    pub fn write(self: *SelectedMemberRecorder, comptime S: type, args: S.Args) void {
+        _ = self;
+        _ = args;
+    }
+
+    pub fn writeCount(self: *SelectedMemberRecorder, comptime S: type, args: S.Args, rows: u64) void {
+        _ = rows;
+        if (S != insert_selected_member) return;
+        self.rows[self.count] = .{ .set = args.set, .ordinal = args.ordinal, .source = args.source, .name = args.name, .app = args.app };
+        self.count += 1;
+    }
+};
+
+test "Selection finishSelection writes each selected member with the given source set and app set in name order" {
+    var names = try command_input.ToolsField.of(&.{ "ask", "read_transcript" });
+    const selection: Selection = .{ .names = &names, .digest = @splat(0) };
+    var recorder: SelectedMemberRecorder = .{};
+
+    const set_id = try finishSelection(&recorder, &selection, 17, 23);
+
+    try std.testing.expectEqual(@as(u64, 41), set_id);
+    try std.testing.expectEqual(@as(usize, 2), recorder.count);
+    try std.testing.expectEqual(@as(u64, 41), recorder.rows[0].set);
+    try std.testing.expectEqual(@as(u64, 0), recorder.rows[0].ordinal);
+    try std.testing.expectEqual(@as(u64, 17), recorder.rows[0].source);
+    try std.testing.expectEqual(@as(u64, 23), recorder.rows[0].app);
+    try std.testing.expectEqualStrings("ask", recorder.rows[0].name);
+    try std.testing.expectEqual(@as(u64, 1), recorder.rows[1].ordinal);
+    try std.testing.expectEqual(@as(u64, 23), recorder.rows[1].app);
+    try std.testing.expectEqualStrings("read_transcript", recorder.rows[1].name);
+}
+
+test "Selection finishSelection writes app set zero for a selection that names no app lane" {
+    var names = try command_input.ToolsField.of(&.{"ask"});
+    const selection: Selection = .{ .names = &names, .digest = @splat(0) };
+    var recorder: SelectedMemberRecorder = .{};
+
+    _ = try finishSelection(&recorder, &selection, 17, 0);
+
+    try std.testing.expectEqual(@as(usize, 1), recorder.count);
+    try std.testing.expectEqual(@as(u64, 17), recorder.rows[0].source);
+    try std.testing.expectEqual(@as(u64, 0), recorder.rows[0].app);
 }
