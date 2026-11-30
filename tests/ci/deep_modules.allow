@@ -31,10 +31,6 @@ field-leak Composer.Composer.known_word
 field-leak Composer.Composer.max_rows
 field-leak Composer.Composer.panel
 field-leak Composer.Composer.placeholder
-field-leak ConversationViewport.Sized.bytes
-field-leak ConversationViewport.Sized.length
-field-leak ConversationViewport.Sized.styles
-field-leak ConversationViewport.Sized.width_method
 field-leak DocumentView.DocumentView.colours
 field-leak DocumentView.DocumentView.document
 field-leak DocumentView.DocumentView.hover_style
@@ -165,7 +161,6 @@ field-leak word_search.Matcher.hits
 hand-set-flag AnswerRenderer.AnswerRenderer.escape_next
 hand-set-flag AnswerRenderer.AnswerRenderer.in_link
 hand-set-flag AnswerRenderer.AnswerRenderer.literal_line
-hand-set-flag ConversationViewport.Sized.dirty
 hand-set-flag Overview.Overview.lent_failed
 hand-set-flag SessionFrontend.SessionFrontend.dirty
 hand-set-flag SignIn.SignIn.shown_pending
@@ -194,7 +189,6 @@ scattered-transition AnswerRenderer.AnswerRenderer.inline_retention
 scattered-transition AnswerRenderer.AnswerRenderer.link
 scattered-transition BashLifecycle.BashLifecycle.capture_failure
 scattered-transition BashLifecycle.BashLifecycle.process
-scattered-transition ConversationViewport.Sized.link
 scattered-transition Overview.Overview.defaults_save
 scattered-transition Overview.Overview.host_launch
 scattered-transition Overview.Overview.host_observation
