@@ -164,7 +164,7 @@ const ImageDecoder = struct {
     decoder: @import("mcp/result_parts.zig").Decoder = undefined,
 
     pub fn source(self: *ImageDecoder, image: @import("mcp/result_parts.zig").Image) error{ UnsupportedMimeType, InvalidBase64 }!@import("image_intake.zig").Source {
-        const format: @import("input_media.zig").Format = if (@import("mcp/document.zig").keyIs(image.mime, "image/png")) .png else if (@import("mcp/document.zig").keyIs(image.mime, "image/jpeg")) .jpeg else return error.UnsupportedMimeType;
+        const format: @import("input_media.zig").Format = if (@import("codecs/json_document.zig").keyIs(image.mime, "image/png")) .png else if (@import("codecs/json_document.zig").keyIs(image.mime, "image/jpeg")) .jpeg else return error.UnsupportedMimeType;
         self.encoded = image.data;
         self.decoder = @import("mcp/result_parts.zig").Decoder.init(image.data);
         var window: [2048]u8 = undefined;
@@ -349,7 +349,7 @@ fn readContent(canonical: *store.Store, allocator: std.mem.Allocator, reference:
 
 fn cancel(active: *Active) void {
     const sent = active.started and active.running.requestSent();
-    const text = @import("mcp/action_text.zig");
+    const text = @import("mcp_action_text.zig");
     settle(active, if (sent) .indeterminate else .cancelled, if (sent) text.stop_unknown else text.stop_not_sent);
 }
 

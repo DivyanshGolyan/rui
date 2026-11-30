@@ -82,6 +82,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     openapi_emitter.root_module.addImport("url", product.addUrl(b));
+    openapi_emitter.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
     openapi_emitter.root_module.addImport("transport_environment", product.addTransportEnvironment(b));
     _ = product.useOs(b, openapi_emitter.root_module);
     const emit_openapi = b.addRunArtifact(openapi_emitter);
@@ -246,6 +247,7 @@ pub fn build(b: *std.Build) void {
     });
     product.configurePosix(b, read_client);
     read_client.addImport("url", product.addUrl(b));
+    read_client.addImport("mysql_limits", product.addMysqlLimits(b));
     session_list_client.root_module.addImport("rui_client", read_client);
     const session_list_integration = b.addSystemCommand(&.{"python3"});
     session_list_integration.addFileArg(b.path("tests/integration/session_list_integration.py"));
@@ -332,6 +334,7 @@ pub fn build(b: *std.Build) void {
     });
     product.configurePosix(b, preferences_module);
     preferences_module.addImport("url", product.addUrl(b));
+    preferences_module.addImport("mysql_limits", product.addMysqlLimits(b));
     preference_policy_actor.root_module.addImport("preferences", preferences_module);
     const preference_policy_integration = b.addSystemCommand(&.{"python3"});
     preference_policy_integration.addFileArg(b.path("tests/integration/preference_policy_integration.py"));
@@ -355,6 +358,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .ReleaseSafe,
         .link_libc = true,
     });
+    mysql_connection.addImport("mysql_limits", product.addMysqlLimits(b));
     if (product.addTlsClient(b, target, .ReleaseSafe, pinned_transport, product.addUrl(b), product.addOs(b))) |tls_client| {
         mysql_connection.addImport("tls_client", tls_client);
         mysql_connection.addImport("os", tls_client.import_table.get("os").?);

@@ -256,6 +256,7 @@ fn apply(self: *Self, ctx: *vxfw.EventContext, effects: app_input.Effects, route
     if (effects.field != null or effects.focus != null) if (self.session_focus) |owner| {
         if (owner.cancel_pointer) |cancel| cancel(owner.context);
         if (effects.field != null or routed != null) owner.changed(owner.context);
+        ctx.redraw = true;
     };
     if (effects.activate) |target| for (self.drawn_focus[0..self.focus_frame.len]) |candidate| {
         if (candidate.target == target) {

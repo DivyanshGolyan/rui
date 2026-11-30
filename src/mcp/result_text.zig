@@ -1,6 +1,6 @@
 const std = @import("std");
 const reply = @import("reply.zig");
-const document = @import("document.zig");
+const document = @import("../codecs/json_document.zig");
 const result_parts = @import("result_parts.zig");
 
 pub const excerpt_bytes = 10_000;
@@ -112,7 +112,7 @@ pub fn render(sink: anytype, ended: Ended) !Code {
             return code;
         },
         .stopped => |sent| {
-            try out.writeAll(if (sent) @import("action_text.zig").stop_unknown else @import("action_text.zig").stop_not_sent);
+            try out.writeAll(if (sent) @import("../mcp_action_text.zig").stop_unknown else @import("../mcp_action_text.zig").stop_not_sent);
             return code;
         },
         .timed_out => |timeout| {
