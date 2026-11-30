@@ -14,7 +14,6 @@ const Task = @import("ClientTask.zig");
 const View = @import("session_view.zig");
 const byte_size = @import("byte_size.zig");
 const DraftEditor = @import("DraftEditor.zig");
-const History = @import("session_history.zig");
 const departure = @import("session_departure.zig");
 const TerminalText = @import("TerminalText.zig");
 const row_text = @import("testing/row_text.zig");
@@ -824,7 +823,7 @@ fn writeMessagePage(io: std.Io, scratch: std.Io.File, length: u64, lines: u64, l
     try page.feed(try std.fmt.bufPrint(&heading, "Message · {d} line{s} · {s}", .{ lines, if (lines == 1) "" else "s", byte_size.kilobytes(length, &size) }));
     try page.feed(View.Mark.reset ++ "\n");
     if (target.row) {
-        try History.writeExport(&page, store, session, target.position, target.ordinal);
+        try writeExport(&page, store, session, target.position, target.ordinal);
         try page.feed("\n");
     }
     try page.feed("\n");
@@ -851,7 +850,7 @@ fn writeMessagePage(io: std.Io, scratch: std.Io.File, length: u64, lines: u64, l
     const hidden = lines - whole;
     try page.feed(try std.fmt.bufPrint(&notice, "\n! Display limit reached; {d} line{s} not shown in full\n", .{ hidden, if (hidden == 1) "" else "s" }));
     if (target.row) {
-        try History.writeExport(&page, store, session, target.position, target.ordinal);
+        try writeExport(&page, store, session, target.position, target.ordinal);
         try page.feed("\n");
     }
 }
@@ -2912,4 +2911,47 @@ test "session_reads advances through pages containing only hidden background Act
     try std.testing.expectEqual(@as(usize, 1), job.result.row_count);
     try std.testing.expectEqual(@as(u64, 21), job.result.rows[0].key.position);
     try std.testing.expect(job.result.rows[0].provisional);
+}
+
+pub fn writeExport(sink: anytype, store: []const u8, session: []const u8, position: u64, ordinal: u64) !void {
+    var buffer: [64]u8 = undefined;
+    try sink.feed("Raw export: rui session read-content --store-hex ");
+    try writeHex(sink, store);
+    try sink.feed(" --session ");
+    try sink.feed(session);
+    try sink.feed(try std.fmt.bufPrint(&buffer, " --position {d} --ordinal {d}", .{ position, ordinal }));
+}
+
+fn writeHex(sink: anytype, bytes: []const u8) !void {
+    var buffer: [256]u8 = undefined;
+    var used: usize = 0;
+    for (bytes) |byte| {
+        const encoded = std.fmt.bytesToHex([1]u8{byte}, .lower);
+        @memcpy(buffer[used..][0..2], &encoded);
+        used += 2;
+        if (used == buffer.len) {
+            try sink.feed(&buffer);
+            used = 0;
+        }
+    }
+    if (used != 0) try sink.feed(buffer[0..used]);
+}
+
+test "historical export preserves hex Store escaping and canonical Session IDs" {
+    const Sink = struct {
+        bytes: [2048]u8 = undefined,
+        length: usize = 0,
+        pub fn feed(self: *@This(), bytes: []const u8) !void {
+            @memcpy(self.bytes[self.length..][0..bytes.len], bytes);
+            self.length += bytes.len;
+        }
+    };
+    var sink: Sink = .{};
+    try writeExport(&sink, "/tmp/a'$(false)\x1b[2J\né\u{202e}", "09azvw", 2, 0);
+    try std.testing.expectEqualStrings("Raw export: rui session read-content --store-hex 2f746d702f6127242866616c7365291b5b324a0ac3a9e280ae --session 09azvw --position 2 --ordinal 0", sink.bytes[0..sink.length]);
+    sink = .{};
+    const long: [200]u8 = @splat('a');
+    try writeExport(&sink, &long, "09azvw", 7, 2);
+    const hex: [400]u8 = @bitCast(@as([200][2]u8, @splat("61".*)));
+    try std.testing.expectEqualStrings("Raw export: rui session read-content --store-hex " ++ hex ++ " --session 09azvw --position 7 --ordinal 2", sink.bytes[0..sink.length]);
 }
