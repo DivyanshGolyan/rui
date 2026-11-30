@@ -159,7 +159,6 @@ expansion: struct {
     reading: ?OpenRequest = null,
     generation: u64 = 0,
 } = .{},
-dirty: bool = true,
 presence: departure.Presence = .here,
 notice: ?Say = null,
 notice_buffer: [notice_capacity]u8 = undefined,
@@ -274,9 +273,10 @@ const SkillJob = struct {
     }
 };
 
-fn serviceSkills(self: *Self) !void {
+fn serviceSkills(self: *Self) !bool {
+    var changed = false;
     if (self.skill_task.thread != null) {
-        if (!self.skill_task.completed()) return;
+        if (!self.skill_task.completed()) return false;
         const outcome = self.skill_task.join();
         const job = &self.skill_job;
         if (outcome) |_| {
@@ -293,18 +293,19 @@ fn serviceSkills(self: *Self) !void {
             } else self.skills.fail(job.read);
             if (err == error.CanonicalStoreFailure) return err;
         }
-        self.dirty = true;
+        changed = true;
     }
-    if (self.upgradeHeld() or self.hostHeld()) return;
+    if (self.upgradeHeld() or self.hostHeld()) return changed;
     const draft = self.input.composition();
-    const word = skill_completion.skillWordAt(draft.bytes, draft.cursor) orelse return;
-    const ask = self.skills.ask(word.name(draft.bytes)) orelse return;
+    const word = skill_completion.skillWordAt(draft.bytes, draft.cursor) orelse return changed;
+    const ask = self.skills.ask(word.name(draft.bytes)) orelse return changed;
     self.skill_job = .{ .run = self.skill_read, .gpa = self.init.gpa, .store = self.store, .session = self.session, .read = ask.read };
     self.skill_job.prefix.set(ask.prefix) catch unreachable;
     self.skill_task.start(self.init.io, &self.skill_job, SkillJob.work) catch |err| {
         self.skills.fail(ask.read);
         return err;
     };
+    return changed;
 }
 
 fn dropSkills(self: *Self) ?anyerror {
@@ -385,18 +386,23 @@ fn viewCaps(self: *const Self) overview_view.Caps {
     return self.app_hooks.caps.*;
 }
 
+/// Drops any pointer selection; true when one was dropped.
+fn cancelSelections(self: *Self) bool {
+    const content = self.app_content.cancelSelection();
+    const document = self.app_document.cancelSelection();
+    return content or document;
+}
+
 fn cancelPointerSelection(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (self.app_content.cancelSelection()) self.dirty = true;
+    _ = self.cancelSelections();
 }
 
 fn focusChanged(raw: *anyopaque) void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    cancelPointerSelection(raw);
-    if (self.app_document.cancelSelection()) self.dirty = true;
+    _ = self.cancelSelections();
     self.footer.pending = null;
     self.shown_notice.dismiss();
-    self.dirty = true;
 }
 
 fn modalFocus(raw: *anyopaque) bool {
@@ -444,19 +450,18 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
     return self.widget();
 }
 
-fn openInfo(self: *Self, _: *vxfw.EventContext) !void {
+fn openInfo(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.info_open) return;
     self.closePresentation();
     self.info_open = true;
     if (self.inspection.status != null) self.app_info.refresh();
     self.inspection.status_requested = true;
     self.poll_at = 0;
-    self.dirty = true;
+    ctx.redraw = true;
 }
 
 fn requestFooterChoice(self: *Self, field: ?session_chrome.FooterField) void {
     if (session_keys.footer(&self.footer, &self.app_hooks.root.input, self.footerKeyFacts(), .{ .click = field }) == .open_choice) self.prepareFooterChoice();
-    self.dirty = true;
 }
 
 fn footerClick(self: *Self, ctx: *vxfw.EventContext, field: ?session_chrome.FooterField) !void {
@@ -549,7 +554,6 @@ fn finishConfigure(self: *Self, outcome: @import("configure_outcome.zig").Outcom
         self.inspection.status_requested = true;
         self.poll_at = 0;
     }
-    self.dirty = true;
 }
 
 fn configureJob(self: *const Self) bool {
@@ -585,7 +589,6 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             if (try frontend.reserveConfigure(configureIntent(&intent_buffer, held)) != .admitted) return error.Busy;
             frontend.info_edit = held;
             frontend.info_effect = info_save.step(frontend.info_effect, .{ .started = .edit });
-            frontend.dirty = true;
         }
         fn archive(raw: *anyopaque) !overview_view.IntentAdmission {
             const frontend = owner(raw);
@@ -641,7 +644,6 @@ pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {
         .requested => .requested,
         .failed, .unconfirmed => .failed,
     } });
-    self.dirty = true;
 }
 
 fn infoMaySave(self: *const Self) !void {
@@ -658,7 +660,6 @@ fn showSubmissionFailure(self: *Self) !void {
     try reads.writeSubmission(self.submission.view(), if (self.heldFailure()) |failure| failure.page else null, &output.interface);
     try output.flush();
     try self.screen.showFile(self.init.io, file, .details);
-    self.dirty = true;
 }
 
 const Click = union(enum) {
@@ -698,7 +699,7 @@ fn chromeClick(comptime click: Click) *const fn (*anyopaque, *vxfw.EventContext)
                     },
                 },
             }
-            self.dirty = true;
+            ctx.redraw = true;
             try self.afterInput(ctx);
         }
     }.run;
@@ -755,9 +756,7 @@ fn selectionContextActive(self: *const Self) bool {
 fn appCapture(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (event == .focus_out) {
-        cancelPointerSelection(raw);
-        if (self.app_document.cancelSelection()) self.dirty = true;
-        if (self.dirty) ctx.redraw = true;
+        if (self.cancelSelections()) ctx.redraw = true;
         return;
     }
     const mouse = if (event == .mouse) event.mouse else return;
@@ -797,7 +796,7 @@ fn appQuoteInsert(raw: *anyopaque, ctx: *vxfw.EventContext, target: Input.Insert
     const outcome = try self.input.insertQuote(ctx.alloc, target, body);
     if (outcome == .refused) try appNotice(raw, ctx, "Quote could not be inserted; draft unchanged");
     if (outcome == .redraw) {
-        self.dirty = true;
+        ctx.redraw = true;
         try self.app_hooks.root.focusInput(ctx);
     }
     try self.afterInput(ctx);
@@ -870,6 +869,7 @@ fn appClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: feed_window.Point) !vo
         self.dropMessageRequest();
         if (tool) |key| self.toggleTool(key) else self.openCollapsed(message.?);
     }
+    ctx.redraw = true;
     try self.afterInput(ctx);
 }
 
@@ -878,7 +878,7 @@ fn appRetry(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     if (self.presence != .here or self.retryable() == null) return;
     self.shown_notice.dismiss();
     try self.recover(null);
-    self.dirty = true;
+    ctx.redraw = true;
     try self.afterInput(ctx);
 }
 
@@ -888,12 +888,14 @@ fn appPreviewClick(raw: *anyopaque, ctx: *vxfw.EventContext, at: viewport.Positi
     if (!std.meta.eql(at, next) or self.presence != .here) return;
     self.dropMessageRequest();
     _ = try self.expand();
+    ctx.redraw = true;
     try self.afterInput(ctx);
 }
 
-fn appDragScroll(raw: *anyopaque, _: *vxfw.EventContext, up: bool) !void {
+fn appDragScroll(raw: *anyopaque, ctx: *vxfw.EventContext, up: bool) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     try self.scroll(!up, 1);
+    ctx.redraw = true;
 }
 
 fn appDecision(raw: *anyopaque, ctx: *vxfw.EventContext, decision: ConsentPolicy.Decision) !void {
@@ -905,6 +907,7 @@ fn appDecision(raw: *anyopaque, ctx: *vxfw.EventContext, decision: ConsentPolicy
         .allow_once => .allow_once,
         .deny => .deny,
     } } });
+    ctx.redraw = true;
     try self.app_hooks.root.focusInput(ctx);
 }
 
@@ -920,7 +923,6 @@ fn hostHeld(self: *const Self) bool {
 fn hostFailure(self: *Self) bool {
     const host = self.app_hooks.host orelse return false;
     host.lost(host.context);
-    self.dirty = true;
     return true;
 }
 
@@ -995,6 +997,7 @@ fn appKey(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event, delivery:
             const host = self.app_hooks.host.?;
             _ = try host.start(host.context, ctx);
             ctx.consumeEvent();
+            ctx.redraw = true;
             return;
         },
         .open_info => try self.openInfo(ctx),
@@ -1132,7 +1135,8 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
     switch (event) {
         .init, .focus_in => try ctx.requestFocus(if (self.app_input.permission != null and self.app_consent.row == .selector) self.app_card.widget() else self.app_input.composer.widget()),
         .tick => {
-            _ = try self.update();
+            const updated = try self.update();
+            if (updated.changed) ctx.redraw = true;
             const held = self.upgradeHeld() or self.hostHeld();
             if (held and self.reading.prepared_action != null) {
                 self.reading.prepared_action = null;
@@ -1143,7 +1147,7 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
                 self.screen.withdrawAction();
                 self.app_input.permission = null;
                 try ctx.requestFocus(self.app_input.composer.widget());
-                self.dirty = true;
+                ctx.redraw = true;
             };
             if (self.reader.thread == null) if (self.reading.prepared_action) |request| {
                 const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, false);
@@ -1155,14 +1159,16 @@ fn appEvent(raw: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) !void {
                 self.app_input.permission = &self.app_card;
                 if (!self.info_open and !self.app_info.standaloneOpen() and !self.app_hooks.root.input.layer.settingsOpen())
                     try ctx.requestFocus(self.app_card.widget());
-                self.dirty = true;
+                ctx.redraw = true;
             };
             try self.app_card.widget().handleEvent(ctx, .tick);
             try self.app_info.widget().handleEvent(ctx, .tick);
             try self.openFooterChoice(ctx);
-            if (self.expansion.queued == .after_frame) if (try self.expand()) |peer| try self.follow(ctx, &peer);
-            if (self.shown_notice.expire(self.nowMs())) self.dirty = true;
-            ctx.redraw = ctx.redraw or self.dirty;
+            if (self.expansion.queued == .after_frame) {
+                ctx.redraw = true;
+                if (try self.expand()) |peer| try self.follow(ctx, &peer);
+            }
+            if (self.shown_notice.expire(self.nowMs())) ctx.redraw = true;
         },
         .key_press, .paste_start, .paste_end => return appKey(raw, ctx, event, .{ .under = .main, .pasted = false }),
         .mouse => |mouse| switch (mouse.button) {
@@ -1183,10 +1189,11 @@ fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.notice) |text| {
         self.shown_notice.show(text, self.nowMs());
         self.notice = null;
-        self.dirty = true;
+        ctx.redraw = true;
     }
-    ctx.redraw = ctx.redraw or self.dirty;
-    if (self.presence == .here) try self.serviceSkills();
+    if (self.presence == .here) {
+        if (try self.serviceSkills()) ctx.redraw = true;
+    }
     try self.screen.browsing.prepare();
     try self.screen.staging.prepare();
     self.app_input.composer.editor = &self.input.editors[self.input.active];
@@ -1388,7 +1395,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.observeFeed();
     if (screen.view != .feed) screen.drawn = .{ .first = if (self.app_consent.request != null) self.app_preview.first else self.app_document.first, .rows = screen.height };
     surface.widget = self.widget();
-    self.dirty = false;
     return surface;
 }
 
@@ -2573,24 +2579,31 @@ fn startQueuedCommand(self: *Self) !void {
 
 const Updated = enum { active, waiting, retry };
 
-fn update(self: *Self) !Updated {
+/// What one `update` tick did: its phase, and whether it changed what the screen shows.
+const Progress = struct { phase: Updated, changed: bool };
+
+fn update(self: *Self) !Progress {
     if (self.interrupted.stopped.load(.acquire)) return error.InteractiveInterrupted;
+    var changed = false;
     const phase = self.upgradePhase();
     switch (phase) {
-        .quiescing => self.quiesceUpgrade() catch |err| {
-            if (err == error.CanonicalStoreFailure) return err;
-            var writer = std.Io.Writer.fixed(&self.notice_buffer);
-            try writer.print("Update stopped: {s}. Select Version in Settings to retry.", .{@errorName(err)});
-            self.notice = Say.attention(writer.buffered());
-            self.dirty = true;
-            _ = try self.lender.step(self.lender.context, self.shownWork(), .upgrade_failed);
-            return .retry;
+        .quiescing => {
+            changed = true;
+            self.quiesceUpgrade() catch |err| {
+                if (err == error.CanonicalStoreFailure) return err;
+                var writer = std.Io.Writer.fixed(&self.notice_buffer);
+                try writer.print("Update stopped: {s}. Select Version in Settings to retry.", .{@errorName(err)});
+                self.notice = Say.attention(writer.buffered());
+                _ = try self.lender.step(self.lender.context, self.shownWork(), .upgrade_failed);
+                return .{ .phase = .retry, .changed = true };
+            };
         },
         .blocked => if (self.notice == null) {
             self.notice = session_upgrade.refusal(self.upgradePhase());
         },
         .reobserving => {
             if (self.reader.thread != null and self.reader.completed()) {
+                changed = true;
                 self.settleReader() catch |err| {
                     if (err == error.CanonicalStoreFailure) return err;
                     var writer = std.Io.Writer.fixed(&self.notice_buffer);
@@ -2604,19 +2617,23 @@ fn update(self: *Self) !Updated {
         },
         .active => {},
     }
-    if (phase != .active) return .waiting;
-    try self.admit();
+    if (phase != .active) return .{ .phase = .waiting, .changed = changed };
+    if (try self.admit()) changed = true;
     if (self.inspectionQueued() and self.reader.thread != null and !self.reader.completed()) {
         self.reader.cancel();
     }
     if (self.reader.thread != null and self.reader.completed()) {
+        changed = true;
         try self.settleReader();
         self.withdrawDecided();
     }
     if (self.reading.pending_diagnostic) |pending| {
-        if (pending.recoverable) try self.presentReadDiagnostic();
+        if (pending.recoverable) {
+            changed = true;
+            try self.presentReadDiagnostic();
+        }
     }
-    if (self.hostHeld()) return .waiting;
+    if (self.hostHeld()) return .{ .phase = .waiting, .changed = changed };
     try self.startQueuedCommand();
     try self.startRetry();
     if (self.reader.thread == null and self.reading.prepared_action == null) {
@@ -2644,7 +2661,7 @@ fn update(self: *Self) !Updated {
             }
         };
     }
-    return .active;
+    return .{ .phase = .active, .changed = changed };
 }
 
 fn commandArchiveState(self: *const Self) ?protocol.SessionArchiveState {
@@ -2712,7 +2729,6 @@ fn refreshAcceptedMessage(self: *Self) void {
     self.reading.fills = .{};
     self.poll_at = 0;
     self.notice = Say.quiet("Message accepted; refreshing conversation.");
-    self.dirty = true;
 }
 
 fn settleAccepted(self: *Self, key: [36]u8, verdict: Submission.Verdict) void {
@@ -2724,7 +2740,6 @@ fn settleAccepted(self: *Self, key: [36]u8, verdict: Submission.Verdict) void {
         .unverified => self.notice = Say.quiet("Message accepted; could not confirm it yet · Enter asks again"),
         .elsewhere => self.notice = Say.quiet("Message accepted on another Store; reopen that Store to settle it"),
     }
-    self.dirty = true;
 }
 
 fn retryable(self: *const Self) ?RetryFence {
@@ -2866,11 +2881,9 @@ fn perform(self: *Self, action: ConversationAction) !void {
     switch (action) {
         .previous, .next => if (self.menu.current(self.menuSource())) |shown| {
             shown.move(action == .next);
-            self.dirty = true;
         } else try self.scroll(action == .next, 1),
         .scroll_up, .scroll_down => if (self.menu.current(self.menuSource())) |shown| {
             shown.move(action == .scroll_down);
-            self.dirty = true;
         } else try self.scroll(action == .scroll_down, session_chrome.halfScreen(screen.height)),
         .page_up, .page_down => try self.scroll(action == .page_down, session_chrome.halfScreen(screen.height)),
         .older, .newer => if (self.input.press(action == .older) == .typed) {
@@ -2879,7 +2892,6 @@ fn perform(self: *Self, action: ConversationAction) !void {
         .latest, .close => {
             if (action == .close and self.lender.upgrade(self.lender.context).takesEscape()) {
                 try self.converse(.cancel_upgrade);
-                self.dirty = true;
                 return;
             }
             if (action == .close and self.menu.closeIfDrawn(self.menuSource())) {
@@ -2887,7 +2899,6 @@ fn perform(self: *Self, action: ConversationAction) !void {
                     .word, .command => self.input.clear(),
                     .message => {},
                 }
-                self.dirty = true;
                 return;
             }
             self.dropMessageRequest();
@@ -2908,7 +2919,6 @@ fn perform(self: *Self, action: ConversationAction) !void {
         } else try self.converse(.{ .stop = self.live.work.actions.stop }),
         .archive => _ = try self.archive(),
     }
-    self.dirty = true;
 }
 
 fn archive(self: *Self) !overview_view.IntentAdmission {
@@ -2949,7 +2959,6 @@ fn scroll(self: *Self, down: bool, rows: usize) !void {
         self.reading.fills = self.reading.fills.scrolled(self.feedState(), down);
         if (screen.anchor.following()) self.new_below = 0;
     } else for (0..rows) |_| screen.browse(down, false);
-    self.dirty = true;
 }
 
 fn showRecalled(self: *Self) !void {
@@ -2993,7 +3002,6 @@ fn dropMessageRequest(self: *Self) void {
 
 fn expand(self: *Self) !?[session_id.bytes]u8 {
     self.expansion.queued = .none;
-    self.dirty = true;
     if (self.app_consent.request != null and self.screen.view == .action) {
         if (self.app_preview.continuation()) |next| self.screen.browsing.top = next;
         return null;
@@ -3019,7 +3027,6 @@ fn expand(self: *Self) !?[session_id.bytes]u8 {
 
 fn toggleTool(self: *Self, key: feed_window.Key) void {
     const open = !self.screen.feed.opened.has(key);
-    self.dirty = true;
     if (open and self.screen.feed.opened.full()) {
         self.notice = Say.attention("64 tool rows are open; close one to open another.");
         return;
@@ -3029,7 +3036,6 @@ fn toggleTool(self: *Self, key: feed_window.Key) void {
 }
 
 fn openCollapsed(self: *Self, target: View.Collapsed) void {
-    self.dirty = true;
     self.expansion.queued = .{ .ready = .{ .target = .{ .message = target }, .asked = self.pageAsked() } };
     self.notice = Say.quiet("Opening message…");
 }
@@ -3072,7 +3078,6 @@ fn jumpToEnd(self: *Self) !void {
     }
     self.new_below = 0;
     self.reading.fills = .{};
-    self.dirty = true;
 }
 
 fn observeFeed(self: *Self) void {
@@ -3145,10 +3150,12 @@ fn refusedNotice(why: keymap.Refusal) Say {
     });
 }
 
-fn admit(self: *Self) !void {
+/// True when the advance produced an admission to show, rather than none.
+fn admit(self: *Self) !bool {
     const admission = try self.submission.advance();
     try self.followAdmission(admission);
     if (admission.failure()) |err| if (err == error.CanonicalStoreFailure) return err;
+    return std.meta.activeTag(admission) != .absent;
 }
 
 fn followAdmission(self: *Self, end: AdmissionEnd) !void {
@@ -3178,7 +3185,6 @@ fn joinAdmission(self: *Self) AdmissionEnd {
 
 fn presentAdmission(self: *Self, end: AdmissionEnd) !void {
     if (end == .absent) return;
-    self.dirty = true;
     self.failure = null;
     switch (end) {
         .accepted => |accepted| {
@@ -3239,7 +3245,6 @@ fn settleReader(self: *Self) !void {
         self.retry_fence = null;
         self.job.retry = null;
         self.reading.phase = .activity;
-        self.dirty = true;
     };
     if (end != .complete and (phase == .message or phase == .tool)) self.expansion.reading = null;
     if (lost) {
@@ -3381,7 +3386,6 @@ fn showStaged(self: *Self) !void {
         self.screen.anchor.append(window.layoutEntriesWith(self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     }
     self.reading.output_started = self.reading.output_started or result.row_count != 0;
-    self.dirty = true;
 }
 
 fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document) !void {
@@ -3418,7 +3422,6 @@ fn showTool(self: *Self, key: feed_window.Key, open: bool) !void {
         }
         window.trim(trim.drop_front, trim.drop_back);
     }
-    self.dirty = true;
 }
 
 fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
@@ -3503,7 +3506,6 @@ fn presentReadDiagnostic(self: *Self) !void {
     try self.writePendingDiagnostic(&out);
     self.notice = Say.attention(out.buffered());
     self.reading.pending_diagnostic = null;
-    self.dirty = true;
 }
 
 test "frontend joined read diagnostic survives a worker reset and shows as the notice" {
@@ -3547,7 +3549,6 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
                 .say => |said| said,
                 .copy => reader_policy.copyFailure(self.inspection.kind.copy == .file, end.failed.err),
             };
-        self.dirty = true;
         return;
     }
     if (end != .complete) return;
@@ -3597,7 +3598,6 @@ fn applyReader(self: *Self, end: ReadEnd) !void {
         }
     }
     if (observed) |read| try self.lender.observed(self.lender.context, read.snapshot, read.opening);
-    self.dirty = true;
 }
 
 test "archive badges follow only completed server snapshots and stay distinct from work" {
@@ -3687,7 +3687,6 @@ fn showCopy(self: *Self, answers: session_chrome.NoticeAnswers) !void {
     errdefer if (answers == .panel_copy) {
         self.info_effect = info_save.step(self.info_effect, .copy_failed);
     };
-    self.dirty = true;
     self.notice = switch (self.job.result.copied) {
         .no_answer => .quiet("No answer to copy"),
         .no_code => .quiet("No code block"),
@@ -3715,7 +3714,6 @@ fn applyStatus(self: *Self) !void {
         self.info_effect = info_save.step(self.info_effect, .status_refreshed);
     }
     if ((self.info_open or self.footer.pending != null) and !self.app_info.hasChoice() and self.app_info.pending == null) self.app_info.refresh();
-    self.dirty = true;
 }
 
 fn leaveFor(self: *Self, _: Inspection) !void {
@@ -4418,8 +4416,8 @@ fn sendKeys(frontend: *Self, bytes: []const u8) !void {
 
 test "SUI-232 a Session frame is requested exactly when input was handled or a worker result reached the screen" {
     const Row = enum { typed_key, paste_start, wheel_down, idle_tick, shown_notice_tick, focus_out_without_selection, drag_scroll_up };
-    // Values read from the code before the frame-request owner moves. drag_scroll_up is the one row
-    // that differs from the decision table: it waits for the next tick today.
+    // Commit 1 recorded these from the code before the frame-request owner moved. Named delta in the
+    // owner commit: drag_scroll_up was false (it waited for the next tick); appDragScroll now requests its own frame.
     const today = std.EnumArray(Row, bool).init(.{
         .typed_key = true,
         .paste_start = true,
@@ -4427,7 +4425,7 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
         .idle_tick = false,
         .shown_notice_tick = true,
         .focus_out_without_selection = false,
-        .drag_scroll_up = false,
+        .drag_scroll_up = true,
     });
     for (std.enums.values(Row)) |row| {
         const held = try HeldFrontend.create();
@@ -5115,7 +5113,6 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     try page.writePositionalAll(std.testing.io, "Rui: Local recovery handles (not Host work status):\n", 0);
     try held.screen.showFile(std.testing.io, page, .inspection);
     self.inspection.kind = .requests;
-    self.dirty = true;
     try held.settle();
     const drawn = held.self.menu.shown.?;
     try std.testing.expectEqual(.drawn, drawn.seen);
@@ -5191,7 +5188,6 @@ test "a pending decision, or a Message that carries one, has no /recover row, an
         try page.writePositionalAll(std.testing.io, "Rui: Local recovery handles (not Host work status):\n", 0);
         try held.screen.showFile(std.testing.io, page, .inspection);
         self.inspection.kind = .requests;
-        self.dirty = true;
         try held.settle();
         const drawn = held.self.menu.shown.?;
         try std.testing.expectEqual(@as(usize, 1), drawn.list.count);
@@ -5816,7 +5812,7 @@ test "a run quiesces the conversation's Client work, and its end holds Host requ
     const self = &held.self;
     try std.testing.expect(self.atRest() and !self.upgradeHeld());
     held.upgrade = .{ .run = .checking };
-    try std.testing.expectEqual(Updated.waiting, try self.update());
+    try std.testing.expectEqual(Updated.waiting, (try self.update()).phase);
     try std.testing.expect(self.atRest() and self.upgrade_stale);
     held.upgrade = .{ .run = .{ .ended = .{ .how = .cancelled, .outcome = .unchanged } } };
     try std.testing.expectEqual(session_upgrade.Phase.reobserving, self.upgradePhase());
@@ -5895,7 +5891,7 @@ test "an Upgrade hold refuses commands without losing their drafts" {
         try sendKeys(self, "\r");
         try std.testing.expect(self.input.queuedCommand() == null);
         try std.testing.expectEqualStrings(line, self.input.composition().bytes);
-        try std.testing.expectEqual(Updated.waiting, try self.update());
+        try std.testing.expectEqual(Updated.waiting, (try self.update()).phase);
         try std.testing.expect(self.atRest());
     }
 }
@@ -6743,16 +6739,16 @@ test "skills transport recovery retains the held page and retries the same prefi
     const old = self.skills.ask("old").?;
     try std.testing.expect(self.skills.answer(old.read, .{}, "old") == null);
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "please /re" });
-    try self.serviceSkills();
+    _ = try self.serviceSkills();
     const first = self.skill_job.read;
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &self.skill_task, Discovery.completed);
-    try self.serviceSkills();
+    _ = try self.serviceSkills();
     try std.testing.expectError(error.FileNotFound, self.skill_task.result.outcome.?);
     try std.testing.expectEqual(client.FailureOrigin.host_transport, self.skill_task.result.failure_origin);
     try std.testing.expectEqual(@as(usize, 1), discovery.losses);
     try std.testing.expect(self.skill_task.thread == null and self.skills.failed == null and self.skills.pending == null);
     try std.testing.expectEqual(old.read, self.skills.held.?.read);
-    try self.serviceSkills();
+    _ = try self.serviceSkills();
     try std.testing.expectEqual(first, self.skill_job.read);
     var endpoint = try host_endpoint.claim(io, try .init(std.fs.path.dirname(lease.paths.socket.slice()).?));
     defer endpoint.retire() catch @panic("unable to retire fixture endpoint");
@@ -6768,9 +6764,9 @@ test "skills transport recovery retains the held page and retries the same prefi
     };
     defer self.stop();
     discovery.unavailable = false;
-    try self.serviceSkills();
+    _ = try self.serviceSkills();
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), &self.skill_task, Discovery.completed);
-    try self.serviceSkills();
+    _ = try self.serviceSkills();
     thread.join();
     joined = true;
     try peer.result;
@@ -7629,7 +7625,6 @@ test "SessionFrontend keeps refused environment diagnosis attached and repair de
     held.self.submission.state = .not_started;
     held.self.submission.key = @splat('K');
     try held.self.presentAdmission(.{ .failed = .{ .err = error.EnvironmentTooLarge } });
-    held.self.dirty = true;
     const attached = try rowWith(held, "Environment too large");
     try std.testing.expect(attached != null);
     try std.testing.expectEqualStrings("   ! Environment too large; nothing sent · details", attached.?);
@@ -7654,7 +7649,6 @@ test "App Session shows a command's two-line result as a page, both lines whole"
     held.self.inspection.kind = .command;
     held.self.reading.phase = .inspection;
     try held.self.showInspection();
-    held.self.dirty = true;
     try held.settle();
     try std.testing.expect((try rowWith(held, "Saved defaults.")) != null);
     try std.testing.expect((try rowWith(held, "Host unavailable; the Session keeps its settings")) != null);
@@ -7747,11 +7741,9 @@ test "App Session copy notices are compact state phrases" {
         .{ .result = .saved, .words = "Saved to ./rui-k7m2qx-answer.md" },
         .{ .result = .{ .clipboard = .{ .start = 0, .length = 0 } }, .words = "Sent to clipboard" },
     }) |case| {
-        self.dirty = false;
         self.job.result.copied = case.result;
         try self.showCopy(.other);
         try say_text.expect(case.words, self.notice orelse self.shown_notice.current(self.nowMs()).?);
-        try std.testing.expect(self.dirty);
     }
 }
 
@@ -8763,7 +8755,7 @@ fn stageMessageForRetryTest(self: *Self, accepted: bool) !void {
 
 fn settleMessageForRetryTest(self: *Self, accepted: bool) !void {
     try self.stageMessageForRetryTest(accepted);
-    try self.admit();
+    _ = try self.admit();
 }
 
 const RetryFenceWorker = struct {
@@ -10004,9 +9996,9 @@ test "failed reply retry settlement accepts upgrade cancellation and returns the
     const before = self.input.snapshot();
     try self.launchRetrySettlementForTest(RetrySettlementWorker.cancelled);
     held.upgrade = .{ .run = .checking };
-    try std.testing.expectEqual(Updated.waiting, try self.update());
+    try std.testing.expectEqual(Updated.waiting, (try self.update()).phase);
     try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(10)), self, RetrySettlementWorker.settled);
-    try std.testing.expectEqual(Updated.waiting, try self.update());
+    try std.testing.expectEqual(Updated.waiting, (try self.update()).phase);
     try std.testing.expect(self.reader.thread == null and self.job.retry == null and self.retry_fence == null);
     try std.testing.expectEqual(ReadPhase.activity, self.reading.phase);
     try std.testing.expect(self.submission.intent == null and self.presence == .here);
