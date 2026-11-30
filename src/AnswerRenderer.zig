@@ -18,7 +18,18 @@ const Style = packed struct {
 };
 const InlineKind = enum { none, emphasis, strong, code };
 const InlineRetention = enum { candidate, literal };
-const InlineEvent = union(enum) { open: InlineKind, promote, overflow, reset };
+const InlineState = struct { kind: InlineKind, retention: InlineRetention };
+/// What the handler observed; `count` is the run count before this byte, `full` whether the span is at its limit.
+/// `opener` is a marker byte outside a run, `end` closes a run that renders, `flush` closes a run as literal text.
+const InlineInput = union(enum) {
+    opener: u8,
+    byte: struct { value: u8, count: u3, full: bool },
+    end,
+    flush,
+};
+/// `render` is performed by the handler before the state is applied; the others are performed by `applyInline`.
+const InlineEffect = enum { open, promote, append, literal, overflow, unsupported_run, render, reset };
+const InlineOutcome = struct { state: InlineState, effect: InlineEffect };
 const LinkEvent = enum { start_text, start_local, start_bare, close_text, open_target, local_literal, end };
 const Link = enum {
     none,
@@ -588,8 +599,7 @@ fn proseWithLocal(self: *Renderer, byte: u8, local: bool) (std.Io.Writer.Error |
     if (self.inline_kind == .none) {
         if (self.escapedBy(byte, true) or byte == '\\') return self.safe(byte);
         if (byte == '*' or byte == '`') {
-            self.moveInline(.{ .open = if (byte == '*') .emphasis else .code });
-            try self.retainInline(byte);
+            try self.applyInline(inlineNext(self.inlineState(), .{ .opener = byte }), byte);
         } else if (!self.in_link and (byte == '[' or (before != .word and (byte == 'h' or byte == 'H')) or
             (local and before == .prose and (byte == '/' or byte == '~'))))
         {
@@ -621,16 +631,12 @@ fn inlineByte(self: *Renderer, byte: u8) !void {
     const escaped = self.escapedBy(byte, syntax_escapes);
     if (escaped) self.star_run = 0;
 
-    if (self.inline_retention == .candidate and self.inline_kind == .emphasis and self.inline_count == 1 and byte == '*') {
-        try self.retainInline(byte);
-        self.moveInline(.promote);
-        return;
-    }
-    if (self.inline_retention == .candidate and self.inline_kind == .strong and self.inline_count == 2 and byte == '*') {
-        try self.flushSpan();
-        self.literal_run = '*';
-        return self.safe(byte);
-    }
+    const outcome = inlineNext(self.inlineState(), .{ .byte = .{
+        .value = byte,
+        .count = self.inline_count,
+        .full = self.span_len == span_limit,
+    } });
+    if (outcome.effect == .promote or outcome.effect == .unsupported_run) return self.applyInline(outcome, byte);
 
     if (!escaped) switch (self.inline_kind) {
         .none => unreachable,
@@ -661,7 +667,7 @@ fn inlineByte(self: *Renderer, byte: u8) !void {
     };
 
     const index = self.span_len;
-    try self.retainInline(byte);
+    try self.applyInline(outcome, byte);
     if (self.inline_retention == .candidate and (self.inline_kind == .emphasis or self.inline_kind == .strong)) {
         if (!escaped and byte == '`') {
             setBit(&self.syntax_bytes, index, self.code_open or self.code_has_content);
@@ -669,25 +675,13 @@ fn inlineByte(self: *Renderer, byte: u8) !void {
     }
 }
 
-fn retainInline(self: *Renderer, byte: u8) !void {
-    if (self.inline_count < 4) self.inline_count += 1;
-    if (self.inline_retention == .literal) {
-        try self.safe(byte);
-        return;
-    }
-    if (self.span_len == span_limit) {
-        try self.safeSlice(self.span[0..self.span_len]);
-        self.span_len = 0;
-        self.moveInline(.overflow);
-        try self.safe(byte);
-        return;
-    }
-    self.span[self.span_len] = byte;
-    self.span_len += 1;
+fn renderInline(self: *Renderer) !void {
+    const outcome = inlineNext(self.inlineState(), .end);
+    if (outcome.effect == .render) try self.renderSpan();
+    try self.applyInline(outcome, 0);
 }
 
-fn renderInline(self: *Renderer) !void {
-    if (self.inline_retention == .literal) return self.moveInline(.reset);
+fn renderSpan(self: *Renderer) !void {
     const marker_len: usize = if (self.inline_kind == .strong) 2 else 1;
     const parent = self.base();
     const outer: Style = if (self.inline_kind == .code)
@@ -707,7 +701,6 @@ fn renderInline(self: *Renderer) !void {
         try self.safe(self.span[i]);
     }
     try self.transition(parent);
-    self.moveInline(.reset);
 }
 
 fn base(self: *const Renderer) Style {
@@ -1012,30 +1005,87 @@ fn setBit(bits: *[span_limit / 8]u8, index: usize, value: bool) void {
     if (value) bits[index / 8] |= mask else bits[index / 8] &= ~mask;
 }
 
-fn moveInline(self: *Renderer, event: InlineEvent) void {
-    switch (event) {
-        .open => |kind| {
-            self.inline_kind = kind;
-            self.inline_retention = .candidate;
-            self.span_len = 0;
-            self.inline_count = 0;
+/// The one decision table for an inline run. Handlers observe, call this, then `applyInline`.
+fn inlineNext(state: InlineState, input: InlineInput) InlineOutcome {
+    const ended: InlineState = .{ .kind = .none, .retention = .candidate };
+    switch (input) {
+        .opener => |byte| return .{
+            .state = .{ .kind = if (byte == '*') .emphasis else .code, .retention = .candidate },
+            .effect = .open,
         },
-        .promote => self.inline_kind = .strong,
-        .overflow => self.inline_retention = .literal,
-        .reset => {
-            self.span_len = 0;
-            self.inline_count = 0;
-            self.inline_kind = .none;
-            self.inline_retention = .candidate;
-            self.code_open = false;
-            self.code_has_content = false;
-            self.code_closer = false;
-            self.star_run = 0;
-            self.escape_next = false;
-            @memset(&self.code_bytes, 0);
-            @memset(&self.syntax_bytes, 0);
+        .end => return .{ .state = ended, .effect = if (state.retention == .literal) .reset else .render },
+        .flush => return .{ .state = ended, .effect = .reset },
+        .byte => |b| {
+            if (state.retention == .candidate and state.kind == .emphasis and b.count == 1 and b.value == '*')
+                return .{ .state = .{ .kind = .strong, .retention = .candidate }, .effect = .promote };
+            if (state.retention == .candidate and state.kind == .strong and b.count == 2 and b.value == '*')
+                return .{ .state = state, .effect = .unsupported_run };
+            if (state.retention == .literal) return .{ .state = state, .effect = .literal };
+            if (b.full) return .{ .state = .{ .kind = state.kind, .retention = .literal }, .effect = .overflow };
+            return .{ .state = state, .effect = .append };
         },
     }
+}
+
+/// Stores the outcome's state, then performs its effect on `byte`. `render` is performed by the caller before this.
+fn applyInline(self: *Renderer, outcome: InlineOutcome, byte: u8) (std.Io.Writer.Error || error{NoSpaceLeft})!void {
+    self.inline_kind = outcome.state.kind;
+    self.inline_retention = outcome.state.retention;
+    switch (outcome.effect) {
+        .open => {
+            self.span_len = 0;
+            self.inline_count = 0;
+            self.countRun();
+            self.spanAppend(byte);
+        },
+        .promote, .append => {
+            self.countRun();
+            self.spanAppend(byte);
+        },
+        .literal => {
+            self.countRun();
+            try self.safe(byte);
+        },
+        .overflow => {
+            self.countRun();
+            try self.safeSlice(self.span[0..self.span_len]);
+            self.span_len = 0;
+            try self.safe(byte);
+        },
+        .unsupported_run => {
+            try self.flushSpan();
+            self.literal_run = '*';
+            try self.safe(byte);
+        },
+        .render, .reset => self.clearInlineRun(),
+    }
+}
+
+fn inlineState(self: *const Renderer) InlineState {
+    return .{ .kind = self.inline_kind, .retention = self.inline_retention };
+}
+
+fn countRun(self: *Renderer) void {
+    if (self.inline_count < 4) self.inline_count += 1;
+}
+
+fn spanAppend(self: *Renderer, byte: u8) void {
+    self.span[self.span_len] = byte;
+    self.span_len += 1;
+}
+
+fn clearInlineRun(self: *Renderer) void {
+    self.span_len = 0;
+    self.inline_count = 0;
+    self.inline_kind = .none;
+    self.inline_retention = .candidate;
+    self.code_open = false;
+    self.code_has_content = false;
+    self.code_closer = false;
+    self.star_run = 0;
+    self.escape_next = false;
+    @memset(&self.code_bytes, 0);
+    @memset(&self.syntax_bytes, 0);
 }
 
 fn flushSpan(self: *Renderer) !void {
@@ -1050,7 +1100,7 @@ fn starWidth(self: *const Renderer) u2 {
 
 fn flushLiteralSpan(self: *Renderer) !void {
     try self.safeSlice(self.span[0..self.span_len]);
-    self.moveInline(.reset);
+    try self.applyInline(inlineNext(self.inlineState(), .flush), 0);
 }
 
 fn safeSlice(self: *Renderer, bytes: []const u8) !void {
@@ -1968,6 +2018,14 @@ test "SUI-214 escapes, inline spans, links and fence-like lines render the same 
     @memcpy(fence_at_limit[0..3], "```");
     @memset(fence_at_limit[3..128], 'x');
     fence_at_limit[128] = '\n';
+    var overflow_emphasis: [303]u8 = undefined;
+    overflow_emphasis[0] = '*';
+    @memset(overflow_emphasis[1..301], 'x');
+    @memcpy(overflow_emphasis[301..303], "*\n");
+    var overflow_strong: [305]u8 = undefined;
+    @memcpy(overflow_strong[0..2], "**");
+    @memset(overflow_strong[2..302], 'x');
+    @memcpy(overflow_strong[302..305], "**\n");
     const cases = [_]struct { input: []const u8, expected: []const u8 }{
         .{ .input = "\\*\n", .expected = "\\*\n" },
         .{ .input = "\\\\*\n", .expected = "\\\\*\n" },
@@ -2023,6 +2081,9 @@ test "SUI-214 escapes, inline spans, links and fence-like lines render the same 
             "\x1b[3m\x1b[0m\x1b[3m\x1b[94mx\x1b[0m\x1b[3m\x1b[0m\x1b[3m\x1b[94my\x1b[0m\x1b[3m\x1b[0m\n" },
         .{ .input = "**`a```**\n*`b```*\n", .expected = "\x1b[1m\x1b[0m\x1b[1m\x1b[94ma\x1b[0m\x1b[1m``\x1b[0m\n" ++
             "\x1b[3m\x1b[0m\x1b[3m\x1b[94mb\x1b[0m\x1b[3m``\x1b[0m\n" },
+        .{ .input = "***a* b**\n", .expected = "***a* b**\n" },
+        .{ .input = &overflow_emphasis, .expected = &overflow_emphasis },
+        .{ .input = &overflow_strong, .expected = &overflow_strong },
     };
     for (cases) |case| try expectSplitRendering(case.input, case.expected);
 }
