@@ -50,9 +50,12 @@ def mask(source, language):
 
 
 def zig_tests(code):
-    chars = ['\n' if c == '\n' else ' ' for c in code]
+    blocks = []
+    end = 0
     for match in re.finditer(r'\btest\s+(?:[A-Za-z_]\w*\s*)?\{', code):
         start = match.end() - 1
+        if start < end:
+            continue
         depth = 1
         end = start + 1
         while end < len(code) and depth:
@@ -60,8 +63,8 @@ def zig_tests(code):
             end += 1
         if depth:
             raise ValueError('unclosed Zig test block')
-        chars[start:end] = code[start:end]
-    return ''.join(chars)
+        blocks.append(code[start:end])
+    return '\n'.join(blocks)
 
 
 ZIG_TEST_ONLY = re.compile(r"(?:^|/)(?:tests?|testing)/|_tests/|tests?\.zig$")
@@ -74,9 +77,6 @@ def inventory(source, path):
 @lru_cache(maxsize=2048)
 def inventory_details(source, path):
     language = 'py' if path.endswith('.py') else 'zig' if path.endswith('.zig') else 'ts'
-    code = mask(source, language)
-    if language == 'zig' and not ZIG_TEST_ONLY.search(path):
-        code = zig_tests(code)
     counts = Counter()
     if language == 'py':
         tree = sleep_python_tree(source)
@@ -104,18 +104,25 @@ def inventory_details(source, path):
                         counts['flake_masking'] += 1
             if isinstance(node, (ast.While, ast.For, ast.AsyncFor)):
                 condition = ast.unparse(node.test) if isinstance(node, ast.While) else ast.unparse(node.iter)
+                retry = re.search(r'\b(?:retry|retries|rerun|attempts?)\b', condition, re.I) or (
+                    isinstance(node, (ast.For, ast.AsyncFor))
+                    and re.search(r'\b(?:attempt|retry|retries)\w*\b', ast.unparse(node.target), re.I)
+                    and any(isinstance(item, ast.Try) for item in ast.walk(node)))
+                deadline = re.search(r'\b(?:deadline|time\.(?:monotonic|time|perf_counter)\s*\()', condition, re.I)
+                if not (retry or deadline):
+                    continue
                 body = ' '.join(ast.unparse(item) for item in node.body)
-                if (re.search(r'\b(?:run|execute|retry|rerun)_?test\w*\s*\(', body, re.I)
-                        and (re.search(r'\b(?:retry|retries|rerun|attempts?)\b', condition, re.I)
-                             or (isinstance(node, (ast.For, ast.AsyncFor))
-                                 and re.search(r'\b(?:attempt|retry|retries)\w*\b', ast.unparse(node.target), re.I)
-                                 and any(isinstance(item, ast.Try) for item in ast.walk(node))))):
+                if retry and re.search(r'\b(?:run|execute|retry|rerun)_?test\w*\s*\(', body, re.I):
                     counts['flake_masking'] += 1
-                if (re.search(r'\b(?:deadline|time\.(?:monotonic|time|perf_counter)\s*\()', condition, re.I)
+                if (deadline
                         and re.search(r'\b(?:read|inspect|observe|exists|poll|get|status)\w*\s*\(', body, re.I)
                         and not re.search(r'\b(?:wait|join|wait_for|select|recv|recvfrom|accept)\w*\s*\(', body, re.I)):
                     counts['unsignaled_poll'] += 1
     else:
+        code = mask(source, language)
+        if language == 'zig' and not ZIG_TEST_ONLY.search(path):
+            code = zig_tests(code)
+
         def count(rule, pattern):
             counts[rule] += len(list(re.finditer(pattern, code, re.MULTILINE)))
         for loop in re.finditer(r'\b(?:while|for)\s*\(', code):
@@ -498,16 +505,18 @@ def main(argv=None, root=ROOT):
         print(json.dumps(trusted, indent=2, sort_keys=True))
         return 0
     allowed = validate(json.loads((root / ALLOWANCE).read_text()))
-    actual = scan(root)
-    actual = {key: count for key, count in actual.items() if key[1] != 'fixed_sleep'}
+    tree = read_sources(root)
+    actual = {(path, rule): count for path, rules in inventory_sources(tree).items()
+              for rule, count in rules.items() if rule != 'fixed_sleep'}
     flat_allowed = {(path, rule): count for path, rules in allowed.items() for rule, count in rules.items()
                     if rule != 'fixed_sleep'}
     failures = check(actual, flat_allowed)
     failures.extend(message for message in compare(allowed, allowed, trusted) if 'exceeds trusted' in message)
-    tree = list(tree_sources(root))
     base = dict(review_base_sources(root))
-    offenses = sleep_ordering(tree)
-    ceiling = moved_ceiling(offenses, review_base_ceiling(root, sources=base), sleep_keys(tree), sleep_keys(base.items()))
+    offenses = sleep_ordering(tree.items())
+    ceiling = review_base_ceiling(root, sources=base)
+    if ceiling.keys() - offenses.keys():
+        ceiling = moved_ceiling(offenses, ceiling, sleep_keys(tree.items()), sleep_keys(base.items()))
     failures.extend(sleep_allowlist_problems(offenses, sleep_allowances(allowed), ceiling))
     print('\n'.join(failures))
     return int(bool(failures))

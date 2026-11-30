@@ -504,7 +504,7 @@ const Scan = struct {
 
     pub fn begin(self: *Scan, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
         if (depth == 0 or depth > max_path) return;
-        if (reader.arrays.isSet(depth - 1)) self.key_len[depth] = unmatched;
+        if (reader.inArray(depth)) self.key_len[depth] = unmatched;
         const slot = self.slotAt(depth) orelse {
             self.current[depth] = null;
             return;

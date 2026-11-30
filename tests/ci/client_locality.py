@@ -177,20 +177,33 @@ def findings(source, relative):
 
 
 def scan(source, relative="src/cli.zig", allowed=frozenset()):
+    return violation_messages(((relative, line, rule) for line, rule in findings(source, relative)), allowed)
+
+
+def surface_findings(root):
+    for path in surfaces(root):
+        relative = path.relative_to(root).as_posix()
+        for line, rule in findings(path.read_text(), relative):
+            yield relative, line, rule
+
+
+def violation_messages(found, allowed):
     return [f"{relative}:{line}: {rule}: {MESSAGE}"
-            for line, rule in findings(source, relative) if (relative, rule) not in allowed]
+            for relative, line, rule in found if (relative, rule) not in allowed]
+
+
+def stale_messages(found, allowed):
+    actual = {(relative, rule) for relative, _, rule in found}
+    return [f"{file}: remove stale allowance for {rule} ({allowed[file, rule]})"
+            for file, rule in sorted(allowed.keys() - actual)]
 
 
 def violations(root=ROOT, allowed=ALLOWED):
-    return [hit for path in surfaces(root)
-            for hit in scan(path.read_text(), path.relative_to(root).as_posix(), allowed)]
+    return violation_messages(surface_findings(root), allowed)
 
 
 def stale_allowances(root=ROOT, allowed=ALLOWED):
-    actual = {(path.relative_to(root).as_posix(), rule) for path in surfaces(root)
-              for _, rule in findings(path.read_text(), path.relative_to(root).as_posix())}
-    return [f"{file}: remove stale allowance for {rule} ({allowed[file, rule]})"
-            for file, rule in sorted(allowed.keys() - actual)]
+    return stale_messages(surface_findings(root), allowed)
 
 
 def allowed_entries(source):
@@ -219,7 +232,8 @@ def allowance_growth(root=ROOT):
 
 
 def main():
-    found = violations() + stale_allowances() + allowance_growth()
+    matches = list(surface_findings(ROOT))
+    found = violation_messages(matches, ALLOWED) + stale_messages(matches, ALLOWED) + allowance_growth()
     if found:
         print("\n".join(found), file=sys.stderr)
     return int(bool(found))

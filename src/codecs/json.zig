@@ -233,6 +233,16 @@ pub const Reader = struct {
         return if (self.decoded <= max_text_bytes) self.text_bytes[0..@intCast(self.decoded)] else null;
     }
 
+    /// Whether the container holding a value at `depth` is an array.
+    pub fn inArray(self: *const Reader, depth: u8) bool {
+        return depth != 0 and self.arrays.isSet(depth - 1);
+    }
+
+    /// The decoded text kept for the current string: all of it up to `max_text_bytes`.
+    pub fn decodedPrefix(self: *const Reader) []const u8 {
+        return self.text_bytes[0..@intCast(@min(self.decoded, max_text_bytes))];
+    }
+
     pub fn literalValue(self: *const Reader) Literal {
         return switch (self.literal) {
             3 => .true_value,
@@ -362,7 +372,7 @@ pub const Reader = struct {
 
     fn afterValue(self: *Reader, byte: u8, handler: anytype) Error!void {
         if (space(byte)) return;
-        const array = self.arrays.isSet(self.depth - 1);
+        const array = self.inArray(self.depth);
         switch (byte) {
             ',' => self.state = if (array) .value else .key,
             '}' => if (array) return error.UnexpectedJsonDelimiter else self.close(handler, false),
@@ -556,6 +566,39 @@ fn readForTesting(document: []const u8, recorder: *Recorder) bool {
     return true;
 }
 
+const Nesting = struct {
+    buffer: [512]u8 = undefined,
+    length: usize = 0,
+
+    fn events(self: *const Nesting) []const u8 {
+        return self.buffer[0..self.length];
+    }
+
+    fn key(self: *Nesting, reader: *const Reader, depth: u8) void {
+        self.print("k{d}{s}={s} ", .{ depth, container(reader, depth), reader.decodedPrefix() });
+    }
+
+    fn begin(self: *Nesting, reader: *const Reader, kind: Kind, depth: u8) void {
+        self.print("{c}{d}{s} ", .{ "OASNL"[@backingInt(kind)], depth, container(reader, depth) });
+    }
+
+    fn end(self: *Nesting, reader: *const Reader, kind: Kind, depth: u8) void {
+        switch (kind) {
+            .string => self.print("s{d}={s} ", .{ depth, reader.decodedPrefix() }),
+            .object, .array => self.print("{c}{d} ", .{ "oa"[@backingInt(kind)], depth }),
+            .number, .literal => {},
+        }
+    }
+
+    fn container(reader: *const Reader, depth: u8) []const u8 {
+        return if (reader.inArray(depth)) "a" else "o";
+    }
+
+    fn print(self: *Nesting, comptime format: []const u8, args: anytype) void {
+        self.length += (std.fmt.bufPrint(self.buffer[self.length..], format, args) catch @panic("nesting probe full")).len;
+    }
+};
+
 fn repeat(comptime text: []const u8, comptime count: usize) []const u8 {
     comptime var out: []const u8 = "";
     inline for (0..count) |_| out = out ++ text;
@@ -680,5 +723,23 @@ test "a value nests at most max_depth deep" {
         try writer.writeByte('}');
         var recorder: Recorder = .{};
         try std.testing.expectEqual(arrays + 1 <= max_depth, readForTesting(writer.buffered(), &recorder));
+    }
+}
+
+test "CM-77 a reader reports array nesting and the kept prefix of the current string at every depth" {
+    const long_key = comptime repeat("k", max_text_bytes + 1);
+    const long_value = comptime repeat("v", max_text_bytes + 1);
+    const kept_key = comptime repeat("k", max_text_bytes);
+    const kept_value = comptime repeat("v", max_text_bytes);
+    const rows = .{
+        .{ "{\"a\":[1,\"x\",{\"k\":[true]}]}", "O0o k1o=a A1o N2a S2a s2=x O2a k3o=k A3o L4a a3 o2 a1 o0 " },
+        .{ "{\"a\":[{\"b\":[null,{}]}],\"c\":\"v\"}", "O0o k1o=a A1o O2a k3o=b A3o L4a O4a o4 a3 o2 a1 k1o=c S1o s1=v o0 " },
+        .{ "{\"" ++ long_key ++ "\":[{\"" ++ long_key ++ "\":\"" ++ long_value ++ "\"}]}", "O0o k1o=" ++ kept_key ++ " A1o O2a k3o=" ++ kept_key ++ " S3o s3=" ++ kept_value ++ " o2 a1 o0 " },
+    };
+    inline for (rows) |row| {
+        var probe: Nesting = .{};
+        var reader: Reader = undefined;
+        try reader.read(row[0], &probe);
+        try std.testing.expectEqualStrings(row[1], probe.events());
     }
 }

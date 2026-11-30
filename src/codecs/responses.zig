@@ -1345,7 +1345,7 @@ pub const InterpretScratch = struct {
 
     pub fn begin(self: *InterpretScratch, reader: *const json.Reader, kind: json.Kind, depth: u8) void {
         if (depth == 0) return;
-        if (depth < self.path.len and reader.arrays.isSet(depth - 1)) self.path[depth] = .element;
+        if (depth < self.path.len and reader.inArray(depth)) self.path[depth] = .element;
         const path = self.path;
         if (path[1] == .item and depth >= 2) {
             if (!self.in_item) return;
@@ -1435,8 +1435,7 @@ pub const InterpretScratch = struct {
             .@"response.incomplete" => return .incomplete,
             else => {},
         };
-        const start = reader.text_bytes[0..@intCast(@min(reader.decoded, json.max_text_bytes))];
-        return if (std.mem.startsWith(u8, start, "response.output_item.")) .unsupported else .other;
+        return if (std.mem.startsWith(u8, reader.decodedPrefix(), "response.output_item.")) .unsupported else .other;
     }
 };
 
