@@ -101,7 +101,7 @@ test "the ChatGPT browser preset holds the owners' sign-in and endpoint facts" {
 
     const value = try testOk(allocator, presets[0][1]);
     const facts = provider_name.Provider.chatgpt.facts();
-    try std.testing.expectEqualStrings(provider_name.Provider.chatgpt.shown(), value.label);
+    try std.testing.expectEqualStrings(provider_name.Provider.chatgpt.facts().shown, value.label);
     try std.testing.expectEqualStrings(chatgpt_plan_wire.resource, value.base_url);
     const resolved = try connection.resolve(&value, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
     try std.testing.expectEqualStrings(provider_name.api_endpoint, resolved.url);
@@ -129,7 +129,7 @@ test "the ChatGPT device preset holds the owners' client and endpoint, and no ho
 
     const value = try testOk(allocator, presets[1][1]);
     const facts = provider_name.Provider.codex.facts();
-    try std.testing.expectEqualStrings(provider_name.Provider.codex.shown(), value.label);
+    try std.testing.expectEqualStrings(provider_name.Provider.codex.facts().shown, value.label);
     const resolved = try connection.resolve(&value, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
     try std.testing.expectEqualStrings(provider_name.managed_endpoint, resolved.url);
     try std.testing.expectEqual(facts.codec, resolved.codec);
@@ -148,10 +148,10 @@ test "the bundled key presets hold the owners' endpoint and label, and name thei
 
     const openai = try testOk(allocator, presets[2][1]);
     try std.testing.expectEqual(connection.Key.Placement.bearer, keyOf(openai).placement);
-    try std.testing.expectEqualStrings(provider_name.Provider.openai.shown(), openai.label);
+    try std.testing.expectEqualStrings(provider_name.Provider.openai.facts().shown, openai.label);
     const openai_resolved = try connection.resolve(&openai, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
     try std.testing.expectEqualStrings(provider_name.api_endpoint, openai_resolved.url);
-    try std.testing.expectEqual(provider_name.Provider.openai.codec(), openai_resolved.codec);
+    try std.testing.expectEqual(provider_name.Provider.openai.facts().codec, openai_resolved.codec);
 
     const anthropic = try testOk(allocator, presets[3][1]);
     try std.testing.expectEqual(connection.Key.Placement.@"x-api-key", keyOf(anthropic).placement);

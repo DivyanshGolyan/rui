@@ -501,7 +501,7 @@ test "admitted effort carry agrees with replay recipe across the owner domain" {
                             expected = item.effort;
                         };
                         if (declined) continue;
-                        try std.testing.expectEqual(expected, try EffortCarryRead.read(&storage, .{ .session = session.slice(), .boundary = boundary, .provider = connection.Name.parse("codex").?, .codec = provider_name.Provider.codex.codec(), .model = model, .floor = own_floor, .first = .medium }));
+                        try std.testing.expectEqual(expected, try EffortCarryRead.read(&storage, .{ .session = session.slice(), .boundary = boundary, .provider = connection.Name.parse("codex").?, .codec = provider_name.Provider.codex.facts().codec, .model = model, .floor = own_floor, .first = .medium }));
                     };
                 }
             }
