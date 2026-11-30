@@ -1723,7 +1723,7 @@ fi
                              for batch in batches), 0)
 
     def test_requested_ref_cannot_publish_shared_caches(self):
-        read_only = ('qualify-macos.yml', 'previous-release-upgrade.yml', 'release.yml', 'release-build.yml', 'release-platform.yml',
+        read_only = ('qualify-linux.yml', 'qualify-macos.yml', 'previous-release-upgrade.yml', 'release.yml', 'release-build.yml', 'release-platform.yml',
                      'race-sweep.yml', 'statement-table.yml')
         for name in read_only:
             with self.subTest(workflow=name):

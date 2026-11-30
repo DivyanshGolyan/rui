@@ -1269,7 +1269,7 @@ class ReleaseFlowTest(unittest.TestCase):
 
     def test_only_promote_publishes_main(self):
         for workflow, expected in ((RELEASE, ['promote.yml']), (RELEASE_BUILD, ['check.yml']),
-                                   (RELEASE_PLATFORM, ['check.yml']),
+                                   (RELEASE_PLATFORM, ['check.yml', 'qualify-linux.yml']),
                                    (UPGRADE, ['check.yml']), (RENDERER, ['check.yml']),
                                    (TIER, ['promote.yml'])):
             release = workflow.read_text().split('\npermissions:', 1)[0]

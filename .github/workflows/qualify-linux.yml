@@ -16,6 +16,7 @@ on:
 permissions:
   contents: read
   actions: read
+cache-mode: read
 env:
   DARWIN_TARGETS: >-
     ["admission-debug-integration", "chatgpt-login-integration", "chatgpt-plan-integration", "check-full",
