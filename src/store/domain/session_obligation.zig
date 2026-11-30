@@ -20,6 +20,7 @@ const path_sql = "WITH RECURSIVE obligation_walk(origin_ref,session_ref,parent_r
     "SELECT session_ref,session_ref,parent_ref FROM session WHERE session_ref IN (?1,?2,?3,?4) UNION " ++
     "SELECT p.origin_ref,s.session_ref,s.parent_ref FROM session s JOIN obligation_walk p ON s.session_ref=p.parent_ref)," ++
     "obligation_path(session_ref,parent_ref) AS (SELECT DISTINCT session_ref,parent_ref FROM obligation_walk) ";
+const no_root = "EXISTS(SELECT origin_ref FROM obligation_walk GROUP BY origin_ref HAVING sum(CASE WHEN parent_ref IS NULL THEN 1 ELSE 0 END)=0)";
 const projection_sql = path_sql[0 .. path_sql.len - 1] ++ "," ++
     "obligation_inputs(session_ref,since) AS (" ++
     "SELECT p.session_ref,(SELECT admitted_at FROM message_admission WHERE admission_id=(SELECT t.first_admission_id FROM turn t WHERE t.session_ref=p.session_ref AND t.outcome_code IS NULL AND (CASE WHEN t.outcome_code IS NULL THEN t.session_ref END)=p.session_ref)) FROM obligation_path p UNION ALL " ++
@@ -30,11 +31,16 @@ const projection_sql = path_sql[0 .. path_sql.len - 1] ++ "," ++
     "SELECT p.session_ref," ++ firstChildSql("p.session_ref", " AND session_ref NOT IN (SELECT session_ref FROM obligation_path)") ++ " FROM obligation_path p)," ++
     "obligation_owed(session_ref,since) AS (SELECT session_ref,since FROM obligation_seeds WHERE since IS NOT NULL UNION " ++
     "SELECT p.parent_ref,o.since FROM obligation_owed o JOIN obligation_path p ON p.session_ref=o.session_ref WHERE p.parent_ref IS NOT NULL) " ++
-    "SELECT s.session_ref,s.obligation_since AS saved_since,CASE WHEN NOT EXISTS(SELECT origin_ref FROM obligation_walk GROUP BY origin_ref HAVING sum(CASE WHEN parent_ref IS NULL THEN 1 ELSE 0 END)=0) THEN (SELECT min(o.since) FROM obligation_owed o WHERE o.session_ref=s.session_ref) ELSE 0 END AS owed_since " ++
+    "SELECT s.session_ref,s.obligation_since AS saved_since,CASE WHEN " ++ no_root ++ " THEN 0 ELSE (SELECT min(o.since) FROM obligation_owed o WHERE o.session_ref=s.session_ref) END AS owed_since " ++
     "FROM session s JOIN obligation_path p ON p.session_ref=s.session_ref";
 const Ref = Bounded(session_id.bytes);
 const Args = struct { one: Ref, two: Ref, three: Ref, four: Ref };
 const update = rsql.ObligationProjection(.{ .sql = projection_sql, .Args = Args });
+const validate_path = rsql.ObligationProjection(.{
+    .sql = path_sql ++ "SELECT s.session_ref,s.obligation_since AS saved_since,0 AS owed_since " ++
+        "FROM session s JOIN obligation_path p ON p.session_ref=s.session_ref WHERE " ++ no_root,
+    .Args = Args,
+});
 const ancestors = rsql.Read(.{
     .sql = path_sql ++ "SELECT s.session_ref,s.workspace_key,s.next_position FROM session s JOIN obligation_path p ON p.session_ref=s.session_ref",
     .Args = Args,
@@ -43,13 +49,44 @@ const ancestors = rsql.Read(.{
     .compound = true,
 });
 
-pub fn reconcile(a: anytype, changed: []const rsql.SessionHead) void {
+// Diagnostic classifier for the paired Store benchmark. An unfamiliar write
+// shape invalidates the projection. The production version can use rsql's
+// checked write metadata for the same decision.
+pub fn mayChangeInputs(comptime S: type) bool {
+    comptime {
+        if (@TypeOf(S.made_from) != rsql.WriteSpec) return false;
+        const sql = S.made_from.sql;
+        const prefixes = .{ "UPDATE ", "INSERT INTO ", "DELETE FROM " };
+        for (prefixes) |prefix| {
+            if (!std.mem.startsWith(u8, sql, prefix)) continue;
+            const rest = sql[prefix.len..];
+            const end = std.mem.indexOfAny(u8, rest, " (\t\n") orelse return true;
+            const table = rest[0..end];
+            const is_update = std.mem.eql(u8, prefix, "UPDATE ");
+            if (is_update and (std.mem.eql(u8, table, "session") or std.mem.eql(u8, table, "model_operation"))) {
+                const where = std.mem.indexOf(u8, rest, " WHERE ") orelse return true;
+                const assignments = rest[end..where];
+                for (.{ "session_ref", "parent_ref", "obligation_since", "operation_id", "turn_id" }) |column| {
+                    if (std.mem.indexOf(u8, assignments, column) != null) return true;
+                }
+                return false;
+            }
+            for (.{ "session", "model_operation", "session_stop", "turn", "message_admission", "action_operation", "session_forward" }) |source| {
+                if (std.mem.eql(u8, table, source)) return true;
+            }
+            return false;
+        }
+        return true;
+    }
+}
+
+pub fn reconcile(a: anytype, changed: []const rsql.SessionHead, refresh: bool) void {
     std.debug.assert(changed.len > 0 and changed.len <= 4);
     var args: Args = undefined;
     inline for (.{ "one", "two", "three", "four" }, 0..) |field, index| {
         @field(args, field) = .{ .bytes = changed[@min(index, changed.len - 1)].ref, .len = session_id.bytes };
     }
-    a.write(update, args);
+    if (refresh) a.write(update, args) else a.write(validate_path, args);
     a.readEach(ancestors, args, std.math.maxInt(u64), a);
 }
 

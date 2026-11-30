@@ -18,10 +18,65 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'resources' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  store_projection:
+    if: ${{ !github.event.repository.private && inputs.suite == 'resources' }}
+    name: Store reconciliation (${{ matrix.projection }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        projection: [control, candidate]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ matrix.projection == 'control' && 'fdb7cdffcdc0a3ca59a3b2168134c31473def89a' || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          cache-part: compiled-unit
+          targets: '["test-store"]'
+      - name: Compile the Store gate
+        run: |
+          set -euo pipefail
+          rg -m 1 'model name' /proc/cpuinfo
+          time -p zig build ci-build -Dci-targets=test-store -Dcpu=baseline \
+            --prefix "$RUNNER_TEMP/compiled" --summary all
+          ls -l "$RUNNER_TEMP/compiled/bin/"
+      - name: Start the live MySQL fixture
+        run: |
+          set -euo pipefail
+          socket_dir="$RUNNER_TEMP/mysql"
+          mkdir -p "$socket_dir"
+          mysql_password=$(openssl rand -hex 16)
+          RUI_TEST_MYSQL_ROOT_PASSWORD="$mysql_password" python3 -B tests/integration/mysql_server.py \
+            start rui-mysql "$socket_dir" "$RUNNER_TEMP/mysql-started"
+          RUI_TEST_REQUIRE_ENGINES=sqlite python3 -B tests/ci/live_engine_step.py export mysql \
+            "$socket_dir/mysqld.sock" "$mysql_password" "$RUNNER_TEMP/mysql-dialect-check-record"
+          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started"
+      - name: Run the full Store gate with live MySQL
+        run: |
+          set -euo pipefail
+          time -p zig build test-store -Dcpu=baseline \
+            "-Dci-artifacts=$RUNNER_TEMP/compiled" --summary all
+          python3 -B tests/ci/live_engine_step.py verify mysql
+      - name: Count full projections, validations and ancestor reads
+        if: ${{ always() && env.RUI_TEST_MYSQL_ROOT_PASSWORD != '' }}
+        run: |
+          set -euo pipefail
+          export MYSQL_PWD="$RUI_TEST_MYSQL_ROOT_PASSWORD"
+          docker exec -e MYSQL_PWD rui-mysql mysql -uroot -NB -e '
+            SELECT CASE WHEN DIGEST_TEXT LIKE "%obligation_values%" THEN
+              CASE WHEN DIGEST_TEXT LIKE "%obligation_inputs%" THEN "projection" ELSE "validation" END
+              ELSE "ancestor read" END AS operation,
+              SUM(COUNT_STAR), ROUND(SUM(SUM_TIMER_WAIT)/1e12,3), SUM(SUM_ROWS_AFFECTED), SUM(SUM_ROWS_SENT)
+              FROM performance_schema.events_statements_summary_by_digest
+              WHERE DIGEST_TEXT LIKE "%obligation_walk%" GROUP BY operation ORDER BY operation;'
