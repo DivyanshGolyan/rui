@@ -1416,14 +1416,7 @@ test "empty assistant content and empty fence add no text" {
     try std.testing.expectEqualStrings("", fenced.written());
 }
 
-test "unclosed and oversized fences remain literal and later headings still render" {
-    var unclosed = std.Io.Writer.Allocating.init(std.testing.allocator);
-    defer unclosed.deinit();
-    var first: Renderer = .{ .out = &unclosed.writer };
-    for ("```sh\n  echo hi\n") |byte| try first.feed(&.{byte});
-    try first.finish();
-    try std.testing.expectEqualStrings("```sh\n  echo hi\n", unclosed.written());
-
+test "oversized fences remain literal and later headings still render" {
     var overflow = std.Io.Writer.Allocating.init(std.testing.allocator);
     defer overflow.deinit();
     var second: Renderer = .{ .out = &overflow.writer };
@@ -1929,7 +1922,6 @@ test "plain fenced code never emits a background with or without colour at every
     const cases = .{
         .{ "before\n```zig\nbody\n\n  indented\n```\nafter\n", "before\n  body\n  \n    indented\nafter\n" },
         .{ "```\n" ++ long ++ "\n```", "  " ++ long ++ "\n" },
-        .{ "```sh\n\x1b[40mnot a marker\n```\n", "  \\x1b[40mnot a marker\n" },
         .{ "```\n```\n", "" },
     };
     inline for (cases) |case| for ([_]bool{ false, true }) |colour| {
@@ -1991,6 +1983,8 @@ test "SUI-214 escapes, inline spans, links and fence-like lines render the same 
         .{ .input = &fence_at_limit, .expected = &fence_at_limit },
         .{ .input = "```", .expected = "```" },
         .{ .input = "````x\n", .expected = "````x\n" },
+        .{ .input = "```sh\n  echo hi\n", .expected = "```sh\n  echo hi\n" },
+        .{ .input = "```sh\n\x1b[40mnot a marker\n```\n", .expected = "  \\x1b[40mnot a marker\n" },
         .{ .input = "`value`` then `ok`", .expected = "`value`` then \x1b[94mok\x1b[0m" },
         .{ .input = "``value`` then `ok`", .expected = "``value`` then \x1b[94mok\x1b[0m" },
         .{ .input = "**value*** then **ok**", .expected = "**value*** then \x1b[1mok\x1b[0m" },
