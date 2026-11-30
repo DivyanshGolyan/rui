@@ -1,0 +1,858 @@
+//! The client's one owner of its connection to the Host's live line: whether a line is held,
+//! the Host instance it was last told, the restart allowance, and the watch set (the Sessions
+//! surfaces want kept current). Pure: no allocator, no I/O, no clock. The shell runs the
+//! Effects, posts their answers as Events and sleeps until `deadline`.
+//!
+//! A target is re-read at most once in flight. News that arrives during a read owes exactly
+//! one more read (`reading_dirty`). Answers are judged by the ticket ledger: a read is dropped
+//! only when its target left interest or the Host instance changed, never because news arrived.
+
+const std = @import("std");
+const host_restart = @import("host_restart.zig");
+const line = @import("line.zig");
+const line_wire = @import("line_wire.zig");
+const ticket_ledger = @import("ticket_ledger.zig");
+
+const max_chats = 4;
+const max_commands = 4;
+const max_targets = 1 + max_chats + max_commands;
+const max_session_ids = max_chats + max_commands;
+const max_effects = max_targets + 6;
+
+const silence_grace_ms = 10_000;
+const capacity_retry_ms = 30_000;
+const redial_min_ms = 250;
+const redial_max_ms = 4_000;
+const list_poll_ms = 1_000;
+const chat_poll_ms = 250;
+const command_poll_first_ms = 250;
+const command_poll_max_ms = 2_000;
+
+pub const Slot = enum { line, host_read, target0, target1, target2, target3, target4, target5, target6, target7, target8 };
+const target_slots = [max_targets]Slot{ .target0, .target1, .target2, .target3, .target4, .target5, .target6, .target7, .target8 };
+const Ledger = ticket_ledger.LedgerOf(Slot);
+pub const Ticket = Ledger.Ticket;
+
+pub fn Ids(comptime capacity: usize) type {
+    return struct {
+        items: [capacity]line_wire.Id = undefined,
+        len: usize = 0,
+
+        pub fn add(self: *@This(), id: line_wire.Id) void {
+            std.debug.assert(self.len < capacity);
+            self.items[self.len] = id;
+            self.len += 1;
+        }
+
+        pub fn slice(self: *const @This()) []const line_wire.Id {
+            return self.items[0..self.len];
+        }
+    };
+}
+
+const SessionIds = Ids(max_session_ids);
+
+pub const Target = union(enum) {
+    list,
+    chat: line_wire.Id,
+    command: line_wire.Id,
+};
+
+/// What the viewer wants kept current, derived from surface state on every update.
+pub const Interest = struct {
+    list: bool = false,
+    chats: Ids(max_chats) = .{},
+    commands: Ids(max_commands) = .{},
+};
+
+pub const Watch = union(enum) {
+    all,
+    sessions: SessionIds,
+};
+
+pub const Refusal = enum { instance_changed, capacity, no_line_route, other };
+pub const DialOutcome = union(enum) { open, refused: Refusal, unreachable_host };
+
+pub const Dialed = struct { ticket: Ticket, outcome: DialOutcome };
+pub const Arrived = struct { ticket: Ticket, frame: line_wire.ServerFrame };
+pub const HostRead = struct {
+    ticket: Ticket,
+    seen: host_restart.Seen,
+    instance: ?[16]u8,
+    start_available: bool,
+};
+
+pub const Event = union(enum) {
+    interest: Interest,
+    frame: Arrived,
+    dialed: Dialed,
+    /// The socket of this line closed (the shell reports it once, with the line's ticket).
+    closed: Ticket,
+    /// A re-read this machine issued finished. Failure does not change the phase.
+    read_done: Ticket,
+    host_read: HostRead,
+    upgrade: enum { holds, released },
+    tick,
+};
+
+pub const Effect = union(enum) {
+    dial: struct { ticket: Ticket, instance: ?[16]u8 },
+    /// The whole watch set. A shell that cannot send it must close the line.
+    send_watch: Watch,
+    close_line: Ticket,
+    reread: struct { target: Target, ticket: Ticket },
+    read_host: Ticket,
+    start_host,
+};
+
+pub const Effects = struct {
+    items: [max_effects]Effect = undefined,
+    len: usize = 0,
+
+    fn push(self: *Effects, effect: Effect) void {
+        std.debug.assert(self.len < max_effects);
+        self.items[self.len] = effect;
+        self.len += 1;
+    }
+
+    pub fn slice(self: *const Effects) []const Effect {
+        return self.items[0..self.len];
+    }
+};
+
+pub const View = enum { live, polling, reconnecting, host_lost, store_failed, idle };
+
+const Phase = enum { clean, dirty, reading, reading_dirty };
+
+const Watched = struct {
+    target: Target,
+    phase: Phase = .dirty,
+    polls: u8 = 0,
+    poll_due_ms: u64 = 0,
+};
+
+const Link = union(enum) {
+    idle,
+    dialing: struct { failures: u8 },
+    open: struct { last_frame_ms: u64, sent: ?Watch = null },
+    probing: struct { failures: u8 },
+    backoff: struct { until_ms: u64, failures: u8 },
+    polling: struct { retry_line_ms: ?u64 },
+    held,
+    store_failed,
+};
+
+pub const State = struct {
+    link: Link = .idle,
+    instance: ?[16]u8 = null,
+    watched: [max_targets]?Watched = @splat(null),
+    seen: host_restart.Seen = .up,
+    allowance: host_restart.Allowance = .unspent,
+    tickets: Ledger = .{},
+};
+
+pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
+    switch (event) {
+        .interest => |interest| reconcile(state, interest, now_ms),
+        .frame => |arrived| if (admits(state, arrived.ticket)) onFrame(state, arrived.frame, now_ms, out),
+        .dialed => |dialed| if (admits(state, dialed.ticket)) onDialed(state, dialed.outcome, now_ms, out),
+        .closed => |ticket| if (admits(state, ticket)) onClosed(state, now_ms, out),
+        .read_done => |ticket| if (admits(state, ticket)) readDone(state, ticket),
+        .host_read => |read| if (admits(state, read.ticket)) onHostRead(state, read, now_ms, out),
+        .upgrade => |upgrade| switch (upgrade) {
+            .holds => onHolds(state, out),
+            .released => if (std.meta.activeTag(state.link) == .held) probe(state, out, 0),
+        },
+        .tick => onTick(state, now_ms, out),
+    }
+    settle(state, out);
+}
+
+/// The next instant `update(.tick)` must run, or null when nothing is timed.
+pub fn deadline(state: *const State) ?u64 {
+    return switch (state.link) {
+        .open => |open| open.last_frame_ms + line.ping_interval_ms + silence_grace_ms,
+        .backoff => |retry| retry.until_ms,
+        .polling => |polling| earliest(polling.retry_line_ms, polledDue(state)),
+        .idle, .dialing, .probing, .held, .store_failed => null,
+    };
+}
+
+pub fn view(state: *const State) View {
+    return switch (state.link) {
+        .idle => .idle,
+        .open => .live,
+        .polling => .polling,
+        .dialing, .held => .reconnecting,
+        .probing, .backoff => if (std.meta.activeTag(state.seen) == .stopped) .host_lost else .reconnecting,
+        .store_failed => .store_failed,
+    };
+}
+
+fn admits(state: *const State, ticket: Ticket) bool {
+    return state.tickets.admit(ticket, .read) == .apply;
+}
+
+fn readable(state: *const State) bool {
+    return switch (state.link) {
+        .open, .polling => true,
+        else => false,
+    };
+}
+
+/// The one place that turns the state into effects, after every event.
+fn settle(state: *State, out: *Effects) void {
+    if (targetCount(state) == 0) {
+        switch (state.link) {
+            .open, .dialing => {
+                dropLine(state, out, true);
+                state.link = .idle;
+            },
+            .probing, .backoff, .polling => state.link = .idle,
+            .idle, .held, .store_failed => {},
+        }
+    } else if (std.meta.activeTag(state.link) == .idle) {
+        startDial(state, out, 0);
+    }
+    flushDirty(state, out);
+    if (std.meta.activeTag(state.link) == .open) {
+        const want = watchOf(state);
+        const sent = state.link.open.sent;
+        if (sent == null or !watchEql(sent.?, want)) {
+            state.link.open.sent = want;
+            out.push(.{ .send_watch = want });
+        }
+    }
+}
+
+fn flushDirty(state: *State, out: *Effects) void {
+    if (!readable(state)) return;
+    for (target_slots, 0..) |slot, index| {
+        if (state.watched[index]) |*watched| {
+            if (watched.phase != .dirty) continue;
+            watched.phase = .reading;
+            const ticket = state.tickets.issue(slot);
+            out.push(.{ .reread = .{ .target = watched.target, .ticket = ticket } });
+        }
+    }
+}
+
+fn reconcile(state: *State, interest: Interest, now_ms: u64) void {
+    var wanted: [max_targets]Target = undefined;
+    var count: usize = 0;
+    if (interest.list) {
+        wanted[count] = .list;
+        count += 1;
+    }
+    for (interest.chats.slice()) |id| {
+        wanted[count] = .{ .chat = id };
+        count += 1;
+    }
+    for (interest.commands.slice()) |id| {
+        wanted[count] = .{ .command = id };
+        count += 1;
+    }
+    const targets = wanted[0..count];
+    for (target_slots, 0..) |slot, index| {
+        if (state.watched[index]) |watched| {
+            if (!containsTarget(targets, watched.target)) {
+                state.watched[index] = null;
+                state.tickets.supersede(slot);
+            }
+        }
+    }
+    for (targets) |target| {
+        if (indexOf(state, target) != null) continue;
+        state.watched[firstFree(state)] = .{
+            .target = target,
+            .phase = .dirty,
+            .poll_due_ms = now_ms + pollIntervalMs(target, 0),
+        };
+    }
+}
+
+fn onFrame(state: *State, frame: line_wire.ServerFrame, now_ms: u64, out: *Effects) void {
+    if (std.meta.activeTag(state.link) != .open) return;
+    state.link.open.last_frame_ms = now_ms;
+    switch (frame) {
+        .hello => |hello| {
+            state.seen = .up;
+            if (instanceChanged(state, hello.instance)) {
+                changedInstance(state, hello.instance);
+            } else {
+                state.instance = hello.instance;
+            }
+        },
+        .changed => |session| {
+            for (&state.watched) |*slot| {
+                if (slot.*) |*watched| {
+                    if (targetNames(watched.target, session)) owe(watched);
+                }
+            }
+        },
+        .resync => oweAll(state),
+        .failed => |why| switch (why) {
+            .store_failed => {
+                dropLine(state, out, true);
+                readHost(state, out);
+                state.link = .store_failed;
+            },
+            .host_stopping => {
+                dropLine(state, out, true);
+                probe(state, out, 0);
+            },
+        },
+        .ping => {},
+    }
+}
+
+fn onDialed(state: *State, outcome: DialOutcome, now_ms: u64, out: *Effects) void {
+    if (std.meta.activeTag(state.link) != .dialing) return;
+    const failures = state.link.dialing.failures;
+    switch (outcome) {
+        .open => {
+            state.link = .{ .open = .{ .last_frame_ms = now_ms } };
+            oweAll(state);
+        },
+        .refused => |why| switch (why) {
+            .capacity => enterPolling(state, now_ms, now_ms + capacity_retry_ms),
+            .no_line_route => enterPolling(state, now_ms, null),
+            .instance_changed => {
+                dropLine(state, out, false);
+                probe(state, out, 0);
+            },
+            .other => backoff(state, now_ms, failures +| 1),
+        },
+        .unreachable_host => backoff(state, now_ms, failures +| 1),
+    }
+}
+
+fn onClosed(state: *State, now_ms: u64, out: *Effects) void {
+    switch (state.link) {
+        .open => {
+            dropLine(state, out, false);
+            probe(state, out, 0);
+        },
+        .dialing => |dialing| {
+            dropLine(state, out, false);
+            backoff(state, now_ms, dialing.failures +| 1);
+        },
+        else => {},
+    }
+}
+
+fn onHolds(state: *State, out: *Effects) void {
+    switch (state.link) {
+        .open, .dialing => dropLine(state, out, true),
+        else => {},
+    }
+    state.link = .held;
+}
+
+fn onTick(state: *State, now_ms: u64, out: *Effects) void {
+    switch (state.link) {
+        .open => |open| {
+            if (now_ms >= open.last_frame_ms + line.ping_interval_ms + silence_grace_ms) {
+                dropLine(state, out, true);
+                probe(state, out, 0);
+            }
+        },
+        .backoff => |retry| {
+            if (now_ms >= retry.until_ms) startDial(state, out, retry.failures);
+        },
+        .polling => |polling| {
+            for (&state.watched) |*slot| {
+                if (slot.*) |*watched| {
+                    if (watched.poll_due_ms <= now_ms) {
+                        owe(watched);
+                        watched.polls +|= 1;
+                        watched.poll_due_ms = now_ms + pollIntervalMs(watched.target, watched.polls);
+                    }
+                }
+            }
+            if (polling.retry_line_ms) |at| {
+                if (now_ms >= at) startDial(state, out, 0);
+            }
+        },
+        else => {},
+    }
+}
+
+fn onHostRead(state: *State, read: HostRead, now_ms: u64, out: *Effects) void {
+    const decision = host_restart.decide(.{
+        .previous = state.seen,
+        .next = read.seen,
+        .allowance = state.allowance,
+        .upgrade_holds = std.meta.activeTag(state.link) == .held,
+        .start_available = read.start_available,
+    });
+    state.seen = read.seen;
+    state.allowance = decision.allowance;
+    if (decision.start) out.push(.start_host);
+    var moved = false;
+    if (read.instance) |instance| {
+        moved = instanceChanged(state, instance);
+        if (moved) {
+            changedInstance(state, instance);
+        } else {
+            state.instance = instance;
+        }
+    }
+    switch (state.link) {
+        .probing => |probing| {
+            if (std.meta.activeTag(read.seen) == .held) {
+                state.link = .held;
+            } else {
+                backoff(state, now_ms, probing.failures);
+            }
+        },
+        .store_failed => {
+            if (moved) startDial(state, out, 0);
+        },
+        else => {},
+    }
+}
+
+fn readDone(state: *State, ticket: Ticket) void {
+    const index = targetIndex(ticket.slot) orelse return;
+    if (state.watched[index]) |*watched| {
+        watched.phase = switch (watched.phase) {
+            .reading => .clean,
+            .reading_dirty => .dirty,
+            .clean, .dirty => watched.phase,
+        };
+    }
+}
+
+/// A new Host instance: every outstanding read is about the old one, and every watch must be sent again.
+fn changedInstance(state: *State, instance: [16]u8) void {
+    state.instance = instance;
+    for (target_slots) |slot| state.tickets.supersede(slot);
+    for (&state.watched) |*slot| {
+        if (slot.*) |*watched| watched.phase = .dirty;
+    }
+    if (std.meta.activeTag(state.link) == .open) state.link.open.sent = null;
+}
+
+fn instanceChanged(state: *const State, instance: [16]u8) bool {
+    const known = state.instance orelse return false;
+    return !std.mem.eql(u8, &known, &instance);
+}
+
+/// Supersedes the line's ticket, so frames and answers from that line are dropped from now on.
+fn dropLine(state: *State, out: *Effects, close: bool) void {
+    const ticket = state.tickets.issue(.line);
+    state.tickets.supersede(.line);
+    if (close) out.push(.{ .close_line = ticket });
+}
+
+fn startDial(state: *State, out: *Effects, failures: u8) void {
+    state.tickets.supersede(.line);
+    const ticket = state.tickets.issue(.line);
+    out.push(.{ .dial = .{ .ticket = ticket, .instance = state.instance } });
+    state.link = .{ .dialing = .{ .failures = failures } };
+}
+
+fn probe(state: *State, out: *Effects, failures: u8) void {
+    readHost(state, out);
+    state.link = .{ .probing = .{ .failures = failures } };
+}
+
+fn readHost(state: *State, out: *Effects) void {
+    state.tickets.supersede(.host_read);
+    out.push(.{ .read_host = state.tickets.issue(.host_read) });
+}
+
+fn backoff(state: *State, now_ms: u64, failures: u8) void {
+    state.link = .{ .backoff = .{ .until_ms = now_ms + redialDelayMs(failures), .failures = failures } };
+}
+
+fn enterPolling(state: *State, now_ms: u64, retry_line_ms: ?u64) void {
+    state.link = .{ .polling = .{ .retry_line_ms = retry_line_ms } };
+    for (&state.watched) |*slot| {
+        if (slot.*) |*watched| {
+            owe(watched);
+            watched.polls = 0;
+            watched.poll_due_ms = now_ms + pollIntervalMs(watched.target, 0);
+        }
+    }
+}
+
+fn owe(watched: *Watched) void {
+    watched.phase = switch (watched.phase) {
+        .clean, .dirty => .dirty,
+        .reading, .reading_dirty => .reading_dirty,
+    };
+}
+
+fn oweAll(state: *State) void {
+    for (&state.watched) |*slot| {
+        if (slot.*) |*watched| owe(watched);
+    }
+}
+
+fn targetNames(target: Target, session: line_wire.Id) bool {
+    return switch (target) {
+        .list => true,
+        .chat, .command => |id| std.mem.eql(u8, &id, &session),
+    };
+}
+
+fn watchOf(state: *const State) Watch {
+    var ids: SessionIds = .{};
+    for (state.watched) |slot| {
+        const watched = slot orelse continue;
+        switch (watched.target) {
+            .list => return .all,
+            .chat, .command => |id| {
+                if (!containsId(ids.slice(), id)) ids.add(id);
+            },
+        }
+    }
+    sortIds(ids.items[0..ids.len]);
+    return .{ .sessions = ids };
+}
+
+fn watchEql(a: Watch, b: Watch) bool {
+    return switch (a) {
+        .all => switch (b) {
+            .all => true,
+            .sessions => false,
+        },
+        .sessions => |ids| switch (b) {
+            .all => false,
+            .sessions => |other| std.mem.eql(line_wire.Id, ids.slice(), other.slice()),
+        },
+    };
+}
+
+fn sortIds(ids: []line_wire.Id) void {
+    for (1..ids.len) |i| {
+        var j = i;
+        while (j > 0 and std.mem.order(u8, &ids[j - 1], &ids[j]) == .gt) : (j -= 1) {
+            std.mem.swap(line_wire.Id, &ids[j - 1], &ids[j]);
+        }
+    }
+}
+
+fn containsId(ids: []const line_wire.Id, id: line_wire.Id) bool {
+    for (ids) |other| {
+        if (std.mem.eql(u8, &other, &id)) return true;
+    }
+    return false;
+}
+
+fn containsTarget(targets: []const Target, target: Target) bool {
+    for (targets) |other| {
+        if (std.meta.eql(other, target)) return true;
+    }
+    return false;
+}
+
+fn indexOf(state: *const State, target: Target) ?usize {
+    for (state.watched, 0..) |slot, index| {
+        if (slot) |watched| {
+            if (std.meta.eql(watched.target, target)) return index;
+        }
+    }
+    return null;
+}
+
+fn firstFree(state: *const State) usize {
+    for (state.watched, 0..) |slot, index| {
+        if (slot == null) return index;
+    }
+    unreachable;
+}
+
+fn targetIndex(slot: Slot) ?usize {
+    for (target_slots, 0..) |candidate, index| {
+        if (candidate == slot) return index;
+    }
+    return null;
+}
+
+fn targetCount(state: *const State) usize {
+    var count: usize = 0;
+    for (state.watched) |slot| {
+        if (slot != null) count += 1;
+    }
+    return count;
+}
+
+fn polledDue(state: *const State) ?u64 {
+    var due: ?u64 = null;
+    for (state.watched) |slot| {
+        if (slot) |watched| due = earliest(due, watched.poll_due_ms);
+    }
+    return due;
+}
+
+fn earliest(a: ?u64, b: ?u64) ?u64 {
+    const x = a orelse return b;
+    const y = b orelse return x;
+    return @min(x, y);
+}
+
+fn pollIntervalMs(target: Target, polls: u8) u64 {
+    return switch (target) {
+        .list => list_poll_ms,
+        .chat => chat_poll_ms,
+        .command => @min(command_poll_max_ms, @as(u64, command_poll_first_ms) << @min(polls, 4)),
+    };
+}
+
+fn redialDelayMs(failures: u8) u64 {
+    return @min(redial_max_ms, @as(u64, redial_min_ms) << @min(failures, 4));
+}
+
+// Tests. Each runs one domain whole: every Event over every Link and Phase, and the
+// properties the design depends on (one read in flight, news owed once, drops on leave or instance change).
+
+const alpha: line_wire.Id = "aaaaaa".*;
+const beta: line_wire.Id = "bbbbbb".*;
+const instance_a: [16]u8 = @splat('a');
+const instance_b: [16]u8 = @splat('b');
+
+fn step(state: *State, event: Event, now_ms: u64) Effects {
+    var out: Effects = .{};
+    update(state, event, now_ms, &out);
+    return out;
+}
+
+fn countOf(effects: Effects, comptime tag: std.meta.Tag(Effect)) usize {
+    var n: usize = 0;
+    for (effects.slice()) |effect| {
+        if (std.meta.activeTag(effect) == tag) n += 1;
+    }
+    return n;
+}
+
+fn dialTicket(effects: Effects) ?Ticket {
+    for (effects.slice()) |effect| {
+        if (effect == .dial) return effect.dial.ticket;
+    }
+    return null;
+}
+
+fn readHostTicket(effects: Effects) ?Ticket {
+    for (effects.slice()) |effect| {
+        if (effect == .read_host) return effect.read_host;
+    }
+    return null;
+}
+
+fn rereadTicket(effects: Effects) ?Ticket {
+    for (effects.slice()) |effect| {
+        if (effect == .reread) return effect.reread.ticket;
+    }
+    return null;
+}
+
+fn answerAll(state: *State, effects: Effects, now_ms: u64) void {
+    for (effects.slice()) |effect| {
+        if (effect == .reread) {
+            _ = step(state, .{ .read_done = effect.reread.ticket }, now_ms);
+        }
+    }
+}
+
+fn chatInterest(id: line_wire.Id) Interest {
+    var interest: Interest = .{};
+    interest.chats.add(id);
+    return interest;
+}
+
+fn expectInvariants(state: *const State, effects: Effects) !void {
+    if (state.watched[0]) |watched| {
+        if (watched.phase == .dirty) try std.testing.expect(!readable(state));
+    }
+    var rereads: usize = 0;
+    for (effects.slice()) |effect| {
+        if (effect != .reread) continue;
+        rereads += 1;
+        try std.testing.expect(state.tickets.admit(effect.reread.ticket, .read) == .apply);
+        const watched = state.watched[0] orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(Phase.reading, watched.phase);
+    }
+    try std.testing.expect(rereads <= 1);
+}
+
+test "every event over every link and target phase keeps the invariants" {
+    const links = [_]Link{
+        .idle,
+        .{ .dialing = .{ .failures = 0 } },
+        .{ .open = .{ .last_frame_ms = 0 } },
+        .{ .probing = .{ .failures = 0 } },
+        .{ .backoff = .{ .until_ms = 5, .failures = 0 } },
+        .{ .polling = .{ .retry_line_ms = null } },
+        .{ .polling = .{ .retry_line_ms = 3 } },
+        .held,
+        .store_failed,
+    };
+    for (links) |link| for (std.enums.values(Phase)) |phase| for ([_]u64{ 0, 40_000 }) |now_ms| {
+        var base: State = .{ .link = link };
+        base.watched[0] = .{ .target = .list, .phase = phase };
+        const line_ticket = base.tickets.issue(.line);
+        const stale_line: Ticket = .{ .slot = .line, .epoch = line_ticket.epoch +% 1 };
+        const target = base.tickets.issue(.target0);
+        const stale_target: Ticket = .{ .slot = .target0, .epoch = target.epoch +% 1 };
+        const host = base.tickets.issue(.host_read);
+        const events = [_]Event{
+            .{ .interest = .{ .list = true } },
+            .{ .interest = chatInterest(alpha) },
+            .{ .interest = .{} },
+            .{ .frame = .{ .ticket = line_ticket, .frame = .{ .hello = .{ .line = 1, .instance = instance_a } } } },
+            .{ .frame = .{ .ticket = line_ticket, .frame = .{ .changed = alpha } } },
+            .{ .frame = .{ .ticket = line_ticket, .frame = .resync } },
+            .{ .frame = .{ .ticket = line_ticket, .frame = .{ .failed = .store_failed } } },
+            .{ .frame = .{ .ticket = line_ticket, .frame = .{ .failed = .host_stopping } } },
+            .{ .frame = .{ .ticket = line_ticket, .frame = .ping } },
+            .{ .frame = .{ .ticket = stale_line, .frame = .ping } },
+            .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } },
+            .{ .dialed = .{ .ticket = line_ticket, .outcome = .{ .refused = .capacity } } },
+            .{ .dialed = .{ .ticket = line_ticket, .outcome = .{ .refused = .no_line_route } } },
+            .{ .dialed = .{ .ticket = line_ticket, .outcome = .{ .refused = .instance_changed } } },
+            .{ .dialed = .{ .ticket = line_ticket, .outcome = .{ .refused = .other } } },
+            .{ .dialed = .{ .ticket = line_ticket, .outcome = .unreachable_host } },
+            .{ .dialed = .{ .ticket = stale_line, .outcome = .open } },
+            .{ .closed = line_ticket },
+            .{ .closed = stale_line },
+            .{ .read_done = target },
+            .{ .read_done = stale_target },
+            .{ .host_read = .{ .ticket = host, .seen = .{ .stopped = .unasked }, .instance = instance_b, .start_available = true } },
+            .{ .host_read = .{ .ticket = host, .seen = .held, .instance = null, .start_available = false } },
+            .{ .host_read = .{ .ticket = host, .seen = .{ .stopped = .asked }, .instance = instance_a, .start_available = true } },
+            .{ .upgrade = .holds },
+            .{ .upgrade = .released },
+            .tick,
+        };
+        for (events) |event| {
+            var state = base;
+            const effects = step(&state, event, now_ms);
+            try expectInvariants(&state, effects);
+        }
+    };
+}
+
+test "a changed during a read owes exactly one more read, and the read in flight stays admitted" {
+    var state: State = .{};
+    const line_ticket = dialTicket(step(&state, .{ .interest = .{ .list = true } }, 0)) orelse return error.TestUnexpectedResult;
+    const opened = step(&state, .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } }, 0);
+    const first = rereadTicket(opened) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 1), countOf(opened, .send_watch));
+
+    const during = step(&state, .{ .frame = .{ .ticket = line_ticket, .frame = .{ .changed = alpha } } }, 1);
+    try std.testing.expectEqual(@as(usize, 0), countOf(during, .reread));
+    try std.testing.expect(state.tickets.admit(first, .read) == .apply);
+
+    const second = rereadTicket(step(&state, .{ .read_done = first }, 2)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(state.tickets.admit(second, .read) == .apply);
+    try std.testing.expectEqual(@as(usize, 0), countOf(step(&state, .{ .read_done = second }, 3), .reread));
+}
+
+test "an instance change drops every outstanding read and rereads the open chat once" {
+    var state: State = .{};
+    const line_ticket = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
+    const opened = step(&state, .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } }, 0);
+    const old = rereadTicket(opened) orelse return error.TestUnexpectedResult;
+    _ = step(&state, .{ .frame = .{ .ticket = line_ticket, .frame = .{ .hello = .{ .line = 1, .instance = instance_a } } } }, 0);
+
+    const moved = step(&state, .{ .frame = .{ .ticket = line_ticket, .frame = .{ .hello = .{ .line = 2, .instance = instance_b } } } }, 1);
+    try std.testing.expectEqual(@as(usize, 1), countOf(moved, .reread));
+    try std.testing.expectEqual(@as(usize, 1), countOf(moved, .send_watch));
+    try std.testing.expect(state.tickets.admit(old, .read) == .drop);
+    const fresh = rereadTicket(moved) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), countOf(step(&state, .{ .read_done = old }, 2), .reread));
+    try std.testing.expect(state.tickets.admit(fresh, .read) == .apply);
+}
+
+test "a removed target's answer is dropped, and the slot's next reader is judged by its own epoch" {
+    var state: State = .{};
+    const line_ticket = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
+    const answer = rereadTicket(step(&state, .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } }, 0)) orelse return error.TestUnexpectedResult;
+
+    const left = step(&state, .{ .interest = .{} }, 1);
+    try std.testing.expectEqual(@as(usize, 1), countOf(left, .close_line));
+    try std.testing.expectEqual(View.idle, view(&state));
+    try std.testing.expect(state.tickets.admit(answer, .read) == .drop);
+
+    const other_line = dialTicket(step(&state, .{ .interest = chatInterest(beta) }, 2)) orelse return error.TestUnexpectedResult;
+    const next = rereadTicket(step(&state, .{ .dialed = .{ .ticket = other_line, .outcome = .open } }, 2)) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(state.tickets.admit(answer, .read) == .drop);
+    try std.testing.expect(state.tickets.admit(next, .read) == .apply);
+}
+
+test "polling reads each target at its own interval: list 1 s, chat 250 ms, command 250 ms doubling to 2 s" {
+    try std.testing.expectEqual(@as(u64, 1_000), pollIntervalMs(.list, 0));
+    try std.testing.expectEqual(@as(u64, 250), pollIntervalMs(.{ .chat = alpha }, 7));
+    const command: Target = .{ .command = alpha };
+    try std.testing.expectEqual(@as(u64, 250), pollIntervalMs(command, 0));
+    try std.testing.expectEqual(@as(u64, 500), pollIntervalMs(command, 1));
+    try std.testing.expectEqual(@as(u64, 1_000), pollIntervalMs(command, 2));
+    try std.testing.expectEqual(@as(u64, 2_000), pollIntervalMs(command, 3));
+    try std.testing.expectEqual(@as(u64, 2_000), pollIntervalMs(command, 200));
+
+    var state: State = .{};
+    var interest: Interest = .{ .list = true };
+    interest.chats.add(alpha);
+    interest.commands.add(beta);
+    const line_ticket = dialTicket(step(&state, .{ .interest = interest }, 0)) orelse return error.TestUnexpectedResult;
+    const refused = step(&state, .{ .dialed = .{ .ticket = line_ticket, .outcome = .{ .refused = .capacity } } }, 0);
+    try std.testing.expectEqual(@as(usize, 3), countOf(refused, .reread));
+    answerAll(&state, refused, 0);
+    try std.testing.expectEqual(@as(?u64, 250), deadline(&state));
+
+    const at_250 = step(&state, .tick, 250);
+    try std.testing.expectEqual(@as(usize, 2), countOf(at_250, .reread));
+    answerAll(&state, at_250, 250);
+    try std.testing.expectEqual(@as(?u64, 500), deadline(&state));
+
+    const at_500 = step(&state, .tick, 500);
+    try std.testing.expectEqual(@as(usize, 1), countOf(at_500, .reread));
+    answerAll(&state, at_500, 500);
+    try std.testing.expectEqual(@as(?u64, 750), deadline(&state));
+
+    const at_750 = step(&state, .tick, 750);
+    try std.testing.expectEqual(@as(usize, 2), countOf(at_750, .reread));
+    answerAll(&state, at_750, 750);
+    try std.testing.expectEqual(@as(?u64, 1_000), deadline(&state));
+}
+
+test "the ping timeout fires once: silence past the ping and its grace closes the line and probes the Host" {
+    var state: State = .{};
+    const line_ticket = dialTicket(step(&state, .{ .interest = .{ .list = true } }, 0)) orelse return error.TestUnexpectedResult;
+    _ = step(&state, .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } }, 0);
+    try std.testing.expectEqual(@as(?u64, line.ping_interval_ms + silence_grace_ms), deadline(&state));
+
+    _ = step(&state, .{ .frame = .{ .ticket = line_ticket, .frame = .ping } }, 20_000);
+    try std.testing.expectEqual(@as(?u64, 20_000 + line.ping_interval_ms + silence_grace_ms), deadline(&state));
+    try std.testing.expectEqual(@as(usize, 0), step(&state, .tick, 49_999).len);
+
+    const fired = step(&state, .tick, 50_000);
+    try std.testing.expectEqual(@as(usize, 1), countOf(fired, .close_line));
+    try std.testing.expectEqual(@as(usize, 1), countOf(fired, .read_host));
+    try std.testing.expectEqual(@as(?u64, null), deadline(&state));
+    try std.testing.expectEqual(@as(usize, 0), step(&state, .tick, 50_000).len);
+    try std.testing.expect(state.tickets.admit(line_ticket, .read) == .drop);
+}
+
+test "a probe that finds the Host stopped starts it once, then redials after the backoff" {
+    var state: State = .{ .link = .{ .probing = .{ .failures = 0 } }, .instance = instance_a };
+    state.watched[0] = .{ .target = .list, .phase = .clean };
+    const host = state.tickets.issue(.host_read);
+    const stopped: host_restart.Seen = .{ .stopped = .unasked };
+
+    const first = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = instance_a, .start_available = true } }, 0);
+    try std.testing.expectEqual(@as(usize, 1), countOf(first, .start_host));
+    try std.testing.expectEqual(View.host_lost, view(&state));
+    try std.testing.expectEqual(@as(?u64, redial_min_ms), deadline(&state));
+    try std.testing.expectEqual(@as(usize, 1), countOf(step(&state, .tick, redial_min_ms), .dial));
+
+    _ = step(&state, .{ .upgrade = .holds }, 300);
+    try std.testing.expectEqual(View.reconnecting, view(&state));
+    const released = step(&state, .{ .upgrade = .released }, 301);
+    const again = readHostTicket(released) orelse return error.TestUnexpectedResult;
+    const second = step(&state, .{ .host_read = .{ .ticket = again, .seen = stopped, .instance = instance_a, .start_available = true } }, 302);
+    try std.testing.expectEqual(@as(usize, 0), countOf(second, .start_host));
+}
