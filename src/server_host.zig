@@ -259,7 +259,32 @@ test "the hidden serve options narrow a Host" {
 
 pub const HookProgress = struct {
     response_write_once_spent: bool = false,
-    retry_recovery: enum { initial, held, released } = .initial,
+    retry_recovery: RetryRecovery = .initial,
+
+    /// The exhausted-retry hold: a retry that finds the test gate present holds
+    /// it, and a release check after that releases it once the gate is gone.
+    pub const RetryRecovery = enum {
+        initial,
+        held,
+        released,
+
+        pub const Gate = enum { present, absent };
+        pub const Event = union(enum) { retried: Gate, released_check: Gate };
+
+        pub fn next(self: RetryRecovery, event: Event) RetryRecovery {
+            return switch (self) {
+                .initial => switch (event) {
+                    .retried => |gate| if (gate == .present) .held else .initial,
+                    .released_check => .initial,
+                },
+                .held => switch (event) {
+                    .retried => .held,
+                    .released_check => |gate| if (gate == .present) .held else .released,
+                },
+                .released => .released,
+            };
+        }
+    };
 };
 
 pub const Phase = enum(u8) { open, fenced, ending, stopping };
@@ -615,18 +640,17 @@ pub const Probes = struct {
     }
 
     fn holdRetryRecovery(self: *Probes) ?[]const u8 {
-        if (self.hook_progress.retry_recovery != .initial) return null;
         const path = self.hooks.retry_recovery_gate_path orelse return null;
-        if (!testGateActive(path)) return null;
-        self.hook_progress.retry_recovery = .held;
-        return path;
+        const before = self.hook_progress.retry_recovery;
+        self.hook_progress.retry_recovery = before.next(.{ .retried = if (testGateActive(path)) .present else .absent });
+        return if (before == .initial and self.hook_progress.retry_recovery == .held) path else null;
     }
 
     pub fn releaseRetryRecovery(self: *Probes) bool {
-        if (self.hook_progress.retry_recovery != .held) return false;
-        if (testGateActive(self.hooks.retry_recovery_gate_path.?)) return true;
-        self.hook_progress.retry_recovery = .released;
-        return false;
+        const path = self.hooks.retry_recovery_gate_path orelse return false;
+        const before = self.hook_progress.retry_recovery;
+        self.hook_progress.retry_recovery = before.next(.{ .released_check = if (testGateActive(path)) .present else .absent });
+        return before == .held and self.hook_progress.retry_recovery == .held;
     }
 
     fn bashReclaimGatePresent(self: *const Probes) ?bool {
@@ -1464,6 +1488,27 @@ test "SH-128 each configured test hold traces once then asks for its delay, unco
     try withTraceSink(std.testing.io, .bash_cleanup, .{}, tmp.dir, unconfiguredBashCase);
     try withTraceSink(std.testing.io, .dispatch, .{ .retry_recovery_gate_path = try std.fmt.bufPrint(&retry_buffer, "{s}/retry-gate", .{root}) }, tmp.dir, retryCase);
     try withTraceSink(std.testing.io, .bash_cleanup, .{ .bash_reclaim_gate_path = try std.fmt.bufPrint(&bash_buffer, "{s}/bash-gate", .{root}) }, tmp.dir, bashCase);
+}
+
+test "an exhausted-retry hold takes only the allowed transitions" {
+    const Retry = HookProgress.RetryRecovery;
+    const froms = [_]Retry{ .initial, .held, .released };
+    const events = [_]Retry.Event{
+        .{ .retried = .present },
+        .{ .retried = .absent },
+        .{ .released_check = .present },
+        .{ .released_check = .absent },
+    };
+    const expected = [_][events.len]Retry{
+        .{ .held, .initial, .initial, .initial },
+        .{ .held, .held, .held, .released },
+        .{ .released, .released, .released, .released },
+    };
+    for (froms, expected) |from, row| {
+        for (events, row) |event, to| {
+            try std.testing.expectEqual(to, from.next(event));
+        }
+    }
 }
 
 test "SH-124 Host phases only move forward and the phase readers follow them" {

@@ -72,31 +72,66 @@ pub const Transaction = struct {
         fn token(self: *const Offer) []const u8 {
             return self.password[0..self.password_len];
         }
+
+        fn open(epoch: u64, frame: Frame) ?Offer {
+            if (frame.id != null or frame.status != .OK) return null;
+            var offer: Offer = .{ .epoch = epoch, .primary = frame.primary };
+            if (!frame.valid) {
+                offer.discarded = true;
+                return offer;
+            }
+            if (frame.password) |password| {
+                @memcpy(offer.password[0..password.len], password);
+                offer.password_len = password.len;
+            }
+            return offer;
+        }
     };
 
     const Read = struct {
+        const Outcome = union(enum) {
+            receiving,
+            cancelled,
+            failure: Failure,
+
+            const Change = union(enum) { cancel, fail: Failure };
+
+            fn next(self: Outcome, event: Change) Outcome {
+                return switch (event) {
+                    .cancel => .cancelled,
+                    .fail => |reason| switch (self) {
+                        .receiving => .{ .failure = reason },
+                        .cancelled, .failure => self,
+                    },
+                };
+            }
+        };
+
         epoch: u64,
         id: u64,
         mime: Mime,
         content: std.ArrayList(u8) = .empty,
         started: bool = false,
         ignoring_offer: bool = false,
-        outcome: union(enum) { receiving, cancelled, failure: Failure } = .receiving,
+        outcome: Outcome = .receiving,
 
         fn clearPayload(self: *Read, allocator: std.mem.Allocator) void {
             self.content.deinit(allocator);
             self.content = .empty;
         }
 
-        fn cancel(self: *Read, allocator: std.mem.Allocator) void {
+        // Payload is already empty once the outcome leaves .receiving, so clearing on every event is idempotent.
+        fn settle(self: *Read, allocator: std.mem.Allocator, event: Outcome.Change) void {
             self.clearPayload(allocator);
-            self.outcome = .cancelled;
+            self.outcome = self.outcome.next(event);
+        }
+
+        fn cancel(self: *Read, allocator: std.mem.Allocator) void {
+            self.settle(allocator, .cancel);
         }
 
         fn fail(self: *Read, allocator: std.mem.Allocator, reason: Failure) void {
-            if (self.outcome != .receiving) return;
-            self.clearPayload(allocator);
-            self.outcome = .{ .failure = reason };
+            self.settle(allocator, .{ .fail = reason });
         }
 
         fn finish(self: *Read, allocator: std.mem.Allocator) ?Effect {
@@ -154,81 +189,144 @@ pub const Transaction = struct {
         return self.phase != .idle;
     }
 
+    const Event = union(enum) {
+        offer_started: struct { epoch: u64, frame: Frame },
+        offer_ok: struct { epoch: u64, frame: Frame },
+        offer_done,
+        offer_ended,
+        read_done,
+        read_refused: Frame,
+        invalid_frame,
+        aborted,
+        expired: u64,
+        closed,
+    };
+
     pub fn abort(self: *Transaction, allocator: std.mem.Allocator) void {
-        switch (self.phase) {
-            .idle => {},
-            .offer => |*offer| offer.discarded = true,
-            .read => |*read| read.cancel(allocator),
-        }
+        _ = self.step(allocator, .aborted);
     }
 
     pub fn deinit(self: *Transaction, allocator: std.mem.Allocator) void {
-        self.abort(allocator);
-        self.phase = .idle;
+        _ = self.step(allocator, .closed);
     }
 
     pub fn invalidFrame(self: *Transaction, allocator: std.mem.Allocator) void {
-        switch (self.phase) {
-            .idle => {},
-            .offer => |*offer| offer.discarded = true,
-            .read => |*read| read.fail(allocator, .invalid),
-        }
+        _ = self.step(allocator, .invalid_frame);
     }
 
     pub fn expire(self: *Transaction, allocator: std.mem.Allocator, epoch: u64) ?Effect {
-        defer self.deinit(allocator);
-        return switch (self.phase) {
-            .idle => null,
-            .offer => |offer| if (offer.epoch == epoch and !offer.discarded)
-                .{ .failure = .{ .epoch = epoch, .reason = .timed_out } }
-            else
-                null,
-            .read => |*read| blk: {
-                // A late untagged reply cannot be distinguished from the next read.
-                self.require_reply_ids = true;
-                break :blk if (read.epoch == epoch and read.outcome != .cancelled) read.refusal(.timed_out) else null;
-            },
-        };
+        return self.step(allocator, .{ .expired = epoch });
     }
 
     pub fn receive(self: *Transaction, allocator: std.mem.Allocator, payload: []const u8, epoch: u64) ?Effect {
         const frame = Frame.parse(payload);
         if (!frame.is_read) return null;
+        return switch (self.phase) {
+            .idle => self.step(allocator, .{ .offer_started = .{ .epoch = epoch, .frame = frame } }),
+            .offer => self.receiveOffer(allocator, frame, epoch),
+            .read => self.receiveRead(allocator, frame, epoch),
+        };
+    }
 
-        switch (self.phase) {
-            .idle => self.beginOffer(frame, epoch),
-            .offer => return self.receiveOffer(frame, epoch),
-            .read => return self.receiveRead(allocator, frame, epoch),
+    // The only assignment site for `phase`: every phase change is one arm of this table.
+    fn step(self: *Transaction, allocator: std.mem.Allocator, event: Event) ?Effect {
+        switch (event) {
+            .offer_started => |started| switch (self.phase) {
+                .idle => if (Offer.open(started.epoch, started.frame)) |offer| {
+                    self.phase = .{ .offer = offer };
+                },
+                else => unreachable,
+            },
+            .offer_ok => |ok| switch (self.phase) {
+                .offer => |*offer| {
+                    if (self.require_reply_ids and offer.password_len == 0 and ok.frame.valid and ok.frame.password != null) {
+                        if (Offer.open(ok.epoch, ok.frame)) |reopened| {
+                            self.phase = .{ .offer = reopened };
+                        }
+                    } else offer.discarded = true;
+                },
+                else => unreachable,
+            },
+            .offer_done => switch (self.phase) {
+                .offer => |completed| {
+                    self.phase = .idle;
+                    if (completed.discarded) return null;
+                    const mime = completed.preferred orelse return null;
+                    if (mime == .tiff) return if (completed.primary) null else .{ .local_image = completed.epoch };
+                    self.next_id +%= 1;
+                    const request = makeRequest(self.next_id, completed.primary, completed.token(), mime);
+                    self.phase = .{ .read = .{ .epoch = completed.epoch, .id = self.next_id, .mime = mime } };
+                    return .{ .read = request };
+                },
+                else => unreachable,
+            },
+            .offer_ended => switch (self.phase) {
+                .offer => self.phase = .idle,
+                else => unreachable,
+            },
+            .read_done => switch (self.phase) {
+                .read => |*read| {
+                    const effect = read.finish(allocator);
+                    self.phase = .idle;
+                    return effect;
+                },
+                else => unreachable,
+            },
+            .read_refused => |frame| switch (self.phase) {
+                .read => |*read| {
+                    read.fail(allocator, .unavailable);
+                    // A valid terminal refusal in place of OK has no DONE.
+                    if (!frame.valid or read.started) return null;
+                    const effect = read.finish(allocator);
+                    self.phase = .idle;
+                    return effect;
+                },
+                else => unreachable,
+            },
+            .invalid_frame => switch (self.phase) {
+                .idle => {},
+                .offer => |*offer| offer.discarded = true,
+                .read => |*read| read.fail(allocator, .invalid),
+            },
+            .aborted => switch (self.phase) {
+                .idle => {},
+                .offer => |*offer| offer.discarded = true,
+                .read => |*read| read.cancel(allocator),
+            },
+            .expired => |epoch| {
+                defer _ = self.step(allocator, .closed);
+                return switch (self.phase) {
+                    .idle => null,
+                    .offer => |offer| if (offer.epoch == epoch and !offer.discarded)
+                        .{ .failure = .{ .epoch = epoch, .reason = .timed_out } }
+                    else
+                        null,
+                    .read => |*read| blk: {
+                        // A late untagged reply cannot be distinguished from the next read.
+                        self.require_reply_ids = true;
+                        break :blk if (read.epoch == epoch and read.outcome != .cancelled) read.refusal(.timed_out) else null;
+                    },
+                };
+            },
+            .closed => {
+                switch (self.phase) {
+                    .idle, .offer => {},
+                    .read => |*read| read.cancel(allocator),
+                }
+                self.phase = .idle;
+            },
         }
         return null;
     }
 
-    fn beginOffer(self: *Transaction, frame: Frame, epoch: u64) void {
-        if (frame.id != null or frame.status != .OK) return;
-        self.phase = .{ .offer = .{ .epoch = epoch, .primary = frame.primary } };
-        const offer = &self.phase.offer;
-        if (!frame.valid) {
-            offer.discarded = true;
-            return;
-        }
-        if (frame.password) |password| {
-            @memcpy(offer.password[0..password.len], password);
-            offer.password_len = password.len;
-        }
-    }
-
-    fn receiveOffer(self: *Transaction, frame: Frame, epoch: u64) ?Effect {
+    fn receiveOffer(self: *Transaction, allocator: std.mem.Allocator, frame: Frame, epoch: u64) ?Effect {
         if (frame.id != null) return null;
         const offer = &self.phase.offer;
         if (!frame.valid or epoch != offer.epoch or
             (frame.password != null and !eql(frame.password.?, offer.token()))) offer.discarded = true;
 
         switch (frame.status orelse return null) {
-            .OK => {
-                if (self.require_reply_ids and offer.password_len == 0 and frame.valid and frame.password != null) {
-                    self.beginOffer(frame, epoch);
-                } else offer.discarded = true;
-            },
+            .OK => return self.step(allocator, .{ .offer_ok = .{ .epoch = epoch, .frame = frame } }),
             .DATA => {
                 if (offer.discarded) return null;
                 if (offer.listed or !eql(frame.mime orelse "", "Lg==")) {
@@ -247,18 +345,8 @@ pub const Transaction = struct {
                 };
                 offer.preferred = preferredMime(list);
             },
-            .DONE => {
-                const completed = offer.*;
-                self.phase = .idle;
-                if (completed.discarded) return null;
-                const mime = completed.preferred orelse return null;
-                if (mime == .tiff) return if (completed.primary) null else .{ .local_image = completed.epoch };
-                self.next_id +%= 1;
-                const request = makeRequest(self.next_id, completed.primary, completed.token(), mime);
-                self.phase = .{ .read = .{ .epoch = completed.epoch, .id = self.next_id, .mime = mime } };
-                return .{ .read = request };
-            },
-            else => self.phase = .idle,
+            .DONE => return self.step(allocator, .offer_done),
+            else => return self.step(allocator, .offer_ended),
         }
         return null;
     }
@@ -282,18 +370,8 @@ pub const Transaction = struct {
                 const failure = if (!read.started) .invalid else read.append(allocator, frame);
                 if (failure) |reason| read.fail(allocator, reason);
             },
-            .DONE => {
-                defer self.phase = .idle;
-                return read.finish(allocator);
-            },
-            else => {
-                read.fail(allocator, .unavailable);
-                // A valid terminal refusal in place of OK has no DONE.
-                if (frame.valid and !read.started) {
-                    defer self.phase = .idle;
-                    return read.finish(allocator);
-                }
-            },
+            .DONE => return self.step(allocator, .read_done),
+            else => return self.step(allocator, .{ .read_refused = frame }),
         }
         return null;
     }
@@ -682,4 +760,278 @@ test "SUI-118 clipboard reads keep data within their byte bounds" {
         try testing.expectEqual(Failure.unavailable, transaction.receive(allocator, "type=read:status=DONE", 1).?.failure.reason);
         try testing.expect(!transaction.pending());
     }
+}
+
+fn expectPhase(transaction: *const Transaction, expected: std.meta.Tag(@TypeOf(transaction.phase))) !void {
+    try testing.expectEqual(expected, std.meta.activeTag(transaction.phase));
+}
+
+fn startTestRead(transaction: *Transaction) !void {
+    const effect = try testOffer(transaction, 1, "text/plain");
+    try testing.expectEqual(.read, std.meta.activeTag(effect orelse return error.TestUnexpectedResult));
+    try expectPhase(transaction, .read);
+}
+
+test "clipboard transaction phase takes only the allowed (state, event) transitions" {
+    // idle: an OK reply without a reply id opens an offer; other statuses and reply ids do not
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, "type=read:status=OK");
+        try expectPhase(&transaction, .offer);
+    }
+    for ([_][]const u8{ "type=read:status=DONE", "type=read:id=1:status=OK" }) |payload| {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, payload);
+        try expectPhase(&transaction, .idle);
+    }
+    // idle: invalid_frame, aborted, expired and closed are no-ops
+    {
+        var transaction: Transaction = .{};
+        transaction.invalidFrame(testing.allocator);
+        transaction.abort(testing.allocator);
+        try testing.expectEqual(null, transaction.expire(testing.allocator, 1));
+        transaction.deinit(testing.allocator);
+        try expectPhase(&transaction, .idle);
+    }
+    // offer: a malformed opening reply is discarded, so its DONE yields nothing
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, "type=read:status=OK:pw=!!!");
+        try expectPhase(&transaction, .offer);
+        try testing.expectEqual(null, transaction.receive(testing.allocator, "type=read:status=DONE", 1));
+        try expectPhase(&transaction, .idle);
+    }
+    // offer: a second OK without a reply password is discarded when no reply ids are required
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, "type=read:status=OK");
+        try testInput(&transaction, 1, "type=read:status=OK");
+        try expectPhase(&transaction, .offer);
+        try testing.expectEqual(null, transaction.receive(testing.allocator, "type=read:status=DONE", 1));
+        try expectPhase(&transaction, .idle);
+    }
+    // offer: once an expired read requires reply ids, an OK with a password reopens the offer
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        const expired = transaction.expire(testing.allocator, 1);
+        try testing.expectEqual(.failure, std.meta.activeTag(expired orelse return error.TestUnexpectedResult));
+        try expectPhase(&transaction, .idle);
+        try testInput(&transaction, 1, "type=read:status=OK");
+        try testInput(&transaction, 1, "type=read:status=OK:pw=YWJj");
+        try expectPhase(&transaction, .offer);
+        try testChunk(&transaction, 1, "type=read:status=DATA:mime=Lg==;", "text/plain");
+        const effect = transaction.receive(testing.allocator, "type=read:status=DONE", 1);
+        try testing.expectEqual(.read, std.meta.activeTag(effect orelse return error.TestUnexpectedResult));
+        try expectPhase(&transaction, .read);
+    }
+    // offer: with reply ids required, an OK without a password discards the offer
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        _ = transaction.expire(testing.allocator, 1);
+        try testInput(&transaction, 1, "type=read:status=OK");
+        try testInput(&transaction, 1, "type=read:status=OK");
+        try testing.expectEqual(null, transaction.receive(testing.allocator, "type=read:status=DONE", 1));
+        try expectPhase(&transaction, .idle);
+    }
+    // offer_done: a preferred tiff is a local image unless the offer is primary
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, "type=read:status=OK");
+        try testChunk(&transaction, 1, "type=read:status=DATA:mime=Lg==;", "image/tiff");
+        const effect = transaction.receive(testing.allocator, "type=read:status=DONE", 1);
+        try testing.expectEqual(.local_image, std.meta.activeTag(effect orelse return error.TestUnexpectedResult));
+        try expectPhase(&transaction, .idle);
+    }
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, "type=read:status=OK:loc=primary");
+        try testChunk(&transaction, 1, "type=read:status=DATA:mime=Lg==;", "image/tiff");
+        try testing.expectEqual(null, transaction.receive(testing.allocator, "type=read:status=DONE", 1));
+        try expectPhase(&transaction, .idle);
+    }
+    // offer_done: no preferred mime leaves idle without a read
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testing.expectEqual(null, try testOffer(&transaction, 1, "text/x-other"));
+        try expectPhase(&transaction, .idle);
+    }
+    // offer_ended: a status that is neither OK, DATA nor DONE ends the offer
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, "type=read:status=OK");
+        try testing.expectEqual(null, transaction.receive(testing.allocator, "type=read:status=ENOSYS", 1));
+        try expectPhase(&transaction, .idle);
+    }
+    // offer: invalid_frame and aborted discard the offer but keep it pending until its DONE
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, "type=read:status=OK");
+        transaction.invalidFrame(testing.allocator);
+        try expectPhase(&transaction, .offer);
+        transaction.abort(testing.allocator);
+        try expectPhase(&transaction, .offer);
+        try testing.expectEqual(null, transaction.receive(testing.allocator, "type=read:status=DONE", 1));
+        try expectPhase(&transaction, .idle);
+    }
+    // offer expired: a live offer of this epoch times out; a discarded offer or another epoch only closes
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, "type=read:status=OK");
+        const effect = transaction.expire(testing.allocator, 1);
+        try testing.expectEqual(.failure, std.meta.activeTag(effect orelse return error.TestUnexpectedResult));
+        try expectPhase(&transaction, .idle);
+    }
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, "type=read:status=OK");
+        transaction.invalidFrame(testing.allocator);
+        try testing.expectEqual(null, transaction.expire(testing.allocator, 1));
+        try expectPhase(&transaction, .idle);
+    }
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try testInput(&transaction, 1, "type=read:status=OK");
+        try testing.expectEqual(null, transaction.expire(testing.allocator, 2));
+        try expectPhase(&transaction, .idle);
+    }
+    // offer: closed returns to idle
+    {
+        var transaction: Transaction = .{};
+        try testInput(&transaction, 1, "type=read:status=OK");
+        transaction.deinit(testing.allocator);
+        try expectPhase(&transaction, .idle);
+    }
+    // read: DONE after data delivers the payload and returns to idle
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        try testInput(&transaction, 1, "type=read:id=1:status=OK");
+        try testInput(&transaction, 1, "type=read:id=1:status=DATA:mime=dGV4dC9wbGFpbg==;aGk=");
+        const effect = transaction.receive(testing.allocator, "type=read:id=1:status=DONE", 1);
+        const result = effect orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(.text, std.meta.activeTag(result));
+        try testing.expectEqualStrings("hi", result.text.bytes);
+        testing.allocator.free(result.text.bytes);
+        try expectPhase(&transaction, .idle);
+    }
+    // read: aborted cancels the read but it stays pending until its DONE
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        transaction.abort(testing.allocator);
+        try expectPhase(&transaction, .read);
+        try testing.expectEqual(null, transaction.receive(testing.allocator, "type=read:id=1:status=DONE", 1));
+        try expectPhase(&transaction, .idle);
+    }
+    // read: a valid refusal before OK is terminal
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        const effect = transaction.receive(testing.allocator, "type=read:id=1:status=EIO", 1);
+        const result = effect orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(.failure, std.meta.activeTag(result));
+        try testing.expectEqual(Failure.unavailable, result.failure.reason);
+        try expectPhase(&transaction, .idle);
+    }
+    // read: a refusal after OK is not terminal, and the first failure is kept
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        try testInput(&transaction, 1, "type=read:id=1:status=OK");
+        try testing.expectEqual(null, transaction.receive(testing.allocator, "type=read:id=1:status=EIO", 1));
+        try expectPhase(&transaction, .read);
+        const effect = transaction.receive(testing.allocator, "type=read:id=1:status=DONE", 1);
+        const result = effect orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Failure.unavailable, result.failure.reason);
+        try expectPhase(&transaction, .idle);
+    }
+    // read: an invalid refusal fails the read first, so it is not terminal and reports invalid
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        try testing.expectEqual(null, transaction.receive(testing.allocator, "type=read:id=1:status=EIO:bogus", 1));
+        try expectPhase(&transaction, .read);
+        const effect = transaction.receive(testing.allocator, "type=read:id=1:status=DONE", 1);
+        const result = effect orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Failure.invalid, result.failure.reason);
+        try expectPhase(&transaction, .idle);
+    }
+    // read: invalid_frame fails the read but it stays pending until its DONE
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        transaction.invalidFrame(testing.allocator);
+        try expectPhase(&transaction, .read);
+        const effect = transaction.receive(testing.allocator, "type=read:id=1:status=DONE", 1);
+        const result = effect orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Failure.invalid, result.failure.reason);
+        try expectPhase(&transaction, .idle);
+    }
+    // read expired: a live read of this epoch is refused as timed out; a cancelled or other-epoch read only closes
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        const effect = transaction.expire(testing.allocator, 1);
+        const result = effect orelse return error.TestUnexpectedResult;
+        try testing.expectEqual(Failure.timed_out, result.failure.reason);
+        try expectPhase(&transaction, .idle);
+    }
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        transaction.abort(testing.allocator);
+        try testing.expectEqual(null, transaction.expire(testing.allocator, 1));
+        try expectPhase(&transaction, .idle);
+    }
+    {
+        var transaction: Transaction = .{};
+        defer transaction.deinit(testing.allocator);
+        try startTestRead(&transaction);
+        try testing.expectEqual(null, transaction.expire(testing.allocator, 2));
+        try expectPhase(&transaction, .idle);
+    }
+    // read: closed cancels and returns to idle
+    {
+        var transaction: Transaction = .{};
+        try startTestRead(&transaction);
+        transaction.deinit(testing.allocator);
+        try expectPhase(&transaction, .idle);
+    }
+}
+
+test "clipboard read outcome: cancel wins and the first failure is kept" {
+    const Outcome = Transaction.Read.Outcome;
+    const receiving: Outcome = .receiving;
+    const cancelled: Outcome = .cancelled;
+    const failed: Outcome = .{ .failure = .invalid };
+    try testing.expectEqualDeep(Outcome.cancelled, receiving.next(.cancel));
+    try testing.expectEqualDeep(Outcome{ .failure = .invalid }, receiving.next(.{ .fail = .invalid }));
+    try testing.expectEqualDeep(Outcome.cancelled, cancelled.next(.cancel));
+    try testing.expectEqualDeep(Outcome.cancelled, cancelled.next(.{ .fail = .invalid }));
+    try testing.expectEqualDeep(Outcome.cancelled, failed.next(.cancel));
+    try testing.expectEqualDeep(Outcome{ .failure = .invalid }, failed.next(.{ .fail = .timed_out }));
 }
