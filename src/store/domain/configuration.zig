@@ -1271,7 +1271,6 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         },
         .clear => next.output_schema_id = null,
     }
-    // Tool rows name the declared app set when one is declared, else the lane's set.
     const app_set = if (reads.apps.declaration != null) reads.apps.set_id orelse 0 else reads.lane.set;
     if (creating or configuration.tools.state == .value) {
         const tools = &(reads.tools orelse return error.CorruptStore);
