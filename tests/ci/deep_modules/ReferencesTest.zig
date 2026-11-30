@@ -219,3 +219,41 @@ test "an anytype parameter takes the one type its production calls agree on, and
         try testing.expect(ref.holder != loaded.item("src/main.zig", "esc"));
     }
 }
+
+const member_source =
+    \\pub fn begin() void {}
+    \\pub const Thing = struct { n: u8 };
+    \\pub const Step = enum { begin, commit };
+    \\pub const Event = union(enum) { begin: u8, commit };
+    \\pub const Wrap = struct { Thing };
+    \\
+;
+
+fn hasRef(refs: []const References.Reference, item: ItemId) bool {
+    for (refs) |ref| {
+        if (ref.item == item) return true;
+    }
+    return false;
+}
+
+test "an enum member named like a function in the same file is not a use of that function" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = member_source }}, "src/main.zig");
+    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+
+    const begin = loaded.item("src/main.zig", "begin");
+    try testing.expect(!hasRef(refs, begin));
+}
+
+test "a tuple struct's field type is still a use" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const loaded = try Fixture.load(a, &.{.{ .path = "src/main.zig", .text = member_source }}, "src/main.zig");
+    const refs = try References.collect(a, &loaded.sources, &loaded.items);
+
+    const thing = loaded.item("src/main.zig", "Thing");
+    try testing.expect(hasRef(refs, thing));
+}
