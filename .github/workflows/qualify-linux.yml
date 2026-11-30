@@ -72,6 +72,13 @@ jobs:
             echo "::group::$arm fixture index DDL"
             export RUI_UNIT_MYSQL_BATCH_FIXTURE_INDEXES=0
             if [ "$arm" = grouped ]; then export RUI_UNIT_MYSQL_BATCH_FIXTURE_INDEXES=1; fi
+            PYTHONPATH=tests/integration python3 -B - <<'PY_INNER'
+          import host_process
+          import os
+          mode = os.environ["RUI_UNIT_MYSQL_BATCH_FIXTURE_INDEXES"]
+          host_process.enter()
+          assert os.environ.get("RUI_UNIT_MYSQL_BATCH_FIXTURE_INDEXES") == mode, mode
+          PY_INNER
             docker exec -e MYSQL_PWD "$server" mysql -uroot -NB -e "
               SELECT @@innodb_flush_log_at_trx_commit, @@sync_binlog;
               UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME='events_statements_cpu';
@@ -89,7 +96,7 @@ jobs:
               FROM performance_schema.events_statements_summary_global_by_event_name
               WHERE EVENT_NAME IN ('statement/sql/create_index','statement/sql/alter_table',
                 'statement/sql/create_table','statement/sql/create_trigger','statement/sql/select')
-              ORDER BY EVENT_NAME;"
+              ORDER BY EVENT_NAME;" | tee "$item/ddl.tsv"
             echo "::endgroup::"
             test "$status" -eq 0
             python3 -B tests/ci/live_engine_step.py verify mysql | tee "$item/accepted"
@@ -98,3 +105,17 @@ jobs:
             trap - EXIT
           done
           cmp "$results/control/accepted" "$results/grouped/accepted"
+          python3 -B - "$results" <<'PY_INNER'
+          from pathlib import Path
+          import sys
+
+          results = Path(sys.argv[1])
+          control, grouped = (
+              {name: int(count) for line in (results / arm / "ddl.tsv").read_text().splitlines()
+               for name, count, *_ in [line.split("\t")]}
+              for arm in ("control", "grouped")
+          )
+          index = "statement/sql/create_index"
+          alter = "statement/sql/alter_table"
+          assert grouped[index] < control[index] and grouped[alter] > control[alter], (control, grouped)
+          PY_INNER
