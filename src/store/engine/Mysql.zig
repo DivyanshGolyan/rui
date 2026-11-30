@@ -539,8 +539,7 @@ pub fn queueCommit(self: *Mysql) Failure!void {
         try self.finishPass();
     }
     try self.appendControls();
-    self.state.connection.batch().writeAll("COMMIT;") catch return error.BindFailed;
-    self.state.connection.markCommit();
+    self.state.connection.writeCommit() catch return error.BindFailed;
     self.state.prefix_results += 1;
     self.state.commit_result = self.state.prefix_results;
     self.state.committing = true;
@@ -556,8 +555,7 @@ pub fn appendCommit(self: *Mysql) bool {
     std.debug.assert(s.inline_commit == .none);
     if (s.failure != null or s.long_query or s.unguarded or s.commit_result != 0) return false;
     if (s.begin == .none or s.begin == .pending or 8 > s.connection.batchRoom()) return false;
-    s.connection.batch().writeAll("COMMIT;") catch return false;
-    s.connection.markCommit();
+    s.connection.writeCommit() catch return false;
     s.committing = true;
     s.inline_commit = .buffered;
     return true;

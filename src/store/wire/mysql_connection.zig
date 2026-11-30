@@ -57,7 +57,7 @@ pub const Connection = struct {
     handshake: [mysql.send_buffer_min]u8,
     send_buffer: [prefix_len + batch_bytes]u8,
     writer: std.Io.Writer,
-    /// Where the COMMIT ends in the batch, recorded by `markCommit`.
+    /// Where the COMMIT ends in the batch, recorded by `writeCommit`.
     commit_mark: usize = 0,
     /// Where the last sent batch ended, recorded by `sendBatch` or `markSentAtCommit`.
     sent_mark: usize = 0,
@@ -194,8 +194,9 @@ pub const Connection = struct {
         self.writer.end = 0;
     }
 
-    /// Records that the COMMIT ends at the current batch end.
-    pub fn markCommit(self: *Connection) void {
+    /// Appends the COMMIT to the batch and records where it ends, the boundary a lost commit's later reads are recovered from.
+    pub fn writeCommit(self: *Connection) std.Io.Writer.Error!void {
+        try self.batch().writeAll("COMMIT;");
         self.commit_mark = self.writer.end;
     }
 
@@ -224,11 +225,11 @@ pub const Connection = struct {
     }
 
     pub fn sendBatch(self: *Connection) Error!void {
+        self.sent_mark = self.writer.end;
         if (self.lost) return error.ConnectionLost;
         errdefer self.lost = true;
         std.debug.assert(self.isReady() and self.stream_left == null and self.batchLen() > 0);
         const end = self.writer.end;
-        self.sent_mark = end;
         self.writer.end = 0;
         self.send_buffer[0..prefix_len].* = self.client.query(end - prefix_len) catch unreachable;
         self.queries += 1;
@@ -821,15 +822,17 @@ test "a statement longer than the send buffer streams behind its length, and a b
     long[3] = 0;
     long[4] = 3;
     for (long[prefix_len..], 0..) |*byte, i| byte.* = 'a' + @as(u8, @intCast(i % 26));
-    const batch_text = "SET @a=1;SET @b=2";
+    const batch_text = "SET @a=1;COMMIT;SET @b=2";
     const batched = [_]u8{ batch_text.len + 1, 0, 0, 0, 3 } ++ batch_text.*;
     const first_ok = okPacket(1, 0, false);
     const more_ok = okPacket(1, 0, true);
-    const last_ok = okPacket(2, 0, false);
+    const commit_ok = okPacket(2, 0, true);
+    const last_ok = okPacket(3, 0, false);
     const steps = cached_login ++ [_]Peer.Step{
         .{ .expect = long },     .{ .send = &first_ok },
         .{ .expect = &batched }, .{ .send = &more_ok },
-        .{ .send = &last_ok },   .{ .expect = &quit },
+        .{ .send = &commit_ok }, .{ .send = &last_ok },
+        .{ .expect = &quit },
     };
 
     var tmp = std.testing.tmpDir(.{});
@@ -849,7 +852,7 @@ test "a statement longer than the send buffer streams behind its length, and a b
         transcript.untilReady(connection) catch |err| break :drive err;
         const w = connection.batch();
         w.writeAll("SET @a=1;") catch |err| break :drive err;
-        connection.markCommit();
+        connection.writeCommit() catch |err| break :drive err;
         w.writeAll("SET @b=2") catch |err| break :drive err;
         std.testing.expectEqual(batch_bytes - batch_text.len, connection.batchRoom()) catch |err| break :drive err;
         connection.sendBatch() catch |err| break :drive err;
@@ -862,7 +865,7 @@ test "a statement longer than the send buffer streams behind its length, and a b
     };
     try peer.join();
     try driven;
-    try std.testing.expectEqualStrings("ok 0\nok 0 more\nok 0", transcript.text.written());
+    try std.testing.expectEqualStrings("ok 0\nok 0 more\nok 0 more\nok 0", transcript.text.written());
 }
 
 test "no byte within the deadline loses the connection" {
@@ -924,16 +927,22 @@ test "launch password is erased even when MySQL login options are refused" {
     for (connection.handshake) |byte| try std.testing.expectEqual(@as(u8, 0), byte);
 }
 
-test "a dropped COMMIT tail leaves nothing to copy, and a discarded batch leaves none" {
+test "a lost send keeps the COMMIT tail recoverable, a dropped tail leaves nothing to copy, and a discarded batch leaves none" {
     const connection = try std.testing.allocator.create(Connection);
     defer std.testing.allocator.destroy(connection);
     connection.settings = "";
     connection.writer = .{ .vtable = &.{ .drain = Connection.drain }, .buffer = &connection.send_buffer };
     connection.writer.end = connection.headLen();
     try connection.writer.writeAll("SELECT 1;");
-    connection.markCommit();
+    connection.commit_mark = connection.writer.end;
     try connection.writer.writeAll("SELECT 2;");
     try std.testing.expectEqual(@as(usize, 18), connection.batchLen());
+    // A connection already lost still records how far the batch reached, so the tail after the COMMIT is recoverable.
+    connection.lost = true;
+    try std.testing.expectError(error.ConnectionLost, connection.sendBatch());
+    const tail = connection.copyCommitTail(std.testing.allocator).?;
+    defer std.testing.allocator.free(tail);
+    try std.testing.expectEqualStrings("SELECT 2;", tail);
     connection.dropCommitTail();
     try std.testing.expectEqual(@as(usize, 9), connection.batchLen());
     connection.markSentAtCommit();
