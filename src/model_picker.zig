@@ -173,14 +173,14 @@ pub fn limitNote(buffer: *[max_limit_note]u8, serving: Providers, provider: conn
 
 fn sameAccount(name: *const connection.Name) ?connection.Name {
     const provider = provider_route.builtInOf(name.*) orelse return null;
-    return provider_route.nameOf(provider.sameAccount() orelse return null);
+    return provider_route.nameOf(provider.facts().same_account orelse return null);
 }
 
 fn signInWords(name: *const connection.Name) [2][]const u8 {
     const provider = provider_route.builtInOf(name.*) orelse return .{ name.slice(), name.slice() };
-    const label = provider.signIn();
+    const label = provider.facts().sign_in;
     const first = label[0 .. std.mem.indexOfScalar(u8, label, ' ') orelse label.len];
-    return .{ first, if (provider.sameAccount() != null) name.slice() else first };
+    return .{ first, if (provider.facts().same_account != null) name.slice() else first };
 }
 
 pub fn read(gpa: std.mem.Allocator, providers: []const u8) error{ OutOfMemory, InvalidModelList }!Menu {

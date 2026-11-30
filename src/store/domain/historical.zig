@@ -2058,11 +2058,15 @@ const group_sources = rsql.Read(.{
     .cardinality = .each,
 });
 
+fn actionCompleteSql(comptime action: []const u8) []const u8 {
+    return "(" ++ action ++ ".background_position IS NOT NULL OR " ++ action ++ ".resolution_code IS NOT NULL)";
+}
+
 const group_calls = rsql.Read(.{
     .sql = "WITH sources AS (SELECT source.operation_id " ++ group_sources_from ++ ") " ++
         "SELECT sources.operation_id AS source,proposed.call_ordinal AS ordinal,item.item_ordinal,item.item_kind," ++
         "" ++ tool_fulfillment.positionSql("tool_call", "action") ++ " AS accepted_position," ++
-        "CASE WHEN tool_call.rejection_code IS NOT NULL OR (" ++ tool_fulfillment.actionCompleteSql("action") ++ " AND " ++
+        "CASE WHEN tool_call.rejection_code IS NOT NULL OR (" ++ actionCompleteSql("action") ++ " AND " ++
         "action.session_ref=op.session_ref AND action.tool_kind=tool_call.action_kind) THEN 1 ELSE 0 END AS outcome_consistent," ++
         "result.private AS result_private," ++ reads_domain.proposal_columns ++ " " ++
         "FROM sources JOIN model_tool_call proposed ON proposed.operation_id=sources.operation_id " ++

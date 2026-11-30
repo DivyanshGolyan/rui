@@ -119,8 +119,8 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
                         .openai => unreachable,
                     },
                 },
-                .label = named.shown(),
-                .codec = named.codec(),
+                .label = named.facts().shown,
+                .codec = named.facts().codec,
                 .web_search = named.runsTool("web_search"),
                 .live_list = named.facts().model_list == .live,
             }) catch unreachable;
@@ -792,7 +792,7 @@ test "a connection keeps its own facts under a built-in name, and a built-in ent
     try std.testing.expect(!served.runsTool("openai", "web_search"));
     try std.testing.expectEqual(provider_name.Codec.@"openai-responses/1", served.codecOf("beta").?);
     try std.testing.expect(served.runsTool("beta", "web_search"));
-    try std.testing.expectEqual(Provider.codex.codec(), served.codecOf("codex").?);
+    try std.testing.expectEqual(Provider.codex.facts().codec, served.codecOf("codex").?);
     try std.testing.expectEqual(Provider.codex.runsTool("web_search"), served.runsTool("codex", "web_search"));
 }
 

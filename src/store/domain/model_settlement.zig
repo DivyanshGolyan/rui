@@ -186,7 +186,7 @@ const attempt_facts = rsql.Read(.{
         "CASE WHEN ?2 THEN EXISTS(SELECT 1 FROM turn t WHERE t.turn_id=o.turn_id AND t.outcome_code IS NULL " ++
         "AND t.operation_id=o.operation_id) ELSE 0 END AS turn_open," ++
         "CASE WHEN ?3 THEN " ++ turn_domain.unowedChildrenSql("o.session_ref") ++ " ELSE 0 END AS unowed_children " ++
-        "FROM model_operation o LEFT JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
+        "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64, closes: bool, context_full: bool = false },
     .Row = struct {
         turn_id: i64,
@@ -212,7 +212,7 @@ fn currentAttempt(facts: *const attempt_facts.Result, binding: AttemptBinding) e
 
 const attempt_session = rsql.Read(.{
     .sql = "SELECT " ++ standing_columns ++ "," ++ rsql.session_head_columns ++ " " ++
-        "FROM model_operation o LEFT JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
+        "FROM model_operation o JOIN session s ON s.session_ref=o.session_ref WHERE o.operation_id=?1",
     .Args = struct { operation_id: u64 },
     .Row = struct { turn_id: i64, attempt_ordinal: i64, resolved: bool, interrupted: bool, session: rsql.SessionHead },
     .cardinality = .optional,

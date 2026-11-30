@@ -1147,15 +1147,15 @@ pub fn pn(provider: provider_name.Provider) Provider {
 }
 
 fn shownOf(name: Provider) []const u8 {
-    return if (provider_route.builtInOf(name)) |built_in| built_in.shown() else name.slice();
+    return if (provider_route.builtInOf(name)) |built_in| built_in.facts().shown else name.slice();
 }
 
 fn loginOf(name: Provider) ?[]const u8 {
-    return if (provider_route.builtInOf(name)) |built_in| built_in.login() else null;
+    return if (provider_route.builtInOf(name)) |built_in| built_in.facts().login else null;
 }
 
 fn usageOf(name: Provider) ?[]const u8 {
-    return if (provider_route.builtInOf(name)) |built_in| built_in.usage() else null;
+    return if (provider_route.builtInOf(name)) |built_in| built_in.facts().usage else null;
 }
 
 pub const Default = struct {

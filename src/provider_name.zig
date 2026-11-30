@@ -8,30 +8,6 @@ pub const Provider = enum {
     openai,
     chatgpt,
 
-    pub fn codec(self: Provider) Codec {
-        return self.facts().codec;
-    }
-
-    pub fn shown(self: Provider) []const u8 {
-        return self.facts().shown;
-    }
-
-    pub fn signIn(self: Provider) []const u8 {
-        return self.facts().sign_in;
-    }
-
-    pub fn login(self: Provider) ?[]const u8 {
-        return self.facts().login;
-    }
-
-    pub fn usage(self: Provider) ?[]const u8 {
-        return self.facts().usage;
-    }
-
-    pub fn sameAccount(self: Provider) ?Provider {
-        return self.facts().same_account;
-    }
-
     pub fn runsTool(self: Provider, name: []const u8) bool {
         for (self.facts().runs_tools) |tool| if (std.mem.eql(u8, tool, name)) return true;
         return false;
@@ -73,36 +49,38 @@ test "every OpenAI provider runs web_search, and none runs bash" {
 
 test "every provider's name reads apart, its sign-in reads the same exactly within its account, and its login is a terminal command" {
     for (std.enums.values(Provider), 0..) |provider, at| {
+        const facts = provider.facts();
         for (std.enums.values(Provider)[at + 1 ..]) |other| {
-            const one_account = provider.sameAccount() == other;
-            try std.testing.expectEqual(one_account, std.mem.eql(u8, provider.signIn(), other.signIn()));
-            try std.testing.expect(!std.mem.eql(u8, provider.shown(), other.shown()));
-            if (provider.login()) |command| try std.testing.expect(!std.mem.eql(u8, command, other.login() orelse ""));
+            const other_facts = other.facts();
+            const one_account = facts.same_account == other;
+            try std.testing.expectEqual(one_account, std.mem.eql(u8, facts.sign_in, other_facts.sign_in));
+            try std.testing.expect(!std.mem.eql(u8, facts.shown, other_facts.shown));
+            if (facts.login) |command| try std.testing.expect(!std.mem.eql(u8, command, other_facts.login orelse ""));
         }
-        if (provider.login()) |command| try std.testing.expect(std.mem.startsWith(u8, command, "rui auth login "));
-        try std.testing.expect(std.ascii.findIgnoreCase(provider.signIn(), "codex") == null);
-        try std.testing.expect(std.ascii.findIgnoreCase(provider.shown(), "codex") == null);
+        if (facts.login) |command| try std.testing.expect(std.mem.startsWith(u8, command, "rui auth login "));
+        try std.testing.expect(std.ascii.findIgnoreCase(facts.sign_in, "codex") == null);
+        try std.testing.expect(std.ascii.findIgnoreCase(facts.shown, "codex") == null);
     }
-    try std.testing.expectEqualStrings("ChatGPT", Provider.codex.signIn());
-    try std.testing.expectEqualStrings("ChatGPT (device code)", Provider.codex.shown());
-    try std.testing.expectEqualStrings("ChatGPT", Provider.chatgpt.signIn());
-    try std.testing.expectEqualStrings("API key", Provider.openai.signIn());
-    try std.testing.expectEqualStrings("rui auth login chatgpt --device-code", Provider.codex.login().?);
-    try std.testing.expectEqualStrings("rui auth login chatgpt", Provider.chatgpt.login().?);
-    try std.testing.expectEqualStrings("rui auth login openai", Provider.openai.login().?);
+    try std.testing.expectEqualStrings("ChatGPT", Provider.codex.facts().sign_in);
+    try std.testing.expectEqualStrings("ChatGPT (device code)", Provider.codex.facts().shown);
+    try std.testing.expectEqualStrings("ChatGPT", Provider.chatgpt.facts().sign_in);
+    try std.testing.expectEqualStrings("API key", Provider.openai.facts().sign_in);
+    try std.testing.expectEqualStrings("rui auth login chatgpt --device-code", Provider.codex.facts().login.?);
+    try std.testing.expectEqualStrings("rui auth login chatgpt", Provider.chatgpt.facts().login.?);
+    try std.testing.expectEqualStrings("rui auth login openai", Provider.openai.facts().login.?);
 }
 
 test "two providers share an account only as each other's, and only as sign-ins" {
     for (std.enums.values(Provider)) |provider| {
-        const other = provider.sameAccount() orelse continue;
+        const other = provider.facts().same_account orelse continue;
         try std.testing.expect(other != provider);
-        try std.testing.expectEqual(@as(?Provider, provider), other.sameAccount());
+        try std.testing.expectEqual(@as(?Provider, provider), other.facts().same_account);
         try std.testing.expectEqual(Facts.Credential.sign_in, provider.facts().credential);
         try std.testing.expectEqual(Facts.Credential.sign_in, other.facts().credential);
     }
-    try std.testing.expectEqual(@as(?Provider, .chatgpt), Provider.codex.sameAccount());
-    try std.testing.expectEqual(@as(?Provider, .codex), Provider.chatgpt.sameAccount());
-    try std.testing.expectEqual(@as(?Provider, null), Provider.openai.sameAccount());
+    try std.testing.expectEqual(@as(?Provider, .chatgpt), Provider.codex.facts().same_account);
+    try std.testing.expectEqual(@as(?Provider, .codex), Provider.chatgpt.facts().same_account);
+    try std.testing.expectEqual(@as(?Provider, null), Provider.openai.facts().same_account);
 }
 
 test "every provider owns an HTTPS endpoint" {

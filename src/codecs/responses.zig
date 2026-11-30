@@ -38,8 +38,59 @@ pub const Version = enum {
 
 const compaction_request = ",\"tool_choice\":\"none\",\"context_management\":[{\"type\":\"compaction\",\"compact_threshold\":1000}]";
 
+/// The input array: `unopened` before anything opens it, `first` once opened with no item yet,
+/// `comma` after an item (the next item needs its separator), `owed` once history wrote that separator.
+pub const Input = enum {
+    unopened,
+    first,
+    comma,
+    owed,
+
+    const Event = enum { item, open, tools };
+    const Step = struct { literal: ?[]const u8, next: Input };
+
+    /// The one decision table for the input array; null declines the event in this state.
+    fn step(input: Input, event: Event) ?Step {
+        return switch (event) {
+            .item => switch (input) {
+                .unopened => .{ .literal = ",\"input\":[", .next = .comma },
+                .comma => .{ .literal = ",", .next = .comma },
+                .first, .owed => .{ .literal = null, .next = .comma },
+            },
+            .open => switch (input) {
+                .unopened => .{ .literal = ",\"input\":[", .next = .first },
+                .comma => .{ .literal = ",", .next = .owed },
+                .first => .{ .literal = null, .next = .first },
+                .owed => .{ .literal = null, .next = .owed },
+            },
+            .tools => switch (input) {
+                .unopened => .{ .literal = ",\"input\":[", .next = .first },
+                .comma => .{ .literal = null, .next = .comma },
+                .first => .{ .literal = null, .next = .first },
+                .owed => null,
+            },
+        };
+    }
+};
+
+/// Whether the tool list now open has written a tool, so the next tool needs a comma.
+const ToolList = enum {
+    empty,
+    written,
+
+    const Event = enum { open, tool, close };
+    const Step = struct { comma: bool, next: ToolList };
+
+    fn step(list: ToolList, event: Event) Step {
+        return switch (event) {
+            .open, .close => .{ .comma = false, .next = .empty },
+            .tool => .{ .comma = list == .written, .next = .written },
+        };
+    }
+};
+
 pub const Carry = struct {
-    input: enum { unopened, first, comma, owed } = .unopened,
+    input: Input = .unopened,
     version: Version,
     effort: ?codec_abi.Effort = null,
 };
@@ -55,7 +106,7 @@ pub const Encoder = struct {
     carry: Carry,
     omit_reasoning_text: bool = false,
     array: codec_abi.PartArray = .none,
-    tool_comma: bool = false,
+    tools: ToolList = .empty,
     compact: bool = false,
 
     input_part_comma: bool = false,
@@ -79,11 +130,11 @@ pub const Encoder = struct {
                 if (author == .instruction and self.carry.version == .one and self.carry.input == .unopened) {
                     out.literal(",\"instructions\":\"");
                     out.content(0, .json_string_v1);
-                    out.literal("\",\"input\":[");
-                    self.carry.input = .first;
+                    out.literal("\"");
+                    try self.moveInput(out, .open);
                     return;
                 }
-                self.separateInput(out);
+                try self.moveInput(out, .item);
                 out.literal(switch (author) {
                     .user => "{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"",
                     .instruction => "{\"role\":\"developer\",\"content\":[{\"type\":\"input_text\",\"text\":\"",
@@ -96,7 +147,7 @@ pub const Encoder = struct {
                 out.literal("\"}]}");
             },
             .output_open => |output| {
-                self.separateInput(out);
+                try self.moveInput(out, .item);
                 self.omit_reasoning_text = output.omit_reasoning_text;
                 self.array = .none;
                 switch (output.kind) {
@@ -157,7 +208,7 @@ pub const Encoder = struct {
                 out.literal("}");
             },
             .tool_result => {
-                self.separateInput(out);
+                try self.moveInput(out, .item);
                 out.literal("{\"type\":\"function_call_output\",\"call_id\":\"");
                 out.content(0, .json_string_v1);
                 out.literal("\",\"output\":\"");
@@ -165,7 +216,7 @@ pub const Encoder = struct {
                 out.literal("\"}");
             },
             .image_message_open => |author| {
-                self.separateInput(out);
+                try self.moveInput(out, .item);
                 self.input_part_comma = false;
                 out.literal(switch (author) {
                     .user => "{\"role\":\"user\",\"content\":[",
@@ -173,7 +224,7 @@ pub const Encoder = struct {
                 });
             },
             .image_tool_open => {
-                self.separateInput(out);
+                try self.moveInput(out, .item);
                 self.input_part_comma = false;
                 out.literal("{\"type\":\"function_call_output\",\"call_id\":\"");
                 out.content(0, .json_string_v1);
@@ -198,13 +249,13 @@ pub const Encoder = struct {
             },
             .image_message_close, .image_tool_close => out.literal("]}"),
             .operation => |effort| if (self.carry.version.carriesEffort() and !std.meta.eql(effort, self.carry.effort)) {
-                self.changeEffort(effort orelse return error.Declined, out);
+                try self.changeEffort(effort orelse return error.Declined, out);
             },
-            .effort_update => |effort| if (self.carry.version.carriesEffort()) self.changeEffort(effort, out),
+            .effort_update => |effort| if (self.carry.version.carriesEffort()) try self.changeEffort(effort, out),
             .declare_open => {
                 if (!self.carry.version.declaresTools()) return error.Declined;
-                self.separateInput(out);
-                self.tool_comma = false;
+                try self.moveInput(out, .item);
+                self.moveTools(out, .open);
                 out.literal("{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[");
             },
             .declared_tool => {
@@ -213,38 +264,21 @@ pub const Encoder = struct {
             },
             .declare_close => {
                 if (!self.carry.version.declaresTools()) return error.Declined;
-                self.tool_comma = false;
+                self.moveTools(out, .close);
                 out.literal("]}");
             },
-            .history_start => switch (self.carry.input) {
-                .unopened => {
-                    out.literal(",\"input\":[");
-                    self.carry.input = .first;
-                },
-                .comma => {
-                    out.literal(",");
-                    self.carry.input = .owed;
-                },
-                .first, .owed => {},
-            },
+            .history_start => try self.moveInput(out, .open),
             .history_end => {},
             .compaction_trigger => switch (self.carry.version) {
                 .one, .two => {
-                    self.separateInput(out);
+                    try self.moveInput(out, .item);
                     out.literal("{\"type\":\"compaction_trigger\"}");
                 },
                 .three => self.compact = true,
             },
             .tools_start => {
-                switch (self.carry.input) {
-                    .unopened => {
-                        out.literal(",\"input\":[");
-                        self.carry.input = .first;
-                    },
-                    .owed => return error.Declined,
-                    .first, .comma => {},
-                }
-                self.tool_comma = false;
+                try self.moveInput(out, .tools);
+                self.moveTools(out, .open);
                 out.literal("],\"tools\":[");
             },
             .tool => {
@@ -252,8 +286,7 @@ pub const Encoder = struct {
                 self.functionTool(out);
             },
             .web_search => {
-                if (self.tool_comma) out.literal(",");
-                self.tool_comma = true;
+                self.moveTools(out, .tool);
                 out.literal("{\"type\":\"web_search\",\"external_web_access\":true}");
             },
             .text_format => if (header.has(0)) {
@@ -266,8 +299,7 @@ pub const Encoder = struct {
     }
 
     fn functionTool(self: *Encoder, out: *Pieces) void {
-        if (self.tool_comma) out.literal(",");
-        self.tool_comma = true;
+        self.moveTools(out, .tool);
         out.literal("{\"type\":\"function\",\"name\":\"");
         out.content(0, .json_string_v1);
         out.literal("\",\"description\":\"");
@@ -277,21 +309,24 @@ pub const Encoder = struct {
         out.literal("}");
     }
 
-    fn changeEffort(self: *Encoder, effort: codec_abi.Effort, out: *Pieces) void {
-        self.separateInput(out);
+    fn changeEffort(self: *Encoder, effort: codec_abi.Effort, out: *Pieces) error{Declined}!void {
+        try self.moveInput(out, .item);
         out.literal(switch (effort) {
             inline else => |value| "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":\"" ++ @tagName(value) ++ "\"}}",
         });
         self.carry.effort = effort;
     }
 
-    fn separateInput(self: *Encoder, out: *Pieces) void {
-        switch (self.carry.input) {
-            .unopened => out.literal(",\"input\":["),
-            .comma => out.literal(","),
-            .first, .owed => {},
-        }
-        self.carry.input = .comma;
+    fn moveInput(self: *Encoder, out: *Pieces, event: Input.Event) error{Declined}!void {
+        const step = self.carry.input.step(event) orelse return error.Declined;
+        if (step.literal) |literal| out.literal(literal);
+        self.carry.input = step.next;
+    }
+
+    fn moveTools(self: *Encoder, out: *Pieces, event: ToolList.Event) void {
+        const step = self.tools.step(event);
+        if (step.comma) out.literal(",");
+        self.tools = step.next;
     }
 };
 
@@ -1978,8 +2013,8 @@ test "every item at its longest fits max_pieces and names only handles it has" {
     }
     var longest: u8 = 0;
     for (cases[0..count]) |case| for (case.handles) |handles| {
-        for ([_]bool{ false, true }) |comma| for ([_]@TypeOf(@as(Carry, undefined).input){ .unopened, .first, .comma, .owed }) |input| for ([_]bool{ false, true }) |omit| for (std.enums.values(codec_abi.PartArray)) |array| for (std.enums.values(Version)) |version| {
-            var encoder: Encoder = .{ .carry = .{ .input = input, .version = version, .effort = .low }, .tool_comma = comma, .omit_reasoning_text = omit, .array = array };
+        for (std.enums.values(ToolList)) |tools| for ([_]@TypeOf(@as(Carry, undefined).input){ .unopened, .first, .comma, .owed }) |input| for ([_]bool{ false, true }) |omit| for (std.enums.values(codec_abi.PartArray)) |array| for (std.enums.values(Version)) |version| {
+            var encoder: Encoder = .{ .carry = .{ .input = input, .version = version, .effort = .low }, .tools = tools, .omit_reasoning_text = omit, .array = array };
             const header: ItemHeader = .{ .item = case.item, .handles = handles };
             var pieces: Pieces = .{ .len = 0 };
             const declined = switch (case.item) {
@@ -2403,50 +2438,103 @@ test "effort update refusal requires an unambiguous parameter and invalid reques
     }
 }
 
-test "CM-45 input boundary transitions cover each version and carry state" {
+test "CM-80 each item that moves the input array leaves the state its table names, per version" {
     const State = @TypeOf(@as(Carry, undefined).input);
-    for (std.enums.values(Version)) |version| for (std.enums.values(State)) |state| {
-        for ([_]codec_abi.Item{ .{ .message = .instruction }, .{ .message = .user }, .history_start, .tools_start }) |item| {
-            var encoder: Encoder = .{ .carry = .{ .version = version, .input = state } };
-            var pieces: Pieces = .{ .len = 0 };
-            const header: ItemHeader = .{ .item = item, .handles = 1 };
-            if (item == .tools_start and state == .owed) {
-                try std.testing.expectError(error.Declined, encoder.encodeItem(&header, &pieces));
-                continue;
-            }
-            try encoder.encodeItem(&header, &pieces);
-            switch (item) {
-                .message => |author| {
-                    if (version == .one and state == .unopened and author == .instruction) {
-                        try std.testing.expectEqualStrings(",\"instructions\":\"", pieces.items[0].literal);
-                        try std.testing.expectEqual(State.first, encoder.carry.input);
-                    } else {
-                        if (state == .unopened) try std.testing.expectEqualStrings(",\"input\":[", pieces.items[0].literal);
-                        if (state == .comma) try std.testing.expectEqualStrings(",", pieces.items[0].literal);
-                        try std.testing.expectEqual(State.comma, encoder.carry.input);
-                        const role_index: usize = if (state == .unopened or state == .comma) 1 else 0;
-                        try std.testing.expect(std.mem.indexOf(u8, pieces.items[role_index].literal, if (author == .instruction) "\"developer\"" else "\"user\"") != null);
-                    }
-                },
-                .history_start => {
-                    try std.testing.expectEqual(switch (state) {
-                        .unopened => State.first,
-                        .comma => State.owed,
-                        else => state,
-                    }, encoder.carry.input);
-                    switch (state) {
-                        .unopened => try std.testing.expectEqualStrings(",\"input\":[", pieces.items[0].literal),
-                        .comma => try std.testing.expectEqualStrings(",", pieces.items[0].literal),
-                        .first, .owed => try std.testing.expectEqual(@as(u8, 0), pieces.len),
-                    }
-                },
-                .tools_start => {
-                    try std.testing.expectEqual(if (state == .unopened) State.first else state, encoder.carry.input);
-                    if (state == .unopened) try std.testing.expectEqualStrings(",\"input\":[", pieces.items[0].literal);
-                    try std.testing.expectEqualStrings("],\"tools\":[", pieces.items[pieces.len - 1].literal);
-                },
-                else => unreachable,
-            }
+    const Want = struct { sep: ?[]const u8, next: ?State };
+    const items = [_]codec_abi.Item{ .{ .message = .user }, .{ .message = .instruction }, .tool_result, .history_start, .tools_start };
+    for (std.enums.values(Version)) |version| for (std.enums.values(State)) |state| for (items) |item| {
+        var encoder: Encoder = .{ .carry = .{ .version = version, .input = state } };
+        var pieces: Pieces = .{ .len = 0 };
+        const header: ItemHeader = .{ .item = item, .handles = 0b11 };
+        const want: Want = switch (item) {
+            .message => |author| if (version == .one and state == .unopened and author == .instruction)
+                .{ .sep = ",\"instructions\":\"", .next = .first }
+            else
+                .{ .sep = switch (state) {
+                    .unopened => ",\"input\":[",
+                    .comma => ",",
+                    .first, .owed => null,
+                }, .next = .comma },
+            .tool_result => .{ .sep = switch (state) {
+                .unopened => ",\"input\":[",
+                .comma => ",",
+                .first, .owed => null,
+            }, .next = .comma },
+            .history_start => switch (state) {
+                .unopened => .{ .sep = ",\"input\":[", .next = .first },
+                .comma => .{ .sep = ",", .next = .owed },
+                .first => .{ .sep = null, .next = .first },
+                .owed => .{ .sep = null, .next = .owed },
+            },
+            .tools_start => switch (state) {
+                .unopened => .{ .sep = ",\"input\":[", .next = .first },
+                .comma => .{ .sep = null, .next = .comma },
+                .first => .{ .sep = null, .next = .first },
+                .owed => .{ .sep = null, .next = null },
+            },
+            else => unreachable,
+        };
+        if (want.next == null) {
+            try std.testing.expectError(error.Declined, encoder.encodeItem(&header, &pieces));
+            try std.testing.expectEqual(state, encoder.carry.input);
+            continue;
+        }
+        try encoder.encodeItem(&header, &pieces);
+        try std.testing.expectEqual(want.next.?, encoder.carry.input);
+        if (want.sep) |sep| {
+            try std.testing.expectEqualStrings(sep, pieces.items[0].literal);
+        } else if (pieces.len != 0) {
+            try std.testing.expect(!std.mem.startsWith(u8, pieces.items[0].literal, ","));
+        }
+        switch (item) {
+            .message => |author| if (!(version == .one and state == .unopened and author == .instruction)) {
+                const role_index: usize = if (want.sep != null) 1 else 0;
+                try std.testing.expect(std.mem.indexOf(u8, pieces.items[role_index].literal, if (author == .instruction) "\"developer\"" else "\"user\"") != null);
+            },
+            .tools_start => try std.testing.expectEqualStrings("],\"tools\":[", pieces.items[pieces.len - 1].literal),
+            else => {},
         }
     };
+}
+
+test "CM-81 a tool gets a leading comma only after a tool in the same tool list" {
+    // null: the item moves the input array, not the tool list, so its first piece is not checked.
+    const Step = struct { item: codec_abi.Item, comma: ?bool };
+    const lists = [_]struct { version: Version, steps: []const Step }{
+        .{ .version = .one, .steps = &.{
+            .{ .item = .tool, .comma = false },
+            .{ .item = .web_search, .comma = true },
+            .{ .item = .tools_start, .comma = null },
+            .{ .item = .tool, .comma = false },
+            .{ .item = .tool, .comma = true },
+        } },
+        .{ .version = .two, .steps = &.{
+            .{ .item = .declare_open, .comma = null },
+            .{ .item = .declared_tool, .comma = false },
+            .{ .item = .web_search, .comma = true },
+            .{ .item = .declared_tool, .comma = true },
+            .{ .item = .declare_close, .comma = null },
+            .{ .item = .declare_open, .comma = null },
+            .{ .item = .declared_tool, .comma = false },
+        } },
+        .{ .version = .three, .steps = &.{
+            .{ .item = .declare_open, .comma = null },
+            .{ .item = .declared_tool, .comma = false },
+            .{ .item = .web_search, .comma = true },
+            .{ .item = .declared_tool, .comma = true },
+            .{ .item = .declare_close, .comma = null },
+            .{ .item = .declare_open, .comma = null },
+            .{ .item = .declared_tool, .comma = false },
+        } },
+    };
+    for (lists) |list| {
+        var encoder: Encoder = .{ .carry = .{ .version = list.version, .input = .first } };
+        for (list.steps) |step| {
+            var pieces: Pieces = .{ .len = 0 };
+            const header: ItemHeader = .{ .item = step.item, .handles = 0b111 };
+            try encoder.encodeItem(&header, &pieces);
+            const want = step.comma orelse continue;
+            try std.testing.expectEqual(want, std.mem.eql(u8, pieces.items[0].literal, ","));
+        }
+    }
 }
