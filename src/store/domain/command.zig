@@ -229,7 +229,7 @@ pub const MessageReads = struct {
     digest: [32]u8,
     saved: saved_command.Result = undefined,
     text: content_domain.Import,
-    bound: []const skills_domain.BoundSkill = &.{},
+    bound: skills_domain.Bound = .{},
 };
 
 fn readMessage(a: anytype, command: *const content_custody.MessageCommand, reads: *MessageReads) void {
@@ -593,7 +593,7 @@ pub const SubmitMessage = struct {
         t.answer = .{ .accepted = true };
         try queueMessageCommand(r, &t.head, command.key.slice(), text_id, &message.digest, configured, &t.answer);
         const admission_id = try sourced_input.queue(r, &t.head, .{ .person = command.key.slice() }, text_id);
-        t.later = .{ .skills = .{ .admission_id = admission_id, .bound = message.bound } };
+        t.later = .{ .skills = .of(admission_id, &t.head, &message.bound) };
         t.admission_id = admission_id;
         return t.saveSkills(r);
     }
@@ -632,11 +632,13 @@ pub const SubmitMessage = struct {
     }
 };
 
-fn boundOf(captured: ?*const skills_domain.MessageCapture) []const skills_domain.BoundSkill {
-    const value = captured orelse return &.{};
+const nothing_bound: skills_domain.Bound = .{};
+
+fn boundOf(captured: ?*const skills_domain.MessageCapture) *const skills_domain.Bound {
+    const value = captured orelse return &nothing_bound;
     return switch (value.*) {
-        .bound => |bound| bound,
-        .failed => &.{},
+        .bound => |*bound| bound,
+        .failed => &nothing_bound,
     };
 }
 
@@ -702,7 +704,7 @@ pub const DeliverAgentMessage = struct {
                 const text_id = try content_parts.Saving.saveBytes(r, &t.message, t.input.text, r.faults());
                 const digest = sentDigest("rui/core/message_agent/v1", &content_string.digest(t.input.text));
                 const admission_id = try admitFromSession(r, &t.facts.?.session, &receiver.session, t.key, text_id, &digest, null, &.{ .accepted = true });
-                t.skills = .{ .admission_id = admission_id, .bound = boundOf(t.input.captured) };
+                t.skills = .of(admission_id, &receiver.session, boundOf(t.input.captured));
                 return t.saveSkills(r);
             },
             .skill => {
@@ -854,7 +856,7 @@ pub const DeliverChildEnding = struct {
                 };
                 const digest = sentDigest("rui/core/child_ending/v1", &content_digest);
                 const admission_id = try admitFromSession(r, &found.child, &parent.session, t.key, content_id, &digest, null, &.{ .accepted = true });
-                t.skills = .{ .admission_id = admission_id, .bound = boundOf(t.input.captured) };
+                t.skills = .of(admission_id, &parent.session, boundOf(t.input.captured));
             },
             .skill => try t.skills.save(r, r.faults()),
         }
@@ -1061,7 +1063,7 @@ pub const StartAgent = struct {
         const digest = sentDigest("rui/core/start_agent/v1", &content_string.digest(task));
         t.answer = .{ .accepted = true, .revision = applied.revision, .created = true };
         t.admission_id = try admitFromSession(r, &t.facts.?.session, &applied.head, t.key, text_id, &digest, applied, &t.answer);
-        t.later = .{ .skills = .{ .admission_id = t.admission_id, .bound = boundOf(t.input.captured) } };
+        t.later = .{ .skills = .of(t.admission_id, &applied.head, boundOf(t.input.captured)) };
         return t.saveSkills(r);
     }
 

@@ -42,6 +42,7 @@ const session_list_read = @import("domain/session_list_read.zig");
 const session_report_read = @import("domain/session_report_read.zig");
 const rsql = @import("rsql.zig");
 const store_access = @import("access.zig");
+const agents_md_domain = @import("domain/agents_md.zig");
 const write_batch = @import("write_batch.zig");
 const pass_plan = @import("pass_plan.zig");
 const transition = @import("transition.zig");
@@ -594,6 +595,33 @@ pub const Store = struct {
         try a.run();
         if (!found.get()) return error.SessionNotFound;
         out.catalog = try skills_domain.read(a, allocator, session);
+    }
+
+    pub const AgentsMdState = struct {
+        workspace: Bounded(workspace_path.max_bytes) = .{ .len = 0 },
+        shown: agents_md_domain.Shown = .{},
+    };
+
+    /// The Session's Workspace and the directories whose AGENTS.md it already captured, for a Message door's pre-filter.
+    pub fn readAgentsMd(self: *Store, session: []const u8, out: *AgentsMdState) !void {
+        try self.queue().run(readAgentsMdHeld, .{ self, session, out });
+    }
+
+    fn readAgentsMdHeld(self: *Store, session: []const u8, out: *AgentsMdState) !void {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: Access(.read, error{SessionNotFound}) = .open(&entry);
+        defer access.deinit();
+        return entry.finish(error{SessionNotFound}, readAgentsMdOn(&access, session, out));
+    }
+
+    fn readAgentsMdOn(a: anytype, session: []const u8, out: *AgentsMdState) !void {
+        var row: agents_md_domain.workspace.Row = .{ .workspace = &out.workspace };
+        var found: store_access.Found = .missing;
+        a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
+        a.readEach(agents_md_domain.shown_directories, .{ .session = session }, agents_md_domain.shown_limit, &out.shown);
+        try a.run();
+        if (!found.get()) return error.SessionNotFound;
     }
 
     pub fn configure(

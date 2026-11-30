@@ -302,7 +302,7 @@ noinline fn outlineHeader(store: *storage.Store, arena: std.mem.Allocator, sessi
         .hosted_call => |*hosted| if (hosted.presentation.line) |*line| {
             note = try arena.dupe(u8, (line.description() orelse return error.CorruptStore).slice());
         },
-        .assistant, .instruction, .skill, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call => {},
+        .assistant, .instruction, .skill, .agents_md, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call => {},
     }
     return note;
 }
@@ -918,7 +918,7 @@ test "read_transcript lists skill rows with their facts, size and first line" {
             const arena = memory.allocator();
             const session = try storage.testing.configureTestSession(&database, "skill-transcript");
             const text = "# Release notes\nSecond line.";
-            try storage.testing.submitTestMessageWithSkills(&database, &tmp, "skill-transcript-input", "skill-transcript-input", session.slice(), "use the skill", &.{.{ .name = "release-notes", .bytes = text }});
+            try storage.testing.submitTestMessageBound(&database, &tmp, "skill-transcript-input", "skill-transcript-input", session.slice(), "use the skill", .{ .skills = &.{.{ .name = "release-notes", .bytes = text }} });
             _ = (try database.admitNextModelAttempt(.{})).?;
             const page = try arena.create(protocol.ActivityFacts);
             try database.activityPage(&.{ .session = session, .kinds = .initOne(.skill) }, page);

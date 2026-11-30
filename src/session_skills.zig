@@ -4,6 +4,7 @@ const skill_reference = @import("skill_reference.zig");
 const protocol = @import("protocol.zig");
 const wire_request = @import("wire_request.zig");
 const storage = @import("store.zig");
+const agents_md_chain = @import("agents_md.zig");
 
 pub fn initial(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, key: []const u8, configuration: *const wire_request.Configuration, home: ?[]const u8) !?*const storage.InitialSkills {
     var inherited: protocol.Bounded(protocol.max_workspace_bytes) = .{};
@@ -81,7 +82,7 @@ fn readFailure(comptime Failure: type, allocator: std.mem.Allocator, name: []con
 
 pub const PreparedMessage = struct {
     initial: ?*const storage.InitialSkills = null,
-    captured: ?storage.CapturedMessageSkills = null,
+    captured: ?storage.MessageCapture = null,
 };
 
 pub const Text = union(enum) {
@@ -102,11 +103,6 @@ pub fn prepareMessageParts(allocator: std.mem.Allocator, scratch_allocator: std.
 fn prepareMessageInput(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, command: *const wire_request.MessageCommand, home: ?[]const u8, text: Text) !*PreparedMessage {
     const prepared = try allocator.create(PreparedMessage);
     prepared.* = .{};
-    if (command.configuration == null) {
-        var any: AnyReference = .{};
-        try eachReference(allocator, io, text, &any);
-        if (!any.found) return prepared;
-    }
     if (command.configuration) |*configuration| {
         const inherited = try allocator.create(protocol.Bounded(protocol.max_workspace_bytes));
         inherited.* = .{ .len = 0 };
@@ -124,21 +120,53 @@ pub fn prepareCreation(allocator: std.mem.Allocator, scratch_allocator: std.mem.
     const initial_value = try allocator.create(storage.InitialSkills);
     initial_value.* = try prepareInitial(allocator, scratch_allocator, io, workspace, home, &found);
     if (initial_value.* == .unavailable) return .{ .initial = initial_value };
-    return .{ .initial = initial_value, .captured = try bind(allocator, io, text, found) };
+    return .{ .initial = initial_value, .captured = with(try bind(allocator, io, text, found), try agentsMdCandidates(allocator, io, workspace, null)) };
 }
 
-pub fn bindTo(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, text: Text) !?storage.CapturedMessageSkills {
-    var any: AnyReference = .{};
-    try eachReference(allocator, io, text, &any);
-    if (!any.found) return null;
-    const state = store.readSkills(allocator, session) catch |err| switch (err) {
+/// What a Message to an existing Session brings with it: the skills it invokes, and the AGENTS.md files of its
+/// Workspace chain that the Session has not captured.
+pub fn bindTo(allocator: std.mem.Allocator, io: std.Io, store: *storage.Store, session: []const u8, text: Text) !?storage.MessageCapture {
+    const state = try allocator.create(storage.Store.AgentsMdState);
+    state.* = .{};
+    store.readAgentsMd(session, state) catch |err| switch (err) {
         error.SessionNotFound => return null,
         else => return err,
     };
-    return bind(allocator, io, text, state.catalog);
+    const agents_md = try agentsMdCandidates(allocator, io, state.workspace.slice(), &state.shown);
+    var any: AnyReference = .{};
+    try eachReference(allocator, io, text, &any);
+    if (!any.found) return with(null, agents_md);
+    const skills = store.readSkills(allocator, session) catch |err| switch (err) {
+        error.SessionNotFound => return null,
+        else => return err,
+    };
+    return with(try bind(allocator, io, text, skills.catalog), agents_md);
 }
 
-pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog.Catalog) !?storage.CapturedMessageSkills {
+fn with(skills: ?storage.MessageCapture, agents_md: []const storage.AgentsMdCandidate) ?storage.MessageCapture {
+    const value = skills orelse return if (agents_md.len == 0) null else .{ .bound = .{ .agents_md = agents_md } };
+    return switch (value) {
+        .failed => value,
+        .bound => |bound| .{ .bound = .{ .skills = bound.skills, .agents_md = agents_md } },
+    };
+}
+
+/// The Workspace chain's AGENTS.md files as the model reads them, less the directories `shown` says the Session captured.
+/// A Workspace Rui cannot resolve has none. The Store decides again inside its writer; this only spares rereads.
+fn agentsMdCandidates(allocator: std.mem.Allocator, io: std.Io, workspace: []const u8, shown: ?*const storage.AgentsMdShown) ![]const storage.AgentsMdCandidate {
+    const files = agents_md_chain.chain(allocator, io, workspace) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return &.{},
+    };
+    var candidates: std.ArrayList(storage.AgentsMdCandidate) = .empty;
+    for (files) |file| {
+        if (shown) |captured| if (captured.has(file.directory)) continue;
+        try candidates.append(allocator, .{ .directory = file.directory, .text = try agents_md_chain.render(allocator, file) });
+    }
+    return candidates.items;
+}
+
+pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog.Catalog) !?storage.MessageCapture {
     var binder: Binder = .{ .allocator = allocator, .found = found };
     defer binder.deinit();
     try eachReference(allocator, io, text, &binder);
@@ -154,7 +182,7 @@ pub fn bind(allocator: std.mem.Allocator, io: std.Io, text: Text, found: catalog
         if (total > max_batch_body_bytes) return .{ .failed = try bindFailure(allocator, entry.name, error.SkillBatchTooLarge) };
         skill.* = .{ .name = entry.name, .bytes = bytes };
     }
-    return .{ .bound = bound };
+    return .{ .bound = .{ .skills = bound } };
 }
 
 fn bindFailure(allocator: std.mem.Allocator, name: []const u8, err: anyerror) !storage.MessageSkillFailure {
@@ -475,9 +503,9 @@ test "inline skills refuse a Message whose bound files together exceed the body 
             try std.testing.expectEqual(.skill_file_too_large, captured.failed.code);
             try std.testing.expect(std.mem.indexOf(u8, captured.failed.bytes, "first") != null);
         } else {
-            try std.testing.expectEqual(case.bound, captured.bound.len);
-            try std.testing.expectEqualStrings("first", captured.bound[0].name);
-            try std.testing.expect(std.mem.endsWith(u8, captured.bound[0].bytes, raw));
+            try std.testing.expectEqual(case.bound, captured.bound.skills.len);
+            try std.testing.expectEqualStrings("first", captured.bound.skills[0].name);
+            try std.testing.expect(std.mem.endsWith(u8, captured.bound.skills[0].bytes, raw));
         }
     }
     const prose: wire_request.ContentField = .{ .state = .value, .borrowed = "/tmp/etc /month".ptr, .length = "/tmp/etc /month".len };
@@ -510,7 +538,7 @@ test "inline skills cap the bytes a Message saves, each file's framing included"
     try std.testing.expect(std.mem.indexOf(u8, captured.failed.bytes, "second") != null);
     for ([_][]const u8{ "/first", "/second" }) |one| {
         const alone: wire_request.ContentField = .{ .state = .value, .borrowed = one.ptr, .length = one.len };
-        const bound = (try bind(memory.allocator(), std.testing.io, .{ .field = &alone }, .{ .entries = &entries })).?.bound;
+        const bound = (try bind(memory.allocator(), std.testing.io, .{ .field = &alone }, .{ .entries = &entries })).?.bound.skills;
         try std.testing.expectEqual(@as(usize, 1), bound.len);
         try std.testing.expect(bound[0].bytes.len <= max_batch_body_bytes);
     }
@@ -737,4 +765,27 @@ test "CM-42 skill references are read from ordered text parts only" {
     var visitor: Visitor = .{ .output = .fixed(&bytes) };
     try eachReference(std.testing.allocator, std.testing.io, .{ .parts = loan }, &visitor);
     try std.testing.expectEqualStrings("alpha beta alpha ", visitor.output.buffered());
+}
+
+test "a Message door's AGENTS.md candidates skip directories the Session captured" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, ".git");
+    try tmp.dir.createDirPath(io, "sub");
+    try tmp.dir.writeFile(io, .{ .sub_path = "AGENTS.md", .data = "root rules" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sub/AGENTS.md", .data = "sub rules" });
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const root = try catalog.fixturePath(memory.allocator(), tmp.dir);
+    const workspace = try std.fs.path.join(memory.allocator(), &.{ root, "sub" });
+    const all = try agentsMdCandidates(memory.allocator(), io, workspace, null);
+    try std.testing.expectEqual(@as(usize, 2), all.len);
+    try std.testing.expectEqualStrings(root, all[0].directory);
+    try std.testing.expectEqualStrings(workspace, all[1].directory);
+    var shown: storage.AgentsMdShown = .{};
+    try std.testing.expect(shown.visit(&.{ .directory_digest = all[0].digest() }));
+    const unseen = try agentsMdCandidates(memory.allocator(), io, workspace, &shown);
+    try std.testing.expectEqual(@as(usize, 1), unseen.len);
+    try std.testing.expectEqualStrings(all[1].text, unseen[0].text);
 }

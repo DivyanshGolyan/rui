@@ -294,9 +294,9 @@ fn instructionSkillAndHostedText() !void {
     const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
     var create = try completeConfiguration("search-kinds-config", "", workspace, "model-a");
     const session = (try storage.configureWithInitialSkills(&create, null, &catalog, .{})).accepted.session;
-    try store_testing.submitTestMessageWithSkills(&storage, &tmp, "search-kinds-input", "search-kinds-input", session.slice(), "use the skill", &.{
+    try store_testing.submitTestMessageBound(&storage, &tmp, "search-kinds-input", "search-kinds-input", session.slice(), "use the skill", .{ .skills = &.{
         .{ .name = "audit", .bytes = "Check every change for skillword first." },
-    });
+    } });
     const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
     try settleItemsForTesting(&storage, &tmp, binding, &.{
         "{\"type\":\"web_search_call\",\"id\":\"ws1\",\"status\":\"completed\",\"action\":{\"type\":\"search\",\"queries\":[\"alphatarget\",\"betatarget\"]}}",

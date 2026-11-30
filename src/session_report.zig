@@ -171,7 +171,7 @@ pub const Message = struct {
     },
 };
 
-pub const EntryKind = enum { message, settings, assistant, skill };
+pub const EntryKind = enum { message, settings, assistant, skill, agents_md };
 
 pub const Conversation = struct {
     ordinal: u64,

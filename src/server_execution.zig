@@ -1719,7 +1719,7 @@ noinline fn runOwedStop(run: *Run, owed: *const store_module.OwedStop) execution
 noinline fn runOwedEnding(run: *Run, owed: *const store_module.OwedEnding) execution_turn.Admission {
     var arena_state: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer arena_state.deinit();
-    const captured: ?store_module.CapturedMessageSkills = if (owed.answer != null and !owed.quiet)
+    const captured: ?store_module.MessageCapture = if (owed.answer != null and !owed.quiet)
         session_skills.bindTo(arena_state.allocator(), run.shared.io, run.shared.store, owed.parent.slice(), .{ .stored = .{ .store = run.shared.store, .reference = owed.answer.? } }) catch |err| switch (err) {
             error.OutOfMemory => return .retry_later,
             else => {

@@ -271,7 +271,7 @@ test "skills a creating Message saves the skills its text bound with its admissi
             try message.key.set("skills-creating");
             message.text = try testingBytesContent(&tmp, "skills-creating-text", "use /demo");
             defer message.removeTemporaryContent(std.testing.io) catch unreachable;
-            const capture: skills_fixture_domain.MessageCapture = .{ .bound = &.{.{ .name = "demo", .bytes = "demo body" }} };
+            const capture: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "demo body" }} } };
             const reply = storage.submitMessageCapturedSkills(&message, null, null, &capture, .{});
             try std.testing.expect(reply == .accepted);
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_skill k JOIN content c ON c.content_id=k.content_id WHERE k.admission_id=?1 AND k.name='demo' AND c.digest=?2", .{ reply.accepted.admission_id, store_testing.Blob{ .bytes = &protocol.contentDigest("demo body") } }));
@@ -395,7 +395,7 @@ test "inline skills a peer Session's Message may list the recipient's skills" {
             const action = try shared_fixtures.proposeMessageAgent(&storage, &tmp, sender.slice(), receiver.slice(), "");
             const authored = "check the flaky tests";
             const body = "Skill file: \"/receiver/skills/demo/SKILL.md\"\n\nreceiver body";
-            const capture: skills_fixture_domain.MessageCapture = .{ .bound = &.{.{ .name = "demo", .bytes = body }} };
+            const capture: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = body }} } };
             var activity_request: protocol.ActivityPage = .{ .session = receiver };
             activity_request.position = (try store_core.activityPageForTesting(&storage, activity_request)).end;
             try std.testing.expectEqual(command_domain.AgentDelivery.delivered, try storage.deliverAgentMessageBound(action, receiver.slice(), authored, &capture, .{}));
@@ -556,7 +556,7 @@ test "skills preserve archive intent until a fresh invocation is admitted" {
             try std.testing.expect(try storage.configureWithCapturedSkills(&reload, null, null, &empty, std.testing.allocator, .{}) == .accepted);
             try std.testing.expectEqual(protocol.SessionArchiveState.archived, (try storage.inspectSessionForTesting(session.slice())).archive_state);
             try command.key.set("skills-archive-admitted");
-            const invocation: skills_fixture_domain.MessageCapture = .{ .bound = &.{.{ .name = "demo", .bytes = "Skill file: \"/skills/demo/SKILL.md\"\n\nComplete ordinary skill input" }} };
+            const invocation: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "Skill file: \"/skills/demo/SKILL.md\"\n\nComplete ordinary skill input" }} } };
             const accepted = storage.submitMessageCapturedSkills(&command, null, null, &invocation, .{});
             try std.testing.expect(accepted == .accepted and !accepted.accepted.replayed);
             try std.testing.expectEqual(protocol.SessionArchiveState.active, (try storage.inspectSessionForTesting(session.slice())).archive_state);
@@ -709,10 +709,10 @@ test "inline skills keep the typed text once and project each bound skill as its
             var command = try completeMessage("bound-message", session.slice(), try tmp.dir.createFile(std.testing.io, "typed", .{ .read = true }), typed);
             try command.text.file.?.writeStreamingAll(std.testing.io, typed);
             defer command.removeTemporaryContent(std.testing.io) catch unreachable;
-            const capture: skills_fixture_domain.MessageCapture = .{ .bound = &.{
+            const capture: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{
                 .{ .name = "other", .bytes = body }, .{ .name = "demo", .bytes = body }, .{ .name = "s3", .bytes = "three" }, .{ .name = "s4", .bytes = "four" },
                 .{ .name = "s5", .bytes = "five" },  .{ .name = "s6", .bytes = "six" },  .{ .name = "s7", .bytes = "seven" }, .{ .name = "s8", .bytes = "eight" },
-            } };
+            } } };
             const reply = storage.submitMessageCapturedSkills(&command, null, null, &capture, .{});
             try std.testing.expect(reply == .accepted);
             try std.testing.expectEqualSlices(u8, &protocol.contentDigest(typed), &reply.accepted.content.text.digest);
@@ -959,7 +959,7 @@ test "SH-59 compound skills submission commits and rolls back with its callback"
             var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
             const config = try completeConfiguration("compound-skills", "", try canonicalCwd(std.testing.io, &workspace_buffer), "model-a");
             var command: wire_request.MessageCommand = .{ .key = config.key, .configuration = config.configuration };
-            const captured: skills_fixture_domain.MessageCapture = .{ .bound = &.{.{ .name = "demo", .bytes = "captured skill body" }} };
+            const captured: skills_fixture_domain.MessageCapture = .{ .bound = .{ .skills = &.{.{ .name = "demo", .bytes = "captured skill body" }} } };
             var commits: shared_fixtures.TestingCommits = .{};
             const baseline = try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{});
             const failed = try storage.submitMessagePartsCapturedSkills(&command, loan, commits.callback(), &skills_fixture_initial, &captured, .{ .before_commit = true });

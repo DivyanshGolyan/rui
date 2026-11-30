@@ -706,7 +706,7 @@ fn submitMessageInputToStore(
     loan: ?@import("InputCapture.zig").Loan,
     committed: ?store_module.Store.MessageCommitted,
     initial: ?*const store_module.InitialSkills,
-    captured: ?*const store_module.CapturedMessageSkills,
+    captured: ?*const store_module.MessageCapture,
     receipt: ?*@import("creation_receipt.zig").Configuration,
     faults: store_module.Faults,
 ) store_module.MessageReply {

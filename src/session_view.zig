@@ -1518,7 +1518,7 @@ pub fn tight(value: protocol.ActivityItem.Value) bool {
         .tool_result => |result| result.presentation.code.packs(),
         .hosted_call => |hosted| hosted.presentation.code.packs(),
         .admission, .received, .user => |message_| message_.origin == .peer,
-        .assistant, .call, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call, .instruction, .skill => false,
+        .assistant, .call, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call, .instruction, .skill, .agents_md => false,
     };
 }
 
@@ -1589,7 +1589,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             }
         },
         .session_changed => |change| try switched(sink, change, colour),
-        inline .call, .approval_requested, .compacted, .model_call, .instruction, .skill => |_, kind| comptime std.debug.assert(activity_read.roleOf(kind) == .detail),
+        inline .call, .approval_requested, .compacted, .model_call, .instruction, .skill, .agents_md => |_, kind| comptime std.debug.assert(activity_read.roleOf(kind) == .detail),
     }
     return false;
 }

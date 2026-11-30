@@ -958,7 +958,7 @@ pub const Preparation = struct {
                 const anchor = (try self.page.coverage()).anchor;
                 const covered = if (anchor) |position| entry.position < position else false;
                 switch (entry.kind) {
-                    .user, .instruction, .skill => {
+                    .user, .instruction, .skill, .agents_md => {
                         if (entry.input) |input| {
                             try self.page.openMessage(input);
                             self.state.input_kind = .message;
