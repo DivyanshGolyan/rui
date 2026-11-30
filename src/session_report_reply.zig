@@ -688,68 +688,54 @@ const TestText = struct {
 };
 
 test "CM-84 report lists put a comma between rows, none before a list's first row, and none before revision contents" {
-    const Text = TestText;
-    const R = Reply(Text);
     const execution: session_report.Execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 };
     const recent: session_report.Row = .{ .recent_messages = .{ .turn = 1, .message = "m", .outcome = "o" } };
     const decision: session_report.FullRow = .{ .decision = .{ .command_key = "k", .action = "a", .decision = .deny, .accepted = true, .code = "c" } };
     const owned: session_report.RevisionContent = .{ .text = .{ .id = 1, .length = 0, .digest = @splat(0) }, .owner = .{ .revision = 1, .field = .instructions } };
     const contents: session_report.FullRow = .{ .revision_contents = .{ .instructions = owned, .output_schema = null } };
+    const recent_json = "{\"turn\":\"1\",\"message\":\"m\",\"outcome\":\"o\"}";
+    const decision_json = "{\"command_key\":\"k\",\"action\":\"a\",\"decision\":\"deny\",\"status\":\"accepted\",\"code\":\"c\"}";
+    // Revision contents continue the row before them, so they start with their own comma.
+    const contents_json = ",\"instructions\":{\"bytes\":\"0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"owner\":{\"revision\":\"1\",\"field\":\"instructions\"}},\"output_schema\":null}";
     // Owned revision contents carry no inline text, so no text is ever streamed.
     const NoText = struct {
         pub fn stream(_: @This(), _: session_report.Text, _: anytype) !void {
             unreachable;
         }
     };
-
-    var text: Text = .{};
-    var reply: R = undefined;
-    reply.init(&text, execution);
-    // Each row's own bytes, written alone after its list opens.
-    try reply.open(.recent_messages);
-    _ = text.take();
-    try reply.row(&recent);
-    var one_recent: [256]u8 = undefined;
-    const recent_text = one_recent[0..text.len];
-    @memcpy(recent_text, text.take());
-    try reply.fullOpen(.permission_decisions);
-    _ = text.take();
-    try reply.fullRow(&decision, NoText{});
-    var one_decision: [256]u8 = undefined;
-    const decision_text = one_decision[0..text.len];
-    @memcpy(decision_text, text.take());
-    try reply.fullRow(&contents, NoText{});
-    var one_contents: [256]u8 = undefined;
-    const contents_text = one_contents[0..text.len];
-    @memcpy(contents_text, text.take());
-    // Revision contents continue their revision's object rather than starting a row.
-    try std.testing.expect(std.mem.startsWith(u8, contents_text, ",\"instructions\":"));
-
-    for ([_]usize{ 0, 1, 3 }) |count| {
-        var want: Text = .{};
-        // Two consecutive current lists, then two consecutive full lists.
+    for ([_]usize{ 0, 1, 2 }) |count| {
+        var text: TestText = .{};
+        var reply: Reply(TestText) = undefined;
         reply.init(&text, execution);
+        // Two consecutive lists in each profile, each with `count` rows.
         for ([_]session_report.List{ .recent_messages, .resolved_actions }) |list| {
             try reply.open(list);
-            _ = text.take();
-            for (0..count) |index| {
-                try reply.row(&recent);
-                if (index != 0) try want.append(",");
-                try want.append(recent_text);
-                try std.testing.expectEqualStrings(want.take(), text.take());
-            }
+            for (0..count) |_| try reply.row(&recent);
         }
         for ([_]session_report.FullList{ .permission_decisions, .session_stops }) |list| {
             try reply.fullOpen(list);
-            _ = text.take();
-            for (0..count) |index| {
+            for (0..count) |_| {
                 try reply.fullRow(&decision, NoText{});
                 try reply.fullRow(&contents, NoText{});
-                if (index != 0) try want.append(",");
-                try want.append(decision_text);
-                try want.append(contents_text);
-                try std.testing.expectEqualStrings(want.take(), text.take());
             }
         }
+        try reply.fullEnd();
+        var want: TestText = .{};
+        for ([_][]const u8{ "[", "],\"resolved\":[" }) |opener| {
+            try want.append(opener);
+            for (0..count) |index| {
+                if (index != 0) try want.append(",");
+                try want.append(recent_json);
+            }
+        }
+        for ([_][]const u8{ "],\"permission_decisions\":[", "],\"session_stops\":[" }) |opener| {
+            try want.append(opener);
+            for (0..count) |index| {
+                if (index != 0) try want.append(",");
+                try want.append(decision_json ++ contents_json);
+            }
+        }
+        try want.append("]}");
+        try std.testing.expectEqualStrings(want.take(), text.take());
     }
 }
