@@ -46,6 +46,8 @@ CHECKS = (
      DELIVERY + ("StopWins",), ()),
     ("host link, every change read", HOST_LINK, "HostLink.cfg",
      ("TypeOK", "NoStrandedRead", "NoForgottenChange"), ()),
+    ("host link, every change read after catching up", HOST_LINK, "HostLinkCaughtUp.cfg",
+     ("TypeOK", "NoStrandedRead", "NoForgottenChange"), ()),
 )
 
 MUTATIONS = (
@@ -54,9 +56,9 @@ MUTATIONS = (
     (OWNERSHIP, "BreakSettleEpoch", "ExactLock.cfg", "SavedMeansSaved"),
     (BACKGROUND, "BreakStoppedCheck", "OwedStopChecked.cfg", "StopWins"),
     (BACKGROUND, "BreakResolvedGuard", "OwedStopChecked.cfg", "ResolvedOnce"),
-    (HOST_LINK, "BreakForgetDuringRead", "HostLink.cfg", "NoForgottenChange"),
-    (HOST_LINK, "BreakSupersedeOnChanged", "HostLink.cfg", "a temporal property"),
-    (HOST_LINK, "BreakStoreReprobe", "HostLink.cfg", "a temporal property"),
+    (HOST_LINK, "BreakForgetDuringRead", "HostLinkCaughtUp.cfg", "NoForgottenChange"),
+    (HOST_LINK, "BreakSupersedeOnChanged", "HostLinkCaughtUp.cfg", "a temporal property"),
+    (HOST_LINK, "BreakStoreReprobe", "HostLinkCaughtUp.cfg", "a temporal property"),
 )
 
 

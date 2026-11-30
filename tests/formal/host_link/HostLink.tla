@@ -9,9 +9,11 @@
 (* as update ends in settle. A superseded ticket's answers are dropped by   *)
 (* the ledger, so the model drops them at supersede time. Timers are fair   *)
 (* Tick steps. Host restarts, line deaths, refusals, Store failures and    *)
-(* upgrades are bounded; Host writes are not, and a saturated version      *)
-(* still counts as a write, so a chat streaming output forever is in      *)
-(* scope.                                                                  *)
+(* upgrades are bounded; Host writes are not, so a chat streaming output   *)
+(* forever is in scope. Any write may be marked; the mark is cleared only  *)
+(* when a read served after it is applied (or the target is dropped), and  *)
+(* a later write may be marked again, so every write is an obligation,     *)
+(* not only the first.                                                     *)
 (*                                                                         *)
 (*   Action          host_link.zig                                         *)
 (*   Interest        reconcile                                             *)
@@ -30,7 +32,9 @@
 EXTENDS Naturals
 
 CONSTANTS
-    MaxVer,      \* Host data versions 0..MaxVer; writes past it saturate
+    \* TRUE marks a write only after an earlier write was read, so the
+    \* mutations must also fail once the client has caught up.
+    MarkAfterCatchUp,
     MaxInst,     \* Host instances 1..MaxInst
     Drops,       \* lines that die or go silent
     Refusals,    \* dials refused for capacity or another reason
@@ -54,20 +58,23 @@ TypeOK ==
     /\ s.storeProbe \in {"out", "timer", "none"}
     /\ s.fail \in {"none", "store_failed", "host_stopping"}
     /\ s.known \in 0..MaxInst /\ s.inst \in 1..MaxInst /\ s.prInst \in 0..MaxInst
-    /\ s.ver \in 0..MaxVer /\ s.applied \in 0..MaxVer /\ s.rdVer \in 0..MaxVer
+    /\ s.mark \in BOOLEAN /\ s.rdMark \in BOOLEAN
+    /\ s.wrote \in BOOLEAN /\ s.rdWrote \in BOOLEAN /\ s.caught \in BOOLEAN
 
 Init ==
     s = [ \* client: host_link.State
           link |-> "idle", retry |-> FALSE, storeProbe |-> "none", known |-> 0,
-          watched |-> FALSE, phase |-> "clean", applied |-> 0, sent |-> FALSE,
+          watched |-> FALSE, phase |-> "clean", sent |-> FALSE,
           \* in flight under current tickets
-          dial |-> FALSE, rd |-> "none", rdVer |-> 0,
+          dial |-> FALSE, rd |-> "none", rdMark |-> FALSE, rdWrote |-> FALSE,
           pr |-> "none", prSeen |-> "up", prInst |-> 0,
           \* the line: Host side, then frames not yet handled by the client
           ln |-> FALSE, hostWatches |-> FALSE, watchMsg |-> FALSE,
           chg |-> FALSE, fail |-> "none", closedEv |-> FALSE,
           \* the Host
-          up |-> TRUE, inst |-> 1, storeOk |-> TRUE, ver |-> 0, custody |-> FALSE,
+          up |-> TRUE, inst |-> 1, storeOk |-> TRUE, custody |-> FALSE,
+          \* ghosts: a marked write not yet read; any write yet; an earlier write was read
+          mark |-> FALSE, wrote |-> FALSE, caught |-> FALSE,
           drops |-> Drops, refusals |-> Refusals, storeFails |-> StoreFails,
           upgrades |-> Upgrades ]
 
@@ -119,7 +126,7 @@ OnChanged(x) ==
     ELSE Owe(x)
 
 ReadDone(x) ==
-    [x EXCEPT !.rd = "none", !.applied = x.rdVer,
+    [x EXCEPT !.rd = "none", !.mark = x.mark /\ ~x.rdMark, !.caught = x.caught \/ x.rdWrote,
               !.phase = CASE x.phase = "reading" -> "clean"
                           [] x.phase = "reading_dirty" -> "dirty"
                           [] OTHER -> x.phase]
@@ -148,8 +155,8 @@ OnHolds(x) ==
 
 Interest ==
     s' = Settle(IF s.watched
-                THEN [s EXCEPT !.watched = FALSE, !.rd = "none", !.phase = "clean"]
-                ELSE [s EXCEPT !.watched = TRUE, !.phase = "dirty", !.applied = 0])
+                THEN [s EXCEPT !.watched = FALSE, !.rd = "none", !.phase = "clean", !.mark = FALSE]
+                ELSE [s EXCEPT !.watched = TRUE, !.phase = "dirty"])
 
 Admissible == s.known = 0 \/ s.known = s.inst
 
@@ -205,7 +212,8 @@ Release ==
 
 Write ==
     /\ s.up /\ s.storeOk
-    /\ s' = [s EXCEPT !.ver = IF @ < MaxVer THEN @ + 1 ELSE @,
+    /\ \E marked \in IF s.watched /\ ~s.mark /\ (s.caught \/ ~MarkAfterCatchUp) THEN BOOLEAN ELSE {FALSE} :
+       s' = [s EXCEPT !.mark = @ \/ marked, !.wrote = TRUE,
                       !.chg = @ \/ (s.ln /\ s.hostWatches)]
 
 \* line.zig: a watch frame marks every watched Session dirty.
@@ -213,7 +221,8 @@ AcceptWatch == s.watchMsg /\ s.ln /\ s' = [s EXCEPT !.watchMsg = FALSE, !.hostWa
 
 ServeRead ==
     /\ s.rd = "asked"
-    /\ s' = [s EXCEPT !.rd = IF s.up /\ s.storeOk THEN "served" ELSE "failed", !.rdVer = s.ver]
+    /\ s' = [s EXCEPT !.rd = IF s.up /\ s.storeOk THEN "served" ELSE "failed",
+                      !.rdMark = s.mark, !.rdWrote = s.wrote]
 
 ProbeAnswer ==
     /\ s.pr = "asked"
@@ -268,12 +277,12 @@ NoStrandedRead == s.watched => (s.phase \in {"reading", "reading_dirty"} <=> s.r
 \* the target owes a read, the read in flight will see it, a frame is coming,
 \* or the link is not live and opens or polls with every target owed.
 NoForgottenChange ==
-    (s.watched /\ s.applied < s.ver) =>
+    s.mark =>
         \/ s.phase \in {"dirty", "reading_dirty", "failed"}
-        \/ s.phase = "reading" /\ (s.rd \in {"asked", "failed"} \/ s.rdVer = s.ver)
+        \/ s.phase = "reading" /\ (s.rd \in {"asked", "failed"} \/ (s.rd = "served" /\ s.rdMark))
         \/ s.chg \/ s.watchMsg \/ s.closedEv \/ s.fail # "none"
         \/ s.link # "open"
 
 \* Every write to a watched target is eventually read, or the target is dropped.
-Fresh == \A v \in 1..MaxVer : (s.watched /\ s.ver >= v) ~> (~s.watched \/ s.applied >= v)
+Fresh == s.mark ~> ~s.mark
 =============================================================================
