@@ -64,6 +64,6 @@ fn collect(comptime expr: anytype, comptime names: *[]const []const u8) void {
             for (l.items) |item| collect(item, names);
         },
         .call => |c| for (c.args) |arg| collect(arg, names),
-        .exists, .count => @compileError("rule: a subquery reads other rows, not one checked row"),
+        .exists, .count, .scalar => @compileError("rule: a subquery reads other rows, not one checked row"),
     }
 }
