@@ -22,11 +22,7 @@ field-leak Root.Root.input
 field-leak Root.Root.session_focus
 field-leak SessionInput.SessionInput.editors
 field-leak SessionScreen.SessionScreen.anchor
-field-leak SessionScreen.SessionScreen.browsing
 field-leak SessionScreen.SessionScreen.feed
-field-leak SessionScreen.SessionScreen.staging
-field-leak TerminalApp.TerminalApp.app
-field-leak TerminalApp.TerminalApp.attention
 field-leak app_input.Frame.modal
 field-leak app_settings.app_settings.reference_open
 field-leak change_ring.Touched.everything
