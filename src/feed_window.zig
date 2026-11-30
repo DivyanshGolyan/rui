@@ -226,13 +226,6 @@ pub const Window = struct {
         self.target_count = kept;
     }
 
-    pub const QuoteFilter = struct {
-        window: *const Window,
-        pub fn includes(self: *QuoteFilter, at: usize) bool {
-            return self.window.document.bodyAt(at);
-        }
-    };
-
     pub fn text(self: *const Window, key: Key) Text {
         const entry = self.entries[self.indexOf(key) orelse unreachable];
         return .{ .bytes = self.document.bytes[entry.offset..][0..entry.length], .styles = self.document.styles[entry.offset..][0..entry.length] };
@@ -1132,7 +1125,7 @@ const QuoteTestSink = struct {
     }
 };
 
-test "quote body extraction consumes tool output provenance and keeps linked answer text" {
+test "selection extraction includes visible tool rows and keeps linked answer text" {
     const gpa = std.testing.allocator;
     const fold = @import("tool_fold.zig");
     var rendered: std.Io.Writer.Allocating = .init(gpa);
@@ -1158,17 +1151,17 @@ test "quote body extraction consumes tool output provenance and keeps linked ans
     defer gpa.destroy(window);
     window.* = .{};
     try window.append(&.{.{ .key = .{ .position = 1 }, .text = Text.fromDocument(&document) }});
-    const result = try @import("transcript_selection.zig").copyBody(gpa, window, .{ .from = 0, .to = window.document.length });
+    const result = try @import("transcript_selection.zig").copy(gpa, &window.document, .{ .from = 0, .to = window.document.length });
     defer gpa.free(result.text.bytes);
-    var expected: std.Io.Writer.Allocating = .init(gpa);
-    defer expected.deinit();
-    try expected.writer.writeAll("    actual indent\n\nliteral ┄ authored\n");
-    for (0..fold.max_lines - 3) |_| try expected.writer.writeAll("tail\n");
-    try expected.writer.writeAll("shown label\n\n");
-    try std.testing.expectEqualStrings(expected.written(), result.text.bytes);
+    const selected = result.text.bytes;
+    errdefer std.debug.print("selected={s}\n", .{selected});
+    for ([_][]const u8{ "Bash succeeded", "actual indent", "literal ┄ authored", "… 3 more lines", "Finished", "shown label" }) |visible| {
+        try std.testing.expect(std.mem.indexOf(u8, selected, visible) != null);
+    }
+    try std.testing.expect(std.mem.indexOf(u8, selected, "private-hidden-address") == null);
 }
 
-test "quote body extraction keeps actual UserBody preview prefixes beside inline ellipses" {
+test "selection extraction keeps collapsed UserBody preview text" {
     const gpa = std.testing.allocator;
     var source_storage: [2048]u8 = undefined;
     var source_writer = std.Io.Writer.fixed(&source_storage);
@@ -1196,14 +1189,13 @@ test "quote body extraction keeps actual UserBody preview prefixes beside inline
     window.* = .{};
     try window.append(&.{.{ .key = .{ .position = 1 }, .text = Text.fromDocument(&document) }});
     const first = std.mem.indexOf(u8, window.document.text(), "Konstantin").?;
-    const partial = try @import("transcript_selection.zig").copyBody(gpa, window, .{ .from = first, .to = first + 100 });
+    const partial = try @import("transcript_selection.zig").copy(gpa, &window.document, .{ .from = first, .to = first + 100 });
     defer gpa.free(partial.text.bytes);
     try std.testing.expectEqualStrings(source[0..100], partial.text.bytes);
-    const whole = try @import("transcript_selection.zig").copyBody(gpa, window, .{ .from = 0, .to = window.document.length });
+    const whole = try @import("transcript_selection.zig").copy(gpa, &window.document, .{ .from = 0, .to = window.document.length });
     defer gpa.free(whole.text.bytes);
-    const expected = try std.mem.concat(gpa, u8, &.{ source[0..200], "\n", source[0..200], "\n" });
-    defer gpa.free(expected);
-    try std.testing.expectEqualStrings(expected, whole.text.bytes);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, whole.text.bytes, source[0..200]));
+    try std.testing.expect(std.mem.indexOf(u8, whole.text.bytes, "private hidden remainder") == null);
 }
 
 test "feed_window consecutive tool rows stay adjacent folded or open across every outcome and page seam" {
