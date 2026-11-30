@@ -161,6 +161,7 @@ const cores = .{
     .{ "retry_policy.zig", @import("retry_policy.zig") },
     .{ "saved_label.zig", @import("saved_label.zig") },
     .{ "schema_json.zig", @import("schema_json.zig") },
+    .{ "screen_view.zig", @import("screen_view.zig") },
     .{ "secret_value.zig", @import("secret_value.zig") },
     .{ "serve_grammar.zig", @import("serve_grammar.zig") },
     .{ "session_archive.zig", @import("session_archive.zig") },

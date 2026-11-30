@@ -7,26 +7,11 @@ const ConsentPolicy = @import("session_consent.zig");
 const feed_window = @import("feed_window.zig");
 const Self = @This();
 
-pub const ViewKind = enum { feed, inspection, details, action, message };
-pub const FileView = enum { inspection, details, action };
-
-/// What the view decision reads: the current view and whether an Action is held.
-pub const ViewState = struct { view: ViewKind, held: bool };
-pub const ViewEvent = union(enum) { show_message, leave_message, show_file: FileView, latest, adopt_action, release_action, withdraw_action };
-/// `open` loads a file into the browsing document; `reopen_action` reloads the held Action and keeps how far it was read.
-pub const ViewStep = union(enum) { view: ViewKind, open: FileView, reopen_action };
-
-/// The one decision table for the screen's view; every writer of `view` goes through it.
-pub fn nextView(state: ViewState, event: ViewEvent) ViewStep {
-    return switch (event) {
-        .show_message => .{ .view = .message },
-        .leave_message, .latest => if (state.held) .reopen_action else .{ .view = .feed },
-        .show_file => |file| .{ .open = file },
-        .adopt_action => if (state.view == .feed) .{ .open = .action } else .{ .view = state.view },
-        .release_action => .{ .view = .feed },
-        .withdraw_action => .{ .view = if (state.view == .action) .feed else state.view },
-    };
-}
+const screen_view = @import("screen_view.zig");
+pub const ViewKind = screen_view.Kind;
+pub const FileView = screen_view.FileView;
+const ViewEvent = screen_view.Event;
+const nextView = screen_view.next;
 
 vx: vaxis.Vaxis = undefined,
 memory: Memory = .{},
@@ -160,7 +145,7 @@ pub fn latest(self: *Self) !void {
 
 const Source = struct { io: std.Io, file: std.Io.File };
 
-fn viewState(self: *const Self) ViewState {
+fn viewState(self: *const Self) screen_view.State {
     return .{ .view = self.view, .held = self.action_view != null };
 }
 
@@ -350,8 +335,6 @@ test "SUI-177 an Action is complete when its shown text fits, however many leade
     }
 }
 
-const Row = struct { ViewKind, bool, ViewEvent, ViewStep };
-
 /// Puts a fresh screen in `view` with or without a held Action, through the verbs; null when no verb sequence reaches it.
 fn reach(screen: *Self, file: std.Io.File, view: ViewKind, held: bool) !?void {
     switch (view) {
@@ -377,7 +360,7 @@ fn fire(screen: *Self, file: std.Io.File, event: ViewEvent) !void {
     }
 }
 
-test "SUI-242 the screen's view follows message, file, latest and Action events, and a held Action is shown on leaving a message or asking for the latest" {
+test "every screen verb moves the view as the view table says, reopening a held Action where it was read" {
     var environ = try std.testing.environ.createMap(std.testing.allocator);
     defer environ.deinit();
     var tmp = std.testing.tmpDir(.{});
@@ -385,37 +368,10 @@ test "SUI-242 the screen's view follows message, file, latest and Action events,
     const file = try tmp.dir.createFile(std.testing.io, "view", .{ .read = true });
     defer file.close(std.testing.io);
     try file.writePositionalAll(std.testing.io, "one\ntwo\n", 0);
-    const feed: ViewStep = .{ .view = .feed };
-    const reopen: ViewStep = .reopen_action;
-    const views = [_]ViewKind{ .feed, .inspection, .details, .action, .message };
-    // Every view, held or not, against every event, with hand-written steps.
-    var rows: [views.len * 2 * 9]Row = undefined;
-    var count: usize = 0;
-    for (views) |view| for ([_]bool{ false, true }) |held| {
-        const stay: ViewStep = .{ .view = view };
-        const off_action: ViewStep = if (view == .action) feed else stay;
-        const adopted: ViewStep = if (view == .feed) .{ .open = .action } else stay;
-        const left: ViewStep = if (held) reopen else feed;
-        for ([_]struct { ViewEvent, ViewStep }{
-            .{ .show_message, .{ .view = .message } },
-            .{ .leave_message, left },
-            .{ .{ .show_file = .inspection }, .{ .open = .inspection } },
-            .{ .{ .show_file = .details }, .{ .open = .details } },
-            .{ .{ .show_file = .action }, .{ .open = .action } },
-            .{ .latest, left },
-            .{ .adopt_action, adopted },
-            .{ .release_action, feed },
-            .{ .withdraw_action, off_action },
-        }) |pair| {
-            rows[count] = .{ view, held, pair[0], pair[1] };
-            count += 1;
-        }
-    };
+    const events = [_]ViewEvent{ .show_message, .leave_message, .{ .show_file = .inspection }, .{ .show_file = .details }, .{ .show_file = .action }, .latest, .adopt_action, .release_action, .withdraw_action };
     var covered: std.EnumSet(std.meta.Tag(ViewEvent)) = .empty;
-    for (rows) |row| {
-        const view, const held, const event, const want = row;
+    for (std.enums.values(ViewKind)) |view| for ([_]bool{ false, true }) |held| for (events) |event| {
         covered.insert(std.meta.activeTag(event));
-        try std.testing.expectEqualDeep(want, nextView(.{ .view = view, .held = held }, event));
         // The verbs assert their own from-states: a message opens off the feed and is left from itself.
         switch (event) {
             .show_message => if (view != .feed) continue,
@@ -428,6 +384,7 @@ test "SUI-242 the screen's view follows message, file, latest and Action events,
         defer screen.deinit();
         (try reach(screen, file, view, held)) orelse continue;
         screen.action_seen = .{ .offset = 3 };
+        const want = nextView(.{ .view = view, .held = held }, event);
         try fire(screen, file, event);
         const to: ViewKind = switch (want) {
             .view => |kind| kind,
@@ -444,7 +401,7 @@ test "SUI-242 the screen's view follows message, file, latest and Action events,
         // Reopening the held Action keeps how far it was read; opening an Action starts it unread.
         if (want == .reopen_action) try std.testing.expectEqual(@as(usize, 3), screen.action_seen.offset);
         if (want == .open and want.open == .action) try std.testing.expectEqual(@as(usize, 0), screen.action_seen.offset);
-    }
+    };
     try std.testing.expect(covered.eql(.full));
 }
 
