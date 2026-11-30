@@ -22,7 +22,7 @@ pub fn Reply(comptime Capture: type) type {
         execution: session_report.Execution,
         actions: u64 = 0,
         rejected_calls: u64 = 0,
-        written: usize = 0,
+        rows: Rows = .{},
         tools_json: [tool_name.max_offered_names_json_bytes]u8 = undefined,
 
         pub fn init(reply: *@This(), capture: *Capture, execution: session_report.Execution) void {
@@ -81,8 +81,18 @@ pub fn Reply(comptime Capture: type) type {
             });
         }
 
+        /// Separates a list's rows: every row after a list's first is preceded by a comma.
+        const Rows = struct {
+            count: usize = 0,
+
+            fn separate(rows: *Rows, capture: *Capture) !void {
+                if (rows.count != 0) try capture.append(",");
+                rows.count += 1;
+            }
+        };
+
         pub fn open(reply: *@This(), list: session_report.List) !void {
-            reply.written = 0;
+            reply.rows = .{};
             switch (list) {
                 .recent_messages => try reply.capture.append("["),
                 .unresolved_actions => try appendShape(reply.capture, .{ "],\"actions\":{\"count\":\"", H.decimal, "\",\"unresolved\":[" }, .{reply.actions}),
@@ -93,8 +103,7 @@ pub fn Reply(comptime Capture: type) type {
         }
 
         pub fn row(reply: *@This(), values: *const session_report.Row) !void {
-            if (reply.written != 0) try reply.capture.append(",");
-            reply.written += 1;
+            try reply.rows.separate(reply.capture);
             const capture = reply.capture;
             switch (values.*) {
                 .recent_messages => |recent| try appendShape(capture, CurrentJson.Recent.json_shape, .{ recent.turn, recent.message, recent.outcome }),
@@ -140,7 +149,7 @@ pub fn Reply(comptime Capture: type) type {
         }
 
         pub fn fullOpen(reply: *@This(), list: session_report.FullList) !void {
-            reply.written = 0;
+            reply.rows = .{};
             try reply.capture.append(switch (list) {
                 .session_revisions => ",\"full\":{\"session_revisions\":[",
                 inline else => |tag| "],\"" ++ @tagName(tag) ++ "\":[",
@@ -148,10 +157,7 @@ pub fn Reply(comptime Capture: type) type {
         }
 
         pub fn fullRow(reply: *@This(), values: *const session_report.FullRow, text: anytype) !void {
-            if (values.* != .revision_contents) {
-                if (reply.written != 0) try reply.capture.append(",");
-                reply.written += 1;
-            }
+            if (values.* != .revision_contents) try reply.rows.separate(reply.capture);
             switch (values.*) {
                 .revision => |*revision| try reply.writeRevision(revision),
                 .revision_contents => |*contents| try writeRevisionContents(reply.capture, contents, text),
@@ -643,3 +649,21 @@ pub const FullJson = struct {
         pub const json_shape = head ++ .{H{ .json = Inline }} ++ code ++ .{ H{ .json = Stored }, "}" };
     };
 };
+
+test "CM-84 a report list separates its rows with commas and starts each list without one" {
+    const Text = struct {
+        bytes: [16]u8 = undefined,
+        len: usize = 0,
+        pub fn append(self: *@This(), part: []const u8) !void {
+            @memcpy(self.bytes[self.len..][0..part.len], part);
+            self.len += part.len;
+        }
+    };
+    const Rows = Reply(Text).Rows;
+    for ([_]struct { usize, []const u8 }{ .{ 0, "" }, .{ 1, "" }, .{ 2, "," }, .{ 3, ",," } }) |case| {
+        var text: Text = .{};
+        var rows: Rows = .{};
+        for (0..case[0]) |_| try rows.separate(&text);
+        try std.testing.expectEqualStrings(case[1], text.bytes[0..text.len]);
+    }
+}

@@ -173,6 +173,7 @@ const cores = .{
     .{ "session_keys.zig", @import("session_keys.zig") },
     .{ "session_line.zig", @import("session_line.zig") },
     .{ "session_list.zig", @import("session_list.zig") },
+    .{ "session_report_reply.zig", @import("session_report_reply.zig") },
     .{ "session_notice.zig", @import("session_notice.zig") },
     .{ "session_pin.zig", @import("session_pin.zig") },
     .{ "session_reading.zig", @import("session_reading.zig") },
