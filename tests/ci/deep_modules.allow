@@ -28,7 +28,6 @@ field-leak SessionScreen.SessionScreen.feed
 field-leak app_input.Frame.modal
 field-leak app_settings.app_settings.reference_open
 field-leak bash.Prepared.allocator
-field-leak change_ring.Touched.everything
 field-leak client.HostControlObservation.facts
 field-leak client.StatusFacts.instance
 field-leak codex_credentials.Lease.record
@@ -57,11 +56,6 @@ field-leak store/Store.Store.instance
 field-leak store/Store.Store.touched
 field-leak store/access.Positions.head
 field-leak store/domain/configuration.Applied.head
-field-leak store/domain/configuration.CurrentConfiguration.label
-field-leak store/domain/session_list_read.RetryCrossings.touched
-field-leak store/domain/tool_set.SavedSelection.names
-field-leak store/wire/mysql_connection.Connection.send_buffer
-field-leak store/wire/mysql_connection.Connection.writer
 field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
 hand-set-flag Overview.Overview.lent_failed
@@ -69,7 +63,6 @@ hand-set-flag UpgradeJob.UpgradeJob.finished
 hand-set-flag activity_facts.Page.not_modified
 hand-set-flag bash.OwnedFile.published
 hand-set-flag call_classification.BashParser.has_description
-hand-set-flag change_ring.Touched.everything
 hand-set-flag h2/Connection.Connection.protocol_failure
 hand-set-flag line.Line.resync_owed
 hand-set-flag server_execution.NativeTurn.fenced

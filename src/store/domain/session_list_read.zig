@@ -264,6 +264,12 @@ pub const RetryCrossings = struct {
         if (self.touched.needsEntry(ref)) self.touched.add(.{ .session = ref[0..change_ring.id_bytes].*, .workspace = row.workspace_key.get() });
         return !self.touched.everything;
     }
+
+    /// The Sessions whose retry deadline crossed, as the commit that publishes them; null when none did.
+    pub fn touchedSessions(self: *const RetryCrossings) ?change_ring.Touched {
+        if (self.touched.count == 0 and !self.touched.everything) return null;
+        return self.touched;
+    }
 };
 
 pub fn retryCrossings(a: *ReadAccess, from: u64, now: u64, crossings: *RetryCrossings) !?u64 {
@@ -273,6 +279,19 @@ pub fn retryCrossings(a: *ReadAccess, from: u64, now: u64, crossings: *RetryCros
     try store_access.runAs(a, error.SessionReadFailed);
     if (crossings.corrupt) return error.CorruptStore;
     return if (next) |row| row.retry_due_at_ms else null;
+}
+
+test "retry crossings publish a commit only when a Session crossed its deadline" {
+    var none: RetryCrossings = .{};
+    try std.testing.expect(none.touchedSessions() == null);
+    var one: RetryCrossings = .{};
+    one.touched.add(.{ .session = "000001".*, .workspace = 7 });
+    const touched = one.touchedSessions().?;
+    try std.testing.expectEqual(@as(u8, 1), touched.count);
+    try std.testing.expectEqualStrings("000001", &touched.entries[0].session);
+    var many: RetryCrossings = .{};
+    _ = many.touched.needsEntry("not-a-session-id");
+    try std.testing.expect(many.touchedSessions().?.everything);
 }
 
 const archived_page_capacity = session_list.max_window_rows + 1;
