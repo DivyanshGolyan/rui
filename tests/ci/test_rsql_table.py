@@ -60,7 +60,7 @@ class RsqlTableTest(unittest.TestCase):
             b"sqlite_plain_objects": b"table\x1esqlite_plain\x1eCREATE TABLE sp",
             b"mysql_plain_objects": b"table\x1emysql_plain\x1eCREATE TABLE mp",
             b"sqlite_plain_ddl": b"sqlite plain ddl", b"mysql_plain_ddl": b"mysql plain ddl",
-            b"mysql_migrations": b"first\x1dsecond\x1d", b"digest": b"42",
+            b"mysql_migrations": b"firstsecond\x1dsecond\x1d", b"digest": b"42",
         }
         schema_records = [schema(name, value) for name, value in values.items()]
         read = statement_record(b"read", b"z_statement")
@@ -78,14 +78,17 @@ class RsqlTableTest(unittest.TestCase):
         self.assertIn("sqlite ddl", text.split("pub const schema = struct {", 1)[1])
         self.assertIn("mysql ddl", text.split("pub const schema = struct {", 1)[1])
 
-        split = [schema(b"mysql_migrations_2", b""), schema(b"mysql_migrations_0", b"first"),
+        split = [schema(b"mysql_migrations_2", b""), schema(b"mysql_migrations_0", b"firstsecond"),
                  schema(b"mysql_migrations_1", b"second")]
+        packed = [schema(b"mysql_migration", b"firstsecond"), schema(b"mysql_migration_starts", b"0,5,11")]
         without_migrations = [item for item in original if item != schema(b"mysql_migrations", values[b"mysql_migrations"])]
         accepted = (
             ("records in reverse order", list(reversed(original))),
             ("duplicate records of every kind", original + [read, write, fixture_a, *schema_records]),
             ("migration fragments in arbitrary order", without_migrations + split),
             ("combined and fragmented migrations agree", original + split),
+            ("packed migrations", without_migrations + packed),
+            ("legacy and packed migrations agree", original + packed),
         )
         for name, records in accepted:
             with self.subTest(name):
@@ -103,6 +106,10 @@ class RsqlTableTest(unittest.TestCase):
             ("conflicting combined and fragmented migrations", original + [schema(b"mysql_migrations_0", b"different"),
                                                                             schema(b"mysql_migrations_1", b"")]),
             ("noncanonical migration index", without_migrations + split + [schema(b"mysql_migrations_00", b"first")]),
+            ("different legacy suffix", without_migrations + [split[0], split[1], schema(b"mysql_migrations_1", b"differ")]),
+            ("out of order starts", without_migrations + [packed[0], schema(b"mysql_migration_starts", b"0,9,5,11")]),
+            ("missing terminal start", without_migrations + [packed[0], schema(b"mysql_migration_starts", b"0,5")]),
+            ("conflicting legacy and packed migrations", original + [packed[0], schema(b"mysql_migration_starts", b"0,6,11")]),
             ("unknown record kind", original + [record(b"unknown", b"inputs")]),
             ("unterminated record", original + [read[:-1]]),
         ]

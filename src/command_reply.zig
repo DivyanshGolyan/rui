@@ -281,6 +281,42 @@ const ParseState = struct {
     present: ?[]bool = null,
 };
 
+const ParseInput = struct {
+    state: *ParseState,
+    allocator: std.mem.Allocator,
+    source: *std.json.Scanner,
+    options: std.json.ParseOptions,
+};
+
+const ObjectField = struct {
+    name: []const u8,
+    allow_duplicates: bool,
+};
+
+const ReadField = *const fn (*anyopaque, *const ParseInput, usize) anyerror!void;
+
+// Shapes own the typed assignment and the field policy. Reading keys,
+// rejecting duplicates and skipping extensions is the same for every shape.
+noinline fn parseObject(value: *anyopaque, input: *const ParseInput, fields: []const ObjectField, seen: []bool, read: ReadField) anyerror!void {
+    if (try input.source.next() != .object_begin) return error.UnexpectedToken;
+    while (true) {
+        const token = try input.source.nextAllocMax(input.allocator, .alloc_if_needed, input.options.max_value_len.?);
+        defer if (token == .allocated_string) input.allocator.free(token.allocated_string);
+        const name = switch (token) {
+            .object_end => return,
+            .string, .allocated_string => |text| text,
+            else => return error.UnexpectedToken,
+        };
+        for (fields, seen, 0..) |field, *was_seen, index| {
+            if (!std.mem.eql(u8, name, field.name)) continue;
+            if (was_seen.* and !field.allow_duplicates) return error.DuplicateField;
+            was_seen.* = true;
+            try read(value, input, index);
+            break;
+        } else try input.source.skipValue();
+    }
+}
+
 const ShapeNode = struct {
     kind: enum { object, string, boolean, null_value, hole },
     name: []const u8,
@@ -545,7 +581,6 @@ fn parseNode(comptime tree: anytype, comptime index: usize, comptime universe: a
         }
         return value;
     }
-    if (try source.next() != .object_begin) return error.UnexpectedToken;
     const fields = comptime children(tree, index);
     const foreign_names = comptime blk: {
         var names: []const []const u8 = &.{};
@@ -554,47 +589,48 @@ fn parseNode(comptime tree: anytype, comptime index: usize, comptime universe: a
         }
         break :blk names;
     };
-    var seen: [fields.len]bool = @splat(false);
-    var seen_foreign: [foreign_names.len]bool = @splat(false);
-    var value: T = undefined;
-    while (true) {
-        const token = try source.nextAllocMax(allocator, .alloc_if_needed, options.max_value_len.?);
-        defer if (token == .allocated_string) allocator.free(token.allocated_string);
-        const name = switch (token) {
-            .object_end => break,
-            .string, .allocated_string => |text| text,
-            else => return error.UnexpectedToken,
-        };
-        inline for (fields, 0..) |child, i| {
-            if (std.mem.eql(u8, name, tree.nodes[child].name)) {
-                if (seen[i] and !ignored(Policy, tree.nodes[child].path)) return error.DuplicateField;
-                const field_name = comptime tree.nodes[child].name;
-                @field(value, field_name) = try parseNode(tree, child, universe, JsonTypes, Policy, state, allocator, source, options);
-                seen[i] = true;
-                break;
-            }
-        } else {
-            var consumed = false;
-            inline for (foreign_names, 0..) |field, i| {
-                if (std.mem.eql(u8, name, field)) {
-                    if (comptime !ignored(Policy, node.path ++ "." ++ field)) {
-                        if (seen_foreign[i]) return error.DuplicateField;
-                        seen_foreign[i] = true;
-                        if (comptime @hasDecl(Policy, "foreign")) {
-                            Policy.foreign(node.path, name) catch |err| {
-                                if (err == error.UnknownField or err == error.InvalidResponse) return err;
-                                try parseForeign(universe, node.path ++ "." ++ field, JsonTypes, Policy, allocator, source, options);
-                                recordDeferred(Policy, state, err);
-                                consumed = true;
-                            };
-                        } else return error.UnknownField;
-                    }
-                    break;
+    const descriptors = comptime blk: {
+        var descriptors: [fields.len + foreign_names.len]ObjectField = undefined;
+        for (fields, descriptors[0..fields.len]) |child, *field| {
+            const member = tree.nodes[child];
+            field.* = .{ .name = member.name, .allow_duplicates = ignored(Policy, member.path) };
+        }
+        for (foreign_names, descriptors[fields.len..]) |name, *field| {
+            field.* = .{ .name = name, .allow_duplicates = ignored(Policy, node.path ++ "." ++ name) };
+        }
+        break :blk descriptors;
+    };
+    const Reader = struct {
+        fn read(target: *anyopaque, input: *const ParseInput, field: usize) anyerror!void {
+            inline for (fields, 0..) |child, field_index| {
+                if (field == field_index) {
+                    const output: *T = @ptrCast(@alignCast(target));
+                    const field_name = comptime tree.nodes[child].name;
+                    @field(output, field_name) = try parseNode(tree, child, universe, JsonTypes, Policy, input.state, input.allocator, input.source, input.options);
+                    return;
                 }
             }
-            if (!consumed) try source.skipValue();
+            inline for (foreign_names, fields.len..) |name, field_index| {
+                if (field == field_index) {
+                    const path = comptime node.path ++ "." ++ name;
+                    if (comptime !ignored(Policy, path)) {
+                        if (comptime !@hasDecl(Policy, "foreign")) return error.UnknownField;
+                        Policy.foreign(node.path, name) catch |err| {
+                            if (err == error.UnknownField or err == error.InvalidResponse) return err;
+                            try parseForeign(universe, path, JsonTypes, Policy, input.allocator, input.source, input.options);
+                            recordDeferred(Policy, input.state, err);
+                            return;
+                        };
+                    }
+                    return input.source.skipValue();
+                }
+            }
+            unreachable;
         }
-    }
+    };
+    var seen: [descriptors.len]bool = @splat(false);
+    var value: T = undefined;
+    try parseObject(&value, &.{ .state = state, .allocator = allocator, .source = source, .options = options }, &descriptors, &seen, Reader.read);
     inline for (fields, 0..) |child, i| {
         const field_name = comptime tree.nodes[child].name;
         if (!seen[i]) {

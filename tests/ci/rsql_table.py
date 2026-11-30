@@ -178,6 +178,13 @@ def render(records):
         "",
     ] + block("entries", entries) + [""] + block("fixtures", fixture_lines)
     schema = found["schema"]
+    normalize_migrations(schema)
+    lines += schema_lines(schema)
+    return "\n".join(lines) + "\n", len(statements), len(fixtures)
+
+
+def normalize_migrations(schema):
+    """Pack earlier collectors' complete suffixes into the current representation."""
     prefix = "mysql_migrations_"
     migrations = {}
     for name in list(schema):
@@ -193,12 +200,16 @@ def render(records):
         joined = b"\x1d".join(migrations[index] for index in range(len(migrations)))
         if schema.setdefault("mysql_migrations", joined) != joined:
             raise ValueError("MySQL migration texts rendered two ways")
-    if "mysql_migrations" in schema:
-        texts = schema["mysql_migrations"].split(b"\x1d")
-        if texts[-1] != b"" or any(not text for text in texts[:-1]):
-            raise ValueError("the collect build omitted or duplicated a MySQL migration text")
-    lines += schema_lines(schema)
-    return "\n".join(lines) + "\n", len(statements), len(fixtures)
+    if "mysql_migrations" not in schema:
+        return
+    texts = schema.pop("mysql_migrations").split(b"\x1d")
+    script = texts[0]
+    if texts[-1] != b"" or any(not text or not script.endswith(text) for text in texts[:-1]):
+        raise ValueError("the collect build exported a MySQL migration that is not a suffix")
+    starts = b",".join(str(len(script) - len(text)).encode() for text in texts)
+    if (schema.setdefault("mysql_migration", script) != script
+            or schema.setdefault("mysql_migration_starts", starts) != starts):
+        raise ValueError("MySQL migrations rendered two ways")
 
 
 def table_error(checked_in: str, rendered: str) -> tuple[str | None, int, int]:
@@ -238,7 +249,7 @@ def table_error(checked_in: str, rendered: str) -> tuple[str | None, int, int]:
 SCHEMA_VALUES = (
     "sqlite_objects", "mysql_objects", "sqlite_ddl", "mysql_ddl",
     "sqlite_plain_objects", "mysql_plain_objects", "sqlite_plain_ddl", "mysql_plain_ddl",
-    "mysql_migrations", "digest",
+    "mysql_migration", "mysql_migration_starts", "digest",
 )
 
 
@@ -253,7 +264,13 @@ def schema_lines(schema):
             items.append(".{ .kind = .%s, .name = %s, .sql = %s }" % (kind.decode(), literal(name), literal(sql)))
         return "&.{ " + ", ".join(items) + " }"
 
-    texts = ", ".join(literal(text) for text in schema["mysql_migrations"].split(b"\x1d"))
+    script = schema["mysql_migration"]
+    raw_starts = schema["mysql_migration_starts"]
+    if not re.fullmatch(rb"(?:0|[1-9][0-9]*)(?:,(?:0|[1-9][0-9]*))*", raw_starts):
+        raise ValueError("the collect build exported invalid MySQL migration starts")
+    starts = [int(offset) for offset in raw_starts.split(b",")]
+    if starts[0] != 0 or starts[-1] != len(script) or starts != sorted(starts):
+        raise ValueError("the MySQL migration starts do not partition the script")
     return [
         "",
         "pub const schema = struct {",
@@ -266,7 +283,8 @@ def schema_lines(schema):
         f"    pub const mysql_plain_objects: []const Object = {objects(schema['mysql_plain_objects'])};",
         f"    pub const sqlite_plain_ddl = {literal(schema['sqlite_plain_ddl'])};",
         f"    pub const mysql_plain_ddl = {literal(schema['mysql_plain_ddl'])};",
-        f"    pub const mysql_migrations = [_][:0]const u8{{ {texts} }};",
+        f"    pub const mysql_migration = {literal(script)};",
+        f"    pub const mysql_migration_starts = [_]usize{{ {', '.join(map(str, starts))} }};",
         f"    pub const digest: u64 = {int(schema['digest'])};",
         "};",
     ]
