@@ -36,8 +36,8 @@ def git(*args):
     return git_command.git(*args, stderr=None)
 
 
-def api(path):
-    return json.loads(subprocess.check_output(["gh", "api", path], stderr=subprocess.PIPE, timeout=90))
+def api(path, *, timeout=90):
+    return json.loads(subprocess.check_output(["gh", "api", path], stderr=subprocess.PIPE, timeout=timeout))
 
 
 def roots():
@@ -292,23 +292,24 @@ def verify(receipts):
         raise ValueError("Compiled executable identity mismatch")
 
 
-def download_artifact(path, destination):
-    for attempt in range(2):
+def download_artifact(path, destination, *, opportunistic=False):
+    attempts, seconds = (1, 20) if opportunistic else (2, 90)
+    for attempt in range(attempts):
         try:
             with destination.open("wb") as output:
                 subprocess.run([
                     "curl", "--disable", "--fail", "--silent", "--show-error", "--location",
                     "--proto", "=https", "--proto-redir", "=https",
                     "--connect-timeout", "10", "--speed-limit", "1024", "--speed-time", "15",
-                    "--max-time", "90", "--header", "@-",
+                    "--max-time", str(seconds), "--header", "@-",
                     "--write-out", "%{stderr}Compiled artifact download: HTTP %{http_code}, "
                     "%{size_download} bytes in %{time_total}s\n",
                     f"{os.environ.get('GITHUB_API_URL', 'https://api.github.com')}/{path}",
                 ], input=f"Authorization: Bearer {os.environ['GH_TOKEN']}\n", text=True,
-                    stdout=output, check=True, timeout=100)
+                    stdout=output, check=True, timeout=seconds + 10)
             return
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            if attempt:
+            if attempt + 1 == attempts:
                 raise
             print(f"::warning::Compiled artifact download failed ({error}); retrying once.", flush=True)
 

@@ -371,7 +371,8 @@ UPGRADE_CHECK_PATHS = (UPGRADE, "src/Installation.zig", "src/installation_path.z
                        "src/HostLifecycle.zig", "src/host_activation.zig", "src/host_identity.*", "src/host_launch.c",
                        "src/host_endpoint.zig", "src/host_restart_all.zig",
                        "src/store/migration_*", "install.sh", "release/*", "build.zig", "build.zig.zon",
-                       "tests/integration/previous_release_upgrade.py", ".github/workflows/previous-release-upgrade.yml")
+                       "tests/integration/previous_release_upgrade.py", "tests/ci/historical_upgrade_artifact.py",
+                       ".github/workflows/previous-release-upgrade.yml")
 
 
 def store_format(source):
