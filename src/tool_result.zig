@@ -183,7 +183,13 @@ pub const Result = struct {
         self.run_len += (try excerpt.footer(items[0..count], true, self.run[self.run_len..])).len;
     }
 
-    pub fn text(self: *Result) *std.Io.Writer {
+    /// Runs one reply's rendering: `write` receives the text writer and writes the reply through it,
+    /// and this Result keeps the bytes it accepts.
+    pub fn renderText(self: *Result, context: anytype, comptime write: fn (@TypeOf(context), *std.Io.Writer) anyerror!void) anyerror!void {
+        try write(context, &self.writer);
+    }
+
+    fn text(self: *Result) *std.Io.Writer {
         return &self.writer;
     }
 
@@ -237,9 +243,7 @@ pub const Result = struct {
         }
         if (self.capture == null) {
             self.capture = @as(InputCapture, undefined);
-            var budget = self.results.retention.sharedBudget();
-            budget.reclaim_context = self;
-            budget.reclaim_fn = reclaim;
+            const budget = self.results.retention.sharedBudget().withReclaimer(self, reclaim);
             self.credit = ScratchBudget.Credit.init(budget);
             @import("server_input_scratch.zig").init(self.results.io, self.results.retention, self.action, &self.capture.?, self.credit.?.budget()) catch |err| {
                 self.capture = null;

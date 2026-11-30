@@ -32,8 +32,7 @@ pub fn remembered(memos: *HistoryMemos) store.HistoricalStart.Remembered {
 
 fn rememberedOf(context: *anyopaque, session: []const u8) ?store.HistoricalResume {
     const memos: *const HistoryMemos = @ptrCast(@alignCast(context));
-    const slot = history_memo.sessionSlot(memos.entries, session) orelse return null;
-    const memo = &memos.entries[slot].memo.?;
+    const memo = memos.held(session) orelse return null;
     return .{
         .after_position = memo.history_position,
         .group_cursor = memo.tool_group_cursor,
@@ -841,13 +840,50 @@ pub const Preparation = struct {
         self.state.active = true;
     }
 
-    pub fn advance(self: *Preparation, byte_allowance: usize, item_allowance: usize) PreparationProgress {
+    /// Admits this Preparation's Attempt step, handing the Store the Request Page and settings this owner holds.
+    pub fn admitStep(
+        self: *Preparation,
+        storage: *store.Store,
+        kind: store.ModelAdmissionKind,
+        faults: store.Faults,
+        memos: *HistoryMemos,
+        pending: *store.ModelAdmissionPreparation,
+    ) !store.ModelAdmissionProgress {
+        return storage.admitModelAttemptStep(kind, faults, .{
+            .view = &self.page,
+            .settings = &self.settings,
+            .remembered = remembered(memos),
+        }, pending);
+    }
+
+    /// Opens the page for `binding`, unless a fresh admission already opened it.
+    pub fn openPage(self: *Preparation, binding: store.AttemptBinding, started: bool) void {
+        if (!started) self.page.open(binding);
+    }
+
+    /// Closes the page a fresh admission opened when its Attempt could not be attached.
+    pub fn closePage(self: *Preparation, started: bool) void {
+        if (started) self.page.close();
+    }
+
+    /// Advances until the Preparation needs no more Request Page reads or its allowance is spent,
+    /// reading each requested page from the Store on the way.
+    pub fn advanceReading(self: *Preparation, storage: *store.Store, byte_allowance: usize, item_allowance: usize) PreparationProgress {
+        var progress = self.advance(byte_allowance, item_allowance);
+        while (progress == .read) {
+            storage.readRequestPage(&self.page) catch |err| return .{ .failed = err };
+            progress = self.proceed();
+        }
+        return progress;
+    }
+
+    fn advance(self: *Preparation, byte_allowance: usize, item_allowance: usize) PreparationProgress {
         std.debug.assert(self.state.active and byte_allowance != 0 and item_allowance != 0);
         self.state.allowance = .{ .bytes = byte_allowance, .items = item_allowance, .bytes_left = byte_allowance, .items_left = item_allowance };
         return self.steps(false);
     }
 
-    pub fn proceed(self: *Preparation) PreparationProgress {
+    fn proceed(self: *Preparation) PreparationProgress {
         std.debug.assert(self.state.active);
         return self.steps(true);
     }
@@ -1887,6 +1923,50 @@ const PreparationTestSetup = struct {
     }
 };
 
+test "openPage and closePage follow the started flag that a fresh admission sets" {
+    var preparation: Preparation = undefined;
+    const binding: store.AttemptBinding = .{ .turn_id = 11, .operation_id = 12, .attempt_ordinal = 1 };
+    preparation.openPage(binding, false);
+    try std.testing.expect(preparation.page.isActive());
+    try std.testing.expectEqual(@as(u64, 12), preparation.page.binding.operation_id);
+    preparation.closePage(false);
+    try std.testing.expect(preparation.page.isActive());
+    preparation.closePage(true);
+    try std.testing.expect(!preparation.page.isActive());
+    preparation.page.open(binding);
+    preparation.openPage(binding, true);
+    try std.testing.expect(preparation.page.isActive());
+    preparation.closePage(true);
+    try std.testing.expect(!preparation.page.isActive());
+}
+
+test "admitStep leaves the page to the Preparation when the engine starts no request" {
+    var setup: PreparationTestSetup = undefined;
+    try setup.init();
+    defer setup.close();
+    const session = try setup.configure("admit-step");
+    try setup.submit("admit-step-message", "admit-step-message", session.slice(), "hello");
+    var preparation: Preparation = undefined;
+    preparation.page = .{ .binding = undefined, .active = false };
+    preparation.settings = undefined;
+    var memos: HistoryMemos = .{};
+    var pending: store.ModelAdmissionPreparation = undefined;
+    pending.init();
+    defer pending.deinit();
+    var steps: usize = 0;
+    var admitted = while (true) {
+        steps += 1;
+        try std.testing.expect(steps <= 256);
+        switch (try preparation.admitStep(&setup.storage, .message, .{}, &memos, &pending)) {
+            .progress => {},
+            .done => |selected| break selected orelse return error.TestUnexpectedResult,
+        }
+    };
+    _ = try admitted.permit.consume();
+    try std.testing.expect(!admitted.request_started);
+    try std.testing.expect(!preparation.page.isActive());
+}
+
 test "a peer Message leads with its recorded sender facts apart from its text" {
     var setup: PreparationTestSetup = undefined;
     try setup.init();
@@ -2051,12 +2131,7 @@ fn preparationTestStepBound(request_bytes: usize) usize {
 }
 
 fn advanceTesting(preparation: *Preparation, storage: *store.Store, byte_allowance: usize, item_allowance: usize) PreparationProgress {
-    var progress = preparation.advance(byte_allowance, item_allowance);
-    while (progress == .read) {
-        storage.readRequestPage(&preparation.page) catch |err| return .{ .failed = err };
-        progress = preparation.proceed();
-    }
-    return progress;
+    return preparation.advanceReading(storage, byte_allowance, item_allowance);
 }
 
 fn drainPreparation(
@@ -4654,7 +4729,7 @@ test "find_tools declares a found tool on the next request without losing the me
     defer arena.deinit();
     const find = (try setup.storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
     const found = try @import("find_tools.zig").read(&setup.storage, arena.allocator(), &find);
-    try @import("find_tools.zig").settle(&setup.storage, &find, &found, arena.allocator(), .{});
+    try @import("find_tools.zig").settle(&setup.storage, &find, &found, null, arena.allocator(), .{});
     admitted = (try setup.storage.admitNextModelAttempt(.{})).?;
     binding = try admitted.permit.consume();
     try std.testing.expectEqual(covered, try expectMemoRebuildEqual(&setup, binding, &memos, .{}));

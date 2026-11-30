@@ -913,6 +913,11 @@ pub const HostControlObservation = struct {
     pub fn directory(self: *const HostControlObservation) []const u8 {
         return if (self.host_directory.len != 0) self.host_directory.slice() else self.facts.store.slice();
     }
+
+    /// Same Host by process, instance and store; the wire and the directory route do not identify it.
+    pub fn isSameHost(self: HostControlObservation, other: HostControlObservation) bool {
+        return self.pid == other.pid and std.mem.eql(u8, &self.facts.instance, &other.facts.instance) and std.mem.eql(u8, self.facts.store.slice(), other.facts.store.slice());
+    }
 };
 
 pub const StatusFacts = struct {
@@ -1340,6 +1345,28 @@ fn uploadHostInfoRequest(requests: Requests, fd: std.posix.fd_t, store: []const 
     const header = try std.fmt.bufPrint(&header_buffer, "POST /v1/host-info HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ protocol.wire_version, body.len });
     try writeAllRequest(requests, fd, header, until);
     try writeAllRequest(requests, fd, body.slice(), until);
+}
+
+test "upgrade lifecycle control equates a Host by process, instance and store, not by wire" {
+    var original: HostControlObservation = .{
+        .foreign = false,
+        .pid = 123,
+        .facts = .{ .store = .{ .len = 0 }, .instance = @splat(1), .active_capacity = 2 },
+    };
+    try original.facts.store.set("/fixture/store");
+    try std.testing.expect(original.isSameHost(original));
+    var replacement = original;
+    replacement.foreign = true;
+    try std.testing.expect(original.isSameHost(replacement));
+    replacement = original;
+    replacement.facts.instance = @splat(2);
+    try std.testing.expect(!original.isSameHost(replacement));
+    replacement = original;
+    replacement.pid += 1;
+    try std.testing.expect(!original.isSameHost(replacement));
+    replacement = original;
+    try replacement.facts.store.set("/fixture/other");
+    try std.testing.expect(!original.isSameHost(replacement));
 }
 
 test "upgrade Host observation validates exact foreign rejection envelopes" {

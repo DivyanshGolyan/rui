@@ -192,15 +192,22 @@ const ImageDecoder = struct {
 const Rendered = union(enum) { code: @import("mcp/result_text.zig").Code, failed: @import("result_fault.zig").Failure };
 
 fn renderResult(result: *@import("tool_result.zig").Result, ended: @import("mcp/result_text.zig").Ended) Rendered {
-    var sink: ResultSink = .{ .out = result.text(), .result = result };
-    const code = @import("mcp/result_text.zig").render(&sink, ended) catch |err| return .{ .failed = sink.failure orelse .{ .capture = err } };
-    return .{ .code = code };
+    var sink: ResultSink = .{ .result = result, .ended = ended };
+    result.renderText(&sink, ResultSink.write) catch |err| return .{ .failed = sink.failure orelse .{ .capture = err } };
+    return .{ .code = sink.code };
 }
 
 const ResultSink = struct {
-    out: *std.Io.Writer,
+    out: *std.Io.Writer = undefined,
     result: *@import("tool_result.zig").Result,
+    ended: @import("mcp/result_text.zig").Ended,
+    code: @import("mcp/result_text.zig").Code = .succeeded,
     failure: ?@import("result_fault.zig").Failure = null,
+
+    fn write(self: *ResultSink, out: *std.Io.Writer) anyerror!void {
+        self.out = out;
+        self.code = try @import("mcp/result_text.zig").render(self, self.ended);
+    }
 
     fn diagnostic(self: *ResultSink, reason: []const u8) !void {
         try @import("image_intake.zig").writeInPlace(self.out, reason);

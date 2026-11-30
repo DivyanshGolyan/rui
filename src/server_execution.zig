@@ -827,7 +827,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     workspace.turn_state = .{ .capacity_was_full = slots.len == 0 };
     var measurement: LifecycleMeasurement = .{};
     var heap_release: HeapRelease = .{};
-    var drain: ?host_drain.Watch = null;
+    var drain: host_drain.Watch = .{};
     while (!run.shared.lifecycle.executionEnding()) {
         var native = NativeTurn{
             .run = &run,
@@ -877,12 +877,11 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     run.shared.probes.traceLifecycleService(measurement.maximum_gap_ns);
 }
 
-fn watchDrain(run: *Run, drain: *?host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
+fn watchDrain(run: *Run, drain: *host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
     const until = run.shared.lifecycle.drainUntil() orelse return std.math.maxInt(u64);
-    if (drain.* == null) drain.* = .{ .until_ns = until };
-    drain.*.?.until_ns = until;
-    const decision = drain.*.?.observe(.{
+    const decision = drain.observe(.{
         .now_ns = server_host.nowNs(run.shared.io),
+        .until_ns = until,
         .idle = outcome == .wait and !native.workInFlight(),
         .running = run.custody.running(),
         .retry = if (native.dispatchFenced()) .none else workspace.turn_state.retryOutlook(native.unixMilliseconds()),
@@ -1798,17 +1797,15 @@ noinline fn runMessageAgent(run: *Run, input: *const store_module.CoreActionInpu
 noinline fn runFindTools(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
     var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer arena.deinit();
-    var call = find_tools.read(run.shared.store, arena.allocator(), input) catch |err| switch (err) {
+    const call = find_tools.read(run.shared.store, arena.allocator(), input) catch |err| switch (err) {
         error.OutOfMemory => return .retry_later,
         else => {
             run.shared.lifecycle.fenceDispatch("find_tools core command", err);
             return .retry_later;
         },
     };
-    if (call.reloads()) {
-        call.words.report = findToolsReload(run, arena.allocator()) catch return .retry_later;
-    }
-    find_tools.settle(run.shared.store, input, &call, arena.allocator(), run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+    const report: ?[]const u8 = if (call.reloads()) findToolsReload(run, arena.allocator()) catch return .retry_later else null;
+    find_tools.settle(run.shared.store, input, &call, report, arena.allocator(), run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
         error.OutOfMemory => return .retry_later,
         error.StaleActionAttemptBinding => return .admitted,
         else => {
@@ -2049,19 +2046,17 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     }
-    const base = launchBase(run.shared.environments, prepared.session.slice(), prepared.allocator) catch {
+    prepared.copyEnvironment(run.shared.environments) catch {
         settleActionFailure(slot, .spawn_failed, "Bash was not started: the Host could not copy the Session's environment.");
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
-    defer if (base) |bytes| prepared.allocator.free(bytes);
     const work = &run.bash_work[token.index];
     var refused: bash.ArgumentSizes = .{};
     switch (slot.bash_preparing.attempt.launch(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), .{
         .shared = run.shared,
         .bash_facts = run.settings.bash_facts,
         .prepared = prepared,
-        .base = base,
         .work = work,
         .refused = &refused,
     }, startBash)) {
@@ -2096,7 +2091,7 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
 }
 
 fn startBash(context: anytype) !void {
-    context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.base, context.shared.lease.paths.runtimeHint(), context.refused) };
+    context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused) };
 }
 
 fn stopSupersededBash(
@@ -2268,11 +2263,7 @@ fn admitNewAttempt(
     }
     if (pending.pending() and !pending.pendingReady()) return .progress;
     const token = run.custody.reserve() orelse return .no_work;
-    const progress = run.shared.store.admitModelAttemptStep(kind, run.shared.probes.storeFaults(.attempt_admission), .{
-        .view = &preparation.page,
-        .settings = &preparation.settings,
-        .remembered = model_adapter.remembered(&run.history_memos),
-    }, pending) catch |err| {
+    const progress = preparation.admitStep(run.shared.store, kind, run.shared.probes.storeFaults(.attempt_admission), &run.history_memos, pending) catch |err| {
         run.custody.releaseUnused(token) catch unreachable;
         pending.deinit();
         run.shared.lifecycle.fenceDispatch("Attempt admission", err);
@@ -2321,12 +2312,12 @@ fn beginAdmittedAttempt(
     started: bool,
 ) AdmissionProgress {
     const binding = attachSlot(run, slot, token, permit) catch |err| {
-        if (started) preparation.page.close();
+        preparation.closePage(started);
         run.custody.releaseUnused(token) catch unreachable;
         run.shared.lifecycle.fenceDispatch("custody attachment", err);
         return .admitted;
     };
-    if (!started) preparation.page.open(binding);
+    preparation.openPage(binding, started);
     var retained_scratch: ?named_scratch.Owner = null;
     preparation.init(
         run.shared.io,
@@ -2368,14 +2359,7 @@ fn advanceModelPreparation(
         return true;
     }
     run.shared.probes.traceOperation("preparation_advance_started", owner.binding);
-    var progress = preparation.advance(byte_allowance, item_allowance);
-    while (progress == .read) {
-        run.shared.store.readRequestPage(&preparation.page) catch |err| {
-            progress = .{ .failed = err };
-            break;
-        };
-        progress = preparation.proceed();
-    }
+    const progress = preparation.advanceReading(run.shared.store, byte_allowance, item_allowance);
     const stats = preparation.advanceStats();
     switch (progress) {
         .read => unreachable,
@@ -3985,7 +3969,7 @@ test "cleanup publication follows complete execution retirement" {
         .clock = .awake,
     });
     var refused: bash.ArgumentSizes = .{};
-    var bash_execution = try prepared.launch(bash.default_facts, null, null, &refused);
+    var bash_execution = try prepared.launch(bash.default_facts, null, &refused);
     slot = .{ .bash = .{ .attempt = testAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, binding), .execution = &bash_execution, .delivery = .{ .closed = .{ .closing = .{ .custody = &execution_state.custody, .token = token }, .reclaim_at = deadline } } } };
     var window: [bash.copy_window_bytes]u8 = undefined;
     const service = .{ .execution = slot.bash.execution, .scratch = scratch, .window = &window };
@@ -4111,7 +4095,7 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         }
         defer prepared.cleanup() catch unreachable;
         var refused: bash.ArgumentSizes = .{};
-        var bash_execution = try prepared.launch(bash.default_facts, null, null, &refused);
+        var bash_execution = try prepared.launch(bash.default_facts, null, &refused);
         moveSlot(&run, &slot, .bash, .{ .attempt = slot.bash_preparing.attempt, .execution = &bash_execution });
         var window: [bash.copy_window_bytes]u8 = undefined;
         const service = .{ .execution = &bash_execution, .scratch = scratch, .window = &window };
@@ -5513,35 +5497,6 @@ test "Host fences discard prepared Bash without settling and retain failed clean
             try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "suppressed-bash", .{}));
         }
     }
-}
-
-fn launchBase(environments: ?*SessionEnvironments, session: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
-    const table = environments orelse return null;
-    return table.copy(session, allocator);
-}
-
-test "a Session the register does not hold launches with the system PATH and the Host's HOME" {
-    var environments: SessionEnvironments = undefined;
-    try environments.init(std.testing.io, std.testing.allocator);
-    defer environments.deinit();
-    var offer: SessionEnvironments.Offer = try .init(std.testing.allocator, "PATH=/client/bin\x00HOME=/client\x00".len);
-    defer offer.deinit(std.testing.allocator);
-    @memcpy(offer.room(), "PATH=/client/bin\x00HOME=/client\x00");
-    environments.offer("n3w5es", .{ .origin = .person, .admission = 1 }, &offer);
-    const facts: environment.HostFacts = .{ .executable_dir = "/opt/rui/bin", .system_path = "/usr/bin:/bin", .home = "/home/host" };
-    const identity: environment.Identity = .{ .address = "k7m2qx", .store = "/store", .sender_handle = "" };
-    for ([_]?*SessionEnvironments{ null, &environments }) |table| {
-        const base = try launchBase(table, "k7m2qx", std.testing.allocator);
-        try std.testing.expectEqual(null, base);
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const block = try environment.childBlock(arena.allocator(), base, facts, identity);
-        try std.testing.expectEqualStrings("PATH=/opt/rui/bin:/usr/bin:/bin", std.mem.span(block[0].?));
-        try std.testing.expectEqualStrings("HOME=/home/host", std.mem.span(block[1].?));
-    }
-    const held = (try launchBase(&environments, "n3w5es", std.testing.allocator)).?;
-    defer std.testing.allocator.free(held);
-    try std.testing.expectEqualStrings("PATH=/client/bin\x00HOME=/client\x00", held);
 }
 
 fn mappedResponse(bytes: []const u8) ![]u8 {
