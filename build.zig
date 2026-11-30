@@ -563,6 +563,7 @@ pub fn build(b: *std.Build) void {
     const check_part = b.option(unit_module.Part, "check-part", "Isolated full-check part (default all)") orelse .all;
     const full_execution = b.option(enum { all, units, processes }, "full-execution", "Run one part of full execution") orelse .all;
     if (full_execution != .all and check_part != .execution) @panic("Only full execution has separate unit and process parts");
+    const execution_schedule = darwin.executionSchedule(b, target, full_execution == .processes);
     const process_integrations = screen_module.screenCommand(b, screen, &.{"env"});
     process_integrations.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
     process_integrations.addPrefixedFileArg("RUI_TEST_PAUSE_BINARY=", ci.path(pause_rui));
@@ -575,16 +576,13 @@ pub fn build(b: *std.Build) void {
     process_integrations.addFileArg(ci.path(session_list_client));
     process_integrations.addFileArg(ci.path(activity_client));
     process_integrations.addFileArg(ci.path(preference_policy_actor));
-    process_integrations.addArg(if (full_execution == .processes)
-        darwin.processOnlyCheckPart(target)
-    else
-        @tagName(check_part));
+    process_integrations.addArg(execution_schedule.checkPart(@tagName(check_part)));
     process_integrations.addFileArg(ci.path(terminal_notice));
     process_integrations.addFileArg(ci.path(mysql_launch_admin));
     process_integrations.step.dependOn(&format.step);
     const native_gate = if (check_part == .execution) full_check_step else &process_integrations.step;
     if (full_execution != .processes) unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs);
-    if (full_execution != .units and unit_module.includes("check-full", check_part, .native_pair)) {
+    if (full_execution != .units and execution_schedule != .exclusive and unit_module.includes("check-full", check_part, .native_pair)) {
         native_gate.dependOn(&units.run_renderer_allocation.step);
         native_gate.dependOn(&units.run_os_tests.step);
     }

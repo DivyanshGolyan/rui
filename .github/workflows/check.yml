@@ -1302,6 +1302,7 @@ jobs:
           TARGETS: ${{ toJSON(matrix.targets) }}
           CHECK_PART: ${{ matrix.part }}
           EXECUTION_PROCESSES_ONLY: ${{ inputs.release-version != '' && matrix.part == 'both' && '--execution-processes-only' || '' }}
+          OVERLAP_DARWIN_EXECUTION: ${{ env.DARWIN_RELEASE_ARTIFACT != '' && inputs.release-version != '' && matrix.part == 'both' && runner.environment == 'github-hosted' && '--overlap-darwin-execution' || '' }}
           CLOCK_WITNESSES: ${{ inputs.promotion && runner.environment == 'github-hosted' && '--parallel-clock-witnesses' || '' }}
           RUI_UPGRADE_OWNS_STARTUP: ${{ inputs.promotion && inputs.upgrade-owns-startup }}
           RETRY: ${{ needs.plan.outputs.retry == 'true' && '--retry' || '' }}
@@ -1316,7 +1317,7 @@ jobs:
           echo "Native execution CPUs: $(sysctl -n hw.logicalcpu); memory bytes: $(sysctl -n hw.memsize)"
           echo "Source SHA $(git rev-parse HEAD); actual native $(uname -s)/$(uname -m)" | tee -a "$GITHUB_STEP_SUMMARY"
           python3 -B tests/ci/run_selected.py "$TARGETS" --check-part "$CHECK_PART" --ci-artifacts .zig-cache/o/ci-compiled \
-            --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES $EXECUTION_PROCESSES_ONLY
+            --quarantine "$QUARANTINE" $RETRY $CLOCK_WITNESSES $EXECUTION_PROCESSES_ONLY $OVERLAP_DARWIN_EXECUTION
       - name: Retain bounded failed-fixture diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

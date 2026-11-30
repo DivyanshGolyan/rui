@@ -133,7 +133,7 @@ class RunSelectedTest(unittest.TestCase):
         runs = list(runs)
         calls = []
 
-        def execute(batch, artifacts, *, in_place=False, build_options=()):
+        def execute(batch, artifacts, *, in_place=False, build_options=(), process_phase=None):
             self.assertFalse(in_place)
             calls.append(batch)
             return runs.pop(0)
