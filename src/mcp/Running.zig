@@ -23,7 +23,28 @@ pub const Input = struct {
     timeout_ms: u64,
 };
 
-const State = union(enum) { active, init_failed: anyerror, done };
+const State = union(enum) {
+    active,
+    init_failed: anyerror,
+    done,
+
+    /// What happened to the call; each arm of `next` is one row of the table.
+    const Event = union(enum) {
+        init_ok,
+        init_failed: anyerror,
+        ended,
+        dropped,
+    };
+
+    /// The one decision table. An event the state does not take leaves it as it is.
+    fn next(state: State, event: Event) State {
+        return switch (event) {
+            .init_ok => if (state == .done) .active else state,
+            .init_failed => |err| if (state == .done) .{ .init_failed = err } else state,
+            .ended, .dropped => .done,
+        };
+    }
+};
 
 call: Call = undefined,
 gpa: Allocator,
@@ -63,15 +84,21 @@ pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{Ou
         .request = self.request,
         .answer = self.answer,
     }) catch |err| {
-        self.state = .{ .init_failed = err };
+        self.transition(.{ .init_failed = err });
         return;
     };
-    self.state = .active;
+    self.transition(.init_ok);
+}
+
+/// The one writer of `state`: leaving `active` releases the call.
+fn transition(self: *Running, event: State.Event) void {
+    const next = State.next(self.state, event);
+    if (self.state == .active and next != .active) self.call.deinit();
+    self.state = next;
 }
 
 pub fn deinit(self: *Running) void {
-    if (self.state == .active) self.call.deinit();
-    self.state = .done;
+    self.transition(.dropped);
     pages.unmapZeroed(self.answer);
     self.gpa.free(self.request);
     self.gpa.free(self.scratch);
@@ -117,9 +144,43 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
 }
 
 fn finish(self: *Running, ending: result_text.Ending) result_text.Ended {
-    if (self.state == .active) self.call.deinit();
-    self.state = .done;
+    self.transition(.ended);
     return .{ .server_name = self.server_name, .ended = ending };
+}
+
+const StateRow = struct {
+    from: State,
+    event: State.Event,
+    to: State,
+};
+
+const state_rows = [_]StateRow{
+    .{ .from = .active, .event = .init_ok, .to = .active },
+    .{ .from = .active, .event = .{ .init_failed = error.NoRoom }, .to = .active },
+    .{ .from = .active, .event = .ended, .to = .done },
+    .{ .from = .active, .event = .dropped, .to = .done },
+    .{ .from = .{ .init_failed = error.NoRoom }, .event = .init_ok, .to = .{ .init_failed = error.NoRoom } },
+    .{ .from = .{ .init_failed = error.NoRoom }, .event = .{ .init_failed = error.OutOfMemory }, .to = .{ .init_failed = error.NoRoom } },
+    .{ .from = .{ .init_failed = error.NoRoom }, .event = .ended, .to = .done },
+    .{ .from = .{ .init_failed = error.NoRoom }, .event = .dropped, .to = .done },
+    .{ .from = .done, .event = .init_ok, .to = .active },
+    .{ .from = .done, .event = .{ .init_failed = error.NoRoom }, .to = .{ .init_failed = error.NoRoom } },
+    .{ .from = .done, .event = .ended, .to = .done },
+    .{ .from = .done, .event = .dropped, .to = .done },
+};
+
+test "EXR-118 transition table: each state takes each event to its row" {
+    for (state_rows) |row| {
+        try std.testing.expectEqual(row.to, State.next(row.from, row.event));
+    }
+}
+
+test "EXR-118 coverage: every state and event tag has a row" {
+    for (std.meta.tags(std.meta.Tag(State))) |from| for (std.meta.tags(std.meta.Tag(State.Event))) |event| {
+        var covered = false;
+        for (state_rows) |row| covered = covered or (std.meta.activeTag(row.from) == from and std.meta.activeTag(row.event) == event);
+        try std.testing.expect(covered);
+    };
 }
 
 const Script = @import("test_server.zig");
@@ -217,8 +278,9 @@ test "Running records request preparation failures for the service path" {
     input.caller.session_id = huge;
     try running.start(gpa, input, 0);
     defer running.deinit();
-    try std.testing.expectEqual(error.NoRoom, running.state.init_failed);
-    try std.testing.expectEqual(result_text.Code.spawn_failed, result_text.classify(running.poll(0).?.ended));
+    const ended = running.poll(0).?.ended;
+    try std.testing.expectEqual(error.NoRoom, ended.not_sent);
+    try std.testing.expectEqual(result_text.Code.spawn_failed, result_text.classify(ended));
 }
 
 test "Running deadline cancels a sent call and the holding peer observes close" {
