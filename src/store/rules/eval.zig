@@ -71,9 +71,12 @@ pub const Scope = struct {
         while (at > 0) {
             at -= 1;
             const frame = scope.frames[at];
-            if (if (alias.len == 0) !frame.bare else !std.mem.eql(u8, frame.alias, alias)) continue;
+            const named = if (alias.len == 0) frame.bare else std.mem.eql(u8, frame.alias, alias);
+            if (!named and alias.len != 0) continue;
             for (frame.columns, 0..) |column, index| {
                 if (!std.mem.eql(u8, column, name)) continue;
+                // SQL would bind a bare name to this nearer aliased table; refuse rather than reach past it.
+                if (!named) return error.UnknownColumn;
                 const row = frame.row orelse return .null;
                 if (row.len != frame.columns.len) return error.MismatchedRow;
                 return row[index];
@@ -632,8 +635,18 @@ test "SH-180 a bare column reads only an unaliased table, so it never picks betw
     try std.testing.expectError(error.UnknownColumn, eval(&ambiguous, plain));
     const qualified = comptime rule.of("(SELECT o.score FROM child c JOIN other o ON o.id=c.id WHERE c.id=1)", .{});
     try std.testing.expectEqual(i(9), try eval(&qualified, plain));
-    // An aliased inner table does not hide the checked row's bare columns.
-    const checked = Scope.ofRow(world, "", &cols, &.{ i(1), i(3) });
-    const outer_bare = comptime rule.of("(SELECT c.score FROM child c WHERE c.id=id)", .{});
-    try std.testing.expectEqual(i(5), try eval(&outer_bare, checked));
+    // SQL binds a bare name to the nearest table that has it, so a bare name an aliased inner table
+    // also has is refused, whether or not the inner and outer values agree.
+    const checked_ids = [_][]const u8{ "id", "rank" };
+    for ([_]i64{ 1, 2 }) |outer_id| {
+        const checked = Scope.ofRow(world, "", &checked_ids, &.{ i(outer_id), i(1) });
+        const shadowed = comptime rule.of("(SELECT c.score FROM child c WHERE c.id=id)", .{});
+        try std.testing.expectError(error.UnknownColumn, eval(&shadowed, checked));
+        // A column only the checked row has still reads the checked row.
+        const outer_only = comptime rule.of("(SELECT c.score FROM child c WHERE c.id=rank)", .{});
+        try std.testing.expectEqual(i(5), try eval(&outer_only, checked));
+        // An unaliased inner table binds the bare name itself.
+        const unaliased = comptime rule.of("(SELECT score FROM child WHERE id=1)", .{});
+        try std.testing.expectEqual(i(5), try eval(&unaliased, checked));
+    }
 }
