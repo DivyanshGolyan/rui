@@ -1192,6 +1192,74 @@ test "SUI-190 FeedView hovers actionable Message summaries" {
     try feedHoverWitness(.summary);
 }
 
+/// Night palette (caps without a background): ground 0x1b,0x21,0x36, body 0xdd,0xd5,0xc3, quiet 0xa8,0x9f,0x8c,
+/// user band 0x1f,0x26,0x3d. Direct depth carries that RGB, indexed depth a palette index, none the default colour.
+fn expectSui233Colour(depth: Caps.Depth, actual: vaxis.Color, night_rgb: [3]u8) !void {
+    switch (depth) {
+        .none => try std.testing.expectEqual(vaxis.Color.default, actual),
+        .indexed => try std.testing.expect(std.meta.activeTag(actual) == .index),
+        .direct => try std.testing.expectEqualDeep(vaxis.Color{ .rgb = night_rgb }, actual),
+    }
+}
+
+test "SUI-233 FeedView and DocumentView derive styles from caps at every depth and unicode setting" {
+    const DocumentView = @import("DocumentView.zig");
+    for ([_]Caps.Depth{ .none, .indexed, .direct }) |depth| for ([_]bool{ true, false }) |unicode| {
+        const caps: Caps = .{ .unicode = unicode, .width = .unicode, .depth = depth };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+
+        // Welcome on an empty window: a 40x9 frame puts the title on row 3 at column 18 and the subtitle on row 4 at column 3.
+        const empty = try testWindow();
+        defer std.testing.allocator.destroy(empty);
+        var empty_anchor: Feed = .{};
+        var welcome: Self = .{ .window = empty, .anchor = &empty_anchor };
+        welcome.present(.{ .caps = caps, .welcome = true });
+        const welcome_frame = try testFrame(&welcome, alloc, 40, 9);
+        try std.testing.expectEqualStrings("r", testCell(welcome_frame, 3, 18));
+        try std.testing.expectEqualStrings("i", testCell(welcome_frame, 3, 20));
+        try std.testing.expectEqualStrings("c", testCell(welcome_frame, 4, 3));
+        try std.testing.expectEqualStrings(if (unicode) "·" else "-", testCell(welcome_frame, 4, 10));
+        try expectSui233Colour(depth, welcome_frame.readCell(18, 3).style.fg, .{ 0xdd, 0xd5, 0xc3 });
+        try expectSui233Colour(depth, welcome_frame.readCell(3, 4).style.fg, .{ 0xa8, 0x9f, 0x8c });
+
+        // Entry: a user message band, whose 'h' cell carries the band background.
+        const message_window = try testWindow();
+        defer std.testing.allocator.destroy(message_window);
+        var document: viewport.Sized(128, true) = .{};
+        try document.append(PendingText.user_message_on ++ row_text.user_line ++ "hello\n" ++ PendingText.user_message_off);
+        try document.prepare();
+        try message_window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document) }});
+        var message_anchor: Feed = .{};
+        var entry: Self = .{ .window = message_window, .anchor = &message_anchor };
+        entry.present(.{ .caps = caps });
+        const entry_frame = try testFrame(&entry, alloc, 40, 6);
+        var hello: ?struct { col: usize, row: usize } = null;
+        for (0..entry_frame.size.height) |row| for (0..entry_frame.size.width) |col| {
+            if (hello == null and std.mem.eql(u8, testCell(entry_frame, row, col), "h")) hello = .{ .col = col, .row = row };
+        };
+        const at = hello orelse return error.MessageNotDrawn;
+        try expectSui233Colour(depth, entry_frame.readCell(@intCast(at.col), @intCast(at.row)).style.bg, .{ 0x1f, 0x26, 0x3d });
+
+        // DocumentView scrolled to its second line, then back to its first: the look holds across the scroll.
+        const text = try std.testing.allocator.create(viewport.Document);
+        defer std.testing.allocator.destroy(text);
+        text.* = .{};
+        try text.append("first\nsecond\nthird\nfourth");
+        text.top = .{ .offset = 6 };
+        var page: DocumentView = .{};
+        page.present(.{ .caps = caps, .document = text });
+        const scrolled = try page.widget().draw(.{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = .{ .width = 8, .height = 2 }, .cell_size = .{} });
+        try std.testing.expectEqualStrings("s", testCell(scrolled, 0, 0));
+        try expectSui233Colour(depth, scrolled.readCell(0, 0).style.fg, .{ 0xdd, 0xd5, 0xc3 });
+        text.top = .{ .offset = 0 };
+        const unscrolled = try page.widget().draw(.{ .arena = alloc, .cell_arena = alloc, .min = .{}, .max = .{ .width = 8, .height = 2 }, .cell_size = .{} });
+        try std.testing.expectEqualStrings("f", testCell(unscrolled, 0, 0));
+        try expectSui233Colour(depth, unscrolled.readCell(0, 0).style.fg, .{ 0xdd, 0xd5, 0xc3 });
+    };
+}
+
 fn feedHoverWitness(comptime kind: enum { peer, summary }) !void {
     const Actions = struct {
         messages: usize = 0,

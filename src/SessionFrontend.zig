@@ -94,7 +94,7 @@ status: Status = undefined,
 screen: *Screen = undefined,
 app_content: FeedView = .{ .window = undefined, .anchor = undefined },
 feed_origin: SurfaceOrigin = .{},
-app_document: DocumentView = .{ .document = undefined },
+app_document: DocumentView = .{},
 app_body: AppScreen.Content = undefined,
 app_input: InputArea = undefined,
 app_screen: AppScreen.Session = undefined,
@@ -356,7 +356,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []
     self.submission = .{ .io = init.io, .store = store, .session = session, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map } };
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = &self.input.editors[self.input.active] } };
-    self.app_document = .{ .document = &screen.browsing, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
+    self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
     self.app_body = .{ .shown = self.app_content.widget() };
     self.app_screen = .{ .content = &self.app_body, .input = self.app_input.widget(), .content_gutter = 1, .userdata = self, .on_event = appEvent };
 }
@@ -445,7 +445,7 @@ pub fn attach(self: *Self, hooks: AppHooks) vxfw.Widget {
         self.input.restoreWithImage(draft.snapshot, draft.image);
     };
     self.screen.setWidth(self.viewCaps().width);
-    self.app_preview = .{ .document = &self.screen.browsing, .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
+    self.app_preview = .{ .colour = self.colour, .more = true, .handler = .{ .userdata = self, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appPreviewClick } };
     self.app_card = .{ .consent = &self.app_consent, .body = self.app_preview.widget(), .userdata = self, .on_decision = appDecision };
     self.chrome = .init(.{ .userdata = self, .key = chromeClick(.needs), .stop = chromeClick(.{ .action = .stop }), .back = chromeClick(.{ .action = .close }), .latest = chromeClick(.{ .action = .latest }), .status_page = chromeClick(.status), .details = chromeClick(.details), .pick = chromeClick(.footer_pick), .close = chromeClick(.footer_close), .model = chromeClick(.{ .footer = .model }), .effort = chromeClick(.{ .footer = .effort }) });
     return self.widget();
@@ -1243,7 +1243,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const attention = style.of(caps, .{ .colour = .attention });
     const failure = style.of(caps, .{ .colour = .failure });
     const hover = style.of(caps, .{ .background = .hover });
-    const colours = style.colours(caps);
     const facts_style = quiet;
     self.app_screen.style = normal;
     self.app_input.composer.caret = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
@@ -1255,10 +1254,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     self.app_card.hover_style = hover;
     self.app_card.method = caps.width;
     self.app_card.caps = caps;
-    self.app_preview.style = normal;
-    self.app_preview.colours = colours;
-    self.app_preview.hover_style = hover;
-    self.app_preview.method = caps.width;
+    self.app_preview.present(.{ .caps = caps, .document = &screen.browsing });
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
     const at_latest = screen.feed.at_end or (self.reading.opening and screen.anchor.following());
@@ -1274,11 +1270,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         }
         break :note null;
     } else null;
-    self.app_document.style = normal;
-    self.app_document.colours = colours;
-    self.app_document.hover_style = hover;
-    self.app_document.method = caps.width;
-    self.app_document.document = if (screen.view == .message) &screen.staging else &screen.browsing;
+    self.app_document.present(.{ .caps = caps, .document = if (screen.view == .message) &screen.staging else &screen.browsing });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(self.menuSource());
     self.app_input.composer.known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown);
@@ -1358,7 +1350,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     };
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
     self.app_info.narrow = !list_visible;
-    self.app_preview.size = .{};
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
     const focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input);
     self.chrome.facts.back.focused = focused == .back;
@@ -4012,9 +4003,11 @@ test "App Session binds the hover role to every widget it owns with a hover styl
                 bound += 1;
             }
         }
-        // FeedView derives its hover role into `look` from the props it is presented, so the scan above cannot see it.
+        // FeedView and DocumentView derive their hover role into `look` from the props they are presented, so the scan above cannot see it.
         try std.testing.expectEqualDeep(role, held.self.app_content.look.hover_style);
-        bound += 1;
+        try std.testing.expectEqualDeep(role, held.self.app_preview.look.hover_style);
+        try std.testing.expectEqualDeep(role, held.self.app_document.look.hover_style);
+        bound += 3;
         try std.testing.expectEqual(5, bound);
     }
 }
