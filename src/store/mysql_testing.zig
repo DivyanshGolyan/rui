@@ -16,6 +16,7 @@ const dialect = @import("mysql_dialect_check.zig");
 pub var mutex: std.Io.Mutex = .init;
 var root: wire.Connection = undefined;
 var opened = false;
+var batch_fixture_indexes = false;
 const Database = struct {
     name: [40]u8,
     path: []u8,
@@ -30,6 +31,9 @@ pub fn available() !bool {
 pub fn connection() !*wire.Connection {
     if (!opened) {
         const config = try dialect.rootConfig() orelse return error.MysqlRequired;
+        var environ = try std.testing.environ.createMap(std.heap.page_allocator);
+        defer environ.deinit();
+        batch_fixture_indexes = std.mem.eql(u8, environ.get("RUI_UNIT_MYSQL_BATCH_FIXTURE_INDEXES") orelse "", "1");
         var refusal: std.Io.Writer.Allocating = .init(std.testing.allocator);
         defer refusal.deinit();
         try root.open(.{ .address = .{ .unix_socket = config.socket }, .user = "root", .password = config.password, .database = "mysql" }, &refusal.writer);
@@ -136,12 +140,52 @@ fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
         else => {},
     };
     if (!exists) {
-        for (comptime schema.objects(.mysql)) |object| try run(object.sql);
+        try createFixtureSchema();
         try installFixture(name);
     }
     databases.appendAssumeCapacity(.{ .name = fresh_name, .path = owned_path });
     return fresh_name;
 }
+
+fn createFixtureSchema() !void {
+    const objects = comptime schema.objects(.mysql);
+    if (!batch_fixture_indexes) {
+        for (objects) |object| try run(object.sql);
+        return;
+    }
+    for (objects) |object| {
+        if (object.kind == .table) try run(object.sql);
+    }
+    for (fixture_index_batches) |sql| run(sql) catch |err| {
+        std.debug.print("Could not build MySQL fixture indexes: {s}\n", .{sql});
+        return err;
+    };
+    for (objects) |object| {
+        if (object.kind == .foreign_key) try run(object.sql);
+    }
+}
+
+const fixture_index_batches = blk: {
+    @setEvalBranchQuota(schema.objects_quota);
+    const objects = schema.objects(.mysql);
+    var batches: []const []const u8 = &.{};
+    for (schema.tables) |table| {
+        var statement: []const u8 = "";
+        for (schema.indexes) |index| {
+            if (!std.mem.eql(u8, index.table, table.name)) continue;
+            const sql = for (objects) |object| {
+                if (object.kind == .index and std.mem.eql(u8, object.name, index.name)) break object.sql;
+            } else @compileError("MySQL fixture index is missing from the canonical schema: " ++ index.name);
+            const kind = if (index.unique) "UNIQUE INDEX " else "INDEX ";
+            const prefix = "CREATE " ++ kind ++ index.name ++ " ON " ++ table.name;
+            if (!std.mem.startsWith(u8, sql, prefix ++ "(")) @compileError("unexpected MySQL schema index: " ++ sql);
+            statement = (if (statement.len == 0) "ALTER TABLE " ++ table.name ++ " " else statement ++ ",") ++
+                "ADD " ++ kind ++ index.name ++ sql[prefix.len..];
+        }
+        if (statement.len != 0) batches = batches ++ .{statement};
+    }
+    break :blk batches;
+};
 
 /// Copy a committed, current-schema fixture into an independent pooled database.
 pub fn forkCurrent(source: *Store, selector: []const u8, dest: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {

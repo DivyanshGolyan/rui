@@ -18,10 +18,83 @@ permissions:
   actions: read
 jobs:
   qualify:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'footprint' }}
     uses: ./.github/workflows/qualify-macos.yml
     with:
       platform: linux
       ref: ${{ inputs.ref }}
       # Linux cannot qualify macOS footprint. Never mask a resource gate's exit.
       suite: ${{ inputs.suite }}
+  history_profile:
+    if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
+    name: Compare MySQL fixture index creation on one runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          cache-part: compiled-unit
+          targets: '["test-store"]'
+      - name: Compile the Store gate
+        run: |
+          set -euo pipefail
+          grep -m 1 'model name' /proc/cpuinfo
+          time -p zig build ci-build -Dci-targets=test-store -Dcpu=baseline \
+            --prefix "$RUNNER_TEMP/compiled" --summary all
+          ls -l "$RUNNER_TEMP/compiled/bin/"
+      - name: Compare index DDL with identical live Store acceptance
+        run: |
+          set -euo pipefail
+          printf 'Runner capacity: %s CPUs\n' "$(nproc)"
+          grep -m 1 '^MemTotal:' /proc/meminfo
+          results="$RUNNER_TEMP/mysql-fixture-indexes"
+          mkdir -p "$results"
+          sha256sum "$RUNNER_TEMP/compiled/bin/"*
+          for arm in control grouped; do
+            item="$results/$arm"
+            mkdir -p "$item/socket"
+            server="rui-mysql-$arm"
+            trap 'docker stop "$server" >/dev/null 2>&1 && docker container rm "$server" >/dev/null 2>&1 || true' EXIT
+            export RUI_TEST_MYSQL_SOCKET="$item/socket/mysqld.sock"
+            RUI_TEST_MYSQL_ROOT_PASSWORD=$(openssl rand -hex 16)
+            export RUI_TEST_MYSQL_ROOT_PASSWORD
+            echo "::add-mask::$RUI_TEST_MYSQL_ROOT_PASSWORD"
+            export MYSQL_PWD="$RUI_TEST_MYSQL_ROOT_PASSWORD"
+            export RUI_TEST_REQUIRE_ENGINES=sqlite,mysql
+            export RUI_TEST_MYSQL_RECORD="$item/record"
+            python3 -B tests/integration/mysql_server.py start "$server" "$item/socket" "$item/started"
+            python3 -B tests/integration/mysql_server.py wait "$server" "$item/started"
+            echo "::group::$arm fixture index DDL"
+            export RUI_UNIT_MYSQL_BATCH_FIXTURE_INDEXES=0
+            if [ "$arm" = grouped ]; then export RUI_UNIT_MYSQL_BATCH_FIXTURE_INDEXES=1; fi
+            docker exec -e MYSQL_PWD "$server" mysql -uroot -NB -e "
+              SELECT @@innodb_flush_log_at_trx_commit, @@sync_binlog;
+              UPDATE performance_schema.setup_consumers SET ENABLED='YES' WHERE NAME='events_statements_cpu';
+              TRUNCATE performance_schema.events_statements_summary_global_by_event_name;"
+            echo "$arm CPU before"
+            docker exec "$server" cat /sys/fs/cgroup/cpu.stat
+            status=0
+            started=$SECONDS
+            time -p zig build test-store -Dcpu=baseline               "-Dci-artifacts=$RUNNER_TEMP/compiled/bin" --summary all || status=$?
+            echo "$arm wall_seconds=$((SECONDS - started)) exit=$status"
+            echo "$arm CPU and memory after"
+            docker exec "$server" cat /sys/fs/cgroup/cpu.stat /sys/fs/cgroup/memory.peak /sys/fs/cgroup/memory.events
+            docker exec -e MYSQL_PWD "$server" mysql -uroot -NB -e "
+              SELECT EVENT_NAME, COUNT_STAR, ROUND(SUM_TIMER_WAIT / 1e12, 3), ROUND(SUM_CPU_TIME / 1e12, 3)
+              FROM performance_schema.events_statements_summary_global_by_event_name
+              WHERE EVENT_NAME IN ('statement/sql/create_index','statement/sql/alter_table',
+                'statement/sql/create_table','statement/sql/create_trigger','statement/sql/select')
+              ORDER BY EVENT_NAME;"
+            echo "::endgroup::"
+            test "$status" -eq 0
+            python3 -B tests/ci/live_engine_step.py verify mysql | tee "$item/accepted"
+            docker stop "$server" >/dev/null
+            docker container rm "$server" >/dev/null
+            trap - EXIT
+          done
+          cmp "$results/control/accepted" "$results/grouped/accepted"
