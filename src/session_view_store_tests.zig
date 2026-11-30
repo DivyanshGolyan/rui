@@ -134,6 +134,17 @@ test "Current facts traverse every attention row and preserve metadata with fixe
         if (i != 0) try writer.writeAll(",");
         try writer.print("{{\"action\":\"{d}\",\"permission_revision\":\"23\"}}", .{i + 31});
     }
+    try writer.writeAll("],\"background_actions\":[");
+    for (0..257) |i| {
+        if (i != 0) try writer.writeAll(",");
+        try writer.print("{{\"action\":\"{d}\",\"tool\":\"bash\",\"presentation\":{{\"line\":{{\"before\":\"Run parser tests\",\"peer\":null,\"after\":null}},\"code\":\"unresolved\",\"sign\":\"active\",\"publication_position\":null}},\"attempted_at\":\"5\",\"background_at\":\"4\",\"values\":\"{d}\",\"latest_value\":", .{ i + 2001, i });
+        if (i == 0) {
+            try writer.writeAll("null}");
+        } else {
+            try writer.print("{{\"ordinal\":\"{d}\",\"published_at\":\"6\",\"text\":", .{i});
+            try writer.writeAll(reference ++ "}}");
+        }
+    }
     try writer.writeAll("],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"3\",\"scratch_used_bytes\":\"987\",\"unavailable\":[\"structured_output\"]},\"extension\":\"");
     try writer.splatByteAll('x', 20000);
     try writer.writeAll("\"}");
@@ -146,7 +157,7 @@ test "Current facts traverse every attention row and preserve metadata with fixe
     try std.testing.expectEqual(@as(u64, 1001), facts.first_indeterminate.?);
     try std.testing.expect(facts.settings.reasoning_effort == null and facts.settings.reasoning_effort_override == null);
     const Sink = struct {
-        counts: [4]usize = @splat(0),
+        counts: [5]usize = @splat(0),
         pub fn visit(self: *@This(), attention: protocol_reply.Current.Attention) !void {
             const kind = @backingInt(attention);
             const i = self.counts[kind];
@@ -181,13 +192,18 @@ test "Current facts traverse every attention row and preserve metadata with fixe
                     try std.testing.expectEqual(@as(u64, 31 + i), row.action.value);
                     try std.testing.expectEqual(@as(u64, 23), row.permission_revision.value);
                 },
+                .background => |row| {
+                    try std.testing.expectEqual(@as(u64, 2001 + i), row.action.value);
+                    try std.testing.expectEqual(@as(u64, i), row.values.value);
+                    try std.testing.expectEqual(i == 0, row.latest_value == null);
+                },
             }
             self.counts[kind] += 1;
         }
     };
     var sink: Sink = .{};
     try facts.traverse(io, file, &sink);
-    try std.testing.expectEqual([4]usize{ 257, 257, 257, 257 }, sink.counts);
+    try std.testing.expectEqual([5]usize{ 257, 257, 257, 257, 257 }, sink.counts);
     var json = rendered.writerStreaming(io, &buffer);
     try reply.writeJson(io, file, &json.interface);
     try json.flush();
@@ -229,7 +245,7 @@ test "Current facts traverse every attention row and preserve metadata with fixe
         try file.writePositionalAll(io, case[0], offset);
     }
     try std.testing.expectEqual(bytes, try file.length(io));
-    std.debug.print("Current facts={d}B, fixed scanner/token/input=16384B, capture={d}B; 4x257 rows, no population allocation\n", .{ @sizeOf(protocol_reply.Current), bytes });
+    std.debug.print("Current facts={d}B, fixed scanner/token/input=16384B, capture={d}B; 5x257 rows, no population allocation\n", .{ @sizeOf(protocol_reply.Current), bytes });
 }
 
 test "SUI-61 Action-sourced inputs draw nothing in the conversation" {

@@ -456,6 +456,87 @@ test "native Current separates background fulfillment from final Resolution acro
     }
 }
 
+/// The Host's Current report and `rui session inspect`'s output, read back as JSON, agree on every
+/// top-level field; each field the client drops, adds or changes is named.
+fn expectClientKeepsCurrent(storage: *store.Store, tmp: *std.testing.TmpDir, session: []const u8, background_rows: usize) !void {
+    const io = std.testing.io;
+    const bytes = try store.testingSessionReportWithProfile(storage, tmp, session, 1024 * 1024, .current);
+    defer std.testing.allocator.free(bytes);
+    const file = try tmp.dir.createFile(io, "host-current", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, bytes, 0);
+    const decoded = try protocol_reply.CurrentReply.decode(io, file, session, .{ .report = .{ .bytes = bytes.len } });
+    try std.testing.expect(decoded == .current);
+    var rendered: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer rendered.deinit();
+    try decoded.writeJson(io, file, &rendered.writer);
+    var host = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer host.deinit();
+    var client = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, rendered.written(), .{});
+    defer client.deinit();
+    try std.testing.expectEqual(background_rows, host.value.object.get("background_actions").?.array.items.len);
+    var differences: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer differences.deinit();
+    var host_fields = host.value.object.iterator();
+    while (host_fields.next()) |field| {
+        const kept = client.value.object.get(field.key_ptr.*) orelse {
+            try differences.writer.print("dropped {s}\n", .{field.key_ptr.*});
+            continue;
+        };
+        if (!jsonEqual(field.value_ptr.*, kept)) try differences.writer.print("changed {s}\n", .{field.key_ptr.*});
+    }
+    var client_fields = client.value.object.iterator();
+    while (client_fields.next()) |field| {
+        if (host.value.object.get(field.key_ptr.*) == null) try differences.writer.print("added {s}\n", .{field.key_ptr.*});
+    }
+    try std.testing.expectEqualStrings("", differences.written());
+}
+
+/// JSON value equality: object members compare by name, whatever their order.
+fn jsonEqual(a: std.json.Value, b: std.json.Value) bool {
+    if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+    return switch (a) {
+        .null => true,
+        .bool => |value| value == b.bool,
+        .integer => |value| value == b.integer,
+        .float => |value| value == b.float,
+        .number_string => |value| std.mem.eql(u8, value, b.number_string),
+        .string => |value| std.mem.eql(u8, value, b.string),
+        .array => |items| items.items.len == b.array.items.len and for (items.items, b.array.items) |left, right| {
+            if (!jsonEqual(left, right)) break false;
+        } else true,
+        .object => |members| members.count() == b.object.count() and blk: {
+            var iterator = members.iterator();
+            while (iterator.next()) |member| {
+                const other = b.object.get(member.key_ptr.*) orelse break :blk false;
+                if (!jsonEqual(member.value_ptr.*, other)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
+}
+
+test "rui session inspect keeps every field of the Host's Current report, background Actions included" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: store.Store = undefined;
+    try store.testing.testingSqliteStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const promoted = try PromotedAction.make(&storage, &tmp, .bypass);
+    // Waiting for a credit: no attempt time and no value yet.
+    try expectClientKeepsCurrent(&storage, &tmp, promoted.session.slice(), 1);
+    const binding = try promoted.attempt(&storage);
+    const input = try std.testing.allocator.create(store.ActionExecutionInput);
+    defer std.testing.allocator.destroy(input);
+    try storage.readActionExecutionInput(.bash, binding, input);
+    try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "first", "one")) == .accepted);
+    try std.testing.expect((try storage.publishActionValue(input.sender_handle.slice(), "second", "second value")) == .accepted);
+    // Running with two values: its attempt time and its latest value.
+    try expectClientKeepsCurrent(&storage, &tmp, promoted.session.slice(), 1);
+    _ = try storage.settleActionAttempt(binding, .succeeded, "Sole final result", .{});
+    try expectClientKeepsCurrent(&storage, &tmp, promoted.session.slice(), 0);
+}
+
 test "native Activity round trips selected and Action-only stops before and after settlement" {
     for ([_]bool{ false, true }) |close_turn| {
         for ([_]bool{ false, true }) |settle_before_stop| {

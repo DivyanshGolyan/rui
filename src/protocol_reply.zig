@@ -1049,6 +1049,20 @@ pub const Current = struct {
             arguments: Reference,
         },
         actionable: struct { action: Id, permission_revision: Id },
+        background: struct {
+            action: Id,
+            tool: JsonString(protocol.max_tool_name_bytes),
+            server: OmittableJson(JsonString(64)) = .{},
+            presentation: JsonToolPresentation,
+            attempted_at: ?Id,
+            background_at: Id,
+            values: Count,
+            latest_value: ?struct { ordinal: Id, published_at: Id, text: Reference },
+
+            pub fn jsonStringify(self: @This(), jw: anytype) !void {
+                try Current.writeObject(self, jw);
+            }
+        },
     };
 
     settings: Settings,
@@ -1120,6 +1134,8 @@ pub const Current = struct {
         try self.writeArray(io, file, .rejected, writer);
         try writer.writeAll("},\"actionable_permissions\":");
         try self.writeArray(io, file, .actionable, writer);
+        try writer.writeAll(",\"background_actions\":");
+        try self.writeArray(io, file, .background, writer);
         try writer.writeAll(",\"execution\":");
         try std.json.Stringify.value(self.execution, .{}, writer);
         try writer.writeAll("}");
@@ -1182,6 +1198,7 @@ pub const Current = struct {
             actions: OmittableJson(struct { count: Count, unresolved: AttentionRows(Attention, Reference, .unresolved), resolved: AttentionRows(Attention, Reference, .resolved) }) = .{},
             rejected_calls: OmittableJson(struct { count: Count, items: AttentionRows(Attention, Reference, .rejected) }) = .{},
             actionable_permissions: OmittableJson(AttentionRows(Attention, Reference, .actionable)) = .{},
+            background_actions: OmittableJson(AttentionRows(Attention, Reference, .background)) = .{},
             execution: Execution,
         };
         if (bytes == 0) return error.InvalidObservation;
@@ -1202,7 +1219,7 @@ pub const Current = struct {
             if (wire.pending_messages.value != 0 or execution.status.value != .unavailable or execution.reason.value == null or
                 execution.dispatch_fenced.value != null or execution.custody_occupied.value != null or execution.scratch_used_bytes.value != null or execution.unavailable.value != null or
                 wire.archive_state.isPresent() or wire.work.value != null or wire.peers.value != null or wire.first_message.value != null or wire.selected_message.value != null or wire.recent_messages.value != null or wire.actions.value != null or
-                wire.rejected_calls.value != null or wire.actionable_permissions.value != null) return error.InvalidObservation;
+                wire.rejected_calls.value != null or wire.actionable_permissions.value != null or wire.background_actions.value != null) return error.InvalidObservation;
             return .unconfigured;
         };
         if (!protocol.validSessionId(settings.reference.slice()) or !settings.reference.eql(session) or !std.fs.path.isAbsolute(settings.workspace.slice()) or settings.model.slice().len == 0 or
@@ -1222,6 +1239,7 @@ pub const Current = struct {
         const actions = wire.actions.value orelse return error.InvalidObservation;
         const rejected = wire.rejected_calls.value orelse return error.InvalidObservation;
         const actionable = wire.actionable_permissions.value orelse return error.InvalidObservation;
+        if (wire.background_actions.value == null) return error.InvalidObservation;
         if (rejected.count.value != rejected.items.count or actions.count.value < actions.unresolved.count + actions.resolved.count or actionable.count > actions.unresolved.count) return error.InvalidObservation;
         return .{ .current = .{
             .settings = settings,
@@ -1334,13 +1352,22 @@ fn AttentionRows(comptime Item: type, comptime Reference: type, comptime tag: st
                     if (@FieldType(@TypeOf(row), name) == Reference and !parts_allowed and @field(row, name).value != .text) return error.InvalidObservation;
                 }
                 if ((tag == .resolved or tag == .rejected) and row.code.slice().len == 0) return error.InvalidObservation;
-                if (tag == .unresolved) {
+                if (tag == .unresolved or tag == .background) {
                     if (!protocol.validToolName(row.tool.slice())) return error.InvalidObservation;
                     if (row.server.value) |server| {
                         if (!protocol.validToolName(server.slice()) or std.meta.stringToEnum(protocol.BuiltInTool, row.tool.slice()) != null) return error.InvalidObservation;
                     }
-                    const p = row.presentation.value;
-                    if (p.publication_position != null or p.code != (if (row.authorization.value == .pending) protocol.ToolPresentation.Code.pending_permission else .unresolved)) return error.InvalidObservation;
+                    if (row.presentation.value.publication_position != null) return error.InvalidObservation;
+                }
+                if (tag == .unresolved) {
+                    if (row.presentation.value.code != (if (row.authorization.value == .pending) protocol.ToolPresentation.Code.pending_permission else .unresolved)) return error.InvalidObservation;
+                }
+                if (tag == .background) {
+                    if (row.presentation.value.code != .pending_permission and row.presentation.value.code != .unresolved) return error.InvalidObservation;
+                    // Value ordinals run 1 to `values`, so the latest value is the last one published.
+                    if (row.latest_value) |latest| {
+                        if (latest.ordinal.value != row.values.value or latest.text.value != .text) return error.InvalidObservation;
+                    } else if (row.values.value != 0) return error.InvalidObservation;
                 }
                 if (tag == .resolved or tag == .rejected) {
                     const p = row.presentation.value;
@@ -4004,14 +4031,20 @@ test "Current excludes conditional replies and requires explicit full null token
     }
 }
 
+/// A Current report with no Actions, which tests change one field at a time.
+const current_fixture = struct {
+    const settings = "{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":\"high\",\"reasoning_effort_override\":\"high\",\"compaction_trigger\":\"100000\",\"output_reservation\":\"16384\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"}";
+    const report = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":" ++ settings ++ ",\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
+};
+
 test "Current settings preserve decimal token heuristics in projections" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const file = try tmp.dir.createFile(io, "current", .{ .read = true });
     defer file.close(io);
-    const wire = "{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"m\",\"revision\":\"1\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"ask\",\"instructions\":{\"type\":\"text\",\"bytes\":\"0\",\"sha256\":\"" ++ @as([64]u8, @splat('0')) ++ "\"},\"output_schema\":null,\"reasoning_effort\":\"high\",\"reasoning_effort_override\":\"high\",\"compaction_trigger\":\"100000\",\"output_reservation\":\"16384\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":null,\"created_at\":\"1\"}";
-    const report = "{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"archive_state\":\"active\",\"session\":" ++ wire ++ ",\"pending_messages\":\"0\",\"work\":{\"state\":{\"kind\":\"idle\",\"since\":\"1\"},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{\"stop\":false,\"interrupt\":null,\"decide\":null},\"latest_outcome\":null},\"peers\":{\"from_person_at\":null},\"selected_message\":null,\"recent_messages\":[],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}";
+    const wire = current_fixture.settings;
+    const report = current_fixture.report;
     try file.writePositionalAll(io, report, 0);
     const reply = try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = report.len } });
     try std.testing.expectEqual(@as(u64, 100000), reply.current.settings.compaction_trigger.?.value);
@@ -4036,7 +4069,7 @@ test "Current settings preserve decimal token heuristics in projections" {
     try reply.current.writeJson(io, file, &writer);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"compaction_trigger\":\"100000\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "\"output_reservation\":\"16384\"") != null);
-    for ([_][]const u8{ ",\"archive_state\":\"active\"", ",\"parent\":null", ",\"created_at\":\"1\"", ",\"peers\":{\"from_person_at\":null}" }) |required| {
+    for ([_][]const u8{ ",\"archive_state\":\"active\"", ",\"parent\":null", ",\"created_at\":\"1\"", ",\"peers\":{\"from_person_at\":null}", ",\"background_actions\":[]" }) |required| {
         const at = std.mem.indexOf(u8, report, required).?;
         var missing_buffer: [4096]u8 = undefined;
         const missing = try std.fmt.bufPrint(&missing_buffer, "{s}{s}", .{ report[0..at], report[at + required.len ..] });
@@ -4135,6 +4168,45 @@ test "Current settings preserve decimal token heuristics in projections" {
     }
 }
 
+test "Current carries each background Action row and refuses one whose values or presentation contradict it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "current", .{ .read = true });
+    defer file.close(io);
+    const digest = "\"sha256\":\"" ++ @as([64]u8, @splat('a')) ++ "\"";
+    const running = "{\"action\":\"7\",\"tool\":\"bash\",\"presentation\":{\"line\":{\"before\":\"Run\",\"peer\":null,\"after\":null},\"code\":\"unresolved\",\"sign\":\"active\",\"publication_position\":null},\"attempted_at\":\"5\",\"background_at\":\"4\",\"values\":\"2\",\"latest_value\":{\"ordinal\":\"2\",\"published_at\":\"6\",\"text\":{\"type\":\"text\",\"bytes\":\"3\"," ++ digest ++ "}}}";
+    const waiting = "{\"action\":\"8\",\"tool\":\"fetch_page\",\"server\":\"docs\",\"presentation\":{\"line\":{\"before\":\"fetch_page\",\"peer\":null,\"after\":null},\"code\":\"pending_permission\",\"sign\":\"needs_you\",\"publication_position\":null},\"attempted_at\":null,\"background_at\":\"4\",\"values\":\"0\",\"latest_value\":null}";
+    for ([_]struct { rows: []const u8, valid: bool }{
+        .{ .rows = running, .valid = true },
+        .{ .rows = waiting, .valid = true },
+        .{ .rows = running ++ "," ++ waiting, .valid = true },
+        // A value count without its latest value, or a latest value that is not the last published.
+        .{ .rows = "{\"action\":\"8\",\"tool\":\"bash\",\"presentation\":{\"line\":{\"before\":\"Run\",\"peer\":null,\"after\":null},\"code\":\"unresolved\",\"sign\":\"active\",\"publication_position\":null},\"attempted_at\":null,\"background_at\":\"4\",\"values\":\"1\",\"latest_value\":null}", .valid = false },
+        .{ .rows = "{\"action\":\"7\",\"tool\":\"bash\",\"presentation\":{\"line\":{\"before\":\"Run\",\"peer\":null,\"after\":null},\"code\":\"unresolved\",\"sign\":\"active\",\"publication_position\":null},\"attempted_at\":\"5\",\"background_at\":\"4\",\"values\":\"2\",\"latest_value\":{\"ordinal\":\"1\",\"published_at\":\"6\",\"text\":{\"type\":\"text\",\"bytes\":\"3\"," ++ digest ++ "}}}", .valid = false },
+        .{ .rows = "{\"action\":\"7\",\"tool\":\"bash\",\"presentation\":{\"line\":{\"before\":\"Run\",\"peer\":null,\"after\":null},\"code\":\"unresolved\",\"sign\":\"active\",\"publication_position\":null},\"attempted_at\":\"5\",\"background_at\":\"4\",\"values\":\"0\",\"latest_value\":{\"ordinal\":\"1\",\"published_at\":\"6\",\"text\":{\"type\":\"text\",\"bytes\":\"3\"," ++ digest ++ "}}}", .valid = false },
+        // An unresolved Action is never yet published, and a built-in tool has no server.
+        .{ .rows = "{\"action\":\"8\",\"tool\":\"bash\",\"presentation\":{\"line\":{\"before\":\"Run\",\"peer\":null,\"after\":null},\"code\":\"unresolved\",\"sign\":\"active\",\"publication_position\":\"3\"},\"attempted_at\":null,\"background_at\":\"4\",\"values\":\"0\",\"latest_value\":null}", .valid = false },
+        .{ .rows = "{\"action\":\"8\",\"tool\":\"bash\",\"server\":\"docs\",\"presentation\":{\"line\":{\"before\":\"Run\",\"peer\":null,\"after\":null},\"code\":\"unresolved\",\"sign\":\"active\",\"publication_position\":null},\"attempted_at\":null,\"background_at\":\"4\",\"values\":\"0\",\"latest_value\":null}", .valid = false },
+    }) |case| {
+        const field = try std.fmt.allocPrint(std.testing.allocator, "\"background_actions\":[{s}]", .{case.rows});
+        defer std.testing.allocator.free(field);
+        const changed = try std.mem.replaceOwned(u8, std.testing.allocator, current_fixture.report, "\"background_actions\":[]", field);
+        defer std.testing.allocator.free(changed);
+        try file.setLength(io, 0);
+        try file.writePositionalAll(io, changed, 0);
+        const decoded = CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = changed.len } });
+        if (!case.valid) {
+            try std.testing.expectError(error.InvalidObservation, decoded);
+            continue;
+        }
+        var projected: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer projected.deinit();
+        try (try decoded).writeJson(io, file, &projected.writer);
+        try std.testing.expect(std.mem.indexOf(u8, projected.written(), field) != null);
+    }
+}
+
 test "Current facts retain settings selected empty key and ten recent bindings" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -4150,7 +4222,7 @@ test "Current facts retain settings selected empty key and ten recent bindings" 
         if (i != 0) try writer.writeAll(",");
         try writer.print("{{\"turn\":\"{d}\",\"message\":\"key/{d}\",\"outcome\":\"completed\"}}", .{ 30 - i, i });
     }
-    try writer.writeAll("],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"3\",\"scratch_used_bytes\":\"123\",\"unavailable\":[\"structured_output\"]}}");
+    try writer.writeAll("],\"actions\":{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]},\"rejected_calls\":{\"count\":\"0\",\"items\":[]},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"3\",\"scratch_used_bytes\":\"123\",\"unavailable\":[\"structured_output\"]}}");
     try output.flush();
     const bytes = try file.length(io);
     const reply = try CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = bytes } });
