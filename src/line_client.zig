@@ -1,12 +1,9 @@
 const std = @import("std");
 const line_wire = @import("line_wire.zig");
 const client = @import("client.zig");
+const host_link = @import("host_link.zig");
 const protocol = @import("protocol.zig");
 const protocol_reply = @import("protocol_reply.zig");
-// Test-only: the server side and the ring the round trip drives.
-const intake = @import("line_intake.zig");
-const change_ring = @import("change_ring.zig");
-const socket_fixture = @import("socket_fixture.zig");
 
 pub const input_bytes = line_wire.max_frame_bytes + line_wire.prefix_bytes;
 
@@ -60,6 +57,14 @@ pub const Line = struct {
     }
 };
 
+/// What a refused upgrade means for host_link.
+pub fn refusal(failure: protocol_reply.ReadFailure) host_link.Refusal {
+    if (failure.diagnostic.code.eql("line_capacity_exhausted")) return .capacity;
+    if (failure.diagnostic.code.eql("host_instance_changed")) return .instance_changed;
+    if (failure.status == 404) return .no_line_route;
+    return .other;
+}
+
 pub const Opened = union(enum) {
     line: Line,
     refused: protocol_reply.ReadFailure,
@@ -78,6 +83,7 @@ pub fn open(requests: client.Requests, until: ?i128, socket: []const u8, instanc
         },
     };
 }
+<<<<<<< HEAD
 
 fn socketPair() ![2]std.posix.fd_t {
     var fds: [2]std.posix.fd_t = undefined;
@@ -379,3 +385,5 @@ test "a 200 answer instead of 101 is an error, not a line" {
     const exchanged = try exchange(null, .interactive, reply, &request);
     try std.testing.expectError(error.InvalidResponse, exchanged.outcome);
 }
+=======
+>>>>>>> origin/main

@@ -10,6 +10,13 @@ class ShippedInstructionsTest(unittest.TestCase):
                 self.assertEqual(codex.shipped(name), codex.built(name),
                                  "run: python3 tests/ci/codex_instructions.py write")
 
+    def test_vendored_templates_have_the_pinned_codex_digests(self):
+        self.assertEqual(set(codex.PINNED_SHA256), set(codex.TEMPLATES))
+        for name in codex.TEMPLATES:
+            with self.subTest(template=name):
+                self.assertEqual(codex.sha256(codex.vendored(name)), codex.PINNED_SHA256[name],
+                                 "codex/ must hold Codex's bytes; run: python3 tests/ci/codex_instructions.py verify")
+
     def test_every_edit_changes_a_listed_template(self):
         for templates, old, new in codex.parse_edits(codex.EDITS.read_text(encoding="utf-8")):
             self.assertNotEqual(old, new)

@@ -97,7 +97,7 @@ test "overview header draws no counts view name or Host-stopped band" {
     const plain = try header.widget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 0), plain.size.height);
     state.archive = .archived;
-    _ = try overview_view.step(&state, .{ .tick = state.walk.next_ms });
+    try overview_view.testPolling(&state, state.now_ms, .{ .instance = @splat(1), .started_at = 1, .slots = 2, .slots_in_use = 0 });
     _ = try overview_view.step(&state, .{ .list = .failed });
     const stopped = try header.widget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 0), stopped.size.height);
@@ -263,7 +263,7 @@ pub fn sui4BottomControls() !void {
         try std.testing.expectEqual(@min(height, 2), frame.size.height);
         if (width > 0 and height > 0) for (0..width) |column| {
             const rule = frame.readCell(@intCast(column), 0);
-            try std.testing.expectEqualStrings(if (caps.unicode) "┄" else "-", rule.char.grapheme);
+            try std.testing.expectEqualStrings(if (caps.unicode) "─" else "-", rule.char.grapheme);
             try std.testing.expectEqual(widget_style.line(caps, .horizontal).style, rule.style);
         };
         const busy = if (run) |active| active.going() else false;

@@ -41,7 +41,9 @@ MCP calls are unordered against each other, limited only by call slots and Activ
 Promotion keeps an attempted Action's custody credit, which stays occupied until final Resolution and safe cleanup; an unattempted one waits for an ordinary credit.
 When background Actions hold every credit, foreground work waits as usual, and deadlines bound that starvation.
 
-**Published values.** A cooperating Bash Action publishes values with `rui action publish`; the Host derives Action and Session from the live sender handle.
+**Published values.** Any live Action can publish values while it runs, whatever its tool: publication belongs to the Action, not to a tool.
+Every attempted Action holds a sender handle, its publication identity, and the Host derives Action and Session from it.
+A runner inside the Host publishes through `src/action_publication.zig`; an Action that launches a child process (Bash today) gives it the handle, and the child publishes with `rui action publish`, which reaches the same owner.
 A foreground value is stored without delivery, even after later promotion; a background value and its sourced Session input commit in one transaction.
 A publication never finishes the Action or changes its Resolution.
 A replay returns the original receipt even after the handle retires, and a stopped or resolved Action refuses new publications while accepted values survive stop.
@@ -113,11 +115,14 @@ macOS stats before a nonblocking open and verifies the opened handle is regular 
 `watch_github_pr` is an ordinary ephemeral Host-local Action with its own runner (`github_pr_watch`) and one execution credit, with no per-Session or per-Host limit.
 The Host binds the GitHub account when the watch starts and never changes it; an omitted account must resolve to the only account of the Host's own noninteractive `gh` profile, with ambient `GH_TOKEN`-style variables removed, and no other account is ever tried.
 It is a signal to look, never a merge-readiness verdict, and its text is built only from typed values: titles, bodies, review text, check output and headers are never exposed.
-A value read from an unreadable page is `incomplete` and never counts as a change. A watch ends at its first meaningful change or after at most one hour.
-A settled checks aggregate change ends the watch. It also ends when two complete checks observations on the same head show the same Check Run ID move from pending to failure, even if the aggregate was already `failing`.
-Both cases report `checks` in `changed`. The snapshot still reports the aggregate.
+A value read from an unreadable page is `incomplete` and never counts as a change.
+A meaningful change is a new head, a lifecycle change, a reviews change, or a settled checks aggregate change. It is also two complete checks observations on the same head showing the same Check Run ID move from pending to failure, even if the aggregate was already `failing`.
+A settled aggregate change and such a Check Run failure both report `checks` in `changed`. The snapshot still reports the aggregate.
 A Check Run must be pending in the previous complete checks observation to qualify. A run first seen failed or missing from that observation does not qualify. An optional job, an unrelated workflow, or a rerun can qualify on the current head.
 Outcomes, polling and snapshot shape: `src/github_pr_watch.zig`.
+Each meaningful change is published as a value of the call and the watch continues from that snapshot; while the call is still in the foreground nobody would hear a value, so the change ends the watch as its result instead.
+When the Session's value backlog is full, the change is carried into the next poll's value rather than dropped.
+The watch ends when the pull request is closed or merged, at a fault it cannot wait out, or after at most one hour, reporting `changed` at the deadline if a change was never delivered and `no_change` otherwise.
 A watch runs only while a live Host runs it; one attempted when the Host stops resolves `indeterminate` at recovery, wakes the model, and is never replayed.
 
 Classification uses the proposing Operation's frozen catalog, not the latest configuration: removing Bash mid-request changes only future requests, and a later Operation not offered Bash that still contains a Bash call saves a rejection and creates no Action.
