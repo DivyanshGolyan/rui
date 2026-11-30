@@ -294,24 +294,47 @@ test "a full item batch followed by calls keeps every queued row's bound bytes" 
     try expectDenseSessionPositions(&storage, session.slice());
 }
 
-test "a success settlement keeps main's answers for a missing Session or revision row" {
-    inline for (.{
-        .{ "DELETE FROM session_revision", error.StaleAttemptBinding, false },
-        .{ "DELETE FROM session", error.StaleAttemptBinding, false },
-    }) |case| {
-        var tmp = std.testing.tmpDir(.{});
-        defer tmp.cleanup();
-        var storage: Store = undefined;
-        try testingStore(&storage, &tmp, std.testing.io);
-        defer storage.close() catch unreachable;
-        const session = try configureTestSession(&storage, "missing-row-config");
-        try submitTestMessage(&storage, &tmp, "missing-row-input", "missing-row-key", session.slice(), "missing");
-        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
-        try sqlite.exec(storage.sqliteDatabase(), case[0]);
-        try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
-        try std.testing.expectError(case[1], settleMessagesForTesting(&storage, &tmp, binding, 1, false, null));
-        try std.testing.expectEqual(case[2], storage.isFenced());
+test "every Attempt write reads a gone Session or revision as a stale binding without a fence" {
+    const Operation = enum { success, failure, auth_refresh_claim, prefix_seal };
+    const Deletion = struct { sql: [:0]const u8, stale: []const Operation };
+    const deletions = [_]Deletion{
+        .{ .sql = "DELETE FROM session_revision", .stale = &.{.success} },
+        .{ .sql = "DELETE FROM session", .stale = &.{ .success, .failure, .auth_refresh_claim, .prefix_seal } },
+    };
+    const fingerprint = struct {
+        fn of(storage: *Store) ![4]u64 {
+            return .{
+                try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM model_output_item", .{}),
+                try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM model_operation WHERE resolution_code IS NULL AND coalesce(retry_due_at_ms,0)=0 AND auth_refresh_claimed=0", .{}),
+                try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM turn WHERE outcome_code IS NULL", .{}),
+                try store_testing.sqlite_only.queryU64(storage, "SELECT count(*) FROM session WHERE prefix_seal IS NOT NULL", .{}),
+            };
+        }
+    }.of;
+    for (deletions) |deletion| {
+        for (deletion.stale) |operation| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try testingStore(&storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "missing-row-config");
+            try submitTestMessage(&storage, &tmp, "missing-row-input", "missing-row-key", session.slice(), "missing");
+            const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            const before = try fingerprint(&storage);
+            try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=OFF");
+            try sqlite.exec(storage.sqliteDatabase(), deletion.sql);
+            try sqlite.exec(storage.sqliteDatabase(), "PRAGMA foreign_keys=ON");
+            switch (operation) {
+                .success => try std.testing.expectError(error.StaleAttemptBinding, settleMessagesForTesting(&storage, &tmp, binding, 1, false, null)),
+                .failure => try std.testing.expectError(error.StaleAttemptBinding, storage.settleModelAttemptFailure(binding, .{ .uncorrelated = "provider_failure" }, .ordinary, .{})),
+                .auth_refresh_claim => try std.testing.expectError(error.StaleAttemptBinding, storage.claimModelAuthRefresh(binding)),
+                .prefix_seal => try std.testing.expectError(error.StaleAttemptBinding, storage.recordPrefixSeal(binding, &tests.TestingAttempt.seal)),
+            }
+            try std.testing.expect(!storage.isFenced());
+            const after = try fingerprint(&storage);
+            try std.testing.expectEqualSlices(u64, &before, &after);
+        }
     }
 }
 
