@@ -256,11 +256,7 @@ const FormFault = enum { inspect, map };
 fn ensureFormWithFault(self: *Self, fault: ?FormFault) !*Form {
     if (self.form) |mapped| return mapped.value;
     if (fault == .inspect) return error.InjectedConnectionInspectFailure;
-    var original: host_start.ConnectionInfo = .{};
-    try original.endpoint.set(host_start.openai_endpoint);
-    if (self.init) |init_| if (self.target.len != 0) {
-        original = try host_start.inspectConnection(init_, self.target.slice());
-    };
+    const original = try host_start.formStart(self.init, self.target.slice());
     if (fault == .map) return error.InjectedFormMapFailure;
     const mapped = try pages.Mapped(Form).map();
     mapped.value.init(original, self.selectors.model);
