@@ -1059,7 +1059,7 @@ pub noinline fn serve(
     if (tuning.admitted_directory) |directory|
         try lease.paths.host_directory.set(directory)
     else
-        lease.paths.retainReachableDirectory(io, host_directory);
+        platform.retainReachableDirectory(&lease.paths, io, host_directory);
     if (!stderr.tryExclude()) return error.HostReadinessOutputUnavailable;
     var readiness_owned = true;
     defer if (readiness_owned) stderr.release();

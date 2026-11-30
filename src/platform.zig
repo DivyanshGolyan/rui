@@ -31,13 +31,6 @@ pub const Paths = struct {
         return if (self.host_directory.len != 0) self.host_directory.slice() else self.store_identity.slice();
     }
 
-    pub noinline fn retainReachableDirectory(self: *Paths, io: std.Io, dir: []const u8) void {
-        const saved = resolveClientPaths(io, dir) catch return;
-        if (self.kind != saved.kind or !std.mem.eql(u8, self.socket.slice(), saved.socket.slice())) return;
-        if (self.kind == .sqlite and !self.store_identity.eql(saved.store_identity.slice())) return;
-        self.host_directory = saved.host_directory;
-    }
-
     pub fn runtimeHint(self: *const Paths) ?[]const u8 {
         return if (self.kind == .mysql) std.fs.path.dirname(self.socket.slice()) else null;
     }
@@ -227,6 +220,13 @@ fn clientSelection(supplied_path: []const u8, runtime_hint: ?[]const u8) ClientS
 
 pub fn resolveClientPaths(io: std.Io, supplied_path: []const u8) !Paths {
     return resolveClientSelection(supplied_path).paths(io);
+}
+
+pub noinline fn retainReachableDirectory(paths: *Paths, io: std.Io, dir: []const u8) void {
+    const saved = resolveClientPaths(io, dir) catch return;
+    if (paths.kind != saved.kind or !std.mem.eql(u8, paths.socket.slice(), saved.socket.slice())) return;
+    if (paths.kind == .sqlite and !paths.store_identity.eql(saved.store_identity.slice())) return;
+    paths.host_directory = saved.host_directory;
 }
 
 pub fn mysqlRuntimeDirectory(store: []const u8) ?[]const u8 {
