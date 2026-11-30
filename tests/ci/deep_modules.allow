@@ -34,12 +34,6 @@ field-leak Palette.Palette.max_height
 field-leak Palette.Palette.menu
 field-leak Palette.Palette.on_select
 field-leak Palette.Palette.userdata
-field-leak PermissionCard.PermissionCard.caps
-field-leak PermissionCard.PermissionCard.hover_style
-field-leak PermissionCard.PermissionCard.method
-field-leak PermissionCard.PermissionCard.quiet
-field-leak PermissionCard.PermissionCard.ready_pending
-field-leak PermissionCard.PermissionCard.style
 field-leak Root.Root.bottom
 field-leak Root.Root.divider
 field-leak Root.Root.input

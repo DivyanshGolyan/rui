@@ -1216,8 +1216,7 @@ fn depart(self: *Self, ctx: *vxfw.EventContext) !void {
         const blurred = self.input.appEvent(conversation_keys, .focus_out, self.app_hooks.root.input.pasting, false);
         if (blurred == .editor and blurred.editor == .refused) self.notice = refusedNotice(blurred.editor.refused);
         try self.keepDraft();
-        self.app_consent.withdraw();
-        self.app_card.ready_pending = false;
+        self.app_card.withdraw();
         self.stop();
         try self.app_hooks.leave(self.app_hooks.context, ctx, outcome);
     }
@@ -1242,18 +1241,13 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const quiet = style.of(caps, .{ .colour = .quiet });
     const attention = style.of(caps, .{ .colour = .attention });
     const failure = style.of(caps, .{ .colour = .failure });
-    const hover = style.of(caps, .{ .background = .hover });
     const facts_style = quiet;
     self.app_screen.style = normal;
     self.app_input.composer.caret = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
     self.app_input.composer.setCaps(caps, self.input.image() != null);
     self.app_input.composer.placeholder = if (self.line.read != null and self.line.folder != null) "What shall we work on?" else "";
     self.app_input.composer.editor = &self.input.editors[self.input.active];
-    self.app_card.style = normal;
-    self.app_card.quiet = quiet;
-    self.app_card.hover_style = hover;
-    self.app_card.method = caps.width;
-    self.app_card.caps = caps;
+    self.app_card.present(caps);
     self.app_preview.present(.{ .caps = caps, .document = &screen.browsing });
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
@@ -4003,11 +3997,12 @@ test "App Session binds the hover role to every widget it owns with a hover styl
                 bound += 1;
             }
         }
-        // FeedView and DocumentView derive their hover role into `look` from the props they are presented, so the scan above cannot see it.
+        // FeedView, DocumentView and PermissionCard derive their hover role into `look` from the props or caps they are presented, so the scan above cannot see it.
         try std.testing.expectEqualDeep(role, held.self.app_content.look.hover_style);
         try std.testing.expectEqualDeep(role, held.self.app_preview.look.hover_style);
         try std.testing.expectEqualDeep(role, held.self.app_document.look.hover_style);
-        bound += 3;
+        try std.testing.expectEqualDeep(role, held.self.app_card.look.hover_style);
+        bound += 4;
         try std.testing.expectEqual(5, bound);
     }
 }
