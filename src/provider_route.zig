@@ -64,7 +64,7 @@ pub const Served = struct {
     pub fn codecOf(self: *const Served, name: []const u8) ?provider_name.Codec {
         if (self.of(name)) |entry| return entry.codec;
         const built_in = builtInOf(connection.Name.parse(name) orelse return null) orelse return null;
-        return built_in.codec();
+        return built_in.facts().codec;
     }
 
     pub fn runsTool(self: *const Served, name: []const u8, tool: []const u8) bool {
@@ -81,9 +81,9 @@ pub fn nameOf(provider: Provider) connection.Name {
 pub fn builtIn(provider: Provider, route: Route) Entry {
     return .{
         .name = nameOf(provider),
-        .label = Label.parse(provider.shown()).?,
+        .label = Label.parse(provider.facts().shown).?,
         .route = route,
-        .codec = provider.codec(),
+        .codec = provider.facts().codec,
         .web_search = provider.runsTool("web_search"),
     };
 }
@@ -106,16 +106,16 @@ pub const built_in_names = blk: {
 
 pub fn shownOf(served: *const Served, name: *const connection.Name) []const u8 {
     if (served.of(name.slice())) |entry| return entry.label.slice();
-    if (builtInOf(name.*)) |provider| return provider.shown();
+    if (builtInOf(name.*)) |provider| return provider.facts().shown;
     return name.slice();
 }
 
 pub fn loginOf(name: connection.Name) ?[]const u8 {
-    return if (builtInOf(name)) |provider| provider.login() else null;
+    return if (builtInOf(name)) |provider| provider.facts().login else null;
 }
 
 pub fn signInOf(name: connection.Name) ?[]const u8 {
-    return if (builtInOf(name)) |provider| provider.signIn() else null;
+    return if (builtInOf(name)) |provider| provider.facts().sign_in else null;
 }
 
 test "CM-49 served lookup finds exactly the listed names" {
@@ -151,7 +151,7 @@ test "built-in entries carry each provider's codec and web_search" {
     try std.testing.expectEqual(@as(usize, 3), served.items().len);
     for (std.enums.values(Provider)) |provider| {
         const entry = served.of(@tagName(provider)).?;
-        try std.testing.expectEqual(provider.codec(), entry.codec);
+        try std.testing.expectEqual(provider.facts().codec, entry.codec);
         try std.testing.expect(entry.web_search);
         try std.testing.expectEqual(Route.endpoint, entry.route);
     }

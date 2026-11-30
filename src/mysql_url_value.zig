@@ -1,14 +1,14 @@
 const std = @import("std");
 const Bounded = @import("bounded.zig").Bounded;
-const mysql = @import("store/wire/mysql.zig");
+const mysql_limits = @import("mysql_limits.zig");
 const url = @import("url");
 
 pub fn ValueWith(comptime ca_file_bytes: usize) type {
     return struct {
         const Value = @This();
         pub const default_port: u16 = 3306;
-        user: Bounded(mysql.max_user_bytes) = .{},
-        password: Bounded(mysql.max_password_bytes) = .{},
+        user: Bounded(mysql_limits.max_user_bytes) = .{},
+        password: Bounded(mysql_limits.max_password_bytes) = .{},
         host: Bounded(253) = .{},
         socket: Bounded(107) = .{},
         database: Bounded(64) = .{},
