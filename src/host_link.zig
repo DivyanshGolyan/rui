@@ -156,7 +156,7 @@ pub fn update(state: *State, event: Event, now_ms: u64, out: *Effects) void {
         .interest => |interest| reconcile(state, interest, now_ms),
         .frame => |arrived| if (admits(state, arrived.ticket)) onFrame(state, arrived.frame, now_ms, out),
         .dialed => |dialed| if (admits(state, dialed.ticket)) onDialed(state, dialed.outcome, now_ms, out),
-        .closed => |ticket| if (admits(state, ticket)) onClosed(state, now_ms, out),
+        .closed => |ticket| if (admits(state, ticket)) onClosed(state, out),
         .read_done => |ticket| if (admits(state, ticket)) readDone(state, ticket),
         .host_read => |read| if (admits(state, read.ticket)) onHostRead(state, read, now_ms, out),
         .upgrade => |upgrade| switch (upgrade) {
@@ -323,11 +323,11 @@ fn onDialed(state: *State, outcome: DialOutcome, now_ms: u64, out: *Effects) voi
             },
             .other => backoff(state, now_ms, failures +| 1),
         },
-        .unreachable_host => backoff(state, now_ms, failures +| 1),
+        .unreachable_host => probe(state, out, failures +| 1),
     }
 }
 
-fn onClosed(state: *State, now_ms: u64, out: *Effects) void {
+fn onClosed(state: *State, out: *Effects) void {
     switch (state.link) {
         .open => {
             dropLine(state, out, false);
@@ -335,7 +335,7 @@ fn onClosed(state: *State, now_ms: u64, out: *Effects) void {
         },
         .dialing => |dialing| {
             dropLine(state, out, false);
-            backoff(state, now_ms, dialing.failures +| 1);
+            probe(state, out, dialing.failures +| 1);
         },
         else => {},
     }
@@ -855,4 +855,34 @@ test "a probe that finds the Host stopped starts it once, then redials after the
     const again = readHostTicket(released) orelse return error.TestUnexpectedResult;
     const second = step(&state, .{ .host_read = .{ .ticket = again, .seen = stopped, .instance = instance_a, .start_available = true } }, 302);
     try std.testing.expectEqual(@as(usize, 0), countOf(second, .start_host));
+}
+
+test "every way a line fails to come up probes the Host, so a crash starts it once whichever path saw it" {
+    const stopped: host_restart.Seen = .{ .stopped = .unasked };
+    const Failure = enum { unreachable_first, unreachable_retry, closed_while_dialing };
+    for (std.enums.values(Failure)) |failure| {
+        var state: State = .{};
+        var now: u64 = 0;
+        var dial = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, now)) orelse return error.TestUnexpectedResult;
+        if (failure == .unreachable_retry) {
+            const refused = step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .{ .refused = .other } } }, now);
+            try std.testing.expectEqual(@as(usize, 0), countOf(refused, .read_host));
+            now = deadline(&state) orelse return error.TestUnexpectedResult;
+            dial = dialTicket(step(&state, .tick, now)) orelse return error.TestUnexpectedResult;
+        }
+        const lost = switch (failure) {
+            .unreachable_first, .unreachable_retry => step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .unreachable_host } }, now),
+            .closed_while_dialing => step(&state, .{ .closed = dial }, now),
+        };
+        const host = readHostTicket(lost) orelse return error.TestUnexpectedResult;
+        const first = step(&state, .{ .host_read = .{ .ticket = host, .seen = stopped, .instance = null, .start_available = true } }, now);
+        try std.testing.expectEqual(@as(usize, 1), countOf(first, .start_host));
+
+        now = deadline(&state) orelse return error.TestUnexpectedResult;
+        dial = dialTicket(step(&state, .tick, now)) orelse return error.TestUnexpectedResult;
+        const again = step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .unreachable_host } }, now);
+        const second_host = readHostTicket(again) orelse return error.TestUnexpectedResult;
+        const second = step(&state, .{ .host_read = .{ .ticket = second_host, .seen = stopped, .instance = null, .start_available = true } }, now);
+        try std.testing.expectEqual(@as(usize, 0), countOf(second, .start_host));
+    }
 }
