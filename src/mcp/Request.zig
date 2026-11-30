@@ -6,7 +6,7 @@ const reply = @import("reply.zig");
 
 const Request = @This();
 
-pub const Error = Exchange.Error || reply.Invalid || @import("document.zig").Error || error{
+pub const Error = Exchange.Error || reply.Invalid || @import("../codecs/json_document.zig").Error || error{
     AnswerTooLarge,
     NoAnswer,
 };
