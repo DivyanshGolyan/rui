@@ -342,8 +342,7 @@ const Typing = struct {
     pasting: bool = false,
 
     fn send(self: *Typing, editor: *Editor, bytes: []const u8) KeyOutcome {
-        var events: AppEvents = .init(bytes);
-        events.pasting = self.pasting;
+        var events: AppEvents = .continuing(bytes, self.pasting);
         defer self.pasting = events.pasting;
         var last: KeyOutcome = .none;
         while (events.next()) |event| {
