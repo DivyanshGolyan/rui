@@ -858,6 +858,51 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             self.top = null;
         }
 
+        /// Sets the width method the text is escaped under. The text is then owed an escape pass, which the next prepare runs.
+        pub fn setWidthMethod(self: *Self, method: gwidth.Method) void {
+            self.width_method = method;
+        }
+
+        /// Adopts a width method for text that its sources already escaped under it, so the text stays valid without a pass.
+        pub fn adoptWidthMethod(self: *Self, method: gwidth.Method) void {
+            std.debug.assert(!self.escapeOwed());
+            self.width_method = method;
+            self.escaped = self.currentMark();
+        }
+
+        /// Retains the resident bytes [start, end), moved to the front. The text was escaped before, and a cut that keeps whole
+        /// clusters leaves it escaped, so the mark is recorded without a pass.
+        pub fn retain(self: *Self, start: usize, end: usize) void {
+            std.debug.assert(!self.escapeOwed());
+            std.debug.assert(start <= end and end <= self.length);
+            std.mem.copyForwards(u8, &self.bytes, self.bytes[start..end]);
+            if (styled) std.mem.copyForwards(RetainedStyle, &self.styles, self.styles[start..end]);
+            self.length = end - start;
+            self.escaped = self.currentMark();
+        }
+
+        /// Replaces the resident span [start, end) with `added` bytes. The tail moves, then `fill` writes the opened gap with
+        /// text its source already escaped, so the mark is recorded without a pass.
+        pub fn splice(self: *Self, start: usize, end: usize, added: usize, context: anytype, comptime fill: fn (@TypeOf(context), []u8, []RetainedStyle) void) void {
+            comptime std.debug.assert(styled);
+            std.debug.assert(!self.escapeOwed());
+            std.debug.assert(start <= end and end <= self.length);
+            const new_end = start + added;
+            const tail = self.length - end;
+            const length = new_end + tail;
+            std.debug.assert(length <= limit);
+            if (new_end > end) {
+                std.mem.copyBackwards(u8, self.bytes[new_end..][0..tail], self.bytes[end..][0..tail]);
+                std.mem.copyBackwards(RetainedStyle, self.styles[new_end..][0..tail], self.styles[end..][0..tail]);
+            } else {
+                std.mem.copyForwards(u8, self.bytes[new_end..][0..tail], self.bytes[end..][0..tail]);
+                std.mem.copyForwards(RetainedStyle, self.styles[new_end..][0..tail], self.styles[end..][0..tail]);
+            }
+            self.length = length;
+            fill(context, self.bytes[start..new_end], self.styles[start..new_end]);
+            self.escaped = self.currentMark();
+        }
+
         pub fn prepend(self: *Self, older: anytype, layout: Layout, height: usize) !bool {
             std.debug.assert(older.control_length == 0 and older.length <= limit);
             try self.prepare();
@@ -1582,6 +1627,37 @@ test "SUI-213 a document escapes again exactly when its text, origin, replacemen
     try std.testing.expect(!std.mem.eql(u8, fresh.text(), "\u{301}abcd"));
     try std.testing.expectEqualStrings(fresh.text(), shifted.text());
     try std.testing.expect(!shifted.escapeOwed());
+}
+
+test "resident text edited by splice, retain and width adoption stays escape-valid for copyLine" {
+    const Fill = struct {
+        text: []const u8,
+        fn write(self: @This(), bytes: []u8, styles: []RetainedStyle) void {
+            @memcpy(bytes, self.text);
+            @memset(styles, 0);
+        }
+    };
+    var document: Sized(64, true) = .{ .escaped = .{}, .sidenotes = true, .quotes = true };
+    try std.testing.expect(!document.escapeOwed());
+    document.splice(0, 0, 8, Fill{ .text = "one\ntwo\n" }, Fill.write);
+    try std.testing.expectEqualStrings("one\ntwo\n", document.text());
+    try std.testing.expect(!document.escapeOwed());
+    document.splice(4, 8, 6, Fill{ .text = "three\n" }, Fill.write);
+    try std.testing.expectEqualStrings("one\nthree\n", document.text());
+    try std.testing.expect(!document.escapeOwed());
+    document.retain(4, 10);
+    try std.testing.expectEqualStrings("three\n", document.text());
+    try std.testing.expect(!document.escapeOwed());
+    document.splice(document.length, document.length, 3, Fill{ .text = "go\n" }, Fill.write);
+    try std.testing.expectEqualStrings("three\ngo\n", document.text());
+    try std.testing.expect(!document.escapeOwed());
+    document.adoptWidthMethod(.unicode);
+    try std.testing.expect(!document.escapeOwed());
+    var line: Sized(512, true) = .{ .sidenotes = true, .quotes = true };
+    line.copyLine(&document, 0, 5, &.{"!"});
+    try std.testing.expectEqualStrings("three!\n", line.text());
+    try std.testing.expectEqual(gwidth.Method.unicode, line.width_method);
+    try std.testing.expect(!line.escapeOwed());
 }
 
 test "rendered local path cells carry the file URI but the sentence semicolon does not" {
