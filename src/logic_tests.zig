@@ -93,6 +93,7 @@ const cores = .{
     .{ "idempotency_key.zig", @import("idempotency_key.zig") },
     .{ "input_media.zig", @import("input_media.zig") },
     .{ "input_parts.zig", @import("input_parts.zig") },
+    .{ "intake_transitions.zig", @import("intake_transitions.zig") },
     .{ "interruption.zig", @import("interruption.zig") },
     .{ "json_ascii.zig", @import("json_ascii.zig") },
     .{ "json_limits.zig", @import("json_limits.zig") },
