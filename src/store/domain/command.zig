@@ -983,7 +983,7 @@ pub const StartAgent = struct {
     fn refusalText(t: *StartAgent, code: anytype) ![]const u8 {
         const buffer = t.input.result_buffer;
         var writer = std.Io.Writer.fixed(buffer);
-        if (configuration_domain.missingToolMessage(&t.creation.lane_tools, code, &t.input.configuration.tools)) |detail| {
+        if (t.creation.missingTool(code)) |detail| {
             try detail.write(&writer);
         } else if (t.creation.parent_failure) |failure| {
             return failure.text(buffer, "started");
@@ -1364,7 +1364,7 @@ pub const Configure = struct {
     pub fn committed(t: *const Configure) Result {
         const command = t.input.command;
         t.input.reply.* = if (t.rejection) |code|
-            .{ .rejected = .{ .replayed = false, .code = code, .message = configuration_domain.missingToolMessage(&t.reads.lane_tools, code, &command.configuration.tools), .missing = if (code == .missing_settings) t.reads.missing.? else null } }
+            .{ .rejected = .{ .replayed = false, .code = code, .message = t.reads.missingTool(code), .missing = if (code == .missing_settings) t.reads.missing.? else null } }
         else if (t.reloaded) |result|
             .{ .accepted = .{ .replayed = false, .revision = t.reads.next.revision, .created = false, .session = command.session, .skills = result.reload_status } }
         else
