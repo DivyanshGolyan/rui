@@ -132,7 +132,7 @@ const MenuTest = struct {
             .drawn => self.menu.drew(true, self.first_pick),
             .closed => {
                 self.menu.drew(true, self.first_pick);
-                shown.close();
+                std.debug.assert(self.menu.closeIfDrawn(self.source));
             },
         }
     }
