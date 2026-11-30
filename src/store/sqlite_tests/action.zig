@@ -7,6 +7,7 @@ const transition = @import("../transition.zig");
 const Store = store_core.Store;
 const action_domain = @import("../domain/action.zig");
 const sourced_input = @import("../domain/sourced_input.zig");
+const tool_fulfillment = @import("../domain/tool_fulfillment.zig");
 const rules = @import("../rules/rule.zig");
 const evaluator = @import("../rules/eval.zig");
 const sqlite = @import("../sqlite.zig");
@@ -995,4 +996,81 @@ test "SH-180 the external-decision rule answers every small world as SQLite does
     try expectSplit(family);
     try std.testing.expect(declined_only > 0);
     try std.testing.expectEqual(@as(usize, 1056), worlds);
+}
+
+// SH-180: the tool-fulfillment rule, over the outer tool-call row and the Action row its result is published through.
+// The call row is always present; the Action row is absent or one row, so the LEFT JOIN reads NULLs for an absent Action.
+
+/// call: acceptance_position, rejection_content_id.
+const tool_call_domains = [_][]const ?i64{ &cell_domain, &cell_domain };
+/// Action: background_position, acceptance_position, background_content_id, resolution_content_id.
+const tool_action_domains = [_][]const ?i64{ &cell_domain, &cell_domain, &cell_domain, &cell_domain };
+
+const ToolCall = StopRelation("outer_call", &.{ "acceptance_position", "rejection_content_id" });
+const ToolAction = StopRelation("outer_action", &.{ "background_position", "acceptance_position", "background_content_id", "resolution_content_id" });
+
+const ToolWorld = struct {
+    call: ToolCall,
+    action: ToolAction,
+
+    fn open(database: *c.sqlite3) !ToolWorld {
+        return .{
+            .call = try ToolCall.open(database),
+            .action = try ToolAction.open(database),
+        };
+    }
+
+    fn close(self: *ToolWorld) void {
+        self.call.close();
+        self.action.close();
+    }
+
+    fn tables(self: *const ToolWorld) [2]evaluator.Table {
+        return .{ self.call.table(), self.action.table() };
+    }
+
+    fn dump(self: *const ToolWorld) void {
+        self.call.dump();
+        self.action.dump();
+        std.debug.print("\n", .{});
+    }
+};
+
+test "SH-180 the tool-fulfillment rule answers every small world as SQLite does" {
+    var raw: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    defer _ = c.sqlite3_close(database);
+    var world = try ToolWorld.open(database);
+    defer world.close();
+    // The result is published after the bound position, at content above it, each taken through the Action's fallbacks.
+    const rule = comptime rules.of("{p}>?1 AND {c}>?1", .{
+        .p = tool_fulfillment.position("c", "a"),
+        .c = tool_fulfillment.content("c", "a"),
+    });
+    const Probe = StopProbe("outer_call c LEFT JOIN outer_action a ON 1=1", rule);
+    var probe = try Probe.open(database);
+    defer probe.close();
+
+    // 9 call rows (3 x 3), each with the Action absent or one of 81 rows (3 x 3 x 3 x 3): 9 x 82 = 738 worlds.
+    const call_count = cellCount(&tool_call_domains);
+    const action_count = cellCount(&tool_action_domains) + 1;
+    var family = [3]usize{ 0, 0, 0 };
+    // Yes answers where the call's acceptance position is NULL, so the Action's fallback supplies the position.
+    var fallback_yes: usize = 0;
+    var worlds: usize = 0;
+    for (0..call_count) |call_index| for (0..action_count) |action_index| {
+        const call_cells = cellsOver(&tool_call_domains, call_index);
+        const action_cells = optionalCellsOver(&tool_action_domains, action_index);
+        try world.call.set(call_cells);
+        try world.action.set(action_cells);
+        const answer = try probe.answer(&world, 1, true);
+        family[@backingInt(answer)] += 1;
+        if (answer == .yes and call_cells[0] == null) fallback_yes += 1;
+        worlds += 1;
+    };
+    try expectSplit(family);
+    try std.testing.expect(family[@backingInt(StopAnswer.unknown)] > 0);
+    try std.testing.expect(fallback_yes > 0);
+    try std.testing.expectEqual(@as(usize, 738), worlds);
 }

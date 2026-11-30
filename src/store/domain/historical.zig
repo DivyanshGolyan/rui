@@ -1160,10 +1160,10 @@ const output_boundary = rsql.Read(.{
         "AND input.form<>0 AND (message.session_position>" ++ selected_floor_sql ++ " OR message.session_position=(" ++ first_message_sql ++ "))) OR " ++
         "EXISTS(SELECT 1 FROM model_operation source JOIN model_tool_call called ON called.operation_id=source.operation_id " ++
         "LEFT JOIN action_operation action ON action.parent_operation_id=called.operation_id AND action.call_ordinal=called.call_ordinal " ++
-        "JOIN content input ON input.content_id=" ++ tool_fulfillment.contentSql("called", "action") ++ " " ++
+        "JOIN content input ON input.content_id=" ++ rules.render(tool_fulfillment.content("called", "action")) ++ " " ++
         "WHERE source.session_ref=current.session_ref AND source.admission_position>" ++ selected_floor_sql ++ " " ++
         "AND source.admission_position<current.admission_position AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
-        "AND " ++ tool_fulfillment.positionSql("called", "action") ++ "<current.admission_position AND input.form<>0) AS compound_inputs " ++
+        "AND " ++ rules.render(tool_fulfillment.position("called", "action")) ++ "<current.admission_position AND input.form<>0) AS compound_inputs " ++
         "FROM model_operation current LEFT JOIN model_operation base ON base.operation_id=" ++ selected_base_sql ++ " " ++
         "JOIN session_revision current_revision ON current_revision.session_ref=current.session_ref AND current_revision.revision=current.settings_revision " ++
         "LEFT JOIN session_revision base_revision ON base_revision.session_ref=base.session_ref AND base_revision.revision=base.settings_revision " ++
@@ -2066,14 +2066,14 @@ fn actionCompleteSql(comptime action: []const u8) []const u8 {
 const group_calls = rsql.Read(.{
     .sql = "WITH sources AS (SELECT source.operation_id " ++ group_sources_from ++ ") " ++
         "SELECT sources.operation_id AS source,proposed.call_ordinal AS ordinal,item.item_ordinal,item.item_kind," ++
-        "" ++ tool_fulfillment.positionSql("tool_call", "action") ++ " AS accepted_position," ++
+        "" ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ " AS accepted_position," ++
         "CASE WHEN tool_call.rejection_code IS NOT NULL OR (" ++ actionCompleteSql("action") ++ " AND " ++
         "action.session_ref=op.session_ref AND action.tool_kind=tool_call.action_kind) THEN 1 ELSE 0 END AS outcome_consistent," ++
         "result.private AS result_private," ++ reads_domain.proposal_columns ++ " " ++
         "FROM sources JOIN model_tool_call proposed ON proposed.operation_id=sources.operation_id " ++
         "LEFT JOIN model_output_item item ON item.operation_id=proposed.operation_id AND item.item_ordinal=proposed.item_ordinal " ++
         reads_domain.proposal_joins ++
-        "LEFT JOIN content result ON result.content_id=" ++ tool_fulfillment.contentSql("tool_call", "action") ++ " " ++
+        "LEFT JOIN content result ON result.content_id=" ++ rules.render(tool_fulfillment.content("tool_call", "action")) ++ " " ++
         "WHERE sources.operation_id>?2 OR proposed.call_ordinal>=?4 " ++
         // Ordered by the page's sources, so MySQL reads the calls from
         // them and never walks every Session's calls in key order.
@@ -2447,9 +2447,9 @@ const group_results = rsql.Read(.{
         "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=source.operation_id LEFT JOIN action_operation action " ++
         "ON action.parent_operation_id=tool_call.operation_id AND action.call_ordinal=tool_call.call_ordinal " ++
         "LEFT JOIN content call_id ON call_id.content_id=tool_call.call_id_content_id " ++
-        "LEFT JOIN content output ON output.content_id=" ++ tool_fulfillment.contentSql("tool_call", "action") ++ " " ++
+        "LEFT JOIN content output ON output.content_id=" ++ rules.render(tool_fulfillment.content("tool_call", "action")) ++ " " ++
         "WHERE current.operation_id=?1 AND " ++ store_schema.resolutionIs("source.resolution_code", .tool_proposals) ++ " " ++
-        "AND " ++ tool_fulfillment.positionSql("tool_call", "action") ++ "<current.admission_position " ++
+        "AND " ++ rules.render(tool_fulfillment.position("tool_call", "action")) ++ "<current.admission_position " ++
         "AND tool_call.call_ordinal>=?3 ORDER BY tool_call.call_ordinal LIMIT " ++ std.fmt.comptimePrint("{d}", .{Page.result_batch}),
     .Args = struct { operation: u64, source: u64, from: u64 },
     .Row = struct {
