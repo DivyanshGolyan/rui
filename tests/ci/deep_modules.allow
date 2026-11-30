@@ -114,8 +114,6 @@ scattered-transition Overview.Overview.host_observation
 scattered-transition SessionSubmission.SessionSubmission.publication
 scattered-transition SessionSubmission.SessionSubmission.state
 scattered-transition activity_facts.Item.value
-scattered-transition app_input.State.area
-scattered-transition app_input.State.layer
 scattered-transition call_classification.BashParser.phase
 scattered-transition clipboard_paste.Transaction.Read.outcome
 scattered-transition clipboard_paste.Transaction.phase
@@ -139,7 +137,6 @@ scattered-transition server_read_image.Active.preparation_failure
 scattered-transition server_reply.Reply.body
 scattered-transition session_upgrade.Upgrade.after
 scattered-transition session_work.Work.state
-scattered-transition slash_commands.Shown.seen
 scattered-transition store/Store.Store.scratch_use
 scattered-transition store/Store.Survey.kept
 scattered-transition store/access.Access.phase
