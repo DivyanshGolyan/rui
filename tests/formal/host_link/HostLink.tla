@@ -57,7 +57,7 @@ TypeOK ==
     /\ s.pr \in {"none", "asked", "answered"}
     /\ s.storeProbe \in {"out", "timer", "none"}
     /\ s.fail \in {"none", "store_failed", "host_stopping"}
-    /\ s.known \in 0..MaxInst /\ s.inst \in 1..MaxInst /\ s.prInst \in 0..MaxInst
+    /\ s.known \in 0..MaxInst /\ s.rdInst \in 0..MaxInst /\ s.inst \in 1..MaxInst /\ s.prInst \in 0..MaxInst
     /\ s.mark \in BOOLEAN /\ s.rdMark \in BOOLEAN
     /\ s.wrote \in BOOLEAN /\ s.rdWrote \in BOOLEAN /\ s.caught \in BOOLEAN
 
@@ -66,7 +66,7 @@ Init ==
           link |-> "idle", retry |-> FALSE, storeProbe |-> "none", known |-> 0,
           watched |-> FALSE, phase |-> "clean", sent |-> FALSE,
           \* in flight under current tickets
-          dial |-> FALSE, rd |-> "none", rdMark |-> FALSE, rdWrote |-> FALSE,
+          dial |-> FALSE, rd |-> "none", rdInst |-> 0, rdMark |-> FALSE, rdWrote |-> FALSE,
           pr |-> "none", prSeen |-> "up", prInst |-> 0,
           \* the line: Host side, then frames not yet handled by the client
           ln |-> FALSE, hostWatches |-> FALSE, watchMsg |-> FALSE,
@@ -86,8 +86,7 @@ DropLine(x) ==
     [x EXCEPT !.dial = FALSE, !.ln = FALSE, !.hostWatches = FALSE, !.watchMsg = FALSE,
               !.chg = FALSE, !.fail = "none", !.closedEv = FALSE, !.sent = FALSE]
 StartDial(x) == [DropLine(x) EXCEPT !.dial = TRUE, !.link = "dialing"]
-ReadHost(x) == [x EXCEPT !.pr = "asked"]
-Probe(x) == [ReadHost(x) EXCEPT !.link = "probing"]
+Probe(x) == [x EXCEPT !.link = "probing"]
 
 Owe(x) ==
     IF ~x.watched THEN x
@@ -103,16 +102,27 @@ ChangedInstance(x, i) ==
     [x EXCEPT !.known = i, !.rd = "none", !.sent = FALSE,
               !.phase = IF x.watched THEN "dirty" ELSE x.phase]
 
+\* wantsProbe: probing, polling without a known instance (reads wait for it), or
+\* a Store failure whose next probe is due.
+WantsProbe(x) ==
+    /\ x.watched
+    /\ \/ x.link = "probing"
+       \/ x.link = "polling" /\ x.known = 0
+       \/ x.link = "storeFailed" /\ x.storeProbe = "out"
+
 \* settle: the one place that turns the state into effects.
 Settle(x) ==
     LET a == IF ~x.watched
              THEN LET b == CASE x.link \in {"open", "dialing"} -> [DropLine(x) EXCEPT !.link = "idle"]
                              [] x.link \in {"probing", "backoff", "polling", "storeFailed"} -> [x EXCEPT !.link = "idle"]
                              [] OTHER -> x
-                  IN IF b.link = "idle" THEN [b EXCEPT !.pr = "none"] ELSE b
+                  IN b
              ELSE IF x.link = "idle" THEN StartDial(x) ELSE x
-        f == IF a.link \in {"open", "polling"} /\ a.watched /\ a.phase = "dirty"
-             THEN [a EXCEPT !.phase = "reading", !.rd = "asked"] ELSE a
+        \* settleProbe: a probe is out exactly while the link wants the Host observed
+        p == IF WantsProbe(a) THEN (IF a.pr = "none" THEN [a EXCEPT !.pr = "asked"] ELSE a)
+             ELSE [a EXCEPT !.pr = "none"]
+        f == IF p.link \in {"open", "polling"} /\ p.watched /\ p.phase = "dirty" /\ p.known # 0
+             THEN [p EXCEPT !.phase = "reading", !.rd = "asked", !.rdInst = p.known] ELSE p
     IN IF f.link = "open" /\ f.watched /\ ~f.sent
        THEN [f EXCEPT !.sent = TRUE, !.watchMsg = TRUE] ELSE f
 
@@ -122,7 +132,7 @@ Opened(x) ==
 
 OnChanged(x) ==
     IF BreakSupersedeOnChanged /\ x.watched /\ x.phase \in {"reading", "reading_dirty"}
-    THEN [x EXCEPT !.rd = "asked", !.phase = "reading"]
+    THEN [x EXCEPT !.rd = "asked", !.rdInst = x.known, !.phase = "reading"]
     ELSE Owe(x)
 
 ReadDone(x) ==
@@ -149,7 +159,7 @@ OnHostRead(x) ==
 
 OnHolds(x) ==
     LET a == IF x.link \in {"open", "dialing"} THEN DropLine(x) ELSE x
-    IN [a EXCEPT !.pr = "none", !.link = "held"]
+    IN [a EXCEPT !.link = "held"]
 
 (* Client steps: one host_link.update each. *)
 
@@ -174,7 +184,7 @@ ChangedFrame == s.chg /\ s' = Settle(OnChanged([s EXCEPT !.chg = FALSE]))
 FailFrame ==
     /\ s.fail # "none"
     /\ s' = Settle(IF s.fail = "store_failed"
-                   THEN [ReadHost(DropLine(s)) EXCEPT !.link = "storeFailed", !.storeProbe = "out"]
+                   THEN [DropLine(s) EXCEPT !.link = "storeFailed", !.storeProbe = "out"]
                    ELSE Probe(DropLine(s)))
 
 Closed == s.closedEv /\ s' = Settle(Probe(DropLine(s)))
@@ -196,7 +206,7 @@ Tick ==
     \/ s.link = "polling" /\ s' = Settle(Owe(s))
     \/ s.link = "polling" /\ s.retry /\ s' = Settle(StartDial(s))
     \/ s.link = "storeFailed" /\ s.storeProbe = "timer"
-       /\ s' = Settle([ReadHost(s) EXCEPT !.storeProbe = "out"])
+       /\ s' = Settle([s EXCEPT !.storeProbe = "out"])
 
 Holds ==
     /\ s.upgrades > 0 /\ s.up /\ ~s.custody /\ s.inst < MaxInst
@@ -213,7 +223,7 @@ Release ==
 Write ==
     /\ s.up /\ s.storeOk
     /\ \E marked \in IF s.watched /\ ~s.mark /\ (s.caught \/ ~MarkAfterCatchUp) THEN BOOLEAN ELSE {FALSE} :
-       s' = [s EXCEPT !.mark = @ \/ marked, !.wrote = TRUE,
+       s' = [s EXCEPT !.mark = @ \/ marked, !.wrote = MarkAfterCatchUp,
                       !.chg = @ \/ (s.ln /\ s.hostWatches)]
 
 \* line.zig: a watch frame marks every watched Session dirty.
@@ -221,7 +231,7 @@ AcceptWatch == s.watchMsg /\ s.ln /\ s' = [s EXCEPT !.watchMsg = FALSE, !.hostWa
 
 ServeRead ==
     /\ s.rd = "asked"
-    /\ s' = [s EXCEPT !.rd = IF s.up /\ s.storeOk THEN "served" ELSE "failed",
+    /\ s' = [s EXCEPT !.rd = IF s.up /\ s.storeOk /\ s.inst = s.rdInst THEN "served" ELSE "failed",
                       !.rdMark = s.mark, !.rdWrote = s.wrote]
 
 ProbeAnswer ==
