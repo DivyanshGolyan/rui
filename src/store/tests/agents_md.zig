@@ -5,6 +5,8 @@ const Store = store_core.Store;
 const store_testing = @import("../testing.zig");
 const skills_domain = @import("../domain/skills.zig");
 const command_domain = @import("../domain/command.zig");
+const shared_fixtures = @import("../tests.zig");
+const agents_md_domain = @import("../domain/agents_md.zig");
 
 const Message = struct { key: []const u8, text: []const u8, capture: skills_domain.MessageCapture };
 
@@ -18,6 +20,25 @@ fn offer(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, message
     defer command.removeTemporaryContent(std.testing.io) catch unreachable;
     return storage.submitMessageCapturedSkills(&command, null, null, &message.capture, .{});
 }
+
+/// Asks the Store which of up to four directories a Session captured.
+const Captured = struct {
+    digests: [4][32]u8 = undefined,
+    found: [4]agents_md_domain.captured.Result = undefined,
+    query: Store.AgentsMdQuery = .{},
+
+    fn read(captured: *Captured, storage: *Store, session: []const u8, directories: []const []const u8) !void {
+        for (directories, captured.digests[0..directories.len]) |directory, *digest| digest.* = agents_md_domain.directoryDigest(directory);
+        captured.query = .{ .directories = captured.digests[0..directories.len], .captured = captured.found[0..directories.len] };
+        try storage.readAgentsMd(session, &captured.query);
+    }
+
+    fn flags(captured: *const Captured, comptime count: usize) [count]bool {
+        var out: [count]bool = undefined;
+        for (&out, 0..) |*flag, index| flag.* = captured.query.isCaptured(index);
+        return out;
+    }
+};
 
 fn captures(storage: *Store, session: []const u8) !u64 {
     return store_testing.queryU64(storage, "SELECT count(*) FROM agents_md_capture WHERE session_ref=?1", .{session});
@@ -33,12 +54,13 @@ test "agents md captures save once per directory and show ahead of the next requ
             defer storage.close() catch unreachable;
             const session = try store_testing.configureTestSession(&storage, "agents-config");
 
-            var before: Store.AgentsMdState = .{};
-            try storage.readAgentsMd(session.slice(), &before);
-            try std.testing.expectEqual(@as(usize, 0), before.shown.count);
-            try std.testing.expect(before.workspace.len != 0);
-            var missing: Store.AgentsMdState = .{};
-            try std.testing.expectError(error.SessionNotFound, storage.readAgentsMd("zzzzzz", &missing));
+            const asked = [_][]const u8{ "/repo", "/repo/sub", "/repo/sub/deeper", "/repo/other" };
+            var before: Captured = .{};
+            try before.read(&storage, session.slice(), &asked);
+            try std.testing.expectEqual([_]bool{ false, false, false, false }, before.flags(asked.len));
+            try std.testing.expect(before.query.workspace.len != 0);
+            var missing: Captured = .{};
+            try std.testing.expectError(error.SessionNotFound, missing.read(&storage, "zzzzzz", &asked));
 
             const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
             const sub = "# AGENTS.md instructions for /repo/sub\n\n<INSTRUCTIONS>\nsub\n</INSTRUCTIONS>";
@@ -52,11 +74,9 @@ test "agents md captures save once per directory and show ahead of the next requ
             } } });
             try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM agents_md_capture WHERE session_ref=?1", .{session.slice()}));
 
-            var after: Store.AgentsMdState = .{};
-            try storage.readAgentsMd(session.slice(), &after);
-            try std.testing.expectEqual(@as(usize, 3), after.shown.count);
-            for ([_][]const u8{ "/repo", "/repo/sub", "/repo/sub/deeper" }) |directory| try std.testing.expect(after.shown.has(directory));
-            try std.testing.expect(!after.shown.has("/repo/other"));
+            var after: Captured = .{};
+            try after.read(&storage, session.slice(), &asked);
+            try std.testing.expectEqual([_]bool{ true, true, true, false }, after.flags(asked.len));
 
             _ = (try storage.admitNextModelAttempt(.{})).?;
             const Entry = struct { kind: u64, bytes: []const u8 };
@@ -124,6 +144,103 @@ test "agents md files read beside a skill that failed are saved only where the M
             try std.testing.expect(try storage.deliverChildEndingBound(model.turn_id, &failed, .{}));
             try std.testing.expectEqual(@as(u64, 1), try captures(&storage, parent.slice()));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM message_skill s JOIN message_admission m ON m.admission_id=s.admission_id WHERE m.session_ref=?1", .{parent.slice()}));
+        }
+    }.run);
+}
+
+const BashCall = struct { session: []const u8, model: @import("../../attempt.zig").AttemptBinding, action: @import("../../attempt.zig").ActionAttemptBinding };
+
+/// A Session whose model asked for one Bash call, admitted and running.
+fn runningBash(storage: *Store, tmp: *std.testing.TmpDir, key: []const u8) !BashCall {
+    const session = try shared_fixtures.configureTestSessionWithMode(storage, key, "bypass");
+    try store_testing.submitTestMessage(storage, tmp, "agents-bash-message", "agents-bash-message", session.slice(), "look around");
+    const model = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    try shared_fixtures.settleCallsForTesting(storage, tmp, model, "agents-bash-metadata", &.{.{
+        .item_id = "agents-bash-item",
+        .name = "bash",
+        .encoded_call_id = "agents-bash-call",
+        .decoded_call_id = "agents-bash-call",
+        .encoded_arguments = "{\\\"description\\\":\\\"List\\\",\\\"cmd\\\":\\\"ls sub\\\",\\\"timeout_ms\\\":null}",
+        .decoded_arguments = "{\"description\":\"List\",\"cmd\":\"ls sub\",\"timeout_ms\":null}",
+    }});
+    const action = (try storage.admitNextActionAttempt(.fromFree(2, true), 30_000, .{})).?.permit.binding;
+    var owned: BashCall = .{ .session = undefined, .model = model, .action = action };
+    owned.session = try std.testing.allocator.dupe(u8, session.slice());
+    return owned;
+}
+
+test "agents md files a Bash call reached commit with its result, once per directory, after it in the continuation" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const call = try runningBash(&storage, &tmp, "agents-bash-config");
+            defer std.testing.allocator.free(call.session);
+            const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
+            const sub = "# AGENTS.md instructions for /repo/sub\n\n<INSTRUCTIONS>\nsub\n</INSTRUCTIONS>";
+            // A Message captured /repo while the command ran; the settlement brings /repo again and /repo/sub twice.
+            try submit(&storage, &tmp, call.session, .{ .key = "agents-bash-meanwhile", .text = "meanwhile", .capture = .{ .bound = .{ .agents_md = &.{.{ .directory = "/repo", .text = root }} } } });
+            const reached = [_]@import("../domain/agents_md.zig").Candidate{ .{ .directory = "/repo", .text = root }, .{ .directory = "/repo/sub", .text = sub }, .{ .directory = "/repo/sub", .text = sub } };
+            _ = try storage.settleActionAttemptResult(call.action, .succeeded, .{ .value = .{ .text = "x.zig" }, .agents_md = &reached }, .{});
+            try std.testing.expectEqual(@as(u64, 2), try captures(&storage, call.session));
+            // A late settlement saves nothing, captures included.
+            try std.testing.expectError(error.StaleActionAttemptBinding, storage.settleActionAttemptResult(call.action, .failed, .{ .value = .{ .text = "late" }, .agents_md = &.{.{ .directory = "/repo/late", .text = sub }} }, .{}));
+            try std.testing.expectEqual(@as(u64, 2), try captures(&storage, call.session));
+
+            _ = (try storage.admitNextModelAttempt(.{})).?;
+            const result_position = try store_testing.queryU64(&storage, "SELECT acceptance_position FROM action_operation WHERE action_id=?1", .{call.action.action_id});
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry e JOIN content c ON c.content_id=e.content_id " ++
+                "WHERE e.session_ref=?1 AND e.entry_kind=5 AND e.session_position>?2 AND c.digest=?3", .{ call.session, result_position, store_testing.Blob{ .bytes = &protocol.contentDigest(sub) } }));
+        }
+    }.run);
+}
+
+test "agents md files a Bash call reached roll back with its result" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const call = try runningBash(&storage, &tmp, "agents-bash-rollback-config");
+            defer std.testing.allocator.free(call.session);
+            const reached = [_]@import("../domain/agents_md.zig").Candidate{.{ .directory = "/repo", .text = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>" }};
+            try std.testing.expectError(error.InjectedCommitFailure, storage.settleActionAttemptResult(call.action, .succeeded, .{ .value = .{ .text = "x.zig" }, .agents_md = &reached }, .{ .before_commit = true }));
+            try storage.close();
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            try std.testing.expectEqual(@as(u64, 0), try captures(&storage, call.session));
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{call.action.action_id}));
+        }
+    }.run);
+}
+
+test "agents md the Store answers for every captured directory, however many the Session holds" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try store_testing.configureTestSession(&storage, "agents-many-config");
+            var directories: [70][8]u8 = undefined;
+            var candidates: [70]agents_md_domain.Candidate = undefined;
+            for (&directories, &candidates, 0..) |*directory, *candidate, index| {
+                directory.* = "/dir-000".*;
+                _ = std.fmt.bufPrint(directory[5..], "{d:0>3}", .{index}) catch unreachable;
+                candidate.* = .{ .directory = directory, .text = directory };
+            }
+            try submit(&storage, &tmp, session.slice(), .{ .key = "agents-many", .text = "many", .capture = .{ .bound = .{ .agents_md = &candidates } } });
+            try std.testing.expectEqual(@as(u64, 70), try captures(&storage, session.slice()));
+            var answer: Captured = .{};
+            try answer.read(&storage, session.slice(), &.{ &directories[0], &directories[63], &directories[64], &directories[69] });
+            try std.testing.expectEqual([_]bool{ true, true, true, true }, answer.flags(4));
+            try answer.read(&storage, session.slice(), &.{ &directories[69], "/dir-070", &directories[0], "/dir-071" });
+            try std.testing.expectEqual([_]bool{ true, false, true, false }, answer.flags(4));
         }
     }.run);
 }

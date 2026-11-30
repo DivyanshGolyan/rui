@@ -596,29 +596,38 @@ pub const Store = struct {
         out.catalog = try skills_domain.read(a, allocator, session);
     }
 
-    pub const AgentsMdState = struct {
+    pub const AgentsMdCaptured = agents_md_domain.captured.Result;
+
+    /// A Host door's question before it reads AGENTS.md files: the Session's Workspace, and which of `directories`
+    /// (digests from `agentsMdDigest`) the Session already captured, `captured[i]` answering `directories[i]`.
+    pub const AgentsMdQuery = struct {
         workspace: Bounded(workspace_path.max_bytes) = .{ .len = 0 },
-        shown: agents_md_domain.Shown = .{},
+        directories: []const [32]u8 = &.{},
+        captured: []AgentsMdCaptured = &.{},
+
+        pub fn isCaptured(query: *const AgentsMdQuery, index: usize) bool {
+            return query.captured[index] != null;
+        }
     };
 
-    /// The Session's Workspace and the directories whose AGENTS.md it already captured, for a Message door's pre-filter.
-    pub fn readAgentsMd(self: *Store, session: []const u8, out: *AgentsMdState) !void {
-        try self.queue().run(readAgentsMdHeld, .{ self, session, out });
+    pub fn readAgentsMd(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
+        std.debug.assert(query.directories.len == query.captured.len);
+        try self.queue().run(readAgentsMdHeld, .{ self, session, query });
     }
 
-    fn readAgentsMdHeld(self: *Store, session: []const u8, out: *AgentsMdState) !void {
+    fn readAgentsMdHeld(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
         const entry = try enter(self, .none);
         defer entry.release();
         var access: Access(.read, error{SessionNotFound}) = .open(&entry);
         defer access.deinit();
-        return entry.finish(error{SessionNotFound}, readAgentsMdOn(&access, session, out));
+        return entry.finish(error{SessionNotFound}, readAgentsMdOn(&access, session, query));
     }
 
-    fn readAgentsMdOn(a: anytype, session: []const u8, out: *AgentsMdState) !void {
-        var row: agents_md_domain.workspace.Row = .{ .workspace = &out.workspace };
+    fn readAgentsMdOn(a: anytype, session: []const u8, query: *AgentsMdQuery) !void {
+        var row: agents_md_domain.workspace.Row = .{ .workspace = &query.workspace };
         var found: store_access.Found = .missing;
         a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
-        a.readEach(agents_md_domain.shown_directories, .{ .session = session }, agents_md_domain.shown_limit, &out.shown);
+        for (query.directories, query.captured) |digest, *captured| a.read(agents_md_domain.captured, .{ .session = session, .directory_digest = digest }, captured);
         try a.run();
         if (!found.get()) return error.SessionNotFound;
     }
@@ -1430,40 +1439,42 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, action_domain.messageAfterLaunch(&access, binding, cutoff));
     }
 
-    pub fn settleActionAttempt(
-        self: *Store,
-        binding: ActionAttemptBinding,
-        code: ActionResolutionCode,
-        result: []const u8,
-        faults: Faults,
-    ) !ActionSettlement {
-        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, result, null, faults });
+    /// An Action's result: text, or parts captured on the Host.
+    pub const ActionValue = union(enum) { text: []const u8, parts: @import("../InputCapture.zig").Loan };
+
+    /// What an Action Attempt settles with: its result, and the AGENTS.md files the call reached, which commit with it.
+    pub const AttemptResult = struct {
+        value: ActionValue,
+        agents_md: []const agents_md_domain.Candidate = &.{},
+    };
+
+    pub fn settleActionAttempt(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: []const u8, faults: Faults) !ActionSettlement {
+        return self.settleActionAttemptResult(binding, code, .{ .value = .{ .text = result } }, faults);
     }
 
-    fn settleActionAttemptHeld(
-        self: *Store,
-        binding: ActionAttemptBinding,
-        code: ActionResolutionCode,
-        result: []const u8,
-        parts: ?@import("../InputCapture.zig").Loan,
-        faults: Faults,
-    ) !ActionSettlement {
+    pub fn settleActionAttemptParts(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: @import("../InputCapture.zig").Loan, faults: Faults) !ActionSettlement {
+        return self.settleActionAttemptResult(binding, code, .{ .value = .{ .parts = result } }, faults);
+    }
+
+    pub fn settleActionAttemptResult(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
+        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, result, faults });
+    }
+
+    fn settleActionAttemptHeld(self: *Store, binding: ActionAttemptBinding, code: ActionResolutionCode, result: AttemptResult, faults: Faults) !ActionSettlement {
         comptime std.debug.assert(@sizeOf(content_parts.Saving) <= scratch_bytes and @alignOf(content_parts.Saving) <= scratch_align);
         const saving: *content_parts.Saving = @ptrCast(@alignCast(self.scratch(.action)));
         defer self.scratch_use = .none;
-        saving.* = try .init(if (parts) |captured| .{ .captured = captured } else .{ .text = .{ .slice = result } });
+        saving.* = try .init(switch (result.value) {
+            .text => |text| .{ .text = .{ .slice = text } },
+            .parts => |captured| .{ .captured = captured },
+        });
         if (saving.reference == .bytes and saving.reference.bytes.length == 0) return error.InvalidActionResult;
-        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = result, .saving = saving, .io = self.io }, faults);
-    }
-
-    pub fn settleActionAttemptParts(
-        self: *Store,
-        binding: ActionAttemptBinding,
-        code: ActionResolutionCode,
-        result: @import("../InputCapture.zig").Loan,
-        faults: Faults,
-    ) !ActionSettlement {
-        return self.queue().write(settleActionAttemptHeld, .{ self, binding, code, &.{}, result, faults });
+        const text = switch (result.value) {
+            .text => |text| text,
+            .parts => &.{},
+        };
+        var captures: agents_md_domain.Saving = .{ .candidates = result.agents_md };
+        return transition.apply(self, action_domain.SettleAttempt, .{ .binding = binding, .code = code, .result = text, .saving = saving, .captures = &captures, .io = self.io }, faults);
     }
 
     pub fn deliverChildEnding(self: *Store, turn_id: u64, faults: Faults) !bool {
@@ -1527,7 +1538,8 @@ pub const Store = struct {
     }
 
     fn deliverAgentMessageHeld(self: *Store, binding: ActionAttemptBinding, target: []const u8, text: []const u8, captured: ?*const skills_domain.MessageCapture, faults: Faults) !AgentDelivery {
-        return transition.apply(self, command_domain.DeliverAgentMessage, .{ .binding = binding, .target = target, .text = text, .captured = captured }, faults);
+        var skills: skills_domain.SavingBound = .{};
+        return transition.apply(self, command_domain.DeliverAgentMessage, .{ .binding = binding, .target = target, .text = text, .captured = captured, .skills = &skills }, faults);
     }
 
     pub fn startAgent(self: *Store, binding: ActionAttemptBinding, caller: []const u8, task: []const u8, attached: bool, configuration: *content_custody.Configuration, committed: ?MessageCommitted, faults: Faults) !AgentStart {

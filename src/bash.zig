@@ -6,6 +6,7 @@ const platform = @import("platform.zig");
 const pages = @import("os/pages.zig");
 const system_path = @import("os/system_path.zig");
 const environment = @import("environment.zig");
+const bash_paths = @import("bash_paths.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
 const protocol = @import("protocol.zig");
 const BashLifecycle = @import("BashLifecycle.zig");
@@ -149,6 +150,9 @@ fn decodeObservation(observation: BashObservation) Term {
         else => .{ .unknown = @bitCast(observation.value) },
     };
 }
+
+/// Where launches under test leave the places their commands name.
+var test_places: bash_paths.Places = undefined;
 
 test "native Bash observation agrees with reap for wide process exit values" {
     for ([_]struct { raw: c_int, expected: u8 }{
@@ -310,7 +314,8 @@ pub const Prepared = struct {
         self.base = null;
     }
 
-    pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes) !Execution {
+    /// Fills `places` with what the command names before its text is freed.
+    pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes, places: *bash_paths.Places) !Execution {
         if (self.faults.spawn) return error.BashSpawnFailed;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
@@ -337,6 +342,7 @@ pub const Prepared = struct {
             input.readonly.?.close(self.scratch.io);
             input.readonly = null;
         }
+        places.scan(self.command.?, self.workspace.slice(), environment.childHome(self.base, facts));
         self.releaseLaunchInputs();
         const stdout_capture = self.stdout_capture.?;
         const stderr_capture = self.stderr_capture.?;
@@ -358,6 +364,7 @@ pub const Prepared = struct {
             .timeout_ms = self.timeout_ms,
             .faults = self.faults,
             .stdin_capture = stdin_capture,
+            .session = self.session,
         };
     }
 };
@@ -418,6 +425,8 @@ pub const Execution = struct {
     read_fault_used: bool = false,
     service_fault_used: bool = false,
     stdin_capture: ?OwnedFile = null,
+    /// The Session the command runs for, whose AGENTS.md captures its places extend.
+    session: protocol.Bounded(protocol.max_session_bytes) = .{},
 
     pub const TerminationAttempt = struct {
         attempted: bool,
@@ -1407,7 +1416,7 @@ fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_ret
     prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", ordinal, 1, .none);
     prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", ordinal, 1, .none);
     var refused: ArgumentSizes = .{};
-    var execution = try prepared.launch(default_facts, null, &refused);
+    var execution = try prepared.launch(default_facts, null, &refused, &test_places);
     var window: [copy_window_bytes]u8 = undefined;
     const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(30)), service, bash_service.retired);
@@ -1484,7 +1493,7 @@ test "MySQL Bash preserves a short runtime alias with an overlong canonical targ
         prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", index + 1, 1, .none);
         prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", index + 1, 1, .none);
         var refused: ArgumentSizes = .{};
-        var execution = try prepared.launch(default_facts, case.hint, &refused);
+        var execution = try prepared.launch(default_facts, case.hint, &refused, &test_places);
         var window: [copy_window_bytes]u8 = undefined;
         const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
         try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), service, bash_service.retired);
@@ -1590,7 +1599,7 @@ test "an argument list the OS refuses reports the command and environment sizes"
     prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", 1, 1, .none);
     prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", 1, 1, .none);
     var refused: ArgumentSizes = .{};
-    try std.testing.expectError(error.BashArgumentsTooLarge, prepared.launch(default_facts, null, &refused));
+    try std.testing.expectError(error.BashArgumentsTooLarge, prepared.launch(default_facts, null, &refused, &test_places));
     const environment_bytes = "PATH=".len + system_path.fixed.len + 1 + "RUI_ADDRESS=k7m2qx".len + 1 + "RUI_STORE=/s".len + 1 + "RUI_FAULT_PADDING=".len + fault_padding_bytes + 1;
     try std.testing.expectEqual(ArgumentSizes{ .command = 4, .environment = environment_bytes, .variables = 4 }, refused);
     var message: [arguments_message_bytes]u8 = undefined;

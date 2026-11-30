@@ -41,7 +41,8 @@ pub const Start = enum { effect, channel };
 
 pub const Resolution = union(enum) {
     text: struct { code: store.ActionResolutionCode, text: []const u8 },
-    result: struct { code: store.ActionResolutionCode, value: tool_delivery.Value, retained: *tool_result.Result },
+    /// `agents_md` are the AGENTS.md files the call reached, saved with its result.
+    result: struct { code: store.ActionResolutionCode, value: tool_delivery.Value, retained: *tool_result.Result, agents_md: []const store.AgentsMdCandidate = &.{} },
     failure: struct { fault: result_fault.Failure, phase: []const u8 },
     fence: struct { phase: []const u8, fault: result_fault.Failure },
 };
@@ -124,10 +125,10 @@ pub const Attempt = struct {
 
     pub fn settle(self: *Attempt, resolution: Resolution) Delivered {
         return switch (resolution) {
-            .text => |text| self.deliver(text.code, .{ .text = text.text }, null, self.labels.failure),
-            .result => |result| self.deliver(result.code, result.value, result.retained, self.labels.result),
+            .text => |text| self.deliver(text.code, .{ .text = text.text }, &.{}, null, self.labels.failure),
+            .result => |result| self.deliver(result.code, result.value, result.agents_md, result.retained, self.labels.result),
             .failure => |failure| switch (result_fault.classify(failure.fault)) {
-                .storage_full => self.deliver(.storage_failed, .{ .text = result_fault.storage_failed_text }, null, self.labels.failure),
+                .storage_full => self.deliver(.storage_failed, .{ .text = result_fault.storage_failed_text }, &.{}, null, self.labels.failure),
                 .suppressed => .lost,
                 .uncertain => self.fenceAt(failure.phase, failure.fault),
                 .rejected, .superseded => unreachable,
@@ -142,11 +143,11 @@ pub const Attempt = struct {
         return .{ .custody = self.parts.custody, .token = self.token };
     }
 
-    fn deliver(self: *Attempt, code: store.ActionResolutionCode, value: tool_delivery.Value, retained: ?*tool_result.Result, phase: []const u8) Delivered {
+    fn deliver(self: *Attempt, code: store.ActionResolutionCode, value: tool_delivery.Value, agents_md: []const store.AgentsMdCandidate, retained: ?*tool_result.Result, phase: []const u8) Delivered {
         var kept = false;
         defer if (retained) |result_value| result_value.settleRetention(kept);
         if (!self.parts.custody.claimTerminalDelivery(self.token)) return .lost;
-        const settlement = tool_delivery.deliver(self.parts.store, .{ .attempt = self.binding }, code, value, self.parts.probes.storeFaults(.action_result)) catch |err| {
+        const settlement = tool_delivery.deliver(self.parts.store, .{ .attempt = .{ .binding = self.binding, .agents_md = agents_md } }, code, value, self.parts.probes.storeFaults(.action_result)) catch |err| {
             return self.fenceAt(phase, .{ .store = err });
         };
         kept = settlement.attempt.kept;
