@@ -1192,7 +1192,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 .selection = look.selection,
                 .quiet = look.quiet,
                 .title = look.title,
-                .rule = look.stitch(.horizontal),
+                .rule = look.rule(.horizontal),
             },
         },
         .selected = selected,

@@ -56,7 +56,7 @@ class TerminalProcessTest(unittest.TestCase):
     def test_chat_info_footer_does_not_confuse_folder_suffix_with_escape(self):
         from human_cli_fixture import assert_chat_info_layout
 
-        rule = "┄" * 40
+        rule = "─" * 40
         screen = "\n".join((rule, "   Effort          low", "   Folder          /home/user/rui-esc",
                             "", "   Rename     Archive     Copy last answer", "", " ›", rule,
                             " Chat                                esc"))
@@ -144,7 +144,7 @@ class TerminalProcessTest(unittest.TestCase):
         from human_cli_fixture import conversation_text
 
         sidebar = "list".ljust(40)
-        self.assertEqual(conversation_text(f"{sidebar}┆  › line1    01:23\n{sidebar}┆    line2\n{' ' * 40}┆  edited 2"),
+        self.assertEqual(conversation_text(f"{sidebar}│  › line1    01:23\n{sidebar}│    line2\n{' ' * 40}│  edited 2"),
                          "› line1    01:23\n  line2\nedited 2")
         self.assertEqual(conversation_text(" › narrow\n   continued"), "› narrow\n  continued")
 
@@ -201,7 +201,7 @@ class TerminalProcessTest(unittest.TestCase):
     def test_empty_composer_accepts_placeholder_in_the_focused_pane(self):
         from human_cli_fixture import composer_empty
 
-        for prefix in (" ", "list text".ljust(40) + "┆ ", "中" + " " * 38 + "┆ "):
+        for prefix in (" ", "list text".ljust(40) + "│ ", "中" + " " * 38 + "│ "):
             for mark in ("›", ">"):
                 for text in ("", " What shall we work on?", " /copy", " draft", " What shall we work on? extra", " x │ y"):
                     with self.subTest(prefix=prefix, mark=mark, text=text):
@@ -255,8 +255,8 @@ class TerminalProcessTest(unittest.TestCase):
         for gap_width in (5, 90):
             with self.subTest(gap_width=gap_width):
                 gap = " " * gap_width
-                dialog = ("\n   + New chat" + " " * 30 + "┆  Rui" + gap + "┆"
-                          + "\n" + " " * 20 + "┆  Settings" + gap + "esc ┆"
+                dialog = ("\n   + New chat" + " " * 30 + "│  Rui" + gap + "│"
+                          + "\n" + " " * 20 + "│  Settings" + gap + "esc │"
                           + "\n     Settings            26 MB")
                 self.assertFalse(overview_title(dialog))
         for text in ("   Settings esc regression", " Settings esc extra", " Model esc"):
@@ -272,7 +272,7 @@ class TerminalProcessTest(unittest.TestCase):
         self.assertEqual(overview.call_args.args[2], b"\x1b[F")
         self.assertEqual(panel.call_args.args[2], b"\r")
         accept = panel.call_args.args[1]
-        for width, sidebar in ((50, ""), (161, " Memory 2 GB".ljust(40) + "┆")):
+        for width, sidebar in ((50, ""), (161, " Memory 2 GB".ljust(40) + "│")):
             with self.subTest(width=width):
                 pane_width = width - len(sidebar)
                 def frame(footer):
@@ -280,7 +280,7 @@ class TerminalProcessTest(unittest.TestCase):
                 self.assertTrue(accept(frame(" Settings     esc")))
                 for footer in (" Settings", " esc", " Settings esc extra", " Model esc", ""):
                     self.assertFalse(accept(frame(footer)))
-        self.assertFalse(accept("body\n" + " Settings esc".ljust(40) + "┆ Other esc"))
+        self.assertFalse(accept("body\n" + " Settings esc".ljust(40) + "│ Other esc"))
 
     def test_overview_retained_notice_requires_explicit_relaxation_and_complete_list(self):
         from human_cli_fixture import overview_frame
@@ -299,7 +299,7 @@ class TerminalProcessTest(unittest.TestCase):
                 self.assertTrue(relaxed(frame, 0, 0))
                 for marker in ("+ New chat", "Settings", notice):
                     self.assertFalse(relaxed(frame.replace(marker, "missing"), 0, 0))
-                for editor in ("What shall we work on?", " › draft", " > draft", "sidebar".ljust(40) + "┆ › draft"):
+                for editor in ("What shall we work on?", " › draft", " > draft", "sidebar".ljust(40) + "│ › draft"):
                     self.assertFalse(relaxed(frame + "\n" + editor, 3, 3))
 
     def test_screen_theme_queries_keep_defaults_and_report_light_terminal(self):
@@ -664,8 +664,8 @@ class TerminalProcessTest(unittest.TestCase):
                               "\r\n● Needs approval\x1b[?2026l").encode())
                 generation = capture.generation
                 capture.feed(("\x1b[?2026h\x1b[H\x1b[2J  " + title +
-                              "\r\n    $ true\r\n┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄\r\n"
-                              " › " + human.CHOICE + "\r\n┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄").encode())
+                              "\r\n    $ true\r\n────────────────────────\r\n"
+                              " › " + human.CHOICE + "\r\n────────────────────────").encode())
                 self.assertEqual(capture.generation, generation)
                 self.assertNotIn(human.CHOICE, capture.completed)
                 os.write(slave, b"\x1b[?2026l")

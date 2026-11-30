@@ -1282,7 +1282,7 @@ test "Panel explicit choice scope never persists into normal page events or draw
     try panel.choiceEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.enter } }, 1);
     try std.testing.expectEqual(@as(?usize, 1), fixture.activated);
     const page = try panel.widget().draw(ctx);
-    try std.testing.expectEqualStrings("┄", page.readCell(0, 0).char.grapheme);
+    try std.testing.expectEqualStrings("─", page.readCell(0, 0).char.grapheme);
     try std.testing.expectEqualStrings("M", page.readCell(3, 2).char.grapheme);
     try pressKey(&panel, &events, vaxis.Key.up);
     try pressKey(&panel, &events, vaxis.Key.enter);
@@ -1375,7 +1375,7 @@ test "Panel optional title row moves fields and preserves top rule" {
         try std.testing.expectEqual(titled_height - 1, compact.size.height);
         try std.testing.expectEqual(@as(?u16, @intFromBool(rule)), panel.fieldRow(0));
         try std.testing.expectEqualStrings("F", compact.readCell(3, @intFromBool(rule)).char.grapheme);
-        if (rule) try std.testing.expectEqualStrings("┄", compact.readCell(0, 0).char.grapheme);
+        if (rule) try std.testing.expectEqualStrings("─", compact.readCell(0, 0).char.grapheme);
     }
 }
 
@@ -1397,7 +1397,7 @@ test "Panel hosted top rule option preserves title subtitle and bounded field ta
     standalone_props.top_rule = true;
     panel.present(standalone_props);
     const standalone = try panel.widget().draw(ctx);
-    try std.testing.expectEqualStrings("┄", standalone.readCell(0, 0).char.grapheme);
+    try std.testing.expectEqualStrings("─", standalone.readCell(0, 0).char.grapheme);
     try std.testing.expectEqual(hosted.size.height + 1, standalone.size.height);
     var hosted_props = panel.props;
     hosted_props.top_rule = false;

@@ -306,7 +306,7 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         self.assertEqual(readiness, [False, False, True])
         self.assertEqual(self.screen.observe.call_count, 3)
 
-    def test_legacy_and_stitch_dividers_preserve_overview_and_upgrade_readiness(self):
+    def test_legacy_and_rule_dividers_preserve_overview_and_upgrade_readiness(self):
         for divider in DIVIDER_GLYPHS:
             with self.subTest(divider=divider):
                 sidebar = f"{'+ New chat'.ljust(40)}{divider} chat\n{'Settings'.ljust(40)}{divider} model\n"

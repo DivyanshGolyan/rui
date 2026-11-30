@@ -7130,7 +7130,7 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
         const wide = width >= 100;
         const start: u16 = if (wide) 41 else 0;
         try std.testing.expectEqual(wide, fixture.root.listVisible());
-        if (wide) try std.testing.expectEqualStrings("┆", screen.readCell(40, 0).?.char.grapheme);
+        if (wide) try std.testing.expectEqualStrings("│", screen.readCell(40, 0).?.char.grapheme);
         const gutter: u16 = if (wide) 2 else 1;
         var sent: u16 = 0;
         while (sent < 24 and !std.mem.eql(u8, screen.readCell(start + gutter, sent).?.char.grapheme, "›")) sent += 1;
@@ -7171,7 +7171,7 @@ test "App Session shows running calls in order above the input, with +N more run
     try std.testing.expectEqualStrings("+2 more running · info", shown[first + 3]);
     try std.testing.expect(std.mem.eql(u8, shown[first + 4], "◝ Thinking · 12s") or std.mem.eql(u8, shown[first + 4], "◝ Thinking · 13s"));
     try std.testing.expectEqualStrings("", shown[first + 5]);
-    try std.testing.expect(std.mem.startsWith(u8, shown[first + 6], "┄"));
+    try std.testing.expect(std.mem.startsWith(u8, shown[first + 6], "─"));
     var waiting: usize = 0;
     for (shown) |line| waiting += @intFromBool(std.mem.startsWith(u8, line, "◝ Thinking"));
     try std.testing.expectEqual(@as(usize, 1), waiting);
@@ -7197,7 +7197,7 @@ fn queuedPresentation() !void {
     try std.testing.expectEqualStrings("◌ 3 · also update docs/using-rui.md", three[row]);
     try std.testing.expect(std.mem.startsWith(u8, three[row - 1], "◝ Thinking"));
     try std.testing.expectEqualStrings("", three[row + 1]);
-    try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "┄"));
+    try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "─"));
     for (three) |line| try std.testing.expect(std.ascii.findIgnoreCase(line, "queued") == null);
     self.live.queued.count = 1;
     self.live.queued.oldest_position = 70;
@@ -7224,7 +7224,7 @@ fn optimisticInputRows() !void {
             try std.testing.expect(std.mem.indexOf(u8, line, "Sending") == null);
         }
         try std.testing.expectEqual(@as(usize, 1), messages);
-        try std.testing.expect(std.mem.startsWith(u8, idle[20], "┄"));
+        try std.testing.expect(std.mem.startsWith(u8, idle[20], "─"));
         for (idle[20..24], pending[20..24]) |before, during| try std.testing.expectEqualStrings(before, during);
         self.submission.state = .unconfirmed;
         const unconfirmed = try fixture.rowsAtWidth(width);
@@ -7923,7 +7923,7 @@ test "App Session footer takes list visibility from Root across desktop and phon
         for (chat_col..case.width) |col| try row.writer.writeAll(screen.readCell(@intCast(col), 28).?.char.grapheme);
         try std.testing.expectEqual(@as(usize, if (case.list) 0 else 1), std.mem.count(u8, row.written(), "‹"));
         try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, row.written(), "k7m2qx"));
-        try std.testing.expectEqualStrings("┄", screen.readCell(chat_col, 27).?.char.grapheme);
+        try std.testing.expectEqualStrings("─", screen.readCell(chat_col, 27).?.char.grapheme);
         try std.testing.expectEqual(!case.list, std.mem.trim(u8, row.written(), " ").len != 0);
     }
 }
@@ -11137,8 +11137,8 @@ test "chat input stays untinted and bottom anchored with fixed rules at 140 and 
                         const plain = style.of(held.caps, .{ .colour = .quiet });
                         const rows: u16 = if (draft.len == 0) 1 else 3;
                         const first = size.height - rows - 2;
-                        try std.testing.expectEqualStrings("┄", rendered.readCell(0, first - 1).?.char.grapheme);
-                        try std.testing.expectEqualStrings("┄", rendered.readCell(0, size.height - 2).?.char.grapheme);
+                        try std.testing.expectEqualStrings("─", rendered.readCell(0, first - 1).?.char.grapheme);
+                        try std.testing.expectEqualStrings("─", rendered.readCell(0, size.height - 2).?.char.grapheme);
                         if (!list_focused) {
                             try std.testing.expectEqual(@as(u16, size.height - 3), rendered.cursor.row);
                             try std.testing.expectEqual(vaxis.Cell.CursorShape.block_blink, rendered.cursor_shape);
@@ -11197,7 +11197,7 @@ test "chat info supplies the one bottom footer after the input and both dividers
                 try std.testing.expect(std.mem.startsWith(u8, line, " Fix retry deadline"));
                 try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, line, " "), "esc"));
             } else if (row == size.height - 2 or row == @as(usize, @intCast(input.origin.row))) {
-                try std.testing.expect(std.mem.startsWith(u8, line, "┄┄"));
+                try std.testing.expect(std.mem.startsWith(u8, line, "──"));
             } else if (row == size.height - 3) {
                 try std.testing.expect(std.mem.indexOf(u8, line, "kept draft") != null);
             }

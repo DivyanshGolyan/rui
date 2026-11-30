@@ -614,7 +614,7 @@ class FramesTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "empty_composer"):
                 self.helper["validate_scenario"](data)
 
-    def test_frame_glyph_owner_accepts_legacy_stitch_and_ascii_in_both_layouts(self):
+    def test_frame_glyph_owner_accepts_legacy_rule_and_ascii_in_both_layouts(self):
         from terminal_screen import DIVIDER_GLYPHS, RULE_GLYPHS
         wait = self.helper["frame_wait"]
         ready = self.helper["frame_chat_ready"]
@@ -1353,7 +1353,7 @@ while True:
                 self.assertIsNone(self.helper["frame_row_failure"](state, row))
         self.assertIsNone(self.helper["frame_row_failure"]({"name": "unrelated"}, " ○ 9xt4vy  now"))
 
-    def test_raw_id_guard_recognizes_legacy_and_stitched_dividers_in_old_recipes(self):
+    def test_raw_id_guard_recognizes_legacy_and_solid_dividers_in_old_recipes(self):
         from terminal_screen import DIVIDER_GLYPHS
         failure = self.helper["frame_row_failure"]
         for recipe_glyph in DIVIDER_GLYPHS[:2]:

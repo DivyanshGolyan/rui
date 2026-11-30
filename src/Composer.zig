@@ -137,8 +137,8 @@ fn caretViewport() !void {
     try std.testing.expectEqualStrings("s", tail.readCell(3, 3).char.grapheme);
     try std.testing.expectEqual(@as(u16, 3), tail.cursor.?.row);
     try std.testing.expectEqual(@as(u16, 6), tail.cursor.?.col);
-    try std.testing.expectEqualStrings("┄", tail.readCell(0, 0).char.grapheme);
-    try std.testing.expectEqualStrings("┄", tail.readCell(0, 4).char.grapheme);
+    try std.testing.expectEqualStrings("─", tail.readCell(0, 0).char.grapheme);
+    try std.testing.expectEqualStrings("─", tail.readCell(0, 4).char.grapheme);
     editor.setCursor(0);
     const head = try composer.widget().draw(ctx.withConstraints(.{}, .{ .width = 8, .height = 5 }));
     try std.testing.expectEqualStrings("›", head.readCell(1, 1).char.grapheme);
@@ -387,8 +387,8 @@ test "Composer measures panels once between its rules without changing draft or 
         try std.testing.expectEqual(before.cursor.?.row + child.surface.size.height, after.cursor.?.row);
         try std.testing.expectEqual(before.cursor.?.col, after.cursor.?.col);
         if (rule != 0) {
-            try std.testing.expectEqualStrings("┄", after.readCell(0, 0).char.grapheme);
-            try std.testing.expectEqualStrings("┄", after.readCell(0, after.size.height - 1).char.grapheme);
+            try std.testing.expectEqualStrings("─", after.readCell(0, 0).char.grapheme);
+            try std.testing.expectEqualStrings("─", after.readCell(0, after.size.height - 1).char.grapheme);
         }
         for (rule..before.size.height - rule) |row| for (0..width) |col| {
             try std.testing.expectEqualDeep(before.readCell(col, row), after.readCell(col, row + child.surface.size.height));

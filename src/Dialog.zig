@@ -30,7 +30,7 @@ pub const Look = struct {
         };
     }
 
-    pub fn stitch(self: Look, which: widget_style.Line) vaxis.Cell {
+    pub fn rule(self: Look, which: widget_style.Line) vaxis.Cell {
         return Rule.cell(self.caps.unicode, which, widget_style.of(self.caps, .{ .colour = .rule, .background = .raised }));
     }
 };
