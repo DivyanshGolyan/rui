@@ -43,7 +43,7 @@ The open input box at the bottom of a chat holds the live area on the page groun
 Panels opened from the input appear between those two rules, with no box of their own and no tint.
 So a glance answers two questions: what did I say (tint), and where do I type or choose (between the lines).
 
-Tint never touches text: leave at least two columns before it and at least one, preferably two, after it. Sent-message bands keep one blank tinted row above and below. List rows keep only the sideways inset so neighbours stay together. Plain rows keep the same inset, so selection and hover never move text.
+Tint never touches text: leave at least two columns before it and at least one, preferably two, after it. Sent messages are bubbles on the column's right edge: tint only under the bubble, which hugs its text up to 56 columns, with two tinted columns either side and one blank tinted row above and below. List rows keep only the sideways inset so neighbours stay together. Plain rows keep the same inset, so selection and hover never move text.
 
 ## 6. One edge, one grammar
 
