@@ -152,9 +152,6 @@ field-leak testing/app_events.Events.pasting
 field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
 field-leak word_search.Matcher.hits
-hand-set-flag AnswerRenderer.AnswerRenderer.escape_next
-hand-set-flag AnswerRenderer.AnswerRenderer.in_link
-hand-set-flag AnswerRenderer.AnswerRenderer.literal_line
 hand-set-flag Overview.Overview.lent_failed
 hand-set-flag SessionFrontend.SessionFrontend.dirty
 hand-set-flag SignIn.SignIn.shown_pending
@@ -178,9 +175,6 @@ hand-set-flag store/engine/Mysql.State.statement_done
 hand-set-flag store/wire/mysql_connection.Connection.lost
 hand-set-flag upgrade_run.Facts.resumed
 hand-set-flag wire_request.ContentCapture.transferred
-scattered-transition AnswerRenderer.AnswerRenderer.inline_kind
-scattered-transition AnswerRenderer.AnswerRenderer.inline_retention
-scattered-transition AnswerRenderer.AnswerRenderer.link
 scattered-transition BashLifecycle.BashLifecycle.capture_failure
 scattered-transition BashLifecycle.BashLifecycle.process
 scattered-transition Overview.Overview.defaults_save
