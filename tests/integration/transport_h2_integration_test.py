@@ -670,6 +670,7 @@ class OpenAiBaseUrlCleanupTests(unittest.TestCase):
         if catalog_available:
             fallback["connections"][0]["models"].insert(0, {"id": "catalog-only", "known": True})
         host_models = {}
+        discovery_calls = []
 
         def shutdown():
             calls.append("shutdown")
@@ -699,6 +700,7 @@ class OpenAiBaseUrlCleanupTests(unittest.TestCase):
             return host, {"socket": socket}
 
         def configure(*args):
+            self.assertEqual(discovery_calls, ["refresh", "refresh", "observe", "observe", "observe", "stale"])
             if delay_get:
                 self.assertTrue(any(headers[b":method"] == b"GET" and headers[b":path"] == b"/custom/v1/models"
                                     for headers in requests), "configure preceded the discovery GET")
@@ -723,7 +725,28 @@ class OpenAiBaseUrlCleanupTests(unittest.TestCase):
                 phases.append("completed")
             return {"result": {"status": "completed"}}, b"answer-custom-base", None
 
-        def model_list(socket, *args):
+        def model_list(socket, store, operation, *, mode=None, connection=None, instance=None, generation=None):
+            self.assertIn(socket, host_models)
+            self.assertEqual(store, root / "store")
+            self.assertEqual(operation, "model_list")
+            if mode == "refresh":
+                self.assertEqual((connection, instance, generation), ("openai", None, None))
+                self.assertFalse(endpoint.models_release.is_set())
+                discovery_calls.append("refresh")
+                return {"status": "accepted", "instance": "11" * 16, "generation": 1}
+            if mode == "observe":
+                self.assertEqual((connection, generation), ("openai", 1))
+                if instance == "00" * 16:
+                    self.assertFalse(endpoint.models_release.is_set())
+                    discovery_calls.append("stale")
+                    return {"status": "stale_instance"}
+                self.assertEqual(instance, "11" * 16)
+                if endpoint.models_release.is_set():
+                    discovery_calls.append("succeeded")
+                    return {"status": "succeeded", **host_models[socket]}
+                discovery_calls.append("observe")
+                return {"status": "pending"}
+            self.assertEqual((mode, connection, instance, generation), (None, None, None, None))
             if endpoint.models_release.is_set():
                 requests.append(get.copy())
                 if catalog_available:
@@ -799,6 +822,8 @@ class OpenAiBaseUrlCleanupTests(unittest.TestCase):
             hosts = [] if fail_start else [1] if fail_body else [1, 2]
             self.assertEqual(list(host_models), [f"/fixture/socket/{pid}" for pid in hosts])
             self.assertEqual(calls, [("stop_host", pid) for pid in hosts] + disposals)
+            if not fail_body and not fail_start:
+                self.assertEqual(discovery_calls[-1], "succeeded")
             if expected is None:
                 self.assertEqual((retained, removed), ([], [root]))
             else:

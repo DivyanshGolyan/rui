@@ -7657,20 +7657,19 @@ test "shared report reader handles normal and deadline reads and refusals" {
 test "shared report reader handles partial headers and bodies on deadline and cancellation" {
     const io = std.testing.io;
     const full_header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 10\r\nX-Rui-Wire-Version: " ++ protocol.wire_version ++ "\r\n\r\n";
-    const Cancel = struct {
-        token: *Cancellation,
+    const Clock = struct {
         fd: std.posix.fd_t,
-        observed: bool = false,
-        fn empty(self: *@This()) bool {
-            return (socket_os.unreadBytes(self.fd) orelse return false) == 0;
-        }
-        fn run(self: *@This()) void {
-            test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(1)), self, empty) catch {
-                self.token.requestStop();
-                return;
-            };
-            self.observed = true;
-            self.token.requestStop();
+        token: ?*Cancellation,
+        consumed: bool = false,
+        const deadline = 10 * std.time.ns_per_s;
+
+        fn now(userdata: ?*anyopaque, _: std.Io.Clock) std.Io.Timestamp {
+            const self: *@This() = @ptrCast(@alignCast(userdata.?));
+            if (socket_os.unreadBytes(self.fd) == @as(?c_int, 0)) {
+                self.consumed = true;
+                if (self.token) |token| token.requestStop();
+            }
+            return .{ .nanoseconds = if (self.consumed and self.token == null) deadline else 0 };
         }
     };
     for ([_]bool{ false, true }) |body| for ([_]enum { expiry, cancel_bounded, cancel_normal }{ .expiry, .cancel_bounded, .cancel_normal }) |mode| {
@@ -7680,14 +7679,14 @@ test "shared report reader handles partial headers and bodies on deadline and ca
         defer closeTestDescriptor(pipe[1]);
         try writeAll(pipe[1], if (body) full_header ++ "{}" else "HTTP/1.1 200");
         var token: Cancellation = .{};
-        const requests: Requests = .{ .io = io, .cancellation = if (cancel) &token else null };
-        var trigger: Cancel = .{ .token = &token, .fd = pipe[0] };
-        const thread = if (cancel) try std.Thread.spawn(.{}, Cancel.run, .{&trigger}) else null;
-        const deadline: ?i128 = if (mode == .cancel_normal) null else std.Io.Clock.Timestamp.now(io, .awake).raw.nanoseconds + (if (cancel) @as(i128, 2 * std.time.ns_per_s) else 100 * std.time.ns_per_ms);
+        var clock: Clock = .{ .fd = pipe[0], .token = if (cancel) &token else null };
+        var vtable = io.vtable.*;
+        vtable.now = Clock.now;
+        const requests: Requests = .{ .io = .{ .userdata = &clock, .vtable = &vtable }, .cancellation = if (cancel) &token else null };
+        const deadline: ?i128 = if (mode == .cancel_normal) null else Clock.deadline;
         const result = readReportBody(requests, pipe[0], std.testing.allocator, modelListRefusal, deadline);
-        if (thread) |value| value.join();
+        try std.testing.expect(clock.consumed);
         if (cancel) {
-            try std.testing.expect(trigger.observed);
             try std.testing.expectError(error.Cancelled, result);
         } else {
             try std.testing.expectError(error.ResponseInactive, result);
