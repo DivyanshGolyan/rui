@@ -25,14 +25,7 @@ field-leak SessionScreen.SessionScreen.anchor
 field-leak SessionScreen.SessionScreen.feed
 field-leak app_input.Frame.modal
 field-leak app_settings.app_settings.reference_open
-field-leak codex_credentials.Lease.record
-field-leak connection.Connection.credential
-field-leak core_tools.ReadTranscript.kinds
 field-leak feed_window.Window.document
-field-leak host_restart_report.OptionalOutput.writer
-field-leak host_start.ConnectionInfo.endpoint
-field-leak json_ascii.Escaping.writer
-field-leak line.Line.seen
 field-leak model_adapter.Preparation.page
 field-leak model_adapter.Preparation.request
 field-leak model_adapter.Preparation.settings
@@ -44,7 +37,6 @@ field-leak protocol_reply.SessionListPage.rows
 field-leak result_layout.Layout.run_open
 field-leak store/Store.Store.engine
 field-leak store/Store.Store.touched
-field-leak store/access.Positions.head
 field-leak store/domain/configuration.Applied.head
 field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
