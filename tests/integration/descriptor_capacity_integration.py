@@ -180,7 +180,7 @@ def configure(state, store, ordinal):
         "--key",
         f"configure-{ordinal}",
         "--workspace",
-        host_process.WORKSPACE,
+        host_process.fixture_workspace(),
         "--connection",
         "codex",
         "--model",

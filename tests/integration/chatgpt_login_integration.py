@@ -261,7 +261,7 @@ def run():
         )
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure.json", "--key", "configure",
-            "--workspace", fixture.WORKSPACE, "--connection", "chatgpt", "--model", "gpt-6-sol", "--tools", "none",
+            "--workspace", fixture.fixture_workspace(), "--connection", "chatgpt", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configured["answer"]["status"] == "accepted", configured
         session = configured["answer"]["session"]
@@ -354,7 +354,7 @@ def run():
             endpoint.responses.append(fixture.sse_answer("device-1", "device-r1", "device-m1", "device-code answer")[0])
         device_session = fixture.command(
             "session", "configure", "--store", store, "--record", state / "configure-device.json", "--key", "configure-device",
-            "--workspace", fixture.WORKSPACE, "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none",
+            "--workspace", fixture.fixture_workspace(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none",
         )["answer"]["session"]
         fixture.message(state, store, "device", device_session, "device-code message")
         fixture.wait_for(lambda: fixture.completed_observation(store, "device"), "device-code answer")

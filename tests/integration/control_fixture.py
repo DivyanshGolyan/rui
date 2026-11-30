@@ -158,7 +158,7 @@ def configure(state, store, key, session=None):
         "--key",
         key,
         "--workspace",
-        host_process.WORKSPACE,
+        host_process.fixture_workspace(),
         "--connection",
         "codex",
         "--model",

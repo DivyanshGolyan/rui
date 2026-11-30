@@ -1301,7 +1301,7 @@ def saved_settings_served(root, env):
         assert started.returncode == 0, started.stderr
         configured = model_fixture.command(
             "session", "configure", "--store", tls_store, "--record", state / "tls-config.json", "--key", "tls-config",
-            "--workspace", model_fixture.WORKSPACE, "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none")
+            "--workspace", model_fixture.fixture_workspace(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "none")
         assert configured["answer"]["status"] == "accepted", configured
         tls_session = configured["answer"]["session"]
         model_fixture.message(state, tls_store, "tls-message", tls_session, "over-tls")

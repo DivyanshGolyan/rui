@@ -222,7 +222,7 @@ class Dialect(HostServeDialect):
         reply = fixture.command(*(("session", "configure") if self.resource_first else ("configure",)),
             "--store", store, "--record", state / f"{key}.json", "--key", key,
             *(("--session", session) if not self.short_ids else ()),
-            "--workspace", fixture.WORKSPACE, f"--{self.binding_name}", "codex", "--model", model,
+            "--workspace", fixture.fixture_workspace(), f"--{self.binding_name}", "codex", "--model", model,
             "--tools", "bash", "--permission-mode", "ask")
         assert reply["answer"]["status"] == "accepted", reply
         return reply["answer"]["session"] if self.short_ids else session
