@@ -593,7 +593,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             .main, .button => self.list,
         };
         for (child.children) |pane_surface| if (pane_surface.surface.widget.eql(inactive)) {
-            @import("widgets/Dim.zig").dimSurface(pane_surface.surface, self.appCaps().depth == .none);
+            @import("surface_dim.zig").dimSurface(pane_surface.surface, self.appCaps().depth == .none);
             break;
         };
     }

@@ -65,7 +65,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const row = ctx.withConstraints(.{ .width = facts_width, .height = 1 }, .{ .width = facts_width, .height = 1 });
         children[1] = .{ .origin = .{ .row = facts_row, .col = facts_col }, .surface = try self.facts.draw(row) };
     }
-    if (status) |drawn| children[1 + @as(usize, @intFromBool(facts_drawn))] =.{ .origin = .{ .row = status_row, .col = 0 }, .surface = drawn };
+    if (status) |drawn| children[1 + @as(usize, @intFromBool(facts_drawn))] = .{ .origin = .{ .row = status_row, .col = 0 }, .surface = drawn };
     return .{ .widget = self.widget(), .size = .{ .width = size.width, .height = content.size.height + footer_rows }, .buffer = &.{}, .children = children };
 }
 

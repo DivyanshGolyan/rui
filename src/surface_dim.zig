@@ -1,6 +1,6 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
-const theme = @import("../theme.zig");
+const theme = @import("theme.zig");
 
 const DimCache = struct {
     const Entry = struct { key: u64 = 0, value: vaxis.Color = .default, valid: bool = false };
