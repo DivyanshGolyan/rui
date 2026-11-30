@@ -1087,8 +1087,7 @@ fn searchFields(a: *ReadAccess, scratch: *SearchScratch, fields: []const Content
 }
 
 fn collectHits(scratch: *SearchScratch, part: ?u32) void {
-    scratch.matcher.finish();
-    for (scratch.matcher.hits[0..scratch.matcher.count]) |*hit| {
+    for (scratch.matcher.finishHits()) |*hit| {
         if (scratch.hit_count == scratch.hits.len) return;
         scratch.hits[scratch.hit_count] = .{ .snippet = hit.snippet, .offset = hit.offset, .length = hit.length, .part = part };
         scratch.hit_count += 1;

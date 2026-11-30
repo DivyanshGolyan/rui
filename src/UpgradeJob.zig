@@ -44,8 +44,8 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8) !void {
 fn work(raw: *anyopaque, task: *ClientTask) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (self.operation) {
-        .check => self.checked = try upgrade.check(self.init, self.allocator, self.store, &task.cancellation, &self.download),
-        .install => self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, &task.cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download),
+        .check => self.checked = try upgrade.check(self.init, self.allocator, self.store, task.readContext().cancellation, &self.download),
+        .install => self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, task.readContext().cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download),
     }
 }
 
@@ -54,7 +54,7 @@ fn progress(raw: *anyopaque, phase: upgrade.Phase) void {
     std.debug.assert(!self.finished);
     if (phase == .publishing) {
         if (self.gate.cmpxchgStrong(.open, .committed, .acq_rel, .acquire) != null) {
-            self.task.cancellation.requestStop();
+            self.task.cancel();
             return;
         }
     }

@@ -504,13 +504,7 @@ fn listWidget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = appListDraw };
 }
 
-fn paintDivider(self: *Self) void {
-    const cell = @import("widget_style.zig").line(self.caps, .vertical);
-    self.root.divider = .{ .grapheme = cell.char.grapheme, .style = cell.style };
-}
-
 fn paintCursor(self: *Self) !void {
-    self.paintDivider();
     if (self.caps.depth == .none) return;
     const theme = @import("theme.zig");
     const mode: theme.Mode = if (self.caps.skin() == .day) .light else .dark;
@@ -1241,7 +1235,6 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.sign_in = .{ .init = init, .activate = hooks.activate, .ready = hooks.ready, .scratch = hooks.scratch, .userdata = self, .on_done = signedIn, .on_close = closeSignIn, .caps = &self.caps };
     try self.sign_in.open(options.selectors, options.store);
     self.root.sign_in = self.sign_in.widget();
-    self.paintDivider();
     self.app_screen = .{ .content = &self.app_sessions, .input = self.bottomWidget(), .userdata = self, .on_event = appEvent };
     self.app_header = .{ .state = &self.state };
     self.app_new_session = .{ .state = &self.state, .caps = self.caps, .userdata = self, .on_click = appClick, .on_pointer = .{ .userdata = self, .moved = appPointer } };
@@ -6409,7 +6402,6 @@ fn sidebarLateListing() !void {
     const frontend = overview.app_session.?.frontend.?;
     for ([_]bool{ false, true }) |unicode| for ([_][]const u8{ "", "one\ntwo\nthree" }) |draft| for ([_]bool{ false, true }) |panel| {
         overview.caps.unicode = unicode;
-        overview.paintDivider();
         try std.testing.expect(frontend.input.editors[frontend.input.active].set(draft, draft.len) == null);
         frontend.info_open = panel;
         for ([_]u16{ 46, 99, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 30, 40 }) |height| {
