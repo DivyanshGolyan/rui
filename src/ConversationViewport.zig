@@ -11,7 +11,32 @@ const display_text = @import("display_text.zig");
 pub const Document = Sized(capacity, true);
 pub const Method = gwidth.Method;
 
-const prose_width = 88;
+pub const column_width = 84;
+pub const Span = struct { x: u16, width: u16 };
+/// Where one printed line sits in a pane `width` wide. Pure; draw, lineRows and selection reach it only via printLine.
+pub const Box = struct { band: Span, text: Span, note_x: u16 };
+
+/// Cells a tinted band keeps clear of its text on the left and on the right (DESIGN.md: "Tint never touches text").
+const tint_inset: u16 = 2;
+
+/// One centred column of at most `column_width` cells, with `gutter` cells to its right for sidenotes.
+/// The band is the column plus the gutter. A sent message's text (`tinted`) starts `tint_inset` cells inside the band,
+/// ends `tint_inset` cells before its right edge, and its sidenote time ends `tint_inset` cells inside that edge.
+/// Every other line's text is the column itself and its time ends on the band's last column.
+/// A gutter of `sidenote_margin` is only defined at widths >= `sidenote_width`; 0 otherwise.
+pub fn box(width: u16, gutter: u16, tinted: bool) Box {
+    const w = @min(column_width, width -| gutter);
+    const x = @min((width - w) / 2, width -| gutter -| w);
+    const inset: u16 = if (tinted) tint_inset else 0;
+    const band_end = x + w + gutter;
+    const text_x = x + inset;
+    const text_end = @min(x + w, band_end -| inset);
+    return .{
+        .band = .{ .x = x, .width = w + gutter },
+        .text = .{ .x = text_x, .width = text_end -| text_x },
+        .note_x = band_end -| inset -| sidenote_cells,
+    };
+}
 
 pub const capacity = 256 * 1024;
 pub const widest_cluster = display_text.widest_cluster;
@@ -54,7 +79,6 @@ pub const Colours = struct {
 
 pub const RetainedStyle = u16;
 const body_bit: RetainedStyle = 1 << 8;
-const feed_inset: u16 = 2;
 
 const user_message_bit: RetainedStyle = 1 << 10;
 const user_start_bit: RetainedStyle = 1 << 11;
@@ -448,6 +472,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             output,
             selected,
 
+            /// Whether the line's band is tinted: a coloured band for any non-plain kind, and the reverse-video band of a user message without colour.
+            fn paintsBand(kind: Line, colour: bool) bool {
+                return kind != .plain and (colour or kind == .user_message);
+            }
+
             fn style(kind: Line, colour: bool, base: vaxis.Style, colours: Colours) vaxis.Style {
                 var result = base;
                 if (!colour) {
@@ -511,36 +540,47 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             }
             const body_row = row + @as(i17, @intFromBool(top));
             const can_colour = colour and !colours.no_depth;
-            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours);
+            // Geometry depends on the line kind alone, so measuring, drawing and selection agree at every colour depth.
+            const geometry = self.lineBox(window.width, kind == .user_message);
+            const used = self.printBody(window, body_row, offset, commit, can_colour, base, colours, geometry);
             if (commit and kind == .user_message) {
-                if (top) paintCap(window, row, can_colour, base, colours);
-                if (lower_cap) paintCap(window, body_row + @as(i17, @intCast(used)), can_colour, base, colours);
+                if (top) paintCap(window, row, geometry.band, can_colour, base, colours);
+                if (lower_cap) paintCap(window, body_row + @as(i17, @intCast(used)), geometry.band, can_colour, base, colours);
             }
             return used + @as(u16, @intFromBool(top)) + @as(u16, @intFromBool(lower_cap));
         }
 
-        fn paintCap(window: vaxis.Window, row: i17, colour: bool, base: vaxis.Style, colours: Colours) void {
+        /// The sidenote gutter for a pane `width` wide: 0 when sidenotes are off, unstyled, or the pane is too narrow for them.
+        fn sidenoteGutter(self: *const Self, width: u16) u16 {
+            return if (styled and self.sidenotes and width >= sidenote_width) sidenote_margin else 0;
+        }
+
+        fn lineBox(self: *const Self, width: u16, tinted: bool) Box {
+            return box(width, self.sidenoteGutter(width), tinted);
+        }
+
+        fn paintCap(window: vaxis.Window, row: i17, band: Span, colour: bool, base: vaxis.Style, colours: Colours) void {
             if (row < 0 or row >= window.height) return;
             var style = base;
             if (colour) style.bg = colours.user_band else style.reverse = true;
-            window.child(.{ .y_off = row, .height = 1 }).fill(.{ .style = style });
+            window.child(.{ .x_off = band.x, .y_off = row, .width = band.width, .height = 1 }).fill(.{ .style = style });
         }
 
-        fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours) u16 {
+        fn printBody(self: *const Self, window: vaxis.Window, row: i17, offset: usize, commit: bool, colour: bool, base: vaxis.Style, colours: Colours, geometry: Box) u16 {
             const end = self.lineEnd(offset);
             const mark = self.lineMarker(offset);
             const content_start = if (mark) |value| value.end else offset;
             const kind = self.lineKind(offset, mark);
             const output = kind == .output;
             const plain = kind.style(colour, base, colours);
-            if (commit and (colour or kind == .user_message) and kind != .plain) {
-                const used = self.printBody(window, row, offset, false, colour, base, colours);
+            if (commit and kind.paintsBand(colour)) {
+                const used = self.printBody(window, row, offset, false, colour, base, colours, geometry);
                 const first_row: i32 = @max(row, 0);
                 const last_row: i32 = @min(@as(i32, row) + used, window.height);
-                if (last_row > first_row) window.child(.{ .y_off = @intCast(first_row), .height = @intCast(last_row - first_row) }).fill(.{ .style = plain });
+                if (last_row > first_row) window.child(.{ .x_off = geometry.band.x, .y_off = @intCast(first_row), .width = geometry.band.width, .height = @intCast(last_row - first_row) }).fill(.{ .style = plain });
             }
             if (kind == .code) {
-                const line = window.child(.{ .y_off = row });
+                const line = window.child(.{ .x_off = geometry.text.x, .y_off = row, .width = geometry.text.width });
                 var leading: usize = offset;
                 while (leading < end and (self.bytes[leading] == ' ' or self.bytes[leading] == '\t')) leading += 1;
                 const indent = @min(display_text.width(self.bytes[offset..leading], .{ .viewport = self.width_method }), line.width -| 1);
@@ -560,15 +600,10 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             };
             if (output) single = true;
             const shown = if (note) |range| (if (range.end == end) range.start else end) else end;
-            const margin: u16 = if (styled and self.sidenotes and window.width >= sidenote_width) sidenote_margin + (if (kind == .user_message) feed_inset else 0) else 0;
-            const inset: u16 = if (kind == .user_message) @min(feed_inset, window.width) else 0;
-            const right: u16 = if (kind == .user_message and margin == 0) @min(feed_inset, window.width -| inset) else 0;
-            const available = window.width -| margin -| inset -| right;
-            const prose = styled and offset < self.length and (self.styles[offset] & body_bit != 0 or kind == .user_message) and self.styles[offset] & full_width_bit == 0 and !output;
-            const body = window.child(.{ .x_off = inset, .width = if (prose) @min(available, prose_width) else available });
-            if (commit and margin != 0) if (note) |range| {
+            const body = window.child(.{ .x_off = geometry.text.x, .width = geometry.text.width });
+            if (commit and self.sidenoteGutter(window.width) != 0) if (note) |range| {
                 if (self.timestampShown(range.start, range.end)) {
-                    _ = self.printRange(window.child(.{ .x_off = window.width -| sidenote_cells -| (if (kind == .user_message) feed_inset else 0), .y_off = row, .width = sidenote_cells, .height = 1 }), range.start, range.end, .none, true, true, colour, plain, colours);
+                    _ = self.printRange(window.child(.{ .x_off = geometry.note_x, .y_off = row, .width = sidenote_cells, .height = 1 }), range.start, range.end, .none, true, true, colour, plain, colours);
                 }
             };
             if (single) {
@@ -2117,7 +2152,14 @@ fn bandLines() !void {
 
 pub fn testBandPadding() !void {
     const testing = std.testing;
-    for ([_]u16{ 46, 140 }) |width| for ([_]u8{ 0, 1, 2 }) |depth| for ([_]bool{ false, true }) |unicode_caps| {
+    // Hand-computed with a sidenote gutter of 7: the band is the column plus the gutter, x 0 w 46 at 46 and x 28 w 91 at 140.
+    // A tinted user line's text starts two cells inside the band (x 2 w 37 at 46, x 30 w 82 at 140) and its time ends two cells before the band's edge.
+    const cases = [_]struct { width: u16, x: u16, text_x: u16, band: u16, note_x: u16 }{
+        .{ .width = 46, .x = 0, .text_x = 2, .band = 46, .note_x = 39 },
+        .{ .width = 140, .x = 28, .text_x = 30, .band = 91, .note_x = 112 },
+    };
+    for (cases) |case| for ([_]u8{ 0, 1, 2 }) |depth| for ([_]bool{ false, true }) |unicode_caps| {
+        const width = case.width;
         const method: Method = if (unicode_caps) .unicode else .wcwidth;
         var document: Sized(1024, true) = .{ .sidenotes = true, .width_method = method };
         try document.append(TerminalText.user_message_on ++ TerminalText.user_leader ++ "\x1b[8m14:20\x1b[0mshort\n" ++ TerminalText.user_message_off ++
@@ -2145,28 +2187,42 @@ pub fn testBandPadding() !void {
             const cell = screen.screen.readCell(@intCast(column), row).?;
             try testing.expect(document.cellOffset(cell) == null);
             try testing.expectEqualStrings(" ", cell.char.grapheme);
-            if (colour) {
-                try testing.expectEqual(band, cell.style.bg);
+            if (column >= case.x and column < case.x + case.band) {
+                if (colour) {
+                    try testing.expectEqual(band, cell.style.bg);
+                    try testing.expect(!cell.style.reverse);
+                } else try testing.expect(cell.style.reverse);
+            } else {
+                try testing.expectEqual(ground.bg, cell.style.bg);
                 try testing.expect(!cell.style.reverse);
-            } else try testing.expect(cell.style.reverse);
+            }
         };
-        try testing.expectEqualStrings("›", screen.screen.readCell(2, 1).?.char.grapheme);
-        try testing.expectEqualStrings("s", screen.screen.readCell(4, 1).?.char.grapheme);
-        for ("14:20", 0..) |byte, index| try testing.expectEqualStrings(&.{byte}, screen.screen.readCell(width - 7 + @as(u16, @intCast(index)), 1).?.char.grapheme);
-        for (width - 2..width) |column| try testing.expectEqualStrings(" ", screen.screen.readCell(@intCast(column), 1).?.char.grapheme);
-        for (0..2) |column| {
-            const cell = screen.screen.readCell(@intCast(column), 1).?;
+        try testing.expectEqualStrings("›", screen.screen.readCell(case.text_x, 1).?.char.grapheme);
+        try testing.expectEqualStrings("s", screen.screen.readCell(case.text_x + 2, 1).?.char.grapheme);
+        for ("14:20", 0..) |byte, index| try testing.expectEqualStrings(&.{byte}, screen.screen.readCell(case.note_x + @as(u16, @intCast(index)), 1).?.char.grapheme);
+        // Tint never touches text: the two cells inside the band's left edge and the two right of the time are blank and tinted.
+        const band_end = case.x + case.band;
+        for ([_]u16{ case.x, case.x + 1, band_end - 2, band_end - 1 }) |column| {
+            const cell = screen.screen.readCell(column, 1).?;
+            try testing.expectEqualStrings(" ", cell.char.grapheme);
+            if (colour) try testing.expectEqual(band, cell.style.bg) else try testing.expect(cell.style.reverse);
+        }
+        {
+            const cell = screen.screen.readCell(case.text_x + 1, 1).?;
             if (colour) try testing.expectEqual(band, cell.style.bg) else try testing.expect(cell.style.reverse);
         }
         for ([_]Position{ .{ .row = 1 }, .{ .offset = second, .row = second_rows - 1 } }) |from| {
             window.fill(.{ .style = ground });
             const drawn = document.draw(window.child(.{ .height = 1 }), from, true, true, ground, colours);
             try testing.expectEqual(@as(usize, 1), drawn.rows);
-            const cell = screen.screen.readCell(0, 0).?;
-            try testing.expect(document.cellOffset(cell) == null);
+            const cell = screen.screen.readCell(case.text_x + 1, 0).?;
             if (from.offset == 0) {
-                try testing.expectEqualStrings("›", screen.screen.readCell(2, 0).?.char.grapheme);
+                // The marker row: the space after the undecorated user leader is a document byte, so it is selectable.
+                try testing.expect(document.cellOffset(cell) != null);
+                try testing.expectEqualStrings("›", screen.screen.readCell(case.text_x, 0).?.char.grapheme);
             } else {
+                // A band padding row: its space is not a document byte.
+                try testing.expect(document.cellOffset(cell) == null);
                 try testing.expectEqualStrings(" ", cell.char.grapheme);
                 if (colour) try testing.expectEqual(band, cell.style.bg) else try testing.expect(cell.style.reverse);
             }
@@ -2175,7 +2231,13 @@ pub fn testBandPadding() !void {
 }
 
 fn legacyBandShape() !void {
-    for ([_]u16{ 46, 140 }) |width| {
+    // Hand-computed with a sidenote gutter of 7: the column starts at x 0 at 46 and x 28 at 140.
+    const cases = [_]struct { width: u16, x: u16, note_x: u16 }{
+        .{ .width = 46, .x = 0, .note_x = 41 },
+        .{ .width = 140, .x = 28, .note_x = 114 },
+    };
+    for (cases) |case| {
+        const width = case.width;
         var document: Sized(1024, true) = .{ .sidenotes = true };
         try document.append(TerminalText.leader_on ++ "\x1b[90m›" ++ TerminalText.leader_off ++ "\x1b[39m \x1b[8m14:20\x1b[0mshort\n");
         try document.append(TerminalText.leader_on ++ "\x1b[90m›" ++ TerminalText.leader_off ++ "\x1b[39m \x1b[8m14:21\x1b[0m");
@@ -2185,13 +2247,14 @@ fn legacyBandShape() !void {
         try document.prepare();
         const layout: Layout = .{ .width = width, .method = .unicode };
         try std.testing.expectEqual(@as(u16, 1), document.lineRows(layout, 0));
-        try std.testing.expectEqual(@as(u16, 3), document.lineRows(layout, document.nextLine(0).?));
+        // Hand-computed: a 267-cell line wraps at the column's text width (39 at 46, 84 at 140), continuation rows hang at x+2.
+        try std.testing.expectEqual(@as(u16, if (width == 46) 3 else 4), document.lineRows(layout, document.nextLine(0).?));
         var screen: TestScreen = undefined;
         const window = screen.window(width, 5);
         _ = document.draw(window, .{}, true, true, .{}, .{});
-        try std.testing.expectEqualStrings("›", screen.screen.readCell(0, 0).?.char.grapheme);
-        try std.testing.expectEqualStrings("s", screen.screen.readCell(2, 0).?.char.grapheme);
-        try std.testing.expectEqualStrings("1", screen.screen.readCell(width - 5, 0).?.char.grapheme);
+        try std.testing.expectEqualStrings("›", screen.screen.readCell(case.x, 0).?.char.grapheme);
+        try std.testing.expectEqualStrings("s", screen.screen.readCell(case.x + 2, 0).?.char.grapheme);
+        try std.testing.expectEqualStrings("1", screen.screen.readCell(case.note_x, 0).?.char.grapheme);
     }
 }
 
@@ -2203,7 +2266,39 @@ pub fn testMessageLayout() !void {
     try legacyBandShape();
 }
 
-test "SUI-31 answer prose has a bounded measure while code and tables use the pane" {
+test "SUI-244 a line measures, draws and selects on one geometry at every colour depth" {
+    const code_text = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
+    for ([_]bool{ false, true }) |colour| {
+        var output = std.Io.Writer.Allocating.init(std.testing.allocator);
+        defer output.deinit();
+        var renderer: @import("AnswerRenderer.zig") = .{ .out = &output.writer, .colour = colour, .destination = .{ .viewport = .unicode } };
+        try renderer.feed("```\n" ++ code_text ++ "\n```\n");
+        try renderer.finish();
+        var view: Sized(1024, true) = .{};
+        try view.append(TerminalText.body_on);
+        try view.append(output.written());
+        try view.append(TerminalText.body_off);
+        try view.prepare();
+        for ([_]u16{ 84, 160 }) |width| {
+            const layout: Layout = .{ .width = width, .method = .unicode };
+            var code: usize = 0;
+            while (std.mem.indexOf(u8, view.bytes[code..view.lineEnd(code)], "xxx") == null) code = view.nextLine(code).?;
+            // An 81-cell code line fits the 84-cell column in one row whether or not it is tinted.
+            try std.testing.expectEqual(@as(u16, 1), view.lineRows(layout, code));
+            var screen: TestScreen = undefined;
+            const window = screen.window(width, 12);
+            _ = view.draw(window, .{}, true, colour, .{}, .{});
+            var drawn: u16 = 0;
+            var row_buffer: [1024]u8 = undefined;
+            for (0..12) |row| {
+                if (std.mem.indexOf(u8, screen.row(@intCast(row), &row_buffer), "x") != null) drawn += 1;
+            }
+            try std.testing.expectEqual(@as(u16, 1), drawn);
+        }
+    }
+}
+
+test "SUI-31 answer prose, code and tables share the 84-column measure" {
     const word = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx";
     const input = word ++ "\n- " ++ word ++ "\n> " ++ word ++ "\n# " ++ word ++ "\n```\n" ++ word ++ "\n```\n| " ++ word ++ " | z |\n| --- | --- |\n| " ++ word ++ " | z |\n";
     for ([_]bool{ false, true }) |colour| {
@@ -2223,19 +2318,21 @@ test "SUI-31 answer prose has a bounded measure while code and tables use the pa
         const heading = view.nextLine(quote).?;
         const code = view.nextLine(heading).?;
         const table = view.nextLine(code).?;
-        for ([_]u16{ 86, 88, 89, 120 }) |width| {
+        // Row 0 is the column x (blank) plus its 84 cells: x = (width - 84) / 2.
+        for ([_]struct { width: u16, row_len: usize }{ .{ .width = 86, .row_len = 85 }, .{ .width = 88, .row_len = 86 }, .{ .width = 89, .row_len = 86 }, .{ .width = 120, .row_len = 102 } }) |case| {
+            const width = case.width;
             const layout: Layout = .{ .width = width, .method = .unicode };
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, paragraph));
             var screen: TestScreen = undefined;
             const window = screen.window(width, 12);
             _ = view.draw(window, .{}, true, colour, .{}, .{});
             var row_buffer: [512]u8 = undefined;
-            try std.testing.expectEqual(@as(usize, @min(width, 88)), screen.row(0, &row_buffer).len);
+            try std.testing.expectEqual(case.row_len, screen.row(0, &row_buffer).len);
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, list));
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, quote));
             try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, heading));
-            try std.testing.expectEqual(@as(u16, if (width < 103) 2 else 1), view.lineRows(layout, code));
-            try std.testing.expectEqual(@as(u16, if (width < 105) 2 else 1), view.lineRows(layout, table));
+            try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, code));
+            try std.testing.expectEqual(@as(u16, 2), view.lineRows(layout, table));
         }
         var user: Sized(256, true) = .{};
         try user.append(TerminalText.user_message_on ++ TerminalText.body_on ++ word ++ TerminalText.body_off ++ TerminalText.user_message_off);
@@ -2259,7 +2356,9 @@ test "SUI-31 answer prose has a bounded measure while code and tables use the pa
             try view.append(TerminalText.body_off);
             try view.prepare();
             const at = std.mem.indexOf(u8, view.text(), "xxxxxxxx").?;
-            try std.testing.expect(view.lineRows(.{ .width = 120, .method = .unicode }, view.previousLine(at + 1) orelse 0) < 48);
+            // 4200 cells in the 84-cell column: a code line is 4200 / 84 = 50 rows; a table row has a 2-cell "| " lead, ceil(4202 / 84) = 51.
+            const rows: u16 = if (opening[0] == '`') 50 else 51;
+            try std.testing.expectEqual(rows, view.lineRows(.{ .width = 120, .method = .unicode }, view.previousLine(at + 1) orelse 0));
         }
     }
     var cut: Sized(512, true) = .{};
@@ -2267,4 +2366,128 @@ test "SUI-31 answer prose has a bounded measure while code and tables use the pa
     try cut.prepare();
     const prose = std.mem.indexOf(u8, cut.text(), "xxxxxxxx").?;
     try std.testing.expectEqual(@as(u16, 2), cut.lineRows(.{ .width = 120, .method = .unicode }, prose));
+}
+
+test "SUI-244 the feed is one centred column and sidenote times sit right of it" {
+    const testing = std.testing;
+    // The sidenote gutter is only defined from sidenote_width up; narrower panes draw with gutter 0.
+    var width: u16 = 1;
+    while (width <= 200) : (width += 1) for ([_]u16{ 0, sidenote_margin }) |gutter| for ([_]bool{ false, true }) |tinted| {
+        if (gutter != 0 and width < sidenote_width) continue;
+        const geometry = box(width, gutter, tinted);
+        const inset: u16 = if (tinted) 2 else 0;
+        const band_end = geometry.band.x + geometry.band.width;
+        try testing.expect(geometry.text.width <= column_width);
+        try testing.expect(band_end <= width);
+        // The column is centred in the pane; the band is the column plus the gutter.
+        const column = geometry.band.width - gutter;
+        const centred = (width - column) / 2;
+        if (centred + column + gutter <= width) try testing.expectEqual(centred, geometry.band.x);
+        // Untinted text fills the column; tinted text stops two cells short of the band's right edge.
+        const text_width = if (tinted) @min(column, geometry.band.width -| tint_inset) -| tint_inset else column;
+        try testing.expectEqual(text_width, geometry.text.width);
+        if (tinted) {
+            // Tint never touches text: two cells inside the band on the left, two before its right edge.
+            if (width >= 5) try testing.expect(geometry.text.width >= 1);
+            if (geometry.text.width > 0) {
+                try testing.expect(geometry.text.x >= geometry.band.x + 2);
+                try testing.expect(geometry.text.x + geometry.text.width <= band_end - 2);
+            }
+        } else {
+            try testing.expect(geometry.text.width >= 1);
+            try testing.expectEqual(geometry.band.x, geometry.text.x);
+        }
+        if (gutter != 0) {
+            try testing.expect(geometry.note_x >= geometry.text.x + geometry.text.width);
+            // The time ends on the band's last column, or two cells inside it on a tinted line.
+            try testing.expectEqual(band_end - inset, geometry.note_x + sidenote_cells);
+        }
+    };
+
+    // Hand-computed literals: column x and width, band (column plus gutter), text and note_x.
+    // Tinted lines: text starts 2 cells inside the band and ends 2 cells before its edge; the time ends 2 cells inside it.
+    const literal = [_]struct { width: u16, gutter: u16, tinted: bool, text: Span, band: Span, note_x: ?u16 }{
+        .{ .width = 20, .gutter = 0, .tinted = false, .text = .{ .x = 0, .width = 20 }, .band = .{ .x = 0, .width = 20 }, .note_x = null },
+        .{ .width = 20, .gutter = 0, .tinted = true, .text = .{ .x = 2, .width = 16 }, .band = .{ .x = 0, .width = 20 }, .note_x = null },
+        .{ .width = 40, .gutter = 7, .tinted = false, .text = .{ .x = 0, .width = 33 }, .band = .{ .x = 0, .width = 40 }, .note_x = 35 },
+        .{ .width = 40, .gutter = 7, .tinted = true, .text = .{ .x = 2, .width = 31 }, .band = .{ .x = 0, .width = 40 }, .note_x = 33 },
+        .{ .width = 40, .gutter = 0, .tinted = false, .text = .{ .x = 0, .width = 40 }, .band = .{ .x = 0, .width = 40 }, .note_x = null },
+        .{ .width = 46, .gutter = 7, .tinted = true, .text = .{ .x = 2, .width = 37 }, .band = .{ .x = 0, .width = 46 }, .note_x = 39 },
+        .{ .width = 84, .gutter = 7, .tinted = false, .text = .{ .x = 0, .width = 77 }, .band = .{ .x = 0, .width = 84 }, .note_x = 79 },
+        .{ .width = 84, .gutter = 7, .tinted = true, .text = .{ .x = 2, .width = 75 }, .band = .{ .x = 0, .width = 84 }, .note_x = 77 },
+        .{ .width = 84, .gutter = 0, .tinted = false, .text = .{ .x = 0, .width = 84 }, .band = .{ .x = 0, .width = 84 }, .note_x = null },
+        .{ .width = 84, .gutter = 0, .tinted = true, .text = .{ .x = 2, .width = 80 }, .band = .{ .x = 0, .width = 84 }, .note_x = null },
+        .{ .width = 160, .gutter = 7, .tinted = false, .text = .{ .x = 38, .width = 84 }, .band = .{ .x = 38, .width = 91 }, .note_x = 124 },
+        .{ .width = 160, .gutter = 7, .tinted = true, .text = .{ .x = 40, .width = 82 }, .band = .{ .x = 38, .width = 91 }, .note_x = 122 },
+        .{ .width = 160, .gutter = 0, .tinted = false, .text = .{ .x = 38, .width = 84 }, .band = .{ .x = 38, .width = 84 }, .note_x = null },
+        .{ .width = 160, .gutter = 0, .tinted = true, .text = .{ .x = 40, .width = 80 }, .band = .{ .x = 38, .width = 84 }, .note_x = null },
+    };
+    for (literal) |case| {
+        const geometry = box(case.width, case.gutter, case.tinted);
+        try testing.expectEqual(case.text, geometry.text);
+        try testing.expectEqual(case.band, geometry.band);
+        if (case.note_x) |note| try testing.expectEqual(note, geometry.note_x);
+    }
+
+    // Draw at each width with and without sidenotes and colour: the user line's band and mark, the answer line, and the time.
+    // `text` is the user line (tinted); `column` is the untinted answer line's span.
+    const drawn_cases = [_]struct { width: u16, sidenotes: bool, band: Span, text: Span, column: Span, note_x: ?u16 }{
+        .{ .width = 20, .sidenotes = false, .band = .{ .x = 0, .width = 20 }, .text = .{ .x = 2, .width = 16 }, .column = .{ .x = 0, .width = 20 }, .note_x = null },
+        .{ .width = 20, .sidenotes = true, .band = .{ .x = 0, .width = 20 }, .text = .{ .x = 2, .width = 16 }, .column = .{ .x = 0, .width = 20 }, .note_x = null },
+        .{ .width = 40, .sidenotes = false, .band = .{ .x = 0, .width = 40 }, .text = .{ .x = 2, .width = 36 }, .column = .{ .x = 0, .width = 40 }, .note_x = null },
+        .{ .width = 40, .sidenotes = true, .band = .{ .x = 0, .width = 40 }, .text = .{ .x = 2, .width = 31 }, .column = .{ .x = 0, .width = 33 }, .note_x = 33 },
+        .{ .width = 84, .sidenotes = false, .band = .{ .x = 0, .width = 84 }, .text = .{ .x = 2, .width = 80 }, .column = .{ .x = 0, .width = 84 }, .note_x = null },
+        .{ .width = 84, .sidenotes = true, .band = .{ .x = 0, .width = 84 }, .text = .{ .x = 2, .width = 75 }, .column = .{ .x = 0, .width = 77 }, .note_x = 77 },
+        .{ .width = 160, .sidenotes = false, .band = .{ .x = 38, .width = 84 }, .text = .{ .x = 40, .width = 80 }, .column = .{ .x = 38, .width = 84 }, .note_x = null },
+        .{ .width = 160, .sidenotes = true, .band = .{ .x = 38, .width = 91 }, .text = .{ .x = 40, .width = 82 }, .column = .{ .x = 38, .width = 84 }, .note_x = 122 },
+    };
+    for (drawn_cases) |case| for ([_]bool{ false, true }) |colour| {
+        var document: Sized(1024, true) = .{ .sidenotes = case.sidenotes };
+        try document.append(TerminalText.user_message_on ++ TerminalText.user_leader ++ "\x1b[8m14:20\x1b[0mok" ++ TerminalText.user_message_off ++ "\n");
+        try document.append(TerminalText.body_on ++ "answer" ++ TerminalText.body_off);
+        try document.prepare();
+        const layout: Layout = .{ .width = case.width, .method = .unicode };
+        try testing.expectEqual(@as(u16, 3), document.lineRows(layout, 0));
+        try testing.expectEqual(@as(u16, 1), document.lineRows(layout, document.nextLine(0).?));
+        const band: vaxis.Color = .{ .index = 8 };
+        const ground: vaxis.Style = .{ .bg = .{ .index = 1 } };
+        const colours: Colours = .{ .user_band = band, .no_depth = !colour };
+        var screen: TestScreen = undefined;
+        const window = screen.window(case.width, 6);
+        window.fill(.{ .style = ground });
+        const drawn = document.draw(window, .{}, true, true, ground, colours);
+        try testing.expectEqual(@as(usize, 4), drawn.rows);
+        const band_end = case.band.x + case.band.width;
+        // Blank tinted rows above and below the user line: tint exactly the band span.
+        for ([_]u16{ 0, 2 }) |row| for (0..case.width) |column| {
+            const cell = screen.screen.readCell(@intCast(column), row).?;
+            try testing.expectEqualStrings(" ", cell.char.grapheme);
+            if (column >= case.band.x and column < band_end) {
+                if (colour) {
+                    try testing.expectEqual(band, cell.style.bg);
+                    try testing.expect(!cell.style.reverse);
+                } else try testing.expect(cell.style.reverse);
+            } else {
+                try testing.expectEqual(ground.bg, cell.style.bg);
+                try testing.expect(!cell.style.reverse);
+            }
+        };
+        // The mark sits at the text's left edge and the text hangs from there; the tint starts at the band's left edge.
+        try testing.expectEqualStrings("›", screen.screen.readCell(case.text.x, 1).?.char.grapheme);
+        try testing.expectEqualStrings("o", screen.screen.readCell(case.text.x + 2, 1).?.char.grapheme);
+        for (0..case.width) |column| {
+            const cell = screen.screen.readCell(@intCast(column), 1).?;
+            if (column >= case.band.x and column < band_end) {
+                if (colour) try testing.expectEqual(band, cell.style.bg) else try testing.expect(cell.style.reverse);
+            } else try testing.expectEqual(ground.bg, cell.style.bg);
+        }
+        // The untinted answer line lies in the column at column.x.
+        try testing.expectEqualStrings("a", screen.screen.readCell(case.column.x, 3).?.char.grapheme);
+        try testing.expectEqualStrings("r", screen.screen.readCell(case.column.x + 5, 3).?.char.grapheme);
+        // The time sits in the gutter, right of the column, inside the band.
+        if (case.note_x) |note| for ("14:20", 0..) |byte, index| {
+            const cell = screen.screen.readCell(note + @as(u16, @intCast(index)), 1).?;
+            try testing.expectEqualStrings(&.{byte}, cell.char.grapheme);
+        };
+    };
 }

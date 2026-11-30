@@ -194,7 +194,7 @@ pub const Store = struct {
         opening = &self.engine;
         self.queue().* = .init(io, .{ .context = self, .start = startBatch, .finish = finishBatch, .closed = batchClosed, .arm = armRerun, .recover = recoverRerun, .settle = settleBatch });
         try self.engine.serve(self.servedSet());
-        io.random(&self.instance);
+        if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
         try self.engine.prepareRollback();
         try loadIdentities(self, .full);
         self.queue().opened();
@@ -406,8 +406,7 @@ pub const Store = struct {
         return entry.finish(Ordinary.none, tool_set_domain.hostToolRecordsOf(&access, set, ordinal, rows));
     }
 
-    pub fn readToolDigestsForTesting(self: *Store, set: u64, names: *const command_input.ToolsField, offer: *tool_offer_domain.Freeze, selection: *tool_set_domain.SavedSelection) !void {
-        selection.names = names;
+    pub fn readToolDigestsForTesting(self: *Store, set: u64, offer: *tool_offer_domain.Freeze, selection: *tool_set_domain.SavedSelection) !void {
         return self.queue().run(readToolDigestsForTestingHeld, .{ self, set, offer, selection });
     }
 
@@ -1113,9 +1112,9 @@ pub const Store = struct {
         defer access.deinit();
         var crossings: session_list_read.RetryCrossings = .{};
         const next = try entry.finish(Ordinary.none, session_list_read.retryCrossings(&access, from, now, &crossings));
-        if (crossings.touched.count != 0 or crossings.touched.everything) {
+        if (crossings.touchedSessions()) |touched| {
             const generation = self.commit_generation.fetchAdd(1, .release) + 1;
-            self.recordCommit(generation, &crossings.touched);
+            self.recordCommit(generation, &touched);
         }
         return .{ .generation = self.commitGeneration(), .next = next };
     }
@@ -1901,6 +1900,7 @@ pub const AttemptBinding = attempt.AttemptBinding;
 
 pub const OpenOptions = struct {
     served: provider_route.Served = provider_route.builtIns(.endpoint),
+    instance: ?[16]u8 = null,
     cache_spill: bool = true,
     cache_kib: u32 = 1024,
     found_schema_version: ?*u32 = null,
@@ -2547,7 +2547,7 @@ fn loadIdentities(self: *Store, columns: std.EnumSet(Identity)) !void {
 }
 
 pub fn rollbackAfterError(self: *Store, faults: Faults) !void {
-    self.touched.everything = true;
+    self.touched.rolledBack();
     var executor: BatchExecutor = .{ .store = self };
     try write_batch.executeRollback(&executor, batchState(self), faults.rollback_failure);
 }

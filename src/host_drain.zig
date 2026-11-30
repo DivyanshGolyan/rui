@@ -46,6 +46,7 @@ pub const RetryOutlook = union(enum) {
 
 pub const Pass = struct {
     now_ns: u64,
+    until_ns: u64,
     idle: bool,
     running: usize,
     retry: RetryOutlook,
@@ -59,12 +60,11 @@ pub const Decision = union(enum) {
 };
 
 pub const Watch = struct {
-    until_ns: u64,
     quiet_since_ns: ?u64 = null,
 
     pub fn observe(self: *Watch, pass: Pass) Decision {
-        if (pass.now_ns >= self.until_ns) return .{ .stop = .deadline };
-        const left = self.until_ns - pass.now_ns;
+        if (pass.now_ns >= pass.until_ns) return .{ .stop = .deadline };
+        const left = pass.until_ns - pass.now_ns;
         const retry_due = switch (pass.retry) {
             .none => false,
             .unknown => true,
@@ -170,8 +170,8 @@ test "a drain stops at its deadline, waits on work the Host advances itself, and
     const retries = [_]RetryOutlook{ .none, .unknown, .{ .in_ns = left - 1 }, .{ .in_ns = left }, .{ .in_ns = left + 1 } };
     const histories = [_]?u64{ null, before - settle_ns + 1, before - settle_ns };
     for ([_]u64{ before, until, until + 1 }) |at| for ([_]bool{ false, true }) |idle| for ([_]usize{ 0, 1, 3 }) |running| for (retries) |retry| for (histories) |history| {
-        var watch: Watch = .{ .until_ns = until, .quiet_since_ns = history };
-        const got = watch.observe(.{ .now_ns = at, .idle = idle, .running = running, .retry = retry });
+        var watch: Watch = .{ .quiet_since_ns = history };
+        const got = watch.observe(.{ .now_ns = at, .until_ns = until, .idle = idle, .running = running, .retry = retry });
         if (at >= until) {
             try std.testing.expectEqual(Decision{ .stop = .deadline }, got);
             continue;
@@ -198,8 +198,8 @@ test "a drain stops at its deadline, waits on work the Host advances itself, and
 }
 
 test "a busy pass restarts the settle window" {
-    var watch: Watch = .{ .until_ns = 100 * ns_per_s };
-    const quiet: Pass = .{ .now_ns = 0, .idle = true, .running = 0, .retry = .none };
+    var watch: Watch = .{};
+    const quiet: Pass = .{ .now_ns = 0, .until_ns = 100 * ns_per_s, .idle = true, .running = 0, .retry = .none };
     try std.testing.expectEqual(Decision{ .wait_at_most_ns = settle_ns }, watch.observe(quiet));
     var busy = quiet;
     busy.now_ns = settle_ns - 1;

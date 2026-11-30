@@ -237,9 +237,7 @@ pub const Result = struct {
         }
         if (self.capture == null) {
             self.capture = @as(InputCapture, undefined);
-            var budget = self.results.retention.sharedBudget();
-            budget.reclaim_context = self;
-            budget.reclaim_fn = reclaim;
+            const budget = self.results.retention.sharedBudget().withReclaimer(self, reclaim);
             self.credit = ScratchBudget.Credit.init(budget);
             @import("server_input_scratch.zig").init(self.results.io, self.results.retention, self.action, &self.capture.?, self.credit.?.budget()) catch |err| {
                 self.capture = null;

@@ -30,6 +30,11 @@ pub const Touched = struct {
         for (self.entries[0..self.count]) |*entry| if (std.mem.eql(u8, &entry.session, id)) return true;
         return false;
     }
+
+    /// A rollback may change any Session, so the commit touches everything and its entries are moot.
+    pub fn rolledBack(self: *Touched) void {
+        self.* = .{ .everything = true };
+    }
 };
 
 pub const Entry = struct { session: Id, workspace: u64 };
@@ -271,6 +276,13 @@ test "an overwritten change stops the ring covering earlier generations" {
     var out: [16]Id = undefined;
     const named = ring.changed(capacity - 1, capacity + 1, null, null, &out);
     try std.testing.expectEqual(@as(usize, 2), named.len);
+}
+
+test "a rolled-back commit touches everything, whatever it touched before" {
+    var touched = touchedOf(1, &.{"000001"});
+    touched.rolledBack();
+    try std.testing.expect(touched.everything);
+    try std.testing.expectEqual(@as(u8, 0), touched.count);
 }
 
 test "touching too many Sessions, or a non-Session, touches everything" {
