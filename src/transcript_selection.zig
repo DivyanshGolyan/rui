@@ -283,8 +283,8 @@ test "SUI-145 transcript projection leaves generated gutters and preserves autho
             };
             if (marker_column) |column| {
                 saw_marker = true;
-                // Hand-computed: with no sidenote gutter at 46 columns the column starts at 0, and a sent message's text sits tint_inset (2) inside it.
-                try testing.expectEqual(@as(usize, 2), column);
+                // Hand-computed: at 46 columns with no sidenote gutter the column is 0..46. The sent message "› UserAlpha" is 11 cells, so its bubble is 15 wide at x 31 and its text starts at x 33 (box(46, 0, 11)).
+                try testing.expectEqual(@as(usize, 33), column);
                 const marker_at = document.cellOffset(row_cells[column]) orelse return error.MissingMarkerOffset;
                 const space_at = document.cellOffset(row_cells[column + 1]) orelse return error.MissingMarkerSpaceOffset;
                 try testing.expect(document.inlineDecoration(marker_at));
@@ -393,10 +393,12 @@ test "copying code across wrapped and blank band rows contains only code text" {
 
 test "selection contrasts with sent bands and padding at both widths" {
     const testing = std.testing;
-    // Hand-computed from ConversationViewport.box with sidenotes: the user lines are tinted, so text.x is
-    // the column x (0 at 46 columns, 28 at 140) plus tint_inset 2: 2 at 46 columns and 30 at 140.
+    // Hand-computed from ConversationViewport.box with sidenotes (gutter 7). A short bubble "› xxxxx" (7 cells)
+    // hugs its text at the column's right edge: the 39-wide column at 46 columns puts the band at 28 and the
+    // text at 30; the 84-wide column at 140 columns puts the band at 101 and the text at 103. A wrapped bubble
+    // (77 or 267 cells) is capped at 56 text cells: text at 2 at 46 columns (band 0..38) and at 54 at 140 (band 52..111).
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |colour| for ([_]bool{ false, true }) |wrapped| {
-        const base: u16 = if (width == 46) 2 else 30;
+        const base: u16 = if (!wrapped) (if (width == 46) 30 else 103) else (if (width == 46) 2 else 54);
         var document: viewport.Sized(1024, true) = .{ .sidenotes = true };
         // The marker is decorated as in real documents, so it is not selectable and paints nothing.
         try document.append(TerminalText.user_message_on ++ TerminalText.user_marker);
@@ -406,8 +408,8 @@ test "selection contrasts with sent bands and padding at both widths" {
         try document.prepare();
         const layout: viewport.Layout = .{ .width = width, .method = .unicode };
         const height = document.lineRows(layout, 0);
-        try testing.expectEqual(@as(u16, if (!wrapped) 3 else if (width == 46) 5 else 6), height);
-        var cells: [140 * 6]vaxis.Cell = @splat(.{});
+        try testing.expectEqual(@as(u16, if (!wrapped) 3 else if (width == 46) 5 else 7), height);
+        var cells: [140 * 8]vaxis.Cell = @splat(.{});
         var screen: vaxis.Screen = .{ .width = width, .height = height, .width_method = .unicode, .buf = cells[0 .. @as(usize, width) * height] };
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
         const colours: viewport.Colours = .{ .user_band = .{ .index = 2 }, .no_depth = !colour };
@@ -460,6 +462,70 @@ test "selection contrasts with sent bands and padding at both widths" {
     };
 }
 
+fn expectSentBubbleCopy(width: u16, sidenotes: bool, body: []const u8, band_x: u16, band_w: u16, expected: []const u8) !void {
+    const testing = std.testing;
+    var document: viewport.Sized(1024, true) = .{ .sidenotes = sidenotes };
+    try document.append(TerminalText.user_message_on ++ TerminalText.user_marker);
+    try document.append(body);
+    try document.append("\n" ++ TerminalText.user_message_off);
+    try document.prepare();
+    const layout: viewport.Layout = .{ .width = width, .method = .unicode };
+    var counted = document.rowsFrom(layout, .{});
+    var height: u16 = 0;
+    while (counted.next()) |_| height += 1;
+    const cells = try testing.allocator.alloc(vaxis.Cell, @as(usize, width) * @as(usize, height));
+    defer testing.allocator.free(cells);
+    @memset(cells, .{});
+    var screen: vaxis.Screen = .{ .width = width, .height = height, .width_method = .unicode, .buf = cells };
+    const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
+    _ = document.draw(window, .{}, true, true, .{}, .{ .user_band = .{ .index = 2 } });
+    var positions = document.rowsFrom(layout, .{});
+    var start: Spot = undefined;
+    var end: Spot = undefined;
+    for (0..height) |row_index| {
+        const position = positions.next().?;
+        const row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[row_index * @as(usize, width) ..][0..width], .line = document.selectionLine(layout, position) };
+        if (row_index == 0 or row_index == height - 1) {
+            // A cap row is tinted padding above or below the bubble: its spot is a point that selects no glyph.
+            const cap = row.spot(@as(i32, band_x) + 4);
+            try testing.expect(cap.start == cap.end);
+        } else {
+            // The cell left of the band is the column's margin. It resolves to a point at the first text cell of its
+            // row, so the margin adds no glyph to a selection. A range cannot strictly contain a point at a row's start.
+            const margin = row.spot(@as(i32, band_x) - 1);
+            const first_text = row.spot(@as(i32, band_x) + if (row_index == 1) @as(i32, 4) else 2);
+            try testing.expect(margin.start == margin.end);
+            try testing.expectEqual(first_text.start, margin.start);
+        }
+        if (row_index == 1) start = row.spot(@as(i32, band_x) + 4);
+        if (row_index == height - 2) end = row.spot(@as(i32, band_x) + band_w - 1);
+    }
+    const result = try copy(testing.allocator, &document, .of(start, end));
+    try testing.expect(result == .text);
+    defer testing.allocator.free(result.text.bytes);
+    try testing.expectEqualStrings(expected, result.text.bytes);
+}
+
+test "selecting a sent bubble copies its shown text" {
+    const long = @as([72]u8, @splat('x'));
+    // Hand-computed from ConversationViewport.box. The column is min(84, width - gutter) wide, starting at 0 at 40
+    // columns and at 38 at 160 columns, and the bubble's right edge is the column's right edge. A bubble is its
+    // widest line plus 4 cells (the marker counts), capped at 56 text cells. The two-line message is 18 cells wide,
+    // the 72-cell message is capped at 56 text cells (74 with its marker) or the column's inner width, and
+    // "漢字仮名" with its marker is 10 cells wide.
+    const cases = [_]struct { width: u16, sidenotes: bool, lines_x: u16, long_x: u16, long_w: u16, cjk_x: u16 }{
+        .{ .width = 40, .sidenotes = false, .lines_x = 18, .long_x = 0, .long_w = 40, .cjk_x = 26 },
+        .{ .width = 40, .sidenotes = true, .lines_x = 11, .long_x = 0, .long_w = 33, .cjk_x = 19 },
+        .{ .width = 160, .sidenotes = false, .lines_x = 100, .long_x = 62, .long_w = 60, .cjk_x = 108 },
+        .{ .width = 160, .sidenotes = true, .lines_x = 100, .long_x = 62, .long_w = 60, .cjk_x = 108 },
+    };
+    for (cases) |case| {
+        try expectSentBubbleCopy(case.width, case.sidenotes, "first\nsecond longer line", case.lines_x, 22, "first\nsecond longer line");
+        try expectSentBubbleCopy(case.width, case.sidenotes, &long, case.long_x, case.long_w, &long);
+        try expectSentBubbleCopy(case.width, case.sidenotes, "漢字仮名", case.cjk_x, 14, "漢字仮名");
+    }
+}
+
 fn testBandCopy() !void {
     const testing = std.testing;
     for ([_]u16{ 46, 140 }) |width| for ([_]u8{ 0, 1, 2 }) |depth| for ([_]bool{ false, true }) |unicode_caps| {
@@ -482,10 +548,11 @@ fn testBandCopy() !void {
         _ = document.draw(window, .{}, true, true, ground, .{ .user_band = band, .no_depth = depth == 0 });
         const content_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[width..][0..width], .line = 0 };
         const cap_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[2 * @as(usize, width) ..][0..width], .line = document.selectionLine(layout, .{ .row = 2 }) };
-        // Hand-computed: the tinted user text starts at 2 at 46 columns and at 30 at 140 (the column x 0 and 28
-        // plus tint_inset); the sidenote time ends 2 cells inside the band's right edge, at 39 and 112 (ConversationViewport.box).
-        const base: u16 = if (width == 46) 2 else 30;
-        const note: u16 = if (width == 46) 39 else 112;
+        // Hand-computed from ConversationViewport.box: the short bubble "› 14:20short" (7 cells) hugs its text at the
+        // column's right edge, so its text starts at 30 at 46 columns (band 28..38) and at 103 at 140 (band 101..111);
+        // the sidenote time sits in the gutter at note_x, 41 and 114, right of the column.
+        const base: u16 = if (width == 46) 30 else 103;
+        const note: u16 = if (width == 46) 41 else 114;
         var covered: [140]bool = undefined;
         content_row.covered(.{ .from = 0, .to = document.text().len }, covered[0..width]);
         try testing.expectEqualSlices(bool, &.{ false, false, true }, covered[base..][0..3]);

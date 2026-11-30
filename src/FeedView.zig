@@ -1642,11 +1642,11 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try sink.document.append(bytes);
         }
     };
-    // Hand-computed from ConversationViewport.box: the tinted user line's text (text_x), the untinted answer line's column (column_x), and the time (note_x) per pane width.
+    // Hand-computed from ConversationViewport.box for a 9-cell bubble "› " + "  › 雪e": text_x is the leader cell (the bubble's first text cell, band.x + 2), the body starts two cells later, the answer line's column is column_x and the time is note_x. The column is 39 wide at 39 and 46 columns (no gutter below 40) and 84 wide at 140, so the bubble's band is 13 cells ending on the column's right edge. Below 40 columns there is no sidenote gutter.
     for ([_]struct { width: u16, text_x: u16, column_x: u16, note_x: u16 }{
-        .{ .width = 39, .text_x = 2, .column_x = 0, .note_x = 0 },
-        .{ .width = 46, .text_x = 2, .column_x = 0, .note_x = 39 },
-        .{ .width = 140, .text_x = 30, .column_x = 28, .note_x = 112 },
+        .{ .width = 39, .text_x = 28, .column_x = 0, .note_x = 0 },
+        .{ .width = 46, .text_x = 28, .column_x = 0, .note_x = 41 },
+        .{ .width = 140, .text_x = 101, .column_x = 28, .note_x = 114 },
     }) |case| for ([_]bool{ false, true }) |colour| {
         const width = case.width;
         const base = case.text_x;
@@ -1691,7 +1691,7 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<32;{d};{d}M", .{ end[0], end[1] }));
             const selected = try testFrame(&view, alloc, width, 10);
             for ([_]u16{ base, base + 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
-            for ([_]u16{ base + 2, base + 4, base + 18 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
+            for ([_]u16{ base + 2, base + 4, base + 6 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
             if (width >= 40) for (0..5) |delta| {
                 const col = note + @as(u16, @intCast(delta));
                 try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
@@ -1848,8 +1848,8 @@ fn appendQuoteTestRow(window: *Window, position: u64, bytes: []const u8) !void {
 }
 
 test "FeedView canonical failure annotation is exact-key frame decoration rather than a second Message" {
-    // With the sidenote gutter (ConversationViewport.box): the tinted user line's text at 46 and 140 columns, and the untinted column its note line hangs from.
-    for ([_]struct { width: u16, text_x: u16, column_x: u16 }{ .{ .width = 46, .text_x = 2, .column_x = 0 }, .{ .width = 140, .text_x = 30, .column_x = 28 } }) |case| {
+    // With the sidenote gutter (ConversationViewport.box): the sent bubble's marker cell (text_x) at 46 and 140 columns, which hugs "› original" (10 cells, band 14 wide, band.x = 25 and 98), and the untinted column its note line hangs from.
+    for ([_]struct { width: u16, text_x: u16, column_x: u16 }{ .{ .width = 46, .text_x = 27, .column_x = 0 }, .{ .width = 140, .text_x = 100, .column_x = 28 } }) |case| {
         const width = case.width;
         const x = case.text_x;
         const window = try testWindow();
@@ -1884,10 +1884,11 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
 }
 
 test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
-    // Hand-computed from ConversationViewport.box: a message band is the column plus the sidenote gutter (x, width); its tinted text starts two cells inside it.
-    for ([_]struct { width: u16, text_x: u16, band_x: u16, band_w: u16 }{
-        .{ .width = 46, .text_x = 2, .band_x = 0, .band_w = 46 },
-        .{ .width = 140, .text_x = 30, .band_x = 28, .band_w = 91 },
+    // Hand-computed from ConversationViewport.box: a sent message is a bubble on the column's right edge that hugs its text ("› " plus the message, capped at 56 cells). text_x is the leader's marker cell, band_x and band_w the bubble's span. A short message is 7 cells, so its band is 7 + 4 = 11 wide; the long message is capped at 56 cells (35 at 46 columns, where the band is 35 + 4 = 39).
+    const Bubble = struct { text_x: u16, band_x: u16, band_w: u16 };
+    for ([_]struct { width: u16, short: Bubble, long: Bubble }{
+        .{ .width = 46, .short = .{ .text_x = 30, .band_x = 28, .band_w = 11 }, .long = .{ .text_x = 2, .band_x = 0, .band_w = 39 } },
+        .{ .width = 140, .short = .{ .text_x = 103, .band_x = 101, .band_w = 11 }, .long = .{ .text_x = 54, .band_x = 52, .band_w = 60 } },
     }) |case| for ([_]bool{ false, true }) |colour| {
         const width = case.width;
         const window = try testWindow();
@@ -1917,8 +1918,11 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
         var first: ?u16 = null;
         var second: ?u16 = null;
         for (0..frame.size.height) |row| {
-            if (std.mem.eql(u8, testCell(frame, row, case.text_x), "›")) {
-                if (first == null) first = @intCast(row) else if (second == null) second = @intCast(row) else return error.TestUnexpectedResult;
+            if (std.mem.eql(u8, testCell(frame, row, case.short.text_x), "›")) {
+                if (first == null) first = @intCast(row) else return error.TestUnexpectedResult;
+            }
+            if (std.mem.eql(u8, testCell(frame, row, case.long.text_x), "›")) {
+                if (second == null) second = @intCast(row) else return error.TestUnexpectedResult;
             }
         }
         const first_row = first orelse return error.TestUnexpectedResult;
@@ -1930,10 +1934,11 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
             try std.testing.expectEqualStrings(" ", gap.char.grapheme);
             try std.testing.expectEqual(ground, gap.style.bg);
             try std.testing.expect(!gap.style.reverse);
-            const in_band = column >= case.band_x and column < case.band_x + case.band_w;
-            for ([_]u16{ gap_row - 1, gap_row + 1 }) |row| {
-                const padding = frame.readCell(@intCast(column), row);
+            // The row above the gap is the short bubble's bottom cap, the row below is the long bubble's top cap; each is tinted only across its own bubble.
+            for ([_]struct { row: u16, bubble: Bubble }{ .{ .row = gap_row - 1, .bubble = case.short }, .{ .row = gap_row + 1, .bubble = case.long } }) |pad| {
+                const padding = frame.readCell(@intCast(column), pad.row);
                 try std.testing.expectEqualStrings(" ", padding.char.grapheme);
+                const in_band = column >= pad.bubble.band_x and column < pad.bubble.band_x + pad.bubble.band_w;
                 if (!in_band) {
                     try std.testing.expectEqual(ground, padding.style.bg);
                     try std.testing.expect(!padding.style.reverse);
@@ -1968,8 +1973,8 @@ fn activityGap() !void {
         if (gap != 0) {
             try std.testing.expectEqual(@as(usize, 1), frame.children.len);
             const row: usize = @intCast(frame.children[0].origin.row - 1);
-            // The band starts at the centred column: x = (140 - 84) / 2 = 28 at 140 columns, 0 at 46.
-            const cap = frame.readCell(if (width == 140) 28 else 0, row - 1);
+            // The bubble's cap spans its band, which hugs "› hello" (7 cells) at the column's right edge: x = 28 + 84 - 11 = 101 at 140 columns, 0 + 39 - 11 = 28 at 46.
+            const cap = frame.readCell(if (width == 140) 101 else 28, row - 1);
             if (colour) try std.testing.expectEqual(user_band, cap.style.bg) else try std.testing.expect(cap.style.reverse);
             for (0..width) |column| {
                 const cell = frame.readCell(column, row);
