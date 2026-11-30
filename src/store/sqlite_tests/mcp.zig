@@ -444,3 +444,46 @@ test "MCP calls in one Session run at once and recover without replay" {
     _ = try storage.settleActionAttempt(sent, .succeeded, "terminal result raced stop", .{});
     try std.testing.expectEqual(@as(u64, 1), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM action_operation action JOIN content c ON c.content_id=action.resolution_content_id WHERE action.action_id=?1 AND action.resolution_code='succeeded' AND CAST(c.payload AS TEXT) LIKE ?2", .{ sent.action_id, "%terminal result raced stop%" }));
 }
+
+test "a gone parent ends the MCP root walk at the last reference" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStoreToolSet(&storage, &tmp, std.testing.io, &mcp_tool_set);
+    defer storage.close() catch unreachable;
+    var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+    const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+
+    var parent_command = try completeConfiguration("mcp-gone-parent", "", workspace, "model-a");
+    parent_command.configuration.tools = try .of(&.{ "bash", "fetch_page" });
+    const parent_reply = try storage.configure(&parent_command, .{});
+    try std.testing.expect(parent_reply == .accepted);
+    const parent = parent_reply.accepted.session.slice();
+
+    var child_command: wire_request.ConfigureCommand = .{};
+    try child_command.key.set("mcp-gone-child");
+    child_command.configuration = try tests.testingAgentSpec(&.{ "bash", "fetch_page" }, "bypass");
+    child_command.configuration.parent.state = .value;
+    try child_command.configuration.parent.value.set(parent);
+    const child_reply = try storage.configure(&child_command, .{});
+    try std.testing.expect(child_reply == .accepted);
+    const session = child_reply.accepted.session;
+    try submitTestMessage(&storage, &tmp, "mcp-gone-message", "mcp-gone-message", session.slice(), "fetch");
+    const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+    const calls = [_]TestingCall{
+        .{ .item_id = "item-1", .name = "fetch_page", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{}", .decoded_arguments = "{}" },
+    };
+    try settleCallsForTesting(&storage, &tmp, binding, "mcp-gone-metadata", &calls);
+    const ready = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
+    const action_binding = (try storage.admitActionAttempt(ready, 300_000, .{})).?.permit.binding;
+
+    try store_testing.sqlite_only.exec(&storage, "PRAGMA foreign_keys=OFF", .{});
+    try store_testing.sqlite_only.exec(&storage, "DELETE FROM session WHERE session_ref=?1", .{parent});
+    try store_testing.sqlite_only.exec(&storage, "PRAGMA foreign_keys=ON", .{});
+
+    var input: action_domain.ActionExecutionInput = undefined;
+    try storage.readActionExecutionInput(.mcp, action_binding, &input);
+    try std.testing.expectEqualStrings(parent, input.runner.mcp.parent.?.slice());
+    try std.testing.expectEqualStrings(parent, input.runner.mcp.root.slice());
+    try std.testing.expect(!storage.isFenced());
+}

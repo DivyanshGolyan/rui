@@ -118,13 +118,11 @@ field-leak host_restart_report.OptionalOutput.writer
 field-leak host_start.ConnectionInfo.endpoint
 field-leak json_ascii.Escaping.writer
 field-leak line.Line.seen
-field-leak line_intake.Pool.subscriber
 field-leak model_adapter.Preparation.page
 field-leak model_adapter.Preparation.request
 field-leak model_adapter.Preparation.settings
 field-leak model_choice.model_choice.props
 field-leak model_picker.Menu.entries
-field-leak mysql_url.mysql_url.database
 field-leak output_format.OutputMetadataReader.length
 field-leak output_format.OutputMetadataReader.offset
 field-leak output_format.OutputMetadataWriter.fail_writes
@@ -132,7 +130,6 @@ field-leak protocol_reply.SessionListPage.rows
 field-leak provider.Reactor.credentials
 field-leak provider.Reactor.wake
 field-leak result_layout.Layout.run_open
-field-leak server_host.Hooks.failures
 field-leak slash_menu.Menu.shown
 field-leak store/Store.Store.engine
 field-leak store/Store.Store.instance
@@ -152,9 +149,6 @@ field-leak testing/app_events.Events.pasting
 field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
 field-leak word_search.Matcher.hits
-hand-set-flag AnswerRenderer.AnswerRenderer.escape_next
-hand-set-flag AnswerRenderer.AnswerRenderer.in_link
-hand-set-flag AnswerRenderer.AnswerRenderer.literal_line
 hand-set-flag Overview.Overview.lent_failed
 hand-set-flag SessionFrontend.SessionFrontend.dirty
 hand-set-flag SignIn.SignIn.shown_pending
@@ -177,9 +171,6 @@ hand-set-flag store/engine/Mysql.State.statement_done
 hand-set-flag store/wire/mysql_connection.Connection.lost
 hand-set-flag upgrade_run.Facts.resumed
 hand-set-flag wire_request.ContentCapture.transferred
-scattered-transition AnswerRenderer.AnswerRenderer.inline_kind
-scattered-transition AnswerRenderer.AnswerRenderer.inline_retention
-scattered-transition AnswerRenderer.AnswerRenderer.link
 scattered-transition BashLifecycle.BashLifecycle.capture_failure
 scattered-transition BashLifecycle.BashLifecycle.process
 scattered-transition Overview.Overview.defaults_save
