@@ -102,7 +102,9 @@ pub const Effect = union(enum) {
     /// The whole watch set. A shell that cannot send it must close the line.
     send_watch: Watch,
     close_line: Ticket,
-    reread: struct { target: Target, ticket: Ticket },
+    /// A read bound to the Host instance it is meant for: the shell sends it as
+    /// X-Rui-Host-Instance, so another instance refuses it and it comes back as `read_failed`.
+    reread: struct { target: Target, ticket: Ticket, instance: [16]u8 },
     read_host: Ticket,
     start_host,
 };
@@ -238,16 +240,18 @@ fn settle(state: *State, out: *Effects) void {
     }
 }
 
-/// The link wants the Host observed only while probing, or while a Store failure waits for a
-/// new instance and its next probe is due. A probe the link no longer wants (interest left,
+/// The link wants the Host observed while probing, while polling without a known instance
+/// (reads wait for it), or while a Store failure waits for a new instance and its next probe
+/// is due. A probe the link no longer wants (interest left,
 /// Upgrade took custody, the line came back) is retired before its answer reaches
 /// `host_restart.decide`.
 fn wantsProbe(state: *const State) bool {
     if (targetCount(state) == 0) return false;
     return switch (state.link) {
         .probing => true,
+        .polling => state.instance == null,
         .store_failed => |failed| failed.probe_at_ms == null,
-        .idle, .dialing, .open, .backoff, .polling, .held => false,
+        .idle, .dialing, .open, .backoff, .held => false,
     };
 }
 
@@ -263,14 +267,17 @@ fn settleProbe(state: *State, out: *Effects) void {
     }
 }
 
+// A read is sent only once the instance is known, so no answer can come from a Host the
+// link has not identified.
 fn flushDirty(state: *State, out: *Effects) void {
     if (!readable(state)) return;
+    const instance = state.instance orelse return;
     for (target_slots, 0..) |slot, index| {
         if (state.watched[index]) |*watched| {
             if (watched.phase != .dirty) continue;
             watched.phase = .reading;
             const ticket = state.tickets.issue(slot);
-            out.push(.{ .reread = .{ .target = watched.target, .ticket = ticket } });
+            out.push(.{ .reread = .{ .target = watched.target, .ticket = ticket, .instance = instance } });
         }
     }
 }
@@ -747,7 +754,7 @@ fn chatInterest(id: line_wire.Id) Interest {
 
 fn expectInvariants(state: *const State, effects: Effects) !void {
     if (state.watched[0]) |watched| {
-        if (watched.phase == .dirty) try std.testing.expect(!readable(state));
+        if (watched.phase == .dirty) try std.testing.expect(!readable(state) or state.instance == null);
         if (watched.phase == .failed and readable(state)) {
             try std.testing.expect((deadline(state) orelse return error.TestUnexpectedResult) <= watched.retry_ms);
         }
@@ -757,6 +764,8 @@ fn expectInvariants(state: *const State, effects: Effects) !void {
         if (effect != .reread) continue;
         rereads += 1;
         try std.testing.expect(state.tickets.admit(effect.reread.ticket, .read) == .apply);
+        // Every read is bound to the instance the link knows.
+        try std.testing.expectEqualSlices(u8, &(state.instance orelse return error.TestUnexpectedResult), &effect.reread.instance);
         const watched = state.watched[0] orelse return error.TestUnexpectedResult;
         try std.testing.expectEqual(Phase.reading, watched.phase);
     }
@@ -835,7 +844,7 @@ test "every event over every link and target phase keeps the invariants" {
 }
 
 test "a changed during a read owes exactly one more read, and the read in flight stays admitted" {
-    var state: State = .{};
+    var state: State = .{ .instance = instance_a };
     const line_ticket = dialTicket(step(&state, .{ .interest = .{ .list = true } }, 0)) orelse return error.TestUnexpectedResult;
     const opened = step(&state, .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } }, 0);
     const first = rereadTicket(opened) orelse return error.TestUnexpectedResult;
@@ -851,7 +860,7 @@ test "a changed during a read owes exactly one more read, and the read in flight
 }
 
 test "an instance change drops every outstanding read and rereads the open chat once" {
-    var state: State = .{};
+    var state: State = .{ .instance = instance_a };
     const line_ticket = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
     const opened = step(&state, .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } }, 0);
     const old = rereadTicket(opened) orelse return error.TestUnexpectedResult;
@@ -867,7 +876,7 @@ test "an instance change drops every outstanding read and rereads the open chat 
 }
 
 test "a removed target's answer is dropped, and the slot's next reader is judged by its own epoch" {
-    var state: State = .{};
+    var state: State = .{ .instance = instance_a };
     const line_ticket = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
     const answer = rereadTicket(step(&state, .{ .dialed = .{ .ticket = line_ticket, .outcome = .open } }, 0)) orelse return error.TestUnexpectedResult;
 
@@ -892,7 +901,7 @@ test "polling reads each target at its own interval: list 1 s, chat 250 ms, comm
     try std.testing.expectEqual(@as(u64, 2_000), pollIntervalMs(command, 3));
     try std.testing.expectEqual(@as(u64, 2_000), pollIntervalMs(command, 200));
 
-    var state: State = .{};
+    var state: State = .{ .instance = instance_a };
     var interest: Interest = .{ .list = true };
     interest.chats.add(alpha);
     interest.commands.add(beta);
@@ -1052,7 +1061,7 @@ test "Upgrade custody retires an outstanding probe, and after release a crash st
 }
 
 test "a read that keeps failing on an open line retries after a doubling backoff, and a change does not hurry it" {
-    var state: State = .{};
+    var state: State = .{ .instance = instance_a };
     const dial = dialTicket(step(&state, .{ .interest = chatInterest(alpha) }, 0)) orelse return error.TestUnexpectedResult;
     var read = rereadTicket(step(&state, .{ .dialed = .{ .ticket = dial, .outcome = .open } }, 0)) orelse return error.TestUnexpectedResult;
     var now: u64 = 0;
@@ -1071,6 +1080,63 @@ test "a read that keeps failing on an open line retries after a doubling backoff
     const reset = rereadTicket(step(&state, .{ .frame = .{ .ticket = dial, .frame = .{ .changed = alpha } } }, now)) orelse return error.TestUnexpectedResult;
     _ = step(&state, .{ .read_failed = reset }, now);
     try std.testing.expectEqual(@as(?u64, now + redial_min_ms), deadline(&state));
+}
+
+fn rereadInstance(effects: Effects) ?[16]u8 {
+    for (effects.slice()) |effect| {
+        if (effect == .reread) return effect.reread.instance;
+    }
+    return null;
+}
+
+test "no read is sent before the instance is known, and each read is bound to the instance that will answer it" {
+    const Start = enum { capacity, no_line_route, open };
+    for (std.enums.values(Start)) |start| {
+        var state: State = .{};
+        var interest: Interest = .{ .list = true };
+        interest.chats.add(alpha);
+        const dial = dialTicket(step(&state, .{ .interest = interest }, 0)) orelse return error.TestUnexpectedResult;
+        const outcome: DialOutcome = switch (start) {
+            .capacity => .{ .refused = .capacity },
+            .no_line_route => .{ .refused = .no_line_route },
+            .open => .open,
+        };
+        const first = step(&state, .{ .dialed = .{ .ticket = dial, .outcome = outcome } }, 0);
+        try std.testing.expectEqual(@as(usize, 0), countOf(first, .reread));
+        const learned = switch (start) {
+            .open => blk: {
+                try std.testing.expectEqual(@as(usize, 0), countOf(first, .read_host));
+                break :blk step(&state, .{ .frame = .{ .ticket = dial, .frame = .{ .hello = .{ .line = 1, .instance = instance_a } } } }, 1);
+            },
+            .capacity, .no_line_route => blk: {
+                const host = readHostTicket(first) orelse return error.TestUnexpectedResult;
+                break :blk step(&state, .{ .host_read = .{ .ticket = host, .seen = .up, .instance = instance_a, .start_available = true } }, 1);
+            },
+        };
+        try std.testing.expectEqual(@as(usize, 2), countOf(learned, .reread));
+        for (learned.slice()) |effect| {
+            if (effect == .reread) try std.testing.expectEqualSlices(u8, &instance_a, &effect.reread.instance);
+        }
+        if (start == .open) continue;
+
+        // Host A is replaced: A's read is refused by B, the probe finds B, and every read A
+        // still owes is dropped while the next ones are bound to B.
+        var reads: [2]Ticket = undefined;
+        var n: usize = 0;
+        for (learned.slice()) |effect| {
+            if (effect == .reread) {
+                reads[n] = effect.reread.ticket;
+                n += 1;
+            }
+        }
+        const host = readHostTicket(step(&state, .{ .read_failed = reads[0] }, 2)) orelse return error.TestUnexpectedResult;
+        _ = step(&state, .{ .host_read = .{ .ticket = host, .seen = .up, .instance = instance_b, .start_available = true } }, 3);
+        try std.testing.expect(!admits(&state, reads[1]));
+        const redial = deadline(&state) orelse return error.TestUnexpectedResult;
+        const again = dialTicket(step(&state, .tick, redial)) orelse return error.TestUnexpectedResult;
+        const polled = step(&state, .{ .dialed = .{ .ticket = again, .outcome = outcome } }, redial);
+        try std.testing.expectEqualSlices(u8, &instance_b, &(rereadInstance(polled) orelse return error.TestUnexpectedResult));
+    }
 }
 
 test "while polling, a failed read probes the Host, so a crash starts it once and a replacement drops old reads" {
