@@ -146,9 +146,14 @@ fn serve(self: *Script, reply: []const u8) bool {
     }
     _ = self.requests.fetchAdd(1, .acq_rel);
     if (self.hold_reply) {
-        var byte: [1]u8 = undefined;
-        const received = std.c.recv(fd_, &byte, byte.len, 0);
-        self.connection_closed.store(received == 0, .release);
+        // Bounded: a client that never closes leaves connection_closed unset, so the
+        // test fails at its own assertion instead of hanging in stop().
+        var fds = [_]std.posix.pollfd{.{ .fd = fd_, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((std.posix.poll(&fds, 10_000) catch 0) > 0) {
+            var byte: [1]u8 = undefined;
+            const received = std.c.recv(fd_, &byte, byte.len, 0);
+            self.connection_closed.store(received == 0, .release);
+        }
         return true;
     }
     _ = sendAll(fd_, reply);

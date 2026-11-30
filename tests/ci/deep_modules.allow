@@ -15,10 +15,6 @@ field-leak Chip.Chip.hover
 field-leak Chip.Chip.label
 field-leak Chip.Chip.method
 field-leak Chip.Chip.style
-field-leak ClientTask.ClientTask.cancellation
-field-leak ClientTask.ClientTask.io
-field-leak ClientTask.ClientTask.mutex
-field-leak ClientTask.ClientTask.read_failure
 field-leak Composer.Composer.max_rows
 field-leak Composer.Composer.panel
 field-leak DraftEditor.DraftEditor.area
@@ -26,7 +22,6 @@ field-leak DraftEditor.DraftEditor.rejected
 field-leak OverviewLines.SessionControls.caps
 field-leak OverviewLines.Settings.props
 field-leak Root.Root.bottom
-field-leak Root.Root.divider
 field-leak Root.Root.input
 field-leak Root.Root.session_focus
 field-leak ScratchBudget.ScratchBudget.reclaim_context
@@ -50,9 +45,6 @@ field-leak codex_credentials.Lease.record
 field-leak connection.Connection.credential
 field-leak core_tools.ReadTranscript.kinds
 field-leak feed_window.Window.document
-field-leak feed_window.Window.entries
-field-leak feed_window.Window.opened
-field-leak feed_window.Window.tail_rows
 field-leak find_tools.Call.words
 field-leak history_memo.Table.Entry.memo
 field-leak history_memo.Table.entries
@@ -87,7 +79,6 @@ field-leak store/wire/mysql_connection.Connection.writer
 field-leak testing/app_events.Events.pasting
 field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
-field-leak word_search.Matcher.hits
 hand-set-flag Overview.Overview.lent_failed
 hand-set-flag UpgradeJob.UpgradeJob.finished
 hand-set-flag activity_facts.Page.not_modified
@@ -117,11 +108,6 @@ scattered-transition clipboard_paste.Transaction.phase
 scattered-transition command_input.ToolsField.state
 scattered-transition h2/job.Job.state
 scattered-transition host_launch.Result.outcome
-scattered-transition input_media.Jpeg.stage
-scattered-transition input_media.Jpeg.table_phase
-scattered-transition mcp/EventStream.EventStream.state
-scattered-transition mcp/Running.Running.state
-scattered-transition mcp/listen.Line.state
 scattered-transition model_adapter.Preparation.MemoSpan.source
 scattered-transition model_adapter.Preparation.State.emission
 scattered-transition model_adapter.Preparation.State.stage

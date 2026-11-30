@@ -211,6 +211,7 @@ paste: Paste = .none,
 drawn: Drawn = .{},
 scroll: usize = 0,
 task: ClientTask = .{},
+exchange: std.Io.Mutex = .init,
 gate: std.atomic.Value(enum(u8) { cancellable, cancelled, publishing }) = .init(.cancellable),
 code: core.Code = .{},
 shown_pending: bool = false,
@@ -408,8 +409,8 @@ const Shown = union(enum) {
 };
 fn publishShown(shown: Shown) !void {
     const self = current;
-    self.task.mutex.lockUncancelable(self.init.?.io);
-    defer self.task.mutex.unlock(self.init.?.io);
+    self.exchange.lockUncancelable(self.init.?.io);
+    defer self.exchange.unlock(self.init.?.io);
     switch (shown) {
         .code => |code| try self.code.set(code),
         .link => |link_| try self.browser.?.value.link.set(link_),
@@ -433,8 +434,8 @@ fn show(shown: plan_login.Shown) !void {
 }
 fn pasted(buffer: []u8) ?usize {
     const self = current;
-    self.task.mutex.lockUncancelable(self.init.?.io);
-    defer self.task.mutex.unlock(self.init.?.io);
+    self.exchange.lockUncancelable(self.init.?.io);
+    defer self.exchange.unlock(self.init.?.io);
     return self.browser.?.value.take(buffer);
 }
 fn browserFailure(failure: plan_login.Failure) core.Failure {
@@ -555,10 +556,10 @@ fn setupFailed(self: *Self, ctx: *vxfw.EventContext, cause: anyerror) !void {
 }
 fn advance(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.task.thread == null) return;
-    self.task.mutex.lockUncancelable(self.init.?.io);
+    self.exchange.lockUncancelable(self.init.?.io);
     const pending = self.shown_pending;
     self.shown_pending = false;
-    self.task.mutex.unlock(self.init.?.io);
+    self.exchange.unlock(self.init.?.io);
     ctx.redraw = ctx.redraw or pending;
     if (self.task.completed()) try self.settle(.{ .screen = ctx });
 }
@@ -860,8 +861,8 @@ fn copyClipboard(self: *Self, ctx: *vxfw.EventContext, text: []const u8) !void {
 fn editAddress(self: *Self, change: Edit) void {
     const mapped = self.browser orelse return;
     const locked = self.task.thread != null;
-    if (locked) self.task.mutex.lockUncancelable(self.init.?.io);
-    defer if (locked) self.task.mutex.unlock(self.init.?.io);
+    if (locked) self.exchange.lockUncancelable(self.init.?.io);
+    defer if (locked) self.exchange.unlock(self.init.?.io);
     mapped.value.edit(change);
 }
 fn formEvent(self: *Self, field: core.Field, input: vxfw.Event, pasting: bool) !void {
@@ -1056,8 +1057,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var browser_stray = false;
     {
         const locked = self.task.thread != null;
-        if (locked) self.task.mutex.lockUncancelable(self.init.?.io);
-        defer if (locked) self.task.mutex.unlock(self.init.?.io);
+        if (locked) self.exchange.lockUncancelable(self.init.?.io);
+        defer if (locked) self.exchange.unlock(self.init.?.io);
         code = self.code;
         if (self.browser) |mapped| {
             browser_link = try a.dupe(u8, mapped.value.link.slice());
@@ -1360,8 +1361,8 @@ const BrowserRig = struct {
     }
 
     fn browserField(page: *Self, comptime field: []const u8) bool {
-        page.task.mutex.lockUncancelable(page.init.?.io);
-        defer page.task.mutex.unlock(page.init.?.io);
+        page.exchange.lockUncancelable(page.init.?.io);
+        defer page.exchange.unlock(page.init.?.io);
         const browser = (page.browser orelse return false).value;
         return if (comptime std.mem.eql(u8, field, "link")) browser.link.len != 0 else @field(browser, field);
     }
@@ -1375,8 +1376,8 @@ const BrowserRig = struct {
     }
 
     fn deviceCode(page: *Self) bool {
-        page.task.mutex.lockUncancelable(page.init.?.io);
-        defer page.task.mutex.unlock(page.init.?.io);
+        page.exchange.lockUncancelable(page.init.?.io);
+        defer page.exchange.unlock(page.init.?.io);
         return page.code.len != 0;
     }
 
@@ -2086,8 +2087,8 @@ test "Sign-in browser shows URL rejects stray long callback and switches only af
     rig.page.editAddress(.confirm);
     try rig.wait(testingCompleted);
     {
-        rig.page.task.mutex.lockUncancelable(rig.page.init.?.io);
-        defer rig.page.task.mutex.unlock(rig.page.init.?.io);
+        rig.page.exchange.lockUncancelable(rig.page.init.?.io);
+        defer rig.page.exchange.unlock(rig.page.init.?.io);
         try std.testing.expect(rig.page.task.thread != null and rig.page.browser != null);
         try std.testing.expect(rig.page.browser.?.value.failure == .answer);
     }
