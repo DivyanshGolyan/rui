@@ -1076,10 +1076,10 @@ fn compoundPressureReadForTesting(storage: *Store, session: []const u8, parts: *
     defer access.deinit();
     const domain = @import("../domain/model_admission.zig");
     var read = domain.CompactionRead.init(session, std.math.maxInt(i64), connection.Name.parse("codex").?, .@"openai-responses/2", "model-a", model_capability.compactionPolicy("model-a", true, 1000, 0));
-    read.pressure = if (parts.ready) parts else null;
+    const pressure: ?*const domain.PartsPressure.Read = if (parts.ready) parts else null;
     while (read.queue(&access)) {
         try @import("../access.zig").runAs(&access, error.CorruptStore);
-        read.advance(&access) catch |err| {
+        read.advance(pressure) catch |err| {
             if (err != error.PartsPressureRequired) return err;
             const coverage = read.bytes_args;
             parts.deinit();

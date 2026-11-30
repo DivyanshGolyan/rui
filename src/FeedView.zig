@@ -310,21 +310,7 @@ fn keyed(self: *const Self, spot: selecting.Spot) ?Spot {
 }
 
 fn laidVisible(self: *const Self) Feed.Visible {
-    const first = self.drawn.first orelse return .{ .first = self.window.count };
-    if (first.key.order(resident.tail_key) == .eq) return .{ .first = self.window.count, .row = self.drawn.row, .pad = self.drawn.pad };
-    const index = self.window.indexOf(first.key) orelse return .{ .first = self.window.count };
-    const entry = self.window.entries[index];
-    const end = entry.offset + @min(first.offset, entry.length -| 1);
-    var offset = entry.offset;
-    var line: u32 = 0;
-    while (offset < end) {
-        const next = self.window.document.lineEnd(offset) + 1;
-        if (next > end) break;
-        offset = next;
-        line += 1;
-    }
-    const gap = if (self.window.document.lineEnd(offset) + 1 == entry.offset + entry.length) self.window.gapAfter(index) else 0;
-    return .{ .first = index, .line = line, .row = @min(self.drawn.row, self.window.lineRows(entry, self.layout(), offset, self.presentation()) + gap -| 1), .pad = self.drawn.pad };
+    return self.window.visibleFrom(self.drawn.first, self.drawn.row, self.drawn.pad, self.layout(), self.presentation());
 }
 
 fn rowPosition(self: *const Self, row: u16) ?viewport.Position {
@@ -606,10 +592,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         _ = self.cancelSelection();
     };
     const tail = if (self.props.tail) |child| try child.draw(ctx.withConstraints(.{}, ctx.max)) else null;
-    const last = if (self.window.count == 0) null else self.window.entries[self.window.count - 1];
-    const canonical_message = if (last) |entry| self.window.document.endsUserMessage(entry.offset + entry.length) else false;
-    const gap: u16 = if (canonical_message and tail != null and tail.?.size.height != 0) 1 else 0;
-    self.window.tail_rows = @as(u32, gap) + (if (tail) |child| child.size.height else 0);
+    const tail_height: u16 = if (tail) |child| child.size.height else 0;
+    const gap = self.window.placeTail(tail_height);
     const entries = self.window.layoutEntriesWith(self.layout(), self.presentation());
     const visible = self.anchor.visible(entries, self.size.height);
     var screen: vaxis.Screen = .{ .width = self.size.width, .height = self.size.height, .width_method = self.look.method, .buf = surface.buffer };
@@ -626,15 +610,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
     }
 
-    var first: ?resident.Point = null;
-    if (visible.first < self.window.count) {
-        const entry = self.window.entries[visible.first];
-        var offset = entry.offset;
-        for (0..visible.line) |_| offset = self.window.document.lineEnd(offset) + 1;
-        first = .{ .key = entry.key, .offset = offset - entry.offset };
-    } else if (visible.first < entries.len) first = .{ .key = resident.tail_key, .offset = 0 };
+    const first = self.window.topOf(visible);
     self.drawn = .{ .quote = self.quoteFrame(), .first = first, .row = visible.row, .pad = visible.pad, .width = self.size.width, .height = self.size.height, .visible = visible };
-    if (self.window.tail_rows != 0) {
+    if (@as(u32, gap) + tail_height != 0) {
         var row: i64 = visible.pad;
         for (entries[@min(visible.first, entries.len)..], @min(visible.first, entries.len)..) |entry, i| {
             if (entry.key.order(resident.tail_key) == .eq) {
@@ -1758,7 +1736,8 @@ fn activityGap() !void {
         if (gap != 0) {
             try std.testing.expectEqual(@as(usize, 1), frame.children.len);
             const row: usize = @intCast(frame.children[0].origin.row - 1);
-            const cap = frame.readCell(0, row - 1);
+            // The band starts at the centred column: x = (140 - 84) / 2 = 28 at 140 columns, 0 at 46.
+            const cap = frame.readCell(if (width == 140) 28 else 0, row - 1);
             if (colour) try std.testing.expectEqual(user_band, cap.style.bg) else try std.testing.expect(cap.style.reverse);
             for (0..width) |column| {
                 const cell = frame.readCell(column, row);

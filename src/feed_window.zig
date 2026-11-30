@@ -218,6 +218,34 @@ pub const Window = struct {
         return null;
     }
 
+    /// Whether an empty entry still stands for the message with this key (its answer has not arrived).
+    pub fn holdsPlaceholder(self: *const Window, message_key: [36]u8) bool {
+        for (self.entries[0..self.count]) |entry| {
+            const key = entry.message_key orelse continue;
+            if (entry.length == 0 and std.mem.eql(u8, &key, &message_key)) return true;
+        }
+        return false;
+    }
+
+    /// The open state a toggle of this tool row asks for; refuses to open a row past the open-rows cap.
+    pub fn toolToggle(self: *const Window, key: Key) error{OpenToolsFull}!bool {
+        const has = self.opened.has(key);
+        if (!has and self.opened.full()) return error.OpenToolsFull;
+        return !has;
+    }
+
+    /// Records the open state of a tool row and replaces its text when the row is resident; returns its index then.
+    /// A row that is not resident records the state and returns null. A text that does not fit leaves the state unchanged.
+    pub fn showTool(self: *Window, key: Key, open: bool, new_text: Text) Error!?usize {
+        const index = self.indexOf(key) orelse {
+            self.opened.set(key, open);
+            return null;
+        };
+        try self.replace(key, new_text);
+        self.opened.set(key, open);
+        return index;
+    }
+
     pub fn trim(self: *Window, drop_front: usize, drop_back: usize) void {
         if (drop_front != 0 or drop_back != 0) self.revision +%= 1;
         std.debug.assert(drop_front + drop_back <= self.count);
@@ -282,6 +310,45 @@ pub const Window = struct {
         self.tail_lines[0] = self.tail_rows;
         self.dimensions[self.count] = .{ .key = tail_key, .lines = &self.tail_lines };
         return self.dimensions[0 .. self.count + 1];
+    }
+
+    /// Reserves the tail's rows: a gap after a user message when the tail has height, then the tail's height.
+    /// Returns the gap so the caller can place the tail below it.
+    pub fn placeTail(self: *Window, height: u16) u1 {
+        const last = if (self.count == 0) null else self.entries[self.count - 1];
+        const gap: u1 = if (last) |entry| @intFromBool(height != 0 and self.document.endsUserMessage(entry.offset + entry.length)) else 0;
+        self.tail_rows = @as(u32, gap) + height;
+        return gap;
+    }
+
+    pub fn visibleFrom(self: *const Window, top: ?Point, row: u32, pad: u32, layout: viewport.Layout, presentation: Presentation) Feed.Visible {
+        const first = top orelse return .{ .first = self.count };
+        if (first.key.order(tail_key) == .eq) return .{ .first = self.count, .row = row, .pad = pad };
+        const index = self.indexOf(first.key) orelse return .{ .first = self.count };
+        const entry = self.entries[index];
+        const end = entry.offset + @min(first.offset, entry.length -| 1);
+        var offset = entry.offset;
+        var line: u32 = 0;
+        while (offset < end) {
+            const next = self.document.lineEnd(offset) + 1;
+            if (next > end) break;
+            offset = next;
+            line += 1;
+        }
+        const gap = if (self.document.lineEnd(offset) + 1 == entry.offset + entry.length) self.gapAfter(index) else 0;
+        return .{ .first = index, .line = line, .row = @min(row, self.lineRows(entry, layout, offset, presentation) + gap -| 1), .pad = pad };
+    }
+
+    /// The entry-and-offset point at the top of a visible range, or the tail when the range starts at it.
+    pub fn topOf(self: *const Window, visible: Feed.Visible) ?Point {
+        if (visible.first < self.count) {
+            const entry = self.entries[visible.first];
+            var offset = entry.offset;
+            for (0..visible.line) |_| offset = self.document.lineEnd(offset) + 1;
+            return .{ .key = entry.key, .offset = offset - entry.offset };
+        }
+        if (visible.first == self.count and self.tail_rows != 0) return .{ .key = tail_key, .offset = 0 };
+        return null;
     }
 
     pub fn lineRows(self: *const Window, entry: Stored, layout: viewport.Layout, offset: usize, presentation: Presentation) u16 {
@@ -755,28 +822,100 @@ test "feed_window open keys survive trimming either edge and reloading" {
     var window: Window = .{};
     try window.append(&.{ testEntry(10, "old tool"), testEntry(20, "middle"), testEntry(30, "new tool") });
     window.settle(.backward, true, .{ .complete = true, .low = .{ .position = 10 }, .high = .{ .position = 30 }, .at_start = true, .at_end = true });
-    for ([_]u64{ 10, 30 }) |position| window.opened.set(.{ .position = position }, true);
+    for ([_]u64{ 10, 30 }) |position| try testing.expect((try window.showTool(.{ .position = position }, true, .{ .bytes = "tool open" })) != null);
     window.trim(1, 1);
     try testing.expect(!window.at_start and !window.at_end);
     try testing.expectEqualDeep(@as(?Key, .{ .position = 20 }), window.low);
     try testing.expectEqualDeep(@as(?Key, .{ .position = 20 }), window.high);
     try window.prepend(&.{testEntry(10, "opened old tool")});
     try window.append(&.{testEntry(30, "opened new tool")});
-    for ([_]u64{ 10, 30 }) |position| try testing.expect(window.opened.has(.{ .position = position }));
+    for ([_]u64{ 10, 30 }) |position| try testing.expect(toolIsOpen(&window, .{ .position = position }));
     window.trim(3, 0);
     try window.append(&.{testEntry(10, "opened again")});
-    try testing.expect(window.opened.has(.{ .position = 10 }));
-    window.opened.set(.{ .position = 10 }, false);
-    try testing.expect(!window.opened.has(.{ .position = 10 }));
-    window.opened.set(.{ .position = 30, .ordinal = 1 }, true);
-    window.opened.set(.{ .position = 30 }, false);
-    try testing.expect(window.opened.has(.{ .position = 30, .ordinal = 1 }));
+    try testing.expect(toolIsOpen(&window, .{ .position = 10 }));
+    try testing.expectEqual(@as(?usize, 0), try window.showTool(.{ .position = 10 }, false, .{ .bytes = "closed again" }));
+    try testing.expect(!toolIsOpen(&window, .{ .position = 10 }));
+    try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 30, .ordinal = 1 }, true, .{ .bytes = "" }));
+    try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 30 }, false, .{ .bytes = "" }));
+    try testing.expect(toolIsOpen(&window, .{ .position = 30, .ordinal = 1 }));
     var position: u64 = 100;
-    while (!window.opened.full()) : (position += 1) window.opened.set(.{ .position = position }, true);
+    while (window.toolToggle(.{ .position = position })) |open| : (position += 1) {
+        try testing.expect(open);
+        try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = position }, open, .{ .bytes = "" }));
+    } else |err| try testing.expectEqual(error.OpenToolsFull, err);
     try testing.expectEqual(Opened.capacity, window.opened.count);
-    try testing.expect(window.opened.has(.{ .position = 30, .ordinal = 1 }));
-    window.opened.set(.{ .position = 100 }, false);
+    try testing.expectError(error.OpenToolsFull, window.toolToggle(.{ .position = position }));
+    try testing.expect(toolIsOpen(&window, .{ .position = 30, .ordinal = 1 }));
+    try testing.expectEqual(@as(?usize, null), try window.showTool(.{ .position = 100 }, false, .{ .bytes = "" }));
     try testing.expect(!window.opened.full());
+    try testing.expect(try window.toolToggle(.{ .position = position }));
+}
+
+fn toolIsOpen(window: *const Window, key: Key) bool {
+    const opening = window.toolToggle(key) catch return false;
+    return !opening;
+}
+
+test "feed_window showTool leaves the open state unchanged when the text does not fit" {
+    // Two resident entries near row_capacity fill most of the byte budget; a tool row
+    // whose expanded text would overflow byte_capacity must be refused and stay closed.
+    var window: Window = .{};
+    var large_a: [31744]u8 = undefined;
+    var large_b: [31744]u8 = undefined;
+    @memset(&large_a, 'x');
+    @memset(&large_b, 'x');
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = &large_a } },
+        .{ .key = .{ .position = 20 }, .text = .{ .bytes = &large_b } },
+        testEntry(30, "tool"),
+    });
+    var expanded: [31744]u8 = undefined;
+    @memset(&expanded, 'y');
+    try testing.expectError(error.WindowFull, window.showTool(.{ .position = 30 }, true, .{ .bytes = &expanded }));
+    try testing.expect(!toolIsOpen(&window, .{ .position = 30 }));
+    try testing.expectEqualStrings("tool\n", window.text(.{ .position = 30 }).bytes);
+}
+
+test "feed_window placeTail reserves a gap only after a user message" {
+    const terminal = @import("TerminalText.zig");
+    const row_text = @import("testing/row_text.zig");
+    var user: viewport.Sized(128, true) = .{};
+    try user.append(terminal.user_message_on ++ row_text.user_line ++ "hello\n" ++ terminal.user_message_off);
+    try user.prepare();
+    var window: Window = .{};
+    try window.append(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&user) }});
+    try testing.expectEqual(@as(u1, 1), window.placeTail(1));
+    const entries = window.layoutEntries(test_layout);
+    try testing.expectEqual(@as(usize, 2), entries.len);
+    try testing.expectEqualDeep(tail_key, entries[1].key);
+    try testing.expectEqualSlices(u32, &.{2}, entries[1].lines);
+    var assistant: Window = .{};
+    try assistant.append(&.{testEntry(10, "assistant\n")});
+    try testing.expectEqual(@as(u1, 0), assistant.placeTail(1));
+    try testing.expectEqualSlices(u32, &.{1}, assistant.layoutEntries(test_layout)[1].lines);
+    try testing.expectEqual(@as(u1, 0), window.placeTail(0));
+    try testing.expectEqual(@as(usize, 1), window.layoutEntries(test_layout).len);
+}
+
+test "feed_window topOf and visibleFrom round-trip a scroll point through the entries" {
+    var window: Window = .{};
+    try window.append(&.{ testEntry(10, "a\nb\nc"), testEntry(20, "d") });
+    _ = window.layoutEntries(test_layout);
+    try testing.expectEqualDeep(@as(?Point, .{ .key = .{ .position = 10 }, .offset = 4 }), window.topOf(.{ .first = 0, .line = 2 }));
+    try testing.expectEqualDeep(Feed.Visible{ .first = 0, .line = 2, .row = 0, .pad = 0 }, window.visibleFrom(.{ .key = .{ .position = 10 }, .offset = 4 }, 0, 0, test_layout, .{}));
+    try testing.expectEqualDeep(Feed.Visible{ .first = 2 }, window.visibleFrom(null, 0, 0, test_layout, .{}));
+    _ = window.placeTail(1);
+    try testing.expectEqualDeep(@as(?Point, .{ .key = tail_key, .offset = 0 }), window.topOf(.{ .first = 2 }));
+}
+
+test "feed_window holdsPlaceholder stands for a message until its text arrives" {
+    const key: [36]u8 = @splat('m');
+    var window: Window = .{};
+    try window.append(&.{.{ .key = .{ .position = 10 }, .text = .{ .bytes = "" }, .provisional = true, .message_key = key }});
+    try testing.expect(window.holdsPlaceholder(key));
+    try testing.expect(!window.holdsPlaceholder(@as([36]u8, @splat('n'))));
+    try window.replace(.{ .position = 10 }, .{ .bytes = "answer" });
+    try testing.expect(!window.holdsPlaceholder(key));
 }
 
 fn totalRows(entries: []const Feed.Entry) u64 {

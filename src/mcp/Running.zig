@@ -23,7 +23,28 @@ pub const Input = struct {
     timeout_ms: u64,
 };
 
-const State = union(enum) { active, init_failed: anyerror, done };
+const State = union(enum) {
+    active,
+    init_failed: anyerror,
+    done,
+
+    /// What happened to the call; each arm of `next` is one row of the table.
+    const Event = union(enum) {
+        init_ok,
+        init_failed: anyerror,
+        ended,
+        dropped,
+    };
+
+    /// The one decision table. An event the state does not take leaves it as it is.
+    fn next(state: State, event: Event) State {
+        return switch (event) {
+            .init_ok => if (state == .done) .active else state,
+            .init_failed => |err| if (state == .done) .{ .init_failed = err } else state,
+            .ended, .dropped => .done,
+        };
+    }
+};
 
 call: Call = undefined,
 gpa: Allocator,
@@ -63,15 +84,21 @@ pub fn start(self: *Running, gpa: Allocator, input: Input, now_ms: u64) error{Ou
         .request = self.request,
         .answer = self.answer,
     }) catch |err| {
-        self.state = .{ .init_failed = err };
+        self.transition(.{ .init_failed = err });
         return;
     };
-    self.state = .active;
+    self.transition(.init_ok);
+}
+
+/// The one writer of `state`: leaving `active` releases the call.
+fn transition(self: *Running, event: State.Event) void {
+    const next = State.next(self.state, event);
+    if (self.state == .active and next != .active) self.call.deinit();
+    self.state = next;
 }
 
 pub fn deinit(self: *Running) void {
-    if (self.state == .active) self.call.deinit();
-    self.state = .done;
+    self.transition(.dropped);
     pages.unmapZeroed(self.answer);
     self.gpa.free(self.request);
     self.gpa.free(self.scratch);
@@ -117,9 +144,50 @@ pub fn poll(self: *Running, now_ms: u64) ?result_text.Ended {
 }
 
 fn finish(self: *Running, ending: result_text.Ending) result_text.Ended {
-    if (self.state == .active) self.call.deinit();
-    self.state = .done;
+    self.transition(.ended);
     return .{ .server_name = self.server_name, .ended = ending };
+}
+
+test "EXR-118 a call dropped while active is released: the peer sees it close and the stream is done" {
+    const gpa = std.testing.allocator;
+    const running = try gpa.create(Running);
+    defer gpa.destroy(running);
+    var script: Script = .{ .reply = "", .hold_reply = true };
+    try script.start();
+    defer script.stop();
+    {
+        try running.start(gpa, testInput(script.port), 0);
+        defer running.deinit();
+        const Sent = struct {
+            running: *Running,
+            script: *Script,
+            fn check(self: *@This()) !bool {
+                try std.testing.expectEqual(null, self.running.poll(1));
+                return self.script.request_received.load(.acquire);
+            }
+        };
+        var sent: Sent = .{ .running = running, .script = &script };
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &sent, Sent.check);
+    }
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &script.connection_closed, test_poll.isSet);
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), running.fd());
+    try std.testing.expectEqual(@as(i16, 0), running.events());
+    try std.testing.expectEqual(null, running.poll(1));
+}
+
+test "EXR-118 a start that failed before sending is dropped unpolled without leaking its buffers" {
+    const gpa = std.testing.allocator;
+    const running = try gpa.create(Running);
+    defer gpa.destroy(running);
+    var input = testInput(1);
+    const huge = try gpa.alloc(u8, request_margin * 2);
+    defer gpa.free(huge);
+    @memset(huge, 's');
+    input.caller.session_id = huge;
+    try running.start(gpa, input, 0);
+    running.deinit();
+    try std.testing.expectEqual(null, running.poll(0));
+    try std.testing.expectEqual(@as(usize, 0), running.answer.len);
 }
 
 const Script = @import("test_server.zig");
@@ -217,8 +285,9 @@ test "Running records request preparation failures for the service path" {
     input.caller.session_id = huge;
     try running.start(gpa, input, 0);
     defer running.deinit();
-    try std.testing.expectEqual(error.NoRoom, running.state.init_failed);
-    try std.testing.expectEqual(result_text.Code.spawn_failed, result_text.classify(running.poll(0).?.ended));
+    const ended = running.poll(0).?.ended;
+    try std.testing.expectEqual(error.NoRoom, ended.not_sent);
+    try std.testing.expectEqual(result_text.Code.spawn_failed, result_text.classify(ended));
 }
 
 test "Running deadline cancels a sent call and the holding peer observes close" {

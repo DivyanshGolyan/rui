@@ -68,8 +68,30 @@ pub fn revert(self: *Editor, bytes: []const u8, caret: usize) void {
     if (pasting_now) _ = self.beginPaste();
 }
 
+/// Puts back a saved draft with the refusal it held; the text must fit.
+pub fn restore(self: *Editor, bytes: []const u8, caret: usize, refusal: ?keymap.Refusal) void {
+    std.debug.assert(self.set(bytes, caret) == null);
+    self.rejected = refusal;
+}
+
 pub fn pasting(self: *const Editor) bool {
     return self.area.paste_state != null;
+}
+
+/// Whether text inserted at the caret can land now: no refusal held, no paste running, no partial scalar pending.
+pub fn takesInsertion(self: *const Editor) bool {
+    return self.rejected == null and !self.pasting() and self.area.partial_length == 0;
+}
+
+pub const Drawn = struct { surface: vaxis.vxfw.Surface, shown: TextArea.View };
+
+/// Draws the draft in the given look; `shown` names the visible rows and how many hide above and below.
+pub fn draw(self: *Editor, ctx: vaxis.vxfw.DrawContext, style: vaxis.Style, method: vaxis.gwidth.Method) std.mem.Allocator.Error!Drawn {
+    self.area.style = style;
+    self.area.show_cursor = true;
+    self.area.width_method = method;
+    const surface = try self.area.draw(ctx);
+    return .{ .surface = surface, .shown = self.area.viewport() };
 }
 
 pub fn blur(self: *Editor) KeyOutcome {
@@ -272,7 +294,7 @@ fn insert(self: *Editor, bytes: []const u8, multiline: bool) KeyOutcome {
 
 pub fn insertMultiline(self: *Editor, gpa: std.mem.Allocator, bytes: []const u8) std.mem.Allocator.Error!KeyOutcome {
     if (self.rejected) |why| return .{ .refused = why };
-    if (self.pasting() or self.area.partial_length != 0) return .{ .refused = .edit_rejected };
+    if (!self.takesInsertion()) return .{ .refused = .edit_rejected };
     if (bytes.len > self.area.buffer.len - self.text().len) return .{ .refused = .overflow };
     if (bytes.len == 0) return .none;
     const caret = self.cursor();
@@ -1098,4 +1120,48 @@ test "quote insertion refuses active paste partial input and rejected drafts wit
         try std.testing.expectEqual(refusal, editor.rejected);
         try std.testing.expectEqual(was_pasting, editor.pasting());
     }
+}
+
+test "DraftEditor takesInsertion holds only with no refusal, no paste and no partial scalar" {
+    var storage: [8]u8 = undefined;
+    var editor: Editor = .initText(&storage, "ab", 2);
+    try std.testing.expect(editor.takesInsertion());
+
+    editor.restore("ab", 2, .invalid);
+    try std.testing.expect(!editor.takesInsertion());
+    try std.testing.expectEqual(KeyOutcome{ .refused = .invalid }, try editor.insertMultiline(std.testing.allocator, "x"));
+    editor.release();
+    try std.testing.expect(editor.takesInsertion());
+
+    var stream: Typing = .{};
+    _ = stream.send(&editor, "\x1b[200~x");
+    try std.testing.expect(editor.pasting());
+    try std.testing.expect(!editor.takesInsertion());
+    try std.testing.expectEqual(KeyOutcome{ .refused = .edit_rejected }, try editor.insertMultiline(std.testing.allocator, "x"));
+    _ = stream.send(&editor, "\x1b[201~");
+    try std.testing.expect(editor.takesInsertion());
+
+    // A lone lead byte never reaches the editor through the event parser (it waits for the rest of
+    // the scalar), so the partial state is built the way the partial-character tests build it.
+    _ = editor.settle(editor.area.apply(.{ .insert = .{ .bytes = "\xc3", .origin = .typed } }), false);
+    try std.testing.expect(editor.area.partial_length != 0);
+    try std.testing.expect(!editor.takesInsertion());
+    try std.testing.expectEqual(KeyOutcome{ .refused = .edit_rejected }, try editor.insertMultiline(std.testing.allocator, "x"));
+}
+
+test "DraftEditor restore puts back the draft and its refusal, and counts edits as set does" {
+    var storage: [8]u8 = undefined;
+    var editor: Editor = .initText(&storage, "", 0);
+    var plain_storage: [8]u8 = undefined;
+    var plain: Editor = .initText(&plain_storage, "", 0);
+    editor.restore("abc", 1, .overflow);
+    _ = plain.set("abc", 1);
+    try std.testing.expectEqualStrings("abc", editor.text());
+    try std.testing.expectEqual(@as(usize, 1), editor.cursor());
+    try std.testing.expectEqual(plain.edits, editor.edits);
+    try std.testing.expectEqual(@as(?keymap.Refusal, .overflow), editor.rejected);
+
+    var stream: Typing = .{};
+    try std.testing.expectEqual(KeyOutcome{ .refused = .overflow }, stream.send(&editor, "\r"));
+    try std.testing.expectEqualStrings("abc", editor.text());
 }

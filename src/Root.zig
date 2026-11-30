@@ -70,7 +70,6 @@ focus_frame: app_input.Frame = .{},
 drawn_focus: [std.enums.values(app_input.Target).len]Candidate = undefined,
 focus_rects: [std.enums.values(app_input.Target).len]?FocusRect = @splat(null),
 list: vxfw.Widget,
-divider: ?Split.Divider = null,
 bottom: @import("draft_layout.zig").FixedBottom = @import("draft_layout.zig").fixedBottom(0, 0, .overview),
 session: ?vxfw.Widget = null,
 session_keys: ?Keys = null,
@@ -479,10 +478,10 @@ fn appendFocus(self: *Self, candidate: Candidate) void {
 }
 
 fn expectDividerUnchanged(split_frame: vxfw.Surface) !void {
-    const divider = split_frame.children[1].surface;
-    for (divider.buffer) |cell| {
-        try std.testing.expectEqualStrings("┆", cell.char.grapheme);
-        try std.testing.expect(cell.style.eql(@import("widgets/Stitch.zig").cell(true, .vertical, .{}).style));
+    const rule = split_frame.children[1].surface;
+    for (rule.buffer) |cell| {
+        try std.testing.expectEqualStrings("│", cell.char.grapheme);
+        try std.testing.expect(cell.style.eql(@import("widgets/Rule.zig").cell(true, .vertical, .{}).style));
     }
 }
 
@@ -584,7 +583,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             .left_width = list_width,
             .min_width = 0,
             .narrow = .right,
-            .divider = self.divider,
+            .divider = self.divider(),
         };
         break :split try split.widget().draw(main_ctx);
     } else try pane.draw(main_ctx);
@@ -641,6 +640,13 @@ fn backgroundWidget(self: *Self) vxfw.Widget {
 
 fn appCaps(self: *const Self) Caps {
     return if (self.settings_page.backend) |backend| backend.caps(backend.context) else .{};
+}
+
+/// The rule between list and main pane in the app's look; the Split default while no settings backend gives the look.
+fn divider(self: *const Self) ?Split.Divider {
+    const backend = self.settings_page.backend orelse return null;
+    const cell = @import("widget_style.zig").line(backend.caps(backend.context), .vertical);
+    return .{ .grapheme = cell.char.grapheme, .style = cell.style };
 }
 
 fn inert(owner: vxfw.Widget) bool {
@@ -706,7 +712,7 @@ test "App root keeps the overview whole and places the list beside an open child
                 try std.testing.expectEqual(vxfw.RelativePoint{ .row = 0, .col = 0 }, layout.children[0].origin);
                 try std.testing.expectEqual(@as(u16, 40), layout.children[0].surface.size.width);
                 try std.testing.expectEqual(@as(i17, 40), layout.children[1].origin.col);
-                try std.testing.expectEqualStrings("┆", layout.children[1].surface.buffer[0].char.grapheme);
+                try std.testing.expectEqualStrings("│", layout.children[1].surface.buffer[0].char.grapheme);
                 try std.testing.expectEqual(vxfw.RelativePoint{ .row = 0, .col = 41 }, layout.children[2].origin);
                 try std.testing.expectEqual(size.width - 41, layout.children[2].surface.size.width);
                 try std.testing.expect(layout.children[2].surface.widget.eql(if (active) opened.widget() else whole.widget()));
@@ -1275,19 +1281,22 @@ test "Sign-in is centered above the covered screen across every small bound" {
             try std.testing.expectEqual(@as(usize, if (framed) 2 else 1), cover.children.len);
             if (framed) {
                 const edge = cover.children[1];
-                const across = if (unicode) "┄" else "-";
-                const upright = if (unicode) "┆" else "|";
+                const top = if (unicode) "▁" else "-";
+                const bottom = if (unicode) "▔" else "-";
+                const left = if (unicode) "▕" else "|";
+                const right = if (unicode) "▏" else "|";
                 const w = edge.surface.size.width;
+                const h = edge.surface.size.height;
                 try std.testing.expect(edge.z_index < dialog.z_index);
                 try std.testing.expectEqual(dialog.origin.row - 2, edge.origin.row);
                 try std.testing.expectEqual(dialog.origin.col - 3, edge.origin.col);
                 try std.testing.expectEqual(vxfw.Size{ .width = dialog.surface.size.width + 6, .height = dialog.surface.size.height + 4 }, edge.surface.size);
-                for (0..w) |col| try std.testing.expect(edge.surface.buffer[col].char.grapheme.len == 0 or std.mem.eql(u8, edge.surface.buffer[col].char.grapheme, " "));
-                try std.testing.expectEqualStrings(across, edge.surface.readCell(1, 1).char.grapheme);
-                try std.testing.expectEqualStrings(across, edge.surface.readCell(w - 2, edge.surface.size.height - 2).char.grapheme);
-                try std.testing.expectEqualStrings(upright, edge.surface.readCell(1, 2).char.grapheme);
-                try std.testing.expectEqualStrings(upright, edge.surface.readCell(w - 2, 2).char.grapheme);
-                try std.testing.expect(edge.surface.readCell(0, 2).char.grapheme.len == 0 or std.mem.eql(u8, edge.surface.readCell(0, 2).char.grapheme, " "));
+                for ([_]usize{ 0, w - 1 }) |col| try std.testing.expect(edge.surface.buffer[col].char.grapheme.len == 0 or std.mem.eql(u8, edge.surface.buffer[col].char.grapheme, " "));
+                try std.testing.expectEqualStrings(top, edge.surface.readCell(1, 0).char.grapheme);
+                try std.testing.expectEqualStrings(bottom, edge.surface.readCell(w - 2, h - 1).char.grapheme);
+                try std.testing.expectEqualStrings(left, edge.surface.readCell(0, 2).char.grapheme);
+                try std.testing.expectEqualStrings(right, edge.surface.readCell(w - 1, 2).char.grapheme);
+                try std.testing.expect(edge.surface.readCell(0, 0).char.grapheme.len == 0 or std.mem.eql(u8, edge.surface.readCell(0, 0).char.grapheme, " "));
                 try std.testing.expect(edge.origin.row >= 0 and edge.origin.col >= 0);
                 try std.testing.expect(edge.origin.row + edge.surface.size.height <= height and edge.origin.col + edge.surface.size.width <= width);
                 if (!unicode) for (edge.surface.buffer) |cell| for (cell.char.grapheme) |byte| try std.testing.expect(byte < 128);
@@ -1754,4 +1763,36 @@ test "Root routes Keys scrolling to Settings over a retained multiline draft" {
         try std.testing.expectEqual(@as(usize, 7), editor.cursor());
         try std.testing.expect(root.input.layer.settingsOpen());
     }
+}
+
+test "Root draws the split rule in the look its settings backend gives" {
+    const Backend = struct {
+        fn read(_: *anyopaque) !@import("preferences.zig").Values {
+            return .{};
+        }
+        fn save(_: *anyopaque, _: @import("preferences.zig").Edit) !void {}
+        fn saveState(_: *anyopaque) AppSettings.SaveState {
+            return .pending;
+        }
+        fn upgrade(_: *anyopaque) !void {}
+        fn run(_: *anyopaque) ?@import("upgrade_status.zig").Run {
+            return null;
+        }
+        fn caps(_: *anyopaque) Caps {
+            return .{ .unicode = false };
+        }
+    };
+    var context: u8 = 0;
+    const pane: vxfw.Text = .{ .text = "" };
+    var root: Self = .{
+        .overview = pane.widget(),
+        .list = pane.widget(),
+        .session = pane.widget(),
+        .settings_page = .{ .backend = .{ .context = &context, .read = Backend.read, .save = Backend.save, .save_state = Backend.saveState, .upgrade = Backend.upgrade, .run = Backend.run, .caps = Backend.caps } },
+    };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    root.input.area = .main;
+    const frame = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = split_at, .height = 26 }, .cell_size = .{} });
+    try std.testing.expectEqualStrings("|", frame.children[0].surface.children[1].surface.buffer[0].char.grapheme);
 }

@@ -650,7 +650,7 @@ const DisplayCapture = struct {
     offset: u64 = 0,
 
     pub fn feed(self: *@This(), bytes: []const u8) !void {
-        if (self.task.cancellation.stopped.load(.acquire)) return error.Cancelled;
+        try self.task.requests().check();
         try self.file.writePositionalAll(self.task.io, bytes, self.offset);
         self.offset += bytes.len;
     }
@@ -684,7 +684,7 @@ const RowCapture = struct {
     }
 
     fn write(self: *@This(), raw: []const u8) !void {
-        if (self.task.cancellation.stopped.load(.acquire)) return error.Cancelled;
+        try self.task.requests().check();
         if (raw.len == 0 or self.cut) return;
         const bytes = raw;
         const fit = bytes[0..@intCast(@min(bytes.len, feed_window.row_capacity - notice_capacity - self.length))];
@@ -748,7 +748,7 @@ const RowCapture = struct {
     }
 
     fn retainSummary(self: *@This(), value: View.Collapsed, bytes: []const u8, limit: u64) !bool {
-        if (self.task.cancellation.stopped.load(.acquire)) return error.Cancelled;
+        try self.task.requests().check();
         if (self.row.collapsed_count == self.row.collapsed_targets.len or bytes.len > limit - self.length) return false;
         try self.file.writePositionalAll(self.task.io, bytes, self.start + self.length);
         self.length += bytes.len;
@@ -1088,9 +1088,8 @@ test "SUI-137 a retargeted Store cannot reconcile another Store's same key" {
 pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     try job.files.inspection.setLength(task.io, 0);
-    try task.io.vtable.fileSeekTo(task.io.userdata, job.files.inspection, 0);
     var buffer: [4096]u8 = undefined;
-    var output = job.files.inspection.writerStreaming(task.io, &buffer);
+    var output = job.files.inspection.writer(task.io, &buffer);
     std.debug.assert(job.inspection_kind == .requests);
     const paths = if (job.configure_count != 0) try client.resolveClientPaths(task.io, job.store) else null;
     const store = if (paths) |*selected| selected.selector() else job.store;

@@ -304,7 +304,7 @@ fn expectMalformedPressurePreparationForTesting(storage: *Store, session: []cons
     var read = admission.CompactionRead.init(session, std.math.maxInt(i64), connection.Name.parse("codex").?, .@"openai-responses/2", "model-a", @import("../../model_capability.zig").compactionPolicy("model-a", true, 1000, 0));
     while (read.queue(&access)) {
         try @import("../access.zig").runAs(&access, error.CorruptStore);
-        read.advance(&access) catch |err| {
+        read.advance(null) catch |err| {
             if (err != error.PartsPressureRequired) return err;
             return;
         };

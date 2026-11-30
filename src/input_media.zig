@@ -198,7 +198,18 @@ fn crcByte(initial: u32, byte: u8) u32 {
 }
 
 const Jpeg = struct {
-    stage: enum { marker_start, marker, length_hi, length_lo, payload, entropy, entropy_marker, done } = .marker_start,
+    const Stage = enum { marker_start, marker, length_hi, length_lo, payload, entropy, entropy_marker, done };
+    const TablePhase = enum { header, quant, counts, symbols };
+
+    /// What one byte did: the stage and table phase it leaves the stream in, and the
+    /// frame dimensions when it closed a frame header.
+    const Move = struct {
+        stage: Stage,
+        phase: TablePhase,
+        dimensions: ?[2]u32 = null,
+    };
+
+    stage: Stage = .marker_start,
     marker: u8 = 0,
     length: u16 = 0,
     at: u16 = 0,
@@ -219,7 +230,7 @@ const Jpeg = struct {
     scans: u32 = 0,
     scan_bytes: u64 = 0,
     restart_interval: u16 = 0,
-    table_phase: enum { header, quant, counts, symbols } = .header,
+    table_phase: TablePhase = .header,
     table_id: u3 = 0,
     table_precision: u1 = 0,
     table_high: u8 = 0,
@@ -239,62 +250,65 @@ const Jpeg = struct {
         set[id / 8] |= @as(u8, 1) << @intCast(id % 8);
     }
 
-    fn startMarker(self: *Jpeg, byte: u8) Error!void {
-        if (byte == 0xff) return;
+    fn moveTo(self: *const Jpeg, stage: Stage) Move {
+        return .{ .stage = stage, .phase = self.table_phase };
+    }
+
+    fn startMarker(self: *Jpeg, byte: u8) Error!Stage {
+        if (byte == 0xff) return .marker;
         if (byte == 0xd9) {
             if (!self.frame or self.scans == 0 or self.scan_bytes == 0 or !std.mem.eql(u8, &self.component_ids, &self.covered_ids)) return error.MalformedImage;
-            self.stage = .done;
-            return;
+            return .done;
         }
         if (byte == 0x00 or byte == 0xd8 or byte == 0x01 or (byte >= 0xd0 and byte <= 0xd7)) return error.MalformedImage;
         if (!((byte >= 0xe0 and byte <= 0xef) or byte == 0xfe or byte == 0xc0 or byte == 0xc1 or byte == 0xc2 or byte == 0xc4 or byte == 0xdb or byte == 0xda or byte == 0xdd)) return error.UnsupportedImage;
         self.marker = byte;
-        self.stage = .length_hi;
+        return .length_hi;
     }
 
-    fn feed(self: *Jpeg, byte: u8) Error!?[2]u32 {
+    /// The one decision table: the stage and table phase that each byte moves the stream to.
+    fn step(self: *Jpeg, byte: u8) Error!Move {
         switch (self.stage) {
             .done => return error.MalformedImage,
             .marker_start => {
                 if (byte != 0xff) return error.MalformedImage;
-                self.stage = .marker;
+                return self.moveTo(.marker);
             },
-            .marker => try self.startMarker(byte),
+            .marker => return self.moveTo(try self.startMarker(byte)),
             .length_hi => {
                 self.length = @as(u16, byte) << 8;
-                self.stage = .length_lo;
+                return self.moveTo(.length_lo);
             },
             .length_lo => {
                 self.length |= byte;
                 if (self.length < 2) return error.MalformedImage;
                 self.length -= 2;
                 self.at = 0;
-                self.table_phase = .header;
                 self.scan_ids = @splat(0);
                 self.scan_quant = 0;
                 self.scan_dc = 0;
                 self.scan_ac = 0;
-                self.stage = .payload;
-                if (self.length == 0) return self.endSegment();
+                if (self.length == 0) return self.endSegment(.header);
+                return .{ .stage = .payload, .phase = .header };
             },
             .payload => {
                 if (self.at < self.prefix.len) self.prefix[self.at] = byte;
-                if (self.marker == 0xdb or self.marker == 0xc4) try self.tableByte(byte);
+                var phase = self.table_phase;
+                if (self.marker == 0xdb or self.marker == 0xc4) phase = try self.tableByte(byte);
                 if (self.marker == 0xc0 or self.marker == 0xc1 or self.marker == 0xc2) try self.frameByte(byte);
                 if (self.marker == 0xda) try self.scanByte(byte);
                 self.at += 1;
-                if (self.at == self.length) return self.endSegment();
+                if (self.at == self.length) return self.endSegment(phase);
+                return .{ .stage = .payload, .phase = phase };
             },
             .entropy => {
-                if (byte == 0xff) {
-                    self.stage = .entropy_marker;
-                } else {
-                    self.scan_bytes += 1;
-                    self.scan_data = true;
-                }
+                if (byte == 0xff) return self.moveTo(.entropy_marker);
+                self.scan_bytes += 1;
+                self.scan_data = true;
+                return self.moveTo(.entropy);
             },
             .entropy_marker => {
-                if (byte == 0xff) return null;
+                if (byte == 0xff) return self.moveTo(.entropy_marker);
                 if (byte == 0 or (byte >= 0xd0 and byte <= 0xd7)) {
                     if (byte != 0) {
                         if (self.restart_interval == 0 or byte - 0xd0 != self.next_restart) return error.MalformedImage;
@@ -303,14 +317,20 @@ const Jpeg = struct {
                         self.scan_bytes += 1;
                         self.scan_data = true;
                     }
-                    self.stage = .entropy;
-                } else {
-                    if (!self.scan_data) return error.MalformedImage;
-                    try self.startMarker(byte);
+                    return self.moveTo(.entropy);
                 }
+                if (!self.scan_data) return error.MalformedImage;
+                return self.moveTo(try self.startMarker(byte));
             },
         }
-        return null;
+    }
+
+    /// The only writer of `stage` and `table_phase`: each byte is one move.
+    fn feed(self: *Jpeg, byte: u8) Error!?[2]u32 {
+        const move = try self.step(byte);
+        self.stage = move.stage;
+        self.table_phase = move.phase;
+        return move.dimensions;
     }
 
     fn frameByte(self: *Jpeg, byte: u8) Error!void {
@@ -351,7 +371,7 @@ const Jpeg = struct {
         } else self.trailer[self.at - (self.length - 3)] = byte;
     }
 
-    fn tableByte(self: *Jpeg, byte: u8) Error!void {
+    fn tableByte(self: *Jpeg, byte: u8) Error!TablePhase {
         switch (self.table_phase) {
             .header => {
                 if (byte & 15 > 3 or byte >> 4 > 1) return error.MalformedImage;
@@ -359,14 +379,13 @@ const Jpeg = struct {
                 self.table_precision = @intCast(byte >> 4);
                 if (self.marker == 0xdb) {
                     self.table_left = @as(u16, 64) << self.table_precision;
-                    self.table_phase = .quant;
-                } else {
-                    self.table_left = 16;
-                    self.table_symbols = 0;
-                    self.table_slots = 1;
-                    self.symbol_ids = @splat(0);
-                    self.table_phase = .counts;
+                    return .quant;
                 }
+                self.table_left = 16;
+                self.table_symbols = 0;
+                self.table_slots = 1;
+                self.symbol_ids = @splat(0);
+                return .counts;
             },
             .quant => {
                 if (self.table_precision == 0) {
@@ -375,10 +394,9 @@ const Jpeg = struct {
                     self.table_high = byte;
                 } else if (self.table_high == 0 and byte == 0) return error.MalformedImage;
                 self.table_left -= 1;
-                if (self.table_left == 0) {
-                    self.quant_tables |= @as(u8, 1) << self.table_id;
-                    self.table_phase = .header;
-                }
+                if (self.table_left != 0) return .quant;
+                self.quant_tables |= @as(u8, 1) << self.table_id;
+                return .header;
             },
             .counts => {
                 self.table_slots *= 2;
@@ -387,34 +405,35 @@ const Jpeg = struct {
                 self.table_symbols += byte;
                 if (self.table_symbols > 256) return error.MalformedImage;
                 self.table_left -= 1;
-                if (self.table_left == 0) {
-                    if (self.table_symbols == 0) return error.MalformedImage;
-                    self.table_left = self.table_symbols;
-                    self.table_phase = .symbols;
-                }
+                if (self.table_left != 0) return .counts;
+                if (self.table_symbols == 0) return error.MalformedImage;
+                self.table_left = self.table_symbols;
+                return .symbols;
             },
             .symbols => {
                 if (has(&self.symbol_ids, byte)) return error.MalformedImage;
                 include(&self.symbol_ids, byte);
                 if (self.table_precision == 0 and byte > 15) return error.MalformedImage;
                 self.table_left -= 1;
-                if (self.table_left == 0) {
-                    if (self.table_precision == 0) self.dc_tables |= @as(u8, 1) << self.table_id else self.ac_tables |= @as(u8, 1) << self.table_id;
-                    self.table_phase = .header;
-                }
+                if (self.table_left != 0) return .symbols;
+                if (self.table_precision == 0) self.dc_tables |= @as(u8, 1) << self.table_id else self.ac_tables |= @as(u8, 1) << self.table_id;
+                return .header;
             },
         }
     }
 
-    fn endSegment(self: *Jpeg) Error!?[2]u32 {
-        self.stage = .marker_start;
+    fn endSegment(self: *Jpeg, phase: TablePhase) Error!Move {
         switch (self.marker) {
             0xc0, 0xc1, 0xc2 => {
                 if (self.length < 6 or self.components == 0) return error.MalformedImage;
                 if (self.prefix[0] != 8 and !(self.marker != 0xc0 and self.prefix[0] == 12)) return error.MalformedImage;
                 self.frame = true;
                 self.progressive = self.marker == 0xc2;
-                return .{ std.mem.readInt(u16, self.prefix[3..5], .big), std.mem.readInt(u16, self.prefix[1..3], .big) };
+                return .{
+                    .stage = .marker_start,
+                    .phase = phase,
+                    .dimensions = .{ std.mem.readInt(u16, self.prefix[3..5], .big), std.mem.readInt(u16, self.prefix[1..3], .big) },
+                };
             },
             0xda => {
                 if (self.length < 4) return error.MalformedImage;
@@ -432,17 +451,17 @@ const Jpeg = struct {
                 self.scans = std.math.add(u32, self.scans, 1) catch return error.ImageResourceLimit;
                 self.scan_data = false;
                 self.next_restart = 0;
-                self.stage = .entropy;
+                return .{ .stage = .entropy, .phase = phase };
             },
             0xdd => {
                 if (self.length != 2) return error.MalformedImage;
                 self.restart_interval = std.mem.readInt(u16, self.prefix[0..2], .big);
             },
-            0xdb => if (self.length < 65 or self.table_phase != .header) return error.MalformedImage,
-            0xc4 => if (self.length < 18 or self.table_phase != .header) return error.MalformedImage,
+            0xdb => if (self.length < 65 or phase != .header) return error.MalformedImage,
+            0xc4 => if (self.length < 18 or phase != .header) return error.MalformedImage,
             else => {},
         }
-        return null;
+        return .{ .stage = .marker_start, .phase = phase };
     }
 };
 
@@ -455,6 +474,93 @@ const jpeg_tables = "\xff\xdb\x00\x43\x00" ++ "\x01\x01\x01\x01\x01\x01\x01\x01\
     "\xff\xc4\x00\x26\x00\x01" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++ "\x00\x10\x01" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00" ++ "\x00";
 const jpeg_fixture = "\xff\xd8" ++ jpeg_tables ++ "\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00" ++
     "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00\x01\xff\x00\x02\xff\xd9";
+
+const JpegRow = struct {
+    from: Jpeg.Stage,
+    from_phase: Jpeg.TablePhase,
+    prefix: []const u8,
+    byte: u8,
+    /// Each row is a whole image: the SOI, then `prefix`, then `byte`. The destination stage is not
+    /// read from private fields; a wrong destination changes whether a later byte of a scan is refused.
+    err: ?Error = null,
+};
+
+const jpeg_frame = "\xff\xc0\x00\x0b\x08\x00\x02\x00\x03\x01\x01\x11\x00";
+const jpeg_sos = "\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00";
+// Jpeg.feed starts after the Scanner has consumed the SOI signature, so the bodies here omit it.
+const jpeg_scanned = jpeg_tables ++ jpeg_frame ++ jpeg_sos;
+const jpeg_dht_counts = "\xff\xc4\x00\x26\x00\x01" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
+
+const jpeg_rows = [_]JpegRow{
+    .{ .from = .marker_start, .from_phase = .header, .prefix = "", .byte = 0xff },
+    .{ .from = .marker_start, .from_phase = .header, .prefix = "", .byte = 0x00, .err = error.MalformedImage },
+    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0xdb },
+    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0xff },
+    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0x02, .err = error.UnsupportedImage },
+    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0x00, .err = error.MalformedImage },
+    .{ .from = .length_hi, .from_phase = .header, .prefix = "\xff\xdb", .byte = 0x00 },
+    .{ .from = .length_lo, .from_phase = .header, .prefix = "\xff\xdb\x00", .byte = 0x43 },
+    .{ .from = .length_lo, .from_phase = .header, .prefix = "\xff\xdb\x00", .byte = 0x01, .err = error.MalformedImage },
+    .{ .from = .payload, .from_phase = .header, .prefix = "\xff\xdb\x00\x43", .byte = 0x00 },
+    .{ .from = .payload, .from_phase = .quant, .prefix = "\xff\xdb\x00\x43\x00", .byte = 0x01 },
+    .{ .from = .payload, .from_phase = .quant, .prefix = "\xff\xdb\x00\x43\x00", .byte = 0x00, .err = error.MalformedImage },
+    .{ .from = .payload, .from_phase = .quant, .prefix = jpeg_tables[0..68], .byte = jpeg_tables[68] },
+    .{ .from = .payload, .from_phase = .header, .prefix = "\xff\xc4\x00\x26", .byte = 0x00 },
+    .{ .from = .payload, .from_phase = .counts, .prefix = jpeg_dht_counts[0..20], .byte = jpeg_dht_counts[20] },
+    .{ .from = .payload, .from_phase = .counts, .prefix = "\xff\xc4\x00\x26\x00", .byte = 0x02, .err = error.MalformedImage },
+    .{ .from = .payload, .from_phase = .symbols, .prefix = jpeg_dht_counts, .byte = 0x00 },
+    .{ .from = .payload, .from_phase = .symbols, .prefix = jpeg_dht_counts, .byte = 0x10, .err = error.MalformedImage },
+    .{ .from = .payload, .from_phase = .header, .prefix = jpeg_frame[0..9], .byte = 0x00, .err = error.MalformedImage },
+    .{ .from = .payload, .from_phase = .header, .prefix = jpeg_frame[0..9], .byte = 0x01 },
+    .{ .from = .payload, .from_phase = .header, .prefix = jpeg_frame[0..12], .byte = jpeg_frame[12] },
+    .{ .from = .entropy, .from_phase = .header, .prefix = jpeg_scanned, .byte = 0x01 },
+    .{ .from = .entropy, .from_phase = .header, .prefix = jpeg_scanned, .byte = 0xff },
+    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\xff", .byte = 0x00 },
+    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\xff", .byte = 0xff },
+    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\xff", .byte = 0xd9, .err = error.MalformedImage },
+    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\x01\xff", .byte = 0xd9 },
+    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\x01\xff", .byte = 0xc4 },
+    .{ .from = .done, .from_phase = .header, .prefix = jpeg_fixture[2..], .byte = 0x00, .err = error.MalformedImage },
+};
+
+/// The first error a scan of `bytes` meets when fed `window` bytes at a time, or null when none.
+fn firstError(bytes: []const u8, window: usize) ?Error {
+    var scanner = Scanner.init(bytes.len, null, .{}) catch |err| return err;
+    var at: usize = 0;
+    while (at < bytes.len) {
+        var allowance = window;
+        at += scanner.advance(bytes[at..], &allowance) catch |err| return err;
+    }
+    return null;
+}
+
+test "CM-82 a JPEG scan accepts or refuses each byte as its row says, one byte at a time or all at once" {
+    for (jpeg_rows) |row| {
+        var buffer: [512]u8 = undefined;
+        const soi = "\xff\xd8";
+        @memcpy(buffer[0..soi.len], soi);
+        @memcpy(buffer[soi.len..][0..row.prefix.len], row.prefix);
+        buffer[soi.len + row.prefix.len] = row.byte;
+        const image = buffer[0 .. soi.len + row.prefix.len + 1];
+        try std.testing.expectEqual(@as(?Error, null), firstError(image[0 .. image.len - 1], 1));
+        for ([_]usize{ 1, image.len }) |window| {
+            try std.testing.expectEqual(row.err, firstError(image, window));
+        }
+    }
+}
+
+test "CM-82 coverage: every stage and table phase has a row" {
+    for (std.meta.tags(Jpeg.Stage)) |stage| {
+        var covered = false;
+        for (jpeg_rows) |row| covered = covered or row.from == stage;
+        try std.testing.expect(covered);
+    }
+    for (std.meta.tags(Jpeg.TablePhase)) |phase| {
+        var covered = false;
+        for (jpeg_rows) |row| covered = covered or row.from_phase == phase;
+        try std.testing.expect(covered);
+    }
+}
 
 fn scan(bytes: []const u8, assertion: ?Format, limits: Limits, window: usize) !Metadata {
     var scanner = try Scanner.init(bytes.len, assertion, limits);
