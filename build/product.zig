@@ -315,6 +315,7 @@ fn configureTransportWithIdentity(
     const optimize = compile.root_module.optimize.?;
     const url = addUrl(b);
     compile.root_module.addImport("url", url);
+    compile.root_module.addImport("mysql_limits", addMysqlLimits(b));
     const os = useOs(b, compile.root_module);
     const tls_client = addTlsClient(b, target, optimize, maybe_pinned, url, os) orelse return;
     compile.root_module.addImport("tls_client", tls_client);
@@ -333,6 +334,12 @@ pub fn addTransportEnvironment(b: *std.Build) *std.Build.Module {
 
 pub fn addUrl(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/url.zig") });
+}
+
+/// The MySQL credential bounds. A named module because the `mysql_connection` module roots at
+/// `src/store/wire`, where a relative import cannot reach `src/`.
+pub fn addMysqlLimits(b: *std.Build) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = b.path("src/mysql_limits.zig") });
 }
 
 /// The platform owner (`src/os/os.zig`). A file belongs to a single module,
