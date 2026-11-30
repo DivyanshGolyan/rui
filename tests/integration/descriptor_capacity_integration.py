@@ -24,7 +24,7 @@ from host_process import HeldReplies, HostDiagnostics, PauseGate, TestHTTPServer
 import os_semantics
 from product_defaults import DEFAULTS
 
-LINE_DESCRIPTORS = 16
+LINE_DESCRIPTORS = DEFAULTS.line_capacity
 
 
 RUI = pathlib.Path(sys.argv[1]).resolve()

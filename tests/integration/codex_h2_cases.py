@@ -15,11 +15,12 @@ import h2_fixture
 from host_process import dispose_all, HostDiagnostics, READY_TRANSPORT, retain_failure_state, start_ready_process
 import model_fixture as fixture
 import os_semantics
+from product_defaults import DEFAULTS
 
 
 ORDINARY_EXCHANGE_DESCRIPTORS = os_semantics.ORDINARY_EXCHANGE_DESCRIPTORS
 DEFAULT_CLIENT_DESCRIPTORS = 100 * ORDINARY_EXCHANGE_DESCRIPTORS + 3
-LINE_DESCRIPTORS = 16
+LINE_DESCRIPTORS = DEFAULTS.line_capacity
 
 
 def assert_managed_descriptor_rejection(rejected, limit):

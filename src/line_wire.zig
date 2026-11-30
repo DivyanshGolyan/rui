@@ -6,6 +6,15 @@ const session_id = @import("session_id.zig");
 
 /// The `Upgrade` token that opens the line; the Host and clients both name it from here.
 pub const upgrade_token = "rui-line/1";
+/// Who the line serves: an interactive client may take any free slot, a background one leaves a reserve.
+pub const Use = enum { interactive, background };
+/// The upgrade header that names the line's use; absent means interactive.
+pub const use_header = "X-Rui-Line-Use";
+
+/// Exact lowercase tag names only; any other value is refused, not guessed at.
+pub fn parseUse(value: []const u8) ?Use {
+    return std.meta.stringToEnum(Use, value);
+}
 pub const prefix_bytes = 4;
 pub const max_frame_bytes = 16 * 1024;
 pub const max_watched = 256;
@@ -346,4 +355,12 @@ test "nextFrame refuses a zero or oversized length and accepts the largest one" 
     var largest: [prefix_bytes]u8 = undefined;
     std.mem.writeInt(u32, &largest, max_frame_bytes, .big);
     try std.testing.expect((try nextFrame(&largest)) == null);
+}
+
+test "the line use header accepts only the exact lowercase tag names" {
+    try std.testing.expectEqual(Use.interactive, parseUse("interactive").?);
+    try std.testing.expectEqual(Use.background, parseUse("background").?);
+    try std.testing.expectEqual(@as(?Use, null), parseUse("Background"));
+    try std.testing.expectEqual(@as(?Use, null), parseUse(""));
+    try std.testing.expectEqual(@as(?Use, null), parseUse("background "));
 }

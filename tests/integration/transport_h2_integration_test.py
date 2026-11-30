@@ -392,10 +392,10 @@ class ManagedDescriptorTests(unittest.TestCase):
                     self.assertEqual(codex_h2.assert_managed_descriptor_rejection(rejected, 84), required)
 
     def test_wrong_owner_populations_cannot_be_accepted_as_inherited_variation(self):
-        required = 4 + 10 + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + 7 + 2 + 16
+        required = 4 + 10 + codex_h2.DEFAULT_CLIENT_DESCRIPTORS + 10 + 7 + 2 + codex_h2.LINE_DESCRIPTORS
         correct = ("rui: descriptor capacity insufficient: active_capacity=1 "
                    f"required={required} soft_limit=85 inherited=4 fixed_host=10 clients={codex_h2.DEFAULT_CLIENT_DESCRIPTORS} "
-                   "execution=10 authentication=7 self_wake=2 lines=16\n")
+                   f"execution=10 authentication=7 self_wake=2 lines={codex_h2.LINE_DESCRIPTORS}\n")
         for before, after in ((f"required={required}", f"required={required - 1}"), ("authentication=7", "authentication=6"),
                               ("inherited=4", "inherited=5"), ("soft_limit=85", "soft_limit=84")):
             with self.subTest(before=before):
