@@ -374,6 +374,8 @@ fn Parser(comptime Holes: type) type {
                 joins = joins ++ &[_]Join{.{ .table = joined_table, .alias = joined_alias, .on = self.disjunction(), .kind = kind }};
             }
             self.expect(" WHERE ");
+            // A bare column reads an unaliased table, so that table stands alone: beside a join a bare name could mean either.
+            if (alias.len == 0 and joins.len != 0) self.fail("a FROM table without an alias takes no JOIN");
             return .{ .table = table, .alias = alias, .index = index, .joins = joins, .where = self.disjunction() };
         }
     };
