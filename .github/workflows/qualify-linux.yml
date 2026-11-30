@@ -27,7 +27,7 @@ jobs:
       suite: ${{ inputs.suite }}
   execution_schedule:
     if: ${{ !github.event.repository.private && inputs.suite == 'footprint' }}
-    name: Compare separate and overlapping qualification batches on one Mac
+    name: Exercise the production Mac qualification batch driver
     runs-on: macos-15
     timeout-minutes: 28
     env:
@@ -37,7 +37,7 @@ jobs:
       FIXTURE_ID: '15358884059'
       RELEASE_ID: '15359847576'
       RELEASE_SHA256: 1d96354138e56cf9f989be8df1d9664f3b3413fe3451b271c72ded224cd3bc7a
-      SCHEDULE_SOURCE: 38a22f6a1ab29b1468adc07fe16147396465d8cc
+      SCHEDULE_SOURCE: b78b061b2cf725c8c2e81694e2e9969aab74ce82
       PLAN_FIX_SOURCE: 186dec9d224691326cf2ccf11b3ccb6414d25020
       TARGETS: '["admission-debug-integration","chatgpt-login-integration","chatgpt-plan-integration","check-full","cli-image-integration","codex-credential-integration","codex-h2-integration","current-facts-integration","dispatch-debug-integration","installer-integration","measurement-check","overview-integration","public-parts-integration","server-delivery-integration","settings-integration","skills-integration","test-full","test-logic","transport-h2-integration","ts-client","upgrade-integration"]'
       BROAD_TARGETS: '["chatgpt-login-integration","chatgpt-plan-integration","cli-image-integration","codex-credential-integration","current-facts-integration","dispatch-debug-integration","installer-integration","measurement-check","overview-integration","public-parts-integration","settings-integration","skills-integration","test-logic","ts-client"]'
@@ -78,86 +78,41 @@ jobs:
           artifact.install_release_actor(executable, artifact.roots()["binaries"], False)
           PY_INNER
           zig build --fetch=all
-      - name: Configure the same fixtures for each schedule
+      - name: Overlay the candidate scheduling code and fixture fix
         run: |
           set -euo pipefail
           git fetch --no-tags --depth=1 origin "$SCHEDULE_SOURCE" "$PLAN_FIX_SOURCE"
-          git show "$SCHEDULE_SOURCE:tests/integration/check.sh" > tests/integration/check.sh
+          for path in build.zig build/darwin.zig tests/ci/run_selected.py tests/ci/select_tests.py tests/integration/check.sh; do
+            git show "$SCHEDULE_SOURCE:$path" > "$path"
+          done
           git show "$PLAN_FIX_SOURCE:tests/integration/chatgpt_plan_integration.py" > tests/integration/chatgpt_plan_integration.py
-          python3 -B - <<'PY_INNER'
-          from pathlib import Path
-
-          def replace(code, old, new):
-              assert code.count(old) == 1, old
-              return code.replace(old, new)
-
-          script = Path("tests/integration/check.sh")
-          code = script.read_text()
-          old = '    case "$phase:$group" in'
-          script.write_text(replace(code, old, "\n".join((
-              '    case "${RUI_PROOF_EXECUTION:-both}:$group" in',
-              '        batch:execution-exclusive|exclusive:execution) return 0 ;;',
-              '    esac',
-              old,
-          ))))
-
-          build = Path("build.zig")
-          code = build.read_text()
-          old = '    process_integrations.addArg("sh");'
-          code = replace(code, old, '\n'.join((
-              '    const proof_execution = b.option(enum { both, batch, exclusive }, "proof-execution", "Select the diagnostic process phase") orelse .both;',
-              '    process_integrations.addArg(b.fmt("RUI_PROOF_EXECUTION={s}", .{@tagName(proof_execution)}));',
-              old,
-          )))
-          code = replace(code, 'process_integrations.addArg(@tagName(check_part));',
-                         'process_integrations.addArg(if (full_execution == .processes) "parallel-execution" else @tagName(check_part));')
-          code = replace(code, 'if (full_execution != .units and unit_module.includes("check-full", check_part, .native_pair)) {',
-                         'if (full_execution != .units and proof_execution != .exclusive and unit_module.includes("check-full", check_part, .native_pair)) {')
-          build.write_text(code)
-          PY_INNER
-          sh -n tests/integration/check.sh
-          zig fmt build.zig
-      - name: Compare the same 12 process fixtures and 14 broad targets
+      - name: Run the promotion driver through both partitions
         env:
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-execution-failure
-          PYTHONPATH: tests/ci
+          RUI_UPGRADE_OWNS_STARTUP: 'true'
         run: |
           set -euo pipefail
+          targets=$(jq -c '. + ["check-full"]' <<<"$BROAD_TARGETS")
+          python3 -B tests/ci/run_selected.py "$targets" --check-part both --execution-processes-only \
+            --overlap-darwin-execution --ci-artifacts .zig-cache/o/ci-compiled | tee "$RUNNER_TEMP/qualification.log"
           python3 -B - <<'PY_INNER'
           import json
           import os
+          from pathlib import Path
           import re
-          import time
-          from run_selected import execute
 
+          output = (Path(os.environ["RUNNER_TEMP"]) / "qualification.log").read_text()
+          batches = re.split(r"^Executing: ", output, flags=re.M)[1:]
+          assert len(batches) == 3, [batch.splitlines()[0] for batch in batches]
           broad = json.loads(os.environ["BROAD_TARGETS"])
-          flags = ["-Dcheck-part=execution", "-Dfull-execution=processes"]
-          witnesses = {"admission", "bash", "bash-environment", "bash-lifecycle", "bash-owner",
-                       "bash-recovery", "codex", "control", "descriptor-capacity", "dispatch", "peer", "read-image"}
-          plans = {
-              "separate": [["check-full", *flags], broad],
-              "overlap": [["check-full", *broad, *flags, "-Dproof-execution=batch"],
-                          ["check-full", *flags, "-Dproof-execution=exclusive"]],
-          }
-          for name, batches in plans.items():
-              print(f"::group::{name}", flush=True)
-              started = time.monotonic()
-              outcomes = [execute(batch, ".zig-cache/o/ci-compiled") for batch in batches]
-              elapsed = time.monotonic() - started
-              print(f"{name} wall_seconds {elapsed:.2f}", flush=True)
-              print("::endgroup::", flush=True)
-              assert all(status == 0 for status, _ in outcomes), name
-              ordered = [re.findall(r"^([a-z-]+) passed: exit=0 elapsed=[0-9.]+s$", output, re.M)
-                         for _, output in outcomes]
-              receipts = [case for group in ordered for case in group if case in witnesses]
-              assert len(receipts) == len(witnesses) and set(receipts) == witnesses, (name, receipts)
-              assert receipts[-2:] == ["admission", "peer"], (name, receipts)
-              if name == "overlap":
-                  assert ordered[-1] == ["admission", "peer"], ordered[-1]
-              completed_targets = {line.removesuffix(" success") for _, output in outcomes
-                                   for line in output.splitlines() if line.endswith(" success")}
-              assert set(broad) <= completed_targets, (name, set(broad) - completed_targets)
-          print("Both schedules covered the same 12 process fixtures and 14 broad targets.")
+          completed = {line.removesuffix(" success") for line in batches[0].splitlines() if line.endswith(" success")}
+          assert set(broad) <= completed, set(broad) - completed
+          receipts = [re.findall(r"^([a-z-]+) passed: exit=0 elapsed=[0-9.]+s$", batch, re.M) for batch in batches]
+          assert sorted(receipts[0]) == ["bash", "bash-environment", "bash-lifecycle", "bash-owner", "bash-recovery",
+                                         "codex", "control", "descriptor-capacity", "dispatch", "read-image"], receipts[0]
+          assert receipts[1] == ["admission", "peer"], receipts[1]
+          assert "-Dcheck-part=callers" in batches[2].splitlines()[0] and "human-cli" in receipts[2], receipts[2]
+          print("The actual promotion driver ran all 12 process fixtures, every broad target, and the caller partition.")
           PY_INNER
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ failure() }}
