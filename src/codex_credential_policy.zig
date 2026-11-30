@@ -825,6 +825,42 @@ test "EXR-108 a credential record moves through every state x event as its rules
         try std.testing.expectEqual(State.signed_out, record.state);
         try std.testing.expectEqual(@as(u64, 6), record.generation);
         try std.testing.expectError(error.SignedOut, requireReady(&record));
+
+        var fresh: Record = undefined;
+        try fixtureRecord(&fresh);
+        fresh.state = state;
+        try signOut(&fresh);
+        try std.testing.expectEqual(State.signed_out, fresh.state);
+        try std.testing.expectEqual(@as(u64, 6), fresh.generation);
+    }
+
+    const Outcome = error{ RefreshRequiresLogin, SignedOut }!State;
+    const rows = [_]struct { State, Event, Outcome }{
+        .{ .ready, .signed_out, .signed_out },
+        .{ .ready, .refresh_claimed, .refresh_pending },
+        .{ .ready, .refresh_rolled_back, .ready },
+        .{ .ready, .replacement_ready, .ready },
+        .{ .refresh_pending, .signed_out, .signed_out },
+        .{ .refresh_pending, .refresh_claimed, error.RefreshRequiresLogin },
+        .{ .refresh_pending, .refresh_rolled_back, .ready },
+        .{ .refresh_pending, .replacement_ready, .ready },
+        .{ .signed_out, .signed_out, .signed_out },
+        .{ .signed_out, .refresh_claimed, error.SignedOut },
+        .{ .signed_out, .refresh_rolled_back, .signed_out },
+        .{ .signed_out, .replacement_ready, .ready },
+    };
+    for (rows) |row| {
+        var record: Record = undefined;
+        try fixtureRecord(&record);
+        record.state = row[0];
+        if (row[2]) |expected| {
+            try apply(&record, row[1]);
+            try std.testing.expectEqual(expected, record.state);
+        } else |expected| {
+            try std.testing.expectError(expected, apply(&record, row[1]));
+            try std.testing.expectEqual(row[0], record.state);
+        }
+        try std.testing.expectEqual(@as(u64, 5), record.generation);
     }
 }
 
