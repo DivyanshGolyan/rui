@@ -23,7 +23,7 @@ const configureTestSession = store_testing.configureTestSession;
 const empty_active_context = action_domain.empty_active_context;
 const retry_admission_page_rows = model_admission_domain.retry_admission_page_rows;
 const retry_admission_select_sql = model_admission_domain.retry_admission_select_sql;
-const retry_exhausted_sql = store_schema.retry_exhausted_sql;
+const rules = @import("../rules/rule.zig");
 const submitTestMessage = store_testing.submitTestMessage;
 const admitRetryForTesting = tests.admitRetryForTesting;
 const expectActivityOutcome = tests.expectActivityOutcome;
@@ -363,7 +363,7 @@ test "retry admission and exhausted recovery use their selection indexes" {
         },
         .{
             .sql = "EXPLAIN QUERY PLAN SELECT turn_id,operation_id FROM model_operation " ++
-                "INDEXED BY model_operation_retry_exhausted WHERE " ++ retry_exhausted_sql ++ " " ++
+                "INDEXED BY model_operation_retry_exhausted WHERE " ++ comptime rules.render(store_schema.retryExhausted("")) ++ " " ++
                 "ORDER BY operation_id LIMIT 64",
             .index = "model_operation_retry_exhausted",
             .no_temporary_sort = true,
