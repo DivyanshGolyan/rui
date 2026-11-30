@@ -568,14 +568,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const covering = signing or self.input.layer.settingsOpen();
     const inset = height < size.height;
     const children = try ctx.arena.alloc(vxfw.SubSurface, if (covering or inset) 2 else 1);
-    var background = self.input;
-    if (covering) background.layer = .main;
-    const background_pane = app_input.mainPane(background, self.session != null, size.width >= split_at);
-    const layout: Layout = if (covering) .{ .pane = background_pane, .split = size.width >= split_at and background_pane != .overview } else self.chooseLayout();
+    const layout = self.chooseLayout();
     const pane = switch (layout.pane) {
         .overview => self.overview,
         .session => self.session.?,
-        .sign_in, .settings => unreachable,
     };
     const child = if (layout.split) split: {
         const split = try ctx.arena.create(Split);
