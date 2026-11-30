@@ -38,6 +38,14 @@ on:
         description: Run the full suite on Linux and macOS and name each failing job's suspects in the batch
         required: true
         type: boolean
+      promotion-head:
+        description: Main commit whose release packages this promotion qualifies
+        type: string
+        default: ''
+      release-version:
+        description: Planned version, empty when there is no release to build
+        type: string
+        default: ''
       upgrade-owns-startup:
         description: This promotion requires the same native startup witness in the upgrade tier
         type: boolean
@@ -48,6 +56,10 @@ on:
         required: false
         default: false
         type: boolean
+    outputs:
+      release-qualification:
+        description: Results of the required release checks and planned archive jobs
+        value: ${{ jobs.release_checks.outputs.results }}
     secrets:
       # Promote passes it so promotion can route to rui-mac; without it routing stays hosted.
       MAC_RUNNER_STATUS_TOKEN:
@@ -73,6 +85,148 @@ concurrency:
 # Leave setup uncapped: cold fetch outliers still have the original job budget.
 
 jobs:
+  # Archive consumers wait for their own platform while selection and fixture
+  # compilation start immediately. Publication remains with Promote.
+  linux_archive:
+    if: ${{ inputs.release-version != '' }}
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      sha: ${{ inputs.promotion-head }}
+      version: ${{ inputs.release-version }}
+      platform: linux-x86_64
+      target: x86_64-linux-gnu.2.34
+      runner: ubuntu-24.04
+  other_archives:
+    if: ${{ inputs.release-version != '' }}
+    name: build (${{ matrix.platform }})
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Portable targets: baseline CPUs and the oldest libc each build links.
+          # host_launch.c needs closefrom from glibc 2.34; Zig's macOS minimum is 15.
+          - os: ubuntu-24.04-arm
+            platform: linux-arm64
+            target: aarch64-linux-gnu.2.34
+          - os: macos-15
+            platform: darwin-arm64
+            target: aarch64-macos
+    uses: ./.github/workflows/release-platform.yml
+    with:
+      sha: ${{ inputs.promotion-head }}
+      version: ${{ inputs.release-version }}
+      platform: ${{ matrix.platform }}
+      target: ${{ matrix.target }}
+      runner: ${{ matrix.os }}
+  release_build:
+    needs: [linux_archive, other_archives]
+    if: ${{ inputs.release-version != '' }}
+    uses: ./.github/workflows/release-build.yml
+    with:
+      sha: ${{ inputs.promotion-head }}
+      version: ${{ inputs.release-version }}
+  upgrade:
+    # Tests the release executables; without a planned release it compiles the candidate.
+    needs: [linux_archive, other_archives]
+    if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.other_archives.result == 'success')) }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/previous-release-upgrade.yml
+    with:
+      candidate-ref: ${{ inputs.promotion-head }}
+      batch-base: ${{ inputs.base }}
+      release-version: ${{ inputs.release-version }}
+  renderer:
+    needs: [linux_archive, other_archives]
+    if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.other_archives.result == 'success')) }}
+    permissions:
+      contents: read
+      actions: read
+    uses: ./.github/workflows/renderer-contracts.yml
+    with:
+      ref: ${{ inputs.promotion-head }}
+      batch-base: ${{ inputs.base }}
+      release-version: ${{ inputs.release-version }}
+  memory:
+    # The per-agent Host memory budget, judged on the linux-x86_64 archive this
+    # promotion publishes. Its table is the release notes' Host memory section, so
+    # Release uploads nothing new and measures nothing. Never skipped and never on a PR:
+    # qualified reads its result, and verdict() counts a skipped tier as unfinished.
+    needs: [linux_archive]
+    if: ${{ !cancelled() && inputs.promotion-head != '' && (inputs.release-version == '' || needs.linux_archive.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.promotion-head }}
+          persist-credentials: false
+      # Installs the fixture Python (h2) that host_memory.py imports, which the release job's venv used to supply.
+      - uses: ./.github/actions/setup
+        with:
+          # Restore only: the memory gate publishes no caches, so cache cleanup has nothing of its to prune.
+          publish-caches: 'false'
+          targets: '["host-memory"]'
+      - name: Fetch the release executable this promotion publishes
+        id: release
+        if: ${{ inputs.release-version != '' }}
+        timeout-minutes: 5
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.release-version }}
+          SHA: ${{ inputs.promotion-head }}
+        run: |
+          set -euo pipefail
+          # A standalone assignment, so a failed fetch fails this step instead of leaving rui empty.
+          rui=$(python3 -B tests/ci/release_under_test.py "$VERSION" "$SHA" "$RUNNER_TEMP/release-under-test")
+          echo "rui=$rui" >> "$GITHUB_OUTPUT"
+      - name: Gate the per-agent Host memory budget and write its release table
+        id: memory
+        # Without a planned release this compiles ReleaseSafe rui, as the upgrade check does.
+        env:
+          RUI_UNDER_TEST: ${{ steps.release.outputs.rui }}
+          RUI_HOST_MEMORY_NOTES: ${{ runner.temp }}/host-memory.md
+        run: |
+          set -euo pipefail
+          python3 -B tests/ci/steps.py --output-root "$RUNNER_TEMP/memory" \
+            'host-memory=zig build host-memory --summary all ${RUI_UNDER_TEST:+"-Drui-under-test=$RUI_UNDER_TEST"}'
+      - name: Name the promotion suspects of each failed step
+        if: ${{ failure() }}
+        env:
+          BASE: ${{ inputs.base }}
+          HEAD_SHA: ${{ inputs.promotion-head }}
+        run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
+      - name: Retain the Host memory table
+        # Written even when the gate fails, so the failing scenario and its runs are on record.
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rui-host-memory
+          path: ${{ runner.temp }}/host-memory.md
+          retention-days: 7
+          if-no-files-found: ignore
+  release_checks:
+    needs: [linux_archive, other_archives, release_build, upgrade, renderer, memory]
+    if: ${{ always() && inputs.promotion-head != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      results: ${{ steps.results.outputs.results }}
+    steps:
+      - name: Collect the required release results for the qualification verdict
+        id: results
+        env:
+          REQUIRED: ${{ needs.upgrade.result }} ${{ needs.renderer.result }} ${{ needs.memory.result }}
+          PLANNED: ${{ needs.linux_archive.result }} ${{ needs.other_archives.result }} ${{ needs.release_build.result }}
+          VERSION: ${{ inputs.release-version }}
+        run: |
+          if [ -n "$VERSION" ]; then REQUIRED="$REQUIRED $PLANNED"; fi
+          echo "results=$REQUIRED" >> "$GITHUB_OUTPUT"
   mac_runner:
     # A pull request selects no native target (ci_plan.plan), so its routing decision is never read.
     if: ${{ github.event_name != 'pull_request' }}
@@ -532,7 +686,7 @@ jobs:
           if-no-files-found: ignore
   linux_build:
     needs: plan
-    if: ${{ needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.linux_compile_targets != '' && needs.plan.outputs.linux_compile_targets != '[]' }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.linux_compile_targets != '' && needs.plan.outputs.linux_compile_targets != '[]' }}
     runs-on: ubuntu-24.04
     # Match the cold Release producer budget: a dependency repin misses the compiled cache,
     # with a bounded compile step leaving time to save partial work.
@@ -577,12 +731,11 @@ jobs:
         env:
           TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
           PART: ${{ needs.plan.outputs.linux_split == 'true' && 'rest' || 'all' }}
-          PROMOTION: ${{ inputs.promotion || false }}
-          GH_TOKEN: ${{ inputs.promotion && github.token || '' }}
+          RELEASE_VERSION: ${{ inputs.release-version }}
         run: |
           trace=()
           options=()
-          if [ "$PROMOTION" = true ]; then options+=(--release-executable); fi
+          if [ -n "$RELEASE_VERSION" ]; then options+=(--external-release); fi
           if [ "${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}" = true ]; then
             trace=(strace -f -qq -yy -s 4096 -e trace=%file -o "$RUNNER_TEMP/rui-cache-profile/access.trace")
           fi
@@ -656,6 +809,38 @@ jobs:
         id: publish
         with:
           name: compiled-linux-unit-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rui-compiled
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+  linux_fallback:
+    # A failed or missing archive keeps the release red. Compile once so the
+    # selected Linux tests can still diagnose this checkout independently.
+    needs: [plan, linux_archive, linux_build]
+    if: ${{ !cancelled() && needs.linux_build.result == 'success' && inputs.release-version != '' && (needs.linux_archive.result != 'success' || needs.linux_archive.outputs.artifact == '') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      artifact: ${{ steps.publish.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.candidate_ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: ${{ needs.plan.outputs.linux_compile_targets }}
+          check-part: compiled
+          publish-caches: 'false'
+      - name: Compile selected gates with the local ReleaseSafe executable
+        env:
+          TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
+          PART: ${{ needs.plan.outputs.linux_split == 'true' && 'rest' || 'all' }}
+        run: python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: publish
+        with:
+          name: compiled-linux-fallback-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rui-compiled
           compression-level: 0
           if-no-files-found: error
@@ -773,12 +958,69 @@ jobs:
           save-only: 'true'
           setup-outcome: ${{ steps.setup.outcome }}
           work-outcome: ${{ steps.compile.outcome }}
+  linux_early_units:
+    name: Linux full execution units
+    needs: [plan, linux_build_unit]
+    if: ${{ !cancelled() && inputs.promotion-head != '' && needs.linux_build_unit.result == 'success' && contains(fromJSON(needs.plan.outputs.targets || '[]'), 'check-full') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.candidate_ref }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["check-full"]'
+          check-part: execution
+          cache-part: compiled-unit
+          publish-caches: 'false'
+      - uses: ./.github/actions/linux-live-engines
+        with:
+          mysql: 'true'
+          postgres: 'true'
+      - name: Restore the verified unit roots
+        env:
+          TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
+          UNIT_ARTIFACT_ID: ${{ needs.linux_build_unit.outputs.artifact }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tests/ci/build_artifact.py restore "$TARGETS" --unit-only --artifact-id "$UNIT_ARTIFACT_ID"
+      - uses: ./.github/actions/darwin-tmpdir
+      - name: Run the selected unit roots with the live databases
+        timeout-minutes: 35
+        env:
+          QUARANTINE: ${{ needs.plan.outputs.quarantine }}
+          RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
+        run: |
+          set -euo pipefail
+          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
+            || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
+          python3 -B tests/ci/run_selected.py '["check-full"]' --check-part units --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE"
+      - name: Require that the live MySQL dialect check ran
+        if: ${{ !cancelled() }}
+        run: |
+          set -euo pipefail
+          python3 -B tests/ci/live_engine_step.py verify mysql | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Retain bounded failed-fixture diagnostics
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: failure-linux-full-execution-units-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rui-failure-artifacts
+          retention-days: 3
+          if-no-files-found: ignore
+      - name: Name the promotion suspects of each failed step
+        if: ${{ failure() }}
+        env:
+          BASE: ${{ inputs.base }}
+          HEAD_SHA: ${{ needs.plan.outputs.candidate_ref }}
+        run: python3 -B tests/ci/promotion.py suspects --base "$BASE" --head "$HEAD_SHA"
   linux_suites:
     name: linux suites (${{ matrix.name }})
-    needs: [plan, linux_build, linux_build_unit]
+    needs: [plan, linux_build, linux_build_unit, linux_archive, linux_fallback]
     # The unit producer is skipped when no selected target compiles it. A
     # compile-only build stops at its producers.
-    if: ${{ !cancelled() && needs.plan.outputs.compile_only == 'false' && needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.targets != '' && needs.plan.outputs.targets != '[]' && needs.linux_build.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.linux_build_unit.result) }}
+    if: ${{ !cancelled() && needs.plan.outputs.compile_only == 'false' && needs.plan.outputs.pr_job == 'false' && needs.plan.outputs.targets != '' && needs.plan.outputs.targets != '[]' && needs.linux_build.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.linux_build_unit.result) && (inputs.release-version == '' || (needs.linux_archive.result == 'success' && needs.linux_archive.outputs.artifact != '') || needs.linux_fallback.result == 'success') }}
     runs-on: ubuntu-24.04
     # Ordinary shards take under ten minutes; a local rebuild after a rejected
     # handoff compiles without the producer's cache. A failed promotion shard
@@ -791,7 +1033,8 @@ jobs:
       max-parallel: 10
       matrix: ${{ fromJSON(needs.plan.outputs.linux_matrix) }}
     env:
-      LIVE_MYSQL: ${{ matrix.live_mysql }}
+      RUN_PART: ${{ inputs.promotion-head != '' && matrix.part == 'execution' && 'processes' || matrix.part }}
+      LIVE_MYSQL: ${{ matrix.live_mysql && !(inputs.promotion-head != '' && matrix.part == 'execution') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -801,29 +1044,26 @@ jobs:
         with:
           targets: ${{ toJSON(matrix.targets) }}
           compiled: 'true'
-      - name: Start MySQL 8.4 for the live dialect and settings-document checks
-        if: ${{ env.LIVE_MYSQL == 'true' }}
-        # In the background, so the pull and initialisation overlap the
-        # restore; "Wait for MySQL 8.4" collects the outcome.
-        run: |
-          set -euo pipefail
-          socket_dir="$RUNNER_TEMP/mysql"
-          mkdir -p "$socket_dir"
-          password=$(openssl rand -hex 16)
-          RUI_TEST_MYSQL_ROOT_PASSWORD="$password" nohup python3 -B tests/integration/mysql_server.py \
-            start rui-mysql "$socket_dir" "$RUNNER_TEMP/mysql-started" > "$RUNNER_TEMP/mysql-start.log" 2>&1 &
-          RUI_TEST_REQUIRE_ENGINES="${RUI_TEST_REQUIRE_ENGINES:+$RUI_TEST_REQUIRE_ENGINES,}sqlite" \
-          python3 -B tests/ci/live_engine_step.py export mysql \
-            "$socket_dir/mysqld.sock" "$password" "$RUNNER_TEMP/mysql-dialect-check-record"
+      - uses: ./.github/actions/linux-live-engines
+        with:
+          mysql: ${{ env.LIVE_MYSQL }}
+          postgres: ${{ matrix.live_postgres && env.RUN_PART != 'processes' }}
       - name: Use the verified producer artifact or compile locally
         id: restore
         # Local fallback rebuild must retain the whole job budget (including promotion).
         env:
           TARGETS: ${{ needs.plan.outputs.linux_compile_targets }}
-          ARTIFACT_ID: ${{ needs.linux_build.outputs.artifact }}
+          ARTIFACT_ID: ${{ needs.linux_fallback.outputs.artifact || needs.linux_build.outputs.artifact }}
           UNIT_ARTIFACT_ID: ${{ needs.linux_build_unit.outputs.artifact }}
           GH_TOKEN: ${{ github.token }}
-        run: python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" --artifact-id "$UNIT_ARTIFACT_ID"
+          LINUX_RELEASE_ARTIFACT: ${{ needs.linux_archive.result == 'success' && needs.linux_archive.outputs.artifact || '' }}
+          LINUX_RELEASE_VERSION: ${{ inputs.release-version }}
+        run: |
+          options=()
+          if [ -n "$LINUX_RELEASE_ARTIFACT" ]; then
+            options+=(--linux-release-artifact "$LINUX_RELEASE_ARTIFACT" --linux-release-version "$LINUX_RELEASE_VERSION")
+          fi
+          python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" --artifact-id "$UNIT_ARTIFACT_ID" "${options[@]}"
       - name: Configure the build runner before acceptance
         id: compile
         # Restore/rebuild can consume the job budget; do not cap this follow-up either.
@@ -835,26 +1075,6 @@ jobs:
           save-only: 'true'
           setup-outcome: ${{ steps.setup.outcome == 'success' && steps.restore.outcome == 'success' && 'success' || 'failure' }}
           work-outcome: ${{ steps.compile.outcome }}
-      - name: Start Postgres 15 with TLS for test-pg's live rounds
-        if: ${{ matrix.live_postgres }}
-        run: |
-          set -euo pipefail
-          certs="$RUNNER_TEMP/pg-certs"
-          mkdir -p "$certs"
-          openssl req -new -x509 -days 1 -nodes -subj /CN=127.0.0.1 -addext subjectAltName=IP:127.0.0.1 \
-            -keyout "$certs/server.key" -out "$certs/server.crt" 2>/dev/null
-          # The image's postgres user (uid 999) must own a 0600 key.
-          sudo chown 999:999 "$certs/server.key" && sudo chmod 600 "$certs/server.key"
-          password=$(openssl rand -hex 16)
-          docker run -d --name rui-pg -p 127.0.0.1:5432:5432 -v "$certs:/certs:ro" \
-            -e POSTGRES_PASSWORD="$password" -e POSTGRES_INITDB_ARGS=--encoding=UTF8 \
-            postgres:15 -c ssl=on -c ssl_cert_file=/certs/server.crt -c ssl_key_file=/certs/server.key
-          for _ in $(seq 60); do
-            docker exec rui-pg pg_isready -h 127.0.0.1 -U postgres >/dev/null 2>&1 && break
-            sleep 1
-          done
-          docker exec rui-pg pg_isready -h 127.0.0.1 -U postgres
-          python3 -B tests/ci/live_engine_step.py export postgres 5432 "$password" "$certs/server.crt"
       - name: Give tests macOS's temporary directory shape
         uses: ./.github/actions/darwin-tmpdir
       - name: Wait for MySQL 8.4
@@ -867,7 +1087,7 @@ jobs:
         timeout-minutes: ${{ matrix.groups && 160 || 35 }}
         env:
           TARGETS: ${{ toJSON(matrix.targets) }}
-          CHECK_PART: ${{ matrix.part }}
+          CHECK_PART: ${{ env.RUN_PART }}
           CLOCK_WITNESSES: ${{ inputs.promotion && runner.environment == 'github-hosted' && '--parallel-clock-witnesses' || '' }}
           RUI_UPGRADE_OWNS_STARTUP: ${{ inputs.promotion && inputs.upgrade-owns-startup }}
           PACKED_GROUPS: ${{ toJSON(matrix.groups || fromJSON('[]')) }}
@@ -899,7 +1119,7 @@ jobs:
         # Fails when the unit binary left no record or PREPAREd nothing, so
         # any path that keeps the check from running (selection, launcher
         # environment, caching) turns this shard red.
-        if: ${{ !cancelled() && matrix.mysql_dialect }}
+        if: ${{ !cancelled() && matrix.mysql_dialect && env.RUN_PART != 'processes' }}
         run: |
           set -euo pipefail
           python3 -B tests/ci/live_engine_step.py verify mysql | tee -a "$GITHUB_STEP_SUMMARY"
@@ -925,7 +1145,7 @@ jobs:
           cc -shared -fPIC -pthread -Wall -Wextra -Werror tests/qualification/linux-memory/malloc_probe.c -o "$RUNNER_TEMP/rui-malloc-probe.so"
           rm "$RUNNER_TEMP/rui-malloc-probe.so"
   linux:
-    needs: [plan, policy, pr_linux, linux_build, linux_build_unit, linux_suites, macos_typecheck]
+    needs: [plan, policy, pr_linux, linux_build, linux_build_unit, linux_early_units, linux_suites, macos_typecheck]
     # A pull request's admission runs the same aggregate (require_linux_parts.sh) itself.
     if: ${{ always() && !github.event.repository.private && github.event_name != 'pull_request' }}
     runs-on: ubuntu-24.04
@@ -954,6 +1174,11 @@ jobs:
           TYPECHECK_RESULT: ${{ needs.macos_typecheck.result }}
           COMPILE_ONLY: ${{ needs.plan.outputs.compile_only }}
         run: bash tests/ci/require_linux_parts.sh
+      - name: Require the release-independent unit gate
+        if: ${{ inputs.promotion-head != '' && contains(fromJSON(needs.plan.outputs.targets || '[]'), 'check-full') }}
+        env:
+          RESULT: ${{ needs.linux_early_units.result }}
+        run: test "$RESULT" = success
       - name: Name each failed job and its cause
         if: ${{ failure() }}
         env:

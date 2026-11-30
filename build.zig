@@ -557,6 +557,8 @@ pub fn build(b: *std.Build) void {
         "Run routine native tests and process integrations serially (long witnesses are separate)",
     );
     const check_part = b.option(unit_module.Part, "check-part", "Isolated full-check part (default all)") orelse .all;
+    const full_execution = b.option(enum { all, units, processes }, "full-execution", "Run one part of full execution") orelse .all;
+    if (full_execution != .all and check_part != .execution) @panic("Only full execution has separate unit and process parts");
     const process_integrations = screen_module.screenCommand(b, screen, &.{"env"});
     process_integrations.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
     process_integrations.addPrefixedFileArg("RUI_TEST_PAUSE_BINARY=", ci.path(pause_rui));
@@ -574,15 +576,15 @@ pub fn build(b: *std.Build) void {
     process_integrations.addFileArg(ci.path(mysql_launch_admin));
     process_integrations.step.dependOn(&format.step);
     const native_gate = if (check_part == .execution) full_check_step else &process_integrations.step;
-    unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs);
-    if (unit_module.includes("check-full", check_part, .native_pair)) {
+    if (full_execution != .processes) unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs);
+    if (full_execution != .units and unit_module.includes("check-full", check_part, .native_pair)) {
         native_gate.dependOn(&units.run_renderer_allocation.step);
         native_gate.dependOn(&units.run_os_tests.step);
     }
     // A prebuilt ReleaseSafe executable is the product under test. Keep the
     // extra compile-mode check in the local graph and CI's source fallback.
     if (!pr_ci and rui_under_test == null) process_integrations.addFileInput(ci.path(release_small));
-    full_check_step.dependOn(&process_integrations.step);
+    if (full_execution != .units) full_check_step.dependOn(&process_integrations.step);
 
     const sqlite_shell = measurement_module.addCheck(b, ci, target, release_safe);
     cross_module.add(b, target, pinned_transport);
@@ -595,7 +597,7 @@ pub fn build(b: *std.Build) void {
 
     const ci_build = b.step("ci-build", "Compile selected CI gates without running tests");
     if (ci_targets) |selected| {
-        if (ci_part != .unit) {
+        if (ci_part != .rest) {
             const cpu_manifest = b.addWriteFiles().add("ci-cpu.json", ci_cpu);
             ci_build.dependOn(&b.addInstallBinFile(cpu_manifest, "ci-cpu.json").step);
         }

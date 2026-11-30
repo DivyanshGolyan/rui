@@ -687,6 +687,10 @@ def execution_batches(targets, check_part="all", *, parallel_clock_witnesses=Fal
     if check_part == "both":
         return [*execution_batches(targets, "execution", parallel_clock_witnesses=parallel_clock_witnesses),
                 ["check-full", "-Dcheck-part=callers"]]
+    if check_part in {"units", "processes"}:
+        if targets != ["check-full"]:
+            raise ValueError("An isolated execution part requires only check-full")
+        return [["check-full", "-Dcheck-part=execution", f"-Dfull-execution={check_part}"]]
     if check_part == "execution":
         return [["check-full", "-Dcheck-part=execution"],
                 *execution_batches([target for target in targets if target != "check-full"],
