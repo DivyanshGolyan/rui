@@ -184,7 +184,7 @@ const publications_sql = "WITH publications AS (SELECT operation.operation_id," 
 
 const resolved_actions = rsql.Read(.{
     .sql = publications_sql ++ "SELECT a.action_id,a.parent_operation_id,a.call_ordinal,a.resolution_code,a.acceptance_position," ++
-        "result.byte_length AS result_length,result.digest AS result_digest,result.content_id AS result_id,result.private AS result_private,result.form AS result_form," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++ reads_domain.outcome_columns ++ "," ++ tool_fulfillment.resolutionPublicationSql("a", "publications.publication") ++ " AS publication " ++
+        "result.byte_length AS result_length,result.digest AS result_digest,result.content_id AS result_id,result.private AS result_private,result.form AS result_form," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++ reads_domain.outcome_columns ++ "," ++ rules.render(tool_fulfillment.resolutionPublication("a", rules.of("publications.publication", .{}))) ++ " AS publication " ++
         "FROM turn active @index(turn_one_active_per_session) " ++
         "CROSS JOIN model_operation operation @index(model_operation_turn_history) ON operation.turn_id=active.turn_id " ++
         "CROSS JOIN action_operation a ON a.parent_operation_id=operation.operation_id " ++

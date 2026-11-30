@@ -5670,6 +5670,12 @@
                   "stdin"
                 ],
                 "description": "detached: until stopped; stdin: also stop when stdin closes."
+              },
+              "lineCapacity": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 4096,
+                "description": "How many live lines the interface holds open at once. Background lines leave the last quarter for interactive clients."
               }
             },
             "additionalProperties": false,

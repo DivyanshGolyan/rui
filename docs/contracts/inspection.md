@@ -163,6 +163,7 @@ One landing rule serves the CLI, the `/reload-tools` notice and the TypeScript c
 A status with no row for an asked server, or `last` of `never` once landed, is invalid.
 
 `POST /v1/model-list` returns each served connection's `source` and `models` with `known`; an unlisted model runs with default limits.
+A connection's `models.allow`, when set, filters each source; `known` describes catalog facts and does not establish credential access.
 The ChatGPT device sign-in has no list, and a key connection that does not declare `models.list` as `openai` has none either; both answer `catalog` with the catalog's OpenAI IDs.
 The execution owner's HTTP/2 Client fetches provider lists (`GET BASE/models`, a ChatGPT plan's `GET https://api.openai.com/v1/models`) and the unauthenticated `https://models.dev/api.json` at Host start and on every model-list request, unless already in flight; each has its own stream beyond Active Capacity and reserves no model slot.
 The plan's GET borrows a lease from the Host's one sign-in worker only when no model slot waits for it, never waits for a refresh and forces none on a 401; without a usable sign-in the lease fails.
@@ -260,7 +261,7 @@ If opening a Session started from the overview fails after its empty-Session Con
 
 ### Connection capacity and control headroom
 
-Connections serve one exchange then close, without pipelining or idle keepalive, except the line: one held notification-only connection per client from a fixed pool of 16 outside intake's exchange capacity.
+Connections serve one exchange then close, without pipelining or idle keepalive, except the line: one held notification-only connection per client from a pool of `interface.lineCapacity` lines (default 32) outside intake's exchange capacity.
 Intake's ownership scales with simultaneous live exchanges, not dormant Sessions, history or admitted pending work; SQLite retains pending work and intake adds no durable queue.
 Discovery, Session stop, Model Interruption and Permission Decision stay usable under supported ordinary load.
 The former 12/10/2 connection quotas and thread-per-connection model are not constraints on the replacement; any cap, buffering or isolation machinery needs demonstrated resource and progress justification.
@@ -281,9 +282,9 @@ If admission is unavailable or the reply is lost, the caller cannot infer whethe
 
 ### Live line
 
-`GET /v1/line` with `Upgrade: rui-line/1` upgrades to a held line; refusals are JSON errors naming code and status, and owned by `src/line.zig` and `src/line_intake.zig`; the frame format, shared with Zig clients, is owned by `src/line_wire.zig`.
+`GET /v1/line` with `Upgrade: rui-line/1` upgrades to a held line; `X-Rui-Line-Use: background|interactive` names its use (absent means interactive, any other value or a duplicate header is refused); a background line is refused `line_capacity_exhausted` while free slots are at or below a quarter of the pool; refusals are JSON errors naming code and status, and owned by `src/line.zig` and `src/line_intake.zig`; the frame format, shared with Zig clients, is owned by `src/line_wire.zig`.
 A `X-Rui-Host-Instance` naming another instance is refused `host_instance_changed`.
-Frames are a 4-byte big-endian length and a JSON object of at most 16 KiB; at most 256 watched Sessions; a pool of 16 lines; a ping after 20 seconds with nothing else owed.
+Frames are a 4-byte big-endian length and a JSON object of at most 16 KiB; at most 256 watched Sessions; a pool of `interface.lineCapacity` lines; a ping after 20 seconds with nothing else owed.
 The line is notification-only: it carries no saved fact and no mutation, and the app reads its feed from its own cursor when it hears `changed` or `resync`.
 Repeated commits to one Session coalesce into one `changed`; `resync` means the change ring no longer covers the line (or too many Sessions changed under `all`) and everything watched must be re-read.
 A Store fence or stopping Host sends `failed` and closes the line; an idle line hears it within a second, since intake passes at least once a second.
