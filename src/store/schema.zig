@@ -1449,7 +1449,11 @@ pub fn mysqlMigration(comptime from: u32) [:0]const u8 {
 pub fn mysqlMigrationFrom(from: u64) ?[:0]const u8 {
     if (from < migration_baseline or from > schema_version) return null;
     const migration = comptime mysqlMigrations();
-    return migration.script[migration.starts[@intCast(from - migration_baseline)].. :0];
+    const start = migration.starts[@intCast(from - migration_baseline)];
+    std.debug.assert(start <= migration.script.len);
+    // Zig's x86 backend mischecks the terminator when reslicing a sentinel
+    // slice with a runtime start. The checked pointer range includes it.
+    return migration.script.ptr[start..migration.script.len :0];
 }
 
 fn mysqlMigrations() MysqlMigrations {
