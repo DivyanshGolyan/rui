@@ -1265,7 +1265,7 @@ fn serveOpened(
     storage.instance = instance;
     const started_at = std.Io.Clock.real.now(io).toSeconds();
     if (started_at <= 0) return error.ClockReadFailed;
-    var model_lists: ModelLists = .init(io, allocator, served);
+    var model_lists: ModelLists = .init(io, allocator, served, settings.connections.entries);
     defer model_lists.deinit();
     var usage: ConnectionUsage = .init(io);
     const replies_shared: server_replies.Shared = .{

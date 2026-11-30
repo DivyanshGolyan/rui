@@ -10,6 +10,7 @@ const Self = @This();
 io: std.Io = undefined,
 allocator: std.mem.Allocator = undefined,
 providers: *const providers_module.Providers = &providers_module.none,
+connections: []const connection.Connections.Entry = &.{},
 mutex: std.Io.Mutex = .init,
 live: connection_names.NameArray(model_list.List) = .{},
 asked: std.atomic.Value(bool) = .init(false),
@@ -71,8 +72,8 @@ pub fn startRefresh(self: *Self, name: connection.Name) ?u64 {
     return refresh.generation;
 }
 
-pub fn init(io: std.Io, allocator: std.mem.Allocator, providers: *const providers_module.Providers) Self {
-    var lists: Self = .{ .io = io, .allocator = allocator, .providers = providers };
+pub fn init(io: std.Io, allocator: std.mem.Allocator, providers: *const providers_module.Providers, connections: []const connection.Connections.Entry) Self {
+    var lists: Self = .{ .io = io, .allocator = allocator, .providers = providers, .connections = connections };
     for (0..providers.table.len) |index| {
         const name = providers.table.names[index];
         lists.refreshes.set(name, .{}) catch unreachable;
@@ -161,6 +162,12 @@ fn renderLocked(self: *Self, out: *std.Io.Writer, facts: []const @import("model_
     var entries: [connection.max_served]model_list.Entry = undefined;
     for (self.providers.table.names[0..self.providers.table.len], entries[0..self.providers.table.len]) |name, *entry| {
         entry.* = .{ .provider = name, .list = self.live.get(name) orelse .catalog };
+        for (self.connections) |*configured| {
+            if (configured.value.name.eql(name)) {
+                entry.policy = &configured.value;
+                break;
+            }
+        }
     }
     try model_list.writeProviders(out, facts, entries[0..self.providers.table.len]);
 }
@@ -183,7 +190,7 @@ test "EXR-100 each connection's model list is published and rendered on its own"
     served.table.set(chatgpt, .{ .endpoint = providers_module.endpoint(.chatgpt), .credential = .{ .chatgpt_plan = .{ .path = "/p" } }, .live_list = true }) catch unreachable;
     served.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-alpha" } }, .live_list = true }) catch unreachable;
     served.table.set(beta, .{ .endpoint = "https://beta.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-beta" } } }) catch unreachable;
-    var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &served, &.{});
     defer lists.deinit();
     const facts: []const catalog.Entry = &.{.{ .id = "gpt-6-sol", .context_window = null, .efforts = .{}, .openai_listed = true }};
     var bytes: [8192]u8 = undefined;
@@ -238,7 +245,7 @@ test "refresh requests coalesce per connection without affecting another" {
     for ([_]connection.Name{ a, b }) |name| try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .live_list = true });
     const catalog_only = connection.Name.parse("catalog-only").?;
     try served.table.set(catalog_only, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } } });
-    var lists: Self = .init(std.testing.io, std.testing.allocator, &served);
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &served, &.{});
     defer lists.deinit();
     try std.testing.expectEqual(@as(?u64, 1), lists.request(catalog_only));
     try std.testing.expectEqual(@as(@FieldType(Refresh, "phase"), .succeeded), lists.refreshes.get(catalog_only).?.phase);
@@ -271,4 +278,42 @@ test "refresh requests coalesce per connection without affecting another" {
     try std.testing.expectEqual(Observation.succeeded, try lists.render(&writer, &.{}, .{ .name = a, .generation = 3 }));
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "fresh") != null);
     try std.testing.expect(std.mem.indexOf(u8, writer.buffered(), "stale") == null);
+}
+
+test "each connection filters every list source and observed refresh by its own model patterns" {
+    const alpha = connection.Name.parse("alpha").?;
+    const beta = connection.Name.parse("beta").?;
+    var a: connection.Connection = undefined;
+    a.name = alpha;
+    a.models = .{ .list = .catalog, .allow = &.{"shared*"} };
+    var b: connection.Connection = undefined;
+    b.name = beta;
+    b.models = .{ .list = .openai, .allow = &.{ "shared*", "unknown*" } };
+    const configured: []const connection.Connections.Entry = &.{
+        .{ .value = a, .document = undefined },
+        .{ .value = b, .document = undefined },
+    };
+    var served: providers_module.Providers = .{};
+    try served.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = .{ .key_file = .{ .key = "test" } } });
+    try served.table.set(beta, .{ .endpoint = "https://beta.example/v1/responses", .credential = .{ .key_file = .{ .key = "test" } }, .live_list = true });
+    var lists: Self = .init(std.testing.io, std.testing.allocator, &served, configured);
+    defer lists.deinit();
+    const facts: []const @import("model_catalog.zig").Entry = &.{
+        .{ .id = "denied", .context_window = null, .efforts = .{}, .openai_listed = true },
+        .{ .id = "shared", .context_window = null, .efforts = .{}, .openai_listed = true },
+    };
+    var buffer: [4096]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buffer);
+    _ = try lists.render(&out, facts, null);
+    try std.testing.expectEqualStrings("[{\"connection\":\"alpha\",\"source\":\"catalog\",\"models\":[{\"id\":\"shared\",\"known\":true}]},{\"connection\":\"beta\",\"source\":\"pending\",\"models\":[{\"id\":\"shared\",\"known\":true}]}]", out.buffered());
+    lists.publishGeneration(beta, null, error.ListingRefused);
+    out = std.Io.Writer.fixed(&buffer);
+    _ = try lists.render(&out, facts, null);
+    try std.testing.expectEqualStrings("[{\"connection\":\"alpha\",\"source\":\"catalog\",\"models\":[{\"id\":\"shared\",\"known\":true}]},{\"connection\":\"beta\",\"source\":\"catalog_fallback\",\"models\":[{\"id\":\"shared\",\"known\":true}]}]", out.buffered());
+    const generation = lists.request(beta).?;
+    _ = lists.startRefresh(beta).?;
+    lists.publishGeneration(beta, generation, "{\"data\":[{\"id\":\"denied\"},{\"id\":\"unknown-model\"},{\"id\":\"shared\"}]}");
+    out = std.Io.Writer.fixed(&buffer);
+    try std.testing.expectEqual(Observation.succeeded, try lists.render(&out, facts, .{ .name = beta, .generation = generation }));
+    try std.testing.expectEqualStrings("[{\"connection\":\"alpha\",\"source\":\"catalog\",\"models\":[{\"id\":\"shared\",\"known\":true}]},{\"connection\":\"beta\",\"source\":\"live\",\"models\":[{\"id\":\"unknown-model\",\"known\":false},{\"id\":\"shared\",\"known\":true}]}]", out.buffered());
 }
