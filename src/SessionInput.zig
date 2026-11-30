@@ -91,7 +91,7 @@ pub const Insertion = struct { owner: *const Self, revision: u64, bank: u1, care
 
 pub fn insertionTarget(self: *const Self) ?Insertion {
     const editor = &self.editors[self.active];
-    if (editor.rejected != null or editor.pasting() or editor.area.partial_length != 0) return null;
+    if (!editor.takesInsertion()) return null;
     return .{ .owner = self, .revision = self.revision, .bank = self.active, .caret = editor.cursor() };
 }
 
@@ -154,8 +154,7 @@ pub fn restoreWithImage(self: *Self, draft: Snapshot, attachment: ?Image) void {
     self.clear();
     self.images[self.active] = attachment;
     const editor = &self.editors[self.active];
-    std.debug.assert(editor.set(draft.bytes, draft.cursor) == null);
-    editor.rejected = draft.rejected;
+    editor.restore(draft.bytes, draft.cursor, draft.rejected);
     self.recall.shown = draft.anchor;
 }
 

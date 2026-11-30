@@ -15,10 +15,6 @@ field-leak Chip.Chip.hover
 field-leak Chip.Chip.label
 field-leak Chip.Chip.method
 field-leak Chip.Chip.style
-field-leak Composer.Composer.max_rows
-field-leak Composer.Composer.panel
-field-leak DraftEditor.DraftEditor.area
-field-leak DraftEditor.DraftEditor.rejected
 field-leak OverviewLines.SessionControls.caps
 field-leak OverviewLines.Settings.props
 field-leak Root.Root.bottom
