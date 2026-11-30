@@ -96,7 +96,7 @@ pub fn exchangeRefresh(path: []const u8, expected_generation: u64, scratch: *Scr
     defer std.crypto.secureZero(u8, std.mem.asBytes(replacement));
     exchange(context, record, replacement) catch |err| {
         if (err == error.RefreshRequestNotSent) {
-            record.state = .ready;
+            try policy.apply(record, .refresh_rolled_back);
             try owner.publish(record, &scratch.file);
         }
         return err;
