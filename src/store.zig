@@ -134,6 +134,7 @@ test {
     _ = @import("store/domain/action.zig");
     _ = @import("store/domain/action_read.zig");
     _ = @import("store/domain/history_floor.zig");
+    _ = @import("store/domain/model_admission.zig");
     _ = @import("store/tests.zig");
     _ = @import("store/engine_contract.zig");
     _ = @import("store/tests/access_rules.zig");
