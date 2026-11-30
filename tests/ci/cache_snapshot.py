@@ -248,7 +248,7 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def protected_outputs(local, prefixes, manifest_roots):
+def protected_outputs(local, prefixes, manifest_roots, *, external_release=False):
     current = {}
     for prefix in prefixes:
         real_namespace(prefix)
@@ -260,9 +260,11 @@ def protected_outputs(local, prefixes, manifest_roots):
                 if not native_cli(executable):
                     raise SnapshotError(f"unknown current CLI: {executable}")
                 current.setdefault(name, set()).add((executable.stat().st_size, file_digest(executable)))
-    required = {"rui-release-safe-check", "rui-release-small-check", "rui-debug-check"}
-    if not required <= current.keys():
-        raise SnapshotError("current LLVM producer does not emit all three production CLIs")
+    required = {"rui-debug-check"}
+    if not external_release:
+        required.update(("rui-release-safe-check", "rui-release-small-check"))
+    if missing := required - current.keys():
+        raise SnapshotError(f"current LLVM producer is missing required outputs: {', '.join(sorted(missing))}")
     covered = {name: set() for name in current}
     protected = set()
     for directory in (local / "o").iterdir():
@@ -284,13 +286,14 @@ def protected_outputs(local, prefixes, manifest_roots):
     return protected, set(current)
 
 
-def audit(local, global_cache, *, prefixes=(), unread=None):
+def audit(local, global_cache, *, prefixes=(), unread=None, external_release=False):
     roots = [Path(local), Path(global_cache)]
     if unread is not None and not prefixes:
         raise SnapshotError("read liveness needs the current producer outputs")
     outputs, references, owners, manifest_count, input_count, unfinalized = manifests(roots)
     live = outputs | references
-    protected, products = protected_outputs(roots[0], prefixes, live) if prefixes else (set(), PRODUCTS)
+    protected, products = (protected_outputs(roots[0], prefixes, live, external_release=external_release)
+                           if prefixes else (set(), PRODUCTS))
     cli_live = references | protected if prefixes else live
     report = dict(manifests=manifest_count, inputs=input_count, unfinalized_manifests=unfinalized,
                   unread_manifests=None if unread is None else len(unread), retained_hashes=len(live),
@@ -346,17 +349,17 @@ def invalidate_manifest_owners(report, local):
     return len(manifests_to_remove)
 
 
-def compact(local, global_cache, *, prefixes, unread=None):
+def compact(local, global_cache, *, prefixes, unread=None, external_release=False):
     if not prefixes:
         raise SnapshotError("compaction requires current installed producer outputs")
-    report = audit(local, global_cache, prefixes=prefixes, unread=unread)
+    report = audit(local, global_cache, prefixes=prefixes, unread=unread, external_release=external_release)
     report["invalidated_manifests"] = invalidate_manifest_owners(report, local)
     for item in report["removable"]:
         shutil.rmtree(item["path"])
     return report
 
 
-def publication_prefix(env):
+def publication_inputs(env):
     if (env.get("GITHUB_REF") != "refs/heads/main" or env.get("GITHUB_EVENT_NAME") not in ("push", "workflow_dispatch", "workflow_call", "schedule")
             or env.get("RUNNER_OS") != "Linux" or env.get("RUNNER_ARCH") != "X64"):
         raise SnapshotError("only the native Linux x86_64 main publisher compacts")
@@ -378,14 +381,15 @@ def publication_prefix(env):
     if (not isinstance(targets, list) or any(not isinstance(target, str) for target in targets)
             or not {"check", "check-full"}.intersection(targets)):
         raise SnapshotError("producer did not compile the full gate")
+    external_release = inputs.get("external_release") is True
     if (receipt.get("source_sha") != build_artifact.git("rev-parse", "HEAD")
             or str(receipt.get("run_id")) != env.get("GITHUB_RUN_ID")
             or str(receipt.get("run_attempt")) != env.get("GITHUB_RUN_ATTEMPT")
-            or inputs != build_artifact.identity(targets, inputs["part"])):
+            or inputs != build_artifact.identity(targets, inputs["part"], external_release=external_release)):
         raise SnapshotError("producer receipt is stale or differs from this compilation")
     if subprocess.check_output(["zig", "version"], text=True).strip() != "0.17.1":
         raise SnapshotError("manifest format is qualified only for Zig 0.17.1")
-    return temporary / "rui-compiled-build" / "bin"
+    return temporary / "rui-compiled-build" / "bin", external_release
 
 
 def publication_report(env, key, local, global_cache, *, prefixes=()):
@@ -397,10 +401,10 @@ def publication_report(env, key, local, global_cache, *, prefixes=()):
         raise SnapshotError("Linux compiled partial publication requires successful complete compaction")
     temporary = env.get("RUNNER_TEMP")
     unread = unread_manifests(local, Path(temporary) / MARK) if temporary else None
-    prefix = publication_prefix(env)
+    prefix, external_release = publication_inputs(env)
     if prefixes and list(prefixes) != [prefix]:
         raise SnapshotError("publisher uses only its current producer prefix")
-    report = compact(local, global_cache, prefixes=[prefix], unread=unread)
+    report = compact(local, global_cache, prefixes=[prefix], unread=unread, external_release=external_release)
     report["key"] = key
     return report
 
@@ -422,10 +426,10 @@ def main():
             report = publication_report(os.environ, args.publication_key, args.local, args.global_cache,
                                         prefixes=args.protect_prefix)
         elif args.prune:
-            prefix = publication_prefix(os.environ)
+            prefix, external_release = publication_inputs(os.environ)
             if args.protect_prefix and args.protect_prefix != [prefix]:
                 raise SnapshotError("publisher uses only its current producer prefix")
-            report = compact(args.local, args.global_cache, prefixes=[prefix])
+            report = compact(args.local, args.global_cache, prefixes=[prefix], external_release=external_release)
         else:
             report = audit(args.local, args.global_cache, prefixes=args.protect_prefix)
     except (SnapshotError, OSError, KeyError, json.JSONDecodeError, subprocess.CalledProcessError) as error:
