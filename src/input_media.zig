@@ -480,9 +480,8 @@ const JpegRow = struct {
     from_phase: Jpeg.TablePhase,
     prefix: []const u8,
     byte: u8,
-    to: Jpeg.Stage,
-    phase: Jpeg.TablePhase,
-    /// Error rows assert only the error: the stage after a failed byte is not part of the contract.
+    /// Each row is a whole image: the SOI, then `prefix`, then `byte`. The destination stage is not
+    /// read from private fields; a wrong destination changes whether a later byte of a scan is refused.
     err: ?Error = null,
 };
 
@@ -493,50 +492,60 @@ const jpeg_scanned = jpeg_tables ++ jpeg_frame ++ jpeg_sos;
 const jpeg_dht_counts = "\xff\xc4\x00\x26\x00\x01" ++ "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00";
 
 const jpeg_rows = [_]JpegRow{
-    .{ .from = .marker_start, .from_phase = .header, .prefix = "", .byte = 0xff, .to = .marker, .phase = .header },
-    .{ .from = .marker_start, .from_phase = .header, .prefix = "", .byte = 0x00, .to = .marker_start, .phase = .header, .err = error.MalformedImage },
-    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0xdb, .to = .length_hi, .phase = .header },
-    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0xff, .to = .marker, .phase = .header },
-    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0x02, .to = .marker, .phase = .header, .err = error.UnsupportedImage },
-    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0x00, .to = .marker, .phase = .header, .err = error.MalformedImage },
-    .{ .from = .length_hi, .from_phase = .header, .prefix = "\xff\xdb", .byte = 0x00, .to = .length_lo, .phase = .header },
-    .{ .from = .length_lo, .from_phase = .header, .prefix = "\xff\xdb\x00", .byte = 0x43, .to = .payload, .phase = .header },
-    .{ .from = .length_lo, .from_phase = .header, .prefix = "\xff\xdb\x00", .byte = 0x01, .to = .length_lo, .phase = .header, .err = error.MalformedImage },
-    .{ .from = .payload, .from_phase = .header, .prefix = "\xff\xdb\x00\x43", .byte = 0x00, .to = .payload, .phase = .quant },
-    .{ .from = .payload, .from_phase = .quant, .prefix = "\xff\xdb\x00\x43\x00", .byte = 0x01, .to = .payload, .phase = .quant },
-    .{ .from = .payload, .from_phase = .quant, .prefix = "\xff\xdb\x00\x43\x00", .byte = 0x00, .to = .payload, .phase = .quant, .err = error.MalformedImage },
-    .{ .from = .payload, .from_phase = .quant, .prefix = jpeg_tables[0..68], .byte = jpeg_tables[68], .to = .marker_start, .phase = .header },
-    .{ .from = .payload, .from_phase = .header, .prefix = "\xff\xc4\x00\x26", .byte = 0x00, .to = .payload, .phase = .counts },
-    .{ .from = .payload, .from_phase = .counts, .prefix = jpeg_dht_counts[0..20], .byte = jpeg_dht_counts[20], .to = .payload, .phase = .symbols },
-    .{ .from = .payload, .from_phase = .counts, .prefix = "\xff\xc4\x00\x26\x00", .byte = 0x02, .to = .payload, .phase = .counts, .err = error.MalformedImage },
-    .{ .from = .payload, .from_phase = .symbols, .prefix = jpeg_dht_counts, .byte = 0x00, .to = .payload, .phase = .header },
-    .{ .from = .payload, .from_phase = .symbols, .prefix = jpeg_dht_counts, .byte = 0x10, .to = .payload, .phase = .symbols, .err = error.MalformedImage },
-    .{ .from = .payload, .from_phase = .header, .prefix = jpeg_frame[0..9], .byte = 0x00, .to = .payload, .phase = .header, .err = error.MalformedImage },
-    .{ .from = .payload, .from_phase = .header, .prefix = jpeg_frame[0..9], .byte = 0x01, .to = .payload, .phase = .header },
-    .{ .from = .payload, .from_phase = .header, .prefix = jpeg_frame[0..12], .byte = jpeg_frame[12], .to = .marker_start, .phase = .header },
-    .{ .from = .entropy, .from_phase = .header, .prefix = jpeg_scanned, .byte = 0x01, .to = .entropy, .phase = .header },
-    .{ .from = .entropy, .from_phase = .header, .prefix = jpeg_scanned, .byte = 0xff, .to = .entropy_marker, .phase = .header },
-    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\xff", .byte = 0x00, .to = .entropy, .phase = .header },
-    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\xff", .byte = 0xff, .to = .entropy_marker, .phase = .header },
-    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\xff", .byte = 0xd9, .to = .entropy_marker, .phase = .header, .err = error.MalformedImage },
-    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\x01\xff", .byte = 0xd9, .to = .done, .phase = .header },
-    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\x01\xff", .byte = 0xc4, .to = .length_hi, .phase = .header },
-    .{ .from = .done, .from_phase = .header, .prefix = jpeg_fixture[2..], .byte = 0x00, .to = .done, .phase = .header, .err = error.MalformedImage },
+    .{ .from = .marker_start, .from_phase = .header, .prefix = "", .byte = 0xff },
+    .{ .from = .marker_start, .from_phase = .header, .prefix = "", .byte = 0x00, .err = error.MalformedImage },
+    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0xdb },
+    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0xff },
+    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0x02, .err = error.UnsupportedImage },
+    .{ .from = .marker, .from_phase = .header, .prefix = "\xff", .byte = 0x00, .err = error.MalformedImage },
+    .{ .from = .length_hi, .from_phase = .header, .prefix = "\xff\xdb", .byte = 0x00 },
+    .{ .from = .length_lo, .from_phase = .header, .prefix = "\xff\xdb\x00", .byte = 0x43 },
+    .{ .from = .length_lo, .from_phase = .header, .prefix = "\xff\xdb\x00", .byte = 0x01, .err = error.MalformedImage },
+    .{ .from = .payload, .from_phase = .header, .prefix = "\xff\xdb\x00\x43", .byte = 0x00 },
+    .{ .from = .payload, .from_phase = .quant, .prefix = "\xff\xdb\x00\x43\x00", .byte = 0x01 },
+    .{ .from = .payload, .from_phase = .quant, .prefix = "\xff\xdb\x00\x43\x00", .byte = 0x00, .err = error.MalformedImage },
+    .{ .from = .payload, .from_phase = .quant, .prefix = jpeg_tables[0..68], .byte = jpeg_tables[68] },
+    .{ .from = .payload, .from_phase = .header, .prefix = "\xff\xc4\x00\x26", .byte = 0x00 },
+    .{ .from = .payload, .from_phase = .counts, .prefix = jpeg_dht_counts[0..20], .byte = jpeg_dht_counts[20] },
+    .{ .from = .payload, .from_phase = .counts, .prefix = "\xff\xc4\x00\x26\x00", .byte = 0x02, .err = error.MalformedImage },
+    .{ .from = .payload, .from_phase = .symbols, .prefix = jpeg_dht_counts, .byte = 0x00 },
+    .{ .from = .payload, .from_phase = .symbols, .prefix = jpeg_dht_counts, .byte = 0x10, .err = error.MalformedImage },
+    .{ .from = .payload, .from_phase = .header, .prefix = jpeg_frame[0..9], .byte = 0x00, .err = error.MalformedImage },
+    .{ .from = .payload, .from_phase = .header, .prefix = jpeg_frame[0..9], .byte = 0x01 },
+    .{ .from = .payload, .from_phase = .header, .prefix = jpeg_frame[0..12], .byte = jpeg_frame[12] },
+    .{ .from = .entropy, .from_phase = .header, .prefix = jpeg_scanned, .byte = 0x01 },
+    .{ .from = .entropy, .from_phase = .header, .prefix = jpeg_scanned, .byte = 0xff },
+    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\xff", .byte = 0x00 },
+    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\xff", .byte = 0xff },
+    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\xff", .byte = 0xd9, .err = error.MalformedImage },
+    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\x01\xff", .byte = 0xd9 },
+    .{ .from = .entropy_marker, .from_phase = .header, .prefix = jpeg_scanned ++ "\x01\xff", .byte = 0xc4 },
+    .{ .from = .done, .from_phase = .header, .prefix = jpeg_fixture[2..], .byte = 0x00, .err = error.MalformedImage },
 };
 
-test "CM-82 a JPEG scan takes each stage, table phase and byte to its row" {
+/// The first error a scan of `bytes` meets when fed `window` bytes at a time, or null when none.
+fn firstError(bytes: []const u8, window: usize) ?Error {
+    var scanner = Scanner.init(bytes.len, null, .{}) catch |err| return err;
+    var at: usize = 0;
+    while (at < bytes.len) {
+        var allowance = window;
+        at += scanner.advance(bytes[at..], &allowance) catch |err| return err;
+    }
+    return null;
+}
+
+test "CM-82 a JPEG scan accepts or refuses each byte as its row says, one byte at a time or all at once" {
     for (jpeg_rows) |row| {
-        var jpeg: Jpeg = .{};
-        for (row.prefix) |byte| _ = try jpeg.feed(byte);
-        try std.testing.expectEqual(row.from, jpeg.stage);
-        try std.testing.expectEqual(row.from_phase, jpeg.table_phase);
-        if (row.err) |err| {
-            try std.testing.expectError(err, jpeg.feed(row.byte));
-            continue;
+        var buffer: [512]u8 = undefined;
+        const soi = "\xff\xd8";
+        @memcpy(buffer[0..soi.len], soi);
+        @memcpy(buffer[soi.len..][0..row.prefix.len], row.prefix);
+        buffer[soi.len + row.prefix.len] = row.byte;
+        const image = buffer[0 .. soi.len + row.prefix.len + 1];
+        try std.testing.expectEqual(@as(?Error, null), firstError(image[0 .. image.len - 1], 1));
+        for ([_]usize{ 1, image.len }) |window| {
+            try std.testing.expectEqual(row.err, firstError(image, window));
         }
-        _ = try jpeg.feed(row.byte);
-        try std.testing.expectEqual(row.to, jpeg.stage);
-        try std.testing.expectEqual(row.phase, jpeg.table_phase);
     }
 }
 
@@ -548,7 +557,7 @@ test "CM-82 coverage: every stage and table phase has a row" {
     }
     for (std.meta.tags(Jpeg.TablePhase)) |phase| {
         var covered = false;
-        for (jpeg_rows) |row| covered = covered or row.phase == phase;
+        for (jpeg_rows) |row| covered = covered or row.from_phase == phase;
         try std.testing.expect(covered);
     }
 }

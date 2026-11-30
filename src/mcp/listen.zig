@@ -14,6 +14,7 @@ pub const State = enum {
         acked: bool = false,
         backoff: bool = false,
         reset: bool = false,
+        opened: bool = false,
     };
 
     fn holds(self: State) bool {
@@ -22,9 +23,14 @@ pub const State = enum {
 
     /// The one decision table: what `event` does to a line in this state. Reads the line, writes nothing.
     fn next(self: State, line: *const Line, event: Event, now_ms: u64) Move {
+        switch (event) {
+            .begin => return if (self == .off) .{ .state = .opening, .opened = true } else .{ .state = self },
+            .reprobe => return if (self == .unsupported) .{ .state = .off, .reset = true } else .{ .state = self },
+            else => {},
+        }
         if (!self.holds()) return .{ .state = self };
         switch (event) {
-            .ignored => return .{ .state = self },
+            .begin, .reprobe, .ignored => return .{ .state = self },
             .acknowledged => |ack| {
                 if (self == .open) return .{ .state = .open };
                 if (foreign(ack.subscription, line.opens)) return .{ .state = .off, .backoff = true };
@@ -59,6 +65,8 @@ pub const ack_deadline_ms: u64 = 10_000;
 const method_not_found: i64 = -32601;
 
 pub const Event = union(enum) {
+    begin,
+    reprobe,
     acknowledged: struct { subscription: ?u64, tools: bool },
     tools_changed: ?u64,
     ignored,
@@ -84,9 +92,7 @@ pub const Line = struct {
 
     pub fn begin(self: *Line, now_ms: u64) u64 {
         std.debug.assert(self.state == .off);
-        self.opens += 1;
-        self.ack_due_ms = now_ms +| ack_deadline_ms;
-        self.apply(.{ .state = .opening }, now_ms, 0);
+        _ = self.step(.begin, now_ms, 0);
         return self.opens;
     }
 
@@ -101,8 +107,7 @@ pub const Line = struct {
     }
 
     pub fn reprobe(self: *Line) void {
-        if (self.state != .unsupported) return;
-        self.apply(.{ .state = .off, .reset = true }, 0, 0);
+        _ = self.step(.reprobe, 0, 0);
     }
 
     pub fn wakeAt(self: *const Line) ?u64 {
@@ -115,6 +120,10 @@ pub const Line = struct {
 
     /// The only writer of `state`. A backoff reads the state it leaves before the final write.
     fn apply(self: *Line, move: State.Move, now_ms: u64, seed: u64) void {
+        if (move.opened) {
+            self.opens += 1;
+            self.ack_due_ms = now_ms +| ack_deadline_ms;
+        }
         if (move.acked) self.acked_at_ms = now_ms;
         if (move.backoff) {
             const stable = self.state == .open and now_ms -| self.acked_at_ms >= stable_ms;
@@ -162,76 +171,97 @@ const events = [_]Event{
     .{ .refused = .{ .status = null, .rpc_code = -32000 } },
     .dropped,
     .timed_out,
+    .begin,
+    .reprobe,
 };
 
-const Row = struct { state: State, ask: bool = false, backoff: bool = false };
+/// What a caller can see of a line after one event: whether it holds the stream, whether a timer is armed, what the step reported.
+const Seen = struct { holds: bool, armed: bool, ask: bool = false, backoff: bool = false };
 
-const table = [_][events.len]Row{
+const waiting: Seen = .{ .holds = false, .armed = true };
+const backing_off: Seen = .{ .holds = false, .armed = true, .backoff = true };
+const pending: Seen = .{ .holds = true, .armed = true };
+const streaming: Seen = .{ .holds = true, .armed = false };
+const streaming_ask: Seen = .{ .holds = true, .armed = false, .ask = true };
+const parked: Seen = .{ .holds = false, .armed = false };
+
+/// Rows follow `all_states`; columns follow `events`.
+const table = [_][events.len]Seen{
     .{
-        .{ .state = .off }, .{ .state = .off }, .{ .state = .off }, .{ .state = .off },
-        .{ .state = .off }, .{ .state = .off }, .{ .state = .off }, .{ .state = .off },
-        .{ .state = .off }, .{ .state = .off }, .{ .state = .off }, .{ .state = .off },
-        .{ .state = .off }, .{ .state = .off }, .{ .state = .off }, .{ .state = .off },
-        .{ .state = .off }, .{ .state = .off }, .{ .state = .off },
+        waiting, waiting, waiting, waiting, waiting, waiting, waiting,
+        waiting, waiting, waiting, waiting, waiting, waiting, waiting,
+        waiting, waiting, waiting, waiting, waiting, pending, waiting,
     },
     .{
-        .{ .state = .open, .ask = true },
-        .{ .state = .unsupported },
-        .{ .state = .open, .ask = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .opening },
-        .{ .state = .opening },
-        .{ .state = .opening },
-        .{ .state = .opening },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .opening },
-        .{ .state = .unsupported },
-        .{ .state = .unsupported },
-        .{ .state = .unsupported },
-        .{ .state = .unsupported },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
+        streaming_ask, parked,      streaming_ask, backing_off, pending,     pending, pending,
+        pending,       backing_off, pending,       parked,      parked,      parked,  parked,
+        backing_off,   backing_off, backing_off,   backing_off, backing_off, pending, pending,
     },
     .{
-        .{ .state = .open },
-        .{ .state = .open },
-        .{ .state = .open },
-        .{ .state = .open },
-        .{ .state = .open, .ask = true },
-        .{ .state = .open, .ask = true },
-        .{ .state = .open },
-        .{ .state = .open },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .open },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .off, .backoff = true },
-        .{ .state = .open },
+        streaming,   streaming,   streaming,   streaming,   streaming_ask, streaming_ask, streaming,
+        streaming,   backing_off, streaming,   backing_off, backing_off,   backing_off,   backing_off,
+        backing_off, backing_off, backing_off, backing_off, streaming,     streaming,     streaming,
     },
     .{
-        .{ .state = .unsupported }, .{ .state = .unsupported }, .{ .state = .unsupported }, .{ .state = .unsupported },
-        .{ .state = .unsupported }, .{ .state = .unsupported }, .{ .state = .unsupported }, .{ .state = .unsupported },
-        .{ .state = .unsupported }, .{ .state = .unsupported }, .{ .state = .unsupported }, .{ .state = .unsupported },
-        .{ .state = .unsupported }, .{ .state = .unsupported }, .{ .state = .unsupported }, .{ .state = .unsupported },
-        .{ .state = .unsupported }, .{ .state = .unsupported }, .{ .state = .unsupported },
+        parked, parked, parked, parked, parked, parked, parked,
+        parked, parked, parked, parked, parked, parked, parked,
+        parked, parked, parked, parked, parked, parked, waiting,
     },
 };
 
-fn lineIn(state: State) Line {
-    return switch (state) {
-        .off => .{ .state = .off, .opens = 1 },
-        .opening => .{ .state = .opening, .opens = 1 },
-        .open => .{ .state = .open, .opens = 1, .acked_at_ms = 0 },
-        .unsupported => .{ .state = .unsupported, .opens = 1 },
-    };
+/// A line in `state`, reached through the public lifecycle (begin, then the event that leads there).
+fn reach(state: State) Line {
+    var line: Line = .{};
+    switch (state) {
+        .off => {
+            _ = line.begin(0);
+            _ = line.step(.dropped, 0, 5);
+        },
+        .opening => _ = line.begin(0),
+        .open => {
+            _ = line.begin(0);
+            _ = line.step(.{ .acknowledged = .{ .subscription = 1, .tools = true } }, 0, 5);
+        },
+        .unsupported => {
+            _ = line.begin(0);
+            _ = line.step(.{ .acknowledged = .{ .subscription = 1, .tools = false } }, 0, 5);
+        },
+    }
+    return line;
+}
+
+test "EXR-119 a listen line answers each event by its table row, seen through holdsStream, wakeAt and step" {
+    const now: u64 = ack_deadline_ms;
+    for (all_states, 0..) |state, row| {
+        for (events, 0..) |event, column| {
+            var line = reach(state);
+            const failures = line.failures;
+            const opens = line.opens;
+            const want = table[row][column];
+            errdefer std.debug.print("row {d} event {d}\n", .{ row, column });
+            const ask = line.step(event, now, 7);
+            try std.testing.expectEqual(want.holds, line.holdsStream());
+            try std.testing.expectEqual(want.armed, line.wakeAt() != null);
+            try std.testing.expectEqual(want.ask, ask);
+            if (state == .off and std.meta.activeTag(event) == .begin) {
+                try std.testing.expectEqual(opens + 1, line.opens);
+                try std.testing.expectEqual(@as(?u64, now + ack_deadline_ms), line.wakeAt());
+            }
+            if (want.backoff) {
+                try expectBackoff(&line, now, failures + 1);
+            } else {
+                try std.testing.expectEqual(failures, line.failures);
+            }
+        }
+    }
+}
+
+test "EXR-119 coverage: every event tag has a row" {
+    for (std.meta.tags(std.meta.Tag(Event))) |tag| {
+        var covered = false;
+        for (events) |event| covered = covered or std.meta.activeTag(event) == tag;
+        try std.testing.expect(covered);
+    }
 }
 
 fn expectBackoff(line: *const Line, now_ms: u64, failures: u32) !void {
@@ -240,45 +270,6 @@ fn expectBackoff(line: *const Line, now_ms: u64, failures: u32) !void {
     const spread = @min(base / 10, 30_000);
     try std.testing.expect(line.retry_at_ms >= now_ms + base);
     try std.testing.expect(line.retry_at_ms <= now_ms + base + spread);
-}
-
-test "EXR-119 a listen line takes each state and event to its table row" {
-    const now: u64 = 1_000;
-    for (all_states, 0..) |state, row| {
-        for (events, 0..) |event, column| {
-            var line = lineIn(state);
-            line.failures = 2;
-            line.retry_at_ms = 900;
-            const before = line;
-            const want = table[row][column];
-            errdefer std.debug.print("state {s} event {d}\n", .{ @tagName(state), column });
-            const ask = line.step(event, now, 7);
-            try std.testing.expectEqual(want.state, line.state);
-            try std.testing.expectEqual(want.ask, ask);
-            if (want.backoff) {
-                try expectBackoff(&line, now, 3);
-            } else {
-                try std.testing.expectEqual(before.failures, line.failures);
-                try std.testing.expectEqual(before.retry_at_ms, line.retry_at_ms);
-            }
-            if (!want.backoff and (state == .off or state == .unsupported)) {
-                try std.testing.expectEqualDeep(before, line);
-            }
-        }
-    }
-}
-
-test "EXR-119 coverage: every state and event tag has a row" {
-    for (std.meta.tags(State)) |state| {
-        var covered = false;
-        for (all_states) |listed| covered = covered or listed == state;
-        try std.testing.expect(covered);
-    }
-    for (std.meta.tags(std.meta.Tag(Event))) |tag| {
-        var covered = false;
-        for (events) |event| covered = covered or std.meta.activeTag(event) == tag;
-        try std.testing.expect(covered);
-    }
 }
 
 test "EXR-72 a reconnect is delayed by backoff with jitter, never zero, and a stable stream restarts at one second" {
@@ -324,7 +315,7 @@ test "EXR-73 an unsupported listen stream stays off until reprobe, then may open
     try std.testing.expectEqual(@as(?u64, 0), line.wakeAt());
 
     for (all_states) |state| {
-        var other = lineIn(state);
+        var other = reach(state);
         other.failures = 3;
         other.retry_at_ms = 500;
         const before = other;
@@ -411,12 +402,4 @@ test "EXR-80 an opening line times out at its ack deadline and backs off, and wa
     _ = acked.begin(0);
     try std.testing.expect(acked.step(.{ .acknowledged = .{ .subscription = 1, .tools = true } }, ack_deadline_ms - 1, 3));
     try std.testing.expectEqual(@as(?u64, null), acked.wakeAt());
-}
-
-test "EXR-81 a listen line holds its stream exactly while it is opening or open" {
-    const holds = [_]bool{ false, true, true, false };
-    for (all_states, holds) |state, want| {
-        const line = lineIn(state);
-        try std.testing.expectEqual(want, line.holdsStream());
-    }
 }

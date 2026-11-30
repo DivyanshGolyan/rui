@@ -148,39 +148,46 @@ fn finish(self: *Running, ending: result_text.Ending) result_text.Ended {
     return .{ .server_name = self.server_name, .ended = ending };
 }
 
-const StateRow = struct {
-    from: State,
-    event: State.Event,
-    to: State,
-};
-
-const state_rows = [_]StateRow{
-    .{ .from = .active, .event = .init_ok, .to = .active },
-    .{ .from = .active, .event = .{ .init_failed = error.NoRoom }, .to = .active },
-    .{ .from = .active, .event = .ended, .to = .done },
-    .{ .from = .active, .event = .dropped, .to = .done },
-    .{ .from = .{ .init_failed = error.NoRoom }, .event = .init_ok, .to = .{ .init_failed = error.NoRoom } },
-    .{ .from = .{ .init_failed = error.NoRoom }, .event = .{ .init_failed = error.OutOfMemory }, .to = .{ .init_failed = error.NoRoom } },
-    .{ .from = .{ .init_failed = error.NoRoom }, .event = .ended, .to = .done },
-    .{ .from = .{ .init_failed = error.NoRoom }, .event = .dropped, .to = .done },
-    .{ .from = .done, .event = .init_ok, .to = .active },
-    .{ .from = .done, .event = .{ .init_failed = error.NoRoom }, .to = .{ .init_failed = error.NoRoom } },
-    .{ .from = .done, .event = .ended, .to = .done },
-    .{ .from = .done, .event = .dropped, .to = .done },
-};
-
-test "EXR-118 transition table: each state takes each event to its row" {
-    for (state_rows) |row| {
-        try std.testing.expectEqual(row.to, State.next(row.from, row.event));
+test "EXR-118 a call dropped while active is released: the peer sees it close and the stream is done" {
+    const gpa = std.testing.allocator;
+    const running = try gpa.create(Running);
+    defer gpa.destroy(running);
+    var script: Script = .{ .reply = "", .hold_reply = true };
+    try script.start();
+    defer script.stop();
+    {
+        try running.start(gpa, testInput(script.port), 0);
+        defer running.deinit();
+        const Sent = struct {
+            running: *Running,
+            script: *Script,
+            fn check(self: *@This()) !bool {
+                try std.testing.expectEqual(null, self.running.poll(1));
+                return self.script.request_received.load(.acquire);
+            }
+        };
+        var sent: Sent = .{ .running = running, .script = &script };
+        try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &sent, Sent.check);
     }
+    try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(10)), &script.connection_closed, test_poll.isSet);
+    try std.testing.expectEqual(@as(std.posix.fd_t, -1), running.fd());
+    try std.testing.expectEqual(@as(i16, 0), running.events());
+    try std.testing.expectEqual(null, running.poll(1));
 }
 
-test "EXR-118 coverage: every state and event tag has a row" {
-    for (std.meta.tags(std.meta.Tag(State))) |from| for (std.meta.tags(std.meta.Tag(State.Event))) |event| {
-        var covered = false;
-        for (state_rows) |row| covered = covered or (std.meta.activeTag(row.from) == from and std.meta.activeTag(row.event) == event);
-        try std.testing.expect(covered);
-    };
+test "EXR-118 a start that failed before sending is dropped unpolled without leaking its buffers" {
+    const gpa = std.testing.allocator;
+    const running = try gpa.create(Running);
+    defer gpa.destroy(running);
+    var input = testInput(1);
+    const huge = try gpa.alloc(u8, request_margin * 2);
+    defer gpa.free(huge);
+    @memset(huge, 's');
+    input.caller.session_id = huge;
+    try running.start(gpa, input, 0);
+    running.deinit();
+    try std.testing.expectEqual(null, running.poll(0));
+    try std.testing.expectEqual(@as(usize, 0), running.answer.len);
 }
 
 const Script = @import("test_server.zig");

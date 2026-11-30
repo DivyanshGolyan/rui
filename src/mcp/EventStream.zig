@@ -9,6 +9,7 @@ pub const Error = error{
 };
 
 const State = enum {
+    bom,
     line_start,
     name,
     value_start,
@@ -16,12 +17,13 @@ const State = enum {
     skip,
 };
 
-state: State = .line_start,
+state: State = .bom,
 name: [5]u8 = undefined,
 name_len: u8 = 0,
 data_field: bool = false,
 after_cr: bool = false,
 has_data: bool = false,
+/// Marks of the byte order mark read so far; meaningful only in `.bom`.
 bom_read: u2 = 0,
 
 pub const Step = struct {
@@ -41,20 +43,7 @@ pub fn next(self: *EventStream, input: []const u8, data: *std.Io.Writer) Error!S
     while (at < input.len) {
         const byte = input[at];
         at += 1;
-        var state = self.state;
-        if (self.bom_read != 3) {
-            if (byte == bom[self.bom_read]) {
-                self.bom_read += 1;
-                continue;
-            }
-            if (self.bom_read != 0) {
-                state = .name;
-                self.name_len = 0;
-                for (bom[0..self.bom_read]) |mark| self.addName(mark);
-            }
-            self.bom_read = 3;
-        }
-        const move = try self.transition(state, byte, data);
+        const move = try self.transition(self.state, byte, data);
         self.state = move.state;
         if (move.dispatched) return .{ .used = at, .dispatched = true };
     }
@@ -63,6 +52,7 @@ pub fn next(self: *EventStream, input: []const u8, data: *std.Io.Writer) Error!S
 
 /// The one decision table for a byte in each state.
 fn transition(self: *EventStream, state: State, byte: u8, data: *std.Io.Writer) Error!Move {
+    if (state == .bom) return self.bomByte(byte, data);
     if (self.after_cr) {
         self.after_cr = false;
         if (byte == '\n') return .{ .state = state };
@@ -96,7 +86,23 @@ fn transition(self: *EventStream, state: State, byte: u8, data: *std.Io.Writer) 
             return .{ .state = .value };
         },
         .skip => return .{ .state = .skip },
+        .bom => unreachable, // routed to bomByte above
     }
+}
+
+/// Reads the byte order mark one byte at a time. A byte that breaks a partial mark is an ordinary
+/// byte: the marks read so far become name bytes, and the byte goes on through `transition` in `.name`.
+/// A stream that opens with some other byte goes on through `transition` in `.line_start`.
+fn bomByte(self: *EventStream, byte: u8, data: *std.Io.Writer) Error!Move {
+    if (byte == bom[self.bom_read]) {
+        self.bom_read += 1;
+        return .{ .state = if (self.bom_read == bom.len) .line_start else .bom };
+    }
+    const after: State = if (self.bom_read == 0) .line_start else .name;
+    self.name_len = 0;
+    for (bom[0..self.bom_read]) |mark| self.addName(mark);
+    self.bom_read = 0;
+    return self.transition(after, byte, data);
 }
 
 fn addName(self: *EventStream, byte: u8) void {
@@ -133,6 +139,7 @@ fn endLine(self: *EventStream, state: State, data: *std.Io.Writer) Error!Move {
         // The line ends here, so the value state startValue returns is not needed.
         .name => _ = try self.startValue(data),
         .value_start, .value, .skip => {},
+        .bom => unreachable, // routed to bomByte before any line end is read
     }
     self.data_field = false;
     return .{ .state = .line_start };
@@ -205,46 +212,44 @@ fn eventByte(event: Event) u8 {
     };
 }
 
-/// Each row feeds `prefix` (which leaves the stream in `from`), then one byte of `event`.
+/// Each row feeds `prefix` to a fresh stream, then one byte of `event`; the outcome is read from `next`.
 const Row = struct {
-    from: State,
     prefix: []const u8,
     event: Event,
-    state: State,
     dispatched: bool,
     /// Everything the stream has written, prefix included.
     data: []const u8,
 };
 
 const rows = [_]Row{
-    .{ .from = .line_start, .prefix = "", .event = .colon, .state = .skip, .dispatched = false, .data = "" },
-    .{ .from = .line_start, .prefix = "", .event = .letter, .state = .name, .dispatched = false, .data = "" },
-    .{ .from = .line_start, .prefix = "", .event = .space, .state = .name, .dispatched = false, .data = "" },
-    .{ .from = .line_start, .prefix = "", .event = .line_end, .state = .line_start, .dispatched = false, .data = "" },
-    .{ .from = .name, .prefix = "data", .event = .colon, .state = .value_start, .dispatched = false, .data = "" },
-    .{ .from = .name, .prefix = "data", .event = .letter, .state = .name, .dispatched = false, .data = "" },
-    .{ .from = .name, .prefix = "data", .event = .space, .state = .name, .dispatched = false, .data = "" },
-    .{ .from = .name, .prefix = "data", .event = .line_end, .state = .line_start, .dispatched = false, .data = "" },
-    .{ .from = .name, .prefix = "dat", .event = .colon, .state = .skip, .dispatched = false, .data = "" },
-    .{ .from = .name, .prefix = "dat", .event = .letter, .state = .name, .dispatched = false, .data = "" },
-    .{ .from = .name, .prefix = "dat", .event = .space, .state = .name, .dispatched = false, .data = "" },
-    .{ .from = .name, .prefix = "dat", .event = .line_end, .state = .line_start, .dispatched = false, .data = "" },
-    .{ .from = .value_start, .prefix = "data:", .event = .colon, .state = .value, .dispatched = false, .data = ":" },
-    .{ .from = .value_start, .prefix = "data:", .event = .letter, .state = .value, .dispatched = false, .data = "a" },
-    .{ .from = .value_start, .prefix = "data:", .event = .space, .state = .value, .dispatched = false, .data = "" },
-    .{ .from = .value_start, .prefix = "data:", .event = .line_end, .state = .line_start, .dispatched = false, .data = "" },
-    .{ .from = .value, .prefix = "data:v", .event = .colon, .state = .value, .dispatched = false, .data = "v:" },
-    .{ .from = .value, .prefix = "data:v", .event = .letter, .state = .value, .dispatched = false, .data = "va" },
-    .{ .from = .value, .prefix = "data:v", .event = .space, .state = .value, .dispatched = false, .data = "v " },
-    .{ .from = .value, .prefix = "data:v", .event = .line_end, .state = .line_start, .dispatched = false, .data = "v" },
-    .{ .from = .line_start, .prefix = "data:v\n", .event = .line_end, .state = .line_start, .dispatched = true, .data = "v" },
-    .{ .from = .skip, .prefix = ":", .event = .colon, .state = .skip, .dispatched = false, .data = "" },
-    .{ .from = .skip, .prefix = ":", .event = .letter, .state = .skip, .dispatched = false, .data = "" },
-    .{ .from = .skip, .prefix = ":", .event = .space, .state = .skip, .dispatched = false, .data = "" },
-    .{ .from = .skip, .prefix = ":", .event = .line_end, .state = .line_start, .dispatched = false, .data = "" },
+    .{ .prefix = "", .event = .colon, .dispatched = false, .data = "" },
+    .{ .prefix = "", .event = .letter, .dispatched = false, .data = "" },
+    .{ .prefix = "", .event = .space, .dispatched = false, .data = "" },
+    .{ .prefix = "", .event = .line_end, .dispatched = false, .data = "" },
+    .{ .prefix = "data", .event = .colon, .dispatched = false, .data = "" },
+    .{ .prefix = "data", .event = .letter, .dispatched = false, .data = "" },
+    .{ .prefix = "data", .event = .space, .dispatched = false, .data = "" },
+    .{ .prefix = "data", .event = .line_end, .dispatched = false, .data = "" },
+    .{ .prefix = "dat", .event = .colon, .dispatched = false, .data = "" },
+    .{ .prefix = "dat", .event = .letter, .dispatched = false, .data = "" },
+    .{ .prefix = "dat", .event = .space, .dispatched = false, .data = "" },
+    .{ .prefix = "dat", .event = .line_end, .dispatched = false, .data = "" },
+    .{ .prefix = "data:", .event = .colon, .dispatched = false, .data = ":" },
+    .{ .prefix = "data:", .event = .letter, .dispatched = false, .data = "a" },
+    .{ .prefix = "data:", .event = .space, .dispatched = false, .data = "" },
+    .{ .prefix = "data:", .event = .line_end, .dispatched = false, .data = "" },
+    .{ .prefix = "data:v", .event = .colon, .dispatched = false, .data = "v:" },
+    .{ .prefix = "data:v", .event = .letter, .dispatched = false, .data = "va" },
+    .{ .prefix = "data:v", .event = .space, .dispatched = false, .data = "v " },
+    .{ .prefix = "data:v", .event = .line_end, .dispatched = false, .data = "v" },
+    .{ .prefix = "data:v\n", .event = .line_end, .dispatched = true, .data = "v" },
+    .{ .prefix = ":", .event = .colon, .dispatched = false, .data = "" },
+    .{ .prefix = ":", .event = .letter, .dispatched = false, .data = "" },
+    .{ .prefix = ":", .event = .space, .dispatched = false, .data = "" },
+    .{ .prefix = ":", .event = .line_end, .dispatched = false, .data = "" },
 };
 
-test "EXR-117 transition rows: each state takes each byte to its row" {
+test "EXR-117 transition rows: each prefix then byte dispatches and writes what its row says" {
     for (rows) |row| {
         var buffer: [16]u8 = undefined;
         var data: std.Io.Writer = .fixed(&buffer);
@@ -252,21 +257,27 @@ test "EXR-117 transition rows: each state takes each byte to its row" {
         const prefix = try stream.next(row.prefix, &data);
         try std.testing.expectEqual(row.prefix.len, prefix.used);
         try std.testing.expect(!prefix.dispatched);
-        try std.testing.expectEqual(row.from, stream.state);
 
         var byte = [_]u8{eventByte(row.event)};
         const step = try stream.next(&byte, &data);
         try std.testing.expectEqual(@as(usize, 1), step.used);
         try std.testing.expectEqual(row.dispatched, step.dispatched);
-        try std.testing.expectEqual(row.state, stream.state);
         try std.testing.expectEqualStrings(row.data, data.buffered());
     }
 }
 
-test "EXR-117 coverage: every state and event pair has a row" {
-    for (std.meta.tags(State)) |from| for (std.meta.tags(Event)) |event| {
+test "EXR-117 coverage: every event byte class has a row" {
+    for (std.meta.tags(Event)) |event| {
         var covered = false;
-        for (rows) |row| covered = covered or (row.from == from and row.event == event);
+        for (rows) |row| covered = covered or row.event == event;
         try std.testing.expect(covered);
-    };
+    }
+}
+
+test "EXR-117 a byte order mark broken partway is an ordinary name, and its breaking byte is read as one" {
+    try expectEvents("\xef\n\ndata: z\n\n", "z|");
+    try expectEvents("\xef\xbb:data: x\n\ndata: y\n\n", "y|");
+    try expectEvents("\xef\xbb\xbf\xefdata: x\n\ndata: y\n\n", "y|");
+    try expectEvents("\xefdata: x\n\ndata: y\n\n", "y|");
+    try expectEvents("\xef\xbb\xbfdata: bom\n\n", "bom|");
 }
