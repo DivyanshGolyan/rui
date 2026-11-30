@@ -369,7 +369,6 @@ fn anonymousPartFile(options: ParseOptions, ordinal: u8) !std.Io.File {
     try file.init(options, ordinal);
     errdefer file.deinit();
     try std.Io.Dir.deleteFileAbsolute(options.io, file.path[0..file.path_len]);
-    file.transferred = true;
     return file.sink.file;
 }
 
@@ -385,17 +384,21 @@ const ContentCapture = struct {
         if (options.content_faults.acquire) return error.InjectedContentAcquireFailure;
         var name_buffer: [96]u8 = undefined;
         const name = try named_scratch.NumericName.request.format(&name_buffer, options.request_number, ordinal);
-        const path = try std.fmt.bufPrint(&self.path, "{s}/{s}", .{ options.scratch_path, name });
-        const writer = try std.Io.Dir.createFileAbsolute(options.io, path, .{
+        var path: @FieldType(ContentCapture, "path") = undefined;
+        const path_text = try std.fmt.bufPrint(&path, "{s}/{s}", .{ options.scratch_path, name });
+        const writer = try std.Io.Dir.createFileAbsolute(options.io, path_text, .{
             .read = true,
             .exclusive = true,
             .permissions = .fromMode(0o600),
         });
-        self.options = options;
-        self.path_len = path.len;
-        self.sink = .{ .io = options.io, .file = writer, .scratch_budget = options.scratch_budget, .limit = if (options.expected_kind == .action_publish) protocol.max_action_value_bytes else protocol.max_sqlite_content_bytes };
-        self.sealed = null;
-        self.transferred = false;
+        self.* = .{
+            .options = options,
+            .path = path,
+            .path_len = path_text.len,
+            .sink = .{ .io = options.io, .file = writer, .scratch_budget = options.scratch_budget, .limit = if (options.expected_kind == .action_publish) protocol.max_action_value_bytes else protocol.max_sqlite_content_bytes },
+            .sealed = null,
+            .transferred = false,
+        };
     }
 
     fn seal(self: *ContentCapture) !ContentField {
@@ -438,7 +441,6 @@ const ContentCapture = struct {
                 .native,
             );
         }
-        self.transferred = true;
     }
 };
 
@@ -622,6 +624,30 @@ test "content sink enforces the decoded consumer boundary before retention" {
     try multibyte.write("€");
     try std.testing.expectEqual(protocol.max_sqlite_content_bytes, multibyte.length);
     try std.testing.expectError(error.ContentTooLarge, multibyte.write("x"));
+}
+
+test "sealed capture keeps its file open after the capture's deinit" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const n = try tmp.dir.realPath(io, &root);
+    var used = std.atomic.Value(u64).init(0);
+    var retained: ?named_scratch.Owner = null;
+    var field = ContentField{};
+    try captureForTest(&field, .{
+        .io = io,
+        .content_length = 999999,
+        .scratch_path = root[0..n],
+        .request_number = 7,
+        .retained_scratch = &retained,
+        .scratch_budget = .{ .used = &used, .limit = 16 },
+    }, 1, "\"abc\"");
+    // captureForTest's deinit ran after seal: custody moved, so the open file and its charge survive.
+    try std.testing.expectEqual(@as(u64, 3), try field.file.?.length(io));
+    try std.testing.expectEqual(@as(u64, 3), used.load(.acquire));
+    try field.removeTemporaryContent(io);
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 }
 
 test "ingress charges decoded growth and transfers file charge through cleanup" {
