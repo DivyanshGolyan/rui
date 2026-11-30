@@ -1,4 +1,5 @@
 const action_domain = @import("action.zig");
+const rules = @import("../rules/rule.zig");
 const rsql = @import("../rsql.zig");
 
 pub fn archive(r: anytype, head: rsql.SessionHead, seq: u64) void {
@@ -13,7 +14,7 @@ pub fn stateSql(comptime alias: []const u8) []const u8 {
     return comptime "CASE WHEN " ++ alias ++ ".archive_seq IS NULL THEN 'active' " ++
         "WHEN EXISTS(SELECT 1 FROM core_command ac JOIN session_stop astop ON astop.command_key=ac.command_key " ++
         "LEFT JOIN turn aturn ON aturn.turn_id=astop.selected_turn_id " ++
-        "WHERE ac.command_seq=" ++ alias ++ ".archive_seq AND NOT (" ++ action_domain.stopCompletedSql("astop", "aturn", "NULL") ++ ")) THEN 'archiving' " ++
+        "WHERE ac.command_seq=" ++ alias ++ ".archive_seq AND " ++ rules.render(rules.of("NOT {completed}", .{ .completed = action_domain.stopCompleted("astop", "aturn", rules.of("NULL", .{})) })) ++ ") THEN 'archiving' " ++
         "ELSE 'archived' END";
 }
 

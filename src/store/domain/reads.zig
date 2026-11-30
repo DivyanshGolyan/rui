@@ -15,6 +15,7 @@ const workspace_path = @import("../../workspace_path.zig");
 const outcome_code = @import("../../outcome_code.zig");
 const content_string = @import("../../content_string.zig");
 const action_domain = @import("action.zig");
+const rules = @import("../rules/rule.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
 const saved_label = @import("../../saved_label.zig");
 const tool_line = @import("../../tool_line.zig");
@@ -1384,7 +1385,7 @@ const turn_outcome = rsql.Read(.{
 });
 
 const session_stop = rsql.Read(.{
-    .sql = "SELECT s.command_key,s.selected_turn_id,s.admission_cutoff," ++ action_domain.stopCompletedSql("s", "t", "?3") ++ " AS completed," ++
+    .sql = "SELECT s.command_key,s.selected_turn_id,s.admission_cutoff," ++ rules.render(action_domain.stopCompleted("s", "t", rules.of("?3", .{}))) ++ " AS completed," ++
         "(c.kind=3 OR (c.kind=6 AND EXISTS(SELECT 1 FROM session_archive_command archived WHERE archived.command_key=c.command_key AND archived.archived=1))) " ++
         "AND c.accepted=1 AND c.target=s.session_ref AND (s.selected_turn_id IS NULL OR t.session_ref=s.session_ref) AS consistent,s.stopped_at " ++
         "FROM session_stop s LEFT JOIN core_command c ON c.command_key=s.command_key LEFT JOIN turn t ON t.turn_id=s.selected_turn_id WHERE s.session_ref=?1 AND s.position=?2",

@@ -21,6 +21,7 @@ const tool_fulfillment = @import("tool_fulfillment.zig");
 const store_access = @import("../access.zig");
 const transition = @import("../transition.zig");
 const action_domain = @import("action.zig");
+const rules = @import("../rules/rule.zig");
 const configuration_domain = @import("configuration.zig");
 const operation_effort = @import("operation_effort.zig");
 const historical_domain = @import("historical.zig");
@@ -61,7 +62,7 @@ const continues_with_input_sql =
 pub const continues_without_input_sql =
     "(" ++ store_schema.oneOf("current.resolution_code", &turn_policy.continues_without_input) ++ " OR (" ++ complete_tool_results_sql ++ "))";
 fn queuedInputSql(comptime message: []const u8) []const u8 {
-    return message ++ ".turn_id IS NULL AND NOT " ++ action_domain.stoppedSql(message ++ ".session_ref", message ++ ".admission_id<=source_stop.admission_cutoff");
+    return message ++ ".turn_id IS NULL AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("{m}.session_ref", .{ .m = message }), rules.of("{m}.admission_id<=source_stop.admission_cutoff", .{ .m = message })));
 }
 const queued_input_sql = queuedInputSql("m");
 const open_turn_takes_input_sql =
@@ -114,7 +115,7 @@ pub const tool_continuation_selection = rsql.Read(.{
     .sql = "SELECT " ++ rsql.session_head_columns ++ ",active.first_admission_id AS first_admission,active.input_cutoff AS cutoff,0 AS selected,0 AS skills,active.turn_id " ++
         "FROM turn active @index(turn_tool_continuation) JOIN session s ON s.session_ref=active.session_ref " ++
         "WHERE active.outcome_code IS NULL AND active.continuation_operation_id=active.operation_id AND " ++ "@served(s.provider)" ++
-        " AND NOT " ++ action_domain.stoppedSql("active.session_ref", "source_stop.selected_turn_id=active.turn_id") ++
+        " AND NOT " ++ rules.render(action_domain.sessionStopped(rules.of("active.session_ref", .{}), rules.of("source_stop.selected_turn_id=active.turn_id", .{}))) ++
         " AND NOT EXISTS(SELECT 1 FROM message_admission m " ++
         "WHERE m.session_ref=active.session_ref AND " ++ queued_input_sql ++
         ") ORDER BY active.operation_id LIMIT 1",

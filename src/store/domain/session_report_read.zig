@@ -21,6 +21,7 @@ const store_core = @import("../Store.zig");
 const rsql = @import("../rsql.zig");
 const store_access = @import("../access.zig");
 const action_domain = @import("action.zig");
+const rules = @import("../rules/rule.zig");
 const configuration_domain = @import("configuration.zig");
 const content_domain = @import("content.zig");
 const model_admission_domain = @import("model_admission.zig");
@@ -145,7 +146,7 @@ const unresolved_actions = rsql.Read(.{
         "CROSS JOIN content call_id ON call_id.content_id=tool_call.call_id_content_id " ++
         "CROSS JOIN content arguments ON arguments.content_id=tool_call.arguments_content_id " ++
         "CROSS JOIN content call_name ON call_name.content_id=tool_call.name_content_id " ++ reads_domain.call_subject_join("tool_call", "call_subject") ++ " " ++
-        "WHERE a.session_ref=?1 AND a.acceptance_position IS NULL AND " ++ action_domain.unresolvedSql("a") ++ " ORDER BY a.action_id",
+        "WHERE a.session_ref=?1 AND a.acceptance_position IS NULL AND " ++ rules.render(action_domain.unresolved("a")) ++ " ORDER BY a.action_id",
     .Args = struct { session: []const u8 },
     .Row = struct {
         action_id: rsql.Positive,
@@ -256,7 +257,7 @@ const rejected_calls = rsql.Read(.{
 const actionable_permissions = rsql.Read(.{
     .sql = "SELECT action.action_id,action.permission_revision FROM action_operation action " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN turn active ON active.turn_id=operation.turn_id " ++
-        "WHERE action.session_ref=?1 AND " ++ action_domain.externalDecisionEligibleSql("action", "active") ++ " AND NOT " ++ action_domain.actionStoppedSql("action", "operation") ++ " ORDER BY action.action_id",
+        "WHERE action.session_ref=?1 AND " ++ action_domain.externalDecisionEligibleSql("action", "active") ++ " AND NOT " ++ rules.render(action_domain.actionStopped("action", "operation")) ++ " ORDER BY action.action_id",
     .Args = struct { session: []const u8 },
     .Row = struct { action_id: rsql.Positive, permission_revision: rsql.Positive },
     .cardinality = .each,
