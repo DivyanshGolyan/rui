@@ -6,6 +6,7 @@ const server_host = @import("server_host.zig");
 const TestHost = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
 const tool_delivery = @import("tool_delivery.zig");
 const tool_result = @import("tool_result.zig");
+const action_publication = @import("action_publication.zig");
 
 pub const Parts = struct {
     store: *store.Store,
@@ -114,6 +115,11 @@ pub const Attempt = struct {
                 try handoff_context.lifecycle.withEffectLaunch(handoff_context.context, send);
             }
         }.handoff);
+    }
+
+    /// The capability to publish values while this Attempt runs; it lives as long as `input`.
+    pub fn publisher(self: *const Attempt, input: *const store.ActionExecutionInput) action_publication.Publisher {
+        return .{ .store = self.parts.store, .lifecycle = self.parts.lifecycle, .handle = input.sender_handle.slice() };
     }
 
     pub fn settle(self: *Attempt, resolution: Resolution) Delivered {
