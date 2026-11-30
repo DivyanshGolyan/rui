@@ -67,9 +67,10 @@ jobs:
           artifact.clear()
           receipt = artifact.fetch(env["FIXTURE_ID"], json.loads(env["TARGETS"]), external_release=True)
           artifact.verify([receipt])
+          destination = Path(env["RUNNER_TEMP"]) / "production-darwin-release"
+          destination.mkdir()
           executable = artifact.fetch_native_release(
-              env["RELEASE_ID"], "darwin-arm64", env["PROOF_VERSION"],
-              Path(env["RUNNER_TEMP"]) / "production-darwin-release")
+              env["RELEASE_ID"], "darwin-arm64", env["PROOF_VERSION"], destination)
           assert artifact.digest(executable) == env["RELEASE_SHA256"]
           artifact.install_release_actor(executable, artifact.roots()["binaries"], False)
           PY_INNER
