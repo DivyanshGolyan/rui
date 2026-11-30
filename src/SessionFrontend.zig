@@ -354,7 +354,7 @@ pub const Outcome = departure.Outcome;
 pub fn begin(self: *Self, init: std.process.Init, store: []const u8, session: []const u8, directory: []const u8, files: Files, command: Command, requests: Requests, status: Status, screen: *Screen, interrupted: *client.Cancellation, lender: Lender) void {
     self.* = .{ .init = init, .home = init.environ_map.get("HOME") orelse "", .store = store, .session = session, .directory = directory, .files = files, .command = command, .requests = requests, .status = status, .screen = screen, .interrupted = interrupted, .lender = lender, .colour = screen.colour };
     self.startInput();
-    self.submission = .{ .io = init.io, .store = store, .session = session, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map } };
+    self.submission = .{ .io = init.io, .store = store, .session = session, .directory = directory, .input = &self.input, .environment = .{ .map = init.environ_map }, .retain_message = true };
     self.app_content = .{ .window = &screen.feed, .anchor = &screen.anchor, .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_external = appExternal, .on_notice = appNotice, .on_scroll = appDragScroll, .on_click = appClick, .on_retry = appRetry, .quote = .{ .begin = appQuoteBegin, .insert = appQuoteInsert } } };
     self.app_input = .{ .composer = .{ .editor = &self.input.editors[self.input.active] } };
     self.app_document = .{ .colour = self.colour, .handler = .{ .userdata = self, .on_open = appOpen, .on_notice = appNotice, .on_scroll = appDragScroll } };
@@ -422,14 +422,14 @@ fn focusCandidates(raw: *anyopaque, items: *[std.enums.values(@import("app_input
     const self: *Self = @ptrCast(@alignCast(raw));
     const candidates = [_]Root.Candidate{
         .{ .target = .input, .widget = self.app_input.composer.widget() },
-        .{ .target = .back, .widget = self.chrome.facts.back.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .model, .widget = self.chrome.facts.model.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .effort, .widget = self.chrome.facts.effort.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .info, .widget = self.chrome.info.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .latest, .widget = self.chrome.marker.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .details, .widget = self.chrome.details.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .needs, .widget = self.chrome.status.key.widget(), .activate = @import("Chip.zig").activate },
-        .{ .target = .stop, .widget = self.chrome.status.stop.widget(), .activate = @import("Chip.zig").activate },
+        .{ .target = .back, .widget = self.chrome.focusWidget(.back).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .model, .widget = self.chrome.focusWidget(.model).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .effort, .widget = self.chrome.focusWidget(.effort).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .info, .widget = self.chrome.focusWidget(.info).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .latest, .widget = self.chrome.focusWidget(.latest).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .details, .widget = self.chrome.focusWidget(.details).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .needs, .widget = self.chrome.focusWidget(.needs).?, .activate = @import("Chip.zig").activate },
+        .{ .target = .stop, .widget = self.chrome.focusWidget(.stop).?, .activate = @import("Chip.zig").activate },
     };
     @memcpy(items[0..candidates.len], &candidates);
     return .{ .len = candidates.len, .modal = self.info_open or self.app_info.standaloneOpen() };
@@ -1245,7 +1245,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const quiet = style.of(caps, .{ .colour = .quiet });
     const attention = style.of(caps, .{ .colour = .attention });
     const failure = style.of(caps, .{ .colour = .failure });
-    const facts_style = quiet;
     self.app_screen.style = normal;
     self.app_card.present(caps);
     self.app_preview.present(.{ .caps = caps, .document = &screen.browsing });
@@ -1290,36 +1289,30 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         line.* = queued_line.local(self.submission.messageText().?, self.submission.messageHasImage());
         break :preview .{ .line = line.slice(), .count = 1 };
     } else null;
-    chrome.activity.present(.{
-        .live = self.live.view,
-        .work = if (self.app_consent.request != null) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
-        .queued = self.queueWaiting(presentation.durable),
-        .local_queued = local_waiting,
-        .queued_note = if (local_preview) message_note else null,
-        .method = caps.width,
-        .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
-    });
     self.app_content.present(.{
         .caps = caps,
         .welcome = self.line.read != null and self.line.folder != null and self.line.first == null and self.submission.messageText() == null,
         .message_note = if (message_note) |note| .{ .key = self.submission.messageKey().?, .say = note } else null,
-        .tail = chrome.activity.widget(),
+        .tail = chrome.activityWidget(),
         .latest_ending = self.live.latest_ending,
         .retry_actionable = self.retryable() != null,
     });
-    chrome.status.method = caps.width;
-    chrome.status.quiet = quiet;
-    chrome.status.attention = attention;
-    chrome.facts.method = caps.width;
-    chrome.facts.style = facts_style;
-    chrome.facts.selected = style.of(caps, .{ .colour = .normal, .background = .selection });
-    chrome.facts.focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null;
-    chrome.marker.method = caps.width;
-    chrome.marker.style = .{ .reverse = true };
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     const list_visible = self.app_hooks.root.listVisible();
     self.app_screen.content_gutter = if (list_visible) 2 else 1;
     var chrome_view: SessionChrome.View = .{
+        .caps = caps,
+        .footer_focus = if (self.app_hooks.root.input.mainFocused()) self.app_hooks.root.input.field else null,
+        .focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input),
+        .activity = .{
+            .live = self.live.view,
+            .work = if (self.app_consent.request != null) null else work_line.of(try ctx.arena.create([work_line.max_words_bytes]u8), &self.live.work.state, self.live.work.operation, now_ms),
+            .queued = self.queueWaiting(presentation.durable),
+            .local_queued = local_waiting,
+            .queued_note = if (local_preview) message_note else null,
+            .method = caps.width,
+            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
+        },
         .list_visible = list_visible,
         .choice = if (!self.app_info.standaloneOpen()) .closed else if (self.app_info.hasChoice()) .pick else if (self.app_info.standaloneUnconfirmed()) .edit else .retry,
         .browsing = browsing,
@@ -1348,15 +1341,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
     self.app_info.narrow = !list_visible;
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
-    const focused = @import("app_input.zig").currentFocus(self.app_hooks.root.input);
-    self.chrome.facts.back.focused = focused == .back;
-    self.chrome.info.focused = focused == .info;
-    self.chrome.marker.focused = focused == .latest;
-    self.chrome.details.focused = focused == .details;
-    self.chrome.status.key.focused = focused == .needs;
-    self.chrome.status.stop.focused = focused == .stop;
     var surface = try self.app_screen.widget().draw(ctx);
-    if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.activity.noteVisible() or browsing)) {
+    if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.noteVisible() or browsing)) {
         if (self.heldOriginal()) |original| if (session_notice.key(original) != null) {
             chrome_view.notice_priority = .recovery;
             chrome_view.notice = Say.quiet(session_notice.presentation(false, false, original).recovery_notice);
@@ -2507,9 +2493,8 @@ pub fn atRest(self: *const Self) bool {
 fn quiesceUpgrade(self: *Self) !void {
     std.debug.assert(!self.inspectionQueued());
     self.upgrade_stale = true;
-    self.submission.retry = null;
-    self.submission.cancel();
-    if (self.submission.task.thread != null and self.submission.task.completed()) {
+    self.submission.quiesce();
+    if (self.submission.finished()) {
         const end = self.submission.join();
         try self.followAdmission(end);
         if (end.failure()) |err| if (err != error.Cancelled) return err;
@@ -3147,7 +3132,6 @@ fn beginSubmission(self: *Self, intent: Submission.Intent) !bool {
         self.notice = session_upgrade.refusal(phase);
         return false;
     }
-    self.submission.retain_message = true;
     const before = if (self.queuedRow() != null) self.queueFacts() else null;
     try self.submission.begin(intent, before);
     return true;
@@ -3346,19 +3330,10 @@ fn showStaged(self: *Self) !void {
         inserted += 1;
     }
     if (!complete and inserted == 0) self.reading.fills = self.reading.fills.failed(read, page);
+    window.settle(if (backward) .backward else .forward, read == .opening, .{ .complete = complete, .low = result.low, .high = result.high, .at_start = result.at_start, .at_end = result.at_end });
     if (backward) {
-        window.low = if (complete) result.low else if (window.count != 0) window.entries[0].key else window.low;
-        window.at_start = complete and result.at_start;
-        if (read == .opening) {
-            window.high = result.high;
-            window.at_end = result.at_end;
-            window.forward_partial = false;
-        }
         self.screen.anchor.prepend(window.layoutEntriesWith(self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     } else {
-        window.high = if (complete) result.high else if (window.count != 0) window.entries[window.count - 1].key else window.high;
-        window.at_end = complete and result.at_end;
-        window.forward_partial = !window.at_end;
         self.screen.anchor.append(window.layoutEntriesWith(self.screen.textLayout(), self.app_content.presentation()), self.screen.height, window.edges());
     }
     self.reading.output_started = self.reading.output_started or result.row_count != 0;
@@ -3423,10 +3398,7 @@ fn seedFeed(screen: *Screen, bytes: []const u8) !void {
     try document.prepare();
     const key: feed_window.Key = .{ .position = if (screen.feed.high) |high| high.position + 1 else 1 };
     try screen.feed.append(&.{.{ .key = key, .text = feed_window.Text.fromDocument(document) }});
-    screen.feed.high = key;
-    if (screen.feed.low == null) screen.feed.low = key;
-    screen.feed.at_start = true;
-    screen.feed.at_end = true;
+    screen.feed.settle(.backward, true, .{ .complete = true, .low = screen.feed.low orelse key, .high = key, .at_start = true, .at_end = true });
 }
 
 fn joinReader(self: *Self) ReadEnd {
@@ -5916,11 +5888,14 @@ test "app settings starts the overview's run and keeps the original submission; 
     self.submission.retry = @splat('K');
     for ([_]session_upgrade.After{ .open, .blocked }) |after| {
         overview.state.upgrade = .{ .after = after };
+        self.submission.retry = @splat('K');
         _ = try overview_view.step(&overview.state, .start_upgrade);
         try std.testing.expect(overview.state.upgrade.run.? == .checking);
         try std.testing.expectEqualStrings("", self.input.composition().bytes);
         try std.testing.expect(self.input.queuedCommand() == null);
         try std.testing.expectEqual(session_upgrade.Phase.quiescing, self.upgradePhase());
+        try held.settle();
+        try std.testing.expect(self.submission.retry == null);
         const said = self.lender.line(self.lender.context, false);
         try std.testing.expect(said.notice == null);
         _ = try overview_view.step(&overview.state, .start_upgrade);
