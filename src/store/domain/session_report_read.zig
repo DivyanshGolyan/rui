@@ -174,8 +174,8 @@ const unresolved_actions = rsql.Read(.{
 const Description = Bounded(tool_presentation.max_description_bytes);
 
 const publications_sql = "WITH publications AS (SELECT operation.operation_id," ++
-    "CASE WHEN count(*)=count(" ++ tool_fulfillment.positionSql("sibling", "sibling_action") ++ ") " ++
-    "THEN max(" ++ tool_fulfillment.positionSql("sibling", "sibling_action") ++ ") END AS publication " ++
+    "CASE WHEN count(*)=count(" ++ rules.render(tool_fulfillment.position("sibling", "sibling_action")) ++ ") " ++
+    "THEN max(" ++ rules.render(tool_fulfillment.position("sibling", "sibling_action")) ++ ") END AS publication " ++
     "FROM turn active @index(turn_one_active_per_session) " ++
     "CROSS JOIN model_operation operation @index(model_operation_turn_history) ON operation.turn_id=active.turn_id " ++
     "CROSS JOIN model_tool_call sibling ON sibling.operation_id=operation.operation_id " ++
