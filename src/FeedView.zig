@@ -1432,11 +1432,11 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try sink.document.append(bytes);
         }
     };
-    // Hand-computed from ConversationViewport.box with the sidenote gutter: text.x and note_x per pane width.
-    for ([_]struct { width: u16, text_x: u16, note_x: u16 }{
-        .{ .width = 39, .text_x = 0, .note_x = 0 },
-        .{ .width = 46, .text_x = 0, .note_x = 41 },
-        .{ .width = 140, .text_x = 28, .note_x = 114 },
+    // Hand-computed from ConversationViewport.box: the tinted user line's text (text_x), the untinted answer line's column (column_x), and the time (note_x) per pane width.
+    for ([_]struct { width: u16, text_x: u16, column_x: u16, note_x: u16 }{
+        .{ .width = 39, .text_x = 2, .column_x = 0, .note_x = 0 },
+        .{ .width = 46, .text_x = 2, .column_x = 0, .note_x = 39 },
+        .{ .width = 140, .text_x = 30, .column_x = 28, .note_x = 112 },
     }) |case| for ([_]bool{ false, true }) |colour| {
         const width = case.width;
         const base = case.text_x;
@@ -1464,7 +1464,7 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
         var next_row: ?u16 = null;
         for (0..initial.size.height) |row| {
             if (std.mem.eql(u8, testCell(initial, row, base), "›")) message_row = @intCast(row);
-            if (std.mem.eql(u8, testCell(initial, row, base), "n")) next_row = @intCast(row);
+            if (std.mem.eql(u8, testCell(initial, row, case.column_x), "n")) next_row = @intCast(row);
         }
         const row = message_row orelse return error.TestUnexpectedResult;
         const next = next_row orelse return error.TestUnexpectedResult;
@@ -1473,7 +1473,7 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
         for ([_]bool{ false, true }) |backwards| {
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
             const marker: [2]u16 = .{ base + 1, row + 1 };
-            const answer: [2]u16 = .{ base + 5, next + 1 };
+            const answer: [2]u16 = .{ case.column_x + 5, next + 1 };
             const start = if (backwards) answer else marker;
             const end = if (backwards) marker else answer;
             var report: [32]u8 = undefined;
@@ -1638,8 +1638,8 @@ fn appendQuoteTestRow(window: *Window, position: u64, bytes: []const u8) !void {
 }
 
 test "FeedView canonical failure annotation is exact-key frame decoration rather than a second Message" {
-    // text.x of the message column at 46 and 140 columns with the sidenote gutter (ConversationViewport.box).
-    for ([_]struct { width: u16, text_x: u16 }{ .{ .width = 46, .text_x = 0 }, .{ .width = 140, .text_x = 28 } }) |case| {
+    // With the sidenote gutter (ConversationViewport.box): the tinted user line's text at 46 and 140 columns, and the untinted column its note line hangs from.
+    for ([_]struct { width: u16, text_x: u16, column_x: u16 }{ .{ .width = 46, .text_x = 2, .column_x = 0 }, .{ .width = 140, .text_x = 30, .column_x = 28 } }) |case| {
         const width = case.width;
         const x = case.text_x;
         const window = try testWindow();
@@ -1658,8 +1658,8 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
         defer arena.deinit();
         const first = try testFrame(&view, arena.allocator(), width, 6);
         try std.testing.expectEqualStrings("›", testCell(first, 3, x));
-        // The note line starts with two spaces inside the column (feed_window.zig NoteLine), so the N sits at text.x + 2.
-        try std.testing.expectEqualStrings("N", testCell(first, 5, x + 2));
+        // The note line is plain, so it is untinted and starts at the column; its two leading spaces put the N at column.x + 2 (feed_window.zig NoteLine).
+        try std.testing.expectEqualStrings("N", testCell(first, 5, case.column_x + 2));
         try std.testing.expectEqual(@as(usize, 1), window.count);
         try std.testing.expectEqual(@as(u32, 0), window.tail_rows);
         try std.testing.expectEqualStrings(original, window.document.text());
@@ -1674,10 +1674,10 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
 }
 
 test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
-    // Hand-computed from ConversationViewport.box: a message band is the column plus the sidenote gutter (x, width).
+    // Hand-computed from ConversationViewport.box: a message band is the column plus the sidenote gutter (x, width); its tinted text starts two cells inside it.
     for ([_]struct { width: u16, text_x: u16, band_x: u16, band_w: u16 }{
-        .{ .width = 46, .text_x = 0, .band_x = 0, .band_w = 46 },
-        .{ .width = 140, .text_x = 28, .band_x = 28, .band_w = 91 },
+        .{ .width = 46, .text_x = 2, .band_x = 0, .band_w = 46 },
+        .{ .width = 140, .text_x = 30, .band_x = 28, .band_w = 91 },
     }) |case| for ([_]bool{ false, true }) |colour| {
         const width = case.width;
         const window = try testWindow();

@@ -393,9 +393,10 @@ test "copying code across wrapped and blank band rows contains only code text" {
 
 test "selection contrasts with sent bands and padding at both widths" {
     const testing = std.testing;
-    // Hand-computed from ConversationViewport.box with sidenotes: text.x is 0 at 46 columns and 28 at 140.
+    // Hand-computed from ConversationViewport.box with sidenotes: the user lines are tinted, so text.x is
+    // the column x (0 at 46 columns, 28 at 140) plus tint_inset 2: 2 at 46 columns and 30 at 140.
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |colour| for ([_]bool{ false, true }) |wrapped| {
-        const base: u16 = if (width == 46) 0 else 28;
+        const base: u16 = if (width == 46) 2 else 30;
         var document: viewport.Sized(1024, true) = .{ .sidenotes = true };
         // The marker is decorated as in real documents, so it is not selectable and paints nothing.
         try document.append(TerminalText.user_message_on ++ TerminalText.user_marker);
@@ -481,10 +482,10 @@ fn testBandCopy() !void {
         _ = document.draw(window, .{}, true, true, ground, .{ .user_band = band, .no_depth = depth == 0 });
         const content_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[width..][0..width], .line = 0 };
         const cap_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[2 * @as(usize, width) ..][0..width], .line = document.selectionLine(layout, .{ .row = 2 }) };
-        // Hand-computed: the column starts at 0 at 46 columns and at 28 at 140; its sidenote
-        // gutter puts the times at 41 and 114 (ConversationViewport.box).
-        const base: u16 = if (width == 46) 0 else 28;
-        const note: u16 = if (width == 46) 41 else 114;
+        // Hand-computed: the tinted user text starts at 2 at 46 columns and at 30 at 140 (the column x 0 and 28
+        // plus tint_inset); the sidenote time ends 2 cells inside the band's right edge, at 39 and 112 (ConversationViewport.box).
+        const base: u16 = if (width == 46) 2 else 30;
+        const note: u16 = if (width == 46) 39 else 112;
         var covered: [140]bool = undefined;
         content_row.covered(.{ .from = 0, .to = document.text().len }, covered[0..width]);
         try testing.expectEqualSlices(bool, &.{ false, false, true }, covered[base..][0..3]);

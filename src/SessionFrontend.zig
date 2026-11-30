@@ -7118,20 +7118,21 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
     try self.line.label.?.set("demo");
     try self.line.model.set("gpt-5.5");
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "kept draft" });
-    try seedFeed(fixture.screen, row_text.user_line ++ "Build the docs…\n✓ Build the docs\n");
+    try seedFeed(fixture.screen, TerminalText.user_message_on ++ row_text.user_line ++ "Build the docs…\n" ++ TerminalText.user_message_off ++ "✓ Build the docs\n");
     const anchor = fixture.screen.anchor;
     try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
     const arena = fixture.arena.allocator();
-    // Hand-computed absolute text.x: the split pane starts at col 41 when wide and app_screen insets its content by
-    // content_gutter (2 wide, 1 narrow). box(content, 7, null) centres the column in that content: 140 -> content 97 at col 43, x 6;
+    // Hand-computed absolute column.x and text.x: the split pane starts at col 41 when wide and app_screen insets its content by
+    // content_gutter (2 wide, 1 narrow). box(content, 7, tinted) centres the column in that content: 140 -> content 97 at col 43, x 6;
     // 100 -> content 57 at col 43, x 0; 99 -> content 98 at col 1, x 7; 46 -> content 45 at col 1, x 0.
-    for ([_]struct { width: u16, text_x: u16 }{
-        .{ .width = 140, .text_x = 49 },
-        .{ .width = 46, .text_x = 1 },
-        .{ .width = 100, .text_x = 43 },
-        .{ .width = 99, .text_x = 8 },
-        .{ .width = 140, .text_x = 49 },
-        .{ .width = 46, .text_x = 1 },
+    // The user line is tinted, so its text sits tint_inset (2) right of the column; the untinted checkmark line stays at column.x.
+    for ([_]struct { width: u16, column_x: u16, text_x: u16 }{
+        .{ .width = 140, .column_x = 49, .text_x = 51 },
+        .{ .width = 46, .column_x = 1, .text_x = 3 },
+        .{ .width = 100, .column_x = 43, .text_x = 45 },
+        .{ .width = 99, .column_x = 8, .text_x = 10 },
+        .{ .width = 140, .column_x = 49, .text_x = 51 },
+        .{ .width = 46, .column_x = 1, .text_x = 3 },
     }) |case| {
         const width = case.width;
         const frame = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 26 }, .cell_size = .{} });
@@ -7145,11 +7146,13 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
         var sent: u16 = 0;
         while (sent < 24 and !std.mem.eql(u8, screen.readCell(case.text_x, sent).?.char.grapheme, "›")) sent += 1;
         try std.testing.expect(sent < 24);
+        // The tinted message draws its lower cap on sent + 1, so the untinted checkmark line is on sent + 2.
         for (start..case.text_x) |col| {
             try std.testing.expectEqualStrings(" ", screen.readCell(@intCast(col), sent).?.char.grapheme);
             try std.testing.expectEqualStrings(" ", screen.readCell(@intCast(col), sent + 1).?.char.grapheme);
         }
-        try std.testing.expectEqualStrings("✓", screen.readCell(case.text_x, sent + 1).?.char.grapheme);
+        for (start..case.column_x) |col| try std.testing.expectEqualStrings(" ", screen.readCell(@intCast(col), sent + 2).?.char.grapheme);
+        try std.testing.expectEqualStrings("✓", screen.readCell(case.column_x, sent + 2).?.char.grapheme);
         try std.testing.expectEqualStrings(if (wide) "g" else "‹", screen.readCell(start + 1, 24).?.char.grapheme);
         var facts: std.Io.Writer.Allocating = .init(arena);
         for (start..width) |column| try facts.writer.writeAll(screen.readCell(@intCast(column), 24).?.char.grapheme);
