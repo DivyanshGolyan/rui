@@ -1,69 +1,56 @@
+//! The places a Bash command names, for the AGENTS.md files it reaches. Pure: no I/O, no allocation.
 const std = @import("std");
-const Allocator = std.mem.Allocator;
 
 /// Places past this are not read, so one command cannot make Rui load an unbounded number of AGENTS.md files.
 pub const max_paths = 32;
 /// The Host's Workspace limit: a longer path cannot name a Workspace directory.
 const max_path_bytes = 4096;
 
-const Quote = enum { none, single, double };
-
-/// The places `command` names, absolute, in command order, each once, at most `max_paths`. No I/O.
-/// Best effort: the lexer does not parse the shell, so a place that only an expansion produces is missed.
-pub fn scan(allocator: Allocator, command: []const u8, workspace: []const u8, home: ?[]const u8) error{OutOfMemory}![]const []const u8 {
-    var state: Scan = .{ .allocator = allocator, .workspace = workspace, .home = home };
-    defer state.word.deinit(allocator);
-    errdefer state.freePaths();
-    var quote: Quote = .none;
+/// The places `command` names, absolute and lexically normalized, in command order, each once, at most `max_paths`.
+/// Words that contain `/` or start with `~` or `.` name places; a word's text after its last `=` counts
+/// (`--manifest-path=a/x`). Best effort: the lexer does not parse the shell, so a place that only an expansion
+/// produces is missed, and variables, globs and URLs are dropped.
+pub fn scan(command: []const u8, workspace: []const u8, home: ?[]const u8) Places {
+    var places: Places = .{};
+    var word: Word = .{};
+    var quote: enum { none, single, double } = .none;
     var index: usize = 0;
-    while (index < command.len and state.paths.items.len < max_paths) {
+    while (index < command.len and places.count < max_paths) {
         const byte = command[index];
         index += 1;
         if (quote == .single) {
-            if (byte == '\'') quote = .none else try state.word.append(allocator, byte);
+            if (byte == '\'') quote = .none else word.add(byte);
         } else if (byte == '\\') {
             if (index < command.len) {
-                try state.word.append(allocator, command[index]);
+                word.add(command[index]);
                 index += 1;
             }
         } else if (byte == '$' and index < command.len and command[index] == '(') {
-            try state.endWord();
+            places.keepWord(&word, workspace, home);
             index += 1;
             quote = .none;
         } else if (quote == .double) {
-            if (byte == '"') quote = .none else try state.word.append(allocator, byte);
+            if (byte == '"') quote = .none else word.add(byte);
         } else switch (byte) {
             '\'' => quote = .single,
             '"' => quote = .double,
-            ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')', '<', '>', '`' => try state.endWord(),
-            else => try state.word.append(allocator, byte),
+            ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')', '<', '>', '`' => places.keepWord(&word, workspace, home),
+            else => word.add(byte),
         }
     }
-    try state.endWord();
-    return state.paths.toOwnedSlice(allocator);
+    places.keepWord(&word, workspace, home);
+    return places;
 }
 
-/// Places kept in a fixed buffer, so a running command holds them from launch, which frees its text, to settlement,
-/// without an allocation. A place that does not fit is dropped: loading is best effort.
+/// Places kept in a fixed buffer, so a running command holds them from launch, which frees its text, to settlement.
+/// A place that does not fit is dropped: loading is best effort.
 pub const Places = struct {
     count: u8 = 0,
+    used: u16 = 0,
     ends: [max_paths]u16 = undefined,
     bytes: [capacity]u8 = undefined,
 
     pub const capacity = 8 * 1024;
-
-    pub fn of(paths: []const []const u8) Places {
-        var places: Places = .{};
-        var used: usize = 0;
-        for (paths[0..@min(paths.len, max_paths)]) |path| {
-            if (path.len > capacity - used) continue;
-            @memcpy(places.bytes[used..][0..path.len], path);
-            used += path.len;
-            places.ends[places.count] = @intCast(used);
-            places.count += 1;
-        }
-        return places;
-    }
 
     pub fn list(places: *const Places, out: *[max_paths][]const u8) []const []const u8 {
         var start: usize = 0;
@@ -73,44 +60,76 @@ pub const Places = struct {
         }
         return out[0..places.count];
     }
-};
 
-/// The places found so far, and the word being lexed.
-const Scan = struct {
-    allocator: Allocator,
-    workspace: []const u8,
-    home: ?[]const u8,
-    word: std.ArrayList(u8) = .empty,
-    paths: std.ArrayList([]const u8) = .empty,
-
-    fn freePaths(self: *Scan) void {
-        for (self.paths.items) |path| self.allocator.free(path);
-        self.paths.deinit(self.allocator);
-    }
-
-    /// Keeps the lexed word if it names a new place, then empties the word.
-    fn endWord(self: *Scan) Allocator.Error!void {
-        defer self.word.clearRetainingCapacity();
-        if (self.paths.items.len == max_paths) return;
-        const text = afterLastEquals(self.word.items);
-        if (!namesPlace(text)) return;
-        const path = (try self.resolve(text)) orelse return;
-        if (path.len > max_path_bytes or isKnown(self.paths.items, path)) {
-            self.allocator.free(path);
+    fn keepWord(places: *Places, word: *Word, workspace: []const u8, home: ?[]const u8) void {
+        defer word.len = 0;
+        if (word.overflowed) {
+            word.overflowed = false;
             return;
         }
-        errdefer self.allocator.free(path);
-        try self.paths.append(self.allocator, path);
+        const text = afterLastEquals(word.bytes[0..word.len]);
+        if (places.count == max_paths or !namesPlace(text)) return;
+        var resolved: Resolved = .{};
+        const path = resolved.of(text, workspace, home) orelse return;
+        var out: [max_paths][]const u8 = undefined;
+        for (places.list(&out)) |known| if (std.mem.eql(u8, known, path)) return;
+        if (path.len > capacity - places.used) return;
+        @memcpy(places.bytes[places.used..][0..path.len], path);
+        places.used += @intCast(path.len);
+        places.ends[places.count] = places.used;
+        places.count += 1;
+    }
+};
+
+/// The word being lexed. A word longer than any place is dropped whole.
+const Word = struct {
+    bytes: [max_path_bytes]u8 = undefined,
+    len: usize = 0,
+    overflowed: bool = false,
+
+    fn add(word: *Word, byte: u8) void {
+        if (word.len == word.bytes.len) {
+            word.overflowed = true;
+            return;
+        }
+        word.bytes[word.len] = byte;
+        word.len += 1;
+    }
+};
+
+/// A word resolved against the Workspace or HOME and normalized without the filesystem: `.` and empty components go,
+/// `..` drops the component before it.
+const Resolved = struct {
+    bytes: [max_path_bytes]u8 = undefined,
+    len: usize = 0,
+
+    /// Null when the word names a home this scan does not have, or the path is longer than any place.
+    fn of(resolved: *Resolved, text: []const u8, workspace: []const u8, home: ?[]const u8) ?[]const u8 {
+        if (text[0] == '/') return resolved.join("", text);
+        if (text[0] != '~') return resolved.join(workspace, text);
+        const base = home orelse return null;
+        if (text.len == 1) return resolved.join(base, "");
+        if (text[1] != '/') return null;
+        return resolved.join(base, text[2..]);
     }
 
-    /// Null when the word names a home directory this scan does not have.
-    fn resolve(self: *Scan, text: []const u8) Allocator.Error!?[]u8 {
-        if (text[0] == '/') return try std.fs.path.resolvePosix(self.allocator, &.{text});
-        if (text[0] != '~') return try std.fs.path.resolvePosix(self.allocator, &.{ self.workspace, text });
-        const home = self.home orelse return null;
-        if (text.len == 1) return try std.fs.path.resolvePosix(self.allocator, &.{home});
-        if (text[1] != '/') return null;
-        return try std.fs.path.resolvePosix(self.allocator, &.{ home, text[2..] });
+    fn join(resolved: *Resolved, base: []const u8, relative: []const u8) ?[]const u8 {
+        for ([_][]const u8{ base, relative }) |part| {
+            var components = std.mem.tokenizeScalar(u8, part, '/');
+            while (components.next()) |component| {
+                if (std.mem.eql(u8, component, ".")) continue;
+                if (std.mem.eql(u8, component, "..")) {
+                    resolved.len = std.mem.lastIndexOfScalar(u8, resolved.bytes[0..resolved.len], '/') orelse 0;
+                    continue;
+                }
+                if (resolved.len + 1 + component.len > resolved.bytes.len) return null;
+                resolved.bytes[resolved.len] = '/';
+                @memcpy(resolved.bytes[resolved.len + 1 ..][0..component.len], component);
+                resolved.len += 1 + component.len;
+            }
+        }
+        if (resolved.len == 0) return "/";
+        return resolved.bytes[0..resolved.len];
     }
 };
 
@@ -126,11 +145,6 @@ fn namesPlace(text: []const u8) bool {
     if (std.mem.indexOfAny(u8, text, "$*?[{") != null) return false;
     if (std.mem.indexOf(u8, text, "://") != null) return false;
     return std.mem.indexOfScalar(u8, text, '/') != null or text[0] == '~' or text[0] == '.';
-}
-
-fn isKnown(paths: []const []const u8, path: []const u8) bool {
-    for (paths) |known| if (std.mem.eql(u8, known, path)) return true;
-    return false;
 }
 
 const Row = struct { command: []const u8, expected: []const []const u8 };
@@ -177,59 +191,57 @@ const rows = [_]Row{
     .{ .command = "echo hi", .expected = &.{} },
 };
 
+fn expectPlaces(expected: []const []const u8, places: Places) !void {
+    var out: [max_paths][]const u8 = undefined;
+    const found = places.list(&out);
+    try std.testing.expectEqual(expected.len, found.len);
+    for (expected, found) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
 test "bash path scan over its whole domain" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    for (rows) |row| {
-        const paths = try scan(arena.allocator(), row.command, "/w", "/h");
-        std.testing.expectEqualDeep(row.expected, paths) catch |err| {
-            std.debug.print("command: {s}\n", .{row.command});
-            return err;
-        };
-    }
+    for (rows) |row| expectPlaces(row.expected, scan(row.command, "/w", "/h")) catch |err| {
+        std.debug.print("command: {s}\n", .{row.command});
+        return err;
+    };
 }
 
 test "bash path scan drops every ~ word when there is no home" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const expected: []const []const u8 = &.{"/w/z"};
-    const paths = try scan(arena.allocator(), "cat ~/x ~ ~user/y ./z", "/w", null);
-    try std.testing.expectEqualDeep(expected, paths);
+    try expectPlaces(&.{"/w/z"}, scan("cat ~/x ~ ~user/y ./z", "/w", null));
 }
 
 test "bash path scan keeps the first 32 distinct places" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    var names: [max_paths + 1][]const u8 = undefined;
+    var command: [33 * 5]u8 = undefined;
     var expected: [max_paths][]const u8 = undefined;
-    for (&names, 0..) |*name, i| name.* = try std.fmt.allocPrint(a, "d{d}/x", .{i});
-    for (&expected, 0..) |*path, i| path.* = try std.fmt.allocPrint(a, "/w/d{d}/x", .{i});
-    const command = try std.mem.join(a, " ", &names);
-    const paths = try scan(a, command, "/w", "/h");
-    try std.testing.expectEqualDeep(@as([]const []const u8, &expected), paths);
+    var names: [max_paths][6]u8 = undefined;
+    for (0..33) |index| {
+        const word = command[index * 5 ..][0..5];
+        word.* = .{ 'a' + @as(u8, @intCast(index / 26)), 'a' + @as(u8, @intCast(index % 26)), '/', 'x', ' ' };
+        if (index < max_paths) {
+            names[index] = .{ '/', word[0], word[1], '/', 'x', 0 };
+            expected[index] = names[index][0..5];
+        }
+    }
+    try expectPlaces(&expected, scan(&command, "", null));
 }
 
-test "bash path scan drops a place longer than 4096 bytes and keeps one of exactly 4096" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const b = try a.alloc(u8, 4092);
-    @memset(b, 'b');
-    const command = try std.fmt.allocPrint(a, "cat a/{s} a/{s}", .{ b, b[0..4091] });
-    const expected_path = try std.fmt.allocPrint(a, "/w/a/{s}", .{b[0..4091]});
-    const expected: []const []const u8 = &.{expected_path};
-    const paths = try scan(a, command, "/w", "/h");
-    try std.testing.expectEqualDeep(expected, paths);
+test "bash path scan drops a word longer than any place and keeps the rest of the command" {
+    var command: [max_path_bytes + 8]u8 = undefined;
+    @memset(command[0 .. max_path_bytes + 1], 'b');
+    command[0] = '/';
+    @memcpy(command[max_path_bytes + 1 ..], " ./ok/x");
+    try expectPlaces(&.{"/w/ok/x"}, scan(&command, "/w", null));
 }
 
-test "bash path places keep what fits in their buffer, in order" {
-    const long: [Places.capacity - 5]u8 = @splat('a');
-    const places: Places = .of(&.{ "/one", &long, "/two", "/" });
+test "bash path places drop what no longer fits in their buffer" {
+    var command: [5 * 2100]u8 = undefined;
+    for (0..5) |index| {
+        const word = command[index * 2100 ..][0..2100];
+        @memset(word, 'a' + @as(u8, @intCast(index)));
+        word[0] = '/';
+        word[2099] = ' ';
+    }
     var out: [max_paths][]const u8 = undefined;
-    const kept = places.list(&out);
-    try std.testing.expectEqual(@as(usize, 3), kept.len);
-    try std.testing.expectEqualStrings("/one", kept[0]);
-    try std.testing.expectEqualStrings(&long, kept[1]);
-    try std.testing.expectEqualStrings("/", kept[2]);
+    const places = scan(&command, "/w", null);
+    try std.testing.expectEqual(@as(usize, 3), places.list(&out).len);
+    try std.testing.expectEqual(@as(u8, 'c'), places.list(&out)[2][1]);
 }

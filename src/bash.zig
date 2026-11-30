@@ -338,7 +338,7 @@ pub const Prepared = struct {
             input.readonly.?.close(self.scratch.io);
             input.readonly = null;
         }
-        const named = bash_paths.scan(arena, self.command.?, self.workspace.slice(), environment.childHome(self.base, facts)) catch &.{};
+        const places = bash_paths.scan(self.command.?, self.workspace.slice(), environment.childHome(self.base, facts));
         self.releaseLaunchInputs();
         const stdout_capture = self.stdout_capture.?;
         const stderr_capture = self.stderr_capture.?;
@@ -361,7 +361,7 @@ pub const Prepared = struct {
             .faults = self.faults,
             .stdin_capture = stdin_capture,
             .session = self.session,
-            .places = .of(named),
+            .places = places,
         };
     }
 };
