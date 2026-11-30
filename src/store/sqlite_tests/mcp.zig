@@ -455,14 +455,14 @@ test "a gone parent ends the MCP root walk at the last reference" {
     const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
 
     var parent_command = try completeConfiguration("mcp-gone-parent", "", workspace, "model-a");
+    parent_command.configuration.tools = try .of(&.{ "bash", "fetch_page" });
     const parent_reply = try storage.configure(&parent_command, .{});
     try std.testing.expect(parent_reply == .accepted);
     const parent = parent_reply.accepted.session.slice();
 
-    var child_command = try completeConfiguration("mcp-gone-child", "", workspace, "model-a");
-    child_command.configuration.tools = try .of(&.{ "bash", "fetch_page" });
-    child_command.configuration.permission_mode.state = .value;
-    try child_command.configuration.permission_mode.value.set("bypass");
+    var child_command: wire_request.ConfigureCommand = .{};
+    try child_command.key.set("mcp-gone-child");
+    child_command.configuration = try tests.testingAgentSpec(&.{ "bash", "fetch_page" }, "bypass");
     child_command.configuration.parent.state = .value;
     try child_command.configuration.parent.value.set(parent);
     const child_reply = try storage.configure(&child_command, .{});
@@ -474,7 +474,8 @@ test "a gone parent ends the MCP root walk at the last reference" {
         .{ .item_id = "item-1", .name = "fetch_page", .encoded_call_id = "call-1", .decoded_call_id = "call-1", .encoded_arguments = "{}", .decoded_arguments = "{}" },
     };
     try settleCallsForTesting(&storage, &tmp, binding, "mcp-gone-metadata", &calls);
-    const action_binding = (try storage.admitNextActionAttempt(.{ .free_credit = .one, .mcp_open = true }, 300_000, .{})).?.permit.binding;
+    const ready = (try storage.nextAction(.mcp, .{ .free_credit = .one, .mcp_open = true })).?;
+    const action_binding = (try storage.admitActionAttempt(ready, 300_000, .{})).?.permit.binding;
 
     try store_testing.sqlite_only.exec(&storage, "PRAGMA foreign_keys=OFF", .{});
     try store_testing.sqlite_only.exec(&storage, "DELETE FROM session WHERE session_ref=?1", .{parent});
