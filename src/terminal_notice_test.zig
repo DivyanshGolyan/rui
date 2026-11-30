@@ -5,7 +5,7 @@ pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     if (args.len == 2 and std.mem.eql(u8, args[1], "app-resize")) {
         var runtime: @import("TerminalApp.zig") = .{};
-        try runtime.init(init.io, init.environ_map);
+        _ = try runtime.init(init.io, init.environ_map);
         defer runtime.deinit();
         var probe: ResizeProbe = .{};
         var root: @import("Root.zig") = .{ .overview = probe.widget(), .list = probe.widget() };
@@ -14,7 +14,7 @@ pub fn main(init: std.process.Init) !void {
     }
     if (args.len == 2 and (std.mem.eql(u8, args[1], "consent-replaced") or std.mem.eql(u8, args[1], "consent-live"))) {
         var runtime: @import("TerminalApp.zig") = .{};
-        try runtime.init(init.io, init.environ_map);
+        _ = try runtime.init(init.io, init.environ_map);
         defer runtime.deinit();
         var probe: ConsentProbe = .{ .replace_request = std.mem.eql(u8, args[1], "consent-replaced") };
         var root: @import("Root.zig") = .{ .overview = probe.widget(), .list = probe.widget() };
@@ -29,7 +29,7 @@ pub fn main(init: std.process.Init) !void {
     const late_hangup = args.len == 2 and std.mem.eql(u8, args[1], "app-late-hangup");
     if (late_hangup or (args.len == 2 and std.mem.eql(u8, args[1], "app-signal"))) {
         var runtime: @import("TerminalApp.zig") = .{};
-        try runtime.init(init.io, init.environ_map);
+        _ = try runtime.init(init.io, init.environ_map);
         defer if (late_hangup) std.posix.raise(.HUP) catch {};
         defer runtime.deinit();
         const text: @import("vaxis").vxfw.Text = .{ .text = "App signal fixture" };

@@ -17,16 +17,18 @@ style: vaxis.Style = .{},
 quiet: vaxis.Style = .{ .dim = true },
 matched: vaxis.Style = .{ .bold = true },
 max_height: u16 = std.math.maxInt(u16),
+shown: ?*commands.Shown = null,
 hover_style: vaxis.Style = .{ .ul_style = .single },
 userdata: ?*anyopaque = null,
 on_select: ?*const fn (*anyopaque, *vxfw.EventContext, commands.Shown.Pick) anyerror!void = null,
 hover: Hover = .{},
 first: usize = 0,
 
-/// What a frame presents: the caps it draws with and the most rows it may take.
+/// What a frame presents: the caps it draws with, the most rows it may take, and the shown menu it lists.
 pub const Presentation = struct {
     caps: Caps,
     max_height: u16 = std.math.maxInt(u16),
+    shown: *commands.Shown,
 };
 
 /// Takes this frame's presentation; the palette's styles derive from its caps.
@@ -34,6 +36,7 @@ pub fn present(self: *Self, frame: Presentation) void {
     const caps = frame.caps;
     self.caps = caps;
     self.max_height = frame.max_height;
+    self.shown = frame.shown;
     self.style = widget_style.of(caps, .{ .background = .ground });
     self.quiet = widget_style.of(caps, .{ .colour = .quiet, .background = .ground });
     self.matched = widget_style.of(caps, .{ .bold = true, .background = .ground });
@@ -91,7 +94,7 @@ const Layout = struct {
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     self.hover.targets = &.{};
-    const shown = &self.menu.shown.?;
+    const shown = self.shown.?;
     const layout = Layout.of(ctx.max.width.?, @min(self.max_height, ctx.max.height.?), shown.rows());
     self.menu.drew(layout != null, shown.pick(shown.highlight));
     const placed = layout orelse return .empty(self.widget());
@@ -198,7 +201,7 @@ test "Palette keeps the selected command visible at one row and hides closed or 
     var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 7, commands.conversation.listedForTests()) };
     const shown = &menu.shown.?;
     shown.highlight = shown.list.count - 1;
-    var palette: Self = .{ .menu = &menu };
+    var palette: Self = .{ .menu = &menu, .shown = shown };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 1 }, .cell_size = .{} };
@@ -239,7 +242,7 @@ test "Palette hover is transient and clicks activate only visible command rows" 
     var selected: Selected = .{};
     var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 7, commands.conversation.listedForTests()) };
     const shown = &menu.shown.?;
-    var palette: Self = .{ .menu = &menu, .userdata = &selected, .on_select = Selected.select, .style = .{ .fg = .{ .index = 3 } } };
+    var palette: Self = .{ .menu = &menu, .shown = shown, .userdata = &selected, .on_select = Selected.select, .style = .{ .fg = .{ .index = 3 } } };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 5 }, .cell_size = .{} };
@@ -304,8 +307,8 @@ test "Palette selection uses the shared ink wash for plain and matching cells in
             shown.list.count = 2;
             shown.list.entries[0].description = "retained description";
             shown.list.entries[0].matches = .{ .name = .{ .start = 1, .len = 3 }, .description = .{ .start = 0, .len = 2 } };
-            var palette: Self = .{ .menu = &menu, .on_select = Select.select };
-            palette.present(.{ .caps = caps });
+            var palette: Self = .{ .menu = &menu, .shown = shown, .on_select = Select.select };
+            palette.present(.{ .caps = caps, .shown = shown });
             try std.testing.expectEqual(widget_style.of(caps, .{}), palette.style);
             try std.testing.expectEqual(widget_style.of(caps, .{ .colour = .quiet }), palette.quiet);
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -337,7 +340,7 @@ test "Palette renders every chat command and description in the same normal styl
     inline for (cases) |case| {
         var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 1, case[0].listedForTests()) };
         const shown = &menu.shown.?;
-        var palette: Self = .{ .menu = &menu };
+        var palette: Self = .{ .menu = &menu, .shown = shown };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} };
@@ -377,7 +380,7 @@ test "Palette description clipping ends with the list row ellipsis at every widt
                 shown.list.count = 2;
                 shown.highlight = selected;
                 for (shown.list.entries[0..2]) |*entry| entry.description = description;
-                var palette: Self = .{ .menu = &menu, .caps = .{ .unicode = unicode, .width = .unicode } };
+                var palette: Self = .{ .menu = &menu, .shown = shown, .caps = .{ .unicode = unicode, .width = .unicode } };
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
                 defer arena.deinit();
                 const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = 2 }, .cell_size = .{} };
@@ -431,7 +434,7 @@ test "Palette description fitting keeps whole wide and combining clusters" {
             if (case.query) |query| shown.list.entries[0].matches = @import("skill_completion.zig").match(query, "archive", case.text).?.spans;
             const column: usize = 10;
             const width: u16 = @intCast(column + case.room + 4);
-            var palette: Self = .{ .menu = &menu, .caps = .{ .unicode = case.unicode, .width = method } };
+            var palette: Self = .{ .menu = &menu, .shown = shown, .caps = .{ .unicode = case.unicode, .width = method } };
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
             const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} };
@@ -465,8 +468,8 @@ test "Palette panel keeps every selected row visible across tiny bounds budgets 
                     defer arena.deinit();
                     shown.highlight = selected;
                     const caps: Caps = .{ .unicode = unicode, .depth = .none, .width = .unicode };
-                    var palette: Self = .{ .menu = &menu, .on_select = Select.select };
-                    palette.present(.{ .caps = caps, .max_height = @intCast(budget) });
+                    var palette: Self = .{ .menu = &menu, .shown = shown, .on_select = Select.select };
+                    palette.present(.{ .caps = caps, .max_height = @intCast(budget), .shown = shown });
                     const surface = try palette.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = @intCast(height) }, .cell_size = .{} });
                     const available = @min(height, budget);
                     if (width <= 2 or available == 0) {
@@ -526,7 +529,7 @@ test "Palette full-width rows activate and overflow consumes clicks" {
         var menu: slash_menu.Menu = .{ .shown = commands.Shown.next(null, 7, commands.conversation.listedForTests()) };
         const shown = &menu.shown.?;
         shown.highlight = shown.list.count - 1;
-        var palette: Self = .{ .menu = &menu, .caps = .{ .unicode = unicode }, .userdata = &selected, .on_select = Selected.select };
+        var palette: Self = .{ .menu = &menu, .shown = shown, .caps = .{ .unicode = unicode }, .userdata = &selected, .on_select = Selected.select };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const surface = try palette.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 5 }, .cell_size = .{} });
@@ -566,7 +569,7 @@ test "Palette publishes menu picks and keeps the drawn identity across wheel mov
     var selected: Selected = .{};
     var menu: slash_menu.Menu = .{ .shown = commands.Shown.nextOf(null, 7, 23, commands.conversation.listedForTests()) };
     const shown = &menu.shown.?;
-    var palette: Self = .{ .menu = &menu, .userdata = &selected, .on_select = Selected.select };
+    var palette: Self = .{ .menu = &menu, .shown = shown, .userdata = &selected, .on_select = Selected.select };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 5 }, .cell_size = .{} };

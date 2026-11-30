@@ -125,7 +125,7 @@ def opening_and_views():
             panel = screen.wait(lambda frame: "earlier message" in frame and "tool output" in frame, "the keys panel")
             assert all(stale not in panel for stale in ("/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice")), panel
             under = panel.split("\n")[alpha_row - 1]
-            edges = [col for col, char in enumerate(under) if char in "\u2506|"]
+            edges = [col for col, char in enumerate(under) if char in "\u2595\u258f\u2506|"]
             assert len(edges) == 2 and "alpha" in under[:edges[0]], (under, panel)
             inside = under[edges[0] + 1:edges[1]]
             assert inside.strip(), (under, panel)

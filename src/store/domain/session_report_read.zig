@@ -63,9 +63,8 @@ pub const Pressure = struct {
     needed_boundary: u64 = std.math.maxInt(i64),
     needed_rule: ?@import("../../model_catalog.zig").ImageCostRule = null,
 
-    fn advance(self: *Pressure, read: *model_admission_domain.CompactionRead, a: *ReadAccess) !void {
-        read.pressure = self.read;
-        read.advance(a) catch |err| {
+    fn advance(self: *Pressure, read: *model_admission_domain.CompactionRead) !void {
+        read.advance(self.read) catch |err| {
             if (err == error.PartsPressureRequired) {
                 self.needed = read.bytes_args;
                 self.needed_boundary = read.boundary;
@@ -132,6 +131,50 @@ const recent_messages = rsql.Read(.{
         "ORDER BY t.turn_id DESC,m.admission_id DESC LIMIT 10",
     .Args = struct { session: []const u8 },
     .Row = struct { turn_id: rsql.Positive, command_key: Bounded(idempotency_key.max_bytes), outcome_code: Code },
+    .cardinality = .each,
+});
+
+/// One branch of the background list (attempted, ready to start, or awaiting permission): unresolved background
+/// Actions found through `index`, a partial index whose rows are only live Actions, so the read costs what is
+/// running, not the Session's history.
+fn backgroundBranchSql(comptime index: []const u8) []const u8 {
+    return "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at,@payload(call_name) AS tool_name,call_name.digest AS name_digest," ++
+        action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
+        "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at,value.byte_length AS latest_length,value.digest AS latest_digest " ++
+        "FROM action_operation a @index(" ++ index ++ ") " ++
+        "JOIN model_operation operation ON operation.operation_id=a.parent_operation_id " ++
+        "CROSS JOIN model_tool_call tool_call ON tool_call.operation_id=a.parent_operation_id AND tool_call.call_ordinal=a.call_ordinal " ++
+        "CROSS JOIN content call_name ON call_name.content_id=tool_call.name_content_id " ++ reads_domain.call_subject_join("tool_call", "call_subject") ++ " " ++
+        "LEFT JOIN action_value latest ON latest.action_id=a.action_id AND latest.ordinal=(SELECT max(v.ordinal) FROM action_value v WHERE v.action_id=a.action_id) " ++
+        "LEFT JOIN content value ON value.content_id=latest.content_id " ++
+        "WHERE a.session_ref=?1 AND a.background_position IS NOT NULL AND a.resolution_code IS NULL";
+}
+
+const background_actions = rsql.Read(.{
+    .sql = backgroundBranchSql("action_operation_unresolved_attempt") ++ " AND a.attempt_ordinal=1 UNION ALL " ++
+        backgroundBranchSql("action_operation_background_ready") ++ " AND a.authorized=1 AND a.attempt_ordinal=0 UNION ALL " ++
+        backgroundBranchSql("action_operation_awaiting") ++ " AND a.authorized=0 ORDER BY background_position",
+    .compound = true,
+    .Args = struct { session: []const u8 },
+    .Row = struct {
+        action_id: rsql.Positive,
+        authorized: bool,
+        background_position: rsql.Positive,
+        background_at: rsql.Positive,
+        attempt_at: ?rsql.Positive,
+        tool_name: Bounded(tool_defs.max_name_bytes),
+        name_digest: [32]u8,
+        server: ?Bounded(64),
+        call_tool: ?reads_domain.CallTool,
+        call_rejection: ?tool_proposal.Rejection,
+        call_label: ?Description,
+        call_subject: ?reads_domain.CallSubject,
+        call_subject_label: ?Bounded(tool_presentation.max_label_bytes),
+        latest_ordinal: ?rsql.Positive,
+        latest_at: ?rsql.Positive,
+        latest_length: ?u64,
+        latest_digest: ?[32]u8,
+    },
     .cardinality = .each,
 });
 
@@ -269,6 +312,7 @@ pub const current_failures = .{
     .{ selected_queued, error.MessageAdmissionReadFailed },
     .{ recent_messages, error.TurnReadFailed },
     .{ unresolved_actions, error.ActionReadFailed },
+    .{ background_actions, error.ActionReadFailed },
     .{ resolved_actions, error.ActionReadFailed },
     .{ rejected_calls, error.CallReadFailed },
     .{ actionable_permissions, error.ActionReadFailed },
@@ -346,7 +390,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     facts.first.queue(a, session_ref);
     a.readEach(selected_active, .{ .session = session_ref }, 1, &facts.active);
     try runCurrent(a);
-    try pressure.advance(&facts.compaction, a);
+    try pressure.advance(&facts.compaction);
     try facts.work.advance();
 
     facts.counts.queuePending(a);
@@ -360,7 +404,7 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     while (true) {
         try runCurrent(a);
         if (work_more) try facts.work.advance();
-        if (compaction_more) try pressure.advance(&facts.compaction, a);
+        if (compaction_more) try pressure.advance(&facts.compaction);
         work_more = facts.work.queue(a);
         compaction_more = facts.compaction.queue(a);
         if (!work_more and !compaction_more) break;
@@ -418,41 +462,91 @@ noinline fn readCurrent(a: *ReadAccess, session_ref: []const u8, profile: cli_va
     };
     try watched.call("current", .{ profile, &values });
     const all = std.math.maxInt(u64);
-    try readList(a, .recent_messages, recent_messages, .{ .session = session_ref }, 10, true, recentRow, watched);
-    try readList(a, .unresolved_actions, unresolved_actions, .{ .session = session_ref }, all, counted.actions != 0, unresolvedRow, watched);
-    try readList(a, .resolved_actions, resolved_actions, .{ .session = session_ref }, all, counted.actions != 0, resolvedRow, watched);
-    try readList(a, .rejected_calls, rejected_calls, .{ .session = session_ref }, all, counted.rejected != 0, rejectedRow, watched);
-    try readList(a, .actionable_permissions, actionable_permissions, .{ .session = session_ref }, all, counted.actions != 0, actionableRow, watched);
+    try readLists(a, watched, .{
+        listOf(.recent_messages, recent_messages, recentRow, 10, true),
+        listOf(.unresolved_actions, unresolved_actions, unresolvedRow, all, counted.actions != 0),
+        listOf(.resolved_actions, resolved_actions, resolvedRow, all, counted.actions != 0),
+        listOf(.rejected_calls, rejected_calls, rejectedRow, all, counted.rejected != 0),
+        listOf(.actionable_permissions, actionable_permissions, actionableRow, all, counted.actions != 0),
+        listOf(.background_actions, background_actions, backgroundRow, all, counted.actions != 0),
+    }, .{ .session = session_ref });
     try watched.call("end", .{});
 }
 
-fn readList(
-    a: *ReadAccess,
+fn List(comptime list: session_report.List, comptime S: type, comptime values: fn (*const S.Row) ValuesError!session_report.Row) type {
+    return struct {
+        pub const tag = list;
+        pub const Statement = S;
+        pub const value = values;
+        limit: u64,
+        read: bool,
+    };
+}
+
+fn listOf(
     comptime list: session_report.List,
     comptime S: type,
-    args: S.Args,
+    comptime values: fn (*const S.Row) ValuesError!session_report.Row,
     limit: u64,
     read: bool,
-    comptime values: fn (*const S.Row) ValuesError!session_report.Row,
-    watched: anytype,
-) !void {
-    try watched.call("open", .{list});
-    if (!read) return;
-    var rows: ListRead(S.Row, values, @TypeOf(watched)) = .{ .watched = watched };
-    a.readEach(S, args, limit, &rows);
+) List(list, S, values) {
+    return .{ .limit = limit, .read = read };
+}
+
+/// Reads every list in one round, since none depends on another, and opens each list in order as the first row
+/// that follows it arrives, so the report still writes the lists one after another.
+fn readLists(a: *ReadAccess, watched: anytype, lists: anytype, args: struct { session: []const u8 }) !void {
+    const Watcher = @TypeOf(watched);
+    const Lists = @TypeOf(lists);
+    const count = @typeInfo(Lists).@"struct".field_types.len;
+    const tags = comptime tags: {
+        var tags: [count]session_report.List = undefined;
+        for (@typeInfo(Lists).@"struct".field_types, 0..) |L, index| tags[index] = L.tag;
+        break :tags tags;
+    };
+    var opener: ListOpener(Watcher) = .{ .watched = watched, .lists = &tags };
+    var reads: ListReads(Watcher, Lists) = undefined;
+    inline for (0..count) |index| {
+        const L = @TypeOf(lists[index]);
+        reads[index] = .{ .opener = &opener, .index = index };
+        if (lists[index].read) a.readEach(L.Statement, .{ .session = args.session }, lists[index].limit, &reads[index]);
+    }
     const ran = runCurrent(a);
-    if (rows.failure) |err| return err;
+    inline for (0..count) |index| if (reads[index].failure) |err| return err;
     try ran;
+    try opener.through(count);
+}
+
+fn ListReads(comptime Watcher: type, comptime Lists: type) type {
+    const types = @typeInfo(Lists).@"struct".field_types;
+    var reads: [types.len]type = undefined;
+    for (types, 0..) |L, index| reads[index] = ListRead(L.Statement.Row, L.value, Watcher);
+    return @Tuple(&reads);
+}
+
+fn ListOpener(comptime Watcher: type) type {
+    return struct {
+        watched: Watcher,
+        lists: []const session_report.List,
+        opened: usize = 0,
+
+        /// Opens every list before `end` not yet opened.
+        fn through(opener: *@This(), end: usize) !void {
+            while (opener.opened < end) : (opener.opened += 1) try opener.watched.call("open", .{opener.lists[opener.opened]});
+        }
+    };
 }
 
 const ValuesError = error{CorruptStore};
 
 fn ListRead(comptime Row: type, comptime values: anytype, comptime Watcher: type) type {
-    const VisitError = @typeInfo(@typeInfo(Watcher).pointer.child.Result("row")).error_union.error_set;
+    const Errors = @typeInfo(@typeInfo(Watcher).pointer.child.Result("row")).error_union.error_set ||
+        @typeInfo(@typeInfo(Watcher).pointer.child.Result("open")).error_union.error_set;
     return struct {
-        watched: Watcher,
+        opener: *ListOpener(Watcher),
+        index: usize,
         decoded: Row = undefined,
-        failure: ?(ValuesError || VisitError) = null,
+        failure: ?(ValuesError || Errors) = null,
 
         pub fn visit(read: *@This(), row: *const Row) bool {
             read.visitOne(row) catch |err| {
@@ -462,9 +556,10 @@ fn ListRead(comptime Row: type, comptime values: anytype, comptime Watcher: type
             return true;
         }
 
-        fn visitOne(read: *@This(), row: *const Row) (ValuesError || VisitError)!void {
+        fn visitOne(read: *@This(), row: *const Row) (ValuesError || Errors)!void {
             const value = try values(row);
-            try read.watched.call("row", .{&value});
+            try read.opener.through(read.index + 1);
+            try read.opener.watched.call("row", .{&value});
         }
     };
 }
@@ -473,24 +568,50 @@ fn recentRow(row: *const recent_messages.Row) ValuesError!session_report.Row {
     return .{ .recent_messages = .{ .turn = row.turn_id.get(), .message = row.command_key.slice(), .outcome = row.outcome_code.slice() } };
 }
 
+/// The reported name of a call's tool: an MCP tool's own name under its server, or a built-in's.
+fn reportedTool(tool: []const u8, digest: *const [32]u8, server: ?[]const u8) ValuesError!struct { name: []const u8, built_in: ?built_in_tool.BuiltInTool } {
+    const built_in = actionTool(digest);
+    if (server) |name| {
+        if (!tool_name.valid(name) or built_in != null or !tool_name.valid(tool)) return error.CorruptStore;
+        return .{ .name = tool, .built_in = null };
+    }
+    return .{ .name = @tagName(built_in orelse return error.CorruptStore), .built_in = built_in };
+}
+
+fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.Row {
+    const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
+    const tool = try reportedTool(row.tool_name.slice(), &row.name_digest, server);
+    const latest: ?session_report.Background.Value = if (row.latest_ordinal) |ordinal| .{
+        .ordinal = ordinal.get(),
+        .published_at = (row.latest_at orelse return error.CorruptStore).get(),
+        .text = .{ .length = row.latest_length orelse return error.CorruptStore, .digest = row.latest_digest orelse return error.CorruptStore },
+    } else null;
+    return .{
+        .background_actions = .{
+            .action = row.action_id.get(),
+            .tool = tool.name,
+            .server = server,
+            .presentation = try reads_domain.presentationOf(.{ .tool = row.call_tool, .rejection = row.call_rejection, .label = row.call_label, .subject = row.call_subject, .subject_label = row.call_subject_label }, .{}, null, row.authorized, null),
+            .attempted_at = if (row.attempt_at) |at| at.get() else null,
+            .background_at = row.background_at.get(),
+            .values = if (latest) |value| value.ordinal else 0,
+            .latest_value = latest,
+        },
+    };
+}
+
 fn unresolvedRow(row: *const unresolved_actions.Row) ValuesError!session_report.Row {
     if (row.permission_mode == 1 and !row.authorized) return error.CorruptStore;
-    const built_in = actionTool(&row.name_digest);
     const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
-    if (server) |name| {
-        if (!tool_name.valid(name) or built_in != null) return error.CorruptStore;
-    }
-    const mcp = server != null;
-    const name = if (mcp) row.tool_name.slice() else @tagName(built_in orelse return error.CorruptStore);
-    if (mcp and !tool_name.valid(name)) return error.CorruptStore;
-    const core = !mcp and tool_defs.Runner.of(tool_defs.record(built_in.?)) == .core;
+    const tool = try reportedTool(row.tool_name.slice(), &row.name_digest, server);
+    const core = if (tool.built_in) |built_in| tool_defs.Runner.of(tool_defs.record(built_in)) == .core else false;
     if (core and !row.authorized) return error.CorruptStore;
     return .{
         .unresolved_actions = .{
             .action = row.action_id.get(),
             .parent_operation = row.parent_operation_id.get(),
             .call_ordinal = row.call_ordinal,
-            .tool = name,
+            .tool = tool.name,
             .permission_revision = row.permission_revision.get(),
             .authorization = if (core) .core else if (!row.authorized) .pending else if (row.permission_mode == 1) .bypass else .allow_once,
             .call_id = .{ .length = row.call_id_length, .digest = row.call_id_digest },

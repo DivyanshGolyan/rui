@@ -190,8 +190,8 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
     owner.decision = null;
     consent.adopt(63);
     const shown = try card.widget().draw(ctx);
-    try std.testing.expectEqualStrings("┄", shown.readCell(0, 2).char.grapheme);
-    try std.testing.expectEqualStrings("┄", shown.readCell(39, 4).char.grapheme);
+    try std.testing.expectEqualStrings("─", shown.readCell(0, 2).char.grapheme);
+    try std.testing.expectEqualStrings("─", shown.readCell(39, 4).char.grapheme);
     try std.testing.expect(shown.readCell(3, 3).style.reverse);
     try std.testing.expect(!shown.readCell(17, 3).style.reverse);
     const click: vaxis.Mouse = .{ .col = 0, .row = 3, .button = .left, .type = .press, .mods = .{} };
@@ -355,7 +355,7 @@ test "SUI-236 a permission card draws with its caps' styles and signals readines
         card.present(caps);
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
-        const glyph: []const u8 = if (unicode) "┄" else "-";
+        const glyph: []const u8 = if (unicode) "─" else "-";
 
         // A shown choice draws in its caps' styles and signals readiness once, however often it ticks.
         consent.adopt(41);

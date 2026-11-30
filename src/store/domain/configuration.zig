@@ -724,7 +724,7 @@ fn selectLoaded(a: anytype, request: *const Request, reads: *ConfigurationReads)
     }
     if (v.loaded.count == v.tools.count) return finishValidation(request, reads);
     if (request.session.len == 0 or reads.configuration.tools.state == .value) {
-        reads.loaded_tools = tool_set.Selection.of(&reads.lane_tools, v.loaded, reads.lane.set) orelse return error.CorruptStore;
+        reads.loaded_tools = tool_set.Selection.of(&reads.lane_tools, v.loaded) orelse return error.CorruptStore;
         tool_set.lookupSelection(a, &reads.loaded_tools.?);
         return .{ .round = .loaded };
     }
@@ -943,7 +943,7 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     reads.lane_tools = if (reads.apps.declaration) |*declaration| declaredLaneTools(request.tools.host_tool_set, declaration) else reads.lane.view(request.tools.host_tool_set);
     parentApps(reads);
     if (creating or configuration.tools.state == .value) {
-        reads.tools = tool_set.Selection.of(&reads.lane_tools, if (creating) configuration_defaults.creationTools(configuration.tools, configuration.model.value.slice(), @import("../../os/read_image_file.zig").available) else configuration.tools, reads.lane.set);
+        reads.tools = tool_set.Selection.of(&reads.lane_tools, if (creating) configuration_defaults.creationTools(configuration.tools, configuration.model.value.slice(), @import("../../os/read_image_file.zig").available) else configuration.tools);
         if (reads.tools) |*tools| tool_set.lookupSelection(a, tools);
     }
     reads.step = .{ .validating = undefined };
@@ -1271,16 +1271,13 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         },
         .clear => next.output_schema_id = null,
     }
-    if (reads.apps.declaration != null) {
-        if (reads.tools) |*tools| tools.app_set = reads.apps.set_id orelse 0;
-        if (reads.loaded_tools) |*loaded| loaded.app_set = reads.apps.set_id orelse 0;
-    }
+    const app_set = if (reads.apps.declaration != null) reads.apps.set_id orelse 0 else reads.lane.set;
     if (creating or configuration.tools.state == .value) {
         const tools = &(reads.tools orelse return error.CorruptStore);
-        next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id);
+        next.tool_set_id = try tool_set.finishSelection(a, tools, request.tools.set_id, app_set);
     }
     if (reads.loaded_tools) |*loaded| {
-        next.loaded_tool_set_id = try tool_set.finishSelection(a, loaded, next.tool_set_id);
+        next.loaded_tool_set_id = try tool_set.finishSelection(a, loaded, next.tool_set_id, app_set);
     } else if (creating or configuration.loaded_tools.state == .value or configuration.tools.state == .value) {
         next.loaded_tool_set_id = null;
     }

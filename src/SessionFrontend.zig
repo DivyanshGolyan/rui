@@ -1214,8 +1214,7 @@ fn afterInput(self: *Self, ctx: *vxfw.EventContext) !void {
     if (self.presence == .here) {
         if (try self.serviceSkills()) ctx.redraw = true;
     }
-    try self.screen.browsing.prepare();
-    try self.screen.staging.prepare();
+    try self.screen.prepare();
     try self.depart(ctx);
 }
 
@@ -1261,7 +1260,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const failure = style.of(caps, .{ .colour = .failure });
     self.app_screen.style = normal;
     self.app_card.present(caps);
-    self.app_preview.present(.{ .caps = caps, .document = &screen.browsing });
+    const pages = screen.frame();
+    self.app_preview.present(.{ .caps = caps, .document = pages.preview });
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
     const message_note = original_presentation.note;
     const at_latest = screen.feed.at_end or (self.reading.opening and screen.anchor.following());
@@ -1273,7 +1273,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         const key = self.submission.messageKey() orelse break :note null;
         break :note if (screen.feed.holdsPlaceholder(key)) note else null;
     } else null;
-    self.app_document.present(.{ .caps = caps, .document = if (screen.view == .message) &screen.staging else &screen.browsing });
+    self.app_document.present(.{ .caps = caps, .document = pages.page });
     self.app_body.shown = if (screen.view == .feed) self.app_content.widget() else self.app_document.widget();
     const menu_frame = self.menu.frame(self.menuSource());
     self.app_input.composer.present(.{
@@ -1285,8 +1285,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .known_word = self.skills.knownWord(self.input.composition().bytes, self.menu.shown),
     });
     var palette: ?vxfw.Widget = null;
-    if (self.app_consent.request == null) if (menu_frame != null) {
-        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1) });
+    if (self.app_consent.request == null) if (menu_frame) |shown| {
+        self.app_palette.present(.{ .caps = caps, .max_height = @max(1, ctx.max.height.? / 3 -| 1), .shown = shown });
         palette = self.app_palette.widget();
     };
     const now_ms = self.nowMs();
@@ -1350,7 +1350,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .width = ctx.max.width.?,
     };
     chrome.place(&self.app_screen, &self.app_input, chrome_view);
-    self.app_info.narrow = !list_visible;
     self.app_screen.host = if (self.app_hooks.host) |host| host.notice(host.context) else null;
     var surface = try self.app_screen.widget().draw(ctx);
     if (held_preview and message_note != null and screen.view == .feed and (!local_preview or !chrome.noteVisible() or browsing)) {
@@ -2973,7 +2972,7 @@ fn dropMessageRequest(self: *Self) void {
 fn expand(self: *Self) !?[session_id.bytes]u8 {
     self.expansion.queued = .none;
     if (self.app_consent.request != null and self.screen.view == .action) {
-        if (self.app_preview.continuation()) |next| self.screen.browsing.top = next;
+        if (self.app_preview.continuation()) |next| self.screen.continuePreview(next);
         return null;
     }
     if (self.pagePlace() == .elsewhere) {
@@ -6139,11 +6138,10 @@ test "one settled stop read updates the chat and its list row without a listing"
     var overview: ArchiveOverview = .{ .state = undefined };
     try overview.init();
     defer overview.deinit();
-    _ = try overview_view.step(&overview.state, .{ .host = .{ .instance = @splat(0xab), .started_at = 1, .slots = 2, .slots_in_use = 0 } });
+    try overview_view.testPolling(&overview.state, 1000, .{ .instance = @splat(0xab), .started_at = 1, .slots = 2, .slots_in_use = 0 });
     const ref = "k7m2qx".*;
     const stopping: protocol.WorkState = .{ .stopping = .{ .since = 1 } };
     const stopped: protocol.session_work.Work = .{ .state = .{ .stopped = .{ .since = 2, .cause = .stop } }, .turn = 7 };
-    _ = try overview_view.step(&overview.state, .{ .tick = 1000 });
     _ = try overview_view.step(&overview.state, .{ .list = .{ .page = .{
         .rows = &.{.{ .read_version = .{ .instance = @splat(0xab), .generation = 1 }, .reference = ref, .workspace = "/work", .provider = @import("connection.zig").Name.parse("codex").?, .label = "Stop the slow job", .state = stopping, .state_change_at = 1, .subtree_state_change_at = 1, .descendant_count = 0, .descendant_needs_you_count = 0, .turn = 7 }},
         .answer = .{ .delta = .full, .since = .{ .instance = @splat(0xab), .generation = 1 } },
@@ -7155,7 +7153,7 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
         const wide = width >= 100;
         const start: u16 = if (wide) 41 else 0;
         try std.testing.expectEqual(wide, fixture.root.listVisible());
-        if (wide) try std.testing.expectEqualStrings("┆", screen.readCell(40, 0).?.char.grapheme);
+        if (wide) try std.testing.expectEqualStrings("│", screen.readCell(40, 0).?.char.grapheme);
         const gutter: u16 = if (wide) 2 else 1;
         var sent: u16 = 0;
         while (sent < 24 and !std.mem.eql(u8, screen.readCell(start + gutter, sent).?.char.grapheme, "›")) sent += 1;
@@ -7196,7 +7194,7 @@ test "App Session shows running calls in order above the input, with +N more run
     try std.testing.expectEqualStrings("+2 more running · info", shown[first + 3]);
     try std.testing.expect(std.mem.eql(u8, shown[first + 4], "◝ Thinking · 12s") or std.mem.eql(u8, shown[first + 4], "◝ Thinking · 13s"));
     try std.testing.expectEqualStrings("", shown[first + 5]);
-    try std.testing.expect(std.mem.startsWith(u8, shown[first + 6], "┄"));
+    try std.testing.expect(std.mem.startsWith(u8, shown[first + 6], "─"));
     var waiting: usize = 0;
     for (shown) |line| waiting += @intFromBool(std.mem.startsWith(u8, line, "◝ Thinking"));
     try std.testing.expectEqual(@as(usize, 1), waiting);
@@ -7222,7 +7220,7 @@ fn queuedPresentation() !void {
     try std.testing.expectEqualStrings("◌ 3 · also update docs/using-rui.md", three[row]);
     try std.testing.expect(std.mem.startsWith(u8, three[row - 1], "◝ Thinking"));
     try std.testing.expectEqualStrings("", three[row + 1]);
-    try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "┄"));
+    try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "─"));
     for (three) |line| try std.testing.expect(std.ascii.findIgnoreCase(line, "queued") == null);
     self.live.queued.count = 1;
     self.live.queued.oldest_position = 70;
@@ -7249,7 +7247,7 @@ fn optimisticInputRows() !void {
             try std.testing.expect(std.mem.indexOf(u8, line, "Sending") == null);
         }
         try std.testing.expectEqual(@as(usize, 1), messages);
-        try std.testing.expect(std.mem.startsWith(u8, idle[20], "┄"));
+        try std.testing.expect(std.mem.startsWith(u8, idle[20], "─"));
         for (idle[20..24], pending[20..24]) |before, during| try std.testing.expectEqualStrings(before, during);
         self.submission.state = .unconfirmed;
         const unconfirmed = try fixture.rowsAtWidth(width);
@@ -7948,7 +7946,7 @@ test "App Session footer takes list visibility from Root across desktop and phon
         for (chat_col..case.width) |col| try row.writer.writeAll(screen.readCell(@intCast(col), 28).?.char.grapheme);
         try std.testing.expectEqual(@as(usize, if (case.list) 0 else 1), std.mem.count(u8, row.written(), "‹"));
         try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, row.written(), "k7m2qx"));
-        try std.testing.expectEqualStrings("┄", screen.readCell(chat_col, 27).?.char.grapheme);
+        try std.testing.expectEqualStrings("─", screen.readCell(chat_col, 27).?.char.grapheme);
         try std.testing.expectEqual(!case.list, std.mem.trim(u8, row.written(), " ").len != 0);
     }
 }
@@ -11189,8 +11187,8 @@ test "chat input stays untinted and bottom anchored with fixed rules at 140 and 
                         const plain = style.of(held.caps, .{ .colour = .quiet });
                         const rows: u16 = if (draft.len == 0) 1 else 3;
                         const first = size.height - rows - 2;
-                        try std.testing.expectEqualStrings("┄", rendered.readCell(0, first - 1).?.char.grapheme);
-                        try std.testing.expectEqualStrings("┄", rendered.readCell(0, size.height - 2).?.char.grapheme);
+                        try std.testing.expectEqualStrings("─", rendered.readCell(0, first - 1).?.char.grapheme);
+                        try std.testing.expectEqualStrings("─", rendered.readCell(0, size.height - 2).?.char.grapheme);
                         if (!list_focused) {
                             try std.testing.expectEqual(@as(u16, size.height - 3), rendered.cursor.row);
                             try std.testing.expectEqual(vaxis.Cell.CursorShape.block_blink, rendered.cursor_shape);
@@ -11249,7 +11247,7 @@ test "chat info supplies the one bottom footer after the input and both dividers
                 try std.testing.expect(std.mem.startsWith(u8, line, " Fix retry deadline"));
                 try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, line, " "), "esc"));
             } else if (row == size.height - 2 or row == @as(usize, @intCast(input.origin.row))) {
-                try std.testing.expect(std.mem.startsWith(u8, line, "┄┄"));
+                try std.testing.expect(std.mem.startsWith(u8, line, "──"));
             } else if (row == size.height - 3) {
                 try std.testing.expect(std.mem.indexOf(u8, line, "kept draft") != null);
             }

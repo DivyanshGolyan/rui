@@ -194,7 +194,6 @@ pub const CompactionRead = struct {
     bytes_args: context_bytes.Args = undefined,
     bytes: context_bytes.Result = undefined,
     compound_bytes: context_compound_bytes.Result = undefined,
-    pressure: ?*const PartsPressure.Read = null,
 
     /// The image cost rule of this read's provider and model, which a parts-pressure request is priced by.
     pub fn imageCostRule(read: *const CompactionRead) ?model_catalog.ImageCostRule {
@@ -227,8 +226,8 @@ pub const CompactionRead = struct {
         return true;
     }
 
-    pub fn advance(read: *CompactionRead, a: anytype) !void {
-        _ = a;
+    /// `pressure` is the parts-pressure read fulfilled for the bytes stage; null until the caller has one.
+    pub fn advance(read: *CompactionRead, pressure: ?*const PartsPressure.Read) !void {
         read.stage = switch (read.stage) {
             .latest => stage: {
                 const latest = read.latest orelse break :stage .done;
@@ -241,14 +240,14 @@ pub const CompactionRead = struct {
                     read.facts.uncovered_bytes = bytes;
                     break :stage .done;
                 }
-                const prepared = read.pressure orelse return error.PartsPressureRequired;
+                const prepared = pressure orelse return error.PartsPressureRequired;
                 if (!prepared.ready or prepared.cutoff != std.math.maxInt(i64) or prepared.boundary != read.boundary or !std.mem.eql(u8, &prepared.session, read.bytes_args.session) or
                     prepared.covered != read.bytes_args.covered or prepared.frontier != read.bytes_args.frontier or
                     prepared.results != read.bytes_args.results) return error.PartsPressureRequired;
                 break :stage .compound_bytes;
             },
             .compound_bytes => stage: {
-                const parts = read.pressure.?.total;
+                const parts = pressure.?.total;
                 read.facts.uncovered_bytes = read.compound_bytes.uncovered_bytes - parts.manifest_bytes +| parts.text_bytes;
                 parts.apply(&read.facts, read.provider, read.model);
                 break :stage .done;
@@ -1539,4 +1538,41 @@ fn queueBlockedToolCalls(reader: anytype, check: *reads_domain.ToolOutcomeCheck)
 test "queued-input rules render the text the admission statements were built from" {
     try std.testing.expectEqualStrings("m.turn_id IS NULL AND NOT (EXISTS(SELECT 1 FROM session_stop source_stop WHERE source_stop.session_ref=m.session_ref AND m.admission_id<=source_stop.admission_cutoff) OR EXISTS(SELECT 1 FROM session_stop_owed owed WHERE owed.child_ref=m.session_ref AND owed.settled=0))", comptime rules.render(queuedInput("m")));
     try std.testing.expectEqualStrings("prior.session_ref=m.session_ref AND prior.turn_id=?2 AND prior.admission_id>=?4 AND prior.admission_id<m.admission_id", comptime rules.render(selectedBefore("m")));
+}
+
+test "CompactionRead advance at the bytes stage needs a parts-pressure read while the uncovered bytes are unknown" {
+    var read: CompactionRead = .{
+        .session = "",
+        .boundary = 5,
+        .provider = undefined,
+        .codec = undefined,
+        .model = "",
+        .wire = undefined,
+        .facts = undefined,
+        .stage = .bytes,
+        .bytes = .{ .uncovered_bytes = null },
+        .bytes_args = .{ .session = "s", .covered = 1, .frontier = 2, .results = 3 },
+    };
+
+    try std.testing.expectError(error.PartsPressureRequired, read.advance(null));
+    try std.testing.expectEqual(@as(@TypeOf(read.stage), .bytes), read.stage);
+}
+
+test "CompactionRead advance at the bytes stage finishes with the uncovered bytes it already knows and reads no pressure" {
+    var read: CompactionRead = .{
+        .session = "",
+        .boundary = 5,
+        .provider = undefined,
+        .codec = undefined,
+        .model = "",
+        .wire = undefined,
+        .facts = undefined,
+        .stage = .bytes,
+        .bytes = .{ .uncovered_bytes = 42 },
+        .bytes_args = .{ .session = "s", .covered = 1, .frontier = 2, .results = 3 },
+    };
+
+    try read.advance(null);
+    try std.testing.expectEqual(@as(@TypeOf(read.stage), .done), read.stage);
+    try std.testing.expectEqual(@as(u64, 42), read.facts.uncovered_bytes);
 }

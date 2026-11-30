@@ -79,7 +79,6 @@ const Standalone = struct { row: Row, phase: Phase = .open };
 standalone: ?Standalone = null,
 backend: Backend,
 home: []const u8 = "",
-narrow: bool = false,
 session: status.Session = undefined,
 ready: bool = false,
 read_failed: bool = false,
@@ -793,7 +792,6 @@ test "Chat info draws standalone ground and facts at 99 and 46 columns" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     for ([_]u16{ 99, 46 }) |width| {
-        page.narrow = width == 46;
         const text = try dump(&page, arena.allocator(), width, 12);
         try std.testing.expect(std.mem.indexOf(u8, text, " Fix retry deadline\n") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "   Effort          high\n") != null);
@@ -1219,7 +1217,6 @@ test "Chat info shared ASCII capability reaches tools model rename failures and 
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     for ([_]u16{ 46, 99 }) |width| {
-        page.narrow = width == 46;
         for (0..5) |state| {
             page.cancelChoice();
             page.failures[1] = " · couldn't save";
@@ -1335,7 +1332,6 @@ test "Chat info hosted body excludes its independent single-row footer" {
     defer arena.deinit();
     for ([_]bool{ true, false }) |unicode| for ([_]u16{ 46, 99 }) |width| {
         fixture.unicode = unicode;
-        page.narrow = width == 46;
         const body = try dumpWidget(page.bodyWidget(), arena.allocator(), width, 14);
         const footer = try dumpWidget(page.footerWidget(), arena.allocator(), width, 1);
         const complete = try dump(&page, arena.allocator(), width, 15);
