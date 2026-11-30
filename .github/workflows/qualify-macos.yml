@@ -23,7 +23,7 @@ on:
         required: true
         default: footprint
         type: choice
-        options: [footprint, resources, native, all]
+        options: [footprint, resources, native, all, upgrade-placement]
 
 permissions:
   contents: read
@@ -39,7 +39,7 @@ concurrency:
 
 jobs:
   plan:
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && inputs.suite != 'upgrade-placement' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
@@ -283,3 +283,45 @@ jobs:
               print(f'\n[Evidence (expires after three days)]({artifact})' if artifact else '\nArtifact unavailable.', file=output)
               print('\nInspect the failed step and retained diagnostics before rerunning. A skipped gate or missing measurement is not acceptance; hosted measurements describe this VM only.', file=output)
           PY
+  native_upgrade_placement:
+    name: Native upgrade with the existing upgrade worker's fixtures
+    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' && inputs.suite == 'upgrade-placement' && startsWith(github.ref, 'refs/heads/codex/ci-trial-mac-upgrade-placement') }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: test "$(git rev-parse HEAD)" = 5df1a3a8a8d82531a57b755a943d10b0c06d4432
+      - uses: ./.github/actions/setup
+        with:
+          publish-caches: 'false'
+          targets: '["host-launch-integration", "upgrade-integration"]'
+          reuse-screen-observer: 'true'
+      - name: Verify and extract the official Darwin archive from the measured release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          destination="$RUNNER_TEMP/upgrade-placement"
+          name=rui-0.102.0-darwin-arm64
+          mkdir -p "$destination"
+          gh release download v0.102.0 --repo "$GITHUB_REPOSITORY" --dir "$destination" \
+            --pattern "$name.tar.gz" --pattern SHA256SUMS
+          expected=$(awk -v name="$name.tar.gz" '$2 == name {print $1}' "$destination/SHA256SUMS")
+          test "${#expected}" = 64
+          test "$(shasum -a 256 "$destination/$name.tar.gz" | awk '{print $1}')" = "$expected"
+          tar -xzOf "$destination/$name.tar.gz" "$name/bin/rui" > "$destination/rui"
+          chmod 700 "$destination/rui"
+          test "$("$destination/rui" --version)" = "rui 0.102.0 ($(git rev-parse HEAD))"
+      - name: Time the complete unchanged native upgrade suite
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          options=()
+          if [ -n "${RUI_CI_SCREEN_OBSERVER:-}" ]; then
+            options+=(-Dci-targets=upgrade-integration "-Dci-screen-observer=$RUI_CI_SCREEN_OBSERVER")
+          fi
+          time -p zig build upgrade-integration -j2 --summary all \
+            "-Drui-under-test=$RUNNER_TEMP/upgrade-placement/rui" "${options[@]}"
