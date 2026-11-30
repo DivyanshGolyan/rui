@@ -49,12 +49,7 @@ pub const Queue = struct {
     }
 
     pub fn sharedBudget(self: *Queue) ScratchBudget {
-        return .{
-            .used = self.budget.used,
-            .limit = self.budget.limit,
-            .reclaim_context = self,
-            .reclaim_fn = reclaimForReservation,
-        };
+        return (ScratchBudget{ .used = self.budget.used, .limit = self.budget.limit }).withReclaimer(self, reclaimForReservation);
     }
 
     fn reserveEntries(self: *Queue, comptime count: usize, file_names: [count][]const u8, charges: [count]u64) !?[count]Token {
