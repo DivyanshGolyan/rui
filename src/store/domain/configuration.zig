@@ -9,6 +9,7 @@ const workspace_path = @import("../../workspace_path.zig");
 const provider_route = @import("../../provider_route.zig");
 const required_settings = @import("../../required_settings.zig");
 const tool_presentation = @import("../../tool_presentation.zig");
+const saved_label = @import("../../saved_label.zig");
 const tool_name = @import("../../tool_name.zig");
 const Bounded = @import("../../bounded.zig").Bounded;
 const cli_value = @import("../../cli_value.zig");
@@ -112,6 +113,11 @@ pub const CurrentConfiguration = struct {
     app_tool_set_id: ?u64 = null,
     app_lane: ?Bounded(session_id.bytes) = null,
     previous_reasoning_effort: ?model_capability.ReasoningEffort = null,
+
+    pub fn checkForReport(self: *CurrentConfiguration) error{CorruptStore}!void {
+        try checkSaved(self);
+        self.label = saved_label.labelWords(self.label);
+    }
 };
 
 pub const SessionFacts = struct {
@@ -824,6 +830,24 @@ test "a null or empty model is invalid and an omitted one is left to the missing
     try std.testing.expectEqual(configuration_admission.Rejection.invalid_model, modelRejection(&model).?);
     try model.value.set("model-a");
     try std.testing.expectEqual(@as(?configuration_admission.Rejection, null), modelRejection(&model));
+}
+
+test "a saved configuration for a report reads its label as one line and fails without an instructions id" {
+    var current: CurrentConfiguration = .{
+        .workspace = .{ .len = 0 },
+        .model = .{ .len = 0 },
+        .instructions_id = 1,
+        .revision = 1,
+        .created_at = 1,
+        .workspace_key = 1,
+        .tool_set_id = 1,
+        .label = try Bounded(tool_presentation.max_label_bytes).from("two\nlines"),
+    };
+    try current.checkForReport();
+    try std.testing.expectEqualStrings("two lines", current.label.?.slice());
+
+    current.instructions_id = null;
+    try std.testing.expectError(error.CorruptStore, current.checkForReport());
 }
 
 const CreationCheck = union(enum) {
