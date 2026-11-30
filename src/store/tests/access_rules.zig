@@ -136,6 +136,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../sqlite_tests/open.zig"),
         @embedFile("../sqlite_tests/report.zig"),
         @embedFile("../sqlite_tests/retry.zig"),
+        @embedFile("../sqlite_tests/rule_agreement.zig"),
         @embedFile("../sqlite_tests/schema.zig"),
         @embedFile("../sqlite_tests/search_activity.zig"),
         @embedFile("../sqlite_tests/session_list.zig"),
