@@ -650,20 +650,106 @@ pub const FullJson = struct {
     };
 };
 
-test "CM-84 a report list separates its rows with commas and starts each list without one" {
-    const Text = struct {
-        bytes: [16]u8 = undefined,
-        len: usize = 0,
-        pub fn append(self: *@This(), part: []const u8) !void {
-            @memcpy(self.bytes[self.len..][0..part.len], part);
-            self.len += part.len;
+/// Keeps a report reply's bytes in memory for tests.
+const TestText = struct {
+    bytes: [4096]u8 = undefined,
+    len: usize = 0,
+    pub fn append(self: *@This(), part: []const u8) error{}!void {
+        @memcpy(self.bytes[self.len..][0..part.len], part);
+        self.len += part.len;
+    }
+    fn take(self: *@This()) []const u8 {
+        defer self.len = 0;
+        return self.bytes[0..self.len];
+    }
+    const Sink = struct {
+        text: *TestText,
+        failure: ?error{} = null,
+        interface: std.Io.Writer,
+        fn drain(interface: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const out: *Sink = @alignCast(@fieldParentPtr("interface", interface));
+            out.text.append(interface.buffer[0..interface.end]) catch unreachable;
+            interface.end = 0;
+            var written: usize = 0;
+            for (data[0 .. data.len - 1]) |bytes| {
+                out.text.append(bytes) catch unreachable;
+                written += bytes.len;
+            }
+            for (0..splat) |_| {
+                out.text.append(data[data.len - 1]) catch unreachable;
+                written += data[data.len - 1].len;
+            }
+            return written;
         }
     };
-    const Rows = Reply(Text).Rows;
-    for ([_]struct { usize, []const u8 }{ .{ 0, "" }, .{ 1, "" }, .{ 2, "," }, .{ 3, ",," } }) |case| {
-        var text: Text = .{};
-        var rows: Rows = .{};
-        for (0..case[0]) |_| try rows.separate(&text);
-        try std.testing.expectEqualStrings(case[1], text.bytes[0..text.len]);
+    pub fn sink(self: *@This(), buffer: []u8) Sink {
+        return .{ .text = self, .interface = .{ .vtable = &.{ .drain = Sink.drain }, .buffer = buffer } };
+    }
+};
+
+test "CM-84 report lists put a comma between rows, none before a list's first row, and none before revision contents" {
+    const Text = TestText;
+    const R = Reply(Text);
+    const execution: session_report.Execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 };
+    const recent: session_report.Row = .{ .recent_messages = .{ .turn = 1, .message = "m", .outcome = "o" } };
+    const decision: session_report.FullRow = .{ .decision = .{ .command_key = "k", .action = "a", .decision = .deny, .accepted = true, .code = "c" } };
+    const owned: session_report.RevisionContent = .{ .text = .{ .id = 1, .length = 0, .digest = @splat(0) }, .owner = .{ .revision = 1, .field = .instructions } };
+    const contents: session_report.FullRow = .{ .revision_contents = .{ .instructions = owned, .output_schema = null } };
+    // Owned revision contents carry no inline text, so no text is ever streamed.
+    const NoText = struct {
+        pub fn stream(_: @This(), _: session_report.Text, _: anytype) !void {
+            unreachable;
+        }
+    };
+
+    var text: Text = .{};
+    var reply: R = undefined;
+    reply.init(&text, execution);
+    // Each row's own bytes, written alone after its list opens.
+    try reply.open(.recent_messages);
+    _ = text.take();
+    try reply.row(&recent);
+    var one_recent: [256]u8 = undefined;
+    const recent_text = one_recent[0..text.len];
+    @memcpy(recent_text, text.take());
+    try reply.fullOpen(.permission_decisions);
+    _ = text.take();
+    try reply.fullRow(&decision, NoText{});
+    var one_decision: [256]u8 = undefined;
+    const decision_text = one_decision[0..text.len];
+    @memcpy(decision_text, text.take());
+    try reply.fullRow(&contents, NoText{});
+    var one_contents: [256]u8 = undefined;
+    const contents_text = one_contents[0..text.len];
+    @memcpy(contents_text, text.take());
+    // Revision contents continue their revision's object rather than starting a row.
+    try std.testing.expect(std.mem.startsWith(u8, contents_text, ",\"instructions\":"));
+
+    for ([_]usize{ 0, 1, 3 }) |count| {
+        var want: Text = .{};
+        // Two consecutive current lists, then two consecutive full lists.
+        reply.init(&text, execution);
+        for ([_]session_report.List{ .recent_messages, .resolved_actions }) |list| {
+            try reply.open(list);
+            _ = text.take();
+            for (0..count) |index| {
+                try reply.row(&recent);
+                if (index != 0) try want.append(",");
+                try want.append(recent_text);
+                try std.testing.expectEqualStrings(want.take(), text.take());
+            }
+        }
+        for ([_]session_report.FullList{ .permission_decisions, .session_stops }) |list| {
+            try reply.fullOpen(list);
+            _ = text.take();
+            for (0..count) |index| {
+                try reply.fullRow(&decision, NoText{});
+                try reply.fullRow(&contents, NoText{});
+                if (index != 0) try want.append(",");
+                try want.append(decision_text);
+                try want.append(contents_text);
+                try std.testing.expectEqualStrings(want.take(), text.take());
+            }
+        }
     }
 }
