@@ -134,10 +134,11 @@ const recent_messages = rsql.Read(.{
     .cardinality = .each,
 });
 
-/// One branch of the background list: unresolved background Actions found through `index`, a partial index
-/// whose rows are only live Actions, so the read costs what is running, not the Session's history.
+/// One branch of the background list (attempted, ready to start, or awaiting permission): unresolved background
+/// Actions found through `index`, a partial index whose rows are only live Actions, so the read costs what is
+/// running, not the Session's history.
 fn backgroundBranchSql(comptime index: []const u8) []const u8 {
-    return "SELECT a.action_id,a.background_position,a.background_at,a.attempt_at,@payload(call_name) AS tool_name,call_name.digest AS name_digest," ++
+    return "SELECT a.action_id,a.authorized,a.background_position,a.background_at,a.attempt_at,@payload(call_name) AS tool_name,call_name.digest AS name_digest," ++
         action_domain.mcpServerSql("a", "operation") ++ " AS server," ++ reads_domain.call_line_columns("tool_call", "call_name", "call_subject", "call_") ++ "," ++
         "latest.ordinal AS latest_ordinal,latest.published_at AS latest_at,value.byte_length AS latest_length,value.digest AS latest_digest " ++
         "FROM action_operation a @index(" ++ index ++ ") " ++
@@ -151,11 +152,13 @@ fn backgroundBranchSql(comptime index: []const u8) []const u8 {
 
 const background_actions = rsql.Read(.{
     .sql = backgroundBranchSql("action_operation_unresolved_attempt") ++ " AND a.attempt_ordinal=1 UNION ALL " ++
-        backgroundBranchSql("action_operation_background_ready") ++ " AND a.authorized=1 AND a.attempt_ordinal=0 ORDER BY background_position",
+        backgroundBranchSql("action_operation_background_ready") ++ " AND a.authorized=1 AND a.attempt_ordinal=0 UNION ALL " ++
+        backgroundBranchSql("action_operation_awaiting") ++ " AND a.authorized=0 ORDER BY background_position",
     .compound = true,
     .Args = struct { session: []const u8 },
     .Row = struct {
         action_id: rsql.Positive,
+        authorized: bool,
         background_position: rsql.Positive,
         background_at: rsql.Positive,
         attempt_at: ?rsql.Positive,
@@ -538,7 +541,7 @@ fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.
             .action = row.action_id.get(),
             .tool = tool.name,
             .server = server,
-            .presentation = try reads_domain.presentationOf(.{ .tool = row.call_tool, .rejection = row.call_rejection, .label = row.call_label, .subject = row.call_subject, .subject_label = row.call_subject_label }, .{}, null, true, null),
+            .presentation = try reads_domain.presentationOf(.{ .tool = row.call_tool, .rejection = row.call_rejection, .label = row.call_label, .subject = row.call_subject, .subject_label = row.call_subject_label }, .{}, null, row.authorized, null),
             .attempted_at = if (row.attempt_at) |at| at.get() else null,
             .background_at = row.background_at.get(),
             .values = if (latest) |value| value.ordinal else 0,
@@ -549,22 +552,16 @@ fn backgroundRow(row: *const background_actions.Row) ValuesError!session_report.
 
 fn unresolvedRow(row: *const unresolved_actions.Row) ValuesError!session_report.Row {
     if (row.permission_mode == 1 and !row.authorized) return error.CorruptStore;
-    const built_in = actionTool(&row.name_digest);
     const server: ?[]const u8 = if (row.server) |*server| server.slice() else null;
-    if (server) |name| {
-        if (!tool_name.valid(name) or built_in != null) return error.CorruptStore;
-    }
-    const mcp = server != null;
-    const name = if (mcp) row.tool_name.slice() else @tagName(built_in orelse return error.CorruptStore);
-    if (mcp and !tool_name.valid(name)) return error.CorruptStore;
-    const core = !mcp and tool_defs.Runner.of(tool_defs.record(built_in.?)) == .core;
+    const tool = try reportedTool(row.tool_name.slice(), &row.name_digest, server);
+    const core = if (tool.built_in) |built_in| tool_defs.Runner.of(tool_defs.record(built_in)) == .core else false;
     if (core and !row.authorized) return error.CorruptStore;
     return .{
         .unresolved_actions = .{
             .action = row.action_id.get(),
             .parent_operation = row.parent_operation_id.get(),
             .call_ordinal = row.call_ordinal,
-            .tool = name,
+            .tool = tool.name,
             .permission_revision = row.permission_revision.get(),
             .authorization = if (core) .core else if (!row.authorized) .pending else if (row.permission_mode == 1) .bypass else .allow_once,
             .call_id = .{ .length = row.call_id_length, .digest = row.call_id_digest },

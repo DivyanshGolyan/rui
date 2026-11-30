@@ -1053,7 +1053,51 @@ test "Current lists each unresolved background Action with its start, value coun
             try check.report(&storage, &tmp, session.slice(), &.{
                 .{ .action = waiting, .attempted = false, .values = 0, .latest = null },
             });
+
             try std.testing.expect(!storage.isFenced());
         }
     }.run);
+}
+
+test "Current lists a background Action while it awaits permission and after it is allowed" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const asking = try configureTestSessionAsk(&storage, "background-list-ask-config");
+            try submitTestMessage(&storage, &tmp, "background-list-ask-file", "background-list-ask-message", asking.slice(), "propose");
+            const asked = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try settleTwoActionsForTesting(&storage, &tmp, asked, "background-list-ask-calls");
+            const awaiting = try store_testing.queryU64(&storage, "SELECT min(action_id) FROM action_operation WHERE parent_operation_id=?1", .{asked.operation_id});
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT authorized FROM action_operation WHERE action_id=?1", .{awaiting}));
+            try expectBackgroundActions(&storage, &tmp, asking.slice(), &.{});
+            var promotion: @import("../../command_input.zig").ActionBackgroundCommand = .{ .session = asking, .action_id = awaiting };
+            try promotion.key.set("background-list-ask-promote");
+            try std.testing.expect(storage.backgroundAction(.{ .command = &promotion }, .{}) == .accepted);
+            try expectBackgroundActions(&storage, &tmp, asking.slice(), &.{awaiting});
+            var allow: protocol.PermissionDecisionCommand = .{ .action_id = awaiting, .decision = .allow_once };
+            try allow.key.set("background-list-ask-allow");
+            try allow.session.set(asking.slice());
+            try std.testing.expect(storage.decidePermission(&allow, .{}) == .accepted);
+            try expectBackgroundActions(&storage, &tmp, asking.slice(), &.{awaiting});
+            try std.testing.expect(!storage.isFenced());
+        }
+    }.run);
+}
+
+fn expectBackgroundActions(storage: *Store, dir: *std.testing.TmpDir, session: []const u8, expected: []const u64) !void {
+    const bytes = try shared_fixtures.testingSessionReportWithProfile(storage, dir, session, 1024 * 1024, .current);
+    defer std.testing.allocator.free(bytes);
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+    defer parsed.deinit();
+    const rows = parsed.value.object.get("background_actions").?.array.items;
+    try std.testing.expectEqual(expected.len, rows.len);
+    for (rows, expected) |row, action| {
+        try std.testing.expectEqual(action, try std.fmt.parseInt(u64, row.object.get("action").?.string, 10));
+        try std.testing.expect(row.object.get("attempted_at").? == .null);
+        try std.testing.expectEqualStrings("bash", row.object.get("tool").?.string);
+    }
 }
