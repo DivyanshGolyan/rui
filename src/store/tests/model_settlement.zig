@@ -310,7 +310,7 @@ const OversizedItem = struct {
         const root_length = try tmp.dir.realPath(std.testing.io, &root);
         var used: std.atomic.Value(u64) = .init(0);
         var retained: ?named_scratch.Owner = null;
-        var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "oversized-metadata", .{ .used = &used, .limit = 1 << 21 }, false, &retained);
+        var metadata = try OutputMetadataWriter.init(std.testing.io, root[0..root_length], "oversized-metadata", .{ .used = &used, .limit = 1 << 21 }, .{}, &retained);
         defer metadata.deinit();
         var offset: u64 = 0;
         for (output.bytes[0..output.built], 0..) |bytes, ordinal| {

@@ -125,7 +125,6 @@ field-leak model_choice.model_choice.props
 field-leak model_picker.Menu.entries
 field-leak output_format.OutputMetadataReader.length
 field-leak output_format.OutputMetadataReader.offset
-field-leak output_format.OutputMetadataWriter.fail_writes
 field-leak protocol_reply.SessionListPage.rows
 field-leak provider.Reactor.credentials
 field-leak provider.Reactor.wake

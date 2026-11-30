@@ -2812,7 +2812,10 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         run.shared.lease.paths.scratch.slice(),
         metadata_name,
         metadata_budget,
-        run.shared.probes.fails(.response_metadata_unlink),
+        .{
+            .unlink = run.shared.probes.fails(.response_metadata_unlink),
+            .writes = run.shared.probes.fails(.response_metadata),
+        },
         &retained_metadata,
     ) catch |err| {
         if (retained_metadata) |retained| {
@@ -2842,7 +2845,6 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     defer event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
     const operation = owner.purpose;
-    metadata.fail_writes = run.shared.probes.fails(.response_metadata);
     output_decode.interpret(&workspace.interpret, codec, run.shared.io, response.file, response.length, &metadata, event_data, operation, .{
         .openai = openai_model.slice(),
         .alternate = x_openai_model.slice(),
@@ -4958,7 +4960,7 @@ test "provider metadata uses shared scratch reclamation without widening its lim
         root,
         "metadata",
         retention.sharedBudget(),
-        false,
+        .{},
         &retained_metadata,
     );
     try std.testing.expectError(
@@ -4983,7 +4985,7 @@ test "provider metadata uses shared scratch reclamation without widening its lim
         root,
         "limited-metadata",
         retention.sharedBudget().narrowed(103),
-        false,
+        .{},
         &retained_metadata,
     );
     defer limited.deinit();

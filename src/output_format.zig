@@ -73,12 +73,17 @@ pub const OutputMetadataWriter = struct {
     fail_writes: bool = false,
     sealed: bool = false,
 
+    pub const Faults = struct {
+        unlink: bool = false,
+        writes: bool = false,
+    };
+
     pub fn init(
         io: std.Io,
         scratch_path: []const u8,
         name: []const u8,
         budget: ScratchBudget,
-        fail_unlink: bool,
+        faults: Faults,
         retained: *?named_scratch.Owner,
     ) !OutputMetadataWriter {
         retained.* = null;
@@ -89,7 +94,7 @@ pub const OutputMetadataWriter = struct {
             .exclusive = true,
             .permissions = .fromMode(0o600),
         });
-        if (fail_unlink) {
+        if (faults.unlink) {
             retained.* = .init(
                 io,
                 file,
@@ -105,7 +110,7 @@ pub const OutputMetadataWriter = struct {
             retained.* = .init(io, file, null, name, budget, 0, .native);
             return err;
         };
-        return .{ .io = io, .file = file, .budget = budget };
+        return .{ .io = io, .file = file, .budget = budget, .fail_writes = faults.writes };
     }
 
     pub fn append(self: *OutputMetadataWriter, record: *const OutputMetadataRecord) !void {
@@ -436,4 +441,41 @@ test "an action record holds its action and outcome, only on a web search call" 
             try std.testing.expectEqual(error.CorruptOutputMetadata, err);
         }
     };
+}
+
+test "an injected metadata fault fails at the step it names, and a write fault charges no scratch" {
+    const Row = struct {
+        faults: OutputMetadataWriter.Faults,
+        init_error: ?anyerror,
+        append_error: ?anyerror,
+        charged: u64,
+    };
+    const rows = [_]Row{
+        .{ .faults = .{}, .init_error = null, .append_error = null, .charged = output_metadata_record_bytes },
+        .{ .faults = .{ .unlink = true }, .init_error = error.InjectedMetadataUnlinkFailure, .append_error = null, .charged = 0 },
+        .{ .faults = .{ .writes = true }, .init_error = null, .append_error = error.InjectedMetadataFailure, .charged = 0 },
+    };
+    for (rows) |row| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var root: [4096]u8 = undefined;
+        const root_length = try tmp.dir.realPath(std.testing.io, &root);
+        var used: std.atomic.Value(u64) = .init(0);
+        var retained: ?named_scratch.Owner = null;
+        const opened = OutputMetadataWriter.init(std.testing.io, root[0..root_length], "metadata", .{ .used = &used, .limit = 4096 }, row.faults, &retained);
+        if (row.init_error) |expected| {
+            try std.testing.expectError(expected, opened);
+            _ = retained.?.reclaim(root[0..root_length]) catch {};
+            continue;
+        }
+        var metadata = try opened;
+        defer metadata.deinit();
+        const record: OutputMetadataRecord = .{ .tag = .item, .start = 0, .length = 1 };
+        if (row.append_error) |expected| {
+            try std.testing.expectError(expected, metadata.append(&record));
+        } else {
+            try metadata.append(&record);
+        }
+        try std.testing.expectEqual(row.charged, metadata.charged);
+    }
 }
