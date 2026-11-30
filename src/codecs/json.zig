@@ -24,7 +24,25 @@ pub const Error = error{
     InvalidJsonUtf8,
 };
 
-pub const Digits = enum { plain, negative, overflow, fractional };
+pub const Digits = enum {
+    plain,
+    negative,
+    overflow,
+    fractional,
+
+    pub const Event = enum { start_negative, start_plain, fraction, overflow };
+
+    /// The digit classification after `event`: a fraction or an overflow only
+    /// demotes a plain integer, and a new number starts from its own sign.
+    pub fn next(digits: Digits, event: Event) Digits {
+        return switch (event) {
+            .start_negative => .negative,
+            .start_plain => .plain,
+            .fraction => if (digits == .plain) .fractional else digits,
+            .overflow => if (digits == .plain) .overflow else digits,
+        };
+    }
+};
 
 pub const Literal = enum { true_value, false_value, null_value };
 
@@ -161,10 +179,7 @@ pub const Reader = struct {
             }
             self.offset = try decodeString(bytes, @intCast(self.offset), self);
             if (self.offset == bytes.len) break;
-            if (self.in_key) {
-                handler.key(self, self.depth);
-                self.state = .colon;
-            } else self.endValue(.string, handler);
+            self.state = self.endString(handler);
         }
         if (self.state == .done) return;
         const value_due = self.state == .value or self.state == .value_or_close;
@@ -181,10 +196,7 @@ pub const Reader = struct {
                 continue;
             }
             if (byte == '"') {
-                if (self.in_key) {
-                    handler.key(self, self.depth);
-                    self.state = .colon;
-                } else self.endValue(.string, handler);
+                self.state = self.endString(handler);
                 self.offset += 1;
                 continue;
             }
@@ -257,33 +269,20 @@ pub const Reader = struct {
     }
 
     fn step(self: *Reader, byte: u8, handler: anytype) Error!void {
-        switch (self.state) {
-            .document => if (!space(byte)) {
-                if (byte != '{') return error.UnexpectedJsonDelimiter;
-                handler.begin(self, .object, 0);
-                self.open(false);
-            },
-            .key_or_close => if (!space(byte)) switch (byte) {
+        self.state = switch (self.state) {
+            .document => if (space(byte)) .document else try self.startDocument(byte, handler),
+            .key_or_close => if (space(byte)) .key_or_close else switch (byte) {
                 '"' => self.startString(true),
                 '}' => self.close(handler, false),
                 else => return error.ExpectedJsonString,
             },
-            .key => if (!space(byte)) {
-                if (byte != '"') return error.ExpectedJsonString;
-                self.startString(true);
-            },
-            .colon => if (!space(byte)) {
-                if (byte != ':') return error.UnexpectedJsonDelimiter;
-                self.state = .value;
-            },
-            .value => if (!space(byte)) try self.beginValue(byte, handler),
-            .value_or_close => if (!space(byte)) {
-                if (byte == ']') return self.close(handler, true);
-                try self.beginValue(byte, handler);
-            },
+            .key => if (space(byte)) .key else if (byte != '"') return error.ExpectedJsonString else self.startString(true),
+            .colon => if (space(byte)) .colon else if (byte != ':') return error.UnexpectedJsonDelimiter else .value,
+            .value => if (space(byte)) .value else try self.beginValue(byte, handler),
+            .value_or_close => if (space(byte)) .value_or_close else if (byte == ']') self.close(handler, true) else try self.beginValue(byte, handler),
             .after_value => try self.afterValue(byte, handler),
             .string => unreachable,
-            .minus => self.state = switch (byte) {
+            .minus => switch (byte) {
                 '0' => .zero,
                 '1'...'9' => .integer_digits,
                 else => return error.InvalidJsonNumber,
@@ -293,35 +292,34 @@ pub const Reader = struct {
                 else => try self.numberTail(byte, handler),
             },
             .integer_digits => switch (byte) {
-                '0'...'9' => if (self.integer) |value| {
-                    const tens = std.math.mul(u64, value, 10) catch return self.overflow();
-                    self.integer = std.math.add(u64, tens, byte - '0') catch return self.overflow();
-                },
+                '0'...'9' => self.addDigit(byte),
                 else => try self.numberTail(byte, handler),
             },
-            .fraction_start => self.state = if (std.ascii.isDigit(byte)) .fraction else return error.InvalidJsonNumber,
+            .fraction_start => if (std.ascii.isDigit(byte)) .fraction else return error.InvalidJsonNumber,
             .fraction => switch (byte) {
-                '0'...'9' => {},
-                'e', 'E' => self.state = .exponent_start,
+                '0'...'9' => .fraction,
+                'e', 'E' => .exponent_start,
                 else => try self.endNumber(byte, handler),
             },
-            .exponent_start => self.state = switch (byte) {
+            .exponent_start => switch (byte) {
                 '+', '-' => .exponent_sign,
                 '0'...'9' => .exponent,
                 else => return error.InvalidJsonNumber,
             },
-            .exponent_sign => self.state = if (std.ascii.isDigit(byte)) .exponent else return error.InvalidJsonNumber,
-            .exponent => if (!std.ascii.isDigit(byte)) try self.endNumber(byte, handler),
-            .literal => {
-                if (byte != literal_tails[self.literal]) return error.InvalidJsonLiteral;
-                self.literal += 1;
-                if (literal_tails[self.literal] == 0) self.endValue(.literal, handler);
-            },
-            .done => if (!space(byte)) return error.TrailingJson,
-        }
+            .exponent_sign => if (std.ascii.isDigit(byte)) .exponent else return error.InvalidJsonNumber,
+            .exponent => if (std.ascii.isDigit(byte)) .exponent else try self.endNumber(byte, handler),
+            .literal => try self.literalByte(byte, handler),
+            .done => if (space(byte)) .done else return error.TrailingJson,
+        };
     }
 
-    fn beginValue(self: *Reader, byte: u8, handler: anytype) Error!void {
+    fn startDocument(self: *Reader, byte: u8, handler: anytype) Error!State {
+        if (byte != '{') return error.UnexpectedJsonDelimiter;
+        handler.begin(self, .object, 0);
+        return self.open(false);
+    }
+
+    fn beginValue(self: *Reader, byte: u8, handler: anytype) Error!State {
         if (self.depth > max_depth) return error.JsonTooDeep;
         const kind: Kind = switch (byte) {
             '{' => .object,
@@ -332,94 +330,111 @@ pub const Reader = struct {
             else => return error.InvalidJsonValue,
         };
         handler.begin(self, kind, self.depth);
-        switch (byte) {
+        return switch (byte) {
             '{' => self.open(false),
             '[' => self.open(true),
             '"' => self.startString(false),
-            '-' => {
+            '-' => blk: {
                 self.integer = null;
-                self.digits = .negative;
-                self.state = .minus;
+                self.digits = self.digits.next(.start_negative);
+                break :blk .minus;
             },
-            '0'...'9' => {
+            '0'...'9' => blk: {
                 self.integer = byte - '0';
-                self.digits = .plain;
-                self.state = if (byte == '0') .zero else .integer_digits;
+                self.digits = self.digits.next(.start_plain);
+                break :blk if (byte == '0') .zero else .integer_digits;
             },
             't' => self.startLiteral("rue"),
             'f' => self.startLiteral("alse"),
             'n' => self.startLiteral("ull"),
             else => unreachable,
-        }
+        };
     }
 
-    fn open(self: *Reader, array: bool) void {
+    fn open(self: *Reader, array: bool) State {
         self.arrays.setValue(self.depth, array);
         self.depth += 1;
-        self.state = if (array) .value_or_close else .key_or_close;
+        return if (array) .value_or_close else .key_or_close;
     }
 
-    fn close(self: *Reader, handler: anytype, array: bool) void {
+    fn close(self: *Reader, handler: anytype, array: bool) State {
         self.depth -= 1;
         handler.end(self, if (array) .array else .object, self.depth);
-        self.state = if (self.depth == 0) .done else .after_value;
+        return if (self.depth == 0) .done else .after_value;
     }
 
-    fn endValue(self: *Reader, kind: Kind, handler: anytype) void {
-        handler.end(self, kind, self.depth);
-        self.state = .after_value;
+    /// The state after a string ends: a key, or a string value.
+    fn endString(self: *Reader, handler: anytype) State {
+        if (self.in_key) {
+            handler.key(self, self.depth);
+            return .colon;
+        }
+        handler.end(self, .string, self.depth);
+        return .after_value;
     }
 
-    fn afterValue(self: *Reader, byte: u8, handler: anytype) Error!void {
-        if (space(byte)) return;
+    fn afterValue(self: *Reader, byte: u8, handler: anytype) Error!State {
+        if (space(byte)) return .after_value;
         const array = self.inArray(self.depth);
-        switch (byte) {
-            ',' => self.state = if (array) .value else .key,
+        return switch (byte) {
+            ',' => if (array) .value else .key,
             '}' => if (array) return error.UnexpectedJsonDelimiter else self.close(handler, false),
             ']' => if (array) self.close(handler, true) else return error.UnexpectedJsonDelimiter,
             else => return error.UnexpectedJsonDelimiter,
-        }
+        };
     }
 
-    fn numberTail(self: *Reader, byte: u8, handler: anytype) Error!void {
-        switch (byte) {
-            '.' => {
-                self.fractional();
-                self.state = .fraction_start;
-            },
-            'e', 'E' => {
-                self.fractional();
-                self.state = .exponent_start;
-            },
+    fn numberTail(self: *Reader, byte: u8, handler: anytype) Error!State {
+        return switch (byte) {
+            '.' => self.fractional(.fraction_start),
+            'e', 'E' => self.fractional(.exponent_start),
             else => try self.endNumber(byte, handler),
+        };
+    }
+
+    fn fractional(self: *Reader, next: State) State {
+        self.integer = null;
+        self.digits = self.digits.next(.fraction);
+        return next;
+    }
+
+    fn addDigit(self: *Reader, byte: u8) State {
+        if (self.integer) |value| {
+            const tens = std.math.mul(u64, value, 10) catch return self.overflow();
+            self.integer = std.math.add(u64, tens, byte - '0') catch return self.overflow();
         }
+        return .integer_digits;
     }
 
-    fn fractional(self: *Reader) void {
+    fn overflow(self: *Reader) State {
         self.integer = null;
-        if (self.digits == .plain) self.digits = .fractional;
+        self.digits = self.digits.next(.overflow);
+        return .integer_digits;
     }
 
-    fn overflow(self: *Reader) void {
-        self.integer = null;
-        if (self.digits == .plain) self.digits = .overflow;
+    fn endNumber(self: *Reader, byte: u8, handler: anytype) Error!State {
+        handler.end(self, .number, self.depth);
+        return self.afterValue(byte, handler);
     }
 
-    fn endNumber(self: *Reader, byte: u8, handler: anytype) Error!void {
-        self.endValue(.number, handler);
-        try self.afterValue(byte, handler);
+    fn literalByte(self: *Reader, byte: u8, handler: anytype) Error!State {
+        if (byte != literal_tails[self.literal]) return error.InvalidJsonLiteral;
+        self.literal += 1;
+        if (literal_tails[self.literal] != 0) return .literal;
+        handler.end(self, .literal, self.depth);
+        return .after_value;
     }
 
-    fn startLiteral(self: *Reader, comptime tail: []const u8) void {
+    fn startLiteral(self: *Reader, comptime tail: []const u8) State {
         self.literal = comptime std.mem.indexOf(u8, literal_tails, tail ++ "\x00").?;
-        self.state = .literal;
+        return .literal;
     }
 
-    fn startString(self: *Reader, key: bool) void {
+    fn startString(self: *Reader, key: bool) State {
         self.in_key = key;
         self.string_start = self.offset + 1;
         self.decoded = 0;
-        self.state = .string;
+        return .string;
     }
 
     fn append(self: *Reader, bytes: []const u8, scalar: ?u21) void {
@@ -605,7 +620,65 @@ fn repeat(comptime text: []const u8, comptime count: usize) []const u8 {
     return out;
 }
 
-test "the reader accepts exactly the objects std.json accepts" {
+const Classified = struct {
+    numbers: [classified_capacity]struct { digits: Digits, integer: ?u64 } = undefined,
+    count: usize = 0,
+
+    const classified_capacity = 32;
+
+    fn key(self: *Classified, reader: *const Reader, depth: u8) void {
+        _ = self;
+        _ = reader;
+        _ = depth;
+    }
+
+    fn begin(self: *Classified, reader: *const Reader, kind: Kind, depth: u8) void {
+        _ = self;
+        _ = reader;
+        _ = kind;
+        _ = depth;
+    }
+
+    fn end(self: *Classified, reader: *const Reader, kind: Kind, depth: u8) void {
+        _ = depth;
+        if (kind != .number) return;
+        self.numbers[self.count] = .{ .digits = reader.digits, .integer = reader.integer };
+        self.count += 1;
+    }
+};
+
+test "CM-78 the JSON reader accepts exactly RFC 8259 numbers, literals, strings and nesting, and classifies each number" {
+    const numbers = [_]struct { []const u8, Digits, ?u64 }{
+        .{ "0", .plain, 0 },
+        .{ "7", .plain, 7 },
+        .{ "18446744073709551615", .plain, 18446744073709551615 },
+        .{ "18446744073709551616", .overflow, null },
+        .{ "99999999999999999999999", .overflow, null },
+        .{ "-0", .negative, null },
+        .{ "-5", .negative, null },
+        .{ "-18446744073709551616", .negative, null },
+        .{ "0.5", .fractional, null },
+        .{ "1.5", .fractional, null },
+        .{ "1E+2", .fractional, null },
+        .{ "18446744073709551615e0", .fractional, null },
+        .{ "1.18446744073709551616", .fractional, null },
+        .{ "18446744073709551616.5", .overflow, null },
+        .{ "-1.5", .negative, null },
+        .{ "-1e2", .negative, null },
+    };
+    const document = comptime blk: {
+        var text: []const u8 = "{\"a\":[";
+        for (numbers, 0..) |row, index| text = text ++ (if (index == 0) "" else ",") ++ row[0];
+        break :blk text ++ "]}";
+    };
+    var reader: Reader = undefined;
+    var classified: Classified = .{};
+    try reader.read(document, &classified);
+    try std.testing.expectEqual(numbers.len, classified.count);
+    for (numbers, classified.numbers[0..classified.count]) |row, got| {
+        try std.testing.expectEqual(row[1], got.digits);
+        try std.testing.expectEqual(row[2], got.integer);
+    }
     const documents = [_][]const u8{
         "{}",                                      " \t\r\n{ } \n",                   "{\"a\":1}",
         "{\"a\":[1,-2,3.5e+2,0,true,false,null]}", "{\"a\":{\"b\":{\"c\":[[],{}]}}}", "{\"a\\u0062\":\"\\ud83d\\ude00\\n\\/\"}",
@@ -627,10 +700,11 @@ test "the reader accepts exactly the objects std.json accepts" {
         "{\"a\":0.1.2.3}",                         "{\"a\":1.2.3e4}",                 "{\"a\":1e2.3}",
         "{\"a\":1e2e3}",                           "{\"a\":1.5E+2.5}",                "{\"a\":[1.5,2e3,1E+2,-0e-0,0.25]}",
     };
-    for (documents) |document| try expectReadAsStd(document);
+    for (documents) |document_case| try expectReadAsStd(document_case);
+    try expectNumbersAsStd();
 }
 
-test "the reader accepts exactly the numbers std.json accepts" {
+fn expectNumbersAsStd() !void {
     const alphabet = "01-+.eE";
     var spelling: [5]u8 = undefined;
     var buffer: [16]u8 = undefined;

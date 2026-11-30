@@ -146,7 +146,7 @@ pub fn parseRefreshResponse(current: *const policy.Record, status: u16, json: []
     if (wire.refresh_token) |refresh| try replacement.refresh_token.set(refresh.slice);
     try policy.deriveClaims(replacement, &scratch.claims);
     replacement.refreshed_at = refreshed_at;
-    replacement.state = .ready;
+    try policy.apply(replacement, .replacement_ready);
 }
 
 fn refreshRejection(json: []const u8, arena: *[wire_arena_bytes]u8) error{ RefreshRejected, RefreshTokenExpired, RefreshTokenReused, RefreshTokenInvalidated } {
