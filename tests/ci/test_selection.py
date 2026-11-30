@@ -1200,6 +1200,11 @@ class SelectionTest(unittest.TestCase):
             self.assertEqual(result["native_targets"], native, path)
             self.assertEqual(result["targets"], sorted(native + ["deep-modules"]), path)
 
+    def test_model_list_owner_selects_the_plan_refresh_fixture(self):
+        result = select(["src/ModelLists.zig"], "review", AVAILABLE)
+        self.assertIn("chatgpt-plan-integration", result["targets"])
+        self.assertIn("chatgpt-plan-integration", result["native_targets"])
+
     def test_codex_credential_values_keep_portable_and_native_owner_checks(self):
         for path in ("src/codex_credential_policy.zig", "src/codex_token_wire.zig"):
             result = select([path], "review", AVAILABLE)
