@@ -100,7 +100,7 @@ ChangedInstance(x, i) ==
 Settle(x) ==
     LET a == IF ~x.watched
              THEN LET b == CASE x.link \in {"open", "dialing"} -> [DropLine(x) EXCEPT !.link = "idle"]
-                             [] x.link \in {"probing", "backoff", "polling"} -> [x EXCEPT !.link = "idle"]
+                             [] x.link \in {"probing", "backoff", "polling", "storeFailed"} -> [x EXCEPT !.link = "idle"]
                              [] OTHER -> x
                   IN IF b.link = "idle" THEN [b EXCEPT !.pr = "none"] ELSE b
              ELSE IF x.link = "idle" THEN StartDial(x) ELSE x
