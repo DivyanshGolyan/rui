@@ -987,6 +987,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python3 -B tests/ci/build_artifact.py restore "$TARGETS" --unit-only --artifact-id "$UNIT_ARTIFACT_ID"
       - uses: ./.github/actions/darwin-tmpdir
+      - name: Wait for MySQL 8.4
+        run: |
+          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
+            || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
       - name: Run the selected unit roots with the live databases
         timeout-minutes: 35
         env:
@@ -994,8 +998,6 @@ jobs:
           RUI_FAILURE_ARTIFACTS: ${{ runner.temp }}/rui-failure-artifacts
         run: |
           set -euo pipefail
-          python3 -B tests/integration/mysql_server.py wait rui-mysql "$RUNNER_TEMP/mysql-started" \
-            || { cat "$RUNNER_TEMP/mysql-start.log"; exit 1; }
           python3 -B tests/ci/run_selected.py '["check-full"]' --check-part units --ci-artifacts .zig-cache/o/ci-compiled --quarantine "$QUARANTINE"
       - name: Require that the live MySQL dialect check ran
         if: ${{ !cancelled() }}
