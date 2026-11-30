@@ -228,7 +228,6 @@ pub const Transaction = struct {
         };
     }
 
-    // The only assignment site for `phase`: every phase change is one arm of this table.
     fn step(self: *Transaction, allocator: std.mem.Allocator, event: Event) ?Effect {
         switch (event) {
             .offer_started => |started| switch (self.phase) {
