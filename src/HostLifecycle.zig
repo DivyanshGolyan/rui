@@ -133,7 +133,7 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
                 seen.directory = .same;
             },
             .confirm => seen.confirmed = if (client.observeHostForUpgrade(allocator, io, directory, null)) |confirmed|
-                sameHost(observed, confirmed) and (identity.generation(observed.pid) catch 0) == snapshot.?.started
+                observed.isSameHost(confirmed) and (identity.generation(observed.pid) catch 0) == snapshot.?.started
             else |err| if (err == error.OutOfMemory) return err else false,
         },
         .absent => return .absent,
@@ -144,10 +144,6 @@ pub fn observe(allocator: std.mem.Allocator, io: std.Io, home: []const u8, direc
             return .{ .managed = .{ .observed = observed, .snapshot = snapshot.?, .sources = sources.?, .version = version } };
         },
     };
-}
-
-fn sameHost(a: client.HostControlObservation, b: client.HostControlObservation) bool {
-    return a.pid == b.pid and std.mem.eql(u8, &a.facts.instance, &b.facts.instance) and std.mem.eql(u8, a.facts.store.slice(), b.facts.store.slice());
 }
 
 fn sameSnapshot(a: *const identity.Snapshot, b: *const identity.Snapshot) bool {
@@ -383,7 +379,7 @@ const ActivationDriver = struct {
                 facts.same_executable = std.mem.eql(u8, self.executable, plan.snapshot.executable);
             },
             .confirm_current => facts.current = if (client.observeHostForUpgrade(self.private, self.init.io, plan.sources.request.dir, null)) |value|
-                (if (!sameHost(value, plan.observed) or (identity.generation(value.pid) catch 0) != plan.snapshot.started)
+                (if (!value.isSameHost(plan.observed) or (identity.generation(value.pid) catch 0) != plan.snapshot.started)
                     .changed
                 else
                     .{ .same = .{ .running = .{ .instance = value.facts.instance, .pid = value.pid }, .settings = value.facts.settings_digest } })
@@ -409,7 +405,7 @@ const ActivationDriver = struct {
             },
             .reobserve => facts.before_stop = if (client.observeHostForUpgrade(self.private, self.init.io, self.request.dir, null)) |value| reobserved: {
                 self.current = value;
-                break :reobserved if (sameHost(self.current, plan.observed)) .same else .changed;
+                break :reobserved if (self.current.isSameHost(plan.observed)) .same else .changed;
             } else |err| if (err == error.OutOfMemory) return err else .unreadable,
             .snapshot => facts.snapshot = if (identity.snapshot(self.private, self.current.pid)) |value| fresh: {
                 var taken = value;
@@ -541,28 +537,6 @@ test "SH-136 lifecycle preserves the effect and cause of every unexpected failur
     const result = runActivation(initial, &driver);
     try std.testing.expectEqual(activation.Stage.verifying, result.unconfirmed);
     try std.testing.expectEqualSlices(std.meta.Tag(activation.Effect), &effects, driver.seen[0..driver.count]);
-}
-
-test "upgrade lifecycle control equates a Host by process, instance and store, not by wire" {
-    var original: client.HostControlObservation = .{
-        .foreign = false,
-        .pid = 123,
-        .facts = .{ .store = .{ .len = 0 }, .instance = @splat(1), .active_capacity = 2 },
-    };
-    try original.facts.store.set("/fixture/store");
-    try std.testing.expect(sameHost(original, original));
-    var replacement = original;
-    replacement.foreign = true;
-    try std.testing.expect(sameHost(original, replacement));
-    replacement = original;
-    replacement.facts.instance = @splat(2);
-    try std.testing.expect(!sameHost(original, replacement));
-    replacement = original;
-    replacement.pid += 1;
-    try std.testing.expect(!sameHost(original, replacement));
-    replacement = original;
-    try replacement.facts.store.set("/fixture/other");
-    try std.testing.expect(!sameHost(original, replacement));
 }
 
 test "upgrade public commands preserve semantic sources and Host directory routing" {

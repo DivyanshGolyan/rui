@@ -6,6 +6,7 @@ const platform = @import("platform.zig");
 const pages = @import("os/pages.zig");
 const system_path = @import("os/system_path.zig");
 const environment = @import("environment.zig");
+const SessionEnvironments = @import("SessionEnvironments.zig");
 const protocol = @import("protocol.zig");
 const BashLifecycle = @import("BashLifecycle.zig");
 const deadline = @import("deadline.zig");
@@ -223,9 +224,7 @@ const OwnedFile = struct {
             if (self.published) return;
             try self.file.?.setLength(io, 0);
             self.close(io);
-            scratch.budget.release(self.charged);
-            self.charged = 0;
-            self.published = true;
+            self.settle(scratch, .deleted);
             return;
         }
         self.close(io);
@@ -237,7 +236,14 @@ const OwnedFile = struct {
             error.FileNotFound => {},
             else => return err,
         };
-        scratch.budget.release(self.charged);
+        self.settle(scratch, .deleted);
+    }
+
+    const Disposition = enum { deleted, adopted };
+
+    // An adopted file's charge moves to its spill instead of back to the budget.
+    fn settle(self: *OwnedFile, scratch: Scratch, disposition: Disposition) void {
+        if (disposition == .deleted) scratch.budget.release(self.charged);
         self.charged = 0;
         self.published = true;
     }
@@ -253,8 +259,7 @@ const CaptureAdoption = struct {
         if (self.capture.injectedCleanupFault(self.scratch)) return null;
         self.capture.close(self.scratch.io);
         const spill = output_retention.Spill.adopt(self.queue, self.capture.name.slice(), self.capture.charged) orelse return null;
-        self.capture.charged = 0;
-        self.capture.published = true;
+        self.capture.settle(self.scratch, .adopted);
         return spill;
     }
 };
@@ -270,17 +275,23 @@ pub const Prepared = struct {
     timeout_ms: u64,
     faults: Faults,
     command: ?[:0]u8,
+    base: ?[]u8 = null,
     stdin_capture: ?OwnedFile = null,
     stdout_capture: ?OwnedFile,
     stderr_capture: ?OwnedFile,
 
+    /// Copies the Session's environment overlay from the Host's register into this Prepared, when the register holds one.
+    pub fn copyEnvironment(self: *Prepared, environments: ?*SessionEnvironments) error{OutOfMemory}!void {
+        self.base = if (environments) |table| try table.copy(self.session.slice(), self.allocator) else null;
+    }
+
     pub fn cleanup(self: *Prepared) !void {
-        self.releaseCommand();
+        self.releaseLaunchInputs();
         return cleanupOwnedFiles(self.scratch, &.{ &self.stdout_capture, &self.stderr_capture, &self.stdin_capture });
     }
 
     pub fn takeCleanup(self: *Prepared) PreparedCleanup {
-        self.releaseCommand();
+        self.releaseLaunchInputs();
         const resources = PreparedCleanup{
             .stdout_capture = self.stdout_capture,
             .stderr_capture = self.stderr_capture,
@@ -292,18 +303,20 @@ pub const Prepared = struct {
         return resources;
     }
 
-    fn releaseCommand(self: *Prepared) void {
+    fn releaseLaunchInputs(self: *Prepared) void {
         if (self.command) |command| self.allocator.free(command);
         self.command = null;
+        if (self.base) |base| self.allocator.free(base);
+        self.base = null;
     }
 
-    pub fn launch(self: *Prepared, facts: environment.HostFacts, base: ?environment.Value, runtime_dir: ?[]const u8, refused: *ArgumentSizes) !Execution {
+    pub fn launch(self: *Prepared, facts: environment.HostFacts, runtime_dir: ?[]const u8, refused: *ArgumentSizes) !Execution {
         if (self.faults.spawn) return error.BashSpawnFailed;
         var arena_state = std.heap.ArenaAllocator.init(self.allocator);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
         const identity: environment.Identity = .{ .address = self.session.slice(), .store = self.store_selector, .sender_handle = self.sender_handle.slice(), .runtime_dir = runtime_dir };
-        var environment_block = environment.childBlock(arena, base, facts, identity) catch return error.BashSpawnFailed;
+        var environment_block = environment.childBlock(arena, self.base, facts, identity) catch return error.BashSpawnFailed;
         if (self.faults.arguments) environment_block = padArguments(arena, environment_block) catch return error.BashSpawnFailed;
         const path = arena.dupeSentinel(u8, self.bash_path, 0) catch return error.BashSpawnFailed;
         const cwd = arena.dupeSentinel(u8, self.workspace.slice(), 0) catch return error.BashSpawnFailed;
@@ -324,7 +337,7 @@ pub const Prepared = struct {
             input.readonly.?.close(self.scratch.io);
             input.readonly = null;
         }
-        self.releaseCommand();
+        self.releaseLaunchInputs();
         const stdout_capture = self.stdout_capture.?;
         const stderr_capture = self.stderr_capture.?;
         const stdin_capture = self.stdin_capture;
@@ -1394,7 +1407,7 @@ fn launchForTest(root: []const u8, budget: ScratchBudget, retention: *output_ret
     prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", ordinal, 1, .none);
     prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", ordinal, 1, .none);
     var refused: ArgumentSizes = .{};
-    var execution = try prepared.launch(default_facts, null, null, &refused);
+    var execution = try prepared.launch(default_facts, null, &refused);
     var window: [copy_window_bytes]u8 = undefined;
     const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(30)), service, bash_service.retired);
@@ -1471,7 +1484,7 @@ test "MySQL Bash preserves a short runtime alias with an overlong canonical targ
         prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", index + 1, 1, .none);
         prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", index + 1, 1, .none);
         var refused: ArgumentSizes = .{};
-        var execution = try prepared.launch(default_facts, null, case.hint, &refused);
+        var execution = try prepared.launch(default_facts, case.hint, &refused);
         var window: [copy_window_bytes]u8 = undefined;
         const service = .{ .execution = &execution, .scratch = scratch, .window = &window };
         try test_poll.waitUntil(io, test_poll.after(io, .fromSeconds(30)), service, bash_service.retired);
@@ -1577,7 +1590,7 @@ test "an argument list the OS refuses reports the command and environment sizes"
     prepared.stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", 1, 1, .none);
     prepared.stderr_capture = try createOwnedFile(scratch, .@"bash-stderr", 1, 1, .none);
     var refused: ArgumentSizes = .{};
-    try std.testing.expectError(error.BashArgumentsTooLarge, prepared.launch(default_facts, null, null, &refused));
+    try std.testing.expectError(error.BashArgumentsTooLarge, prepared.launch(default_facts, null, &refused));
     const environment_bytes = "PATH=".len + system_path.fixed.len + 1 + "RUI_ADDRESS=k7m2qx".len + 1 + "RUI_STORE=/s".len + 1 + "RUI_FAULT_PADDING=".len + fault_padding_bytes + 1;
     try std.testing.expectEqual(ArgumentSizes{ .command = 4, .environment = environment_bytes, .variables = 4 }, refused);
     var message: [arguments_message_bytes]u8 = undefined;
@@ -1586,6 +1599,51 @@ test "an argument list the OS refuses reports the command and environment sizes"
     try std.testing.expectEqualStrings(expected, argumentsTooLargeMessage(&message, refused));
     const widest: ArgumentSizes = .{ .command = std.math.maxInt(usize), .environment = std.math.maxInt(usize), .variables = std.math.maxInt(usize) };
     try std.testing.expect(argumentsTooLargeMessage(&message, widest).len <= arguments_message_bytes);
+}
+
+test "copyEnvironment stages the Session's overlay for launch and stages nothing without one" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var used: std.atomic.Value(u64) = .init(0);
+    const scratch: Scratch = .{ .io = std.testing.io, .path = root, .budget = .{ .used = &used, .limit = 1 << 20 } };
+    var environments: SessionEnvironments = undefined;
+    try environments.init(std.testing.io, std.testing.allocator);
+    defer environments.deinit();
+    var offer: SessionEnvironments.Offer = try .init(std.testing.allocator, "PATH=/client/bin\x00HOME=/client\x00".len);
+    defer offer.deinit(std.testing.allocator);
+    @memcpy(offer.room(), "PATH=/client/bin\x00HOME=/client\x00");
+    environments.offer("n3w5es", .{ .origin = .person, .admission = 1 }, &offer);
+    const facts: environment.HostFacts = .{ .executable_dir = "/opt/rui/bin", .system_path = "/usr/bin:/bin", .home = "/home/host" };
+    const identity: environment.Identity = .{ .address = "k7m2qx", .store = "/store", .sender_handle = "" };
+    var prepared = Prepared{
+        .scratch = scratch,
+        .allocator = std.testing.allocator,
+        .session = .{},
+        .store_selector = "/store",
+        .workspace = .{},
+        .bash_path = "/bin/bash",
+        .timeout_ms = 1,
+        .faults = .{},
+        .command = null,
+        .stdout_capture = null,
+        .stderr_capture = null,
+    };
+    defer prepared.cleanup() catch {};
+    try prepared.session.set("k7m2qx");
+    try prepared.copyEnvironment(null);
+    try std.testing.expectEqual(null, prepared.base);
+    try prepared.copyEnvironment(&environments);
+    try std.testing.expectEqual(null, prepared.base);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const block = try environment.childBlock(arena.allocator(), prepared.base, facts, identity);
+    try std.testing.expectEqualStrings("PATH=/opt/rui/bin:/usr/bin:/bin", std.mem.span(block[0].?));
+    try std.testing.expectEqualStrings("HOME=/home/host", std.mem.span(block[1].?));
+    try prepared.session.set("n3w5es");
+    try prepared.copyEnvironment(&environments);
+    try std.testing.expectEqualStrings("PATH=/client/bin\x00HOME=/client\x00", prepared.base.?);
 }
 
 test "an owned file closes its descriptor before reporting removal failure" {
@@ -1634,6 +1692,83 @@ test "a capture is sealed exactly when its file holds the bytes charged to it" {
         try std.testing.expect(budget.charge(case.charged));
         try std.testing.expectEqual(case.sealed, file.sealed(std.testing.io));
     }
+}
+
+// Writes `bytes` into a real pipe and reads them through `Execution.readPipe`, the production path that
+// charges a stdout capture. Returns the capture with its charge recorded by that read.
+fn chargedStdoutCapture(scratch: Scratch, ordinal: u64, bytes: []const u8) !OwnedFile {
+    const started = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+    try (std.Io.File{ .handle = fds[1], .flags = .{ .nonblocking = false } }).writeStreamingAll(std.testing.io, bytes);
+    var execution = Execution{
+        .lifecycle = .start(started, 100),
+        .leader = null,
+        .pgid = 1,
+        .pipes = .init(.{
+            .stdout = .{ .handle = fds[0], .flags = .{ .nonblocking = false } },
+            .stderr = null,
+        }),
+        .stdout_capture = try createOwnedFile(scratch, .@"bash-stdout", ordinal, 1, .none),
+        .stderr_capture = undefined,
+        .started = started,
+        .timeout_ms = 100,
+        .faults = .{},
+    };
+    var window: [16]u8 = undefined;
+    switch (try execution.readPipe(scratch, .stdout, &window)) {
+        .bytes => |count| try std.testing.expectEqual(@as(u64, bytes.len), count),
+        else => return error.TestPipeReadUnexpected,
+    }
+    return execution.stdout_capture;
+}
+
+test "a capture's charge follows its file: cleanup releases it, adoption moves it to the spill, a refused adoption keeps it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var root_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
+    var used: std.atomic.Value(u64) = .init(0);
+    const budget = ScratchBudget{ .used = &used, .limit = 64 };
+    const scratch: Scratch = .{ .io = std.testing.io, .path = root, .budget = budget };
+    var entries: [4]output_retention.Entry = @splat(.{});
+    var retention = output_retention.Queue.initialize(std.testing.io, root, budget, &entries);
+    defer retention.cleanupAll();
+
+    // Unadopted: cleanup releases the charge once, and a repeated cleanup has nothing left to release.
+    var unadopted = try chargedStdoutCapture(scratch, 1, "hello");
+    try std.testing.expectEqual(@as(u64, 5), used.load(.acquire));
+    try std.testing.expect(unadopted.sealed(std.testing.io));
+    try unadopted.cleanup(scratch);
+    try std.testing.expect(unadopted.published);
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+    try unadopted.cleanup(scratch);
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+
+    // Adopted: the charge moves to the spill, so the budget is unchanged; disposing the spill releases it once.
+    var adopted = try chargedStdoutCapture(scratch, 2, "adopt");
+    var adoption: CaptureAdoption = .{ .capture = &adopted, .scratch = scratch, .queue = &retention };
+    var spill = CaptureAdoption.adopt(&adoption) orelse return error.TestAdoptionRefused;
+    try std.testing.expect(adopted.published);
+    try std.testing.expectEqual(@as(u64, 5), used.load(.acquire));
+    spill.release();
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
+
+    // Refused: the capture stays unpublished with its charge, and a later cleanup releases it.
+    var refused = try chargedStdoutCapture(scratch, 3, "refuse");
+    refused.cleanup_fault = .persistent;
+    var refusal: CaptureAdoption = .{ .capture = &refused, .scratch = scratch, .queue = &retention };
+    try std.testing.expect(CaptureAdoption.adopt(&refusal) == null);
+    try std.testing.expect(!refused.published);
+    try std.testing.expectEqual(@as(u64, "refuse".len), used.load(.acquire));
+    try std.testing.expectError(error.InjectedBashCleanupFailure, refused.cleanup(scratch));
+    try std.testing.expect(!refused.published);
+    refused.cleanup_fault = .none;
+    try refused.cleanup(scratch);
+    try std.testing.expect(refused.published);
+    try std.testing.expectEqual(@as(u64, 0), used.load(.acquire));
 }
 
 test "retired execution is independent of outstanding capture reclamation" {
