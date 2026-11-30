@@ -4,6 +4,10 @@ inputs:
   publish:
     description: Allow trusted main maintenance to publish a missing compiler helper
     default: 'false'
+outputs:
+  key:
+    description: Exact native identity for this diagnostic
+    value: ${{ steps.maker-key.outputs.key }}
 runs:
   using: composite
   steps:
