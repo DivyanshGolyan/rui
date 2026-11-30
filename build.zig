@@ -601,7 +601,10 @@ pub fn build(b: *std.Build) void {
             const cpu_manifest = b.addWriteFiles().add("ci-cpu.json", ci_cpu);
             ci_build.dependOn(&b.addInstallBinFile(cpu_manifest, "ci-cpu.json").step);
         }
-        var collection: ci_module.CiCollection = .{ .b = b, .destination = ci_build, .part = ci_part, .unit = units.tests, .screen = screen_emulator };
+        var collection: ci_module.CiCollection = .{ .b = b, .destination = ci_build, .part = ci_part, .screen = screen_emulator };
+        for (unit_module.members("check-full", .execution)) |root| {
+            if (unit_runs.get(root)) |run| collection.markUnit(run);
+        }
         var names = std.mem.splitScalar(u8, selected, ',');
         while (names.next()) |name| {
             const root = b.top_level_steps.get(name) orelse @panic("Unknown CI target");

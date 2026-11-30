@@ -88,6 +88,7 @@ jobs:
   # Archive consumers wait for their own platform while selection and fixture
   # compilation start immediately. Publication remains with Promote.
   linux_archive:
+    name: release_build / build (linux-x86_64)
     if: ${{ inputs.release-version != '' }}
     uses: ./.github/workflows/release-platform.yml
     with:
@@ -98,7 +99,7 @@ jobs:
       runner: ubuntu-24.04
   other_archives:
     if: ${{ inputs.release-version != '' }}
-    name: build (${{ matrix.platform }})
+    name: release_build / build (${{ matrix.platform }})
     strategy:
       fail-fast: true
       matrix:
