@@ -123,6 +123,13 @@ pub fn eval(expr: *const Expr, scope: Scope) Error!Value {
             }
             return .null;
         },
+        .case => |c| {
+            for (c.arms) |*arm| {
+                if ((try eval(&arm.when, scope)).isTrue()) return eval(&arm.then, scope);
+            }
+            if (c.otherwise) |otherwise| return eval(otherwise, scope);
+            return .null;
+        },
         .group => |inner| return eval(inner, scope),
         .between => |b| {
             const value = try eval(b.value, scope);
@@ -433,4 +440,25 @@ test "SH-181 an index hint is read by no rule: a hinted select answers as the un
     try std.testing.expectEqual(try eval(&plain, .{ .world = unmatched }), try eval(&hinted, .{ .world = unmatched }));
     try std.testing.expectEqual(i(1), try eval(&hinted, .{ .world = matched }));
     try std.testing.expectEqual(try eval(&plain, .{ .world = matched }), try eval(&hinted, .{ .world = matched }));
+}
+
+test "SH-180 CASE takes the first true arm, and unknown is not true" {
+    const cols = [_][]const u8{ "a", "b" };
+    const first_wins = comptime rule.of("CASE WHEN t.a=1 THEN 10 WHEN t.a=1 THEN 20 ELSE 30 END", .{});
+    try std.testing.expectEqual(i(10), try checks(first_wins, &cols, &.{ i(1), n }));
+    const unknown_falls_through = comptime rule.of("CASE WHEN t.a=1 THEN 10 WHEN t.b=2 THEN 20 ELSE 30 END", .{});
+    try std.testing.expectEqual(i(20), try checks(unknown_falls_through, &cols, &.{ n, i(2) }));
+    try std.testing.expectEqual(i(30), try checks(unknown_falls_through, &cols, &.{ n, n }));
+    try std.testing.expectEqual(i(30), try checks(unknown_falls_through, &cols, &.{ i(0), n }));
+    const no_else = comptime rule.of("CASE WHEN t.a=1 THEN 10 END", .{});
+    try std.testing.expectEqual(n, try checks(no_else, &cols, &.{ i(2), n }));
+    try std.testing.expectEqual(n, try checks(no_else, &cols, &.{ n, n }));
+    const else_taken = comptime rule.of("CASE WHEN t.a IS NULL THEN 0 WHEN t.a>2 THEN t.a ELSE -1 END", .{});
+    try std.testing.expectEqual(i(0), try checks(else_taken, &cols, &.{ n, n }));
+    try std.testing.expectEqual(i(5), try checks(else_taken, &cols, &.{ i(5), n }));
+    try std.testing.expectEqual(i(-1), try checks(else_taken, &cols, &.{ i(2), n }));
+    const as_predicate = comptime rule.of("CASE WHEN t.a=1 THEN t.b END=2", .{});
+    try std.testing.expect((try checks(as_predicate, &cols, &.{ i(1), i(2) })).isTrue());
+    try std.testing.expect(!(try checks(as_predicate, &cols, &.{ i(1), i(3) })).isTrue());
+    try std.testing.expectEqual(n, try checks(as_predicate, &cols, &.{ i(1), n }));
 }

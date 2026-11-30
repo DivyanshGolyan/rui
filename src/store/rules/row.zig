@@ -46,6 +46,13 @@ fn collect(comptime expr: anytype, comptime names: *[]const []const u8) void {
         },
         .is_null, .is_not_null, .not, .group => |inner| collect(inner.*, names),
         .all, .any, .coalesce => |parts| for (parts) |part| collect(part, names),
+        .case => |c| {
+            for (c.arms) |arm| {
+                collect(arm.when, names);
+                collect(arm.then, names);
+            }
+            if (c.otherwise) |otherwise| collect(otherwise.*, names);
+        },
         .one_of => |s| collect(s.value.*, names),
         .between => |b| {
             collect(b.value.*, names);
