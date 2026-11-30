@@ -9,7 +9,12 @@ pub const Events = struct {
     pasting: bool = false,
 
     pub fn init(bytes: []const u8) Events {
-        return .{ .bytes = bytes };
+        return continuing(bytes, false);
+    }
+
+    /// Starts a stream that is already inside a bracketed paste when `pasting` is set.
+    pub fn continuing(bytes: []const u8, pasting: bool) Events {
+        return .{ .bytes = bytes, .pasting = pasting };
     }
 
     pub fn next(self: *Events) ?vxfw.Event {
@@ -77,4 +82,33 @@ fn local(report: vaxis.Mouse, hit: vxfw.HitResult) vaxis.Mouse {
     moved.col = @intCast(hit.local.col);
     moved.row = @intCast(hit.local.row);
     return moved;
+}
+
+test "Events continuing inside a paste keeps pasting until the paste end marker" {
+    var events: Events = .continuing("a\x1b[201~b", true);
+    try std.testing.expect(events.pasting);
+    try std.testing.expectEqual(@as(?u21, 'a'), keyCodepoint(events.next()));
+    try std.testing.expect(events.pasting);
+    try std.testing.expectEqual(std.meta.Tag(vxfw.Event).paste_end, std.meta.activeTag(events.next().?));
+    try std.testing.expect(!events.pasting);
+    try std.testing.expectEqual(@as(?u21, 'b'), keyCodepoint(events.next()));
+    try std.testing.expectEqual(@as(?vxfw.Event, null), events.next());
+}
+
+test "Events started with init are not pasting until the paste start marker" {
+    var events: Events = .init("\x1b[200~c\x1b[201~");
+    try std.testing.expect(!events.pasting);
+    try std.testing.expectEqual(std.meta.Tag(vxfw.Event).paste_start, std.meta.activeTag(events.next().?));
+    try std.testing.expect(events.pasting);
+    try std.testing.expectEqual(@as(?u21, 'c'), keyCodepoint(events.next()));
+    try std.testing.expectEqual(std.meta.Tag(vxfw.Event).paste_end, std.meta.activeTag(events.next().?));
+    try std.testing.expect(!events.pasting);
+    try std.testing.expectEqual(@as(?vxfw.Event, null), events.next());
+}
+
+fn keyCodepoint(event: ?vxfw.Event) ?u21 {
+    return switch (event orelse return null) {
+        .key_press => |key| key.codepoint,
+        else => null,
+    };
 }

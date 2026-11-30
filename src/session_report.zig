@@ -50,7 +50,7 @@ pub const Current = struct {
 
 pub const Outcome = struct { code: []const u8, content: ?Content };
 
-pub const List = enum { recent_messages, unresolved_actions, resolved_actions, rejected_calls, actionable_permissions };
+pub const List = enum { recent_messages, unresolved_actions, resolved_actions, rejected_calls, actionable_permissions, background_actions };
 
 pub const Row = union(List) {
     recent_messages: Recent,
@@ -58,6 +58,7 @@ pub const Row = union(List) {
     resolved_actions: Resolved,
     rejected_calls: Rejected,
     actionable_permissions: Actionable,
+    background_actions: Background,
 };
 
 pub const Recent = struct { turn: u64, message: []const u8, outcome: []const u8 };
@@ -100,6 +101,22 @@ pub const Rejected = struct {
 };
 
 pub const Actionable = struct { action: u64, permission_revision: u64 };
+
+/// One unresolved Action in the background, in background order, whatever Turn proposed it.
+pub const Background = struct {
+    action: u64,
+    tool: []const u8,
+    server: ?[]const u8,
+    presentation: tool_presentation.ToolPresentation,
+    /// Host seconds; null while it waits for a credit.
+    attempted_at: ?u64,
+    background_at: u64,
+    /// Values published so far; ordinals run 1 to `values`.
+    values: u64,
+    latest_value: ?Value,
+
+    pub const Value = struct { ordinal: u64, published_at: u64, text: Content };
+};
 
 pub const FullList = enum {
     session_revisions,

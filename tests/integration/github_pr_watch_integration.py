@@ -56,6 +56,7 @@ class GitHub(TestHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
         self.head = FIRST_HEAD
+        self.merged = False
         self.requests = []
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -67,6 +68,10 @@ class GitHub(TestHTTPServer):
     def move_head(self):
         with self.lock:
             self.head = SECOND_HEAD
+
+    def merge(self):
+        with self.lock:
+            self.merged = True
 
     def request_count(self):
         with self.lock:
@@ -86,6 +91,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         with self.server.lock:
             head = self.server.head
+            merged = self.server.merged
             self.server.requests.append({"path": self.path, "authorized": self.headers.get("Authorization") == f"Bearer {TOKEN}"})
         path = self.path.split("?")[0]
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
@@ -93,7 +99,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/user":
             status, body = 200, {"login": "alice"}
         elif path == "/repos/org/repo/pulls/42":
-            status, body = 200, {"state": "open", "draft": False, "merged_at": None, "head": {"sha": head},
+            status, body = 200, {"state": "closed" if merged else "open", "draft": False,
+                                 "merged_at": "2026-11-30T00:00:00Z" if merged else None, "head": {"sha": head},
                                  "requested_reviewers": [], "requested_teams": []}
         elif path == "/repos/org/repo/pulls/42/reviews":
             status, body = 200, []
@@ -141,6 +148,7 @@ def prove_watch(state, mode):
     provider = fixture.SuccessEndpoint([
         fixture.sse_tool_calls("watch-call", [("watch_github_pr", "watch", arguments)]),
         fixture.sse_answer("continued", "continued-r", "continued-m", "watch started")[0],
+        *([fixture.sse_answer("change", "change-r", "change-m", "head change received")[0]] if mode == "change" else []),
         *([] if mode == "stop" else [fixture.sse_answer("woken", "woken-r", "woken-m", "watch result received")[0]]),
         fixture.sse_answer("barrier", "barrier-r", "barrier-m", "barrier complete")[0],
     ])
@@ -181,18 +189,28 @@ def prove_watch(state, mode):
 
         if mode == "change":
             github.move_head()
-            wait(lambda: fixture.completed_observation(store, final_key), "head change wakes the model")
+            value_key = f"rui.core/action-value/{action}/1"
+            wait(lambda: fixture.completed_observation(store, value_key), "head change wakes the model")
+            assert fixture.read_result(store, value_key) == b"head change received"
+            running = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
+            assert running["state"] == "attempted" and running["final"] is None, running
+            woken = json.loads(provider.requests[-1])
+            message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
+            assert message[0]["text"] == f"[Rui: background Action {action} published value 1. The value follows.]\n", message
+            change = json.loads(message[1]["text"])
+            assert change["outcome"] == "changed" and change["changed"] == ["head"], change
+            assert change["snapshot"]["head_sha"] == SECOND_HEAD and change["snapshot"]["lifecycle"] == "open", change
+            assert set(change) == {"outcome", "snapshot", "changed", "coverage"}, change
+            github.merge()
+            wait(lambda: fixture.completed_observation(store, final_key), "merge ends the watch")
             assert fixture.read_result(store, final_key) == b"watch result received"
             final = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
             assert final["state"] == "resolved" and final["final"]["code"] == "succeeded", final
             woken = json.loads(provider.requests[-1])
             message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
             assert message[0]["text"] == f"[Rui: background Action {action} reached its final Resolution. The result follows.]\n", message
-            resolution = json.loads(message[1]["text"])
-            assert resolution["outcome"] == "changed" and resolution["changed"] == ["head"], resolution
-            assert resolution["snapshot"]["head_sha"] == SECOND_HEAD and resolution["snapshot"]["lifecycle"] == "open", resolution
-            assert set(resolution) == {"outcome", "snapshot", "changed", "coverage"}, resolution
-            assert len(provider.requests) == 3, provider.requests
+            assert json.loads(message[1]["text"])["outcome"] == "merged", message
+            assert len(provider.requests) == 4, provider.requests
         elif mode == "stop":
             stopped = fixture.command("action", "stop", "--store", store, "--session", session, "--action", action,
                                       "--key", "stop", "--record", case / "stop.json")

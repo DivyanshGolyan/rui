@@ -1452,6 +1452,7 @@ export interface components {
             actions: components["schemas"]["domainreportCurrentJsonActions"];
             rejected_calls: components["schemas"]["domainreportCurrentJsonRejectedCalls"];
             actionable_permissions: components["schemas"]["domainreportCurrentJsonActionable"][];
+            background_actions: components["schemas"]["domainreportCurrentJsonBackground"][];
             execution: components["schemas"]["domainreportExecutionJson"];
         } | {
             /** @constant */
@@ -1472,6 +1473,7 @@ export interface components {
             actions: components["schemas"]["domainreportCurrentJsonActions"];
             rejected_calls: components["schemas"]["domainreportCurrentJsonRejectedCalls"];
             actionable_permissions: components["schemas"]["domainreportCurrentJsonActionable"][];
+            background_actions: components["schemas"]["domainreportCurrentJsonBackground"][];
             full: components["schemas"]["domainreport_full_shapeFull"];
             execution: components["schemas"]["domainreportExecutionJson"];
         } | {
@@ -2976,6 +2978,7 @@ export interface components {
                 items: {
                     ordinal: components["schemas"]["Decimal"];
                     key: string;
+                    published_at: components["schemas"]["Decimal"];
                     text: string;
                 }[];
                 next: components["schemas"]["Decimal"];
@@ -3005,6 +3008,7 @@ export interface components {
                 items: {
                     ordinal: components["schemas"]["Decimal"];
                     key: string;
+                    published_at: components["schemas"]["Decimal"];
                     text: string;
                 }[];
                 next: components["schemas"]["Decimal"];
@@ -3029,6 +3033,7 @@ export interface components {
                 items: {
                     ordinal: components["schemas"]["Decimal"];
                     key: string;
+                    published_at: components["schemas"]["Decimal"];
                     text: string;
                 }[];
                 next: components["schemas"]["Decimal"];
@@ -3440,6 +3445,30 @@ export interface components {
             count: components["schemas"]["Decimal"];
             unresolved: components["schemas"]["domainreportCurrentJsonUnresolved"][];
             resolved: components["schemas"]["domainreportCurrentJsonResolved"][];
+        };
+        domainreportCurrentJsonBackground: {
+            action: components["schemas"]["Decimal"];
+            /** @enum {string} */
+            tool: "bash" | "find_tools" | "message_agent" | "read_image" | "read_transcript" | "skill" | "start_agent" | "stop_action" | "watch_github_pr" | "web_search";
+            presentation: components["schemas"]["ToolPresentation"];
+            attempted_at: components["schemas"]["Decimal"] | null;
+            background_at: components["schemas"]["Decimal"];
+            values: components["schemas"]["Decimal"];
+            latest_value: components["schemas"]["domainreportCurrentJsonBackgroundValue"] | null;
+        } | {
+            action: components["schemas"]["Decimal"];
+            tool: string;
+            server: string;
+            presentation: components["schemas"]["ToolPresentation"];
+            attempted_at: components["schemas"]["Decimal"] | null;
+            background_at: components["schemas"]["Decimal"];
+            values: components["schemas"]["Decimal"];
+            latest_value: components["schemas"]["domainreportCurrentJsonBackgroundValue"] | null;
+        };
+        domainreportCurrentJsonBackgroundValue: {
+            ordinal: components["schemas"]["Decimal"];
+            published_at: components["schemas"]["Decimal"];
+            text: components["schemas"]["ContentValue"];
         };
         domainreportCurrentJsonOutcome: {
             code: string;

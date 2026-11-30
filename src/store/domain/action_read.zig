@@ -24,9 +24,9 @@ const metadata = rsql.Read(.{
 });
 
 const next_value = rsql.Read(.{
-    .sql = "SELECT v.ordinal,v.publication_key,v.content_id,c.byte_length,c.digest,c.private,c.form FROM action_value v JOIN content c ON c.content_id=v.content_id WHERE v.action_id=?1 AND v.ordinal>?2 ORDER BY v.ordinal" ++ std.fmt.comptimePrint(" LIMIT {d}", .{read.page_items + 1}),
+    .sql = "SELECT v.ordinal,v.publication_key,v.published_at,v.content_id,c.byte_length,c.digest,c.private,c.form FROM action_value v JOIN content c ON c.content_id=v.content_id WHERE v.action_id=?1 AND v.ordinal>?2 ORDER BY v.ordinal" ++ std.fmt.comptimePrint(" LIMIT {d}", .{read.page_items + 1}),
     .Args = struct { action_id: u64, after: u64 },
-    .Row = struct { ordinal: rsql.Positive, publication_key: Bounded(128), content_id: rsql.Positive, byte_length: u64, digest: [32]u8, private: bool, form: u8 },
+    .Row = struct { ordinal: rsql.Positive, publication_key: Bounded(128), published_at: rsql.Positive, content_id: rsql.Positive, byte_length: u64, digest: [32]u8, private: bool, form: u8 },
     .cardinality = .each,
 });
 
@@ -64,7 +64,7 @@ fn readValues(a: anytype, after: u64, rows: *const ValueRows, page: *read.Values
         defer reader.close();
         const bytes = page.bytes[page.length..][0..len];
         if (try reader.readWithAccess(a, 0, bytes) != len or !std.unicode.utf8ValidateSlice(bytes)) return error.CorruptStore;
-        page.items[page.count] = .{ .ordinal = row.ordinal.get(), .key = row.publication_key, .start = page.length, .length = len };
+        page.items[page.count] = .{ .ordinal = row.ordinal.get(), .key = row.publication_key, .published_at = row.published_at.get(), .start = page.length, .length = len };
         page.count += 1;
         page.length += len;
         page.next = row.ordinal.get();
