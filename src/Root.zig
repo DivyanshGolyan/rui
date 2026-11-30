@@ -1246,11 +1246,12 @@ test "Settings opens as a dialog over the faded screen, and Sign-in from it take
 
 test "Sign-in is centered above the covered screen across every small bound" {
     const background: vxfw.Text = .{ .text = "Retained draft" };
-    var page: @import("SignIn.zig") = .{};
+    var caps: @import("terminal.zig").Caps = .{};
+    var page: @import("SignIn.zig") = .{ .caps = &caps };
     const raised = @import("widget_style.zig").of(page.caps.*, .{ .background = .raised });
     var root: Self = .{ .overview = background.widget(), .list = background.widget(), .sign_in = page.widget(), .input = .{ .layer = .{ .sign_in = .{ .over = .main } } } };
     for ([_]bool{ false, true }) |unicode| {
-        page.unicode = unicode;
+        caps.unicode = unicode;
         for (0..81) |width| for (0..25) |height| {
             var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
             defer arena.deinit();
