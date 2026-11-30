@@ -49,7 +49,7 @@ Tint never touches text: leave at least two columns before it and at least one, 
 
 Rows share one left edge: marks sit in one column and every word starts on the next.
 The same kind of thing looks and reads the same on every screen: a mark means the same state in the list and in a chat, a tool row reads the same whether it ran a second ago or yesterday, and every panel footer has the same shape.
-Consecutive rows of the same kind sit together, without blank rows between them; space separates different kinds of thing.
+Consecutive rows of the same kind sit together, without blank rows between them; space separates different kinds of thing. Consecutive finished tool steps fold into one group row rather than a run of rows.
 
 ## 7. Rare things live one step away
 
