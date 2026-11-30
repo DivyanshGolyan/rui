@@ -22,7 +22,7 @@ pub fn Reply(comptime Capture: type) type {
         execution: session_report.Execution,
         actions: u64 = 0,
         rejected_calls: u64 = 0,
-        first: bool = true,
+        rows: Rows = .{},
         tools_json: [tool_name.max_offered_names_json_bytes]u8 = undefined,
 
         pub fn init(reply: *@This(), capture: *Capture, execution: session_report.Execution) void {
@@ -81,8 +81,18 @@ pub fn Reply(comptime Capture: type) type {
             });
         }
 
+        /// Separates a list's rows: every row after a list's first is preceded by a comma.
+        const Rows = struct {
+            count: usize = 0,
+
+            fn separate(rows: *Rows, capture: *Capture) !void {
+                if (rows.count != 0) try capture.append(",");
+                rows.count += 1;
+            }
+        };
+
         pub fn open(reply: *@This(), list: session_report.List) !void {
-            reply.first = true;
+            reply.rows = .{};
             switch (list) {
                 .recent_messages => try reply.capture.append("["),
                 .unresolved_actions => try appendShape(reply.capture, .{ "],\"actions\":{\"count\":\"", H.decimal, "\",\"unresolved\":[" }, .{reply.actions}),
@@ -93,8 +103,7 @@ pub fn Reply(comptime Capture: type) type {
         }
 
         pub fn row(reply: *@This(), values: *const session_report.Row) !void {
-            if (!reply.first) try reply.capture.append(",");
-            reply.first = false;
+            try reply.rows.separate(reply.capture);
             const capture = reply.capture;
             switch (values.*) {
                 .recent_messages => |recent| try appendShape(capture, CurrentJson.Recent.json_shape, .{ recent.turn, recent.message, recent.outcome }),
@@ -140,7 +149,7 @@ pub fn Reply(comptime Capture: type) type {
         }
 
         pub fn fullOpen(reply: *@This(), list: session_report.FullList) !void {
-            reply.first = true;
+            reply.rows = .{};
             try reply.capture.append(switch (list) {
                 .session_revisions => ",\"full\":{\"session_revisions\":[",
                 inline else => |tag| "],\"" ++ @tagName(tag) ++ "\":[",
@@ -148,10 +157,7 @@ pub fn Reply(comptime Capture: type) type {
         }
 
         pub fn fullRow(reply: *@This(), values: *const session_report.FullRow, text: anytype) !void {
-            if (values.* != .revision_contents) {
-                if (!reply.first) try reply.capture.append(",");
-                reply.first = false;
-            }
+            if (values.* != .revision_contents) try reply.rows.separate(reply.capture);
             switch (values.*) {
                 .revision => |*revision| try reply.writeRevision(revision),
                 .revision_contents => |*contents| try writeRevisionContents(reply.capture, contents, text),
@@ -643,3 +649,93 @@ pub const FullJson = struct {
         pub const json_shape = head ++ .{H{ .json = Inline }} ++ code ++ .{ H{ .json = Stored }, "}" };
     };
 };
+
+/// Keeps a report reply's bytes in memory for tests.
+const TestText = struct {
+    bytes: [4096]u8 = undefined,
+    len: usize = 0,
+    pub fn append(self: *@This(), part: []const u8) error{}!void {
+        @memcpy(self.bytes[self.len..][0..part.len], part);
+        self.len += part.len;
+    }
+    fn take(self: *@This()) []const u8 {
+        defer self.len = 0;
+        return self.bytes[0..self.len];
+    }
+    const Sink = struct {
+        text: *TestText,
+        failure: ?error{} = null,
+        interface: std.Io.Writer,
+        fn drain(interface: *std.Io.Writer, data: []const []const u8, splat: usize) std.Io.Writer.Error!usize {
+            const out: *Sink = @alignCast(@fieldParentPtr("interface", interface));
+            out.text.append(interface.buffer[0..interface.end]) catch unreachable;
+            interface.end = 0;
+            var written: usize = 0;
+            for (data[0 .. data.len - 1]) |bytes| {
+                out.text.append(bytes) catch unreachable;
+                written += bytes.len;
+            }
+            for (0..splat) |_| {
+                out.text.append(data[data.len - 1]) catch unreachable;
+                written += data[data.len - 1].len;
+            }
+            return written;
+        }
+    };
+    pub fn sink(self: *@This(), buffer: []u8) Sink {
+        return .{ .text = self, .interface = .{ .vtable = &.{ .drain = Sink.drain }, .buffer = buffer } };
+    }
+};
+
+test "CM-84 report lists put a comma between rows, none before a list's first row, and none before revision contents" {
+    const execution: session_report.Execution = .{ .dispatch_fenced = false, .custody_occupied = 0, .scratch_used_bytes = 0 };
+    const recent: session_report.Row = .{ .recent_messages = .{ .turn = 1, .message = "m", .outcome = "o" } };
+    const decision: session_report.FullRow = .{ .decision = .{ .command_key = "k", .action = "a", .decision = .deny, .accepted = true, .code = "c" } };
+    const owned: session_report.RevisionContent = .{ .text = .{ .id = 1, .length = 0, .digest = @splat(0) }, .owner = .{ .revision = 1, .field = .instructions } };
+    const contents: session_report.FullRow = .{ .revision_contents = .{ .instructions = owned, .output_schema = null } };
+    const recent_json = "{\"turn\":\"1\",\"message\":\"m\",\"outcome\":\"o\"}";
+    const decision_json = "{\"command_key\":\"k\",\"action\":\"a\",\"decision\":\"deny\",\"status\":\"accepted\",\"code\":\"c\"}";
+    // Revision contents continue the row before them, so they start with their own comma.
+    const contents_json = ",\"instructions\":{\"bytes\":\"0\",\"sha256\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"owner\":{\"revision\":\"1\",\"field\":\"instructions\"}},\"output_schema\":null}";
+    // Owned revision contents carry no inline text, so no text is ever streamed.
+    const NoText = struct {
+        pub fn stream(_: @This(), _: session_report.Text, _: anytype) !void {
+            unreachable;
+        }
+    };
+    for ([_]usize{ 0, 1, 2 }) |count| {
+        var text: TestText = .{};
+        var reply: Reply(TestText) = undefined;
+        reply.init(&text, execution);
+        // Two consecutive lists in each profile, each with `count` rows.
+        for ([_]session_report.List{ .recent_messages, .resolved_actions }) |list| {
+            try reply.open(list);
+            for (0..count) |_| try reply.row(&recent);
+        }
+        for ([_]session_report.FullList{ .permission_decisions, .session_stops }) |list| {
+            try reply.fullOpen(list);
+            for (0..count) |_| {
+                try reply.fullRow(&decision, NoText{});
+                try reply.fullRow(&contents, NoText{});
+            }
+        }
+        try reply.fullEnd();
+        var want: TestText = .{};
+        for ([_][]const u8{ "[", "],\"resolved\":[" }) |opener| {
+            try want.append(opener);
+            for (0..count) |index| {
+                if (index != 0) try want.append(",");
+                try want.append(recent_json);
+            }
+        }
+        for ([_][]const u8{ "],\"permission_decisions\":[", "],\"session_stops\":[" }) |opener| {
+            try want.append(opener);
+            for (0..count) |index| {
+                if (index != 0) try want.append(",");
+                try want.append(decision_json ++ contents_json);
+            }
+        }
+        try want.append("]}");
+        try std.testing.expectEqualStrings(want.take(), text.take());
+    }
+}

@@ -107,26 +107,28 @@ pub const Manifest = struct {
             return 67 + @as(usize, @intCast(length));
         }
 
+        fn partKind(b: []const u8, need: usize) error{CorruptStore}!Kind {
+            if (b[0] != 2) return .text;
+            const format = std.enums.fromInt(media.Format, b[41]) orelse return error.CorruptStore;
+            const width = std.mem.readInt(u64, b[42..50], .big);
+            const height = std.mem.readInt(u64, b[50..58], .big);
+            if (width == 0 or width > std.math.maxInt(u32) or height == 0 or height > std.math.maxInt(u32)) return error.CorruptStore;
+            const name = if (b[58] == 0) null else displayName(b[67..need]) catch return error.CorruptStore;
+            return .{ .image = .{ .media = .{ .format = format, .width = @intCast(width), .height = @intCast(height) }, .name = name } };
+        }
+
         pub fn next(self: *Decoder, window: []const u8, consumed: *usize) error{CorruptStore}!?Identity {
             if (consumed.* > window.len or self.remaining < trailer_bytes) return error.CorruptStore;
             while (true) {
                 const need = try self.needed();
                 if (self.partial_length == need and need > 1) {
                     const b = &self.partial;
-                    var result: Identity = .{
+                    const result: Identity = .{
                         .length = std.mem.readInt(u64, b[1..9], .big),
                         .digest = b[9..41].*,
-                        .kind = .text,
+                        .kind = try partKind(b, need),
                     };
                     if (result.length > @import("content_string.zig").max_bytes) return error.CorruptStore;
-                    if (b[0] == 2) {
-                        const format = std.enums.fromInt(media.Format, b[41]) orelse return error.CorruptStore;
-                        const width = std.mem.readInt(u64, b[42..50], .big);
-                        const height = std.mem.readInt(u64, b[50..58], .big);
-                        if (width == 0 or width > std.math.maxInt(u32) or height == 0 or height > std.math.maxInt(u32)) return error.CorruptStore;
-                        const name = if (b[58] == 0) null else displayName(b[67..need]) catch return error.CorruptStore;
-                        result.kind = .{ .image = .{ .media = .{ .format = format, .width = @intCast(width), .height = @intCast(height) }, .name = name } };
-                    }
                     if (self.count >= max_parts) return error.CorruptStore;
                     if (self.count == 0) self.first_text = result.kind == .text;
                     self.count += 1;
@@ -255,15 +257,12 @@ pub const Record = struct {
         }
     }
 
-    pub fn decode(bytes: *const [byte_length]u8) error{InvalidInputIndex}!Record {
-        var record: Record = .{
-            .offset = std.mem.readInt(u64, bytes[0..8], .big),
-            .identity = .{ .length = std.mem.readInt(u64, bytes[8..16], .big), .digest = bytes[16..48].*, .kind = .text },
-        };
-        if (record.identity.length > @import("content_string.zig").max_bytes) return error.InvalidInputIndex;
-        _ = std.math.add(u64, record.offset, record.identity.length) catch return error.InvalidInputIndex;
+    fn decodeKind(bytes: *const [byte_length]u8) error{InvalidInputIndex}!Kind {
         switch (bytes[48]) {
-            1 => if (!std.mem.allEqual(u8, bytes[49..], 0)) return error.InvalidInputIndex,
+            1 => {
+                if (!std.mem.allEqual(u8, bytes[49..], 0)) return error.InvalidInputIndex;
+                return .text;
+            },
             2 => {
                 const format = std.enums.fromInt(media.Format, bytes[49]) orelse return error.InvalidInputIndex;
                 const width = std.mem.readInt(u32, bytes[50..54], .big);
@@ -274,10 +273,19 @@ pub const Record = struct {
                 const actual = name_length -| 1;
                 const name = if (name_length == 0) null else displayName(bytes[60..][0..actual]) catch return error.InvalidInputIndex;
                 if (!std.mem.allEqual(u8, bytes[60 + actual ..], 0)) return error.InvalidInputIndex;
-                record.identity.kind = .{ .image = .{ .media = .{ .format = format, .width = width, .height = height }, .name = name } };
+                return .{ .image = .{ .media = .{ .format = format, .width = width, .height = height }, .name = name } };
             },
             else => return error.InvalidInputIndex,
         }
+    }
+
+    pub fn decode(bytes: *const [byte_length]u8) error{InvalidInputIndex}!Record {
+        const record: Record = .{
+            .offset = std.mem.readInt(u64, bytes[0..8], .big),
+            .identity = .{ .length = std.mem.readInt(u64, bytes[8..16], .big), .digest = bytes[16..48].*, .kind = try decodeKind(bytes) },
+        };
+        if (record.identity.length > @import("content_string.zig").max_bytes) return error.InvalidInputIndex;
+        _ = std.math.add(u64, record.offset, record.identity.length) catch return error.InvalidInputIndex;
         return record;
     }
 };

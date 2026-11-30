@@ -204,10 +204,12 @@ pub fn standing(state: WorkState, decidable: bool) Standing {
 }
 
 pub fn derive(inputs: Inputs) error{CorruptStore}!Work {
-    var work = try deriveOwn(inputs);
-    if (work.state.progress() == null) {
-        if (inputs.owed_since) |at| work.state = .{ .working = .{ .since = @max(work.state.since(), at) } };
-    }
+    var work: Work = .{
+        .state = try deriveState(inputs),
+        .turn = if (inputs.latest) |latest| latest.turn_id else null,
+        .operation = if (inputs.latest) |latest| latest.operation_id else null,
+        .first_action = inputs.first_action,
+    };
     const current = if (inputs.latest) |turn| turn.terminal == null and turn.stopped_at == null else false;
     work.actions.stop = current or inputs.oldest_pending != null or inputs.owed_since != null or if (inputs.latest) |turn| turn.stop_remaining else false;
     if (inputs.latest) |turn| {
@@ -217,10 +219,18 @@ pub fn derive(inputs: Inputs) error{CorruptStore}!Work {
     return work;
 }
 
-fn deriveOwn(inputs: Inputs) error{CorruptStore}!Work {
+fn deriveState(inputs: Inputs) error{CorruptStore}!WorkState {
+    const base = try baseState(inputs);
+    if (base.progress() == null) {
+        if (inputs.owed_since) |at| return .{ .working = .{ .since = @max(base.since(), at) } };
+    }
+    return base;
+}
+
+fn baseState(inputs: Inputs) error{CorruptStore}!WorkState {
     const latest = inputs.latest orelse {
         if (inputs.first_action != null) return error.CorruptStore;
-        return .{ .state = settled(inputs, null) orelse .{ .idle = .{ .since = inputs.created_at } } };
+        return settled(inputs, null) orelse .{ .idle = .{ .since = inputs.created_at } };
     };
     const actions = latest.actions;
     if (actions.unresolved > actions.total or actions.awaiting + actions.running > actions.unresolved or
@@ -229,21 +239,16 @@ fn deriveOwn(inputs: Inputs) error{CorruptStore}!Work {
         (actions.unresolved == actions.total) != (actions.latest_resolution_at == null)) return error.CorruptStore;
     const proposed = latest.op == .resolved and latest.op.resolved.resolution == .tool_proposals;
     if (actions.total != 0 and (latest.terminal != null or !proposed)) return error.CorruptStore;
-    var work: Work = .{ .state = undefined, .turn = latest.turn_id, .operation = latest.operation_id, .first_action = inputs.first_action };
     if (latest.terminal) |terminal| {
         if (latest.op != .resolved) return error.CorruptStore;
-        work.state = settled(inputs, terminal) orelse switch (terminal.outcome) {
+        return settled(inputs, terminal) orelse switch (terminal.outcome) {
             .completed => .{ .finished = .{ .since = terminal.at } },
             .cancelled => .{ .stopped = .{ .since = terminal.at, .cause = if (latest.stopped_at != null) .stop else .interruption } },
             .failed => .{ .failed = .{ .since = terminal.at, .code = try bounded(max_code_bytes, terminal.code), .resets_at = terminal.resets_at } },
         };
-        return work;
     }
-    if (latest.stopped_at) |at| {
-        work.state = .{ .stopping = .{ .since = at } };
-        return work;
-    }
-    work.state = switch (latest.op) {
+    if (latest.stopped_at) |at| return .{ .stopping = .{ .since = at } };
+    return switch (latest.op) {
         .in_flight => |attempt| .{ .working = .{ .since = attempt.attempt_at, .compaction = latest.compaction } },
         .waiting => |retry| if (retry.attempt == 0 or retry.attempt > max_retried_attempt) return error.CorruptStore else (WorkState{ .retrying = .{
             .since = retry.scheduled_at,
@@ -271,7 +276,6 @@ fn deriveOwn(inputs: Inputs) error{CorruptStore}!Work {
                 .{ .pending = .{ .since = since } };
         },
     };
-    return work;
 }
 
 fn settled(inputs: Inputs, terminal: ?Inputs.Terminal) ?WorkState {
