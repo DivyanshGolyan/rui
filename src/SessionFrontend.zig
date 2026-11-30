@@ -5578,7 +5578,8 @@ test "chat info opens from the chat line above the input at 140 and 46 columns a
         const panel = try held.drawnPanel(base);
         const input = try held.drawnInput(base);
         try std.testing.expectEqual(input.origin.row + 1, panel.origin.row);
-        try std.testing.expectEqual(@as(u16, width - 2), panel.surface.size.width);
+        // The panel sits inside the open box: its columns are the feed column less the │ that closes each row.
+        try std.testing.expectEqual(viewport.composerColumn(width).width - 1, panel.surface.size.width);
         try std.testing.expect(panel.surface.size.height > 0);
         try std.testing.expectEqual(input.surface.children[1].origin.row - 2, panel.surface.size.height);
         try std.testing.expect((try rowWith(held, "Fix retry deadline")) != null);
@@ -7147,12 +7148,18 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
         }
         for (start..case.column_x) |col| try std.testing.expectEqualStrings(" ", screen.readCell(@intCast(col), sent + 2).?.char.grapheme);
         try std.testing.expectEqualStrings("✓", screen.readCell(case.column_x, sent + 2).?.char.grapheme);
-        try std.testing.expectEqualStrings(if (wide) "g" else "‹", screen.readCell(start + 2, 24).?.char.grapheme);
+        // The footer is the composer's bottom row, on the feed column: "── " then the back chip (hidden list) and the model, closed by ─╯.
+        const column = viewport.composerColumn(width - start);
+        const left = start + column.x;
+        const right = left + column.width - 1;
+        var bottom: u16 = 0;
+        while (bottom < 26 and !std.mem.eql(u8, screen.readCell(right, bottom).?.char.grapheme, "╯")) bottom += 1;
+        try std.testing.expect(bottom < 26);
+        try std.testing.expectEqualStrings(if (wide) "g" else "‹", screen.readCell(left + 3, bottom).?.char.grapheme);
         var facts: std.Io.Writer.Allocating = .init(arena);
-        for (start..width) |column| try facts.writer.writeAll(screen.readCell(@intCast(column), 24).?.char.grapheme);
-        var facts_text = std.mem.trimEnd(u8, facts.written(), " ");
-        while (std.mem.endsWith(u8, facts_text, "▔")) facts_text = std.mem.trimEnd(u8, facts_text[0 .. facts_text.len - "▔".len], " ");
-        try std.testing.expectEqualStrings(if (wide) "  gpt-5.5 · low" else "  ‹ gpt-5.5 · low", facts_text);
+        for (left..right + 1) |footer_col| try facts.writer.writeAll(screen.readCell(@intCast(footer_col), bottom).?.char.grapheme);
+        try std.testing.expect(std.mem.startsWith(u8, facts.written(), if (wide) "── gpt-5.5 · low" else "── ‹ gpt-5.5 · low"));
+        try std.testing.expect(std.mem.endsWith(u8, facts.written(), "─╯"));
         try std.testing.expect(fixture.root.session.?.eql(fixture.widget));
         try std.testing.expectEqualStrings("kept draft", self.input.composition().bytes);
         try std.testing.expectEqualDeep(anchor, fixture.screen.anchor);
@@ -7180,7 +7187,7 @@ test "App Session shows running calls in order above the input, with +N more run
     try std.testing.expectEqualStrings("+2 more running · info", shown[first + 3]);
     try std.testing.expect(std.mem.eql(u8, shown[first + 4], "◝ Thinking · 12s") or std.mem.eql(u8, shown[first + 4], "◝ Thinking · 13s"));
     try std.testing.expectEqualStrings("", shown[first + 5]);
-    try std.testing.expect(std.mem.startsWith(u8, shown[first + 6], "▁"));
+    try std.testing.expect(std.mem.startsWith(u8, shown[first + 6], "─") and std.mem.endsWith(u8, shown[first + 6], "─╮"));
     var waiting: usize = 0;
     for (shown) |line| waiting += @intFromBool(std.mem.startsWith(u8, line, "◝ Thinking"));
     try std.testing.expectEqual(@as(usize, 1), waiting);
@@ -7206,7 +7213,7 @@ fn queuedPresentation() !void {
     try std.testing.expectEqualStrings("◌ 3 · also update docs/using-rui.md", three[row]);
     try std.testing.expect(std.mem.startsWith(u8, three[row - 1], "◝ Thinking"));
     try std.testing.expectEqualStrings("", three[row + 1]);
-    try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "▁"));
+    try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "─") and std.mem.endsWith(u8, three[row + 2], "─╮"));
     for (three) |line| try std.testing.expect(std.ascii.findIgnoreCase(line, "queued") == null);
     self.live.queued.count = 1;
     self.live.queued.oldest_position = 70;
@@ -7233,7 +7240,7 @@ fn optimisticInputRows() !void {
             try std.testing.expect(std.mem.indexOf(u8, line, "Sending") == null);
         }
         try std.testing.expectEqual(@as(usize, 1), messages);
-        try std.testing.expect(std.mem.startsWith(u8, idle[21], "▁"));
+        try std.testing.expect(std.mem.startsWith(u8, idle[21], "─") and std.mem.endsWith(u8, idle[21], "─╮"));
         for (idle[20..24], pending[20..24]) |before, during| try std.testing.expectEqualStrings(before, during);
         self.submission.state = .unconfirmed;
         const unconfirmed = try fixture.rowsAtWidth(width);
@@ -7354,12 +7361,12 @@ test "App Session's status bar never says Sent: an accepted Message's row is its
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    try std.testing.expect(std.mem.startsWith(u8, (try fixture.rows())[23], "‹"));
+    try std.testing.expect(std.mem.startsWith(u8, (try fixture.rows())[23], "── ‹"));
     try std.testing.expect(std.mem.indexOf(u8, (try fixture.rows())[23], "k7m2qx") == null);
     try std.testing.expect(std.mem.indexOf(u8, (try fixture.rows())[23], "alt+i info") == null);
     ChromeFixture.overview_says = Say.quiet("Port overview to vxfw finished");
     defer ChromeFixture.overview_says = null;
-    try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Port overview to vxfw finished") != null);
+    try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Port overview to vxfw finished ─╯") != null);
     ChromeFixture.overview_says = null;
     self.live.work.state = .{ .working = .{ .since = ChromeFixture.now() / 1000 } };
     self.live.work.actions.stop = true;
@@ -7383,22 +7390,22 @@ test "SessionFrontend Ctrl-X opening notice overrides progress until next key wi
         const self = fixture.self;
         self.reading.opening = true;
         const opening = try fixture.rowsAtWidth(width);
-        try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&opening, "Opening…"));
+        try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&opening, "Opening… ─╯"));
         try std.testing.expectEqualStrings("", self.chrome.status.bar.left.words);
         try fixture.press(.{ .codepoint = 'x', .mods = .{ .ctrl = true } });
         const stopped = try fixture.rowsAtWidth(width);
-        try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&stopped, "Session is opening."));
+        try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&stopped, "Session is opening. ─╯"));
         for (stopped) |line| try std.testing.expect(std.mem.indexOf(u8, line, "Opening…") == null);
         for (opening[0..23], stopped[0..23]) |before, during| try std.testing.expectEqualStrings(before, during);
         try std.testing.expect(self.reading.opening);
         try std.testing.expect(!self.chrome.stoppable);
         try std.testing.expect(self.submission.intent == null and self.submission.task.thread == null);
         const retained = try fixture.rowsAtWidth(width);
-        try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&retained, "Session is opening."));
+        try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&retained, "Session is opening. ─╯"));
         try say_text.expect("Session is opening.", self.shown_notice.current(self.nowMs()).?);
         try fixture.press(.{ .codepoint = 'a', .text = "a" });
         const resumed = try fixture.rowsAtWidth(width);
-        try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&resumed, "Opening…"));
+        try std.testing.expectEqual(@as(?usize, 23), ChromeFixture.findEnding(&resumed, "Opening… ─╯"));
         for (resumed) |line| try std.testing.expect(std.mem.indexOf(u8, line, "Session is opening.") == null);
         for (opening[0..21], resumed[0..21]) |before, after| try std.testing.expectEqualStrings(before, after);
         try std.testing.expect(std.mem.indexOf(u8, opening[22], "› a") == null);
@@ -7415,22 +7422,24 @@ test "App Session's facts row ends with the archive badge while the Session is a
     defer fixture.deinit();
     const self = fixture.self;
     const facts = struct {
+        // The facts sit on the composer's bottom row: "── ‹ facts … status ─╯".
         fn row(shown: *const [24][]const u8) []const u8 {
-            return shown[ChromeFixture.find(shown, "‹").?];
+            for (shown) |line| if (std.mem.indexOf(u8, line, "‹ ") != null) return line;
+            return "";
         }
     }.row;
     const active = facts(&try fixture.rows());
     try std.testing.expect(std.mem.indexOf(u8, active, "k7m2qx") == null);
     self.line.archive_state = .archived;
     const archived = facts(&try fixture.rows());
-    try std.testing.expect(std.mem.startsWith(u8, archived, "‹ Archived"));
+    try std.testing.expect(std.mem.indexOf(u8, archived, "‹ Archived") != null);
     try std.testing.expect(std.mem.indexOf(u8, archived, "/unarchive") == null);
     self.line.archive_state = .archiving;
-    try std.testing.expect(std.mem.startsWith(u8, facts(&try fixture.rows()), "‹ Stopping and archiving"));
+    try std.testing.expect(std.mem.indexOf(u8, facts(&try fixture.rows()), "‹ Stopping and archiving") != null);
     self.shown_notice.show(Say.quiet("Copied 3 lines"), ChromeFixture.now());
     const shown = try fixture.rows();
-    try std.testing.expect(std.mem.startsWith(u8, facts(&shown), "‹ Stopping and archiving"));
-    try std.testing.expect(ChromeFixture.findEnding(&shown, "Copied 3 lines") != null);
+    try std.testing.expect(std.mem.indexOf(u8, facts(&shown), "‹ Stopping and archiving") != null);
+    try std.testing.expect(ChromeFixture.findEnding(&shown, "Copied 3 lines ─╯") != null);
 }
 
 test "App Session Footer never shows the chat name and clips its facts in terminal cells" {
@@ -7442,7 +7451,8 @@ test "App Session Footer never shows the chat name and clips its facts in termin
     try self.line.label.?.set("Port the overview to vxfw and keep its key table");
     try self.line.model.set("gpt-6-sol");
     const shown = try fixture.rows();
-    try std.testing.expect(std.mem.startsWith(u8, shown[23], "‹ gpt-6-sol · low"));
+    // The footer is the box's bottom rule with its facts inline: the "── " lead, then the back chip and the model and effort.
+    try std.testing.expect(std.mem.startsWith(u8, shown[23], "── ‹ gpt-6-sol · low"));
     try std.testing.expect(std.mem.indexOf(u8, shown[23], "Port the overview") == null);
     try std.testing.expectEqualStrings("Port the overview to vxfw and keep its key table", self.titleName());
     try std.testing.expect(session_line.cells(shown[23], .unicode) <= 80);
@@ -7458,15 +7468,15 @@ test "App Session Footer notice replaces the stop hint without changing stoppabi
     ChromeFixture.overview_says = Say.quiet("Port overview to vxfw finished");
     defer ChromeFixture.overview_says = null;
     const shown = try fixture.rows();
-    try std.testing.expect(ChromeFixture.findEnding(&shown, "Port overview to vxfw finished") != null);
-    try std.testing.expect(std.mem.startsWith(u8, shown[23], "‹"));
+    try std.testing.expect(ChromeFixture.findEnding(&shown, "Port overview to vxfw finished ─╯") != null);
+    try std.testing.expect(std.mem.startsWith(u8, shown[23], "── ‹"));
     try std.testing.expect(std.mem.indexOf(u8, shown[23], "k7m2qx") == null);
-    try std.testing.expect(std.mem.endsWith(u8, shown[23], "Port overview to vxfw finished"));
+    try std.testing.expect(std.mem.endsWith(u8, shown[23], "Port overview to vxfw finished ─╯"));
     try std.testing.expect(std.mem.indexOf(u8, shown[23], "ctrl+x stop") == null);
     try std.testing.expect(self.chrome.stoppable);
     self.live.work.state = .{ .idle = .{ .since = 0 } };
     self.live.work.actions.stop = false;
-    try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Port overview to vxfw finished") != null);
+    try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Port overview to vxfw finished ─╯") != null);
 }
 
 test "App Session retains Permission Decision state past a key and five seconds" {
@@ -7476,13 +7486,13 @@ test "App Session retains Permission Decision state past a key and five seconds"
     const self = fixture.self;
     self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .decision = .{ .action = 19, .decision = .allow_once } }, .state = .submitting, .key = @splat('K') };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
-    try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Sending…") != null);
+    try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "Sending… ─╯") != null);
     self.submission.state = .unconfirmed;
     self.shown_notice.show(Say.quiet("Copied 3 lines"), ChromeFixture.now() - 6_000);
     try fixture.press(.{ .codepoint = 'a', .text = "a" });
     const unconfirmed = try fixture.rows();
     try std.testing.expect(ChromeFixture.find(&unconfirmed, "! Decision not confirmed") != null);
-    try std.testing.expect(std.mem.endsWith(u8, unconfirmed[22], "ctrl+r retries original"));
+    try std.testing.expect(std.mem.endsWith(u8, unconfirmed[22], "ctrl+r retries original ─╯"));
     try std.testing.expectEqualStrings("ctrl+r retries original", self.chrome.status.key.label);
 }
 
@@ -7783,7 +7793,7 @@ test "App Session info opens while commands wait and refused originals keep thei
     try fixture.press(.{ .codepoint = vaxis.Key.enter });
     try std.testing.expectEqualStrings("/requests", self.input.queuedCommand().?);
     try std.testing.expectEqualStrings("/effort low", self.input.composition().bytes);
-    try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "! Command still running.") != null);
+    try std.testing.expect(ChromeFixture.findEnding(&try fixture.rows(), "! Command still running. ─╯") != null);
     const original = self.input.submitText("original model input");
     self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .rejected, .key = @splat('K') };
     defer self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
@@ -7893,7 +7903,6 @@ test "App Session keeps its real draft browsing anchor and focused composer acro
     const focused = fixture.self.app_input.composer.widget();
     const commands = fixture.ctx.cmds.items.len;
     try std.testing.expect(fixture.ctx.cmds.items[commands - 1].request_focus.eql(focused));
-    var caret_col: ?u16 = null;
     for ([_]u16{ 140, 46, 99, 100, 46, 140 }) |width| {
         const surface = try fixture.root.widget().draw(draw.withConstraints(.{}, .{ .width = width, .height = 26 }));
         try std.testing.expect(fixture.root.session.?.eql(fixture.widget));
@@ -7905,8 +7914,9 @@ test "App Session keeps its real draft browsing anchor and focused composer acro
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 26, .screen = &screen };
         try surface.render(window, focused);
         try std.testing.expect(screen.cursor_vis);
-        const col = screen.cursor.col - @as(u16, if (width >= 100) 41 else 0);
-        if (caret_col) |expected| try std.testing.expectEqual(expected, col) else caret_col = col;
+        // The caret sits after the "› " prefix and the four typed cells, on the feed column of the pane it is in.
+        const pane: u16 = if (width >= 100) width - 41 else width;
+        try std.testing.expectEqual(viewport.composerColumn(pane).x + 2 + "kept".len, screen.cursor.col - @as(u16, if (width >= 100) 41 else 0));
     }
 }
 
@@ -7933,7 +7943,9 @@ test "App Session footer takes list visibility from Root across desktop and phon
         for (chat_col..case.width) |col| try row.writer.writeAll(screen.readCell(@intCast(col), 28).?.char.grapheme);
         try std.testing.expectEqual(@as(usize, if (case.list) 0 else 1), std.mem.count(u8, row.written(), "‹"));
         try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, row.written(), "k7m2qx"));
-        try std.testing.expectEqualStrings("▕", screen.readCell(chat_col, 27).?.char.grapheme);
+        // The open line box has no left side; its right side closes the typing row at the feed column's right edge.
+        const column = viewport.composerColumn(case.width - chat_col);
+        try std.testing.expectEqualStrings("│", screen.readCell(chat_col + column.x + column.width - 1, 27).?.char.grapheme);
         try std.testing.expect(std.mem.trim(u8, row.written(), " ").len != 0);
     }
 }
@@ -8406,12 +8418,13 @@ fn scrollbackQueueRecovery() !void {
         self.input.release(ticket) catch unreachable;
     }
     const shown = try fixture.rows();
-    try std.testing.expect(ChromeFixture.findEnding(&shown, "ctrl+r retries") != null);
+    // The composer's footer closes its right side with " ─╯" after the action.
+    try std.testing.expect(ChromeFixture.findEnding(&shown, "ctrl+r retries ─╯") != null);
     self.screen.feed.at_end = false;
     for ([_]Submission.State{ .unconfirmed, .rejected }) |state| {
         self.submission.state = state;
         const historical = try fixture.rows();
-        const action = if (state == .rejected) "/discard" else "ctrl+r retries";
+        const action = if (state == .rejected) "/discard ─╯" else "ctrl+r retries ─╯";
         try std.testing.expect(ChromeFixture.findEnding(&historical, action) != null);
     }
 }
@@ -11148,36 +11161,35 @@ test "chat input stays untinted and bottom anchored with fixed rules at 140 and 
                         const surface = try held.draw();
                         var rendered: vaxis.Screen = try .init(held.arena.allocator(), .{ .rows = size.height, .cols = size.width, .x_pixel = 0, .y_pixel = 0 });
                         try surface.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = size.width, .height = size.height, .screen = &rendered }, held.self.app_input.composer.widget());
-                        const input_style = style.of(held.caps, .{ .background = .raised });
-                        const quiet_input = style.of(held.caps, .{ .colour = .quiet, .background = .raised });
+                        const ink = style.of(held.caps, .{});
                         const plain = style.of(held.caps, .{ .colour = .quiet });
+                        const lit = !list_focused;
                         const rows: u16 = if (draft.len == 0) 1 else 3;
                         const first = size.height - rows - 1;
-                        // The box is closed: edge glyphs run between blank corners on its top row and its bottom row, which the footer shares.
-                        try std.testing.expectEqualStrings(" ", rendered.readCell(0, first - 1).?.char.grapheme);
-                        try std.testing.expectEqualStrings("▁", rendered.readCell(1, first - 1).?.char.grapheme);
-                        // The footer's left chips move with list visibility (the back chip), so only assert that the shared row carries edge glyphs.
-                        var bottom_edges: usize = 0;
-                        for (0..size.width) |col| bottom_edges += @intFromBool(std.mem.eql(u8, "▔", rendered.readCell(@intCast(col), size.height - 1).?.char.grapheme));
-                        try std.testing.expect(bottom_edges > 0);
+                        // The box sits on the feed column; its rules and right side use the same glyphs and ink as the composer.
+                        // The session draws alone here, so its feed column is the whole width.
+                        const column = viewport.composerColumn(size.width);
+                        const left = column.x;
+                        const right = left + column.width - 1;
+                        // The top rule runs from the left corner to ╮ at the right; │ closes each typing row; ╯ closes the footer row.
+                        try std.testing.expectEqualStrings(style.frame(held.caps, .horizontal, lit).char.grapheme, rendered.readCell(left, first - 1).?.char.grapheme);
+                        try std.testing.expectEqualStrings(style.frame(held.caps, .top_right, lit).char.grapheme, rendered.readCell(right, first - 1).?.char.grapheme);
+                        try std.testing.expectEqualStrings(style.frame(held.caps, .bottom_right, lit).char.grapheme, rendered.readCell(right, size.height - 1).?.char.grapheme);
+                        for (first..first + rows) |row| try std.testing.expectEqualStrings(style.frame(held.caps, .vertical, lit).char.grapheme, rendered.readCell(right, @intCast(row)).?.char.grapheme);
+                        try std.testing.expectEqual(style.frame(held.caps, .horizontal, lit).style.fg, rendered.readCell(left, first - 1).?.style.fg);
+                        try std.testing.expectEqual(style.frame(held.caps, .bottom_right, lit).style.fg, rendered.readCell(right, size.height - 1).?.style.fg);
                         if (!list_focused) {
                             try std.testing.expectEqual(@as(u16, size.height - 2), rendered.cursor.row);
                             try std.testing.expectEqual(vaxis.Cell.CursorShape.block_blink, rendered.cursor_shape);
                         }
+                        // The open box has no fill: the ground shows on every row of the screen, the rules and typing rows included.
                         for (0..size.width) |col| {
-                            for (first..first + rows) |row| {
-                                const actual = rendered.readCell(@intCast(col), @intCast(row)).?.style.bg;
-                                // Side edges keep the ground; the raised fill sits between them.
-                                const expected = if (col == 0 or col == size.width - 1) plain.bg else input_style.bg;
-                                try std.testing.expectEqual(expected, actual);
-                            }
-                            for ([_]u16{ first - 1, size.height - 1 }) |row| try std.testing.expectEqual(plain.bg, rendered.readCell(@intCast(col), @intCast(row)).?.style.bg);
+                            for (first - 1..size.height) |row| try std.testing.expectEqual(plain.bg, rendered.readCell(@intCast(col), @intCast(row)).?.style.bg);
                         }
-                        const prompt = rendered.readCell(2, first).?;
-                        try std.testing.expectEqual(if (list_focused) quiet_input.fg else input_style.fg, prompt.style.fg);
-                        if (draft.len != 0) try std.testing.expectEqual(input_style.fg, rendered.readCell(4, first).?.style.fg);
-                        // The shared bottom row is the footer's edge: indigo with the keyboard, thread colour without it.
-                        try std.testing.expectEqual(style.edge(held.caps, .bottom, !list_focused).style.fg, rendered.readCell(size.width - 2, size.height - 1).?.style.fg);
+                        // The prompt sits at the column's left edge; draft text starts after the two-cell prefix.
+                        const prompt = rendered.readCell(left, first).?;
+                        try std.testing.expectEqual(if (list_focused) plain.fg else ink.fg, prompt.style.fg);
+                        if (draft.len != 0) try std.testing.expectEqual(ink.fg, rendered.readCell(left + 2, first).?.style.fg);
                     }
                 }
             }
@@ -11217,18 +11229,21 @@ test "chat info supplies the one bottom footer after the input and both dividers
         var row: usize = 0;
         var previous: []const u8 = "";
         while (rows.next()) |line| : (row += 1) {
+            // The open box's bottom row carries the info footer on its edge, closed by ╯; its top row is the rule closed by ╮.
             if (row == size.height - 1) {
-                try std.testing.expectEqual(true, std.mem.startsWith(u8, line, "  Fix retry deadline"));
-                try std.testing.expectEqual(true, std.mem.endsWith(u8, std.mem.trimEnd(u8, line, " "), "esc"));
+                try std.testing.expect(std.mem.indexOf(u8, line, "Fix retry deadline") != null);
+                try std.testing.expect(std.mem.indexOf(u8, line, "esc") != null);
+                try std.testing.expectEqual(true, std.mem.endsWith(u8, std.mem.trimEnd(u8, line, " "), "╯"));
             } else if (row == size.height - 2) {
                 try std.testing.expect(std.mem.indexOf(u8, line, "kept draft") != null);
             } else if (row == @as(usize, @intCast(input.origin.row))) {
-                try std.testing.expectEqual(true, std.mem.startsWith(u8, line, " ▁"));
+                try std.testing.expectEqual(true, std.mem.endsWith(u8, std.mem.trimEnd(u8, line, " "), "╮"));
             }
             if (std.mem.indexOf(u8, line, "Rename     Archive") != null) {
-                const inside = std.mem.trim(u8, previous, " ");
-                try std.testing.expectEqual(true, std.mem.startsWith(u8, inside, "▕") and std.mem.endsWith(u8, inside, "▏"));
-                try std.testing.expectEqualStrings("", std.mem.trim(u8, inside["▕".len .. inside.len - "▏".len], " "));
+                // The panel sits inside the open box: its blank row above the actions has no left side and closes with the box's │.
+                const inside = std.mem.trimEnd(u8, previous, " ");
+                try std.testing.expectEqual(true, std.mem.endsWith(u8, inside, "│"));
+                try std.testing.expectEqualStrings("", std.mem.trim(u8, inside[0 .. inside.len - "│".len], " "));
             }
             previous = line;
         }

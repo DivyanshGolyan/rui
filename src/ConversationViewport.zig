@@ -38,6 +38,16 @@ pub fn box(width: u16, gutter: u16, tinted: bool) Box {
     };
 }
 
+/// The sidenote gutter of a styled feed pane `width` wide: 0 when the pane is too narrow for sidenotes.
+pub fn feedGutter(width: u16) u16 {
+    return if (width >= sidenote_width) sidenote_margin else 0;
+}
+
+/// The feed column's text span in a pane `width` wide, where the composer box sits: the same span the feed's messages print in.
+pub fn composerColumn(width: u16) Span {
+    return box(width, feedGutter(width), false).text;
+}
+
 pub const capacity = 256 * 1024;
 pub const widest_cluster = display_text.widest_cluster;
 pub const longest_cluster = display_text.longest_cluster;
@@ -550,9 +560,9 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             return used + @as(u16, @intFromBool(top)) + @as(u16, @intFromBool(lower_cap));
         }
 
-        /// The sidenote gutter for a pane `width` wide: 0 when sidenotes are off, unstyled, or the pane is too narrow for them.
+        /// The sidenote gutter for a pane `width` wide: 0 when sidenotes are off or unstyled, see `feedGutter`.
         fn sidenoteGutter(self: *const Self, width: u16) u16 {
-            return if (styled and self.sidenotes and width >= sidenote_width) sidenote_margin else 0;
+            return if (styled and self.sidenotes) feedGutter(width) else 0;
         }
 
         fn lineBox(self: *const Self, width: u16, tinted: bool) Box {

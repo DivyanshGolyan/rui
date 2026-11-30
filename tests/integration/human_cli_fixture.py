@@ -1,4 +1,5 @@
-from terminal_screen import BOX_BOTTOM, BOX_TOP, RULE_GLYPHS, VERTICAL_DIVIDER, chat_footer_shown, names_chat, split_pane_row
+from terminal_screen import (VERTICAL_DIVIDER, chat_footer_row, composer_bounds, composer_line,
+                             names_chat, pane_content, split_pane_row)
 import errno
 import fcntl
 import json
@@ -142,10 +143,6 @@ def chat_content_row(row):
     return row.removeprefix(" ")
 
 
-def pane_content(row):
-    return split_pane_row(row)[2]
-
-
 def conversation_text(frame):
     rows = (split_pane_row(row) for row in frame.split("\n"))
     return "\n".join(chat_content_row(content.removeprefix(" ") if divider else content)
@@ -162,36 +159,6 @@ def dialog_content(row):
     # The card's side sits in its outer ring, one cell further from the content than the previous release's stitch.
     inset = 2 if row[edges[0]] == "\u2506" else 3
     return row[edges[0] + inset:edges[-1]].rstrip()
-
-
-def composer_line(screen, y):
-    lines = screen.split("\n")
-    return pane_content(lines[y]) if y < len(lines) else ""
-
-
-def composer_bounds(screen):
-    """Rows of the composer's top and bottom edges: ▁ above the draft and ▔ below it.
-    Without a box edge (a permission card, ASCII) the last two uniform rule rows bound it."""
-    lines = screen.split("\n")
-    tops = [index for index in range(len(lines)) if BOX_TOP in composer_line(screen, index)]
-    if tops:
-        bottoms = [index for index in range(tops[-1] + 1, len(lines)) if BOX_BOTTOM in composer_line(screen, index)]
-        return (tops[-1], bottoms[0]) if bottoms else None
-    rules = [index for index in range(len(lines))
-             if len(set(composer_line(screen, index))) == 1
-             and composer_line(screen, index)[0] in RULE_GLYPHS]
-    return tuple(rules[-2:]) if len(rules) >= 2 else None
-
-
-def chat_footer_row(screen):
-    bounds = composer_bounds(screen)
-    assert bounds is not None, ("composer rules", screen)
-    # The footer sits on the box's bottom edge; a rule-bounded composer keeps its footer row below.
-    return bounds[1] if BOX_BOTTOM in composer_line(screen, bounds[1]) else bounds[1] + 1
-
-
-def footer_text(screen):
-    return composer_line(screen, chat_footer_row(screen)).replace(BOX_BOTTOM, " ").strip()
 
 
 def composer_empty(screen, y):

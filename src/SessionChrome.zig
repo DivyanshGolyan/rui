@@ -14,6 +14,7 @@ const session_line = @import("session_line.zig");
 const Caps = @import("terminal.zig").Caps;
 const app_input = @import("app_input.zig");
 const widget_style = @import("widget_style.zig");
+const ConversationViewport = @import("ConversationViewport.zig");
 const Self = @This();
 const empty_marker: vxfw.Text = .{ .text = "" };
 
@@ -72,7 +73,7 @@ status: StatusRow,
 facts: struct {
     identity: Identity = .{},
     style: vaxis.Style = .{},
-    edge: vaxis.Cell = .{},
+    fill: vaxis.Cell = .{},
     method: vaxis.gwidth.Method = .unicode,
     back: Chip,
     model: Chip,
@@ -123,7 +124,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.status.attention = attention;
     self.facts.method = caps.width;
     self.facts.style = quiet;
-    self.facts.edge = widget_style.edge(caps, .bottom, view.keyboard);
+    self.facts.fill = widget_style.frame(caps, .horizontal, view.keyboard);
     self.facts.selected = widget_style.of(caps, .{ .colour = .normal, .background = .selection });
     self.facts.focus = view.footer_focus;
     self.marker.method = caps.width;
@@ -158,6 +159,7 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
         input.facts = footer;
         input.status = null;
     }
+    input.column = ConversationViewport.composerColumn(view.width);
     screen.tail = null;
     self.marker.label = chrome.marker(&self.marker_text, view.new_entries);
     screen.marker = if (view.browsing) self.marker.widget() else empty_marker.widget();
@@ -232,7 +234,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         self.details.label = "";
     }
     const keys = [_]*Chip{ primary, secondary, &self.details, &self.status.key, &self.status.stop };
-    const prefix = if (self.list_visible) " " else " ‹ ";
+    const prefix = if (self.list_visible) "── " else "── ‹ ";
     const key_room: usize = @as(usize, ctx.max.width.?) -| ctx.stringWidth(prefix);
     const repair_details = self.repair_details and self.keys.other_actions;
     if (repair_details) {
@@ -260,7 +262,7 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     else
         try rightFacts(ctx, self.facts.identity.current, key_room);
     const footer = try ctx.arena.create(Footer);
-    footer.* = .{ .left = "", .right = right_text, .notice = if (notice_line != null) right_text else null, .style = self.facts.style, .fill = self.facts.edge };
+    footer.* = .{ .left = "", .right = right_text, .notice = if (notice_line != null) right_text else null, .style = self.facts.style, .fill = self.facts.fill };
     if (notice) |text| {
         var tone = self.facts.style;
         if (text.tone == .attention) tone.fg = self.status.attention.fg;
@@ -273,16 +275,16 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const room = right_col -| gap -| @as(u16, @intCast(ctx.stringWidth(prefix)));
     const buffer = try ctx.arena.create([chrome.facts_bytes]u8);
     const spans = self.facts.identity.spans(buffer, room, self.facts.method);
-    const trail: []const u8 = if (gap != 0) " " else "";
-    footer.left = try std.fmt.allocPrint(ctx.arena, "{s}{s}{s}", .{ prefix, spans.text, trail });
+    footer.left = try std.fmt.allocPrint(ctx.arena, "{s}{s} ", .{ prefix, spans.text });
     var surface = try footer.widget().draw(ctx);
     surface.widget = .{ .userdata = self, .drawFn = drawFooter, .eventHandler = footerEvent };
     if (surface.size.width == 0 or surface.size.height == 0) return surface;
     const children = try ctx.arena.alloc(vxfw.SubSurface, keys.len + spans.len + 1);
     var count: usize = 0;
-    if (!self.list_visible and right_col > 1) {
+    const back_col: u16 = 3; // after the "── " lead
+    if (!self.list_visible and right_col > back_col) {
         self.facts.back.label = "‹";
-        children[count] = try footerChip(&self.facts.back, self.facts.style, self.facts.method, ctx, 1, 1);
+        children[count] = try footerChip(&self.facts.back, self.facts.style, self.facts.method, ctx, back_col, 1);
         count += 1;
     }
     var identity_col: usize = ctx.stringWidth(prefix);
@@ -374,14 +376,14 @@ fn clickAt(frame: vxfw.Surface, arena: std.mem.Allocator, ctx: *vxfw.EventContex
     try target.handleEvent(ctx, .{ .mouse = release });
 }
 
-/// The footer's text with its trailing gap cells removed; gaps show the bottom edge glyph, not spaces.
+/// The footer's text with its trailing gap cells removed; gaps show the box's bottom rule glyph, not spaces.
 fn trimFill(text: []const u8) []const u8 {
     var end = text.len;
     while (end > 0) {
         if (text[end - 1] == ' ') {
             end -= 1;
-        } else if (std.mem.endsWith(u8, text[0..end], "▔")) {
-            end -= "▔".len;
+        } else if (std.mem.endsWith(u8, text[0..end], "─")) {
+            end -= "─".len;
         } else break;
     }
     return text[0..end];
@@ -418,9 +420,9 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     self.place(&screen, &input, view);
     try std.testing.expect(screen.tail == null and screen.marker != null);
     const live = try screen.widget().draw(draw);
-    try clickAt(live, arena.allocator(), &ctx, 22, 2);
+    try clickAt(live, arena.allocator(), &ctx, 22, 3); // the back chip sits at column 3, after the "── " lead and the "‹" gap
     try clickAt(live, arena.allocator(), &ctx, 22, 55);
-    try clickAt(live, arena.allocator(), &ctx, 22, 74);
+    try clickAt(live, arena.allocator(), &ctx, 22, 66); // the stop chip sits inside the 71-cell footer, before its right corner
     try std.testing.expectEqual(@as(usize, 0), recorder.clicked.get(.status_page));
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.back));
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.key));
@@ -616,13 +618,14 @@ test "SessionChrome footer keeps identity left and active keys right, with back 
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} };
         const footer = try input.facts.draw(ctx);
         try std.testing.expectEqual(@as(u16, 1), footer.size.height);
-        try std.testing.expectEqualStrings(" ", footer.readCell(0, 0).char.grapheme);
-        try std.testing.expectEqualStrings(if (list_visible) "m" else "‹", footer.readCell(1, 0).char.grapheme);
+        try std.testing.expectEqualStrings("─", footer.readCell(0, 0).char.grapheme);
+        try std.testing.expectEqualStrings("─", footer.readCell(1, 0).char.grapheme);
+        try std.testing.expectEqualStrings(if (list_visible) "m" else "‹", footer.readCell(3, 0).char.grapheme);
         try std.testing.expectEqualStrings("p", footer.readCell(width - 2, 0).char.grapheme);
         // The right text's trailing padding is text, so it paints a space over the edge line; gaps between items show the fill.
         try std.testing.expectEqualStrings(" ", footer.readCell(width - 1, 0).char.grapheme);
         try std.testing.expectEqualStrings("", self.state.text);
-        if (!list_visible) try clickAt(footer, arena.allocator(), &events, 0, 1);
+        if (!list_visible) try clickAt(footer, arena.allocator(), &events, 0, 3);
         try clickAt(footer, arena.allocator(), &events, 0, width - 2);
     };
     try std.testing.expectEqual(@as(usize, 2), recorder.clicked.get(.back));
@@ -676,10 +679,10 @@ test "SessionChrome footer right side shows stop, else context, on the bottom ed
         try std.testing.expect(session_line.cells(shown, .unicode) <= width);
         try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+x") == null);
         if (width >= 40) {
-            const prefix = if (list_visible) " " else " ‹ ";
+            const prefix = if (list_visible) "── " else "── ‹ ";
             try std.testing.expect(std.mem.startsWith(u8, shown, try std.fmt.allocPrint(arena.allocator(), "{s}model · high", .{prefix})));
             // A gap between the identity and the right side shows the bottom edge glyph in the edge's own style.
-            const edge = widget_style.edge(caps, .bottom, false);
+            const edge = widget_style.frame(caps, .horizontal, false);
             const gap = footer.readCell(19, 0);
             try std.testing.expectEqualStrings(edge.char.grapheme, gap.char.grapheme);
             try std.testing.expectEqualDeep(edge.style, gap.style);
@@ -754,8 +757,9 @@ test "SessionChrome footer keeps the input gutter beside the visible list" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const footer = try drawFooter(&self, .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 99, .height = 1 }, .cell_size = .{} });
-    try std.testing.expectEqualStrings(" ", footer.readCell(0, 0).char.grapheme);
-    try std.testing.expectEqualStrings("g", footer.readCell(1, 0).char.grapheme);
+    try std.testing.expectEqualStrings("─", footer.readCell(0, 0).char.grapheme);
+    try std.testing.expectEqualStrings("─", footer.readCell(1, 0).char.grapheme);
+    try std.testing.expectEqualStrings("g", footer.readCell(3, 0).char.grapheme);
     for (footer.buffer) |cell| try std.testing.expect(!std.mem.eql(u8, cell.char.grapheme, "‹"));
 }
 
@@ -771,7 +775,7 @@ test "SessionChrome footer identity covers list visibility context threshold and
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
         for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
         const shown = trimFill(text.written());
-        const prefix = if (list_visible) " " else " ‹ ";
+        const prefix = if (list_visible) "── " else "── ‹ ";
         try std.testing.expect(std.mem.startsWith(u8, shown, try std.fmt.allocPrint(arena.allocator(), "{s}model · high", .{prefix})));
         if (left <= 50) {
             try std.testing.expect(std.mem.endsWith(u8, shown, try std.fmt.allocPrint(arena.allocator(), "{d}% context left", .{left})));
@@ -808,7 +812,7 @@ test "SessionChrome footer with no facts still draws one clickable row at both l
         try std.testing.expectEqual(width, footer.size.width);
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
         for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
-        try std.testing.expectEqualStrings(if (list_visible) "" else "‹", std.mem.trim(u8, text.written(), " "));
+        try std.testing.expectEqualStrings(if (list_visible) "──" else "── ‹", std.mem.trim(u8, text.written(), " "));
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         defer ctx.cmds.deinit(arena.allocator());
         const info_before = recorder.clicked.get(.status_page);
@@ -831,15 +835,16 @@ test "Session chrome back control exists only while the shell hides the list" {
     for ([_]bool{ true, false, true, false }) |list_visible| {
         self.place(&screen, &input, .{ .caps = .{ .width = .unicode }, .width = 80, .list_visible = list_visible, .facts = .{ .current = .{ .model = "gpt-5.5", .effort = .low, .context = session_line.Context.atLeft(100) } } });
         const row = try input.facts.draw(draw);
+        // The lead "── " puts the model at column 3; the hidden list's "‹ " pushes it to column 5, with the back chip at column 3.
         if (list_visible) {
-            try std.testing.expectEqualStrings("g", row.readCell(1, 0).char.grapheme);
+            try std.testing.expectEqualStrings("g", row.readCell(3, 0).char.grapheme);
             try std.testing.expectEqual(@as(usize, 2), row.children.len);
         } else {
-            try std.testing.expectEqualStrings("g", row.readCell(3, 0).char.grapheme);
+            try std.testing.expectEqualStrings("g", row.readCell(5, 0).char.grapheme);
             try std.testing.expectEqualStrings("‹", row.children[0].surface.readCell(0, 0).char.grapheme);
         }
         const before = recorder.clicked.get(.back);
-        const press: vaxis.Mouse = .{ .col = 1, .row = 0, .button = .left, .mods = .{}, .type = .press };
+        const press: vaxis.Mouse = .{ .col = 3, .row = 0, .button = .left, .mods = .{}, .type = .press };
         var release = press;
         release.type = .release;
         try @import("testing/app_events.zig").mouse(&ctx, row, press);
@@ -883,7 +888,7 @@ test "SessionChrome model and effort words are independent controls beside the i
         try std.testing.expectEqual(@as(usize, self.facts.model.width()) + self.facts.effort.width(), cells);
         try std.testing.expectEqual(@as(usize, 0), recorder.clicked.get(.back));
         if (!list_visible) {
-            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, footer, .{ .row = 0, .col = 1, .button = .left, .mods = .{}, .type = kind });
+            for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| try @import("testing/app_events.zig").mouse(&ctx, footer, .{ .row = 0, .col = 3, .button = .left, .mods = .{}, .type = kind });
             try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.back));
         }
     };
@@ -936,11 +941,11 @@ test "SessionChrome identity chips preserve cells and clicks for every terminal 
         const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} };
         const footer = try drawFooter(&self, draw);
         var terminal: vaxis.Screen = .{ .width = width, .height = 1, .width_method = method, .buf = try arena.allocator().alloc(vaxis.Cell, width) };
-        @memset(terminal.buf, self.facts.edge);
+        @memset(terminal.buf, self.facts.fill);
         try footer.render(.{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 1, .screen = &terminal }, self.facts.model.widget());
         for (footer.buffer, terminal.buf) |expected, actual| {
             // Gap cells are the fill, which a chip may cover with its own blank cells or a wide grapheme's continuation.
-            if (std.mem.eql(u8, expected.char.grapheme, self.facts.edge.char.grapheme)) continue;
+            if (std.mem.eql(u8, expected.char.grapheme, self.facts.fill.char.grapheme)) continue;
             try std.testing.expectEqualStrings(expected.char.grapheme, actual.char.grapheme);
             try std.testing.expectEqual(expected.char.width, actual.char.width);
         }
@@ -1003,10 +1008,11 @@ test "SessionChrome drawn field identity survives a newer model and nonbutton wo
     defer arena.deinit();
     const footer = try drawFooter(&self, .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 1 }, .cell_size = .{} });
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-    try clickAt(footer, arena.allocator(), &ctx, 0, 6);
+    // The lead "── " puts "model" at columns 3 to 7; column 8 is the gap after it, which is words, not a button.
+    try clickAt(footer, arena.allocator(), &ctx, 0, 8);
     try std.testing.expectEqual(@as(usize, 0), recorder.clicked.get(.model));
     try std.testing.expectEqual(@as(usize, 0), recorder.clicked.get(.effort));
-    try clickAt(footer, arena.allocator(), &ctx, 0, 1);
+    try clickAt(footer, arena.allocator(), &ctx, 0, 3);
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.model));
     self.facts.identity.current.?.effort = null;
     for (footer.children) |child| if (child.surface.widget.eql(self.facts.effort.widget())) {
@@ -1030,7 +1036,7 @@ test "SessionChrome footer text and button styling cover both widths and applied
         const footer = try drawFooter(&self, draw);
         var text: std.Io.Writer.Allocating = .init(arena.allocator());
         for (footer.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
-        const left = try std.fmt.allocPrint(arena.allocator(), " ‹ m · {s}", .{if (explicit) "low" else "high"});
+        const left = try std.fmt.allocPrint(arena.allocator(), "── ‹ m · {s}", .{if (explicit) "low" else "high"});
         try std.testing.expectEqualStrings(left, trimFill(text.written()));
         try std.testing.expect(std.mem.indexOf(u8, text.written(), "alt+i") == null);
         var buttons: usize = 0;

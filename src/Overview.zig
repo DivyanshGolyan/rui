@@ -42,6 +42,7 @@ const session_upgrade = @import("session_upgrade.zig");
 const upgrade_status = @import("upgrade_status.zig");
 const session_chrome = @import("session_chrome.zig");
 const SessionFrontend = @import("SessionFrontend.zig");
+const ConversationViewport = @import("ConversationViewport.zig");
 const session_reads = @import("session_reads.zig");
 const SessionInput = @import("SessionInput.zig");
 const SessionScreen = @import("SessionScreen.zig");
@@ -6580,10 +6581,12 @@ fn sidebarLateListing() !void {
             const last_content_row = height - @as(u16, if (height <= 24) 1 else 2);
             if (height > 24) try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(height - 1), " "));
             const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
-            // The box's footer edge is the last content row; its top edge sits above the typing rows, lifted by a multi-line draft.
+            // The box's footer rule is the last content row; its top rule sits above the typing rows, lifted by a multi-line draft.
             const box_rows: u16 = if (draft.len == 0) 3 else 5;
-            // An open info panel grows the box upward past the rule, so its top edge is not seated there.
-            if (!panel) try std.testing.expectEqualStrings(if (unicode) "▁" else "-", shown.screen.readCell(chat_column + 1, last_content_row + 1 - box_rows).?.char.grapheme);
+            // The box is the feed column of the chat pane, so its top rule starts at that column's left edge.
+            const box_left = chat_column + ConversationViewport.composerColumn(width - chat_column).x;
+            // An open info panel grows the box upward past the rule, so its top rule is not seated there.
+            if (!panel) try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(box_left + 1, last_content_row + 1 - box_rows).?.char.grapheme);
             if (width >= Root.split_at) {
                 // The sidebar divider stays on the row above the typing row, whatever the draft.
                 try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(0, last_content_row - 2).?.char.grapheme);
@@ -6619,8 +6622,9 @@ fn sidebarLateListing() !void {
         const row: u16 = if (mode == .unconfirmed or mode == .rejected) 25 else 26;
         const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
         try std.testing.expectEqual(row, overview.root.bottom.rule.?);
-        // An open info panel grows the box upward past the rule, so its top edge is not seated there.
-        if (mode != .info) try std.testing.expectEqualStrings(if (overview.caps.unicode) "▁" else "-", shown.screen.readCell(chat_column + 1, row).?.char.grapheme);
+        // An open info panel grows the box upward past the rule, so its top rule is not seated there.
+        const box_left = chat_column + ConversationViewport.composerColumn(width - chat_column).x;
+        if (mode != .info) try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
         if (mode == .notice) try std.testing.expect(std.mem.indexOf(u8, try shown.line(28), "Copied 3 lines") != null);
         if (mode == .unconfirmed) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Decision not confirmed") != null);
         if (mode == .rejected) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Rejected") != null);
@@ -6641,7 +6645,9 @@ fn sidebarLateListing() !void {
         defer shown.deinit();
         const bottom = overview.root.bottom;
         if (bottom.rule) |row| {
-            try std.testing.expectEqualStrings(if (overview.caps.unicode) "▁" else "-", shown.screen.readCell(Root.list_width + 2, row).?.char.grapheme);
+            // The open line box's bottom rule runs along the feed column, from its left edge.
+            const box_left = Root.list_width + 1 + ConversationViewport.composerColumn(140 - Root.list_width - 1).x;
+            try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
             try std.testing.expectEqualStrings("─", shown.screen.readCell(0, row).?.char.grapheme);
             try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
         } else {

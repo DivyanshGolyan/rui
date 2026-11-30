@@ -13,28 +13,27 @@ pub fn line(caps: Caps, which: Line) vaxis.Cell {
     return rule.cell(caps.unicode, which, of(caps, .{ .colour = .rule }));
 }
 
-/// An exact edge cell outside a fill: indigo while `lit` (the keyboard is here), the thread colour otherwise.
-pub fn edge(caps: Caps, side: rule.Side, lit: bool) vaxis.Cell {
-    return rule.edge(caps.unicode, side, of(caps, .{ .colour = if (lit) .ink else .rule }));
+/// A line of the open box: the thread colour, or indigo while `lit` (the keyboard is here).
+pub fn frame(caps: Caps, which: rule.Line, lit: bool) vaxis.Cell {
+    return rule.cell(caps.unicode, which, of(caps, .{ .colour = if (lit) .ink else .rule }));
 }
 
-test "edge cells are the exact-edge glyph for each side, indigo when lit and thread-coloured otherwise" {
-    const sides = [_]rule.Side{ .top, .bottom, .left, .right };
-    for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ false, true }) |unicode| for ([_]bool{ false, true }) |lit| for (sides) |side| {
+test "frame cells are the box glyph for each line, indigo when lit and thread-coloured otherwise" {
+    const lines = [_]rule.Line{ .horizontal, .vertical, .top_right, .bottom_right };
+    for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ false, true }) |unicode| for ([_]bool{ false, true }) |lit| for (lines) |which| {
         const caps: Caps = .{ .depth = depth, .unicode = unicode };
-        const cell = edge(caps, side, lit);
-        const glyph: []const u8 = switch (side) {
-            .top => if (unicode) "▁" else "-",
-            .bottom => if (unicode) "▔" else "-",
-            .left => if (unicode) "▕" else "|",
-            .right => if (unicode) "▏" else "|",
+        const cell = frame(caps, which, lit);
+        const glyph: []const u8 = switch (which) {
+            .horizontal => if (unicode) "─" else "-",
+            .vertical => if (unicode) "│" else "|",
+            .top_right => if (unicode) "╮" else "+",
+            .bottom_right => if (unicode) "╯" else "+",
         };
         try std.testing.expectEqualStrings(glyph, cell.char.grapheme);
         try std.testing.expectEqual(1, cell.char.width);
         const colour: vaxis.Style = of(caps, .{ .colour = if (lit) .ink else .rule });
         try std.testing.expectEqual(colour.fg, cell.style.fg);
         try std.testing.expectEqual(of(caps, .{}).bg, cell.style.bg);
-        if (depth == .none) try std.testing.expectEqual(edge(caps, side, !lit).style.fg, cell.style.fg);
     };
 }
 
@@ -46,6 +45,8 @@ test "line rules are solid in the thread colour in every capability" {
             const glyph = switch (which) {
                 .horizontal => if (unicode) "─" else "-",
                 .vertical => if (unicode) "│" else "|",
+                .top_right => if (unicode) "╮" else "+",
+                .bottom_right => if (unicode) "╯" else "+",
             };
             try std.testing.expectEqualStrings(glyph, cell.char.grapheme);
             try std.testing.expectEqual(1, cell.char.width);

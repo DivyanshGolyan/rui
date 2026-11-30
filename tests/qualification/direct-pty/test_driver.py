@@ -62,9 +62,12 @@ class NavigationTests(unittest.TestCase):
                 for split in (False, True):
                     for right in ("alt+i info", "! Unknown command /nosuch"):
                         with self.subTest(persistent=persistent, draft=draft, split=split, right=right):
-                            feed = 24 - 1 - len(persistent) - 3 - 1
-                            lines = (["history"] * feed + ["", "─" * 46, " › " + draft, "─" * 46]
-                                     + [" ‹ Archived    " + right] + persistent)
+                            feed = 24 - len(persistent) - 4
+                            # The open line box: a top rule ending in ╮, the text row with │ at the right edge, and the
+                            # bottom rule carrying the footer inline and closing with ─╯.
+                            bottom = "── ‹ Archived " + "─" * (46 - 14 - len(right) - 4) + " " + right + " ─╯"
+                            lines = (["history"] * feed + ["", "─" * 45 + "╮", ("› " + draft).ljust(45) + "│", bottom]
+                                     + persistent)
                             if split:
                                 lines = [" " * 40 + "│" + line for line in lines]
                             screen = "\n".join(lines)
@@ -76,7 +79,7 @@ class NavigationTests(unittest.TestCase):
                             self.assertEqual(status(screen), "\n".join(persistent))
                             self.assertIn(f";{24 - len(persistent)}M".encode(), footer_click(screen, column=1))
                             self.assertIn(f";{24 - len(persistent)}M".encode(), footer_click(screen, marker="Archived"))
-                            self.assertFalse(composing(screen.replace("─", " "), draft))
+                            self.assertFalse(composing(screen.replace("╮", " "), draft))
 
     def test_chat_info_observes_fields_footer_and_fitted_folder(self):
         with patch.object(sys, "argv", [sys.argv[0], sys.executable]):

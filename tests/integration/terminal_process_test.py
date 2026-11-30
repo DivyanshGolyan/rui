@@ -89,40 +89,45 @@ class TerminalProcessTest(unittest.TestCase):
 
 
     def test_composer_box_follows_rendered_edges(self):
-        from human_cli_fixture import composer_bounds, composer_line, chat_footer_row, footer_click, footer_text, pane_content
-        from terminal_screen import BOX_BOTTOM, BOX_TOP, VERTICAL_DIVIDER
+        from human_cli_fixture import composer_bounds, composer_line, chat_footer_row, footer_click, pane_content
+        from terminal_screen import BOX_BOTTOM_RIGHT, BOX_TOP_RIGHT, HORIZONTAL_RULE, VERTICAL_DIVIDER, footer_text
 
-        # The closed box sits right of the list divider: plain corners, ▁ on the top row, ▔ on the bottom row,
-        # and the footer written over the bottom row's ▔ cells (left facts, right stop chip).
+        # The open line box sits right of the list divider: a top rule ending in ╮, a text row with │ at its right
+        # edge, and a bottom rule ending in ╯ that carries the footer inline (left facts, right stop chip, ─ gaps).
         left = " " * 40
 
         def line(pane):
             return left + VERTICAL_DIVIDER + pane.ljust(32)
 
-        screen = "\n".join((
-            line(" feed text"),
-            line(" " + BOX_TOP * 30 + " "),
-            line(" › literal │ and +"),
-            line(" model · low" + BOX_BOTTOM * 8 + "▪ stop "),
-            line(" model · low"),
-        ))
+        def bottom(width, facts, chip):
+            lead = "── " + facts + " "
+            tail = " " + chip + " " + HORIZONTAL_RULE + BOX_BOTTOM_RIGHT
+            return lead + HORIZONTAL_RULE * (width - len(lead) - len(tail)) + tail
+
+        top = HORIZONTAL_RULE * 31 + BOX_TOP_RIGHT
+        text = "› literal │ and +".ljust(31) + VERTICAL_DIVIDER
+        screen = "\n".join((line(" feed text"), line(top), line(text), line(bottom(32, "model · low", "▪ stop"))))
         self.assertEqual(composer_bounds(screen), (1, 3))
-        self.assertEqual(composer_line(screen, 2).rstrip(), " › literal │ and +")
+        self.assertEqual(composer_line(screen, 2).rstrip(), text)
         self.assertEqual(chat_footer_row(screen), 3)
-        self.assertEqual(footer_text(screen), "model · low" + " " * 8 + "▪ stop")
-        self.assertEqual(footer_click(screen, marker="model"), b"\x1b[<0;43;4M\x1b[<0;43;4m")
+        # The 7-cell gap reads as spaces: one from the lead's trailing space, seven from the gap, one from the chip's lead.
+        self.assertEqual(footer_text(screen), "model · low" + " " * 9 + "▪ stop")
+        self.assertEqual(footer_click(screen, marker="model"), b"\x1b[<0;45;4M\x1b[<0;45;4m")
         self.assertEqual(footer_click(screen, column=70), b"\x1b[<0;71;4M\x1b[<0;71;4m")
         with self.assertRaises(AssertionError):
             footer_click(screen, column=73)
-        self.assertEqual(pane_content(BOX_TOP * 46), BOX_TOP * 46)
-        self.assertIsNone(composer_bounds("\n".join((line(" " + BOX_TOP * 30 + " "), line(" › draft")))))
-        narrow = "\n".join((" " + BOX_TOP * 44 + " ", " › literal │ and +", " " + BOX_BOTTOM * 2 + " model · low" +
-                             BOX_BOTTOM * 2 + " "))
+        self.assertEqual(pane_content(top), top)
+        self.assertIsNone(composer_bounds("\n".join((line(top), line("› draft")))))
+        narrow = "\n".join((
+            HORIZONTAL_RULE * 19 + BOX_TOP_RIGHT,
+            "› literal │ and +".ljust(19) + VERTICAL_DIVIDER,
+            bottom(20, "low", "▪ stop"),
+        ))
         self.assertEqual(composer_bounds(narrow), (0, 2))
-        self.assertEqual(composer_line(narrow, 1), " › literal │ and +")
+        self.assertEqual(composer_line(narrow, 1), "› literal │ and +".ljust(19) + VERTICAL_DIVIDER)
         self.assertEqual(chat_footer_row(narrow), 2)
-        self.assertEqual(footer_text(narrow), "model · low")
-        self.assertIsNone(composer_bounds(BOX_TOP * 20 + "x\n" + BOX_TOP * 20))
+        self.assertEqual(footer_text(narrow), "low" + " " * 5 + "▪ stop")
+        self.assertIsNone(composer_bounds(HORIZONTAL_RULE * 20 + "x\n" + HORIZONTAL_RULE * 20))
 
     def test_split_pane_row_handles_rendered_dividers_and_unsplit_text(self):
         from human_cli_fixture import split_pane_row

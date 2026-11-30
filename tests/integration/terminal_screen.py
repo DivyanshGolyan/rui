@@ -12,9 +12,9 @@ HORIZONTAL_RULE = "─"
 VERTICAL_DIVIDER = "│"
 # Rules and dividers drawn before the solid glyphs; old recipes and frames still carry them.
 LEGACY_HORIZONTAL_RULE = "┄"
-# The closed composer box: its top edge is ▁ and its bottom edge ▔, the footer sitting on the bottom row.
-BOX_TOP = "▁"
-BOX_BOTTOM = "▔"
+# The composer is an open line box: its top rule ends in ╮, its bottom rule in ╯, and its footer sits on the bottom rule.
+BOX_TOP_RIGHT = "╮"
+BOX_BOTTOM_RIGHT = "╯"
 LEGACY_VERTICAL_DIVIDER = "┆"
 RULE_GLYPHS = (HORIZONTAL_RULE, LEGACY_HORIZONTAL_RULE, "-")
 DIVIDER_GLYPHS = (VERTICAL_DIVIDER, LEGACY_VERTICAL_DIVIDER, "|")
@@ -42,6 +42,41 @@ def split_pane_row(row, column=None):
             break
     return "", "", row
 
+
+def pane_content(row):
+    return split_pane_row(row)[2]
+
+
+def composer_line(screen, y):
+    lines = screen.split("\n")
+    return pane_content(lines[y]) if y < len(lines) else ""
+
+
+def composer_bounds(screen):
+    """Rows of the composer's top and bottom rules: the top ends in ╮ and the bottom in ╯, the footer on the bottom row.
+    Without those corners (a permission card, ASCII) the last two uniform rule rows bound it."""
+    lines = screen.split("\n")
+    tops = [index for index in range(len(lines)) if composer_line(screen, index).rstrip().endswith(BOX_TOP_RIGHT)]
+    if tops:
+        bottoms = [index for index in range(tops[-1] + 1, len(lines))
+                   if composer_line(screen, index).rstrip().endswith(BOX_BOTTOM_RIGHT)]
+        return (tops[-1], bottoms[0]) if bottoms else None
+    rules = [index for index in range(len(lines))
+             if len(set(composer_line(screen, index))) == 1 and composer_line(screen, index)[0] in RULE_GLYPHS]
+    return tuple(rules[-2:]) if len(rules) >= 2 else None
+
+
+def chat_footer_row(screen):
+    bounds = composer_bounds(screen)
+    assert bounds is not None, ("composer rules", screen)
+    # The footer sits on the box's bottom rule; a rule-bounded composer keeps its footer row below.
+    return bounds[1] if composer_line(screen, bounds[1]).rstrip().endswith(BOX_BOTTOM_RIGHT) else bounds[1] + 1
+
+
+def footer_text(screen):
+    """The composer's inline footer as a reader sees it: the lead rule and the closing ─╯ dropped, rule gaps as spaces."""
+    inline = composer_line(screen, chat_footer_row(screen)).rstrip().removesuffix(BOX_BOTTOM_RIGHT)
+    return re.sub(HORIZONTAL_RULE + "+", lambda match: " " * len(match.group()), inline.strip(" " + HORIZONTAL_RULE))
 
 
 LIMIT = 1024 * 1024
@@ -79,7 +114,8 @@ def names_chat(title, label):
 
 
 def chat_footer_shown(frame):
-    return any(line == " ‹" or line.startswith(" ‹ ") for line in frame.split("\n"))
+    """A chat's composer is on screen with its footer on the bottom rule."""
+    return composer_bounds(frame) is not None and footer_text(frame) != ""
 
 
 def shown(text, screen):

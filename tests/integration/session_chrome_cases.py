@@ -1,4 +1,4 @@
-from terminal_screen import BOX_BOTTOM, VERTICAL_DIVIDER
+from terminal_screen import BOX_BOTTOM_RIGHT, HORIZONTAL_RULE, VERTICAL_DIVIDER, footer_text
 import json
 import os
 import select
@@ -21,7 +21,6 @@ from human_cli_fixture import (
     composer_line,
     composer_bounds,
     chat_footer_row,
-    footer_text,
     conversation_text,
     keyed_frame,
     model_choice_frame,
@@ -52,12 +51,6 @@ def status(screen):
 
 def footer(screen):
     return footer_text(screen)
-
-
-def top_edge(screen):
-    bounds = composer_bounds(screen)
-    assert bounds is not None, ("composer rules", screen)
-    return composer_line(screen, bounds[0])
 
 
 def transcript_rows(screen):
@@ -153,13 +146,15 @@ class Chrome:
 
 
 def composing(screen, draft):
-    shown = [composer_line(screen, index) for index in range(len(rows(screen)))]
+    """The composer's one text row reads `› draft` (or the placeholder) between the rules, with the │ at its right edge."""
     bounds = composer_bounds(screen)
-    expected = {(" › " + draft).rstrip()}
+    if bounds is None or bounds[1] != bounds[0] + 2:
+        return False
+    text = composer_line(screen, bounds[0] + 1).rstrip().removesuffix(VERTICAL_DIVIDER).strip()
+    expected = {("› " + draft).strip()}
     if not draft:
-        expected.add(" › What shall we work on?")
-    return (bounds is not None and bounds[1] == bounds[0] + 2
-            and shown[bounds[0] + 1].rstrip() in expected)
+        expected.add("› What shall we work on?")
+    return text in expected
 
 
 def composing_lines(screen, first, second):
@@ -205,7 +200,7 @@ def activity_case():
         master, caller, _ = chrome.open(session, lambda screen: "SEED-ANSWER" in screen)
         try:
             idle = settle_screen(master, quiet=0.5)
-            assert "‹ " in top_edge(idle) and "▪ stop" not in footer(idle) and "◝" not in idle, idle
+            assert footer(idle).startswith("‹ ") and "▪ stop" not in footer(idle) and "◝" not in idle, idle
             os.write(master, b"HOLD-QUESTION\r")
             release.set()
             running = chrome.frame(master, b"", lambda screen: "◝ Held call · " in screen)
@@ -216,7 +211,7 @@ def activity_case():
             assert transcript_rows(running)[bottom - 1].startswith("◝ Held call · ") and not rows(running)[bottom].strip(), running
             assert tail[-1].removeprefix("◝ Held call · ").rstrip("s").isdigit(), running
             last = footer(running)
-            assert "‹ " in top_edge(running) and last.endswith("▪ stop") and len(composer_line(running, chat_footer_row(running)).rstrip()) == 79, running
+            assert last.startswith("‹ ") and last.endswith("▪ stop") and len(composer_line(running, chat_footer_row(running)).rstrip()) == 73, running
             admissions = []
             for index in range(3):
                 text = f"WAITING-{index}\nsecond line {index}"
@@ -249,7 +244,7 @@ def activity_case():
             (chrome.workspace / "release").write_text("")
             done = chrome.frame(master, b"", lambda screen: "HELD-DONE" in screen
                 and "◌" not in screen and "◝" not in screen, timeout=30)
-            assert "‹ " in top_edge(done) and "▪ stop" not in footer(done), done
+            assert footer(done).startswith("‹ ") and "▪ stop" not in footer(done), done
             order = [done.count(f"› WAITING-{i}") for i in range(3)]
             assert order == [1, 1, 1], done
             positions = [done.index(f"› WAITING-{i}") for i in range(3)]
@@ -514,8 +509,8 @@ def assert_plain_panel(master, screen, *, left=None):
     if left is not None:
         assert footer(screen).split() == left.split() + ["esc"], screen
         for cell in pane_cells(chat_footer_row(screen)):
-            # The bottom edge's own fill keeps the edge colour; only the footer's text takes the plain style.
-            assert cell.data in (BOX_BOTTOM, " ") or frame.colors(cell)[1] == plain, screen
+            # The bottom rule keeps the rule colour; only the footer's text takes the plain style.
+            assert cell.data in (HORIZONTAL_RULE, BOX_BOTTOM_RIGHT, " ") or frame.colors(cell)[1] == plain, screen
     backgrounds = set()
     for index in range(bounds[0] + 1, prompt):
         line = composer_line(screen, index)
