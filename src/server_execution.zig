@@ -1601,9 +1601,9 @@ fn advanceBash(run: *Run, slots: []ExecutionSlot, workspace: *Workspace) bool {
     var made_progress = false;
     for (slots) |*slot| switch (slot.*) {
         .bash => |*active| {
-            const was_running = active.execution.lifecycle.process == .running;
+            const was_running = active.execution.lifecycle.view().phase == .running;
             const service = active.execution.service(bashScratch(run), &workspace.bash_window);
-            if (was_running and active.execution.lifecycle.process != .running) {
+            if (was_running and active.execution.lifecycle.view().phase != .running) {
                 run.shared.store.revokeActionSender(active.attempt.binding) catch |err| {
                     _ = failBash(run, slot, "Bash sender retirement", err);
                 };

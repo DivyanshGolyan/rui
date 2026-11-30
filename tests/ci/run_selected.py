@@ -27,6 +27,8 @@ def main():
     materialization.add_argument("--in-place", action="store_true", help="Compile and execute one Linux PR batch together")
     parser.add_argument("--parallel-clock-witnesses", action="store_true",
                         help="Run the two independent real-clock witnesses together when both are selected")
+    parser.add_argument("--execution-processes-only", action="store_true",
+                        help="Run the process portion of full execution with the other selected targets")
     parser.add_argument("--retry", action="store_true",
                         help="Rerun a failed batch once; the selector allows it only without strict paths")
     parser.add_argument("--quarantine", choices=("off", "admission", "promotion"), default="off",
@@ -36,7 +38,10 @@ def main():
     targets = json.loads(args.targets)
     if args.parallel_clock_witnesses and not args.ci_artifacts:
         parser.error("Concurrent clock witnesses require verified compiled inputs")
-    batches = execution_batches(targets, args.check_part, parallel_clock_witnesses=args.parallel_clock_witnesses)
+    if args.execution_processes_only and args.check_part not in {"execution", "both"}:
+        parser.error("The process portion requires the full execution part")
+    batches = execution_batches(targets, args.check_part, parallel_clock_witnesses=args.parallel_clock_witnesses,
+                                execution_processes_only=args.execution_processes_only)
     if args.in_place:
         if not pr_ci() or args.check_part != "all" or len(batches) != 1:
             parser.error("In-place acceptance requires one whole Linux PR batch")

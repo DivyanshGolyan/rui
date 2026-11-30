@@ -6,6 +6,7 @@ const store_core = @import("../Store.zig");
 const transition = @import("../transition.zig");
 const Store = store_core.Store;
 const action_domain = @import("../domain/action.zig");
+const sourced_input = @import("../domain/sourced_input.zig");
 const rules = @import("../rules/rule.zig");
 const evaluator = @import("../rules/eval.zig");
 const sqlite = @import("../sqlite.zig");
@@ -415,15 +416,35 @@ const StopAnswer = enum { yes, no, unknown };
 
 const cell_domain = [_]?i64{ null, 1, 2 };
 
-/// The row whose cells are the base-3 digits of `index` over `cell_domain`.
-fn stopCells(comptime width: usize, index: usize) [width]?i64 {
-    var cells: [width]?i64 = undefined;
+/// The row whose cell `at` takes `domains[at]`: `index` is read in mixed radix, the first column lowest.
+fn cellsOver(comptime domains: []const []const ?i64, index: usize) [domains.len]?i64 {
+    var cells: [domains.len]?i64 = undefined;
     var rest = index;
-    for (&cells) |*cell| {
-        cell.* = cell_domain[rest % cell_domain.len];
-        rest /= cell_domain.len;
+    inline for (domains, 0..) |domain, at| {
+        cells[at] = domain[rest % domain.len];
+        rest /= domain.len;
     }
     return cells;
+}
+
+/// The number of rows `cellsOver` reads, one per index.
+fn cellCount(comptime domains: []const []const ?i64) usize {
+    comptime var count: usize = 1;
+    inline for (domains) |domain| count *= domain.len;
+    return count;
+}
+
+/// `width` copies of `cell_domain`, one per column.
+fn cellDomains(comptime width: usize) [width][]const ?i64 {
+    var domains: [width][]const ?i64 = undefined;
+    for (&domains) |*domain| domain.* = &cell_domain;
+    return domains;
+}
+
+/// The row whose cells are the base-3 digits of `index` over `cell_domain`.
+fn stopCells(comptime width: usize, index: usize) [width]?i64 {
+    const domains = comptime cellDomains(width);
+    return cellsOver(&domains, index);
 }
 
 /// Index 0 is no row at all; index n > 0 is the row `stopCells(width, n - 1)`.
@@ -628,7 +649,8 @@ fn StopProbe(comptime from: []const u8, comptime rule: rules.Expr) type {
         }
 
         /// Answers the rule over the fixture's world, failing if SQLite and the evaluator disagree on it.
-        fn answer(self: *const Self, fixture: *const StopFixture, end: ?i64, bind_end: bool) !StopAnswer {
+        /// `Fixture` is any world with `tables()` and `dump()`.
+        fn answer(self: *const Self, fixture: anytype, end: ?i64, bind_end: bool) !StopAnswer {
             const tables = fixture.tables();
             const world: evaluator.World = .{ .tables = &tables };
             const bound = [_]evaluator.Value{stopValue(end)};
@@ -732,4 +754,127 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
 
     // 40320 actionStopped + 7380 admission sessionStopped + 12096 stopCompleted worlds.
     try std.testing.expectEqual(@as(usize, 59796), worlds);
+}
+
+// SH-180: the consistent-input rule, over the outer Message row and the Operation and action-value rows it reads.
+// Each column takes its own domain; the Message row is always present, the other two tables hold zero or one row.
+
+/// source_kind: NULL, 1, 2 or 4. 1 and 2 both fail `= 4`, so they answer alike; 4 is the action-value branch.
+const consistent_kind_domain = [_]?i64{ null, 1, 2, 4 };
+/// background_position and resolution_code are only tested for NULL.
+const consistent_flag_domain = [_]?i64{ null, 1 };
+
+/// Keys that must equal a value on the other side: 1 or 2, so a mismatch is a definite 2 against 1.
+const consistent_ref_domain = [_]?i64{ 1, 2 };
+/// Keys the rule compares against a single value on the other side.
+const consistent_fixed_domain = [_]?i64{1};
+
+/// Message: source_action_id, session_ref, content_id, source_kind, admission_id.
+const consistent_outer_domains = [_][]const ?i64{ &cell_domain, &consistent_fixed_domain, &consistent_fixed_domain, &consistent_kind_domain, &consistent_fixed_domain };
+/// Operation: action_id, session_ref, background_position, resolution_code, resolution_content_id.
+const consistent_operation_domains = [_][]const ?i64{ &consistent_ref_domain, &consistent_ref_domain, &consistent_flag_domain, &consistent_flag_domain, &cell_domain };
+/// Action value: admission_id, action_id, content_id.
+const consistent_value_domains = [_][]const ?i64{ &consistent_ref_domain, &consistent_ref_domain, &cell_domain };
+
+const ConsistentOuter = StopRelation("outer_message", &.{ "source_action_id", "session_ref", "content_id", "source_kind", "admission_id" });
+const ConsistentOperation = StopRelation("action_operation", &.{ "action_id", "session_ref", "background_position", "resolution_code", "resolution_content_id" });
+const ConsistentValue = StopRelation("action_value", &.{ "admission_id", "action_id", "content_id" });
+
+const ConsistentWorld = struct {
+    message: ConsistentOuter,
+    operation: ConsistentOperation,
+    value: ConsistentValue,
+
+    fn open(database: *c.sqlite3) !ConsistentWorld {
+        return .{
+            .message = try ConsistentOuter.open(database),
+            .operation = try ConsistentOperation.open(database),
+            .value = try ConsistentValue.open(database),
+        };
+    }
+
+    fn close(self: *ConsistentWorld) void {
+        self.message.close();
+        self.operation.close();
+        self.value.close();
+    }
+
+    fn tables(self: *const ConsistentWorld) [3]evaluator.Table {
+        return .{ self.message.table(), self.operation.table(), self.value.table() };
+    }
+
+    fn dump(self: *const ConsistentWorld) void {
+        self.message.dump();
+        self.operation.dump();
+        self.value.dump();
+        std.debug.print("\n", .{});
+    }
+};
+
+/// Index 0 is no row; index n > 0 is the row `cellsOver(domains, n - 1)`.
+fn optionalCellsOver(comptime domains: []const []const ?i64, index: usize) ?[domains.len]?i64 {
+    if (index == 0) return null;
+    return cellsOver(domains, index - 1);
+}
+
+/// Equal and both present: SQL `=` is never true for NULL.
+fn sameCell(a: ?i64, b: ?i64) bool {
+    const x = a orelse return false;
+    const y = b orelse return false;
+    return x == y;
+}
+
+/// The source Action's background Operation resolves this Message's source_action_id (the rule's first conjunct, its EXISTS).
+fn resolvedSourceMatches(outer: [5]?i64, operation: ?[5]?i64) bool {
+    const row = operation orelse return false;
+    return sameCell(row[0], outer[0]) and sameCell(row[1], outer[1]) and row[2] != null and row[3] != null and sameCell(row[4], outer[2]);
+}
+
+/// A source_kind 4 Message whose action value and background Operation both match it (the rule's second disjunct).
+fn actionValueSourceMatches(outer: [5]?i64, operation: ?[5]?i64, value: ?[3]?i64) bool {
+    const row = operation orelse return false;
+    const bound = value orelse return false;
+    return outer[3] == 4 and sameCell(bound[0], outer[4]) and sameCell(bound[2], outer[2]) and sameCell(bound[1], row[0]) and sameCell(row[1], outer[1]) and row[2] != null;
+}
+
+test "SH-180 the consistent-input rule answers every small world as SQLite does" {
+    var raw: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(":memory:", &raw));
+    const database = raw.?;
+    defer _ = c.sqlite3_close(database);
+    var world = try ConsistentWorld.open(database);
+    defer world.close();
+    const Probe = StopProbe("outer_message m", sourced_input.actionConsistent("m"));
+    var probe = try Probe.open(database);
+    defer probe.close();
+
+    // 12 Message rows (3 x 1 x 1 x 4 x 1), each with an Operation row absent or one of 48 (2 x 2 x 2 x 2 x 3),
+    // and an action value absent or one of 12 (2 x 2 x 3): 12 x 49 x 13 = 7644 worlds.
+    const outer_count = cellCount(&consistent_outer_domains);
+    const operation_count = cellCount(&consistent_operation_domains) + 1;
+    const value_count = cellCount(&consistent_value_domains) + 1;
+    var family = [3]usize{ 0, 0, 0 };
+    // Yes answers reached through each branch of the rule.
+    var kind4_yes: usize = 0;
+    var resolved_yes: usize = 0;
+    var worlds: usize = 0;
+    for (0..outer_count) |o| for (0..operation_count) |p| for (0..value_count) |v| {
+        const outer = cellsOver(&consistent_outer_domains, o);
+        const operation = optionalCellsOver(&consistent_operation_domains, p);
+        const value = optionalCellsOver(&consistent_value_domains, v);
+        try world.message.set(outer);
+        try world.operation.set(operation);
+        try world.value.set(value);
+        const answer = try probe.answer(&world, null, false);
+        family[@backingInt(answer)] += 1;
+        if (answer == .yes) {
+            if (actionValueSourceMatches(outer, operation, value)) kind4_yes += 1;
+            if (resolvedSourceMatches(outer, operation)) resolved_yes += 1;
+        }
+        worlds += 1;
+    };
+    try expectSplit(family);
+    try std.testing.expect(kind4_yes > 0);
+    try std.testing.expect(resolved_yes > 0);
+    try std.testing.expectEqual(@as(usize, 7644), worlds);
 }

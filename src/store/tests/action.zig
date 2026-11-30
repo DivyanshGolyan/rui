@@ -1608,6 +1608,7 @@ test "background owed stop suppresses final admission across settlement recovery
 
 test "queue records source kinds and source predicates for person peer and action final" {
     const sourced_input = @import("../domain/sourced_input.zig");
+    const rules = @import("../rules/rule.zig");
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
             for ([_]enum { person, peer, action_final }{ .person, .peer, .action_final }) |source| {
@@ -1649,8 +1650,8 @@ test "queue records source kinds and source predicates for person peer and actio
                     .action_final => 3,
                 };
                 try std.testing.expectEqual(kind, try store_testing.queryU64(&storage, "SELECT m.source_kind" ++ where, args));
-                try std.testing.expectEqual(@as(u64, if (source == .person) 1 else 0), try store_testing.queryU64(&storage, "SELECT count(*)" ++ where ++ " AND " ++ sourced_input.personSql("m"), args));
-                try std.testing.expectEqual(@as(u64, if (source != .action_final) 1 else 0), try store_testing.queryU64(&storage, "SELECT count(*)" ++ where ++ " AND " ++ sourced_input.messageSql("m"), args));
+                try std.testing.expectEqual(@as(u64, if (source == .person) 1 else 0), try store_testing.queryU64(&storage, "SELECT count(*)" ++ where ++ " AND " ++ rules.render(sourced_input.person("m")), args));
+                try std.testing.expectEqual(@as(u64, if (source != .action_final) 1 else 0), try store_testing.queryU64(&storage, "SELECT count(*)" ++ where ++ " AND " ++ rules.render(sourced_input.message("m")), args));
                 const constraint_error = if (case.engine == .mysql) error.MysqlFixtureFailed else error.StatementFailed;
                 const contradictory_kind: u64 = if (source == .person) 2 else 1;
                 try std.testing.expectError(constraint_error, store_testing.exec(&storage, "UPDATE message_admission SET source_kind=?4 WHERE session_ref=?1 AND (command_key=?2 OR source_action_id=?3)", .{ child.slice(), key, action, contradictory_kind }));

@@ -63,11 +63,6 @@ const full_width_bit: RetainedStyle = 1 << 13;
 const decoration_bit: RetainedStyle = 1 << 14;
 const leader_bit: RetainedStyle = 1 << 9;
 const quoted_bit: RetainedStyle = 1 << 15;
-const AllText = struct {
-    pub fn includes(_: *@This(), _: usize) bool {
-        return true;
-    }
-};
 
 const foreground_mask: RetainedStyle = 0b111 << 3;
 const code_index: u8 = 5;
@@ -286,24 +281,18 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         }
 
         pub fn shownText(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize, most: usize) !?[]u8 {
-            return self.shownTextWhere(gpa, from, to, most, AllText{});
-        }
-
-        pub fn shownTextWhere(self: *const Self, gpa: std.mem.Allocator, from: usize, to: usize, most: usize, eligibility: anytype) !?[]u8 {
             comptime std.debug.assert(styled);
             const end = @min(to, self.text().len);
             const start = @min(from, end);
             var length: usize = 0;
-            var filter = eligibility;
             for (start..end) |index| {
-                if (filter.includes(index) and self.selectable(index)) length += 1;
+                if (self.selectable(index)) length += 1;
             }
             if (length > most) return null;
             const out = try gpa.alloc(u8, length);
             length = 0;
-            filter = eligibility;
             for (start..end) |index| {
-                if (!filter.includes(index) or !self.selectable(index)) continue;
+                if (!self.selectable(index)) continue;
                 out[length] = if (self.bytes[index] == '\t') ' ' else self.bytes[index];
                 length += 1;
             }

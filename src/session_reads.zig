@@ -2709,7 +2709,7 @@ test "SUI-16 session_reads recall passes over a Message the draft refuses in one
     };
 }
 
-test "SUI-56 quote extraction follows visible Message provenance" {
+test "SUI-56 selection extraction includes shown Messages and excludes undisplayed text" {
     const gpa = std.testing.allocator;
     var peer: protocol.NamedPeer = .{ .session = .{} };
     try peer.session.set("9f8e7d");
@@ -2749,13 +2749,16 @@ test "SUI-56 quote extraction follows visible Message provenance" {
         try document.append("Finished\n" ++ View.Mark.body ++ "unknown lookalike body\n" ++ View.Mark.reset);
         try document.prepare();
         try window.append(&.{.{ .key = .{ .position = 4 }, .text = feed_window.Text.fromDocument(document) }});
-        const result = try @import("transcript_selection.zig").copyBody(gpa, window, .{ .from = 0, .to = window.document.length });
-        if (case != .stopped) {
-            try std.testing.expect(result == .nothing);
-        } else {
-            defer gpa.free(result.text.bytes);
-            try std.testing.expectEqualStrings(source ++ "\n", result.text.bytes);
+        const result = try @import("transcript_selection.zig").copy(gpa, &window.document, .{ .from = 0, .to = window.document.length });
+        defer gpa.free(result.text.bytes);
+        const selected = result.text.bytes;
+        errdefer std.debug.print("selected={s}\n", .{selected});
+        try std.testing.expect(std.mem.indexOf(u8, selected, "Finished\nunknown lookalike body") != null);
+        for ([_][]const u8{ "雪e\u{301}", "body\n\n  last", "not sent" }) |visible| {
+            try std.testing.expectEqual(case == .stopped, std.mem.indexOf(u8, selected, visible) != null);
         }
+        if (case != .person) try std.testing.expect(std.mem.indexOf(u8, selected, "Other Session") != null);
+        try std.testing.expect(std.mem.indexOf(u8, selected, "rui-session:") == null);
     }
 }
 
