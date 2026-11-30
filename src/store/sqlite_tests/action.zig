@@ -432,6 +432,13 @@ fn optionalStopCells(comptime width: usize, index: usize) ?[width]?i64 {
     return stopCells(width, index - 1);
 }
 
+/// Index 0 is no owed stop; index n > 0 is child_ref from `cell_domain` and settled from NULL, 0 (unsettled) or 1.
+fn owedCells(index: usize) ?[2]?i64 {
+    if (index == 0) return null;
+    const settled = [_]?i64{ null, 0, 1 };
+    return .{ cell_domain[(index - 1) % cell_domain.len], settled[(index - 1) / cell_domain.len] };
+}
+
 fn withoutAdmission(cells: ?[3]?i64) ?[4]?i64 {
     const row = cells orelse return null;
     return .{ row[0], row[1], row[2], null };
@@ -651,8 +658,11 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
     var fixture = try StopFixture.open(database);
     defer fixture.close();
     var worlds: usize = 0;
+    // Worlds where only an unsettled owed stop answers yes, so the owed branch is exercised, not only refused.
+    var owed_only: usize = 0;
 
     // actionStopped: the session branch (stop of the Action's Session selecting it, or an owed stop) or the direct branch.
+    // owed stops: none, or child_ref NULL, 1 or 2 with settled NULL, 0 or 1.
     // 9 Action rows x 4 operation rows x 28 session stops x 10 owed stops x 4 direct stops. admission_cutoff is not read here.
     {
         const Probe = StopProbe("outer_action action LEFT JOIN outer_operation operation ON 1=1", action_domain.actionStopped("action", "operation"));
@@ -664,14 +674,18 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
             try fixture.action.set(stopCells(2, a));
             try fixture.operation.set(optionalStopCells(1, o));
             try fixture.session.set(withoutAdmission(optionalStopCells(3, s)));
-            try fixture.owed.set(optionalStopCells(2, w));
+            try fixture.owed.set(owedCells(w));
             try fixture.direct.set(optionalStopCells(1, d));
-            family[@backingInt(try probe.answer(&fixture, null, false))] += 1;
+            const answer = try probe.answer(&fixture, null, false);
+            family[@backingInt(answer)] += 1;
+            if (answer == .yes and s == 0 and d == 0) owed_only += 1;
             worlds += 1;
         };
         try expectSplit(family);
+        try std.testing.expect(owed_only > 0);
     }
 
+    owed_only = 0;
     // sessionStopped with the admission selector: 9 Message rows x 82 session stops x 10 owed stops.
     {
         const Probe = StopProbe("outer_message m", action_domain.sessionStopped(rules.of("m.session_ref", .{}), rules.of("m.admission_id<=source_stop.admission_cutoff", .{})));
@@ -682,11 +696,14 @@ test "SH-180 the stop rules answer every small world as SQLite does" {
         for (0..9) |m| for (0..82) |s| for (0..10) |w| {
             try fixture.message.set(stopCells(2, m));
             try fixture.session.set(optionalStopCells(4, s));
-            try fixture.owed.set(optionalStopCells(2, w));
-            family[@backingInt(try probe.answer(&fixture, null, false))] += 1;
+            try fixture.owed.set(owedCells(w));
+            const answer = try probe.answer(&fixture, null, false);
+            family[@backingInt(answer)] += 1;
+            if (answer == .yes and s == 0) owed_only += 1;
             worlds += 1;
         };
         try expectSplit(family);
+        try std.testing.expect(owed_only > 0);
     }
 
     // stopCompleted with the NULL literal and with ?1 (NULL, 1 or 2): 27 stops x 4 turns x 28 selected Actions, times 4 ends.
