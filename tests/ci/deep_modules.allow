@@ -34,11 +34,8 @@ field-leak ScratchBudget.ScratchBudget.reclaim_fn
 field-leak SessionInput.SessionInput.editors
 field-leak SessionScreen.SessionScreen.anchor
 field-leak SessionScreen.SessionScreen.browsing
-field-leak SessionScreen.SessionScreen.drawn
 field-leak SessionScreen.SessionScreen.feed
-field-leak SessionScreen.SessionScreen.height
 field-leak SessionScreen.SessionScreen.staging
-field-leak SessionScreen.SessionScreen.vx
 field-leak TerminalApp.TerminalApp.app
 field-leak TerminalApp.TerminalApp.attention
 field-leak app_input.Frame.modal
@@ -99,7 +96,6 @@ hand-set-flag call_classification.BashParser.has_description
 hand-set-flag change_ring.Touched.everything
 hand-set-flag codec_abi.Normalized.whole
 hand-set-flag h2/Connection.Connection.protocol_failure
-hand-set-flag h2/Connection.Connection.tls_wants_write
 hand-set-flag line.Line.resync_owed
 hand-set-flag server_execution.NativeTurn.fenced
 hand-set-flag session_report_reply.Reply.first
@@ -114,7 +110,6 @@ hand-set-flag wire_request.ContentCapture.transferred
 scattered-transition Overview.Overview.defaults_save
 scattered-transition Overview.Overview.host_launch
 scattered-transition Overview.Overview.host_observation
-scattered-transition SessionScreen.SessionScreen.view
 scattered-transition SessionSubmission.SessionSubmission.publication
 scattered-transition SessionSubmission.SessionSubmission.state
 scattered-transition activity_facts.Item.value
@@ -124,7 +119,6 @@ scattered-transition call_classification.BashParser.phase
 scattered-transition clipboard_paste.Transaction.Read.outcome
 scattered-transition clipboard_paste.Transaction.phase
 scattered-transition command_input.ToolsField.state
-scattered-transition h2/Connection.Connection.state
 scattered-transition h2/job.Job.state
 scattered-transition host_launch.Result.outcome
 scattered-transition input_media.Jpeg.stage

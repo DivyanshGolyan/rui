@@ -38,7 +38,7 @@ concurrency:
 
 jobs:
   prune:
-    needs: [baseline, compiled, runner, previous_release]
+    needs: [baseline, compiled, runner, stock_maker_arm, previous_release]
     # Job completion includes explicit failure-safe saves. workflow_run
     # skips warming but still reconciles snapshots from failed producers.
     if: ${{ always() && !github.event.repository.private && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request') }}
@@ -120,8 +120,8 @@ jobs:
           path: ${{ runner.temp }}/actionlint
           key: ${{ steps.actionlint-cache.outputs.cache-primary-key }}
   compiled:
-    # Match Selected checks/Promote's producers (Linux split, macOS whole), not only ReleaseSafe.
-    # ci-build compiles their gates without executing or caching acceptance.
+    # Warm the fixture graph used by Promote. Its release actor comes from the
+    # platform archive. The unit part has no release actor dependency.
     if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
     strategy:
       fail-fast: false
@@ -146,7 +146,7 @@ jobs:
         with:
           targets: ${{ matrix.part == 'compiled' && env.TARGETS || '[]' }}
           check-part: ${{ matrix.part }}
-      - name: Compile the same gates as the producers
+      - name: Compile the reusable qualification fixtures
         id: compile
         # PROVISIONAL: 1877 s is the sum of the separate rest (1117 s) and unit (760 s)
         # green runs, run 43720387127, until a combined run is recorded.
@@ -156,7 +156,10 @@ jobs:
         timeout-minutes: 92
         env:
           PART: ${{ matrix.part == 'compiled-unit' && 'unit' || matrix.runner == 'macos-15' && 'all' || 'rest' }}
-        run: python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART"
+        run: |
+          options=()
+          if [ "$PART" != unit ]; then options+=(--external-release); fi
+          python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART" "${options[@]}"
       - name: Save reusable caches even after failure
         if: ${{ always() }}
         uses: ./.github/actions/setup/caches
@@ -210,6 +213,22 @@ jobs:
           save-only: 'true'
           setup-outcome: ${{ steps.setup.outcome == 'success' && steps.fetch.outcome == 'success' && 'success' || 'failure' }}
           work-outcome: ${{ steps.compile.outcome }}
+  stock_maker_arm:
+    # Release ARM64 has no shared project build to warm.
+    if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/setup
+        with:
+          targets: '[]'
+          compiled: 'true'
+          publish-caches: 'false'
+          publish-maker: 'true'
   previous_release:
     # Only trusted main publishes this historical fixture executable.
     if: ${{ github.event_name != 'workflow_run' && !github.event.repository.private && github.ref == 'refs/heads/main' }}
