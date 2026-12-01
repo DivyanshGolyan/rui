@@ -39,6 +39,7 @@ const stderr = @import("stderr.zig");
 const server_host = @import("server_host.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
+const model_refusals = @import("model_refusals.zig");
 const mcp_servers_module = @import("mcp/servers.zig");
 const execution_owner = @import("execution_owner.zig");
 const host_drain = @import("host_drain.zig");
@@ -223,7 +224,21 @@ const AttemptOwner = struct {
     token: execution.CustodyToken = undefined,
     binding: store_module.AttemptBinding = undefined,
     purpose: store_module.ModelOperationKind = undefined,
+    model: model_refusals.Model = .{},
 };
+
+const model_unavailable_code = "provider_model_unavailable";
+
+// Refusal evidence is keyed on the epoch the attempt was routed under (see ConnectionUsage.refuseModel).
+fn noteModelRefusal(run: *Run, transfer: *const provider.Transfer, model: model_refusals.Model) void {
+    const routed = transfer.routedTurn() orelse return;
+    run.shared.usage.refuseModel(routed.provider, model.slice(), routed.epoch);
+}
+
+fn noteModelSuccess(run: *Run, transfer: *const provider.Transfer, model: model_refusals.Model) void {
+    const routed = transfer.routedTurn() orelse return;
+    run.shared.usage.succeedModel(routed.provider, model.slice());
+}
 
 const ProviderSlot = struct {
     owner: AttemptOwner,
@@ -279,6 +294,7 @@ const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
     purpose: ?store_module.ModelOperationKind = null,
+    model: model_refusals.Model = .{},
 };
 
 const ModelAuthenticatingSlot = struct {
@@ -2415,6 +2431,7 @@ fn advanceModelPreparation(
         },
         .prepared => |request| {
             owner.purpose = preparation.settings.operation;
+            owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);
             const leased = run.settings.providers.get(request.provider).?.credential.leased();
@@ -2606,7 +2623,7 @@ fn launchPreparedRequest(
         return;
     };
     moveSlot(run, slot, .provider, .{
-        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.? },
+        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .model = owner.model },
         .rejection = served.credential.rejection(lease),
     });
     const active = &slot.provider;
@@ -2732,6 +2749,7 @@ fn completeTransfer(
     switch (decision) {
         .interpret_output => {
             var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
+            if (std.meta.activeTag(completed) != .rejected) noteModelSuccess(run, &active.transfer, owner.model);
             switch (completed) {
                 .cleanup => finishCustodyNow(run, slot),
                 .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
@@ -2747,6 +2765,7 @@ fn completeTransfer(
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
             const code = transferFailureCode(active.rejection, failure, &code_buffer);
+            if (std.mem.eql(u8, code, model_unavailable_code)) noteModelRefusal(run, &active.transfer, owner.model);
             const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
             if (failure.answered) {
                 const answered: AnsweredAttempt = .init(run, owner, &active.transfer);

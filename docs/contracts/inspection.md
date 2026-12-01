@@ -166,6 +166,10 @@ A status with no row for an asked server, or `last` of `never` once landed, is i
 
 `POST /v1/model-list` returns each served connection's `source` and `models` with `known`; an unlisted model runs with default limits.
 A connection's `models.allow`, when set, filters each source; `known` describes catalog facts and does not establish credential access.
+Each model also carries `refused`: the names of the connections that refused it, in connection order.
+A turn that fails with `provider_model_unavailable` on a (connection, model) pair records a refusal, held in Host memory only (no timer, no Store change) and forgotten on Host restart.
+A refusal holds only while that connection's epoch equals the epoch the refused turn ran at; a later successful turn of the same pair clears it. Catalog and live lists never record or clear a refusal.
+The epoch is the one `ConnectionUsage` last began for the connection, which advances lazily at that connection's next turn: a sign-in change therefore ends a refusal only at that connection's next turn, not when the credential changes (an eager bump belongs with the credential-change work).
 The ChatGPT device sign-in has no list, and a key connection that does not declare `models.list` as `openai` has none either; both answer `catalog` with the catalog's OpenAI IDs.
 The execution owner's HTTP/2 Client fetches provider lists (`GET BASE/models`, a ChatGPT plan's `GET https://api.openai.com/v1/models`) and the unauthenticated `https://models.dev/api.json` at Host start and on every model-list request, unless already in flight; each has its own stream beyond Active Capacity and reserves no model slot.
 The plan's GET borrows a lease from the Host's one sign-in worker only when no model slot waits for it, never waits for a refresh and forces none on a 401; without a usable sign-in the lease fails.

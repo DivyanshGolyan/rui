@@ -550,7 +550,7 @@ const ConnectionEntry = struct {
 };
 
 const ModelListEntry = struct {
-    pub const openapi_shape = .{ "{\"connection\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"source\":\"", Hole{ .tag = model_list.Source }, "\",\"models\":", ListOf(.{ "{\"id\":", Hole{ .string = protocol.max_model_bytes }, ",\"known\":", Hole.boolean, "}" }), "}" };
+    pub const openapi_shape = .{ "{\"connection\":\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\",\"source\":\"", Hole{ .tag = model_list.Source }, "\",\"models\":", ListOf(.{ "{\"id\":", Hole{ .string = protocol.max_model_bytes }, ",\"known\":", Hole.boolean, ",\"refused\":", BoundedListOf(.{ "\"", Hole{ .text = @import("connection.zig").max_name_bytes }, "\"" }, @import("connection.zig").max_served, true), "}" }), "}" };
 };
 
 const ToolNames = struct {
@@ -2016,7 +2016,7 @@ fn publishedReplyExamples() !void {
     try model_list.writeProviders(&out.writer, model_catalog.shipped, &.{
         .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
         .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = ids } } },
-    });
+    }, model_list.unrefused);
     try out.writer.writeAll(protocol.model_list_reply.tail);
     try Case.check(schemas, "ModelListReply", out.written(), a);
 

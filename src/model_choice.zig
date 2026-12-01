@@ -297,12 +297,13 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         const inset = RowInset.bounds(size.width);
         paint(ctx, surface, line.text, @intCast(y), @min(3, inset.end), inset.end, style);
         const note_bytes = try ctx.arena.alloc(u8, picker.max_limit_note);
-        if (picker.limitNote(note_bytes[0..picker.max_limit_note], entry.providers, self.provider, limited, self.props.unicode)) |note| {
+        const note = picker.limitNote(note_bytes[0..picker.max_limit_note], entry.providers, self.provider, limited, self.props.unicode) orelse picker.refusedNote(entry.refused, self.provider);
+        if (note) |text| {
             var dim = style;
             dim.dim = true;
             const gap = 2;
             const start = @min(3, inset.end) + ctx.stringWidth(line.text) + gap;
-            if (start < inset.end) paint(ctx, surface, note, @intCast(y), @intCast(start), inset.end, dim);
+            if (start < inset.end) paint(ctx, surface, text, @intCast(y), @intCast(start), inset.end, dim);
         }
     }
     if (self.props.show_more and end < indices.items.len and size.height > 1) {
@@ -983,4 +984,29 @@ test "SUI-186 a model on a limited connection says so and names another connecti
         for (0..drawn.size.width) |x| try text.writer.writeAll(drawn.readCell(@intCast(x), @intCast(y)).char.grapheme);
         try std.testing.expect(std.mem.indexOf(u8, text.written(), "limit reached") == null);
     }
+}
+
+test "MRF-9 a model refused on this connection's last turn shows a quiet note and stays in the list" {
+    const work = connection.Name.parse("work").?;
+    const home = connection.Name.parse("home").?;
+    const entries = [_]picker.Entry{
+        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{ work, home }), .refused = connection_names.NameSet.of(&.{work}) },
+        .{ .id = "gpt-5.5", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{work}) },
+    };
+    const menu: picker.Menu = .{ .entries = &entries };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var limits: Limits = .{ .menu = &menu, .limited = .{} };
+    var choice: Self = .{ .props = .{ .unicode = true } };
+    choice.openSource(.{ .context = &limits, .read = Limits.read }, work, "gpt-6.1-sol");
+    const drawn = try choice.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 4 }, .cell_size = .{} });
+    var rows: [2][]const u8 = undefined;
+    for (&rows, 0..) |*row_text, y| {
+        var text: std.Io.Writer.Allocating = .init(arena.allocator());
+        for (0..drawn.size.width) |x| try text.writer.writeAll(drawn.readCell(@intCast(x), @intCast(y)).char.grapheme);
+        row_text.* = text.written();
+    }
+    try std.testing.expect(std.mem.indexOf(u8, rows[0], "refused earlier") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rows[1], "refused earlier") == null);
+    try std.testing.expectEqual(@as(usize, 2), choice.hits.len);
 }

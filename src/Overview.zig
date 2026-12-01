@@ -2399,7 +2399,7 @@ const fake_operations: Operations = .{
             try model_list.writeProviders(&reply.writer, model_catalog.shipped, &.{
                 .{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\n" } } },
                 .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
-            });
+            }, model_list.unrefused);
             try reply.writer.writeAll(protocol.model_list_reply.tail);
             const bytes = try reply.toOwnedSlice();
             defer gpa.free(bytes);

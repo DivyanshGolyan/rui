@@ -5725,7 +5725,7 @@ test "runtime catalog model list client accepts a reply larger than its shipped 
         const digits = try std.fmt.bufPrint(&digits_buffer, "{d}", .{index});
         try body.writer.print("{s}{{\"id\":\"", .{if (index == 0) "" else ","});
         try body.writer.splatByteAll('0', protocol.max_model_bytes - digits.len);
-        try body.writer.print("{s}\",\"known\":true}}", .{digits});
+        try body.writer.print("{s}\",\"known\":true,\"refused\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
     try body.writer.writeAll(protocol.model_list_reply.tail);
@@ -5778,7 +5778,7 @@ test "runtime catalog refresh completion accepts a reply larger than its shipped
         const digits = try std.fmt.bufPrint(&digits_buffer, "{d}", .{index});
         try body.writer.print("{s}{{\"id\":\"", .{if (index == 0) "" else ","});
         try body.writer.splatByteAll('0', protocol.max_model_bytes - digits.len);
-        try body.writer.print("{s}\",\"known\":true}}", .{digits});
+        try body.writer.print("{s}\",\"known\":true,\"refused\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
     try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\"}");
