@@ -753,8 +753,8 @@ def configure_refresh_case():
             master, caller, opened = chrome.open(session, lambda frame: "gpt-6.1-terra" in frame,
                                                  columns=120, height=36)
             marker = "high" if field == "effort" else "gpt-6.1-terra"
-            chrome.frame(master, footer_click(opened, marker=marker),
-                         lambda frame: "✓" in frame)
+            click = footer_click(opened, marker=marker)
+            picker = chrome.frame(master, click, lambda frame: "✓" in frame)
             def hold_current(response):
                 statuses.append(json.loads(response.split(b"\r\n\r\n", 1)[1]))
                 captured.set()
@@ -763,7 +763,9 @@ def configure_refresh_case():
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/inspect-session", hold_current)
             try:
                 os.write(master, b"\x1b[A\r" if field == "effort" else b"gpt-5.5\r")
-                assert captured.wait(10), "accepted Current was not requested"
+                if not captured.wait(10):
+                    shown = chrome.frame(master, b"", lambda frame: True, timeout=5)
+                    raise AssertionError(("accepted Current was not requested", click, opened, picker, shown))
                 expected_model = "gpt-6.1-terra" if field == "effort" else "gpt-5.5"
                 expected_effort = "medium" if field == "effort" else "high"
                 assert statuses[0]["session"]["model"] == expected_model, statuses
