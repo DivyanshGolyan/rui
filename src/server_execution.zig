@@ -2921,6 +2921,12 @@ const SuccessfulCompletion = struct {
     },
 };
 
+/// The disposition that hands a retained named scratch owner to the lifecycle, shared by every acquisition that can
+/// retain one, so each site names the same arm the same way.
+fn retainedScratchNext(retained: named_scratch.Owner) @FieldType(SuccessfulCompletion, "next") {
+    return @unionInit(@FieldType(SuccessfulCompletion, "next"), "named_scratch", retained);
+}
+
 noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, rejected: *RejectedCompletion, http_status: u16) void {
     const owner = slot.provider.owner;
     const answered: AnsweredAttempt = .{ .run = run, .owner = owner, .request_id = rejected.request_id };
@@ -2986,7 +2992,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     ) catch |err| {
         if (retained_metadata) |retained| {
             run.shared.lifecycle.retainDispatchFence("response metadata unlink", err);
-            return .{ .model = .none, .next = .{ .named_scratch = retained } };
+            return .{ .model = .none, .next = retainedScratchNext(retained) };
         }
         stderr.print("rui: response metadata acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
         retainFailedResponse(run, rejected, answered.retention("response_metadata_exhausted", null, http_status));
@@ -3001,7 +3007,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err| {
         if (retained_data) |retained| {
             run.shared.lifecycle.retainDispatchFence("response data unlink", err);
-            return .{ .model = .none, .next = .{ .named_scratch = retained } };
+            return .{ .model = .none, .next = retainedScratchNext(retained) };
         }
         stderr.print("rui: response data acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
         retainFailedResponse(run, rejected, answered.retention("response_data_exhausted", null, http_status));
