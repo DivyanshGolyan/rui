@@ -62,6 +62,8 @@ pub const Request = struct {
     permission_mode: *const Choice,
     reasoning_effort: *const Choice,
     compaction_trigger: *const Tokens,
+    compaction_default_derived: ?bool = null,
+    switching: bool = false,
     preferences: Preferences = .{},
 };
 
@@ -77,6 +79,7 @@ pub const Resolved = struct {
     permission_mode: Choice,
     reasoning_effort: Choice,
     compaction_trigger: Tokens,
+    compaction_default_derived: ?bool,
 };
 
 pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
@@ -87,6 +90,11 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
         .permission_mode = request.permission_mode.*,
         .reasoning_effort = request.reasoning_effort.*,
         .compaction_trigger = request.compaction_trigger.*,
+        .compaction_default_derived = switch (request.compaction_trigger.state) {
+            .value => false,
+            .explicit_null => true,
+            .omitted => if (request.creating) true else request.compaction_default_derived,
+        },
     };
     if (request.creating) {
         out.tools = creationTools(request.tools, request.model, request.can_read_images);
@@ -114,7 +122,9 @@ pub fn resolve(facts: []const catalog.Entry, request: Request) Resolved {
             out.reasoning_effort.value.len = 0;
         }
     }
-    if (request.compaction_trigger.state == .explicit_null or (request.creating and request.compaction_trigger.state == .omitted)) {
+    if (request.compaction_trigger.state == .explicit_null or
+        (request.compaction_trigger.state == .omitted and (request.creating or (request.switching and request.compaction_default_derived == true))))
+    {
         out.compaction_trigger.state = .value;
         const text = std.fmt.bufPrint(&out.compaction_trigger.value.bytes, "{d}", .{compactionTrigger(facts, request.provider, request.model)}) catch unreachable;
         out.compaction_trigger.value.len = text.len;
@@ -251,6 +261,39 @@ fn creationFieldCases() !void {
         };
     };
     try std.testing.expectEqual(@as(usize, 4374), count);
+}
+
+test "compaction choice follows creation reset and real connection switches" {
+    const tools = try input.ToolsField.of(&.{});
+    const permission = choice(.omitted, "");
+    const effort = choice(.omitted, "");
+    for ([_]bool{ false, true }) |creating| for ([_]bool{ false, true }) |switching| {
+        for ([_]?bool{ null, false, true }) |prior| for ([_]input.FieldState{ .omitted, .value, .explicit_null }) |state| {
+            const compact = tokenField(state, "12345");
+            const result = resolve(catalog.shipped, .{
+                .creating = creating,
+                .provider = testName("openai"),
+                .model = "gpt-6.2-astra",
+                .can_read_images = false,
+                .tools = &tools,
+                .loaded_tools = &tools,
+                .permission_mode = &permission,
+                .reasoning_effort = &effort,
+                .compaction_trigger = &compact,
+                .compaction_default_derived = prior,
+                .switching = switching,
+            });
+            const derived = state == .explicit_null or (state == .omitted and (creating or (switching and prior == true)));
+            const expected_choice: ?bool = switch (state) {
+                .value => false,
+                .explicit_null => true,
+                .omitted => if (creating) true else prior,
+            };
+            try std.testing.expectEqual(expected_choice, result.compaction_default_derived);
+            try std.testing.expectEqual(if (derived) input.FieldState.value else state, result.compaction_trigger.state);
+            try std.testing.expectEqualStrings(if (derived) "945000" else "12345", result.compaction_trigger.value.slice());
+        };
+    };
 }
 
 fn updateFieldCases() !void {

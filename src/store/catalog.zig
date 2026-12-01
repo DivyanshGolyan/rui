@@ -549,6 +549,16 @@ pub const tables = blk: {
             .without_rowid = true,
         },
         .{
+            .name = "session_compaction_choice",
+            .columns = &.{
+                .{ .name = "session_ref", .type = .{ .text = null } },
+                .{ .name = "default_derived", .type = .flag },
+            },
+            .primary_key = &.{"session_ref"},
+            .foreign_keys = &.{references("session_ref", "session", session_reference)},
+            .without_rowid = true,
+        },
+        .{
             .name = "session_pin",
             .columns = &.{
                 .{ .name = "session_ref", .type = .{ .text = null } },
