@@ -59,7 +59,7 @@ The wire format is the codec including its version: a browser ChatGPT sign-in (`
 The target must also run every provider-owned tool the Session holds (`provider_tool_missing`); `connection_unserved` and `connection_wire_differs` reject the whole update with no revision, and nothing falls back to another connection.
 An accepted switch is an ordinary revision with a `session_changed` row for `provider`.
 Replay keys opaque provider state on the connection, so another account's private state is never reused.
-A saved `compactAt` is kept across a switch; re-deriving it from the new connection's trigger is a follow-up.
+On a connection switch, a default-derived `compactAt` uses the destination connection and model default. An explicit `compactAt` stays unchanged, including when it equals the old default. An explicit reset restores default behavior.
 To use another wire format, create a new Session: V1 has no fork, history transfer or cross-provider handoff.
 
 A creating spec may name `parent`, a Session ID relation, never a revisioned setting (D178).

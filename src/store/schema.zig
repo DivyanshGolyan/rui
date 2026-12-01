@@ -9,7 +9,7 @@ const sqlite = @import("sqlite.zig");
 const c = sqlite.c;
 
 pub const application_id: u32 = 0x4c544631;
-pub const schema_version: u32 = 104;
+pub const schema_version: u32 = 105;
 
 pub const IdentityMismatch = struct {
     saved_selector: Bounded(store_path.max_bytes) = .{},
@@ -76,6 +76,7 @@ pub const bootstrap_digests = [_]struct { schema_version: u32, digest: u64 }{
     .{ .schema_version = 102, .digest = 0xc54a184b57e67475 },
     .{ .schema_version = 103, .digest = 0xc4f776e770b8e96e },
     .{ .schema_version = 104, .digest = 0x232cede0e4d3ed62 },
+    .{ .schema_version = 105, .digest = 0x6bece6b59c54fab7 },
 };
 comptime {
     for (bootstrap_digests[1..], bootstrap_digests[0 .. bootstrap_digests.len - 1]) |row, previous| {
@@ -1564,6 +1565,15 @@ pub const migrations = [_]Migration{
         },
         .mysql = &.{
             "ALTER TABLE agents_md_capture DROP COLUMN source_admission_id",
+        },
+    },
+    .{
+        .from = 104,
+        .sqlite = &.{
+            "CREATE TABLE session_compaction_choice(\n session_ref TEXT PRIMARY KEY NOT NULL,\n default_derived INTEGER NOT NULL\n) STRICT, WITHOUT ROWID",
+        },
+        .mysql = &.{
+            "CREATE TABLE session_compaction_choice(\n session_ref VARCHAR(6) NOT NULL,\n default_derived TINYINT NOT NULL,\n PRIMARY KEY(session_ref)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_bin",
         },
     },
 };

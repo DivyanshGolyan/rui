@@ -483,6 +483,9 @@ pub const ConfigurationReads = struct {
     inherited: parent_settings.Row = undefined,
     parent_lane: Bounded(session_id.bytes) = .{},
     parent_found: store_access.Found = .missing,
+    compaction_choice: struct { row: compaction_choice.Row = undefined, found: store_access.Found = .missing } = .{},
+    compaction_choice_before: ?bool = null,
+    compaction_choice_after: ?bool = null,
     parent_checked: bool = false,
     parent_failure: ?ParentFailure = null,
     missing: ?required_settings.Missing = null,
@@ -575,6 +578,35 @@ pub fn insertSession(a: anytype, head: rsql.SessionHead, next: *const CurrentCon
         .lane = lane,
         .app_tool_set_id = next.app_tool_set_id,
     });
+}
+
+const compaction_choice = rsql.Read(.{
+    .sql = "SELECT default_derived FROM session_compaction_choice WHERE session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { default_derived: bool },
+    .cardinality = .optional,
+});
+
+const insert_compaction_choice = rsql.Write(.{
+    .sql = "INSERT INTO session_compaction_choice(session_ref,default_derived) VALUES(@session(?1),?2)",
+    .Args = struct { session: rsql.SessionHead, default_derived: bool },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+const update_compaction_choice = rsql.Write(.{
+    .sql = "UPDATE session_compaction_choice SET default_derived=?2 WHERE session_ref=@session(?1)",
+    .Args = struct { session: rsql.SessionHead, default_derived: bool },
+    .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
+});
+
+fn writeCompactionChoice(a: anytype, head: rsql.SessionHead, before: ?bool, after: ?bool) void {
+    if (after == before) return;
+    const choice = after orelse unreachable;
+    if (before == null) {
+        a.write(insert_compaction_choice, .{ .session = head, .default_derived = choice });
+    } else {
+        a.write(update_compaction_choice, .{ .session = head, .default_derived = choice });
+    }
 }
 
 const update_session = rsql.Write(.{
@@ -975,6 +1007,7 @@ fn validateLane(a: anytype, request: *const Request, reads: *ConfigurationReads)
     v.creation_provider = creation_provider;
     v.model = .{};
     v.model.read(a, if (configuration.model.state == .value) configuration.model.value.slice() else next.model.slice());
+    if (!creating) a.readInto(compaction_choice, .{ .session = request.session }, &reads.compaction_choice.row, &reads.compaction_choice.found);
     return .{ .round = .model };
 }
 
@@ -1012,6 +1045,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         reads.switching = !provider.eql(existing.provider);
     }
     if (configuration.tools.state == .value) if (toolsRejection(&reads.lane_tools, request.served, provider, requestedNames(configuration))) |rejection| return .{ .rejected = rejection };
+    reads.compaction_choice_before = if (reads.compaction_choice.found == .found) reads.compaction_choice.row.default_derived else null;
     reads.defaults = configuration_defaults.resolve(v.model.facts(), .{
         .creating = creating,
         .parent = if (reads.inherits_parent) .{ .tools = reads.inherited.tools.slice(), .apps = reads.parent_apps.slice(), .permission_mode = try permissionMode(reads.inherited.permission_mode) } else null,
@@ -1023,6 +1057,8 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
         .permission_mode = configuration.permission_mode,
         .reasoning_effort = configuration.reasoning_effort,
         .compaction_trigger = configuration.compaction_trigger,
+        .compaction_default_derived = reads.compaction_choice_before,
+        .switching = reads.switching,
         .preferences = preferences(request.configuration),
     });
     if (reads.defaults.parent_refusal) |failure| {
@@ -1034,6 +1070,7 @@ fn validateModel(a: anytype, request: *const Request, reads: *ConfigurationReads
     reads.configuration.permission_mode = &reads.defaults.permission_mode;
     reads.configuration.reasoning_effort = &reads.defaults.reasoning_effort;
     reads.configuration.compaction_trigger = &reads.defaults.compaction_trigger;
+    reads.compaction_choice_after = reads.defaults.compaction_default_derived;
     if (configurationBeforeWorkspace(v.model.facts(), current_configuration, configuration)) |rejection| {
         return .{ .rejected = rejection };
     }
@@ -1330,6 +1367,7 @@ fn applyContent(a: anytype, request: *const Request, faults: Faults, reads: *Con
         .label = if (next.label) |*label| label.slice() else null,
         .app_tool_set_id = next.app_tool_set_id,
     });
+    writeCompactionChoice(a, head, reads.compaction_choice_before, reads.compaction_choice_after);
     try accept(reads, head, session);
     return .{ .accepted = applied };
 }
@@ -1350,6 +1388,7 @@ fn insertCreated(a: anytype, request: *const Request, reads: *ConfigurationReads
     const creator = if (reads.creator) |*reference| reference else null;
     const lane: ?Bounded(session_id.bytes) = if (reads.inherits_parent) reads.parent_lane else null;
     insertSession(a, head, &reads.next, &reads.workspace_digest, created_seq, if (request.attach_parent) creator else null, creator, lane);
+    writeCompactionChoice(a, head, null, reads.compaction_choice_after);
     try accept(reads, head, &reads.reference);
     if (try skills_domain.Appending.initial(head, request.initial_skills)) |appending| {
         reads.step.applying.catalog = appending;
