@@ -1301,7 +1301,6 @@ pub const Connections = struct {
             switch (entry.value.credential) {
                 .key => |key| {
                     if (key.placement != .bearer) return .{ .name = name, .field = "credential" };
-                    if (key.source == .command) return .{ .name = name, .field = "credential.source" };
                 },
                 .oauth => if (entry.value.formats[0].dialect != .@"openai-responses/3") return .{ .name = name, .field = "credential" },
                 .@"openai-device" => if (entry.value.formats[0].dialect != .@"openai-responses/2") return .{ .name = name, .field = "credential" },

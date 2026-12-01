@@ -2244,13 +2244,19 @@ fn serve(init: std.process.Init, parsed: *const cli_args.Parsed) !void {
         tuning.settings_digest = settings_handoff.digest(frozen.bytes);
         break :frozen try admitHost(init, .{ .frozen = frozen.bytes }, selected, settings, &preparation_failure, .detached, .start);
     } else try admitHost(init, .{ .layered = parsed }, selected, settings, &preparation_failure, .foreground, .start);
+    var lifetime: server.StartupLifetime = undefined;
+    try lifetime.start(host_start.shutdownPolicy(settings));
+    defer lifetime.deinit();
     var connected: providers.Connected = .{};
+    defer connected.wipe();
     var failure: ?start_report.Failure = null;
-    host_start.resolveConnections(init, settings, &connected, &preparation_failure) catch |err| {
+    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    host_start.resolveConnections(init, settings, &connected, &preparation_failure, .{ .serving = .{ .deadline = deadline, .cancel = lifetime.cancellation() } }) catch |err| {
+        if (err == error.Cancelled) return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, error.EffectAwareShutdown);
         failure = preparation_failure;
         return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, err);
     };
-    return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure));
+    return finishServe(io, host_start.shutdownPolicy(settings), host_start.storeKind(settings), &failure, server.serve(io, std.heap.c_allocator, selected, prepared, &connected, tuning, &failure, &lifetime));
 }
 
 const HostAdmissionSource = union(enum) { layered: *const cli_args.Parsed, frozen: []const u8 };
@@ -2269,7 +2275,8 @@ fn admitHost(init: std.process.Init, source: HostAdmissionSource, selected: []co
 
 fn finishHostAdmission(init: std.process.Init, selected: []const u8, settings: *host_settings.Settings, failure: *start_report.Failure, attempt: host_start.Attempt) !host_settings.Prepared {
     var connected: providers.Connected = .{};
-    host_start.resolveConnections(init, settings, &connected, failure) catch |err| return writeAttemptRefusal(init.io, attempt, failure, caller_exit.knownError(err));
+    defer connected.wipe();
+    host_start.resolveConnections(init, settings, &connected, failure, .admission) catch |err| return writeAttemptRefusal(init.io, attempt, failure, caller_exit.knownError(err));
     const served = providers.fromSettings(settings, &connected);
     if (try served.proxyRefusal(std.heap.c_allocator)) |reason| {
         var text: [start_report.max_refusal_message_bytes]u8 = undefined;

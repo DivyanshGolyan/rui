@@ -764,7 +764,9 @@ pub fn prepare(init: std.process.Init, settings: *hs.Settings, failure: *start_r
     return hs.seal(settings, failure);
 }
 
-pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, failure: *start_report.Failure) !void {
+pub const ConnectionResolution = union(enum) { admission, serving: struct { deadline: std.Io.Clock.Timestamp, cancel: *const std.atomic.Value(bool) } };
+
+pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, connected: *providers.Connected, failure: *start_report.Failure, mode: ConnectionResolution) !void {
     connected.wipe();
     for (settings.connections.entries) |*entry| {
         const served = &entry.value;
@@ -794,13 +796,16 @@ pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, 
         }
         var key_buffer: [api_key.max_key_bytes + 2]u8 = undefined;
         defer std.crypto.secureZero(u8, &key_buffer);
-        const bytes = loadConnectionKey(init, name, access, &key_buffer) catch |err| return connectionFailure(failure, name, field, err);
+        const bytes = if (access == .key and access.key == .command) switch (mode) {
+            .admission => "admission-placeholder",
+            .serving => |serving| @import("command_key.zig").load(init, access.key.command, &key_buffer, serving.deadline, serving.cancel) catch |err| return connectionFailure(failure, name, field, err),
+        } else loadConnectionKey(init, name, access, &key_buffer) catch |err| return connectionFailure(failure, name, field, err);
         _ = connected.add(served.name, presentation, resolved.url, bytes, fixture) catch |err| return connectionFailure(failure, name, field, err);
     }
 }
 
 fn connectionFailure(failure: *start_report.Failure, name: []const u8, field: []const u8, err: anyerror) anyerror {
-    if (err == error.OutOfMemory) return err;
+    if (err == error.OutOfMemory or err == error.Cancelled) return err;
     var message: [start_report.max_refusal_message_bytes]u8 = undefined;
     failure.* = .init(.settings_invalid, std.fmt.bufPrint(&message, "connections.{s}.{s}: {s}", .{ name, field, @errorName(err) }) catch "connections: a connection cannot be served");
     return error.SettingsInvalid;
@@ -1657,7 +1662,7 @@ test "a document without connections adds none: OpenAI stays with the built-in s
     try hs.apply(settings, arena.allocator(), "{}", .file, checks, &failure);
     var connected: providers.Connected = .{};
     defer connected.wipe();
-    try resolveConnections(init, settings, &connected, &failure);
+    try resolveConnections(init, settings, &connected, &failure, .admission);
     try std.testing.expectEqual(@as(usize, 0), connected.len);
 }
 
@@ -1681,7 +1686,7 @@ test "SH-176 a connection under a non-built-in name is served at its own URL and
         try hs.apply(settings, arena.allocator(), document, .file, checks, &failure);
         var connected: providers.Connected = .{};
         defer connected.wipe();
-        try resolveConnections(init, settings, &connected, &failure);
+        try resolveConnections(init, settings, &connected, &failure, .admission);
         try std.testing.expectEqual(@as(usize, 1), connected.len);
         const entry = &connected.entries[0];
         try std.testing.expectEqualStrings(name, entry.name.slice());
@@ -3401,4 +3406,33 @@ test "SH-155 connection key sources load a valid key and refuse missing, invalid
     const device: served_connection.Connection.Access = .{ .sign_in = .device };
     try std.testing.expectError(error.ConnectionUnserved, loadConnectionKey(init, "alpha", device, &key_buffer));
     try std.testing.expectError(error.ConnectionUnserved, connectionKeySource(init, "alpha", device, &path_buffer));
+}
+
+test "command key captures bounded stdout with a fixed cwd and restricted environment" {
+    var environment: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environment.deinit();
+    try environment.put("HOME", "/synthetic-home");
+    try environment.put("SYNTHETIC_SECRET", "must-not-be-inherited");
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+    const command_key = @import("command_key.zig");
+    const deadline: std.Io.Clock.Timestamp = .fromNow(init.io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var buffer: [api_key.max_key_bytes + 2]u8 = undefined;
+    defer std.crypto.secureZero(u8, &buffer);
+    const command = "test \"$PWD\" = / && test \"$HOME\" = /synthetic-home && test \"$PATH\" = /usr/local/bin:/usr/bin:/bin && test -z \"${SYNTHETIC_SECRET+x}\" && printf 'hidden-stderr' >&2 && printf 'synthetic-key\\n'";
+    try std.testing.expectEqualStrings("synthetic-key", try command_key.load(init, command, &buffer, deadline, &cancelled));
+    try std.testing.expectError(error.CommandKeyFailed, command_key.load(init, "printf 'secret' >&2; exit 4", &buffer, deadline, &cancelled));
+    try std.testing.expectError(error.InvalidApiKey, command_key.load(init, "printf 'two words'", &buffer, deadline, &cancelled));
+    try std.testing.expectError(error.InvalidApiKey, command_key.load(init, "true", &buffer, deadline, &cancelled));
+    try std.testing.expectError(error.InvalidApiKey, command_key.load(init, "printf 'key\\n\\n'", &buffer, deadline, &cancelled));
+    try std.testing.expectEqual(@as(usize, api_key.max_key_bytes), (try command_key.load(init, "printf '%01024d\\n' 0", &buffer, deadline, &cancelled)).len);
+    try std.testing.expectError(error.InvalidApiKey, command_key.load(init, "printf '%02000d' 0", &buffer, deadline, &cancelled));
+    const expired: std.Io.Clock.Timestamp = .fromNow(init.io, .{ .raw = .fromMilliseconds(0), .clock = .awake });
+    try std.testing.expectError(error.CommandKeyTimeout, command_key.load(init, "sleep 30", &buffer, expired, &cancelled));
+    for ([_][]const u8{ "exec sleep 30", "sleep 30 & exit 0", "exec 1>&-; exec sleep 30" }) |stalled| {
+        const short: std.Io.Clock.Timestamp = .fromNow(init.io, .{ .raw = .fromMilliseconds(200), .clock = .awake });
+        try std.testing.expectError(error.CommandKeyTimeout, command_key.load(init, stalled, &buffer, short, &cancelled));
+    }
 }

@@ -138,6 +138,65 @@ const StopSignals = struct {
     }
 };
 
+fn armShutdownAlarm() void {
+    const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
+    std.posix.sigaction(.ALRM, &default, null);
+    _ = std.c.alarm(product_defaults.host_shutdown_seconds);
+}
+
+pub const StartupLifetime = struct {
+    stop: std.atomic.Value(bool) = .init(false),
+    closed: std.atomic.Value(bool) = .init(false),
+    thread: ?std.Thread = null,
+
+    pub fn start(self: *StartupLifetime, lifetime: host_settings.Interface.Lifetime) !void {
+        self.* = .{};
+        child_exit_wake.install();
+        StopSignals.install();
+        errdefer {
+            StopSignals.restore();
+            child_exit_wake.restore();
+        }
+        if (lifetime == .stdin) {
+            self.observe(0);
+            if (!self.closed.load(.acquire)) self.thread = try std.Thread.spawn(.{}, watch, .{self});
+        }
+    }
+
+    pub fn cancellation(_: *StartupLifetime) *const std.atomic.Value(bool) {
+        return &StopSignals.asked;
+    }
+
+    fn watch(self: *StartupLifetime) void {
+        while (!self.stop.load(.acquire) and !self.closed.load(.acquire)) self.observe(25);
+    }
+
+    fn observe(self: *StartupLifetime, timeout: c_int) void {
+        var pollfd: std.c.pollfd = .{ .fd = 0, .events = std.posix.POLL.IN, .revents = 0 };
+        if (std.c.poll(@as(*[1]std.c.pollfd, &pollfd), 1, timeout) <= 0 or pollfd.revents == 0) return;
+        var bytes: [256]u8 = undefined;
+        const count = std.c.read(0, &bytes, bytes.len);
+        if (count > 0 or (count < 0 and std.posix.errno(count) == .INTR)) return;
+        self.closed.store(true, .release);
+        armShutdownAlarm();
+        StopSignals.handle(.HUP);
+    }
+
+    fn handoff(self: *StartupLifetime, intake: *Intake) void {
+        self.stop.store(true, .release);
+        if (self.thread) |thread| thread.join();
+        self.thread = null;
+        if (self.closed.load(.acquire)) intake.deadline_armed = true else intake.stdin = 0;
+    }
+
+    pub fn deinit(self: *StartupLifetime) void {
+        self.stop.store(true, .release);
+        if (self.thread) |thread| thread.join();
+        StopSignals.restore();
+        child_exit_wake.restore();
+    }
+};
+
 const Intake = struct {
     facts: Facts,
     replies: *Replies,
@@ -719,9 +778,7 @@ const Intake = struct {
     fn armShutdownDeadline(self: *Intake) void {
         if (self.lifetime != .stdin or self.deadline_armed) return;
         self.deadline_armed = true;
-        const default: std.posix.Sigaction = .{ .handler = .{ .handler = std.posix.SIG.DFL }, .mask = std.posix.sigemptyset(), .flags = 0 };
-        std.posix.sigaction(.ALRM, &default, null);
-        _ = std.c.alarm(product_defaults.host_shutdown_seconds);
+        armShutdownAlarm();
     }
 
     fn serveLineWake(self: *Intake) void {
@@ -986,6 +1043,7 @@ pub noinline fn serve(
     connected: *const providers.Connected,
     tuning: Tuning,
     failure: *?start_report.Failure,
+    startup_lifetime: *StartupLifetime,
 ) !void {
     failure.* = null;
     const settings = prepared.get();
@@ -997,10 +1055,6 @@ pub noinline fn serve(
     var connections = try server_mcp_settings.Connections.init(allocator, settings);
     defer connections.deinit();
     const mcp_servers = connections.servers;
-    child_exit_wake.install();
-    defer child_exit_wake.restore();
-    StopSignals.install();
-    defer StopSignals.restore();
     var descriptor_observation = try descriptor_limit.observe(io);
     var descriptor_requirement = try descriptor_capacity.calculate(
         descriptor_observation.open_descriptors,
@@ -1125,6 +1179,7 @@ pub noinline fn serve(
         &diagnostics,
         diagnostic_open_error,
         &readiness_owned,
+        startup_lifetime,
     ));
 }
 
@@ -1199,6 +1254,7 @@ fn serveOpened(
     diagnostics: *?HostDiagnostics,
     diagnostic_open_error: ?anyerror,
     readiness_owned: *bool,
+    startup_lifetime: *StartupLifetime,
 ) !void {
     if (mcp_relist) |owner| try offerMcpTools(io, allocator, storage, owner, if (settings.interface.lifetime.value == .stdin) 0 else null);
     try storage.validateRetryWaits(limits.retry_waits_ms);
@@ -1305,7 +1361,6 @@ fn serveOpened(
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
     intake.lifetime = settings.interface.lifetime.value;
-    if (intake.lifetime == .stdin) intake.stdin = 0;
     StopSignals.attach(intake.wake[1]);
     defer StopSignals.detach();
     if (comptime test_pause.enabled) if (pause_adapter) |adapter| try adapter.waitStart();
@@ -1357,6 +1412,7 @@ fn serveOpened(
         lifecycle.attachDiagnostics(writer);
     }
 
+    if (intake.lifetime == .stdin) startup_lifetime.handoff(&intake);
     return intake.run(&listener, &listener_open, endpoint);
 }
 
