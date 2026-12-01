@@ -159,7 +159,7 @@ jobs:
         run: |
           options=()
           if [ "$PART" != unit ]; then options+=(--external-release); fi
-          python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART" ${options[@]+"${options[@]}"}
+          python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART" "${options[@]}"
       - name: Save reusable caches even after failure
         if: ${{ always() }}
         uses: ./.github/actions/setup/caches

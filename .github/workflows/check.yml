@@ -447,7 +447,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CANDIDATE_REF"
           options=()
           if [ "$EVENT_NAME" = pull_request ]; then options+=(--pr-screens); fi
-          python3 tests/ci/select_tests.py --base "$BASE" --phase review ${options[@]+"${options[@]}"} > selection.json
+          python3 tests/ci/select_tests.py --base "$BASE" --phase review "${options[@]}" > selection.json
           cat selection.json
           BASE=$(python3 -c 'import json; print(json.load(open("selection.json"))["base"])')
           git diff --check "$BASE" HEAD
@@ -761,7 +761,7 @@ jobs:
           if [ "${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}" = true ]; then
             trace=(strace -f -qq -yy -s 4096 -e trace=%file -o "$RUNNER_TEMP/rui-cache-profile/access.trace")
           fi
-          "${trace[@]}" python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART" ${options[@]+"${options[@]}"}
+          "${trace[@]}" python3 -B tests/ci/build_artifact.py build "$TARGETS" --part "$PART" "${options[@]}"
       - name: Compare original and compacted caches with unchanged and edited LLVM and PR producers
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.cache_profile }}
         env:
@@ -1123,7 +1123,7 @@ jobs:
           if [ -n "$LINUX_RELEASE_ARTIFACT" ]; then
             options+=(--linux-release-artifact "$LINUX_RELEASE_ARTIFACT" --linux-release-version "$LINUX_RELEASE_VERSION")
           fi
-          python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" --artifact-id "$UNIT_ARTIFACT_ID" ${options[@]+"${options[@]}"}
+          python3 -B tests/ci/build_artifact.py restore "$TARGETS" --artifact-id "$ARTIFACT_ID" --artifact-id "$UNIT_ARTIFACT_ID" "${options[@]}"
       - name: Configure the build runner before acceptance
         id: compile
         # Restore/rebuild can consume the job budget; do not cap this follow-up either.
