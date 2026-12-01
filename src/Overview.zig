@@ -6584,7 +6584,7 @@ fn sidebarLateListing() !void {
             // The box's footer rule is the last content row; its top rule sits above the typing rows, lifted by a multi-line draft.
             const box_rows: u16 = if (draft.len == 0) 3 else 5;
             // The box is the feed column of the chat pane, so its top rule starts at that column's left edge.
-            const box_left = chat_column + ConversationViewport.composerColumn(width - chat_column).x;
+            const box_left = chat_column + ConversationViewport.composerColumn(width - chat_column, if (chat_column != 0) 2 else 1).x;
             // An open info panel grows the box upward past the rule, so its top rule is not seated there.
             if (!panel) try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(box_left + 1, last_content_row + 1 - box_rows).?.char.grapheme);
             if (width >= Root.split_at) {
@@ -6623,7 +6623,7 @@ fn sidebarLateListing() !void {
         const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
         try std.testing.expectEqual(row, overview.root.bottom.rule.?);
         // An open info panel grows the box upward past the rule, so its top rule is not seated there.
-        const box_left = chat_column + ConversationViewport.composerColumn(width - chat_column).x;
+        const box_left = chat_column + ConversationViewport.composerColumn(width - chat_column, if (chat_column != 0) 2 else 1).x;
         if (mode != .info) try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
         if (mode == .notice) try std.testing.expect(std.mem.indexOf(u8, try shown.line(28), "Copied 3 lines") != null);
         if (mode == .unconfirmed) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Decision not confirmed") != null);
@@ -6646,7 +6646,7 @@ fn sidebarLateListing() !void {
         const bottom = overview.root.bottom;
         if (bottom.rule) |row| {
             // The open line box's bottom rule runs along the feed column, from its left edge.
-            const box_left = Root.list_width + 1 + ConversationViewport.composerColumn(140 - Root.list_width - 1).x;
+            const box_left = Root.list_width + 1 + ConversationViewport.composerColumn(140 - Root.list_width - 1, 2).x;
             try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
             try std.testing.expectEqualStrings("─", shown.screen.readCell(0, row).?.char.grapheme);
             try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
