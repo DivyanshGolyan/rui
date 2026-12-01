@@ -501,6 +501,22 @@ class FramesTest(unittest.TestCase):
             self.assertFalse(record["ok"])
             self.assertEqual(record["reason"], "state left full overview before capture")
 
+    def test_creator_tree_nesting_is_indent_only_in_overview_and_sidebar(self):
+        scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
+        frames = {
+            "tree-unicode": ("   ● Tree root\n   ●   Attached worker", "   ● Tree root\n   │ ╰ Attached worker"),
+            "tree-ascii": ("   * Tree root\n   *   Attached worker", "   * Tree root\n   | ` Attached worker"),
+            "sidebar-unicode": (" ● Tree root\n ●   Attached worker", " ● Tree root\n │ ╰ Attached worker"),
+            "sidebar-ascii": (" * Tree root\n *   Attached worker", " * Tree root\n | ` Attached worker"),
+        }
+        for name, (indented, guided) in frames.items():
+            state = next(item for item in scenario["states"] if item["name"] == name)
+            wide = self.helper["frame_viewport_state"](state, 140, 40)
+            self.assertTrue(wide["expect_regex"], name)
+            for pattern in wide["expect_regex"]:
+                self.assertRegex(indented, pattern, name)
+                self.assertNotRegex(guided, pattern, name)
+
     def test_edge_open_finishes_in_chat_only_on_the_new_version(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
         for name in ("edge-open-unicode", "edge-open-ascii"):
