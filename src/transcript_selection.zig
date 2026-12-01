@@ -237,7 +237,7 @@ fn rowColumnsMap() !void {
     try std.testing.expectEqualSlices(bool, &@as([10]bool, @splat(false)), &columns);
 }
 
-test "SUI-145 transcript projection leaves generated gutters and preserves authored blank rows" {
+test "SUI-145 transcript projection leaves generated padding unselected and preserves authored blank rows" {
     try rowColumnsMap();
     const testing = std.testing;
     const DocumentType = viewport.Sized(256, true);
@@ -271,7 +271,7 @@ test "SUI-145 transcript projection leaves generated gutters and preserves autho
             };
             if (text_column) |column| {
                 saw_text = true;
-                // Hand-computed: at 46 columns with no sidenote gutter the column is 0..46. The sent message's widest line is "AnswerBeta" (10 cells), so its bubble is 14 wide at x 32 and its text starts at x 34 (box(46, 0, 10)).
+                // Hand-computed: the view is 46 columns wide. The sent message's widest line is "AnswerBeta" (10 cells), so its bubble is 14 wide at x 32 and its text starts at x 34 (box(46, 10)).
                 try testing.expectEqual(@as(usize, 34), column);
                 // The column and the bubble's padding left of the text are generated: they hold no text and select nothing.
                 for (row_cells[0..column]) |cell| try testing.expectEqual(@as(?usize, null), document.cellOffset(cell));
@@ -374,13 +374,13 @@ test "copying code across wrapped and blank band rows contains only code text" {
 
 test "selection contrasts with sent bands and padding at both widths" {
     const testing = std.testing;
-    // Hand-computed from ConversationViewport.box with sidenotes (gutter 7). A short bubble "xxxxx" (5 cells)
-    // hugs its text at the column's right edge: the 39-wide column at 46 columns puts the band at 30 and the
-    // text at 32; the 84-wide column at 140 columns puts the band at 103 and the text at 105. A wrapped bubble
-    // (75 or 265 cells) is capped at 56 text cells: text at 2 at 46 columns (band 0..38) and at 54 at 140 (band 52..111).
+    // Hand-computed from ConversationViewport.box: the view is the column, so a bubble hugs its text at the view's right
+    // edge. A short bubble "xxxxx" (5 cells) is 9 wide: its band is at 37 and its text at 39 at 46 columns, and at 131
+    // and 133 at 140 columns. A wrapped bubble (75 or 265 cells) has text capped at the width less 4 or at 56 cells: at
+    // 46 columns its text is 42 cells at 2 (band 0..45), and at 140 its text is 56 cells at 82 (band 80..139).
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |colour| for ([_]bool{ false, true }) |wrapped| {
-        const base: u16 = if (!wrapped) (if (width == 46) 32 else 105) else (if (width == 46) 2 else 54);
-        var document: viewport.Sized(1024, true) = .{ .sidenotes = true };
+        const base: u16 = if (!wrapped) (if (width == 46) 39 else 133) else (if (width == 46) 2 else 82);
+        var document: viewport.Sized(1024, true) = .{};
         try document.append(TerminalText.user_message_on);
         const count: usize = if (!wrapped) 5 else if (width == 46) 75 else 265;
         for (0..count) |_| try document.append("x");
@@ -388,7 +388,7 @@ test "selection contrasts with sent bands and padding at both widths" {
         try document.prepare();
         const layout: viewport.Layout = .{ .width = width, .method = .unicode };
         const height = document.lineRows(layout, 0);
-        try testing.expectEqual(@as(u16, if (!wrapped) 3 else if (width == 46) 5 else 7), height);
+        try testing.expectEqual(@as(u16, if (!wrapped) 3 else if (width == 46) 4 else 7), height);
         var cells: [140 * 8]vaxis.Cell = @splat(.{});
         var screen: vaxis.Screen = .{ .width = width, .height = height, .width_method = .unicode, .buf = cells[0 .. @as(usize, width) * height] };
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &screen };
@@ -440,9 +440,9 @@ test "selection contrasts with sent bands and padding at both widths" {
     };
 }
 
-fn expectSentBubbleCopy(width: u16, sidenotes: bool, body: []const u8, band_x: u16, band_w: u16, expected: []const u8) !void {
+fn expectSentBubbleCopy(width: u16, body: []const u8, band_x: u16, band_w: u16, expected: []const u8) !void {
     const testing = std.testing;
-    var document: viewport.Sized(1024, true) = .{ .sidenotes = sidenotes };
+    var document: viewport.Sized(1024, true) = .{};
     try document.append(TerminalText.user_message_on);
     try document.append(body);
     try document.append("\n" ++ TerminalText.user_message_off);
@@ -468,7 +468,7 @@ fn expectSentBubbleCopy(width: u16, sidenotes: bool, body: []const u8, band_x: u
             const cap = row.spot(@as(i32, band_x) + 2);
             try testing.expect(cap.start == cap.end);
         } else {
-            // The cell left of the band is the column's margin. It resolves to a point at the first text cell of its
+            // The cell left of the band is generated blank space in the column. It resolves to a point at the first text cell of its
             // row, so the margin adds no glyph to a selection. A range cannot strictly contain a point at a row's start.
             const margin = row.spot(@as(i32, band_x) - 1);
             const first_text = row.spot(@as(i32, band_x) + 2);
@@ -486,20 +486,18 @@ fn expectSentBubbleCopy(width: u16, sidenotes: bool, body: []const u8, band_x: u
 
 test "selecting a sent bubble copies its shown text" {
     const long = @as([72]u8, @splat('x'));
-    // Hand-computed from ConversationViewport.box. The column is min(84, width - gutter) wide, starting at 0 at 40
-    // columns and at 38 at 160 columns, and the bubble's right edge is the column's right edge. A bubble is its
-    // widest line plus 4 cells, capped at 56 text cells. The two-line message is 18 cells wide, the 72-cell message
-    // is capped at 56 text cells or the column's inner width, and "漢字仮名" is 8 cells wide.
-    const cases = [_]struct { width: u16, sidenotes: bool, lines_x: u16, long_x: u16, long_w: u16, cjk_x: u16 }{
-        .{ .width = 40, .sidenotes = false, .lines_x = 18, .long_x = 0, .long_w = 40, .cjk_x = 28 },
-        .{ .width = 40, .sidenotes = true, .lines_x = 11, .long_x = 0, .long_w = 33, .cjk_x = 21 },
-        .{ .width = 160, .sidenotes = false, .lines_x = 100, .long_x = 62, .long_w = 60, .cjk_x = 110 },
-        .{ .width = 160, .sidenotes = true, .lines_x = 100, .long_x = 62, .long_w = 60, .cjk_x = 110 },
+    // Hand-computed from ConversationViewport.box: the view is the column, so the bubble's right edge is the view's right
+    // edge. A bubble is its widest line plus 4 cells, capped at 56 text cells or the width less 4. The two-line message is
+    // 18 cells wide, the 72-cell message is capped at the width less 4 (36 cells at 40 columns, 56 at 160), and "漢字仮名" is
+    // 8 cells wide.
+    const cases = [_]struct { width: u16, lines_x: u16, long_x: u16, long_w: u16, cjk_x: u16 }{
+        .{ .width = 40, .lines_x = 18, .long_x = 0, .long_w = 40, .cjk_x = 28 },
+        .{ .width = 160, .lines_x = 138, .long_x = 100, .long_w = 60, .cjk_x = 148 },
     };
     for (cases) |case| {
-        try expectSentBubbleCopy(case.width, case.sidenotes, "first\nsecond longer line", case.lines_x, 22, "first\nsecond longer line");
-        try expectSentBubbleCopy(case.width, case.sidenotes, &long, case.long_x, case.long_w, &long);
-        try expectSentBubbleCopy(case.width, case.sidenotes, "漢字仮名", case.cjk_x, 12, "漢字仮名");
+        try expectSentBubbleCopy(case.width, "first\nsecond longer line", case.lines_x, 22, "first\nsecond longer line");
+        try expectSentBubbleCopy(case.width, &long, case.long_x, case.long_w, &long);
+        try expectSentBubbleCopy(case.width, "漢字仮名", case.cjk_x, 12, "漢字仮名");
     }
 }
 
@@ -507,7 +505,7 @@ fn testBandCopy() !void {
     const testing = std.testing;
     for ([_]u16{ 46, 140 }) |width| for ([_]u8{ 0, 1, 2 }) |depth| for ([_]bool{ false, true }) |unicode_caps| {
         const method: vaxis.gwidth.Method = if (unicode_caps) .unicode else .wcwidth;
-        var document: viewport.Sized(1024, true) = .{ .sidenotes = true, .width_method = method };
+        var document: viewport.Sized(1024, true) = .{ .width_method = method };
         try document.append(TerminalText.user_message_on ++ "\x1b[8m14:20\x1b[0mshort\n" ++ TerminalText.user_message_off ++
             TerminalText.user_message_on);
         const count: usize = if (width == 46) 75 else 265;
@@ -525,16 +523,16 @@ fn testBandCopy() !void {
         const content_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[width..][0..width], .line = 0 };
         const cap_row: RowFor(@TypeOf(document)) = .{ .document = &document, .cells = cells[2 * @as(usize, width) ..][0..width], .line = document.selectionLine(layout, .{ .row = 2 }) };
         // Hand-computed from ConversationViewport.box: the short bubble "14:20short" shows "short" (5 cells) and hugs it at
-        // the column's right edge, so its text starts at 32 at 46 columns (band 30..38) and at 105 at 140 (band 103..111);
-        // the sidenote time sits in the gutter at note_x, 41 and 114, right of the column.
-        const base: u16 = if (width == 46) 32 else 105;
-        const note: u16 = if (width == 46) 41 else 114;
+        // the view's right edge, so its text starts at 39 at 46 columns (band 37..45) and at 133 at 140 (band 131..139).
+        // The time is not drawn, so no cell holds it; the copy below excludes it.
+        const base: u16 = if (width == 46) 39 else 133;
         var covered: [140]bool = undefined;
         content_row.covered(.{ .from = 0, .to = document.text().len }, covered[0..width]);
         // The padding left of the text is generated (no document byte); the text's first cell is selected.
         for (content_row.cells[base - 2 .. base]) |cell| try testing.expectEqual(@as(?usize, null), document.cellOffset(cell));
         try testing.expect(covered[base]);
-        try testing.expectEqualSlices(bool, &@as([5]bool, @splat(false)), covered[note..][0..5]);
+        // The cells right of the text are the bubble's padding, with no document byte: the hidden time adds none.
+        for (content_row.cells[base + 5 .. width]) |cell| try testing.expectEqual(@as(?usize, null), document.cellOffset(cell));
         const result = try copy(testing.allocator, &document, .of(content_row.spot(base), cap_row.spot(width)));
         try testing.expect(result == .text);
         defer testing.allocator.free(result.text.bytes);

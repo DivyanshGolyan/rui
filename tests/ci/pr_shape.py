@@ -116,9 +116,12 @@ def refusal(changed_paths, body, *, base=None) -> str | None:
     return None
 
 
+FRAMES = ".claude/skills/verify-rui/scripts/frames.json"
+
+
 def screens_required(changed_paths, *, base=None, graph=None) -> bool:
     paths = set(changed_paths)
-    if ".claude/skills/verify-rui/scripts/frames.json" in paths:
+    if FRAMES in paths:
         return True
     if not any(path.startswith("src/") for path in paths):
         return False
@@ -172,6 +175,19 @@ def live_body(env_body) -> str:
     return body
 
 
+def screens_unchanged(compare) -> bool:
+    """Screens captured at an earlier head still show the PR head when GitHub's `compare` of the two says the PR head
+    only adds commits that touch no source file: a push that changes tests or docs keeps its screens."""
+    files = compare.get("files")
+    # Compare lists at most 300 files; a longer or non-linear history is judged changed.
+    if compare.get("status") != "ahead" or not isinstance(files, list) or len(files) >= 300:
+        return False
+    paths = {name for entry in files for name in (entry.get("filename"), entry.get("previous_filename")) if name}
+    # Any source file counts: admission's sparse checkout has no source tree to tell UI files from the rest, and both
+    # stages must judge alike, so this rule reads only the paths.
+    return not any(path.startswith("src/") or path == FRAMES for path in paths)
+
+
 def sticky_screen_evidence(repo=None, number=None) -> bool:
     repo, number = repo or os.environ.get("GITHUB_REPOSITORY"), number or os.environ.get("PR_NUMBER")
     if not repo or not number:
@@ -184,9 +200,11 @@ def sticky_screen_evidence(repo=None, number=None) -> bool:
             body = comment.get("body")
             if (comment.get("user", {}).get("login") == "github-actions[bot]"
                     and isinstance(body, str) and MARKER in body
-                    and re.search(r"^Head: `" + re.escape(head) + r"`[ \t]*$", body, re.M)
+                    and (shown := re.search(r"^Head: `([0-9a-f]{40})`[ \t]*$", body, re.M))
                     and any(re.search(r"!\[[^\]\n]*\]\(https?://[^\s)]+\)", line)
-                            for line in visible_lines(body))):
+                            for line in visible_lines(body))
+                    and (shown[1] == head
+                         or screens_unchanged(github("GET", f"repos/{repo}/compare/{shown[1]}...{head}")))):
                 return True
     except (OSError, subprocess.CalledProcessError, KeyError, TypeError, ValueError, AttributeError) as error:
         print(f"Could not read screen comments from GitHub ({error}).")

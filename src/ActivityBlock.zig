@@ -231,12 +231,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 
 fn drawBubble(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, waiting: queued_line.Waiting, top: i32, height: usize) std.mem.Allocator.Error!void {
     const width = surface.size.width;
-    const room = ConversationViewport.box(width, ConversationViewport.feedGutter(width), ConversationViewport.bubble_text_width).text.width;
+    const room = ConversationViewport.box(width, ConversationViewport.bubble_text_width).text.width;
     const buffer = try ctx.arena.create([queued_line.bubble_capacity]u8);
     const text = queued_line.bubbleText(buffer, waiting.line, waiting.count, room, self.view.method);
     // The band is the feed's own User-message band, drawn by its owner with faint text; a one-row bubble shows only the band's text row.
     const document = try ctx.arena.create(BubbleDocument);
-    document.* = .{ .sidenotes = true, .width_method = self.view.method };
+    document.* = .{ .width_method = self.view.method };
     // The line is plain and fits the fixed document, so nothing should refuse it; a refusal draws no bubble rather than a broken one.
     fill(document, text) catch return;
     const band_top = top + @as(i32, if (height == 1) 0 else 1);
@@ -301,7 +301,7 @@ fn expectBubble(surface: vxfw.Surface, top: u16, height: usize, text: []const u8
 /// `expectBubble` measured by `method`, the width method the bubble was drawn with.
 fn expectBubbleIn(surface: vxfw.Surface, top: u16, height: usize, text: []const u8, method: vaxis.gwidth.Method) !void {
     const width = surface.size.width;
-    const geometry = ConversationViewport.box(width, ConversationViewport.feedGutter(width), @intCast(session_line.cells(text, method)));
+    const geometry = ConversationViewport.box(width, @intCast(session_line.cells(text, method)));
     const line: u16 = if (height == 1) top else top + 2;
     for (top..top + height) |at| {
         const row: u16 = @intCast(at);
@@ -409,9 +409,9 @@ fn runningCallDomain() !void {
     const waiting = try block.widget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 5), waiting.size.height);
     try std.testing.expectEqualStrings("◝ Thinking · 12s", try rowText(waiting, 0));
-    // Hand-computed: at 80 cells the feed column is 73 wide at 0 (7-cell sidenote gutter), so the 29-cell line's 33-cell band ends on the column's right edge at 40 and its text starts at 42.
+    // Hand-computed: the block is the 80-cell feed column, so the 29-cell line's 33-cell band ends on its right edge, starting at 47, and its text starts at 49.
     try std.testing.expectEqualStrings("", try rowText(waiting, 1));
-    try std.testing.expectEqual(@as(usize, 42), std.mem.indexOfNone(u8, try rowText(waiting, 3), " ").?);
+    try std.testing.expectEqual(@as(usize, 49), std.mem.indexOfNone(u8, try rowText(waiting, 3), " ").?);
     try expectBubble(waiting, 1, bubble_rows, "also update docs/using-rui.md");
     try std.testing.expectEqual(@as(usize, 0), waiting.children.len);
 
