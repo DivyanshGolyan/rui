@@ -432,7 +432,7 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     const live = try screen.widget().draw(draw);
     try clickAt(live, arena.allocator(), &ctx, 22, 4); // the box starts at the feed inset (column 1), so the back chip sits at column 4, after the "── " lead
     try clickAt(live, arena.allocator(), &ctx, 22, 55);
-    try clickAt(live, arena.allocator(), &ctx, 22, 66); // the stop chip sits inside the 71-cell footer, before its right corner
+    try clickAt(live, arena.allocator(), &ctx, 22, 73); // the stop chip sits inside the 79-cell footer, before its right corner
     try std.testing.expectEqual(@as(usize, 0), recorder.clicked.get(.status_page));
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.back));
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.key));

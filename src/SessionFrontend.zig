@@ -11230,10 +11230,10 @@ test "chat input stays untinted and bottom anchored with fixed rules at 140 and 
                         const rows: u16 = if (draft.len == 0) 1 else 3;
                         const first = size.height - rows - 1;
                         // The box sits on the feed column; its rules and right side use the same glyphs and ink as the composer.
-                        // The session draws alone here, so its feed column is centred in the whole width: 84 wide after the list
-                        // inset of 2 at 140 (columns 29..112), and 45 wide after the inset of 1 at 46 (columns 1..45).
-                        const left: u16 = if (size.width >= 100) 29 else 1;
-                        const right: u16 = if (size.width >= 100) 112 else 45;
+                        // The session draws alone here, so the box spans exactly the feed column the chrome placed.
+                        const column = held.self.app_screen.column.?;
+                        const left: u16 = column.x;
+                        const right: u16 = column.x + column.width - 1;
                         // The top rule runs from the left corner to ╮ at the right; │ closes each typing row; ╯ closes the footer row.
                         try std.testing.expectEqualStrings(style.frame(held.caps, .horizontal, lit).char.grapheme, rendered.readCell(left, first - 1).?.char.grapheme);
                         try std.testing.expectEqualStrings(style.frame(held.caps, .top_right, lit).char.grapheme, rendered.readCell(right, first - 1).?.char.grapheme);

@@ -1828,10 +1828,10 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     // A run still going (steps_running) stays unfolded: its steps draw as plain rows.
     var live: Window = .{};
     try live.append(entries[0..4]);
-    _ = live.heights(.{ .width = 40, .method = .unicode });
+    _ = live.heights(.{ .width = 33, .method = .unicode });
     var running: TestScreen = .{};
-    try live.drawWith(.{ .first = 0 }, running.window(40, 5), false, .{}, .{}, .{ .steps_running = true }, arena.allocator());
-    // The first step wraps at width 40; the steps still have no group row.
+    try live.drawWith(.{ .first = 0 }, running.window(33, 5), false, .{}, .{}, .{ .steps_running = true }, arena.allocator());
+    // The first step wraps at width 33; the steps still have no group row.
     try testing.expectEqualStrings("user", running.row(0, &storage));
     try testing.expectEqualStrings("Read the project configuration", running.row(1, &storage));
     try testing.expectEqualStrings("file", running.row(2, &storage));
@@ -1868,7 +1868,7 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
     defer arena.deinit();
     const presentation: Presentation = .{};
     var storage: [128]u8 = undefined;
-    for ([_]u16{ 20, 48, 84 }) |width| {
+    for ([_]u16{ 20, 42, 84 }) |width| {
         const layout: viewport.Layout = .{ .width = width, .method = .unicode };
         for ([_]bool{ false, true }) |group_open| for ([_]bool{ false, true }) |step_open| {
             var window: Window = .{};
@@ -1899,14 +1899,15 @@ test "feed_window steps fold matrix: rows agree at every width and open level, a
             };
             try testing.expectEqualStrings(header, screen.row(1, &storage));
             try testing.expectEqualStrings("assistant", screen.row(@intCast(total - 1), &storage));
-            if (group_open and width == 48) {
+            if (group_open and width == 42) {
+                // 4 + 35 cells of heading, a space and the 3-cell duration is 43, one over the view, so the row has no duration.
                 try testing.expectEqualStrings(if (step_open) "  ▾ Read the project configuration file" else "  › Read the project configuration file", screen.row(2, &storage));
             }
             if (group_open and width == 84) {
                 const read_row = screen.row(2, &storage);
                 try testing.expect(std.mem.startsWith(u8, read_row, if (step_open) "  ▾ Read the project configuration file " else "  › Read the project configuration file "));
                 try testing.expect(std.mem.endsWith(u8, read_row, " 10s"));
-                try testing.expectEqual(@as(usize, 77), try std.unicode.utf8CountCodepoints(read_row));
+                try testing.expectEqual(@as(usize, 84), try std.unicode.utf8CountCodepoints(read_row));
             }
         };
     }

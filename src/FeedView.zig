@@ -1882,11 +1882,11 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
 }
 
 test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
-    // Hand-computed from ConversationViewport.box: a sent message is a bubble on the column's right edge that hugs its text (capped at 56 cells). text_x is the bubble's first text cell, band_x and band_w the bubble's span. "short" is 5 cells, so its band is 5 + 4 = 9 wide; the long message is capped at 56 cells (35 at 46 columns, where the band is 35 + 4 = 39).
+    // Hand-computed from ConversationViewport.box: the view is the feed column, and a sent message is a bubble on its right edge that hugs its text (capped at 56 cells, and at the width less 4). text_x is the bubble's first text cell, band_x and band_w the bubble's span. "short" is 5 cells, so its band is 5 + 4 = 9 wide and starts at width - 9; the long message is capped at 56 cells (42 in a 46-cell view, where its band 42 + 4 fills the view).
     const Bubble = struct { text_x: u16, band_x: u16, band_w: u16 };
     for ([_]struct { width: u16, short: Bubble, long: Bubble }{
-        .{ .width = 46, .short = .{ .text_x = 32, .band_x = 30, .band_w = 9 }, .long = .{ .text_x = 2, .band_x = 0, .band_w = 39 } },
-        .{ .width = 140, .short = .{ .text_x = 105, .band_x = 103, .band_w = 9 }, .long = .{ .text_x = 54, .band_x = 52, .band_w = 60 } },
+        .{ .width = 46, .short = .{ .text_x = 39, .band_x = 37, .band_w = 9 }, .long = .{ .text_x = 2, .band_x = 0, .band_w = 46 } },
+        .{ .width = 140, .short = .{ .text_x = 133, .band_x = 131, .band_w = 9 }, .long = .{ .text_x = 82, .band_x = 80, .band_w = 60 } },
     }) |case| for ([_]bool{ false, true }) |colour| {
         const width = case.width;
         const window = try testWindow();
@@ -1970,8 +1970,8 @@ fn activityGap() !void {
         if (gap != 0) {
             try std.testing.expectEqual(@as(usize, 1), frame.children.len);
             const row: usize = @intCast(frame.children[0].origin.row - 1);
-            // The bubble's cap spans its band, which hugs "hello" (5 cells) at the column's right edge: x = 28 + 84 - 9 = 103 at 140 columns, 0 + 39 - 9 = 30 at 46.
-            const cap = frame.readCell(if (width == 140) 103 else 30, row - 1);
+            // The bubble's cap spans its band, which hugs "hello" (5 cells) at the view's right edge: x = 140 - 9 = 131 at 140 columns, 46 - 9 = 37 at 46.
+            const cap = frame.readCell(if (width == 140) 131 else 37, row - 1);
             if (colour) try std.testing.expectEqual(user_band, cap.style.bg) else try std.testing.expect(cap.style.reverse);
             for (0..width) |column| {
                 const cell = frame.readCell(column, row);
