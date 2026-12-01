@@ -18,9 +18,11 @@ Click the model or effort below a chat's input, use Tab and Enter, or send `/mod
 
 Run `$V frames FULLSHA --only appcmds-model,settings-model,settings-model-filter,start-model,start-effort,start-picked,chat-effort,model-picker,model-filter`.
 
-Frame states: `appcmds-model`, `settings-model`, `settings-model-filter`, `start-model`, `start-effort`, `start-picked`, `chat-effort`, `model-picker`, `model-filter`
+Frame states: `appcmds-model`, `settings-model`, `settings-model-filter`, `start-model`, `start-effort`, `start-picked`, `chat-effort`, `model-picker`, `model-filter`, `model-refused-picker`
 
 Check **✓**, indented matches and the typed **sol** or **ter** query in the Model value row. **start-picked** checks **xhigh** in the empty chat; **chat-effort** saves **low** in an existing chat. [Chat info](./status-navigation.md) owns its nested Model layout frames.
+
+**model-refused-picker** sends `model gone` in its own chat and waits for **Model not served**. It then Escs to the overview, Enters the chat again from the list, and opens Model from chat info (M-i, Down three times, Enter). Opening the picker asks the Host's list again, so the refused pair for that connection and model shows its note: at 140x40 the full **refused earlier**, and at 46x30 only **refused**, because the note is cut to that word at 46 columns (the frame's `expect_viewport` narrows that size; the full note is not checked there). The row stays selectable.
 
 ## Gotchas
 
