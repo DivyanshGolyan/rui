@@ -75,7 +75,7 @@ def prove_effect_without_result_becomes_indeterminate(state):
         with terminal_process([str(RUI), "session", "resume", "--store", str(store), "--", session],
             env={**os.environ, "HOME": str(home)},
         ) as (entered, master):
-            human.read_terminal(master, "› ")
+            human.read_terminal(master)
             info = human.chat_info_frame(master)
             assert "Model" in info and "Allowed tools" in info, info
             report = json.loads(human.run(home, "session", "inspect", "--store", store,

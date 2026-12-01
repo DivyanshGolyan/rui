@@ -132,7 +132,7 @@ class World:
             if columns >= 100 and not args:
                 launched = screen.wait(lambda frame: "+ New chat" in frame and "Settings" in frame
                                        and "What shall we work on?" in frame and "enter open" not in frame
-                                       and screen.capture.draft("", 2),
+                                       and screen.capture.draft("", 0),
                                        "the wide launch chat beside the list")
                 assert any(split_pane_row(row)[1] for row in launched.splitlines()), launched
                 if not keep_launch:

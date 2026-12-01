@@ -12,8 +12,8 @@ from host_process import canonical_fixture_root, dispose_all
 import model_fixture as model
 import codex_fixture as codex
 from canonical_fixture import ReplyProxy
-from human_cli_fixture import conversation_text, composer_line, chat_footer_row
-from terminal_screen import HORIZONTAL_RULE, VERTICAL_DIVIDER
+from human_cli_fixture import conversation_text
+from terminal_screen import chat_footer_row, composer_box, composer_line, composer_shown, footer_text
 
 
 def assert_submitted(requests, expected):
@@ -68,7 +68,7 @@ class Fixture:
         with defer_signals():
             self.tty = DirectPty([self.binary, "session", "resume", "--store", str(self.store), "--", self.session],
                                  env=self.env, cwd=self.root, output=self.output)
-        self.tty.draft("", 2)
+        self.tty.draft("", 0)
         return self.tty
 
     def save(self):
@@ -133,8 +133,7 @@ def escaped_overview(tty, conversation):
                          ("+ New chat", conversation, "Settings")),
              label="overview after expired standalone Esc")
     assert "What shall we work on?" not in tty.screen.completed, ("overview has an editor", tty.screen.completed)
-    assert not re.search(rf"(?m)(?:^|{re.escape(VERTICAL_DIVIDER)})\s*[›>](?: |$)", tty.screen.completed), \
-        ("overview has a composer", tty.screen.completed)
+    assert not composer_shown(tty.screen.completed), ("overview has a composer", tty.screen.completed)
 
 
 def editor(fixture, row):
@@ -146,17 +145,17 @@ def editor(fixture, row):
     if "reopen_draft" in row:
         tty.send(b"TD4 saved conversation\r")
         tty.marker("TD4 saved conversation answer")
-        tty.draft("", 2)
+        tty.draft("", 0)
         expected.append("TD4 saved conversation")
         assert_submitted(fixture.endpoint.requests, list(expected))
     chunks(tty, row["chunks"])
     if "reopen_draft" in row:
         escaped_overview(tty, "TD4 saved conversation")
         tty.send(b"\x1b[H\x1b[B\x1b[B\r")
-        tty.draft(row["reopen_draft"], 2 + len(row["reopen_draft"]))
+        tty.draft(row["reopen_draft"], len(row["reopen_draft"]))
         chunks(tty, row["submit_chunks"])
     tty.marker("TD4 exact answer")
-    tty.draft("", 2)
+    tty.draft("", 0)
     expected.append(row["expected"])
     assert_submitted(fixture.endpoint.requests, list(expected))
     leave(tty)
@@ -202,7 +201,7 @@ def recovery(fixture, row):
     record = fixture.home / ".config/rui/requests" / f"{original_request['key']}.json"
     assert record.read_bytes() == original, "saved original differs from transmitted Message"
     tty.send("next café!\x1b[D\x1b[DX".encode())
-    tty.draft("next cafXé!", 11)
+    tty.draft("next cafXé!", 9)
     release.set()
     tty.marker("TD4 original answer")
     chunks(tty, row["chunks"])
@@ -215,7 +214,7 @@ def recovery(fixture, row):
     assert len(fixture.proxy.exchanges) == 2, "recovery did not replay exactly once"
     assert fixture.proxy.exchanges[1][0] == original, "recovery changed original key or bytes"
     assert record.read_bytes() == original, "recovery changed the saved original Message"
-    tty.draft("next cafXé!", 11)
+    tty.draft("next cafXé!", 9)
     tty.send(b"Y\r")
     tty.marker("TD4 next answer")
     assert len(fixture.proxy.exchanges) == 3, "next Enter did not create exactly one new intent"
@@ -230,12 +229,9 @@ HISTORY_LINES = 100
 
 
 def navigation_rows(screen):
-    lines = screen.splitlines()
-    prompts = [at for at, line in enumerate(lines) if re.match(r"\s*[›>]($|\s)", line)]
-    assert len(prompts) == 1, ("navigation composer", prompts)
-    top_rule = prompts[0] - 1
-    assert top_rule > 1 and set(lines[top_rule].strip()) in ({HORIZONTAL_RULE}, {"-"}), ("navigation composer rule", lines)
-    return top_rule - 1
+    box = composer_box(screen)
+    assert box is not None and box.boxed and box.top > 1, ("navigation composer", screen)
+    return box.top - 1
 
 
 def navigation_first(live_first, feed_rows, back):
@@ -259,19 +255,19 @@ def chat_info_ready(tty, folder):
     fields = ("Effort", "Permissions", "Allowed tools", "Folder", "Model")
     actions = ("Rename", "Archive", "Copy last answer")
     def ready():
-        lines = tty.screen.completed.split("\n")
-        return bool(lines) and re.fullmatch(r" Chat +esc", composer_line(tty.screen.completed, len(lines) - 1)) and all(
-            any(line.strip().startswith(label) and "unavailable" not in line for line in lines) for label in fields) and all(
-                any(action in line for line in lines) for action in actions)
+        box = composer_box(tty.screen.completed)
+        return box is not None and re.fullmatch(r"Chat +esc", footer_text(tty.screen.completed)) and all(
+            any(row.strip().startswith(label) and "unavailable" not in row for row in box.rows) for label in fields) and all(
+                any(action in row for row in box.rows) for action in actions)
     tty.wait(ready, label="chat info fields and footer")
     lines = tty.screen.completed.split("\n")
-    assert [index for index in range(len(lines)) if re.fullmatch(
-        r" Chat +esc", composer_line(tty.screen.completed, index))] == [len(lines) - 1], \
+    assert [index for index, line in enumerate(lines) if re.search(r"Chat[ ─]+esc", line)] == [chat_footer_row(tty.screen.completed)], \
         ("single bottom info footer", tty.screen.completed)
-    value = next(line.split("Folder", 1)[1].strip() for line in lines if line.strip().startswith("Folder"))
+    rows = composer_box(tty.screen.completed).rows
+    value = next(row.split("Folder", 1)[1].strip() for row in rows if row.strip().startswith("Folder"))
     assert value.endswith("/" + folder), ("read-only Folder retains basename", value, folder)
-    action = next(index for index, line in enumerate(lines) if "Rename" in line)
-    assert not lines[action - 1].strip(), ("chat info action separator", tty.screen.completed)
+    action = next(index for index, row in enumerate(rows) if "Rename" in row)
+    assert not rows[action - 1].strip(), ("chat info action separator", tty.screen.completed)
     assert not any(line.strip().startswith("Context") and "unknown" in line for line in lines), tty.screen.completed
 
 
@@ -281,7 +277,7 @@ def navigation(fixture, row):
     tty = fixture.terminal()
     tty.send(b"seed history\r")
     tty.marker("TD4 history end")
-    tty.draft("", 2)
+    tty.draft("", 0)
     captures = set((fixture.home / ".config/rui/requests").glob("*.json"))
     feed_rows = navigation_rows(tty.screen.completed)
     live_first = HISTORY_LINES + 1 - feed_rows
@@ -291,11 +287,11 @@ def navigation(fixture, row):
 
     def history(first, browsing):
         tty.send(b"~")
-        tty.draft("~", 3)
+        tty.draft("~", 1)
         assert scrolled_back() == browsing, "navigation view changed before ordered marker"
         assert_navigation_history(tty.screen.completed, first, browsing, feed_rows)
         tty.send(b"\x15")
-        tty.draft("", 2)
+        tty.draft("", 0)
     history(live_first, False)
     generation = tty.screen.generation
     chunks(tty, row["chunks"])
@@ -312,7 +308,7 @@ def navigation(fixture, row):
             history(navigation_first(live_first, feed_rows, step["back"]), True)
     generation = tty.screen.generation
     chunks(tty, row["return_chunks"])
-    tty.wait(lambda: not scrolled_back() and tty.screen.draft("", 2),
+    tty.wait(lambda: not scrolled_back() and tty.screen.draft("", 0),
              label="navigation returned to live empty composer", after=generation)
     history(live_first, False)
     tty.marker("TD4 history end")

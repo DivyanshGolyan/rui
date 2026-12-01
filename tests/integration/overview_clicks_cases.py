@@ -201,7 +201,7 @@ def empty_list():
                 assert json.loads(captured.read_bytes())["kind"] == "configure", captured.read_text()
                 if gesture == "Enter":
                     screen.keys(b"first task")
-                    screen.contains("› first task")
+                    screen.wait(lambda _: screen.capture.draft("first task", 10), "typing reaches the new chat")
                     screen.keys(b"\r")
                     screen.contains("first task answered")
                     wait_for_host(w, [created], finished, "the chat Message finishes")
@@ -228,9 +228,9 @@ def wide_launch_reuses_empty():
         for _ in range(2):
             with w.overview(columns=140, rows=30, keep_launch=True) as screen:
                 screen.keys(b"hello")
-                screen.wait(lambda _: screen.capture.draft("hello", 7), "typing reaches the launch input")
+                screen.wait(lambda _: screen.capture.draft("hello", 5), "typing reaches the launch input")
                 screen.keys(b"\x7f" * 5)
-                screen.wait(lambda _: screen.capture.draft("", 2), "empty launch draft")
+                screen.wait(lambda _: screen.capture.draft("", 0), "empty launch draft")
                 back_to_overview(screen)
             rows = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
             references = {row["reference"] for row in rows}

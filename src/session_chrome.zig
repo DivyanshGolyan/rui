@@ -168,17 +168,32 @@ pub fn send(status: ?Say, in_flight: bool) Send {
     return if (said.words.len == 0) .{} else if (in_flight) .{ .progress = said } else .{ .needs = said };
 }
 
-pub const facts_bytes = @import("protocol.zig").max_workspace_bytes + session_line.ellipsis.len + @import("model_capability.zig").max_model_bytes + session_line.max_effort_bytes + session_line.Context.footer_bytes + 4 * " · ".len + @import("session_archive.zig").State.longest_badge;
+pub const facts_bytes = @import("model_capability.zig").max_model_bytes + session_line.ellipsis.len + session_line.max_effort_bytes + 2 * " · ".len + @import("session_archive.zig").State.longest_badge;
 
-test "SUI-174 the facts row's room holds the widest row with the longest archive badge" {
+pub const facts_right_bytes = @max(session_line.Context.footer_bytes, @import("protocol.zig").max_workspace_bytes + 1);
+
+const stop_mark_unicode = marks.marks.get(.stopped).unicode;
+const stop_mark_ascii = marks.marks.get(.stopped).ascii;
+
+pub fn stopChip(unicode: bool) []const u8 {
+    return if (unicode) stop_mark_unicode ++ " stop" else stop_mark_ascii ++ " stop";
+}
+
+/// The right side of the bottom edge when no key or notice claims it: the context words when they are shown, else the short folder path.
+pub fn factsRight(buffer: *[facts_right_bytes]u8, facts: ?session_line.Facts) ?[]const u8 {
+    const value = facts orelse return null;
+    if (value.context) |context| if (context.footerWords(buffer[0..session_line.Context.footer_bytes])) |words| return words;
+    const path = value.folder orelse return null;
+    const short = @import("home_path.zig").shortPath(value.home, path);
+    return std.fmt.bufPrint(buffer, "{s}{s}", .{ short.prefix, short.rest }) catch unreachable;
+}
+
+test "SUI-174 the facts row's room holds the widest model, effort and archive badge" {
     const protocol = @import("protocol.zig");
     var buffer: [facts_bytes]u8 = undefined;
     var model: [@import("model_capability.zig").max_model_bytes]u8 = undefined;
     @memset(&model, 'm');
-    var folder: [protocol.max_workspace_bytes]u8 = undefined;
-    @memset(&folder, 'f');
-    folder[0] = '/';
-    const facts: session_line.Facts = .{ .model = &model, .folder = &folder, .effort = .high };
+    const facts: session_line.Facts = .{ .model = &model, .effort = .high };
     for (std.enums.values(protocol.SessionArchiveState)) |state| {
         const row = factsRow(&buffer, facts, state.badge(), 1 << 20, .unicode);
         try std.testing.expect(row.len <= facts_bytes);
@@ -195,23 +210,15 @@ pub fn factsSpans(buffer: *[facts_bytes]u8, facts: ?session_line.Facts, badge: ?
     const separator = session_line.cells(session_line.separator, method);
     const tail = if (badge) |text| separator + session_line.cells(text, method) else 0;
     const room = width -| tail;
-    var percent: [session_line.Context.footer_bytes]u8 = undefined;
-    var folder_buffer: [@import("protocol.zig").max_workspace_bytes + 1]u8 = undefined;
-    const folder: ?[]const u8 = if (facts) |value| if (value.folder) |path| blk: {
-        const short = @import("home_path.zig").shortPath(value.home, path);
-        break :blk std.fmt.bufPrint(&folder_buffer, "{s}{s}", .{ short.prefix, short.rest }) catch unreachable;
-    } else null else null;
-    const parts: [4]?[]const u8 = if (facts) |value| .{
+    const parts: [2]?[]const u8 = if (facts) |value| .{
         value.model,
         if (value.effort) |effort| @tagName(effort) else null,
-        if (folder == null) if (value.context) |context| context.footerWords(&percent) else null else null,
-        folder,
     } else @splat(null);
-    var kept: [4]?[]const u8 = @splat(null);
+    var kept: [2]?[]const u8 = @splat(null);
     var used: usize = 0;
     var count: usize = 0;
     var model_buffer: [facts_bytes]u8 = undefined;
-    for ([_]usize{ 1, 0, 2, 3 }) |index| {
+    for ([_]usize{ 1, 0 }) |index| {
         const text = parts[index] orelse continue;
         if (text.len == 0) continue;
         const join = if (count != 0) separator else 0;
@@ -267,7 +274,7 @@ test "the facts row ends with the archive badge, which stays when the row is sho
     try std.testing.expect(session_line.cells(short, .unicode) <= 30);
 }
 
-test "a short facts row preserves editable words before context" {
+test "a short facts row preserves editable words and never carries context" {
     var buffer: [facts_bytes]u8 = undefined;
     const facts: session_line.Facts = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(100) };
     try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, facts, null, 140, .unicode));
@@ -275,7 +282,7 @@ test "a short facts row preserves editable words before context" {
     try std.testing.expectEqualStrings("gpt-6.1-… · high", factsRow(&buffer, facts, null, 16, .unicode));
     try std.testing.expectEqualStrings("gpt-6.1-sol · high · Archived", factsRow(&buffer, facts, "Archived", 30, .unicode));
     const pressed: session_line.Facts = .{ .model = "gpt-6.1-sol", .effort = .high, .context = session_line.Context.atLeft(40) };
-    try std.testing.expectEqualStrings("gpt-6.1-sol · high · 40% context left", factsRow(&buffer, pressed, null, 140, .unicode));
+    try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, pressed, null, 140, .unicode));
     try std.testing.expectEqualStrings("gpt-6.1-sol · high", factsRow(&buffer, pressed, null, 30, .unicode));
     for (0..141) |width| {
         const fitted = factsSpans(&buffer, facts, null, width, .unicode);
@@ -339,16 +346,25 @@ pub fn marker(buffer: *[marker_bytes]u8, new_entries: u64) []const u8 {
 }
 
 pub const title_name_bytes = 80;
-pub const title_bytes = TerminalText.max_bytes_per_byte * title_name_bytes + session_line.ellipsis.len + " · rui · ".len + 20 + " needs you".len;
+pub const name_bytes = TerminalText.max_bytes_per_byte * title_name_bytes + session_line.ellipsis.len;
+pub const title_bytes = name_bytes + " · rui · ".len + 20 + " needs you".len;
+
+/// The session's name as one line of label text, cut at `title_name_bytes` with an ellipsis.
+pub fn name(buffer: *[name_bytes]u8, session: []const u8) []const u8 {
+    var out = std.Io.Writer.fixed(buffer);
+    const cut = utf8_validation.scalarStart(session, @min(session.len, title_name_bytes));
+    var text: TerminalText = .{ .mode = .label };
+    text.feed(&out, session[0..cut]) catch unreachable;
+    text.finish(&out) catch unreachable;
+    if (cut < session.len) out.writeAll(session_line.ellipsis) catch unreachable;
+    return out.buffered();
+}
 
 pub fn title(buffer: *[title_bytes]u8, session: ?[]const u8, needs_you: u64) []const u8 {
     var out = std.Io.Writer.fixed(buffer);
-    if (session) |name| {
-        const cut = utf8_validation.scalarStart(name, @min(name.len, title_name_bytes));
-        var text: TerminalText = .{ .mode = .label };
-        text.feed(&out, name[0..cut]) catch unreachable;
-        text.finish(&out) catch unreachable;
-        if (cut < name.len) out.writeAll(session_line.ellipsis) catch unreachable;
+    if (session) |text| {
+        var named: [name_bytes]u8 = undefined;
+        out.writeAll(name(&named, text)) catch unreachable;
         out.writeAll(" · ") catch unreachable;
     }
     out.writeAll("rui") catch unreachable;
@@ -595,12 +611,14 @@ test "copy success shares short reply next-key replacement and expiry owner" {
     try std.testing.expect(!notice.showsPanelCopy(10 + notice_ms));
 }
 
-test "empty chat facts fit model effort and home folder with semantic fields" {
+test "empty chat facts fit model and effort on the left; the folder moves to the bottom edge's right side" {
     const facts: session_line.Facts = .{ .model = "gpt-6.1-sol", .effort = .low, .folder = "/home/u/code/rui", .home = "/home/u", .context = session_line.Context.atLeft(100) };
+    var right_buffer: [facts_right_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("~/code/rui", factsRight(&right_buffer, facts).?);
     for ([_]usize{ 33, 46, 140 }) |width| {
         var buffer: [facts_bytes]u8 = undefined;
         const shown = factsSpans(&buffer, facts, null, width, .unicode);
-        try std.testing.expectEqualStrings("gpt-6.1-sol · low · ~/code/rui", shown.text);
+        try std.testing.expectEqualStrings("gpt-6.1-sol · low", shown.text);
         var model: usize = 0;
         var effort: usize = 0;
         for (shown.spans[0..shown.len]) |span| if (span.field) |field| {
@@ -616,21 +634,23 @@ test "empty chat facts fit model effort and home folder with semantic fields" {
         var buffer: [facts_bytes]u8 = undefined;
         const shown = factsSpans(&buffer, facts, null, width, .unicode);
         try std.testing.expect(session_line.cells(shown.text, .unicode) <= width);
-        if (std.mem.indexOf(u8, shown.text, "~/") != null) try std.testing.expect(std.mem.endsWith(u8, shown.text, "~/code/rui"));
     }
 }
 
-test "footer facts domain fits the context threshold at both widths and never carries a name" {
+test "footer facts domain keeps model and effort left and the context threshold right at both widths, never a name" {
     for ([_]usize{ 46, 140 }) |width| for ([_]u8{ 49, 50, 51 }) |used| {
         var buffer: [facts_bytes]u8 = undefined;
         const facts: session_line.Facts = .{ .model = "model", .effort = .high, .context = session_line.Context.atLeft(100 - used) };
         const shown = factsSpans(&buffer, facts, null, width, .unicode);
-        var expected: [facts_bytes]u8 = undefined;
-        const want = if (used < 50)
-            "model · high"
-        else
-            try std.fmt.bufPrint(&expected, "model · high · {d}% context left", .{100 - used});
-        try std.testing.expectEqualStrings(want, shown.text);
+        try std.testing.expectEqualStrings("model · high", shown.text);
+        var right_buffer: [facts_right_bytes]u8 = undefined;
+        const right = factsRight(&right_buffer, facts);
+        if (used < 50) {
+            try std.testing.expect(right == null);
+        } else {
+            var expected: [facts_right_bytes]u8 = undefined;
+            try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, "{d}% context left", .{100 - used}), right.?);
+        }
         try std.testing.expect(session_line.cells(shown.text, .unicode) <= width);
         var fields: usize = 0;
         for (shown.spans[0..shown.len]) |span| if (span.field) |field| {

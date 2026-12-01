@@ -87,13 +87,13 @@ def tree_key_custody():
                 screen.contains("Parent answer")
                 for left, right in ENCODINGS:
                     screen.keys(b"first draft")
-                    screen.wait(lambda _: screen.capture.draft("first draft", 13), "composer draft")
+                    screen.wait(lambda _: screen.capture.draft("first draft", 11), "composer draft")
                     screen.keys(left + b"_")
-                    screen.wait(lambda _: screen.capture.draft("first _draft", 9), "composer word left")
+                    screen.wait(lambda _: screen.capture.draft("first _draft", 7), "composer word left")
                     screen.keys(right + b"!")
-                    screen.wait(lambda _: screen.capture.draft("first _draft!", 15), "composer word right")
+                    screen.wait(lambda _: screen.capture.draft("first _draft!", 13), "composer word right")
                     screen.keys(b"\x15")
-                    screen.wait(lambda _: screen.capture.draft("", 2), "composer cleared")
+                    screen.wait(lambda _: screen.capture.draft("", 0), "composer cleared")
                 if columns == 140:
                     screen.keys(LEFT)
                     screen.wait(lambda _: screen.style("Tree parent").bold, "split list focused")
@@ -105,7 +105,7 @@ def tree_key_custody():
                         screen.wait(lambda frame: task in frame and "Parent answer" in frame,
                                     "split list expands without replacing the chat")
                     screen.keys(RIGHT + b"retained")
-                    screen.wait(lambda _: screen.capture.draft("retained", 10), "Right returns to composer")
+                    screen.wait(lambda _: screen.capture.draft("retained", 8), "Right returns to composer")
 
         rows = json.loads(w.run("session", "list", "--store", w.store, "--all"))["sessions"]
         child, = (entry["reference"] for entry in rows if entry["creator"] == parent)

@@ -3,6 +3,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Composer = @import("Composer.zig");
 const PermissionCard = @import("PermissionCard.zig");
+const Span = @import("ConversationViewport.zig").Span;
 const Self = @This();
 const empty: vxfw.Text = .{ .text = "" };
 const status_lines = @import("slash_commands.zig").short_result_lines;
@@ -14,8 +15,9 @@ permission: ?*PermissionCard = null,
 panel: ?Panel = null,
 facts: vxfw.Widget = empty.widget(),
 status: ?vxfw.Widget = empty.widget(),
-facts_at: enum { top, bottom } = .top,
 bottom: ?*@import("draft_layout.zig").FixedBottom = null,
+/// The columns the box and its footer sit in; null is the whole pane. The feed sets this to its message column.
+column: ?Span = null,
 
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .drawFn = draw };
@@ -26,39 +28,52 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const size = ctx.max.size();
     if (size.width == 0 or size.height == 0) return vxfw.Surface.init(ctx.cell_arena, self.widget(), .{});
     const layout = @import("draft_layout.zig");
-    const status_room = layout.fixedBottom(size.height, status_lines, .chat).status_rows;
-    const status = if (status_room == 0) null else if (self.status) |shown| status: {
-        const drawn = try shown.draw(ctx.withConstraints(.{ .width = size.width }, .{ .width = size.width, .height = status_room }));
-        break :status if (drawn.size.height == 0) null else drawn;
-    } else null;
-    const bottom = layout.fixedBottom(size.height, if (status) |drawn| drawn.size.height else 0, .chat);
-    if (self.bottom) |shared| shared.* = bottom;
-    const facts_rows = bottom.footer_rows;
-    const footer_rows = facts_rows + bottom.status_rows;
-    const children = try ctx.arena.alloc(vxfw.SubSurface, 1 + facts_rows + @intFromBool(status != null));
-    const room = size.height - footer_rows;
-    const composer = self.composer.frame(if (self.panel) |panel| switch (panel) {
-        .inline_panel, .full => |widget_| widget_,
-    } else null, size.height);
     const permission = if (self.panel) |panel| switch (panel) {
         .inline_panel => self.permission,
         .full => null,
     } else self.permission;
-    const content = if (permission) |card|
-        try card.drawInput(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }), if (card.consent.row == .draft) composer else null)
+    // The box sits on `column` unless a permission card replaces it, which keeps the whole pane.
+    // The footer sits on the box's bottom edge; the box keeps min_rule_height rows under any status.
+    const at: Span = if (permission == null) self.column orelse .{ .x = 0, .width = size.width } else .{ .x = 0, .width = size.width };
+    const edge = permission == null and at.width >= 4;
+    const status_room = if (edge) size.height -| layout.min_rule_height else layout.fixedBottom(size.height, status_lines, .chat).status_rows;
+    const status = if (status_room == 0) null else if (self.status) |shown| status: {
+        const drawn = try shown.draw(ctx.withConstraints(.{ .width = at.width }, .{ .width = at.width, .height = status_room }));
+        break :status if (drawn.size.height == 0) null else drawn;
+    } else null;
+    const status_rows: u16 = if (status) |drawn| drawn.size.height else 0;
+    const on_edge = edge and size.height - status_rows >= layout.min_rule_height;
+    const bottom: layout.FixedBottom = if (on_edge)
+        .{ .footer_rows = 0, .status_rows = status_rows, .rule = size.height - status_rows - layout.min_rule_height }
     else
-        try composer.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = room }));
-    const row = ctx.withConstraints(.{ .width = size.width, .height = 1 }, .{ .width = size.width, .height = 1 });
-    children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = content };
-    const status_rows = footer_rows - facts_rows;
-    const facts_row = content.size.height + if (self.facts_at == .bottom) status_rows else 0;
-    const status_row = content.size.height + if (self.facts_at == .top) facts_rows else 0;
-    if (facts_rows == 1) children[1] = .{ .origin = .{ .row = facts_row, .col = 0 }, .surface = try self.facts.draw(row) };
-    if (status) |drawn| children[1 + facts_rows] = .{ .origin = .{ .row = status_row, .col = 0 }, .surface = drawn };
+        layout.fixedBottom(size.height, status_rows, .chat);
+    if (self.bottom) |shared| shared.* = bottom;
+    const facts_rows = bottom.footer_rows;
+    const footer_rows = facts_rows + bottom.status_rows;
+    const facts_drawn = on_edge or facts_rows == 1;
+    const children = try ctx.arena.alloc(vxfw.SubSurface, 1 + @as(usize, @intFromBool(facts_drawn)) + @as(usize, @intFromBool(status != null)));
+    const room = size.height - footer_rows;
+    const composer = self.composer.frame(if (self.panel) |panel| switch (panel) {
+        .inline_panel, .full => |widget_| widget_,
+    } else null, size.height);
+    const content = if (permission) |card|
+        try card.drawInput(ctx.withConstraints(.{}, .{ .width = at.width, .height = room }), if (card.consent.row == .draft) composer else null)
+    else
+        try composer.draw(ctx.withConstraints(.{}, .{ .width = at.width, .height = room }));
+    children[0] = .{ .origin = .{ .row = 0, .col = at.x }, .surface = content };
+    const status_row = content.size.height + facts_rows;
+    if (facts_drawn) {
+        // On the edge the footer runs from the box's left corner to the cell before its right corner, over the box's bottom edge row.
+        const facts_row = if (on_edge) content.size.height -| 1 else content.size.height;
+        const facts_width = if (on_edge) at.width -| 2 else at.width;
+        const row = ctx.withConstraints(.{ .width = facts_width, .height = 1 }, .{ .width = facts_width, .height = 1 });
+        children[1] = .{ .origin = .{ .row = facts_row, .col = at.x }, .surface = try self.facts.draw(row) };
+    }
+    if (status) |drawn| children[1 + @as(usize, @intFromBool(facts_drawn))] = .{ .origin = .{ .row = status_row, .col = at.x }, .surface = drawn };
     return .{ .widget = self.widget(), .size = .{ .width = size.width, .height = content.size.height + footer_rows }, .buffer = &.{}, .children = children };
 }
 
-test "InputArea keeps facts below the composer when a notice replaces the status" {
+test "InputArea seats the footer on the composer's bottom edge and lets a notice replace only the status" {
     var bytes: [128]u8 = undefined;
     var editor: @import("DraftEditor.zig") = .init(&bytes);
     const facts: vxfw.RichText = .{ .text = &.{.{ .text = "new Session · gpt-6.1-sol · high · ~/rui" }}, .softwrap = false, .width_basis = .parent };
@@ -74,17 +89,22 @@ test "InputArea keeps facts below the composer when a notice replaces the status
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = size.width, .height = size.height }, .cell_size = .{} };
         status.text = &.{.{ .text = "enter sends" }};
         const idle = try input.widget().draw(ctx);
-        try std.testing.expectEqual(@as(u16, 5), idle.size.height);
-        try std.testing.expectEqual(@as(i17, 3), idle.children[1].origin.row);
+        const box = idle.children[0].surface.size.height;
+        try std.testing.expectEqual(@as(u16, 3), box);
+        try std.testing.expectEqual(box + 1, idle.size.height);
+        try std.testing.expectEqual(@as(i17, box - 1), idle.children[1].origin.row);
+        try std.testing.expectEqual(@as(i17, 0), idle.children[1].origin.col);
         try std.testing.expectEqualStrings("n", idle.children[1].surface.readCell(0, 0).char.grapheme);
+        try std.testing.expectEqual(@as(i17, box), idle.children[2].origin.row);
         try std.testing.expectEqualStrings("e", idle.children[2].surface.readCell(0, 0).char.grapheme);
         status.text = &.{.{ .text = "Configured.\n! label saved locally only" }};
         const two = try input.widget().draw(ctx);
-        try std.testing.expectEqual(@as(u16, 6), two.size.height);
+        try std.testing.expectEqual(box + 2, two.size.height);
         try std.testing.expectEqual(@as(u16, 2), two.children[2].surface.size.height);
         try std.testing.expectEqualStrings("!", two.children[2].surface.readCell(0, 1).char.grapheme);
         status.text = &.{.{ .text = "Not sent: this Action needs a decision", .style = .{ .bold = true } }};
         const notice = try input.widget().draw(ctx);
+        try std.testing.expectEqual(idle.size.height, notice.size.height);
         try std.testing.expectEqualDeep(idle.children[1].surface.buffer, notice.children[1].surface.buffer);
         try std.testing.expectEqualStrings("N", notice.children[2].surface.readCell(0, 0).char.grapheme);
         try std.testing.expect(notice.children[2].surface.readCell(0, 0).style.bold);
@@ -92,8 +112,11 @@ test "InputArea keeps facts below the composer when a notice replaces the status
     const draft = "one\ntwo\nthree\nfour\nfive\nsix";
     std.debug.assert(editor.set(draft, draft.len) == null);
     const small = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} });
-    try std.testing.expectEqual(@as(u16, 5), small.size.height);
-    try std.testing.expectEqualStrings("s", small.children[0].surface.readCell(3, 1).char.grapheme);
+    const box = small.children[0].surface.size.height;
+    try std.testing.expectEqual(@as(u16, 3), box);
+    try std.testing.expectEqual(box + 1, small.size.height);
+    // "six" starts at the box's left edge, so its third letter is at column 2.
+    try std.testing.expectEqualStrings("x", small.children[0].surface.readCell(2, 1).char.grapheme);
     try std.testing.expectEqualStrings("n", small.children[1].surface.readCell(0, 0).char.grapheme);
     try std.testing.expectEqualStrings("N", small.children[2].surface.readCell(0, 0).char.grapheme);
 }
@@ -179,6 +202,26 @@ test "a draft grows to a third of the screen at most, and the content keeps the 
     }
 }
 
+test "InputArea sets its box and footer on the feed column and leaves the cells outside it alone" {
+    var bytes: [128]u8 = undefined;
+    var editor: @import("DraftEditor.zig") = .init(&bytes);
+    const facts: vxfw.RichText = .{ .text = &.{.{ .text = "new Session · gpt-6.1-sol · high" }}, .softwrap = false, .width_basis = .parent };
+    var input: Self = .{ .composer = .{ .editor = &editor, .placeholder = "What shall we work on?" }, .facts = facts.widget() };
+    input.column = .{ .x = 10, .width = 40 };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const idle = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
+    try std.testing.expectEqual(@as(i17, 10), idle.children[0].origin.col);
+    try std.testing.expectEqual(@as(u16, 40), idle.children[0].surface.size.width);
+    try std.testing.expectEqualStrings("╮", idle.children[0].surface.readCell(39, 0).char.grapheme);
+    try std.testing.expectEqualStrings("╯", idle.children[0].surface.readCell(39, 2).char.grapheme);
+    try std.testing.expectEqual(@as(i17, 10), idle.children[1].origin.col);
+    try std.testing.expectEqual(@as(i17, 2), idle.children[1].origin.row);
+    // The footer is inline on the bottom rule: it leaves two cells for the rule's "─" and the closing "╯".
+    try std.testing.expectEqual(@as(u16, 38), idle.children[1].surface.size.width);
+    try std.testing.expectEqualStrings("─", idle.children[0].surface.readCell(38, 2).char.grapheme);
+}
+
 test "InputArea approval has one document title above a choice between composer rules at 140 and 46 columns" {
     const Owner = struct {
         fn decide(_: *anyopaque, _: *vxfw.EventContext, _: @import("session_consent.zig").Decision) !void {}
@@ -220,7 +263,8 @@ test "InputArea approval has one document title above a choice between composer 
         try std.testing.expectEqual(null, card.choice_row);
         const composed = drafting.children[0].surface.children[1];
         try std.testing.expect(composed.surface.widget.eql(input.composer.widget()));
-        try std.testing.expectEqual(@as(u16, 7), composed.surface.cursor.?.col);
+        // The caret is after the four letters of "kept", which start at the box's left edge.
+        try std.testing.expectEqual(@as(u16, 4), composed.surface.cursor.?.col);
         try std.testing.expect(composed.origin.row > 0);
         try std.testing.expectEqualStrings("kept draft", editor.text());
         _ = consent.route(.escape);
@@ -229,7 +273,7 @@ test "InputArea approval has one document title above a choice between composer 
     }
 }
 
-test "InputArea has no empty status row below the footer" {
+test "InputArea has no empty status row under the footer on the box's bottom edge" {
     var bytes: [16]u8 = undefined;
     var editor: @import("DraftEditor.zig") = .init(&bytes);
     const footer: @import("widgets/Footer.zig") = .{ .left = "Chat · model", .right = "ctrl+x stop" };
@@ -239,39 +283,41 @@ test "InputArea has no empty status row below the footer" {
     defer arena.deinit();
     for ([_]vxfw.Size{ .{ .width = 140, .height = 40 }, .{ .width = 46, .height = 30 } }) |size| {
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = size.width, .height = size.height }, .cell_size = .{} };
-
         const idle = try input.widget().draw(ctx);
-        try std.testing.expectEqual(@as(u16, 4), idle.size.height);
+        try std.testing.expectEqual(@as(u16, 3), idle.size.height);
         try std.testing.expectEqual(@as(usize, 2), idle.children.len);
-        try std.testing.expectEqualStrings("─", idle.children[0].surface.readCell(0, 2).char.grapheme);
-        try std.testing.expectEqual(@as(i17, 3), idle.children[1].origin.row);
-
+        try std.testing.expectEqual(@as(i17, 2), idle.children[1].origin.row);
+        try std.testing.expectEqual(@as(i17, 0), idle.children[1].origin.col);
         notice.text = "Copied 12 lines";
         const noticed = try input.widget().draw(ctx);
-        try std.testing.expectEqual(@as(u16, 5), noticed.size.height);
-        try std.testing.expectEqual(@as(i17, 4), noticed.children[2].origin.row);
+        try std.testing.expectEqual(@as(u16, 4), noticed.size.height);
+        try std.testing.expectEqual(@as(i17, 3), noticed.children[2].origin.row);
         try std.testing.expectEqual(@as(i17, 0), noticed.children[0].origin.row);
         try std.testing.expectEqualDeep(idle.children[1].surface.buffer, noticed.children[1].surface.buffer);
         notice.text = "";
     }
 }
 
-test "InputArea puts the facts row last, under the status's rows, when asked" {
+test "InputArea puts the status rows under the footer, which stays on the box's bottom edge" {
     var bytes: [16]u8 = undefined;
     var editor: @import("DraftEditor.zig") = .init(&bytes);
     const facts: vxfw.RichText = .{ .text = &.{.{ .text = "facts" }}, .softwrap = false, .width_basis = .parent };
     const status: vxfw.RichText = .{ .text = &.{.{ .text = "Configured.\n! warning" }}, .softwrap = false, .width_basis = .parent };
-    var input: Self = .{ .composer = .{ .editor = &editor }, .facts = facts.widget(), .status = status.widget(), .facts_at = .bottom };
+    var input: Self = .{ .composer = .{ .editor = &editor }, .facts = facts.widget(), .status = status.widget() };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const drawn = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 10 }, .cell_size = .{} });
-    try std.testing.expectEqual(@as(u16, 6), drawn.size.height);
-    try std.testing.expectEqual(@as(i17, 3), drawn.children[2].origin.row);
-    try std.testing.expectEqual(@as(i17, 5), drawn.children[1].origin.row);
+    const box = drawn.children[0].surface.size.height;
+    try std.testing.expectEqual(@as(u16, 3), box);
+    try std.testing.expectEqual(box + 2, drawn.size.height);
+    try std.testing.expectEqual(@as(i17, box - 1), drawn.children[1].origin.row);
+    try std.testing.expectEqual(@as(i17, 0), drawn.children[1].origin.col);
     try std.testing.expectEqualStrings("f", drawn.children[1].surface.readCell(0, 0).char.grapheme);
+    try std.testing.expectEqual(@as(i17, box), drawn.children[2].origin.row);
+    try std.testing.expectEqualStrings("!", drawn.children[2].surface.readCell(0, 1).char.grapheme);
 }
 
-test "InputArea a modal footer replaces status without retaining an extra bottom row" {
+test "InputArea a modal footer replaces status and sits on the box's bottom edge" {
     var bytes = "kept draft".*;
     var editor: @import("DraftEditor.zig") = .initText(&bytes, &bytes, bytes.len);
     const footer: vxfw.Text = .{ .text = "Fix retry deadline · info    esc close", .softwrap = false, .width_basis = .parent };
@@ -280,9 +326,55 @@ test "InputArea a modal footer replaces status without retaining an extra bottom
     defer arena.deinit();
     for ([_]u16{ 46, 99, 140 }) |width| {
         const drawn = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 30 }, .cell_size = .{} });
-        try std.testing.expectEqual(@as(u16, 4), drawn.size.height);
+        const box = drawn.children[0].surface.size.height;
+        try std.testing.expectEqual(box, drawn.size.height);
         try std.testing.expectEqual(@as(usize, 2), drawn.children.len);
-        try std.testing.expectEqual(@as(i17, 3), drawn.children[1].origin.row);
+        try std.testing.expectEqual(@as(i17, box - 1), drawn.children[1].origin.row);
+        try std.testing.expectEqual(@as(i17, 0), drawn.children[1].origin.col);
         try std.testing.expectEqual(@as(u16, 1), drawn.children[1].surface.size.height);
     }
+}
+
+test "InputArea footer lands on the box's bottom edge only without a card, and status rows fit the room left" {
+    const Owner = struct {
+        fn decide(_: *anyopaque, _: *vxfw.EventContext, _: @import("session_consent.zig").Decision) !void {}
+    };
+    var owner: u8 = 0;
+    var bytes = "kept".*;
+    var editor: @import("DraftEditor.zig") = .initText(&bytes, &bytes, 4);
+    var consent: @import("ActionConsent.zig") = .{};
+    consent.adopt(40);
+    const body: vxfw.Text = .{ .text = "$ zig build test-store" };
+    var card: PermissionCard = .{ .consent = &consent, .body = body.widget(), .userdata = &owner, .on_decision = Owner.decide };
+    const facts: vxfw.RichText = .{ .text = &.{.{ .text = "facts" }}, .softwrap = false, .width_basis = .parent };
+    var status: vxfw.RichText = .{ .text = &.{.{ .text = "" }}, .softwrap = false, .width_basis = .parent };
+    var input: Self = .{ .composer = .{ .editor = &editor }, .facts = facts.widget(), .status = status.widget() };
+    var bottom: @import("draft_layout.zig").FixedBottom = undefined;
+    input.bottom = &bottom;
+    const layout = @import("draft_layout.zig");
+    const statuses = [_][]const u8{ "", "enter sends", "Configured.\n! label saved locally only" };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]u16{ 1, 2, 3, 5, 10, 30 }) |height| for ([_]bool{ false, true }) |carded| for (statuses, 0..) |text, lines| {
+        errdefer std.debug.print("height={d} carded={} lines={d}\n", .{ height, carded, lines });
+        input.permission = if (carded) &card else null;
+        status.text = &.{.{ .text = text }};
+        const drawn = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = height }, .cell_size = .{} });
+        const on_edge = !carded and height >= 3;
+        const status_rows: u16 = @intCast(@min(lines, if (carded) height -| 2 else height -| 3));
+        const expected: layout.FixedBottom = if (on_edge)
+            .{ .footer_rows = 0, .status_rows = status_rows, .rule = height - status_rows - layout.min_rule_height }
+        else
+            layout.fixedBottom(height, status_rows, .chat);
+        try std.testing.expectEqualDeep(expected, bottom);
+        const box = drawn.children[0].surface.size.height;
+        try std.testing.expectEqual(box + expected.footer_rows + expected.status_rows, drawn.size.height);
+        const facts_drawn = on_edge or expected.footer_rows == 1;
+        try std.testing.expectEqual(1 + @as(usize, @intFromBool(facts_drawn)) + @as(usize, @intFromBool(status_rows > 0)), drawn.children.len);
+        if (on_edge) {
+            try std.testing.expectEqual(@as(i17, box - 1), drawn.children[1].origin.row);
+            try std.testing.expectEqual(@as(i17, 0), drawn.children[1].origin.col);
+        }
+        try std.testing.expectEqualStrings("kept", editor.text());
+    };
 }

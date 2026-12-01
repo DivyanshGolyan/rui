@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from driver import DirectPty, ScreenCapture
+from terminal_screen import composer_drawing
 from matrix import inventory, run_one
 import host_process
 
@@ -23,7 +24,7 @@ class NavigationTests(unittest.TestCase):
     @staticmethod
     def screen(first, count, chip="↓"):
         return "\n".join([f"History line {n:03d}" for n in range(first, first + count)]
-                         + [chip, "─" * 80, " › ", "─" * 80, " ‹ fixture"])
+                         + [chip, *composer_drawing(80, [""], "‹ fixture")])
 
     def test_continuous_feed_ranges_and_reserved_chip(self):
         for feed_rows in (8, 18, 19, 27):
@@ -50,21 +51,25 @@ class NavigationTests(unittest.TestCase):
             live_first = 101 - rows
             self.assertEqual(navigation_first(live_first, rows, {"pages": 2, "lines": 1}),
                              live_first - 2 * (rows // 2) - 1)
-            with self.assertRaisesRegex(AssertionError, "navigation composer rule"):
+            with self.assertRaisesRegex(AssertionError, "navigation composer"):
                 navigation_rows(screen.replace("─", " "))
 
     def test_chrome_geometry_comes_from_input_rules_with_one_footer(self):
         with patch.object(sys, "argv", [sys.argv[0], sys.executable]):
-            from human_cli_fixture import composer_bounds, footer_click
+            from human_cli_fixture import footer_click
+            from terminal_screen import composer_bounds
             from session_chrome_cases import composing, feed_bottom, status, transcript_rows
         for persistent in ([], ["Opening…"], ["held line 1", "held line 2", "held line 3"]):
             for draft in ("", "kept draft"):
                 for split in (False, True):
                     for right in ("alt+i info", "! Unknown command /nosuch"):
                         with self.subTest(persistent=persistent, draft=draft, split=split, right=right):
-                            feed = 24 - 1 - len(persistent) - 3 - 1
-                            lines = (["history"] * feed + ["", "─" * 46, " › " + draft, "─" * 46]
-                                     + [" ‹ Archived    " + right] + persistent)
+                            feed = 24 - len(persistent) - 4
+                            # The open line box: a top rule ending in ╮, the text row with │ at the right edge, and the
+                            # bottom rule carrying the footer inline and closing with ─╯.
+                            bottom = "── ‹ Archived " + "─" * (46 - 14 - len(right) - 4) + " " + right + " ─╯"
+                            lines = (["history"] * feed + ["", "─" * 45 + "╮", draft.ljust(45) + "│", bottom]
+                                     + persistent)
                             if split:
                                 lines = [" " * 40 + "│" + line for line in lines]
                             screen = "\n".join(lines)
@@ -76,7 +81,7 @@ class NavigationTests(unittest.TestCase):
                             self.assertEqual(status(screen), "\n".join(persistent))
                             self.assertIn(f";{24 - len(persistent)}M".encode(), footer_click(screen, column=1))
                             self.assertIn(f";{24 - len(persistent)}M".encode(), footer_click(screen, marker="Archived"))
-                            self.assertFalse(composing(screen.replace("─", " "), draft))
+                            self.assertFalse(composing(screen.replace("╮", " "), draft))
 
     def test_chat_info_observes_fields_footer_and_fitted_folder(self):
         with patch.object(sys, "argv", [sys.argv[0], sys.executable]):
@@ -90,12 +95,12 @@ class NavigationTests(unittest.TestCase):
             def wait(self, predicate, *, label):
                 assert predicate(), label
 
-        lines = ["History line 099", "TD4 history end", "─" * 80, " Chat",
+        # The panel sits inside the composer box above the empty typing row; the footer is on the bottom rule.
+        lines = ["History line 099", "TD4 history end", *composer_drawing(80, [
                  "   Effort          low", "   Permissions     run without asking",
                  "   Allowed tools   bash", "   Folder          …/long-parent/specimen",
                  "   Model           gpt-6-luna", "",
-                 "   Rename     Archive     Copy last answer", "", "─" * 80, " › ", "─" * 80,
-                 " Chat                esc"]
+                 "   Rename     Archive     Copy last answer", "", ""], "Chat", "esc")]
         chat_info_ready(Terminal(lines), "specimen")
         for label in ("Effort", "Permissions", "Allowed tools", "Folder", "Model", "Rename", "Archive", "Copy last answer", "Chat", "esc"):
             with self.subTest(missing=label), self.assertRaisesRegex(AssertionError, "chat info fields and footer"):
@@ -106,9 +111,9 @@ class NavigationTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "chat info fields and footer"):
             chat_info_ready(Terminal([line.replace("…/long-parent/specimen", "unavailable") for line in lines]), "specimen")
         for changed, expected in (
-                ([*lines[:-1], " Chat                esc", lines[-1]], "single bottom info footer"),
-                ([line.replace("…/long-parent/specimen", "…/long-parent/spec") for line in lines], "Folder retains basename"),
-                ([*lines[:9], "not a gap", *lines[10:]], "chat info action separator")):
+                ([*lines, " Chat                esc"], "single bottom info footer"),
+                ([line.replace("…/long-parent/specimen", "…/long-parent/spec    ") for line in lines], "Folder retains basename"),
+                ([*lines[:8], "not a gap".ljust(79) + "│", *lines[9:]], "chat info action separator")):
             with self.subTest(expected=expected), self.assertRaisesRegex(AssertionError, expected):
                 chat_info_ready(Terminal(changed), "specimen")
 
@@ -153,10 +158,12 @@ class OverviewTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "overview after expired standalone Esc"):
             escaped_overview(Terminal(frame.replace("  TD4 saved conversation", "○ a1b2c3")),
                              "TD4 saved conversation")
+        box = composer_drawing(30, ["ab"], "low")
         for editor, failure in (("What shall we work on?", "overview has an editor"),
-                                (" › ab", "overview has a composer"),
-                                (" > ab", "overview has a composer"),
-                                ("sidebar │ › ab", "overview has a composer")):
+                                ("\n".join(box), "overview has a composer"),
+                                ("\n".join(row.translate(str.maketrans("─╮│╯", "-+|+")) for row in box),
+                                 "overview has a composer"),
+                                ("\n".join("sidebar".ljust(40) + "│ " + row for row in box), "overview has a composer")):
             with self.subTest(editor=editor), self.assertRaisesRegex(AssertionError, failure):
                 escaped_overview(Terminal(frame + "\n" + editor), "TD4 saved conversation")
 
@@ -178,7 +185,7 @@ class OverviewTests(unittest.TestCase):
         fixture.answer.assert_has_calls([call("TD4 saved conversation answer"), call("TD4 exact answer")])
         overview.assert_called_once_with(tty, "TD4 saved conversation")
         self.assertEqual(tty.send.call_args_list, [call(b"TD4 saved conversation\r"), call(b"\x1b[H\x1b[B\x1b[B\r")])
-        self.assertEqual(tty.draft.call_args_list, [call("", 2), call("ab", 4), call("", 2)])
+        self.assertEqual(tty.draft.call_args_list, [call("", 0), call("ab", 2), call("", 0)])
         self.assertEqual(tty.marker.call_args_list, [call("TD4 saved conversation answer"), call("TD4 exact answer")])
         self.assertEqual(submitted.call_args_list, [
             call(fixture.endpoint.requests, ["TD4 saved conversation"]),
@@ -204,7 +211,7 @@ class OverviewTests(unittest.TestCase):
         sent.assert_called_once_with(tty, row["chunks"])
         overview.assert_not_called()
         tty.send.assert_not_called()
-        tty.draft.assert_called_once_with("", 2)
+        tty.draft.assert_called_once_with("", 0)
         self.assertEqual(submitted.call_args_list, [call(fixture.endpoint.requests, ["keep"])] * 2)
 
 

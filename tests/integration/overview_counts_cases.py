@@ -1,4 +1,4 @@
-from terminal_screen import RULE_GLYPHS, chat_footer_shown, names_chat
+from terminal_screen import RULE_GLYPHS, chat_footer_row, chat_footer_shown, composer_line, names_chat
 from contextlib import contextmanager
 import json
 import os
@@ -8,7 +8,7 @@ import threading
 import canonical_fixture
 import model_fixture as fixture
 from overview_fixture import world
-from human_cli_fixture import conversation_text, composer_line, chat_footer_row
+from human_cli_fixture import conversation_text
 
 
 def answer(name):

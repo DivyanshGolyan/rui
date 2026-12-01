@@ -42,6 +42,7 @@ const session_upgrade = @import("session_upgrade.zig");
 const upgrade_status = @import("upgrade_status.zig");
 const session_chrome = @import("session_chrome.zig");
 const SessionFrontend = @import("SessionFrontend.zig");
+const ConversationViewport = @import("ConversationViewport.zig");
 const session_reads = @import("session_reads.zig");
 const SessionInput = @import("SessionInput.zig");
 const SessionScreen = @import("SessionScreen.zig");
@@ -6580,11 +6581,17 @@ fn sidebarLateListing() !void {
             const last_content_row = height - @as(u16, if (height <= 24) 1 else 2);
             if (height > 24) try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(height - 1), " "));
             const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
-            try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(chat_column, last_content_row - 1).?.char.grapheme);
+            // The box's footer rule is the last content row; its top rule sits above the typing rows, lifted by a multi-line draft.
+            const box_rows: u16 = if (draft.len == 0) 3 else 5;
+            // The box is the feed column of the chat pane, so its top rule starts at that column's left edge.
+            const box_left = chat_column + ConversationViewport.composerColumn(width - chat_column, if (chat_column != 0) 2 else 1).x;
+            // An open info panel grows the box upward past the rule, so its top rule is not seated there.
+            if (!panel) try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(box_left + 1, last_content_row + 1 - box_rows).?.char.grapheme);
             if (width >= Root.split_at) {
-                try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(0, last_content_row - 1).?.char.grapheme);
-                try std.testing.expectEqualStrings(if (unicode) "│" else "|", shown.screen.readCell(Root.list_width, last_content_row - 1).?.char.grapheme);
-                try std.testing.expect(std.mem.startsWith(u8, try shown.line(last_content_row), "     Settings"));
+                // The sidebar divider stays on the row above the typing row, whatever the draft.
+                try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(0, last_content_row - 2).?.char.grapheme);
+                try std.testing.expectEqualStrings(if (unicode) "│" else "|", shown.screen.readCell(Root.list_width, last_content_row - 2).?.char.grapheme);
+                try std.testing.expect(std.mem.startsWith(u8, try shown.line(last_content_row - 1), "     Settings"));
             }
             try std.testing.expectEqualStrings(draft, frontend.input.composition().bytes);
         };
@@ -6595,9 +6602,10 @@ fn sidebarLateListing() !void {
     try overview.root.focusChat(&focus_ctx);
     try std.testing.expect(try rig.click(5, 29, 140, 30) == null);
     try std.testing.expect(!overview.root.input.listFocused());
-    try std.testing.expect(try rig.click(6, 28, 140, 30) == null);
+    try std.testing.expect(try rig.click(6, 27, 140, 30) == null);
     try std.testing.expect(overview.root.input.layer.settingsOpen());
     try std.testing.expect(try rig.press("\x1b") == null);
+    try std.testing.expect(frontend.input.editors[frontend.input.active].set("", 0) == null);
     for ([_]u16{ 46, 140 }) |width| for ([_]enum { idle, notice, unconfirmed, rejected, info }{ .idle, .notice, .unconfirmed, .rejected, .info }) |mode| {
         errdefer std.debug.print("geometry mode={s} width={d}\n", .{ @tagName(mode), width });
         frontend.shown_notice.dismiss();
@@ -6611,10 +6619,12 @@ fn sidebarLateListing() !void {
         }
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        const row: u16 = if (mode == .unconfirmed or mode == .rejected) 26 else 27;
+        const row: u16 = if (mode == .unconfirmed or mode == .rejected) 25 else 26;
         const chat_column: u16 = if (width >= Root.split_at) Root.list_width + 1 else 0;
         try std.testing.expectEqual(row, overview.root.bottom.rule.?);
-        try std.testing.expectEqualStrings("─", shown.screen.readCell(chat_column, row).?.char.grapheme);
+        // An open info panel grows the box upward past the rule, so its top rule is not seated there.
+        const box_left = chat_column + ConversationViewport.composerColumn(width - chat_column, if (chat_column != 0) 2 else 1).x;
+        if (mode != .info) try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
         if (mode == .notice) try std.testing.expect(std.mem.indexOf(u8, try shown.line(28), "Copied 3 lines") != null);
         if (mode == .unconfirmed) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Decision not confirmed") != null);
         if (mode == .rejected) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Rejected") != null);
@@ -6635,7 +6645,9 @@ fn sidebarLateListing() !void {
         defer shown.deinit();
         const bottom = overview.root.bottom;
         if (bottom.rule) |row| {
-            try std.testing.expectEqualStrings("─", shown.screen.readCell(Root.list_width + 1, row).?.char.grapheme);
+            // The open line box's bottom rule runs along the feed column, from its left edge.
+            const box_left = Root.list_width + 1 + ConversationViewport.composerColumn(140 - Root.list_width - 1, 2).x;
+            try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
             try std.testing.expectEqualStrings("─", shown.screen.readCell(0, row).?.char.grapheme);
             try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
         } else {

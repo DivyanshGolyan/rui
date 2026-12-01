@@ -12,7 +12,7 @@ from unittest.mock import Mock, call, patch
 
 FIXTURE = Path(__file__).resolve().parents[1] / "integration/upgrade_integration.py"
 sys.path.insert(0, str(FIXTURE.parent))
-from terminal_screen import DIVIDER_GLYPHS, VERTICAL_DIVIDER
+from terminal_screen import DIVIDER_GLYPHS, VERTICAL_DIVIDER, composer_drawing
 
 
 class NotReady(Exception):
@@ -50,7 +50,8 @@ class UpgradeEmptyChatTest(unittest.TestCase):
     def observe(self, footer, *, report=None, listing=None, model="gpt-6-luna"):
         self.case.json.side_effect = [copy.deepcopy(self.report if report is None else report),
                                       copy.deepcopy(self.listing if listing is None else listing)]
-        frame = f"{'':40}{VERTICAL_DIVIDER} › conversation β draft\n{'':40}{VERTICAL_DIVIDER} {model} · low    {footer}"
+        frame = "\n".join(f"{'':40}{VERTICAL_DIVIDER} {row}"
+                          for row in composer_drawing(60, ["conversation β draft"], f"{model} · low", footer))
         self.screen.observe = lambda: frame
         return self.screen.empty_chat(self.case, self.session)
 
@@ -278,7 +279,7 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         for extra in (self.session, "alt+i info"):
             with self.subTest(extra=extra), self.assertRaises(AssertionError):
                 self.hidden(frame + "\n" + extra)
-        for extra in ("What shall we work on?", "› hidden draft"):
+        for extra in ("What shall we work on?", "\n".join(composer_drawing(30, ["hidden draft"]))):
             with self.subTest(extra=extra), self.assertRaises(NotReady):
                 self.hidden(frame + "\n" + extra)
         for wrong in ("Settings", "+ New chat", "Notifications"):
@@ -287,8 +288,8 @@ class UpgradeEmptyChatTest(unittest.TestCase):
 
     def test_overview_waits_past_sidebar_controls_for_the_full_list(self):
         sidebar = f"{' + New chat                Archived'.ljust(40)}{VERTICAL_DIVIDER}\n{'   Settings'.ljust(40)}{VERTICAL_DIVIDER} gpt-6-luna · low\n"
-        frames = [sidebar + f"{''.ljust(40)}{VERTICAL_DIVIDER} › What shall we work on?", sidebar + f"{''.ljust(40)}{VERTICAL_DIVIDER} › unsent draft",
-                  "+ New chat                Archived\nSettings"]
+        frames = [sidebar + "\n".join(f"{''.ljust(40)}{VERTICAL_DIVIDER} {row}" for row in composer_drawing(30, [draft]))
+                  for draft in ("What shall we work on?", "unsent draft")] + ["+ New chat                Archived\nSettings"]
         self.screen.observe = Mock(side_effect=frames)
         self.case.json.side_effect = [copy.deepcopy(self.report), copy.deepcopy(self.listing)]
         readiness = []
@@ -311,7 +312,10 @@ class UpgradeEmptyChatTest(unittest.TestCase):
             with self.subTest(divider=divider):
                 sidebar = f"{'+ New chat'.ljust(40)}{divider} chat\n{'Settings'.ljust(40)}{divider} model\n"
                 with self.assertRaises(NotReady):
-                    self.hidden(sidebar + f"{''.ljust(40)}{divider} › unsent draft")
+                    box = composer_drawing(30, ["unsent draft"])
+                    if divider == "|":
+                        box = [row.translate(str.maketrans("─╮│╯", "-+|+")) for row in box]
+                    self.hidden(sidebar + "\n".join(f"{''.ljust(40)}{divider} {row}" for row in box))
                 self.screen.observe = lambda: f"{'Settings 38 MB'.ljust(40)}{divider} chat"
                 self.assertIn("38 MB", self.screen.sidebar())
                 self.case.json.side_effect = [copy.deepcopy(self.report), copy.deepcopy(self.listing)]
@@ -347,7 +351,7 @@ class UpgradeEmptyChatTest(unittest.TestCase):
         self.assertEqual("hidden empty", self.screen.leave_empty_chat(self.case, self.session))
         self.assertEqual(events.mock_calls[0], call.send("\x1b"))
         self.assertEqual(events.mock_calls[1][0], "until")
-        self.assertEqual(events.mock_calls[2:], [call.send("\x05\x15"), call.draft("", 2),
+        self.assertEqual(events.mock_calls[2:], [call.send("\x05\x15"), call.draft("", 0),
                                                call.send("\x1b"), call.empty_overview(self.case, self.session)])
 
 

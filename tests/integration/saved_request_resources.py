@@ -83,7 +83,7 @@ def retained(state, binary, label):
         stdin=slave, stdout=slave, stderr=slave)
     close_pty(slave)
     try:
-        prompt = "rui> " if label == "baseline" else "› "
+        prompt = "rui> " if label == "baseline" else None
         cli.read_terminal(master, prompt)
         samples = [sample(process.pid)]
         for _ in range(3):

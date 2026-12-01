@@ -160,10 +160,10 @@ For the full keys-only reference, open the overview and press End then Enter to 
 | Replay input | `$V replay "$RUN" SRC NEW [--from-run OTHER] [--skip-reports]` (re-feeds SRC's received bytes, with original gaps, into a new PTY) |
 | Physical terminal | `$V physical FULLSHA` (guided, auto-graded L4 session for a present human; `--smoke` launch check, `--rehearse` tooling check). `$V gui "$RUN" NAME --open` attaches Terminal.app to one tmux window by hand |
 
-`wait` matches committed frames only. A committed frame is the cells at a synchronized-update close, decoded by the repo's `tests/integration/terminal_screen.ScreenCapture`. Raw-byte markers are not evidence. Always pass `--after GEN` from the previous step, so the match is a new frame and not history. `--composer` additionally requires the cursor to sit on the `› ` prompt row, or on the overview's composer row.
+`wait` matches committed frames only. A committed frame is the cells at a synchronized-update close, decoded by the repo's `tests/integration/terminal_screen.ScreenCapture`. Raw-byte markers are not evidence. Always pass `--after GEN` from the previous step, so the match is a new frame and not history. `--composer` additionally requires the cursor to sit on a row of the composer box, in the chat or the overview's launch chat; `--marker` may then be left out to wait for the composer alone.
 
 Stable handles from the product:
-- `›`: the composer prompt.
+- The composer box: a top rule closing in `╮`, typing rows closing in `│`, and a bottom rule closing in `╯` that carries the footer (`+`, `|`, `+` in ASCII). Typing starts at the box's left edge, with no prompt. `terminal_screen.composer_box` finds it.
 - `Browsing · Esc returns`: an inspection or scrolled view.
 - `Effort`, `Permissions` and `Copy last answer`: natural-height chat info above visible feed, opened with Alt-I (`--keys M-i` or `--hex 1b69`) or a click on the chat’s own Session/model/effort line or `alt+i info`.
 - `alt+d details`: separate submission repair/identity page while an original is held unresolved or rejected (`--keys M-d` or `--hex 1b64`).
