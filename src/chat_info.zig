@@ -67,6 +67,7 @@ pub const Backend = struct {
     state: *const fn (*anyopaque) SaveState,
     unconfirmed_key: ?*const fn (*anyopaque) ?@import("configure_outcome.zig").Original = null,
     models: *const fn (*anyopaque) ModelChoice.Snapshot,
+    ask_models: *const fn (*anyopaque) void,
     caps: *const fn (*anyopaque) Caps,
     copied: *const fn (*anyopaque) bool,
 };
@@ -335,6 +336,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
 }
 
 fn openModel(self: *Self) void {
+    self.backend.ask_models(self.backend.context);
     self.model_choice.openSource(.{ .context = self.backend.context, .read = self.backend.models }, self.session.provider, self.session.model.slice());
     if (!self.model_choice.active) self.failures[model_row] = " · models unavailable";
 }
@@ -692,6 +694,7 @@ const Fixture = struct {
     edit: ?Edit = null,
     text: [status.max_model_bytes]u8 = undefined,
     archives: usize = 0,
+    model_asks: usize = 0,
     copies: usize = 0,
     copy_notice: @import("session_chrome.zig").Notice(64) = .{},
     menu: ?*const @import("model_picker.zig").Menu = null,
@@ -706,7 +709,7 @@ const Fixture = struct {
         self.session.context_estimate = 18;
     }
     fn backend(self: *Fixture) Backend {
-        return .{ .context = self, .read = read, .configure = configure, .archive = archive, .copy_last_answer = copy, .state = state, .models = models, .caps = caps, .copied = copied };
+        return .{ .context = self, .read = read, .configure = configure, .archive = archive, .copy_last_answer = copy, .state = state, .models = models, .ask_models = askModels, .caps = caps, .copied = copied };
     }
     fn read(raw: *anyopaque, out: *status.Session) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -741,6 +744,10 @@ const Fixture = struct {
     fn models(raw: *anyopaque) ModelChoice.Snapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return .{ .menu = self.menu };
+    }
+    fn askModels(raw: *anyopaque) void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.model_asks += 1;
     }
     fn copied(raw: *anyopaque) bool {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1616,6 +1623,16 @@ test "Chat info Rename recovers refused input without reopening its field" {
         try std.testing.expectEqualStrings(corrected, fixture.edit.?.label);
         try std.testing.expectEqual(@as(?[]const u8, null), page.failures[rename_row]);
     }
+}
+
+test "Chat info Model asks the shared model read before it opens the choice" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    var page: Self = .{ .backend = fixture.backend() };
+    page.openModel();
+    try std.testing.expectEqual(@as(usize, 1), fixture.model_asks);
+    page.openModel();
+    try std.testing.expectEqual(@as(usize, 2), fixture.model_asks);
 }
 
 test "Chat info natural body matches the mock grows by actual Model rows and shrinks on filtering or cancel" {

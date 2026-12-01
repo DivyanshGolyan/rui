@@ -627,6 +627,15 @@ pub const ModelsView = struct {
 };
 
 /// What the model picker may show: the menu once it was read or holds entries, whether it is ready, and the Host's limited providers.
+/// A model picker opened inside a chat or settings asks for a fresh Host list
+/// through the same transition as opening the view. The cached list stays
+/// visible while the read runs. Returns true when the caller must send list_models.
+pub fn requestModels(state: *State) bool {
+    var effects: Effects = .{};
+    state.askModels(&effects, .ask);
+    return effects.slice().len > 0;
+}
+
 pub fn models(state: *const State) ModelsView {
     return .{
         .menu = if (state.models.read == .read or state.models.menu.entries.len > 0) &state.models.menu else null,
