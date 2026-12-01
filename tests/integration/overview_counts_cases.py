@@ -8,7 +8,7 @@ import threading
 import canonical_fixture
 import model_fixture as fixture
 from overview_fixture import world
-from human_cli_fixture import conversation_text
+from human_cli_fixture import conversation_text, faded_text
 
 
 def answer(name):
@@ -111,10 +111,12 @@ def unconfirmed_status():
                 screen.keys(b"\r")
                 note = "Not confirmed · ctrl+r retries original"
                 frame = screen.wait(lambda f: note in conversation_text(f)
-                    and conversation_text(f).count("◌ lost") == 1,
-                    "unconfirmed note attached to the queued preview", timeout=15)
+                    and "lost" in faded_text(screen.capture).values(),
+                    "unconfirmed note attached to the queued bubble", timeout=15)
                 transcript = conversation_text(frame)
-                assert transcript.count(note) == 1 and transcript.index("◌ lost") < transcript.index(note), frame
+                bubble = [row for row, text in faded_text(screen.capture).items() if text == "lost"]
+                note_rows = [index for index, line in enumerate(frame.split("\n")) if note in line]
+                assert transcript.count(note) == 1 and len(bubble) == 1 and note_rows and bubble[0] < note_rows[0], frame
                 assert "! Not confirmed" not in frame and "Sending" not in frame, frame
                 footer = chat_footer_row(frame)
                 assert note not in "\n".join(composer_line(frame, index)
