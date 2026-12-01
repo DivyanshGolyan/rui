@@ -320,7 +320,7 @@ class TerminalProcessTest(unittest.TestCase):
         with patch("human_cli_fixture.keyed_frame") as keyed:
             overview_frame(17, lambda screen: "Settings" in screen)
         predicate = keyed.call_args.args[2]
-        listed = "   + New chat\n     Settings"
+        listed = "     Chats  Archived\n     Settings"
         self.assertTrue(predicate(listed, 0, 0))
         self.assertFalse(predicate(listed.replace("Settings", ""), 0, 0))
         box = composer_drawing(30, ["draft"], "low")
@@ -332,12 +332,12 @@ class TerminalProcessTest(unittest.TestCase):
     def test_overview_title_refuses_a_frame_whose_settings_dialog_is_still_open(self):
         from human_cli_fixture import overview_title
 
-        closed = "\n   + New chat\n     Chats  Archived\n   No chats yet.\n     Settings            26 MB"
+        closed = "\n     Chats  Archived\n   No chats yet.\n     Settings            26 MB"
         self.assertTrue(overview_title(closed))
         for gap_width in (5, 90):
             with self.subTest(gap_width=gap_width):
                 gap = " " * gap_width
-                dialog = ("\n   + New chat" + " " * 30 + "▕  Rui" + gap + "▏"
+                dialog = ("\n     Chats  Archived" + " " * 30 + "▕  Rui" + gap + "▏"
                           + "\n" + " " * 20 + "▕  Settings" + gap + "esc ▏"
                           + "\n     Settings            26 MB")
                 self.assertFalse(overview_title(dialog))
@@ -377,10 +377,10 @@ class TerminalProcessTest(unittest.TestCase):
                 with patch("human_cli_fixture.keyed_frame") as keyed:
                     overview_frame(17, accept, ready=False)
                 relaxed = keyed.call_args.args[2]
-                frame = "   + New chat\n     Settings\n" + notice
+                frame = "     Chats  Archived\n     Settings\n" + notice
                 self.assertTrue(strict(frame, 0, 0))
                 self.assertTrue(relaxed(frame, 0, 0))
-                for marker in ("+ New chat", "Settings", notice):
+                for marker in ("Chats  Archived", "Settings", notice):
                     self.assertFalse(relaxed(frame.replace(marker, "missing"), 0, 0))
                 box = composer_drawing(30, ["draft"], "low")
                 for editor in ("What shall we work on?", "\n".join(box),
