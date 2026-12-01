@@ -1323,7 +1323,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .local_queued = local_waiting,
             .queued_note = if (local_preview) message_note else null,
             .method = caps.width,
-            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure },
+            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.colour, .colours = style.colours(caps) },
         },
         .list_visible = list_visible,
         .keyboard = keyboard,
@@ -3902,7 +3902,11 @@ const HeldFrontend = struct {
         try surface.render(window, held.self.app_input.composer.widget());
         var text: std.Io.Writer.Allocating = .init(gpa);
         for (0..height) |row| {
-            for (0..width) |col| try text.writer.writeAll(screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
+            const faded = fadedColumn(&screen, @intCast(row));
+            for (0..width) |col| {
+                if (faded == col) try text.writer.writeAll(faded_tag);
+                try text.writer.writeAll(screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
+            }
             try text.writer.writeByte('\n');
         }
         return text.written();
@@ -7002,6 +7006,19 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
     }
 }
 
+/// Rendered test text tags a Message the model has not read yet: `faded_tag` goes before the first faint text cell on a User-message band
+/// (tinted, or reversed without colour).
+const faded_tag = "(faded) ";
+
+fn fadedColumn(screen: *const vaxis.Screen, row: u16) ?usize {
+    var col: u16 = 0;
+    while (screen.readCell(col, row)) |cell| : (col += 1) {
+        const text = cell.char.grapheme.len != 0 and !std.mem.eql(u8, cell.char.grapheme, " ");
+        if (text and cell.style.dim and (cell.style.reverse or !std.meta.eql(cell.style.bg, vaxis.Color.default))) return col;
+    }
+    return null;
+}
+
 const ChromeFixture = struct {
     var overview_says: ?Say = null;
 
@@ -7104,8 +7121,10 @@ const ChromeFixture = struct {
         var result: [24][]const u8 = undefined;
         for (&result, 0..) |*line, row| {
             var out: std.Io.Writer.Allocating = .init(arena);
+            const faded = fadedColumn(&screen, @intCast(row));
             var col: u16 = 0;
             while (screen.readCell(col, @intCast(row))) |cell| : (col += 1) {
+                if (faded == col) try out.writer.writeAll(faded_tag);
                 if (cell.char.width == 0 and cell.char.grapheme.len == 0) continue;
                 try out.writer.writeAll(if (cell.char.grapheme.len == 0) " " else cell.char.grapheme);
                 if (cell.char.width == 2) col += 1;
@@ -7249,17 +7268,18 @@ fn queuedPresentation() !void {
     self.live.queued_line = .{ .admission = 9, .line = .{} };
     try self.live.queued_line.?.line.set("also update docs/using-rui.md");
     const three = try fixture.rows();
-    const row = ChromeFixture.find(&three, "◌").?;
-    try std.testing.expectEqualStrings("◌ 3 · also update docs/using-rui.md", three[row]);
-    try std.testing.expect(std.mem.startsWith(u8, three[row - 1], "◝ Thinking"));
-    try std.testing.expectEqualStrings("", three[row + 1]);
-    try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "─") and std.mem.endsWith(u8, three[row + 2], "─╮"));
+    const row = ChromeFixture.find(&three, "(faded)").?;
+    try std.testing.expectEqualStrings("(faded) 3 · also update docs/using-rui.md", three[row]);
+    // The bubble is the User band the Message becomes: a ground row and a tinted row above its line, a tinted row below it.
+    try std.testing.expect(std.mem.startsWith(u8, three[row - 3], "◝ Thinking"));
+    for ([_]usize{ row - 2, row - 1, row + 1, row + 2 }) |blank| try std.testing.expectEqualStrings("", three[blank]);
+    try std.testing.expect(std.mem.startsWith(u8, three[row + 3], "─") and std.mem.endsWith(u8, three[row + 3], "─╮"));
     for (three) |line| try std.testing.expect(std.ascii.findIgnoreCase(line, "queued") == null);
     self.live.queued.count = 1;
     self.live.queued.oldest_position = 70;
-    try std.testing.expectEqualStrings("◌ also update docs/using-rui.md", (try fixture.rows())[row]);
+    try std.testing.expectEqualStrings("(faded) also update docs/using-rui.md", (try fixture.rows())[row]);
     self.live.queued_line.?.admission = 8;
-    try std.testing.expect(ChromeFixture.find(&(try fixture.rows()), "◌") == null);
+    try std.testing.expect(ChromeFixture.find(&(try fixture.rows()), "(faded)") == null);
 }
 
 fn optimisticInputRows() !void {
@@ -7273,7 +7293,7 @@ fn optimisticInputRows() !void {
         self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty, .intent = .{ .message = original }, .state = .submitting, .key = @splat('K') };
         defer self.submission = .{ .io = std.testing.io, .store = self.store, .session = self.session, .directory = self.directory, .input = &self.input, .environment = .empty };
         const pending = try fixture.rowsAtWidth(width);
-        try std.testing.expect(ChromeFixture.find(&pending, "◌ original model input") != null);
+        try std.testing.expect(ChromeFixture.find(&pending, "(faded) original model input") != null);
         var messages: usize = 0;
         for (pending) |line| {
             messages += std.mem.count(u8, line, "original model input");
@@ -7285,7 +7305,7 @@ fn optimisticInputRows() !void {
         self.submission.state = .unconfirmed;
         const unconfirmed = try fixture.rowsAtWidth(width);
         errdefer for (unconfirmed, 0..) |line, row| std.debug.print("optimistic width={d} row={d}: {s}\n", .{ width, row, line });
-        const message_row = ChromeFixture.find(&unconfirmed, "◌ original model input");
+        const message_row = ChromeFixture.find(&unconfirmed, "(faded) original model input");
         const note_row = ChromeFixture.find(&unconfirmed, "Not confirmed · ctrl+r retries original");
         try std.testing.expect(message_row != null);
         try std.testing.expect(note_row != null);
@@ -7294,7 +7314,7 @@ fn optimisticInputRows() !void {
         try std.testing.expectEqualStrings("original model input", try self.input.message(original));
         self.submission.state = .rejected;
         const rejected = try fixture.rowsAtWidth(width);
-        try std.testing.expect(ChromeFixture.find(&rejected, "◌ original model input") != null);
+        try std.testing.expect(ChromeFixture.find(&rejected, "(faded) original model input") != null);
         const rejected_note = ChromeFixture.find(&rejected, "Rejected · /discard");
         try std.testing.expect(rejected_note != null);
         for (idle[20..23], rejected[20..23]) |before, after| try std.testing.expectEqualStrings(before, after);
@@ -7329,7 +7349,7 @@ test "App Session accepted message refresh keeps the next draft intact without p
     try std.testing.expectEqualStrings("accepted original", self.submission.messageText().?);
     try std.testing.expect(self.submission.retry == null);
     const shown = try fixture.rows();
-    try std.testing.expect(ChromeFixture.find(&shown, "◌ accepted original") != null);
+    try std.testing.expect(ChromeFixture.find(&shown, "(faded) accepted original") != null);
 }
 
 test "SUI-165 a refresh asks the Host about a held accepted Message and settles it on the answer" {
@@ -7391,7 +7411,7 @@ fn optimisticEnteredFrame() !void {
     try fixture.press(.{ .codepoint = vaxis.Key.enter });
     const shown = try fixture.rows();
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
-    try std.testing.expect(ChromeFixture.find(&shown, "◌ hi") != null);
+    try std.testing.expect(ChromeFixture.find(&shown, "(faded) hi") != null);
     for (shown) |line| try std.testing.expect(std.mem.indexOf(u8, line, "Sending") == null);
     try std.testing.expectEqual(session_chrome.Tone.quiet, self.chrome.status.bar.tone);
 }
@@ -7414,11 +7434,11 @@ test "App Session's status bar never says Sent: an accepted Message's row is its
     self.live.queued_line = .{ .admission = 9, .line = .{} };
     try self.live.queued_line.?.line.set("also update docs/using-rui.md");
     const latest = try fixture.rows();
-    try std.testing.expect(ChromeFixture.find(&latest, "◌ also update docs/using-rui.md") != null);
+    try std.testing.expect(ChromeFixture.find(&latest, "(faded) also update docs/using-rui.md") != null);
     for (latest) |row| try std.testing.expect(std.mem.indexOf(u8, row, "Sent") == null);
     try fixture.press(.{ .codepoint = vaxis.Key.up, .mods = .{ .shift = true } });
     const browsing = try fixture.rows();
-    try std.testing.expect(ChromeFixture.find(&browsing, "◌") == null);
+    try std.testing.expect(ChromeFixture.find(&browsing, "(faded)") == null);
     for (browsing) |row| try std.testing.expect(std.mem.indexOf(u8, row, "Sent") == null);
 }
 
@@ -7634,7 +7654,7 @@ test "SessionFrontend submission presentation domain keeps Message notes separat
             .rejected => "Rejected",
         };
         if (kind == .message) {
-            const message_row = ChromeFixture.find(&shown, "◌ matrix original");
+            const message_row = ChromeFixture.find(&shown, "(faded) matrix original");
             try std.testing.expect(message_row != null);
             var copies: usize = 0;
             for (shown) |line| {
@@ -8227,11 +8247,11 @@ fn queuedAndTakenAcrossWork() !void {
         self.live.work.state = .{ .working = .{ .since = 1 } };
         const queued = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, queued, "waiting one"));
-        try std.testing.expect(std.mem.indexOf(u8, queued, "◌ waiting one") != null);
+        try std.testing.expect(std.mem.indexOf(u8, queued, "(faded) waiting one") != null);
         self.live.work.state = .{ .working = .{ .since = 1, .compaction = true } };
         const compacting = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, compacting, "waiting one"));
-        try std.testing.expect(std.mem.indexOf(u8, compacting, "◌ waiting one") != null);
+        try std.testing.expect(std.mem.indexOf(u8, compacting, "(faded) waiting one") != null);
         try std.testing.expect(std.mem.indexOf(u8, compacting, "Compacting") != null);
         try fixture.page(.scan, &.{.{ .key = 11, .text = "× Tool call · rejected\n" }}, true, true);
         self.live.queued = .{ .count = 1, .oldest_position = 10, .newest_admission = 1, .newest_position = 10 };
@@ -8241,7 +8261,7 @@ fn queuedAndTakenAcrossWork() !void {
         const rejected = try fixture.held.shown();
         try std.testing.expect(std.mem.indexOf(u8, rejected, "Tool call · rejected") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rejected, "waiting one"));
-        try std.testing.expect(std.mem.indexOf(u8, rejected, "◌ waiting one") != null);
+        try std.testing.expect(std.mem.indexOf(u8, rejected, "(faded) waiting one") != null);
         try fixture.page(.scan, &.{.{ .key = 12, .text = "waiting one\n", .message_key = @splat('K') }}, true, true);
         self.live.work.state = .{ .working = .{ .since = 1 } };
         self.live.queued = .{ .count = 1, .oldest_position = 13, .newest_admission = 2, .newest_position = 13 };
@@ -8250,8 +8270,8 @@ fn queuedAndTakenAcrossWork() !void {
         const taken = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, "waiting one"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, "waiting two"));
-        try std.testing.expect(std.mem.indexOf(u8, taken, "◌ waiting one") == null);
-        try std.testing.expect(std.mem.indexOf(u8, taken, "◌ waiting two") != null);
+        try std.testing.expect(std.mem.indexOf(u8, taken, "(faded) waiting one") == null);
+        try std.testing.expect(std.mem.indexOf(u8, taken, "(faded) waiting two") != null);
     }
 
     const assertFrame = struct {
@@ -8262,7 +8282,7 @@ fn queuedAndTakenAcrossWork() !void {
             try std.testing.expect(std.mem.indexOf(u8, shown, "Tool call · rejected") != null);
             try std.testing.expect(std.mem.indexOf(u8, shown, "Thinking") != null);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "MIDTURN-HI"));
-            try std.testing.expect((std.mem.indexOf(u8, shown, "◌ MIDTURN-HI") != null) == queued);
+            try std.testing.expect((std.mem.indexOf(u8, shown, "(faded) MIDTURN-HI") != null) == queued);
         }
     }.check;
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ true, false }) |rejection_first| {
@@ -8291,7 +8311,7 @@ fn queuedAndTakenAcrossWork() !void {
             const queued = try held.shown();
             try std.testing.expect(std.mem.indexOf(u8, queued, "Thinking") != null);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, queued, "MIDTURN-HI"));
-            try std.testing.expect(std.mem.indexOf(u8, queued, "◌ MIDTURN-HI") != null);
+            try std.testing.expect(std.mem.indexOf(u8, queued, "(faded) MIDTURN-HI") != null);
         }
         if (!rejection_first) {
             try fixture.page(.scan, &.{
@@ -8350,30 +8370,30 @@ fn localQueueHandoff() !void {
         try self.live.queued_line.?.line.set("unrelated queued");
         _ = self.submission.observe(.{ .begin = .{ .key = @splat('K'), .before = self.queueFacts() } });
         const local = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, local, "◌ unrelated queued") != null);
-        try std.testing.expect(std.mem.indexOf(u8, local, "◌ 2 ·") == null);
-        try std.testing.expect(std.mem.indexOf(u8, local, "◌ queued original") != null);
+        try std.testing.expect(std.mem.indexOf(u8, local, "(faded) unrelated queued") != null);
+        try std.testing.expect(std.mem.indexOf(u8, local, "(faded) 2 ·") == null);
+        try std.testing.expect(std.mem.indexOf(u8, local, "(faded) queued original") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, local, "queued original"));
         self.live.queued = .{ .count = 2, .oldest_position = 1, .newest_admission = 9, .newest_position = 2 };
         self.live.queued_line = .{ .admission = 9, .line = .{} };
         try self.live.queued_line.?.line.set("queued original");
         const ambiguous = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, ambiguous, "◌ 2 · in Host queue") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ambiguous, "(faded) 2 · in Host queue") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ambiguous, "queued original"));
         try fixture.page(.scan, &.{.{ .key = 2, .text = "", .provisional = true, .message_key = @splat('K') }}, true, true);
         const partial = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, partial, "◌ queued original") != null);
+        try std.testing.expect(std.mem.indexOf(u8, partial, "(faded) queued original") != null);
         try std.testing.expect(self.submission.queueView(null, true).held);
         self.live.queued = .{ .count = 1, .oldest_position = 2, .newest_admission = 9, .newest_position = 2 };
         self.live.queued_line = .{ .admission = 9, .line = .{} };
         try self.live.queued_line.?.line.set("queued original");
         const pending = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, pending, "◌ queued original") != null);
+        try std.testing.expect(std.mem.indexOf(u8, pending, "(faded) queued original") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, pending, "queued original"));
         self.live.queued = .{};
         try fixture.page(.opening, &.{.{ .key = 3, .text = "queued original\n", .message_key = @splat('K') }}, true, true);
         const applied = try held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, applied, "◌ queued original") == null);
+        try std.testing.expect(std.mem.indexOf(u8, applied, "(faded) queued original") == null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, applied, "queued original"));
     }
 }
@@ -8395,8 +8415,8 @@ fn localAppliedFill() !void {
     try fixture.page(.fill_below, &.{.{ .key = 3, .text = "local input\n", .message_key = @splat('K') }}, false, true);
     const shown = try fixture.held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "local input"));
-    try std.testing.expect(std.mem.indexOf(u8, shown, "◌ local input") == null);
-    try std.testing.expect(std.mem.indexOf(u8, shown, "◌ in Host queue") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) local input") == null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) in Host queue") != null);
 }
 
 fn constrainedQueueRecovery() !void {
@@ -8483,7 +8503,7 @@ fn localQueueImage() !void {
     }
     try fixture.page(.opening, &.{}, true, true);
     const shown = try fixture.held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, shown, "◌ [Image 1] caption") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) [Image 1] caption") != null);
     _ = self.input.append("next draft");
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
     try std.testing.expect((try self.input.messageImage(ticket)) != null);
@@ -8500,7 +8520,7 @@ fn newerQueueHandoff() !void {
     defer self.submission.disposeMessage();
     try fixture.page(.opening, &.{}, true, true);
     const before = try fixture.held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, before, "◌ local original") != null);
+    try std.testing.expect(std.mem.indexOf(u8, before, "(faded) local original") != null);
     var other: queued_line.Line = .{};
     try other.set("newer input");
     try fixture.pageWithQueue(.scan, &.{
@@ -8512,7 +8532,7 @@ fn newerQueueHandoff() !void {
     });
     try std.testing.expect(!self.submission.messageHeld());
     const after = try fixture.held.shown();
-    try std.testing.expect(std.mem.indexOf(u8, after, "◌ 2 · newer input") != null);
+    try std.testing.expect(std.mem.indexOf(u8, after, "(faded) 2 · newer input") != null);
     try std.testing.expect(std.mem.indexOf(u8, after, "local original") == null);
     _ = self.input.append("next draft");
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
@@ -8558,7 +8578,7 @@ fn queuedAdmissionRecovery() !void {
     try self.live.queued_line.?.line.set("uncertain queued input");
     const shown = try fixture.held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "uncertain queued input"));
-    try std.testing.expect(std.mem.indexOf(u8, shown, "◌ uncertain queued input") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "(faded) uncertain queued input") != null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "Not confirmed") != null);
     try std.testing.expectEqualStrings("uncertain queued input", self.submission.messageText().?);
 }

@@ -5,7 +5,7 @@ A working chat shows **Thinking** or the running tool and offers **▪ stop** on
 ## Sub-features
 
 - Ctrl-X stops work in the open chat or on the selected list row. Clicking the chat's **▪ stop** on the bottom edge uses the same action.
-- A queued follow-up shows **◌** and its text. Parallel tools have their own working marks.
+- A queued follow-up shows as a faded bubble of its text, last in the feed above the composer; once the model reads it, the same text is a normal sent band. Parallel tools have their own working marks.
 - The first settled stop frame and its list row agree; the old answer preview must not survive as the stop result.
 - An unreadable reply shows **× The model's reply didn't come through · ctrl+r retries**. Ctrl-R retries through the existing request handling.
 - A stopped Host offers a start or retry when available. Use the shown control; `r` is the start key in chat. A ready Host removes the stopped notice.
