@@ -31,9 +31,11 @@ pub fn observe(self: *Self, name: connection.Name, model: []const u8, epoch: u64
     self.len += 1;
 }
 
-// A successful turn of the same pair clears the refusal, whatever epoch it ran at.
-pub fn succeed(self: *Self, name: connection.Name, model: []const u8) void {
+// A successful turn of the pair clears the refusal only at the epoch the refusal was observed at:
+// a stale success from an older owner cannot clear a refusal observed under the current one.
+pub fn succeed(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
     const found = self.index(name, model) orelse return;
+    if (self.entries[found].epoch != epoch) return;
     self.len -= 1;
     self.entries[found] = self.entries[self.len];
 }
@@ -71,14 +73,28 @@ test "MRF-2 a later success of the pair clears only that pair" {
     refusals.observe(work, "gpt-b", 1);
     refusals.observe(home, "gpt-a", 1);
 
-    refusals.succeed(work, "gpt-a");
+    refusals.succeed(work, "gpt-a", 1);
     try std.testing.expect(!refusals.refused(work, "gpt-a", 1));
     try std.testing.expect(refusals.refused(work, "gpt-b", 1));
     try std.testing.expect(refusals.refused(home, "gpt-a", 1));
 
-    refusals.succeed(work, "gpt-a");
-    refusals.succeed(work, "never-refused");
+    refusals.succeed(work, "gpt-a", 1);
+    refusals.succeed(work, "never-refused", 1);
     try std.testing.expectEqual(@as(usize, 2), refusals.len);
+}
+
+test "MRF-2b a success at another epoch than the refusal's observed epoch leaves the refusal standing" {
+    var refusals: Self = .{};
+    const work = connection.Name.parse("work").?;
+    refusals.observe(work, "gpt-a", 2);
+
+    refusals.succeed(work, "gpt-a", 1);
+    try std.testing.expect(refusals.refused(work, "gpt-a", 2));
+    try std.testing.expectEqual(@as(usize, 1), refusals.len);
+
+    refusals.succeed(work, "gpt-a", 2);
+    try std.testing.expect(!refusals.refused(work, "gpt-a", 2));
+    try std.testing.expectEqual(@as(usize, 0), refusals.len);
 }
 
 test "MRF-3 a connection epoch change ends the refusal until a new one is observed" {

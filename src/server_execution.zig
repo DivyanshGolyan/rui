@@ -242,7 +242,7 @@ fn modelOutcome(code: []const u8) ModelOutcome {
 fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
     const turn = routed orelse return;
     switch (outcome) {
-        .served => usage.succeedModel(turn.provider, model.slice()),
+        .served => usage.succeedModel(turn.provider, model.slice(), turn.epoch),
         .refused => usage.refuseModel(turn.provider, model.slice(), turn.epoch),
         .unrelated => {},
     }

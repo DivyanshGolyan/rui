@@ -79,10 +79,13 @@ pub fn refuseModel(self: *Self, name: connection.Name, model: []const u8, epoch:
     self.refusals.observe(name, model, epoch);
 }
 
-pub fn succeedModel(self: *Self, name: connection.Name, model: []const u8) void {
+// Admitted like refuseModel: a success from an epoch the connection has moved past cannot clear a current refusal.
+pub fn succeedModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
-    self.refusals.succeed(name, model);
+    const kept = self.latest.find(name) orelse return;
+    if (kept.epoch != epoch) return;
+    self.refusals.succeed(name, model, epoch);
 }
 
 // The one read: a refusal holds only at the epoch the connection's latest turn began under.
@@ -177,7 +180,10 @@ test "MRF-7 a refused model is read at the connection's latest begun epoch: a ne
     usage.refuseModel(work, "gpt-b", 2);
     try std.testing.expect(usage.modelRefused(work, "gpt-a"));
     try std.testing.expect(usage.modelRefused(work, "gpt-b"));
-    usage.succeedModel(work, "gpt-a");
+    // A stale success from epoch 1 cannot clear the refusal observed at the current epoch 2.
+    usage.succeedModel(work, "gpt-a", 1);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    usage.succeedModel(work, "gpt-a", 2);
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
     try std.testing.expect(usage.modelRefused(work, "gpt-b"));
     usage.refuseModel(work, "gpt-a", 2);
@@ -189,7 +195,7 @@ test "MRF-7 a refused model is read at the connection's latest begun epoch: a ne
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
     usage.refuseModel(work, "gpt-a", 3);
     try std.testing.expect(usage.modelRefused(work, "gpt-a"));
-    usage.succeedModel(work, "gpt-a");
+    usage.succeedModel(work, "gpt-a", 3);
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
     try std.testing.expect(!usage.modelRefused(connection.Name.parse("codex").?, "gpt-a"));
 }

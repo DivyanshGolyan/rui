@@ -766,7 +766,7 @@ test "MRF-10 the model-list reply marks a model under the connection that refuse
         );
     }
 
-    usage.succeedModel(work, "gpt-6-sol");
+    usage.succeedModel(work, "gpt-6-sol", 1);
     {
         var out = std.Io.Writer.fixed(&bytes);
         try renderModelList(.{ .writer = &out }, &lists, &usage, facts);
