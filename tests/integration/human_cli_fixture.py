@@ -364,10 +364,13 @@ def app_model_open(master, query=b"", *, catalog=None):
     shown = model_choice_frame(master, b"\r", query="")
     if catalog is not None:
         _fixture().wait_for(catalog.entered.is_set, "initial Model catalog requested")
+        held = shown
         catalog.release.set()
-        panel_frame(master, lambda screen: not model_choice_shown(screen))
+        _fixture().wait_for(lambda: bool(catalog.proxy.exchanges), "initial Model catalog reply")
+        # The reply replaces the held menu under the open picker: it stays open on the replacement with no reopen Enter.
+        shown = panel_frame(master, lambda screen: screen != held and model_choice_shown(screen, ""))
+        assert_model_choice(shown, query="")
         catalog.close()
-        shown = model_choice_frame(master, b"\r", query="")
     if query:
         shown = model_choice_frame(master, query, query=query.decode())
     return shown
