@@ -231,14 +231,31 @@ const model_unavailable_code = "provider_model_unavailable";
 
 // Refusal evidence is keyed on the epoch the attempt was routed under (see ConnectionUsage.refuseModel).
 // Takes the routed turn by value: a retired Transfer is undefined, so its key must be read before retirement.
-fn noteModelRefusal(run: *Run, routed: ?provider.TurnStateKey, model: model_refusals.Model) void {
+fn noteModelRefusal(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model) void {
     const turn = routed orelse return;
-    run.shared.usage.refuseModel(turn.provider, model.slice(), turn.epoch);
+    usage.refuseModel(turn.provider, model.slice(), turn.epoch);
 }
 
-fn noteModelSuccess(run: *Run, routed: ?provider.TurnStateKey, model: model_refusals.Model) void {
+fn noteModelSuccess(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model) void {
     const turn = routed orelse return;
-    run.shared.usage.succeedModel(turn.provider, model.slice());
+    usage.succeedModel(turn.provider, model.slice());
+}
+
+test "MRF-11 a model outcome is recorded from the captured routed turn: a refusal at its epoch holds until the captured success clears it, and an unrouted attempt records nothing" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    noteModelSuccess(&usage, null, model);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelRefusal(&usage, null, model);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelRefusal(&usage, routed, model);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelSuccess(&usage, routed, model);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
 }
 
 const ProviderSlot = struct {
@@ -2752,7 +2769,7 @@ fn completeTransfer(
     switch (decision) {
         .interpret_output => {
             var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
-            if (std.meta.activeTag(completed) != .rejected) noteModelSuccess(run, routed, owner.model);
+            if (std.meta.activeTag(completed) != .rejected) noteModelSuccess(run.shared.usage, routed, owner.model);
             switch (completed) {
                 .cleanup => finishCustodyNow(run, slot),
                 .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
@@ -2768,7 +2785,7 @@ fn completeTransfer(
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
             const code = transferFailureCode(active.rejection, failure, &code_buffer);
-            if (std.mem.eql(u8, code, model_unavailable_code)) noteModelRefusal(run, routed, owner.model);
+            if (std.mem.eql(u8, code, model_unavailable_code)) noteModelRefusal(run.shared.usage, routed, owner.model);
             const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
             if (failure.answered) {
                 const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
