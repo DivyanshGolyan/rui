@@ -2,6 +2,7 @@ from terminal_screen import (BOX_BOTTOM_RIGHT, HORIZONTAL_RULE, PLACEHOLDER, VER
                              cell_width, composer_box, composer_bounds, composer_line, footer_text)
 import json
 import os
+import re
 import select
 import shutil
 import subprocess
@@ -762,7 +763,10 @@ def configure_refresh_case():
                 return response
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/inspect-session", hold_current)
             try:
-                os.write(master, b"\x1b[A\r" if field == "effort" else b"gpt-5.5\r")
+                if field == "model":
+                    # Enter picks what the filter shows, so wait for the typed filter before picking.
+                    chrome.frame(master, b"gpt-5.5", lambda frame: re.search(r"│\s+gpt-5\.5\s+│", frame) is not None)
+                os.write(master, b"\x1b[A\r" if field == "effort" else b"\r")
                 if not captured.wait(10):
                     shown = chrome.frame(master, b"", lambda frame: True, timeout=5)
                     raise AssertionError(("accepted Current was not requested", click, opened, picker, shown))
