@@ -335,7 +335,7 @@ test "a model list reply reads as what the Host writes" {
     try model_list.writeProviders(&out, model_catalog.shipped, &.{
         .{ .provider = provider_route.nameOf(.codex), .list = .catalog },
         .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-6-luna\nunlisted-model\n" } } },
-    });
+    }, model_list.unrefused);
     try out.writeAll(protocol.model_list_reply.tail);
     var menu = try model_picker.read(std.testing.allocator, try modelListProviders(out.buffered()));
     defer menu.deinit(std.testing.allocator);

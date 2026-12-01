@@ -39,6 +39,7 @@ const stderr = @import("stderr.zig");
 const server_host = @import("server_host.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
+const model_refusals = @import("model_refusals.zig");
 const mcp_servers_module = @import("mcp/servers.zig");
 const execution_owner = @import("execution_owner.zig");
 const host_drain = @import("host_drain.zig");
@@ -223,7 +224,99 @@ const AttemptOwner = struct {
     token: execution.CustodyToken = undefined,
     binding: store_module.AttemptBinding = undefined,
     purpose: store_module.ModelOperationKind = undefined,
+    model: model_refusals.Model = .{},
 };
+
+const model_unavailable_code = "provider_model_unavailable";
+
+// What one turn's outcome says about its model. Every outcome reaches the memory through noteModelOutcome,
+// whether it arrived as an HTTP failure or as a decoded stream rejection (HTTP 200 with response.failed).
+// `none` is no evidence: the output was never decoded (acquisition failure, retained cleanup, schema rejection).
+const ModelOutcome = enum { served, refused, unrelated, none };
+
+fn modelOutcome(code: []const u8) ModelOutcome {
+    return if (std.mem.eql(u8, code, model_unavailable_code)) .refused else .unrelated;
+}
+
+// Refusal evidence is keyed on the epoch the attempt was routed under (see ConnectionUsage.refuseModel).
+// Takes the routed turn by value: a retired Transfer is undefined, so its key must be read before retirement.
+fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
+    const turn = routed orelse return;
+    switch (outcome) {
+        .served => usage.succeedModel(turn.provider, model.slice(), turn.epoch),
+        .refused => usage.refuseModel(turn.provider, model.slice(), turn.epoch),
+        .unrelated, .none => {},
+    }
+}
+
+test "MRF-11 a model outcome is recorded from the captured routed turn: a refusal at its epoch holds until the captured success clears it, and an unrouted attempt records nothing" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    noteModelOutcome(&usage, null, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, null, model, .refused);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .refused);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
+
+test "MRF-12 an HTTP refusal and a streamed refusal are one outcome; an unrelated rejection leaves the memory as it was; a served turn clears a refusal at its epoch" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    // Both encodings carry the same code: an HTTP 404 model_not_found and a streamed response.failed model_not_found.
+    const http_refusal = modelOutcome(model_unavailable_code);
+    const streamed_refusal = modelOutcome(model_unavailable_code);
+    try std.testing.expectEqual(ModelOutcome.refused, http_refusal);
+    try std.testing.expectEqual(http_refusal, streamed_refusal);
+
+    noteModelOutcome(&usage, routed, model, http_refusal);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, modelOutcome("malformed_provider_output"));
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, streamed_refusal);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
+
+test "MRF-14 a completion that never decoded its output records no evidence, so a remembered refusal survives acquisition failure, retained cleanup and schema rejection; accepted output clears it" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    // Each non-serving path of completeSuccessfulTransfer returns `.none` (or a decoded non-refusal) before any memory write.
+    const undecoded_paths = [_]ModelOutcome{
+        .none, // response metadata or event data acquisition failed after HTTP 200 (cleanup)
+        .none, // response metadata or event data unlink failed (named_scratch retained for cleanup)
+        .none, // output schema rejection before decoding (cleanup)
+        .none, // contradictory envelope rejected at settlement, after decoding (cleanup)
+        .unrelated, // decoded rejection with a code other than a refusal
+    };
+    for (undecoded_paths) |outcome| {
+        usage.refuseModel(codex, "gpt-6.1-sol", 4);
+        noteModelOutcome(&usage, routed, model, outcome);
+        try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    }
+    // A decoded refusal records the refusal at its epoch; accepted output is the only outcome that clears it.
+    noteModelOutcome(&usage, routed, model, modelOutcome(model_unavailable_code));
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
 
 const ProviderSlot = struct {
     owner: AttemptOwner,
@@ -279,6 +372,7 @@ const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
     purpose: ?store_module.ModelOperationKind = null,
+    model: model_refusals.Model = .{},
 };
 
 const ModelAuthenticatingSlot = struct {
@@ -2415,6 +2509,7 @@ fn advanceModelPreparation(
         },
         .prepared => |request| {
             owner.purpose = preparation.settings.operation;
+            owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);
             const leased = run.settings.providers.get(request.provider).?.credential.leased();
@@ -2606,7 +2701,7 @@ fn launchPreparedRequest(
         return;
     };
     moveSlot(run, slot, .provider, .{
-        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.? },
+        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .model = owner.model },
         .rejection = served.credential.rejection(lease),
     });
     const active = &slot.provider;
@@ -2729,10 +2824,13 @@ fn completeTransfer(
             .request_id = active.transfer.requestId(),
         });
     }
+    // Capture the routed turn while the transfer is live: completeSuccessfulTransfer retires it.
+    const routed = active.transfer.routedTurn();
     switch (decision) {
         .interpret_output => {
             var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
-            switch (completed) {
+            noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
+            switch (completed.next) {
                 .cleanup => finishCustodyNow(run, slot),
                 .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
                 .named_scratch => |scratch| {
@@ -2747,6 +2845,7 @@ fn completeTransfer(
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
             const code = transferFailureCode(active.rejection, failure, &code_buffer);
+            noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
             const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
             if (failure.answered) {
                 const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
@@ -2810,11 +2909,23 @@ const RejectedCompletion = struct {
     request_id: protocol.Bounded(256),
 };
 
-const SuccessfulCompletion = union(enum) {
-    cleanup,
-    rejected: RejectedCompletion,
-    named_scratch: named_scratch.Owner,
+// One owner decides both halves of a successful transfer's completion, from the same point in the flow:
+// `model` is what the output proves about the model (see ModelOutcome), and `next` is where the attempt goes.
+// The disposition never implies the outcome, so a cleanup after an undecoded stream records no evidence.
+const SuccessfulCompletion = struct {
+    model: ModelOutcome,
+    next: union(enum) {
+        cleanup,
+        rejected: RejectedCompletion,
+        named_scratch: named_scratch.Owner,
+    },
 };
+
+/// The disposition that hands a retained named scratch owner to the lifecycle, shared by every acquisition that can
+/// retain one, so each site names the same arm the same way.
+fn retainedScratchNext(retained: named_scratch.Owner) @FieldType(SuccessfulCompletion, "next") {
+    return @unionInit(@FieldType(SuccessfulCompletion, "next"), "named_scratch", retained);
+}
 
 noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, rejected: *RejectedCompletion, http_status: u16) void {
     const owner = slot.provider.owner;
@@ -2857,7 +2968,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     const rejected: failed_responses.Source = .{ .file = response.file, .length = response.length, .transfer = .complete };
     if (model_adapter.outputSchemaRejection(structured_output, response.length)) |rejection| {
         rejectOutputSchema(run, rejected, &answered, rejection, http_status);
-        return .cleanup;
+        return .{ .model = .none, .next = .cleanup };
     }
 
     var metadata_name_buffer: [96]u8 = undefined;
@@ -2881,12 +2992,12 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     ) catch |err| {
         if (retained_metadata) |retained| {
             run.shared.lifecycle.retainDispatchFence("response metadata unlink", err);
-            return .{ .named_scratch = retained };
+            return .{ .model = .none, .next = retainedScratchNext(retained) };
         }
         stderr.print("rui: response metadata acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
         retainFailedResponse(run, rejected, answered.retention("response_metadata_exhausted", null, http_status));
         answered.fail("response_metadata_exhausted", .empty, .ordinary);
-        return .cleanup;
+        return .{ .model = .none, .next = .cleanup };
     };
     defer metadata.deinit();
     var data_name_buffer: [96]u8 = undefined;
@@ -2896,12 +3007,12 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err| {
         if (retained_data) |retained| {
             run.shared.lifecycle.retainDispatchFence("response data unlink", err);
-            return .{ .named_scratch = retained };
+            return .{ .model = .none, .next = retainedScratchNext(retained) };
         }
         stderr.print("rui: response data acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
         retainFailedResponse(run, rejected, answered.retention("response_data_exhausted", null, http_status));
         answered.fail("response_data_exhausted", .empty, .ordinary);
-        return .cleanup;
+        return .{ .model = .none, .next = .cleanup };
     };
     defer event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
@@ -2914,14 +3025,17 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         .accepted => |*value| value,
         .rejected => {
             response_owned = false;
-            return .{ .rejected = .{ .response = response, .request_id = answered.request_id } };
+            return .{
+                .model = modelOutcome(workspace.interpretation.rejected.code),
+                .next = .{ .rejected = .{ .response = response, .request_id = answered.request_id } },
+            };
         },
     };
     const validated = &accepted.output;
     run.shared.probes.traceOperation("validation_completed", owner.binding);
     if (comptime test_pause.enabled) reachModel(run, .model_result_ready, owner.binding);
     run.shared.probes.holdAt(.{ .model_result = owner.binding });
-    if (!run.custody.claimTerminalDelivery(owner.token)) return .cleanup;
+    if (!run.custody.claimTerminalDelivery(owner.token)) return .{ .model = .served, .next = .cleanup };
     var settlement_trace = SettlementTrace.init(run.shared.probes, owner.binding);
     workspace.settlement = .{
         .source = validated.source,
@@ -2944,10 +3058,11 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         } else {
             run.shared.lifecycle.fenceDispatch("model output import", err);
         }
-        return .cleanup;
+        // A contradictory envelope was decoded but never accepted for settlement, so it proves nothing about the model.
+        return .{ .model = if (err == error.InvalidProviderEnvelope) .none else .served, .next = .cleanup };
     };
     run.shared.probes.traceOperation("model_settlement_committed", owner.binding);
-    return .cleanup;
+    return .{ .model = .served, .next = .cleanup };
 }
 
 noinline fn rejectOutputSchema(

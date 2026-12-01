@@ -17,6 +17,8 @@ pub const Entry = struct {
     known: bool,
     catalogued: bool,
     providers: Providers,
+    // Connections that refused this model in their last turn; the row stays selectable.
+    refused: Providers = .{},
 
     fn lessThan(_: void, a: Entry, b: Entry) bool {
         if (a.known != b.known) return a.known;
@@ -171,6 +173,13 @@ pub fn limitNote(buffer: *[max_limit_note]u8, serving: Providers, provider: conn
     return out.buffered();
 }
 
+/// The quiet row note for a model the provider refused in its last turn. The row stays selectable; the note says what the Host knows and nothing about when it ends.
+pub const refused_note = "refused earlier";
+
+pub fn refusedNote(refused: Providers, provider: connection.Name) ?[]const u8 {
+    return if (refused.contains(provider)) refused_note else null;
+}
+
 fn sameAccount(name: *const connection.Name) ?connection.Name {
     const provider = provider_route.builtInOf(name.*) orelse return null;
     return provider_route.nameOf(provider.facts().same_account orelse return null);
@@ -217,6 +226,7 @@ pub fn read(gpa: std.mem.Allocator, providers: []const u8) error{ OutOfMemory, I
                     }
                     var id: ?[]const u8 = null;
                     var known: ?bool = null;
+                    var refused: ?Providers = null;
                     while (try objectKey(&scanner, temporary)) |member| {
                         if (std.mem.eql(u8, member, "id")) {
                             id = try string(&scanner, temporary);
@@ -226,12 +236,26 @@ pub fn read(gpa: std.mem.Allocator, providers: []const u8) error{ OutOfMemory, I
                                 .false => false,
                                 else => return error.InvalidModelList,
                             };
+                        } else if (std.mem.eql(u8, member, "refused")) {
+                            var names: Providers = .{};
+                            if (try nextToken(&scanner, temporary) != .array_begin) return error.InvalidModelList;
+                            while (true) {
+                                switch (try nextToken(&scanner, temporary)) {
+                                    .array_end => break,
+                                    .string, .allocated_string => |text| {
+                                        const name = connection.Name.parse(text) orelse return error.InvalidModelList;
+                                        names.insert(name) catch return error.InvalidModelList;
+                                    },
+                                    else => return error.InvalidModelList,
+                                }
+                            }
+                            refused = names;
                         } else return error.InvalidModelList;
                     }
                     const model = id orelse return error.InvalidModelList;
                     if (!model_capability.validModelSyntax(model)) return error.InvalidModelList;
                     if (count == offered.len) return error.InvalidModelList;
-                    offered[count] = .{ .id = model, .known = known orelse return error.InvalidModelList, .catalogued = model_capability.supportsModel(catalog.shipped, model), .providers = .{} };
+                    offered[count] = .{ .id = model, .known = known orelse return error.InvalidModelList, .catalogued = model_capability.supportsModel(catalog.shipped, model), .providers = .{}, .refused = refused orelse return error.InvalidModelList };
                     count += 1;
                 }
                 models = .{ start, count };
@@ -253,6 +277,7 @@ pub fn read(gpa: std.mem.Allocator, providers: []const u8) error{ OutOfMemory, I
     for (offered[0..count]) |entry| {
         if (len != 0 and std.mem.eql(u8, offered[len - 1].id, entry.id)) {
             offered[len - 1].providers.unionWith(&entry.providers) catch return error.InvalidModelList;
+            offered[len - 1].refused.unionWith(&entry.refused) catch return error.InvalidModelList;
             offered[len - 1].known = offered[len - 1].known or entry.known;
             continue;
         }
@@ -288,7 +313,7 @@ fn string(scanner: *std.json.Scanner, scratch: std.mem.Allocator) error{ OutOfMe
 pub fn testMenu(lists: []const model_list.Entry) !Menu {
     var bytes: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer bytes.deinit();
-    try model_list.writeProviders(&bytes.writer, catalog.shipped, lists);
+    try model_list.writeProviders(&bytes.writer, catalog.shipped, lists, model_list.unrefused);
     return read(std.testing.allocator, bytes.written());
 }
 
@@ -348,7 +373,7 @@ test "the default leads, known models follow in catalog order, then the others b
 
 test "the Host's word decides which models are known; Rui's catalog only orders them" {
     var menu = try read(std.testing.allocator, "[{\"connection\":\"openai\",\"source\":\"live\",\"models\":[" ++
-        "{\"id\":\"o9\",\"known\":false},{\"id\":\"gpt-6-luna\",\"known\":false},{\"id\":\"zz-next\",\"known\":true},{\"id\":\"gpt-5.5\",\"known\":true}]}]");
+        "{\"id\":\"o9\",\"known\":false,\"refused\":[]},{\"id\":\"gpt-6-luna\",\"known\":false,\"refused\":[]},{\"id\":\"zz-next\",\"known\":true,\"refused\":[]},{\"id\":\"gpt-5.5\",\"known\":true,\"refused\":[]}]}]");
     defer menu.deinit(std.testing.allocator);
     try expectOrder(menu.shown(null), &.{ "gpt-5.5", "zz-next", "gpt-6-luna", "o9" });
     try std.testing.expectEqual(@as(usize, 2), menu.others);
@@ -375,7 +400,7 @@ test "a reply Rui cannot read is refused whole" {
         "[{\"connection\":\"codex\",\"source\":\"table\",\"models\":[]}]",
         "[{\"connection\":\"openai\",\"source\":\"table_fallback\",\"models\":[]}]",
         "[{\"connection\":\"Claude\",\"source\":\"catalog\",\"models\":[]}]",
-        "[{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"a b\",\"known\":false}]}]",
+        "[{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"a b\",\"known\":false,\"refused\":[]}]}]",
         "[{\"connection\":\"openai\",\"source\":\"live\",\"models\":[{\"id\":\"gpt-6-luna\"}]}]",
         "[{\"connection\":\"openai\",\"source\":\"live\"}]",
         "[{\"connection\":\"openai\",\"source\":\"live\",\"models\":[]},{\"connection\":\"openai\",\"source\":\"catalog\",\"models\":[]}]",
@@ -539,4 +564,13 @@ test "SUI-186 a limited connection's row names it and the first other connection
     try std.testing.expectEqualStrings("limit reached on work", limitNote(&buffer, Providers.of(&.{work}), work, Providers.of(&.{work}), true).?);
     const sixteen = connection.Name.parse("abcdefghijklmnop").?;
     try std.testing.expect(limitNote(&buffer, Providers.of(&.{ sixteen, sixteen }), sixteen, Providers.of(&.{sixteen}), true).?.len <= max_limit_note);
+}
+
+test "MRF-8 a row says refused earlier only for the connection that refused its model" {
+    const work = connection.Name.parse("work").?;
+    const home = connection.Name.parse("home").?;
+    try std.testing.expectEqual(@as(?[]const u8, null), refusedNote(.{}, work));
+    try std.testing.expectEqual(@as(?[]const u8, null), refusedNote(Providers.of(&.{home}), work));
+    try std.testing.expectEqualStrings(refused_note, refusedNote(Providers.of(&.{work}), work).?);
+    try std.testing.expectEqualStrings(refused_note, refusedNote(Providers.of(&.{ work, home }), work).?);
 }

@@ -2545,7 +2545,7 @@
     },
     {
       "name": "start-picked",
-      "note": "Picking xhigh in the empty-chat Effort choice saves this Session\u2019s effort and closes the choice",
+      "note": "Picking xhigh in the empty-chat Effort choice saves this Session\u2019s effort and closes the choice. At 46x30 the footer cuts the model to gpt-6.1-s\u2026, so that size expects only xhigh; the wide-only footer wait is skipped there and the picker closing (Effort gone) syncs both sizes",
       "open": "overview",
       "steps": [
         {"wait": "+ New chat"},
@@ -2582,13 +2582,24 @@
           }
         },
         {
-          "wait": "gpt-6.1-sol \u00b7 xhigh"
+          "gone": "Effort"
+        },
+        {
+          "wait": "gpt-6.1-sol \u00b7 xhigh",
+          "min_columns": 140
         }
       ],
       "expect": [
         "gpt-6.1-sol \u00b7 xhigh",
         "What shall we work on?"
       ],
+      "expect_viewport": {
+        "46x30": {
+          "expect": [
+            "xhigh"
+          ]
+        }
+      },
       "absent": [
         "gpt-6.1-sol \u00b7 high",
         "Effort",
@@ -4990,6 +5001,161 @@
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "model-refused-picker",
+      "note": "Model picker marks the refused pair with a quiet refused earlier note and keeps the row selectable. Narrowed at 46x30: the note is cut to refused there, so that size expects refused and not refused earlier; 140x40 expects the full note",
+      "open": "Model gone witness",
+      "steps": [
+        {
+          "text": "model gone"
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Model not served"
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "wait": "+ New chat"
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "model gone"
+        },
+        {
+          "sleep": 2
+        },
+        {
+          "keys": [
+            "M-i"
+          ]
+        },
+        {
+          "wait": "Copy last answer"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "refused"
+        }
+      ],
+      "expect": [
+        "Model not served",
+        "refused",
+        "gpt-6.1-sol"
+      ],
+      "expect_viewport": {
+        "140x40": {
+          "expect": [
+            "Model not served",
+            "refused earlier",
+            "gpt-6.1-sol"
+          ]
+        },
+        "46x30": {
+          "expect": [
+            "Model not served",
+            "refused",
+            "gpt-6.1-sol"
+          ]
+        }
+      },
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ],
+      "cast": [
+        {
+          "label": "Model gone witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Ready."
+          ]
+        }
+      ]
+    },
+    {
+      "name": "model-refused-same-chat",
+      "note": "A refusal in the open chat shows the refused earlier note when /model opens the same chat's choice again, because opening the picker asks the Host's list. Narrowed at 46x30 to refused, as in model-refused-picker",
+      "open": "Model gone same chat",
+      "steps": [
+        {
+          "text": "model gone same chat"
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Model not served"
+        },
+        {
+          "text": "/model"
+        },
+        {
+          "keys": [
+            "Enter"
+          ]
+        },
+        {
+          "wait": "refused"
+        }
+      ],
+      "expect": [
+        "Model not served",
+        "refused",
+        "gpt-6.1-sol"
+      ],
+      "expect_viewport": {
+        "140x40": {
+          "expect": [
+            "Model not served",
+            "refused earlier",
+            "gpt-6.1-sol"
+          ]
+        },
+        "46x30": {
+          "expect": [
+            "Model not served",
+            "refused",
+            "gpt-6.1-sol"
+          ]
+        }
+      },
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ],
+      "cast": [
+        {
+          "label": "Model gone same chat",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "Ready."
+          ]
+        }
       ]
     },
     {

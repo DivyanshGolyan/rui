@@ -91,7 +91,7 @@ Runs each named state in `scripts/frames.json` on a plain PTY, with libghostty-v
 
 `--record` (or state `"record": true`) rebuilds first-size transitions from `frames-pty/STATE/output.{bin,jsonl}` after the run as an inline-PR GIF, plus optional MP4. Every state writes that timed byte log; replay stops at the first resize and sends no replies. Recordings use the same HTML renderer, deduplicate unchanged pictures, coalesce playback into 80 ms buckets (latest wins), bound frame delays to 60–1500 ms and hold the last frame for 2 s. Requires PNG rendering and ffmpeg; recordings refuse missing ffmpeg before allocating a run. The index displays GIFs when present.
 
-Prints `RUN/evidence/frames/` (or `--out`), with ordered `index.html`, `frames.json` results and failure captures. Cleans up unless `--keep`; PTYs always close. `expect`/`absent` apply to every size. These are L1 synthetic PTY layout/transition captures, not physical-input proof. See [scenario format and selection](features/frames.md), including mouse steps: emitted mouse bytes wait for changed committed cells; top-level `"repaint": false` declares an intentional no-op, and no emitted bytes skips the wait.
+Prints `RUN/evidence/frames/` (or `--out`), with ordered `index.html`, `frames.json` results and failure captures. Cleans up unless `--keep`; PTYs always close. `expect`/`absent` apply to every size unless the state's `expect_viewport` gives a size its own checks, which replace the state's for that size (model-refused-picker expects the full `refused earlier` note at 140x40 and the cut `refused` at 46x30). These are L1 synthetic PTY layout/transition captures, not physical-input proof. See [scenario format and selection](features/frames.md), including mouse steps: emitted mouse bytes wait for changed committed cells; top-level `"repaint": false` declares an intentional no-op, and no emitted bytes skips the wait.
 
 ## Prove a UI PR
 
@@ -184,6 +184,7 @@ Fixture policy, chosen by the latest user text:
 - `parallel bash`: two Bash commands issued together that sleep 12 s and 20 s, so two calls run side by side.
 - `slow`: the answer streams for about 10 s.
 - `rate limit`: HTTP 429 with `Retry-After: 8` the first time that text arrives, then an echo. The Session retries for 8 s.
+- `model gone`: HTTP 404 with a `model_not_found` error the first time that text arrives, so the Turn fails as `Model not served` and the Host records a refusal for that connection and model. Later text echoes normally.
 - `invalid output`: a stream that is not JSON, so the Turn fails.
 - `compact rich answer`: a short markdown answer that fits a heading, inline code, a fenced block (including a blank and wrapped row), table and link in both frame sizes; used by `markdown`, `day-chat` and `no-color`.
 - `rich answer`: a markdown answer with a heading, list, code block, table and link, in both answer modes.

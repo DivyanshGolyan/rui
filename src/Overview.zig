@@ -776,7 +776,7 @@ fn openSession(self: *Self, ctx: *vxfw.EventContext) !void {
     }
     const files: SessionFrontend.Files = .{ .scratch = opened[0], .action = opened[1], .inspection = opened[2], .details = opened[3], .actions = opened[4..6].*, .parts = opened[6] };
     const frontend = try self.init.gpa.create(SessionFrontend);
-    const lender: SessionFrontend.Lender = .{ .context = self, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot };
+    const lender: SessionFrontend.Lender = .{ .context = self, .step = conversed, .service = service, .line = conversationLine, .observed = observed, .upgrade = upgradeValue, .archive_state = archiveState, .configure_keys = configureKeys, .configure_latest = configureLatest, .models = modelsSnapshot, .ask_models = askModels };
     frontend.begin(self.init, self.options.store, &self.opened, self.options.directory, files, self.hooks.command, self.hooks.requests, self.hooks.status, screen, self.interrupted, lender);
     const child = frontend.attach(.{ .configure = self.hooks.configure, .drafts = &self.session_drafts, .caps = &self.caps, .root = &self.root, .context = self, .leave = appSessionLeft, .copy = appCopy, .on_open = appSessionFollow, .notice = self.opening_notice, .host = .{ .context = self, .held = hostHeld, .lost = hostLost, .startable = hostStartable, .start = requestHostStart, .notice = hostNotice } });
     self.app_session = .{ .session = reference, .frontend = frontend, .files = files, .ended = .detached };
@@ -1807,6 +1807,11 @@ fn modelsSnapshot(raw: *anyopaque) @import("model_choice.zig").Snapshot {
     return .{ .menu = shown.menu, .revision = shown.revision, .ready = shown.ready, .limited = shown.limited };
 }
 
+fn askModels(raw: *anyopaque) void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (view.requestModels(&self.state)) self.queue(.{ .models = .list });
+}
+
 fn configureKeys(raw: *anyopaque, out_keys: *[view.max_requests]@import("configure_outcome.zig").Original) usize {
     const self: *Self = @ptrCast(@alignCast(raw));
     return view.unknownConfigureKeys(&self.state, self.opened, out_keys);
@@ -2398,7 +2403,7 @@ const fake_operations: Operations = .{
             try model_list.writeProviders(&reply.writer, model_catalog.shipped, &.{
                 .{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\n" } } },
                 .{ .provider = provider_route.nameOf(.openai), .list = .{ .live = .{ .bytes = "gpt-5.5\ngpt-6-luna\nwhisper-1\n" } } },
-            });
+            }, model_list.unrefused);
             try reply.writer.writeAll(protocol.model_list_reply.tail);
             const bytes = try reply.toOwnedSlice();
             defer gpa.free(bytes);
@@ -6854,7 +6859,9 @@ test "relaunch startup restores chat drafts and open conversation without upgrad
     try std.testing.expect(rig.overview.options.restoration == null);
 }
 
-test "App settings Model borrow ends on every Overview menu replacement or release" {
+// A replaced menu rebinds the open picker by entry id, so a focused row that survives is still chosen by Enter.
+// A release ends the borrow: the next input cancels it before the Enter reaches the Model row.
+test "App settings Model borrow rebinds on every Overview menu replacement and ends on release" {
     for ([_]bool{ false, true }) |release| {
         const rig = try openOverview();
         defer rig.close();
@@ -6876,7 +6883,8 @@ test "App settings Model borrow ends on every Overview menu replacement or relea
         }
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(!page.hasChoice());
-        try std.testing.expectEqual(AppSettings.SaveState.idle, overview.defaults_save);
+        // Released: no row is chosen, so nothing saves. Replaced: the retained focused row (gpt-5.5) is chosen and saves.
+        try std.testing.expectEqual(if (release) AppSettings.SaveState.idle else AppSettings.SaveState.pending, overview.defaults_save);
         try std.testing.expect(overview.root.input.layer.settingsOpen());
     }
 }

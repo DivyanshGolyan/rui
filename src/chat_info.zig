@@ -67,6 +67,7 @@ pub const Backend = struct {
     state: *const fn (*anyopaque) SaveState,
     unconfirmed_key: ?*const fn (*anyopaque) ?@import("configure_outcome.zig").Original = null,
     models: *const fn (*anyopaque) ModelChoice.Snapshot,
+    ask_models: *const fn (*anyopaque) void,
     caps: *const fn (*anyopaque) Caps,
     copied: *const fn (*anyopaque) bool,
 };
@@ -335,6 +336,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
 }
 
 fn openModel(self: *Self) void {
+    self.backend.ask_models(self.backend.context);
     self.model_choice.openSource(.{ .context = self.backend.context, .read = self.backend.models }, self.session.provider, self.session.model.slice());
     if (!self.model_choice.active) self.failures[model_row] = " · models unavailable";
 }
@@ -692,6 +694,7 @@ const Fixture = struct {
     edit: ?Edit = null,
     text: [status.max_model_bytes]u8 = undefined,
     archives: usize = 0,
+    model_asks: usize = 0,
     copies: usize = 0,
     copy_notice: @import("session_chrome.zig").Notice(64) = .{},
     menu: ?*const @import("model_picker.zig").Menu = null,
@@ -706,7 +709,7 @@ const Fixture = struct {
         self.session.context_estimate = 18;
     }
     fn backend(self: *Fixture) Backend {
-        return .{ .context = self, .read = read, .configure = configure, .archive = archive, .copy_last_answer = copy, .state = state, .models = models, .caps = caps, .copied = copied };
+        return .{ .context = self, .read = read, .configure = configure, .archive = archive, .copy_last_answer = copy, .state = state, .models = models, .ask_models = askModels, .caps = caps, .copied = copied };
     }
     fn read(raw: *anyopaque, out: *status.Session) !void {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -741,6 +744,10 @@ const Fixture = struct {
     fn models(raw: *anyopaque) ModelChoice.Snapshot {
         const self: *Fixture = @ptrCast(@alignCast(raw));
         return .{ .menu = self.menu };
+    }
+    fn askModels(raw: *anyopaque) void {
+        const self: *Fixture = @ptrCast(@alignCast(raw));
+        self.model_asks += 1;
     }
     fn copied(raw: *anyopaque) bool {
         const self: *Fixture = @ptrCast(@alignCast(raw));
@@ -1618,6 +1625,17 @@ test "Chat info Rename recovers refused input without reopening its field" {
     }
 }
 
+test "Chat info Model asks the shared model read before it opens the choice" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    var page: Self = .{ .backend = fixture.backend() };
+    page.refresh();
+    page.openModel();
+    try std.testing.expectEqual(@as(usize, 1), fixture.model_asks);
+    page.openModel();
+    try std.testing.expectEqual(@as(usize, 2), fixture.model_asks);
+}
+
 test "Chat info natural body matches the mock grows by actual Model rows and shrinks on filtering or cancel" {
     const picker = @import("model_picker.zig");
     const entries = comptime blk: {
@@ -1763,10 +1781,19 @@ test "Chat info standalone choices reuse edits hide pending preserve failures an
 }
 
 test "Chat info standalone draw invalidation never falls through to enclosing page" {
+    const picker = @import("model_picker.zig");
+    const entries = comptime blk: {
+        var result: [10]picker.Entry = undefined;
+        // The picker opens focused on the session model, so the replacement lists it: the focus stays put.
+        for (&result, 0..) |*entry, index| entry.* = .{ .id = if (index == 0) "gpt-6.1-sol" else std.fmt.comptimePrint("model-{d}", .{index}), .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) };
+        break :blk result;
+    };
+    const menu: picker.Menu = .{ .entries = &entries };
     const Live = struct {
+        const Source = struct { revision: u64 = 0, menu: ?*const picker.Menu = &menu };
         fn read(raw: *anyopaque) ModelChoice.Snapshot {
-            const revision: *u64 = @ptrCast(@alignCast(raw));
-            return .{ .revision = revision.* };
+            const live: *Source = @ptrCast(@alignCast(raw));
+            return .{ .menu = live.menu, .revision = live.revision };
         }
     };
     var fixture: Fixture = .{};
@@ -1777,11 +1804,18 @@ test "Chat info standalone draw invalidation never falls through to enclosing pa
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} };
     try page.openStandaloneChoice(&events, .model);
-    var revision: u64 = 0;
-    page.model_choice.source = .{ .context = &revision, .read = Live.read };
-    page.model_choice.revision = revision;
-    _ = try page.standaloneWidget().draw(ctx);
-    revision += 1;
+    var live: Live.Source = .{};
+    page.model_choice.source = .{ .context = &live, .read = Live.read };
+    page.model_choice.revision = live.revision;
+    const first = try page.standaloneWidget().draw(ctx);
+    try std.testing.expect(first.size.height > 0);
+    // A revision bump while the menu is still held rebinds the open picker: it stays open on the same menu.
+    live.revision += 1;
+    const rebound = try page.standaloneWidget().draw(ctx);
+    try std.testing.expect(rebound.size.height > 0);
+    try std.testing.expect(page.standaloneOpen());
+    // Releasing the held menu ends the borrow: the draw is empty and does not fall through to the page.
+    live.menu = null;
     const closed = try page.standaloneWidget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 0), closed.size.height);
     try std.testing.expectEqual(@as(usize, 0), closed.buffer.len);

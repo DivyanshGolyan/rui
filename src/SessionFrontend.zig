@@ -341,6 +341,7 @@ pub const Lender = struct {
     configure_keys: ?*const fn (*anyopaque, *[overview_view.max_requests]@import("configure_outcome.zig").Original) usize = null,
     configure_latest: ?*const fn (*anyopaque) ?@import("configure_outcome.zig").Original = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
+    ask_models: ?*const fn (*anyopaque) void = null,
 
     pub const Said = struct {
         notice: ?Say = null,
@@ -632,6 +633,10 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             const frontend = owner(raw);
             return if (frontend.lender.models) |read_models| read_models(frontend.lender.context) else .{};
         }
+        fn askModels(raw: *anyopaque) void {
+            const frontend = owner(raw);
+            if (frontend.lender.ask_models) |ask| ask(frontend.lender.context);
+        }
         fn copied(raw: *anyopaque) bool {
             const frontend = owner(raw);
             return frontend.shown_notice.showsPanelCopy(frontend.nowMs());
@@ -640,7 +645,7 @@ fn infoBackend(self: *Self) ChatInfo.Backend {
             return owner(raw).viewCaps();
         }
     };
-    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .caps = Backend.caps, .copied = Backend.copied };
+    return .{ .context = self, .read = Backend.read, .configure = Backend.configure, .archive = Backend.archive, .copy_last_answer = Backend.copy, .state = Backend.state, .unconfirmed_key = Backend.unconfirmedKey, .models = Backend.models, .ask_models = Backend.askModels, .caps = Backend.caps, .copied = Backend.copied };
 }
 
 pub fn archiveAnswered(self: *Self, result: overview_view.ArchiveResult) void {

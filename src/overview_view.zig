@@ -627,6 +627,15 @@ pub const ModelsView = struct {
 };
 
 /// What the model picker may show: the menu once it was read or holds entries, whether it is ready, and the Host's limited providers.
+/// A model picker opened inside a chat or settings asks for a fresh Host list
+/// through the same transition as opening the view. The cached list stays
+/// visible while the read runs. Returns true when the caller must send list_models.
+pub fn requestModels(state: *State) bool {
+    var effects: Effects = .{};
+    state.askModels(&effects, .ask);
+    return effects.slice().len > 0;
+}
+
 pub fn models(state: *const State) ModelsView {
     return .{
         .menu = if (state.models.read == .read or state.models.menu.entries.len > 0) &state.models.menu else null,
@@ -791,7 +800,7 @@ const Models = struct {
     asking_at: ?Refresh.Read = null,
 
     const Transition = union(enum) {
-        /// A consumer opened that needs the menu.
+        /// A consumer that needs the menu was opened (the chat or the settings).
         ask,
         /// The list tick found a menu still loading.
         refresh,
@@ -855,9 +864,10 @@ const Models = struct {
         return false;
     }
 
+    /// An open always asks again, so the picker shows the Host's list as it stands now. The held menu stays on
+    /// screen until the answer replaces it; only a read already in flight is not doubled.
     fn ask(self: *Models) bool {
         if (self.asking) return false;
-        if (self.read == .read and !self.menu.loading()) return false;
         self.asking = true;
         self.asking_at = self.refresh.readTicket();
         return true;
@@ -8593,7 +8603,7 @@ test "shared model reads are admitted by core openings and deduplicated across f
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         try expectEffects(&.{}, try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = provider_route.nameOf(.codex), .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } }));
         try std.testing.expect(models(&state).ready);
-        try expectEffects(&.{show}, try openModelConsumer(&state, opening));
+        try expectEffects(&.{ show, .list_models }, try openModelConsumer(&state, opening));
         try expectEffects(&.{show}, try openModelConsumer(&state, opening));
         const revision = models(&state).revision;
         try expectEffects(&.{}, try step(&state, .leave));
@@ -8618,7 +8628,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
             try expectEffects(&.{}, try step(&state, .start_upgrade));
             if (hold != .checking) try std.testing.expect(!hasEffect(try step(&state, .{ .upgrade = .{ .ended = .{ .how = .cancelled, .outcome = if (hold == .blocked) .incompatible else .unchanged } } }), .list_models));
         }
-        const wanted = hold == .active and answer != .complete;
+        const wanted = hold == .active;
         try expectEffects(if (wanted) &.{ .open_settings, .list_models } else &.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
         try expectEffects(&.{.open_settings}, try step(&state, .{ .clicked = .{ .target = .settings } }));
         // A running Upgrade holds the Host, so the roster waits for its end.
@@ -8632,7 +8642,7 @@ test "shared model reads respect every Upgrade hold for opening and loading retr
         if (hold == .reobserving) {
             _ = try respond(&state, .full, testToken(2), &.{});
             try std.testing.expect(!state.holdsHost());
-            try expectEffects(if (answer == .complete) &.{.open_settings} else &.{ .open_settings, .list_models }, try step(&state, .{ .clicked = .{ .target = .settings } }));
+            try expectEffects(&.{ .open_settings, .list_models }, try step(&state, .{ .clicked = .{ .target = .settings } }));
         }
     };
 }
@@ -11600,7 +11610,7 @@ test "the model menu owner asks once per unanswered need and counts a revision o
             .complete => _ = try step(&state, .{ .models = .{ .menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .{ .live = .{ .bytes = "model-a\n" } } }}) } }),
         }
         const revision = models(&state).revision;
-        const asks = prior != .asking and prior != .complete;
+        const asks = prior != .asking;
         const list: Effect = .{ .list = .{ .since = testToken(1), .archive = .active } };
         switch (next) {
             .open => try expectEffects(if (asks) &.{ .{ .open = "models".* }, .list_models } else &.{.{ .open = "models".* }}, try step(&state, .{ .open = "models".* })),
@@ -11617,10 +11627,39 @@ test "the model menu owner asks once per unanswered need and counts a revision o
             .loading_menu => try std.testing.expect(shown.menu != null and !shown.ready),
             .complete_menu, .invalid, .unanswered => try std.testing.expect(shown.ready),
             .leave => try std.testing.expect(shown.menu == null and !shown.ready),
-            .open => try std.testing.expectEqual(prior == .complete, shown.ready),
+            .open => try std.testing.expect(!shown.ready),
             .tick => try std.testing.expectEqual(prior == .invalid or prior == .unanswered or prior == .complete, shown.ready),
         }
     };
+}
+
+test "an open asks the model list again whether the menu is unread, held or loading, and a read in flight is not doubled" {
+    const codex = provider_route.nameOf(.codex);
+    const Held = enum { unread, held, loading };
+    for (std.enums.values(Held)) |held| {
+        var shown_models: Models = .{};
+        defer shown_models.menu.deinit(std.testing.allocator);
+        switch (held) {
+            .unread => {},
+            .held => {
+                shown_models.menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .{ .live = .{ .bytes = "model-a\n" } } }});
+                shown_models.read = .read;
+            },
+            .loading => {
+                shown_models.menu = try model_picker.testMenu(&.{.{ .provider = codex, .list = .pending }});
+                shown_models.read = .read;
+            },
+        }
+        const read = shown_models.read;
+        const loading = shown_models.menu.loading();
+        try std.testing.expect(shown_models.apply(std.testing.allocator, .ask));
+        try std.testing.expect(shown_models.asking);
+        try std.testing.expect(!shown_models.ready());
+        try std.testing.expect(!shown_models.apply(std.testing.allocator, .ask));
+        try std.testing.expect(!shown_models.apply(std.testing.allocator, .{ .refresh = {} }));
+        try std.testing.expectEqual(read, shown_models.read);
+        try std.testing.expectEqual(loading, shown_models.menu.loading());
+    }
 }
 
 test "request status is the newest request of the kind made for the Session" {

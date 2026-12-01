@@ -18,9 +18,13 @@ Click the model or effort below a chat's input, use Tab and Enter, or send `/mod
 
 Run `$V frames FULLSHA --only appcmds-model,settings-model,settings-model-filter,start-model,start-effort,start-picked,chat-effort,model-picker,model-filter`.
 
-Frame states: `appcmds-model`, `settings-model`, `settings-model-filter`, `start-model`, `start-effort`, `start-picked`, `chat-effort`, `model-picker`, `model-filter`
+Frame states: `appcmds-model`, `settings-model`, `settings-model-filter`, `start-model`, `start-effort`, `start-picked`, `chat-effort`, `model-picker`, `model-filter`, `model-refused-picker`, `model-refused-same-chat`
 
-Check **✓**, indented matches and the typed **sol** or **ter** query in the Model value row. **start-picked** checks **xhigh** in the empty chat; **chat-effort** saves **low** in an existing chat. [Chat info](./status-navigation.md) owns its nested Model layout frames.
+Check **✓**, indented matches and the typed **sol** or **ter** query in the Model value row. **start-picked** checks **xhigh** in the empty chat (at 46x30 the footer cuts the model to `gpt-6.1-s…`, so only **xhigh** is checked there); **chat-effort** saves **low** in an existing chat. [Chat info](./status-navigation.md) owns its nested Model layout frames.
+
+**model-refused-picker** sends `model gone` in its own chat and waits for **Model not served**. It then Escs to the overview, Enters the chat again from the list, and opens Model from chat info (M-i, Down three times, Enter). Opening the picker asks the Host's list again, so the refused pair for that connection and model shows its note: at 140x40 the full **refused earlier**, and at 46x30 only **refused**, because the note is cut to that word at 46 columns (the frame's `expect_viewport` narrows that size; the full note is not checked there). The row stays selectable.
+
+**model-refused-same-chat** sends `model gone same chat` in the chat that receives the refusal, waits for **Model not served**, then sends `/model` in that same chat and opens the picker. The refused pair shows its note there too: at 140x40 **refused earlier**, and at 46x30 only **refused** (the frame's `expect_viewport`). The text differs from the picker's `model gone` because the fixture refuses a matching request once per run.
 
 ## Gotchas
 
