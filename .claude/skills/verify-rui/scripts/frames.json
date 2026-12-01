@@ -3138,6 +3138,47 @@
       ]
     },
     {
+      "name": "message-revealed",
+      "note": "10b-message-revealed: a click on a sent message shows its time and the copy mark \u29c9 in the blank row under its bubble, and nothing moves",
+      "open": "Fix retry deadline",
+      "steps": [
+        {
+          "send": {
+            "to": "Docs build",
+            "text": "Summarise the build results.",
+            "wait": true
+          }
+        },
+        {
+          "send": {
+            "to": "Benchmark idle memory",
+            "text": "Summarise the benchmark.",
+            "wait": true
+          }
+        },
+        {
+          "wait": "The project has a README"
+        },
+        {
+          "mouse": {
+            "at": "Give me a tool demonstration",
+            "do": "click"
+          }
+        },
+        {
+          "wait": "\u29c9"
+        }
+      ],
+      "expect": [
+        "Give me a tool demonstration",
+        "\u29c9",
+        "The project has a README"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "chat-effort",
       "note": "Clicking chat effort opens its shared choice; low applies only to Fix retry deadline",
       "open": "Fix retry deadline",

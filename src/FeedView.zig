@@ -16,6 +16,8 @@ const Hover = @import("widgets/Hover.zig");
 const PendingText = @import("TerminalText.zig");
 const Caps = @import("terminal.zig").Caps;
 const style = @import("widget_style.zig");
+const display_text = @import("display_text.zig");
+const Reveal = @import("message_reveal.zig").Reveal(resident.Key);
 
 pub const Props = struct {
     caps: Caps = .{},
@@ -32,8 +34,8 @@ const Look = struct {
     hover_style: vaxis.Style = .{ .ul_style = .single },
     colours: viewport.Colours = .{},
     method: vaxis.gwidth.Method = .unicode,
-    welcome_quiet: vaxis.Style = .{},
-    welcome_unicode: bool = true,
+    quiet: vaxis.Style = .{},
+    unicode: bool = true,
 
     fn of(caps: Caps) Look {
         return .{
@@ -41,8 +43,8 @@ const Look = struct {
             .hover_style = style.of(caps, .{ .background = .hover }),
             .colours = style.colours(caps),
             .method = caps.width,
-            .welcome_quiet = style.of(caps, .{ .colour = .quiet }),
-            .welcome_unicode = caps.unicode,
+            .quiet = style.of(caps, .{ .colour = .quiet }),
+            .unicode = caps.unicode,
         };
     }
 };
@@ -57,6 +59,9 @@ size: vxfw.Size = .{},
 handler: ?Handler = null,
 selection: ?Selection = null,
 retry_press: ?struct { cell: Cell, ending: resident.Key } = null,
+reveal: Reveal.State = .hidden,
+/// When the tick FeedView last asked for fires; `onTick` and `schedule` alone change it.
+wake: ?u64 = null,
 drawn: Drawn = .{},
 
 pub const Handler = struct {
@@ -97,7 +102,8 @@ const Selection = struct {
     head: Spot,
     phase: copy_gesture.Phase = .pressed,
     edge: enum { none, up, down } = .none,
-    ticking: bool = false,
+    /// When the drag's next edge scroll is due; null while the drag is not at an edge.
+    scroll_at: ?u64 = null,
     view: ?resident.Point = null,
     row: u32 = 0,
 };
@@ -110,7 +116,10 @@ const Drawn = struct {
     height: u16 = 0,
     visible: Feed.Visible = .{ .first = 0 },
     links: []const LinkRegion = &.{},
+    reveal: ?Revealed = null,
 };
+/// The reveal as last drawn: its row, and the copy mark's cells when the window holds the message's whole text.
+const Revealed = struct { key: resident.Key, row: u16, mark: ?Hover.Rect };
 const LinkRegion = struct { rect: Hover.Rect, point: resident.Point };
 
 pub fn widget(self: *Self) vxfw.Widget {
@@ -173,7 +182,7 @@ pub fn cancelSelection(self: *Self) bool {
         selection.phase = transition.phase;
         _ = selection.link.step(.cancel);
         selection.edge = .none;
-        selection.ticking = false;
+        selection.scroll_at = null;
     }
     return true;
 }
@@ -436,17 +445,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!v
                 ctx.redraw = true;
             };
         },
-        .tick => {
-            const held = if (self.selection) |*selection| selection else return;
-            if (held.phase != .dragging or held.edge == .none) {
-                held.ticking = false;
-                return;
-            }
-            const handler = self.handler orelse return;
-            try handler.on_scroll(handler.userdata, ctx, held.edge == .up);
-            ctx.redraw = true;
-            try ctx.tick(50, self.widget());
-        },
+        .tick => try self.onTick(ctx, nowMs(ctx.io)),
         else => {},
     }
 }
@@ -529,10 +528,9 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
             held.view = self.drawn.first;
             held.row = self.drawn.row;
             held.edge = if (at.row <= 0) .up else if (at.row >= self.drawn.height - 1) .down else .none;
-            if (held.edge != .none and !held.ticking) {
-                held.ticking = true;
-                try ctx.tick(50, self.widget());
-            }
+            const now_ms = nowMs(ctx.io);
+            if (held.edge == .none) held.scroll_at = null else if (held.scroll_at == null) held.scroll_at = now_ms + edge_scroll_ms;
+            try self.schedule(ctx, now_ms);
             ctx.consumeAndRedraw();
         },
         .release => {
@@ -579,6 +577,9 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 return;
             }
             if (!std.meta.eql(at, held.press)) return;
+            const reveal = self.revealAt(at);
+            _ = try self.revealEvent(ctx, reveal, nowMs(ctx.io));
+            if (reveal == .copy) return;
             if (selecting.opens(&self.window.document, anchor)) |peer| {
                 if (handler.on_open) |open| try open(handler.userdata, ctx, peer);
                 return;
@@ -610,17 +611,18 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     try self.window.drawWith(visible, win, self.colour, self.look.style, self.look.colours, self.presentation(), ctx.arena);
     if (self.props.welcome and self.window.count == 0 and self.size.height >= 2) {
         const title = "rui";
-        const subtitle = if (self.look.welcome_unicode) "cotton · light enough to carry far" else "cotton - light enough to carry far";
+        const subtitle = if (self.look.unicode) "cotton · light enough to carry far" else "cotton - light enough to carry far";
         const row = self.size.height / 3;
         _ = win.print(&.{.{ .text = title, .style = self.look.style }}, .{ .row_offset = row, .col_offset = (self.size.width -| @as(u16, title.len)) / 2, .wrap = .none });
         if (row + 1 < self.size.height) {
             const subtitle_width = @import("display_text.zig").width(subtitle, .{ .viewport = self.look.method });
-            _ = win.print(&.{.{ .text = subtitle, .style = self.look.welcome_quiet }}, .{ .row_offset = row + 1, .col_offset = @intCast((self.size.width -| subtitle_width) / 2), .wrap = .none });
+            _ = win.print(&.{.{ .text = subtitle, .style = self.look.quiet }}, .{ .row_offset = row + 1, .col_offset = @intCast((self.size.width -| subtitle_width) / 2), .wrap = .none });
         }
     }
 
     const first = self.window.topOf(visible);
     self.drawn = .{ .quote = self.quoteFrame(), .first = first, .row = visible.row, .pad = visible.pad, .width = self.size.width, .height = self.size.height, .visible = visible };
+    self.drawn.reveal = try self.drawReveal(ctx.arena, win, gap != 0);
     if (@as(u32, gap) + tail_height != 0) {
         var row: i64 = visible.pad;
         for (entries[@min(visible.first, entries.len)..], @min(visible.first, entries.len)..) |entry, i| {
@@ -678,6 +680,119 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return surface;
 }
 
+/// Milliseconds between a drag's edge scrolls.
+const edge_scroll_ms = 50;
+
+/// FeedView's one tick owner. Each tick does only the work due at `now_ms`, so a tick that arrives early or twice
+/// changes nothing: the reveal's confirmation ends at its deadline, and the drag scrolls one step per interval.
+fn onTick(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
+    if (self.wake) |wake| if (wake <= now_ms) {
+        self.wake = null;
+    };
+    _ = try self.revealEvent(ctx, .tick, now_ms);
+    if (self.selection) |*held| if (held.scroll_at) |due| {
+        if (held.phase != .dragging or held.edge == .none) {
+            held.scroll_at = null;
+        } else if (due <= now_ms) {
+            held.scroll_at = now_ms + edge_scroll_ms;
+            if (self.handler) |handler| try handler.on_scroll(handler.userdata, ctx, held.edge == .up);
+            ctx.redraw = true;
+        }
+    };
+    try self.schedule(ctx, now_ms);
+}
+
+/// Asks for a tick at the earlier of the drag's next edge scroll and the reveal's deadline, unless the tick already
+/// asked for comes first. One wake is counted on at a time, so no event can start a second chain of ticks.
+fn schedule(self: *Self, ctx: *vxfw.EventContext, now_ms: u64) !void {
+    const scroll_at = if (self.selection) |held| held.scroll_at else null;
+    const reveal_at = Reveal.deadline(self.reveal);
+    const due = if (scroll_at) |step| (if (reveal_at) |ends| @min(step, ends) else step) else reveal_at orelse return;
+    if (self.wake) |wake| if (wake <= due) return;
+    self.wake = due;
+    try ctx.tick(@intCast(@min(due -| now_ms, std.math.maxInt(u32))), self.widget());
+}
+
+fn nowMs(io: std.Io) u64 {
+    return @intCast(@max(std.Io.Clock.awake.now(io).toMilliseconds(), 0));
+}
+
+/// What a plain click at `at` means to the reveal: the drawn copy mark, a message's row, or anywhere else.
+/// A collapsed message's summary row opens the message instead, so it counts as elsewhere.
+fn revealAt(self: *const Self, at: Cell) Reveal.Event {
+    if (at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return .elsewhere;
+    if (self.drawn.reveal) |shown| if (shown.mark) |mark| if (mark.contains(@intCast(at.col), @intCast(at.row)) and std.meta.eql(self.drawn.quote, self.quoteFrame()))
+        return .{ .copy = shown.key };
+    const position = self.rowPosition(@intCast(at.row)) orelse return .elsewhere;
+    const point = self.window.pointAt(position.offset) orelse return .elsewhere;
+    if (self.window.messageAt(point) != null or self.window.said(point.key) == null) return .elsewhere;
+    return .{ .message = point.key };
+}
+
+/// Runs one reveal event and returns whether it changed the reveal: the machine decides, and this shell copies the
+/// message's text and asks for the tick that ends a copy's confirmation.
+fn revealEvent(self: *Self, ctx: *vxfw.EventContext, happened: Reveal.Event, now_ms: u64) !bool {
+    const step = Reveal.update(self.reveal, happened, now_ms);
+    const before = self.reveal;
+    self.reveal = step.state;
+    switch (step.effect) {
+        .none => {},
+        .copy => |key| if (self.window.said(key)) |said| switch (try selecting.copy(ctx.alloc, &self.window.document, .{ .from = said.from, .to = said.to })) {
+            .text => |text| try ctx.addCmd(.{ .copy_to_clipboard = text.bytes }),
+            .too_large => if (self.handler) |handler| try handler.on_notice(handler.userdata, ctx, PendingText.clipboard_too_large),
+            .nothing => {},
+        },
+    }
+    try self.schedule(ctx, now_ms);
+    const changed = !std.meta.eql(before, step.state);
+    if (changed) ctx.redraw = true;
+    return changed;
+}
+
+/// Draws the revealed message's time and copy mark, quiet, in the blank row below it: right-aligned under a sent
+/// message's bubble text, at an answer's left edge. Nothing is drawn when that row is off screen or not blank.
+fn drawReveal(self: *const Self, arena: std.mem.Allocator, win: vaxis.Window, tail_gap: bool) !?Revealed {
+    const key = self.reveal.revealed() orelse return null;
+    const said = self.window.said(key) orelse return null;
+    const index = self.window.indexOf(key).?;
+    const row = self.gapBelow(key, tail_gap and index + 1 == self.window.count) orelse return null;
+    // Drawn cells point at their text, so the time lives in the frame's arena.
+    const time: []const u8 = if (said.time) |value| try arena.dupe(u8, &value) else "";
+    const mark: []const u8 = if (!said.whole) "" else if (self.reveal.done()) (if (self.look.unicode) "✓" else "copied") else (if (self.look.unicode) "⧉" else "copy");
+    const space: []const u8 = if (time.len != 0 and mark.len != 0) "  " else "";
+    const mark_cells: u16 = @intCast(display_text.width(mark, .{ .viewport = self.look.method }));
+    const cells: u16 = @intCast(time.len + space.len + mark_cells);
+    if (cells == 0 or cells > win.width) return null;
+    const bubble = viewport.box(win.width, 1).text;
+    const col: u16 = switch (said.kind) {
+        .sent => (bubble.x + bubble.width) -| cells,
+        .answer => 0,
+    };
+    _ = win.print(&.{
+        .{ .text = time, .style = self.look.quiet },
+        .{ .text = space, .style = self.look.quiet },
+        .{ .text = mark, .style = self.look.quiet },
+    }, .{ .row_offset = row, .col_offset = col, .wrap = .none });
+    return .{ .key = key, .row = row, .mark = if (mark.len == 0) null else .{ .row = @intCast(row), .col = @intCast(col + cells - mark_cells), .width = mark_cells } };
+}
+
+/// The blank row right below the last drawn row of entry `key`: the gap before the next entry, or before the tail when
+/// `before_tail`. Null when the entry has no gap below it or that row is not on screen.
+fn gapBelow(self: *const Self, key: resident.Key, before_tail: bool) ?u16 {
+    var rows = self.laidRows();
+    var last: ?u16 = null;
+    var row: u16 = 0;
+    while (row < self.drawn.height) : (row += 1) {
+        const next = rows.next() orelse return if (before_tail and last != null and last.? + 1 == row) row else null;
+        if (next) |position| {
+            if (if (self.window.pointAt(position.offset)) |point| point.key.order(key) == .eq else false) {
+                last = row;
+            } else if (last != null) return null;
+        } else if (last) |found| return if (found + 1 == row) row else null;
+    }
+    return null;
+}
+
 fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
     const arena = ctx.arena;
     self.hover.targets = &.{};
@@ -702,6 +817,9 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
                 cell.style = Hover.look(cell.style, self.look.hover_style);
             };
         }
+        // A sent message's rows are clickable, but keep their tint: a click reveals the message's time.
+        if (!open_row and handler.on_click != null and self.window.document.saidAt(position.offset) == .sent)
+            try targets.append(arena, .{ .row = @intCast(row), .width = surface.size.width });
         if (retry) |columns| {
             const rect: Hover.Rect = .{ .row = @intCast(row), .col = columns.start, .width = columns.end - columns.start };
             try targets.append(arena, rect);
@@ -711,6 +829,12 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
         }
         if (handler.on_open != null) try peer_hover.row(&self.window.document, cells, row, &self.hover, &targets, arena);
     }
+    if (self.drawn.reveal) |shown| if (shown.mark) |mark| {
+        try targets.append(arena, mark);
+        if (self.hover.contains(mark)) for (surface.buffer[@as(usize, @intCast(mark.row)) * surface.size.width ..][@intCast(mark.col)..][0..mark.width]) |*cell| {
+            cell.style = Hover.underlined(cell.style);
+        };
+    };
     peer_hover.paint(surface);
     self.hover.targets = targets.items;
 }
@@ -1703,6 +1827,248 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try std.testing.expectEqualDeep(initial.buffer, released.buffer);
         }
     };
+}
+
+test "FeedView reveals a clicked message's time and copy mark in the blank row below it without moving any row" {
+    const T = @import("TerminalText.zig");
+    // Hand-computed from ConversationViewport.box: "hello there" is 11 cells, so its bubble's text ends 2 cells inside the
+    // view's right edge, and "14:20  ⧉" (8 cells) right-aligns there. An answer's text starts at column 0.
+    const stamp: u64 = 1_800_000_000;
+    var clock_buffer: [5]u8 = undefined;
+    const answer_time = View.clock(stamp, &clock_buffer).?;
+    for ([_]u16{ 46, 140 }) |width| for ([_]bool{ false, true }) |colour| {
+        const window = try testWindow();
+        defer std.testing.allocator.destroy(window);
+        var sent: viewport.Sized(256, true) = .{};
+        try sent.append(T.user_message_on ++ View.Mark.sidenote ++ "14:20" ++ View.Mark.reset ++ T.body_on ++ "hello there" ++ T.body_off ++ "\n" ++ T.user_message_off);
+        try sent.prepare();
+        var answer: viewport.Sized(256, true) = .{};
+        try answer.append(T.body_on ++ "answer words\n" ++ T.body_off);
+        try answer.prepare();
+        var next: viewport.Sized(256, true) = .{};
+        try next.append("next\n");
+        try next.prepare();
+        try window.append(&.{
+            .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) },
+            .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&answer), .at = stamp },
+            .{ .key = .{ .position = 3 }, .text = resident.Text.fromDocument(&next) },
+        });
+        var anchor: Feed = .{};
+        var fixture: RetryClicks = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler(), .colour = colour };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none } });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const initial = try testFrame(&view, alloc, width, 12);
+        const text_end: u16 = width - 2;
+        const text_x: u16 = text_end - 11;
+        var bubble_row: ?u16 = null;
+        var answer_row: ?u16 = null;
+        var next_row: ?u16 = null;
+        for (0..initial.size.height) |row| {
+            if (std.mem.eql(u8, testCell(initial, row, text_x), "h")) bubble_row = @intCast(row);
+            if (std.mem.eql(u8, testCell(initial, row, 0), "a")) answer_row = @intCast(row);
+            if (std.mem.eql(u8, testCell(initial, row, 0), "n")) next_row = @intCast(row);
+        }
+        // The bubble's text row, its lower cap, then the gap; the answer's line, then its gap.
+        const bubble_gap = bubble_row.? + 2;
+        const answer_gap = answer_row.? + 1;
+        try std.testing.expectEqual(bubble_gap + 1, answer_row.?);
+        try std.testing.expectEqual(answer_gap + 1, next_row.?);
+        const Shown = struct { row: u16, col: u16, text: []const u8 };
+        const Check = struct {
+            /// Every row but `shown.row` is drawn as before; that row shows `shown.text` quiet at `shown.col` and is blank elsewhere.
+            fn frame(before: vxfw.Surface, after: vxfw.Surface, shown: ?Shown, quiet: vaxis.Style) !void {
+                const w = before.size.width;
+                for (0..before.size.height) |row| {
+                    const reveal = if (shown) |s| s.row == row else false;
+                    if (!reveal) {
+                        for (0..w) |col| try std.testing.expectEqualDeep(before.readCell(@intCast(col), @intCast(row)), after.readCell(@intCast(col), @intCast(row)));
+                        continue;
+                    }
+                    var col: u16 = 0;
+                    var graphemes = std.unicode.Utf8View.initUnchecked(shown.?.text).iterator();
+                    while (col < w) : (col += 1) {
+                        const cell = after.readCell(col, @intCast(row));
+                        if (col >= shown.?.col) if (graphemes.nextCodepointSlice()) |expected| {
+                            try std.testing.expectEqualStrings(expected, cell.char.grapheme);
+                            try std.testing.expectEqual(quiet.fg, cell.style.fg);
+                            continue;
+                        };
+                        try std.testing.expectEqualDeep(before.readCell(col, @intCast(row)), cell);
+                    }
+                }
+            }
+        };
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+        var report: [32]u8 = undefined;
+        const click = struct {
+            fn at(v: *Self, c: *vxfw.EventContext, buffer: *[32]u8, col: u16, row: u16) !void {
+                try quoteReport(v, c, try std.fmt.bufPrint(buffer, "\x1b[<0;{d};{d}M", .{ col + 1, row + 1 }));
+                try quoteReport(v, c, try std.fmt.bufPrint(buffer, "\x1b[<0;{d};{d}m", .{ col + 1, row + 1 }));
+            }
+        }.at;
+
+        // A click on the bubble reveals its time and copy mark under it.
+        try click(&view, &ctx, &report, text_x + 3, bubble_row.?);
+        const mark_col = text_end - 1;
+        try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ⧉" }, view.look.quiet);
+        try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
+
+        // A click on the mark copies exactly the message's text once and confirms with ✓ until the deadline.
+        try click(&view, &ctx, &report, mark_col, bubble_gap);
+        try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
+        for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("hello there", command.copy_to_clipboard);
+        var ticks: usize = 0;
+        for (ctx.cmds.items) |command| if (command == .tick) {
+            ticks += 1;
+        };
+        try std.testing.expectEqual(@as(usize, 1), ticks);
+        try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ✓" }, view.look.quiet);
+        const due = Reveal.deadline(view.reveal).?;
+        try std.testing.expect(!try view.revealEvent(&ctx, .tick, due - 1));
+        try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ✓" }, view.look.quiet);
+        try std.testing.expect(try view.revealEvent(&ctx, .tick, due));
+        try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = bubble_gap, .col = text_end - 8, .text = "14:20  ⧉" }, view.look.quiet);
+
+        // A click on the same message hides the reveal.
+        try click(&view, &ctx, &report, text_x, bubble_row.?);
+        try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
+
+        // A click on the bubble, then on the answer, moves the reveal to the answer's left edge; its mark copies the answer.
+        try click(&view, &ctx, &report, text_x, bubble_row.?);
+        try click(&view, &ctx, &report, 2, answer_row.?);
+        var answer_text: [16]u8 = undefined;
+        const answer_reveal = try std.fmt.bufPrint(&answer_text, "{s}  ⧉", .{answer_time});
+        try Check.frame(initial, try testFrame(&view, alloc, width, 12), .{ .row = answer_gap, .col = 0, .text = answer_reveal }, view.look.quiet);
+        ctx.cmds.clearRetainingCapacity();
+        try click(&view, &ctx, &report, 7, answer_gap);
+        try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
+        for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) try std.testing.expectEqualStrings("answer words", command.copy_to_clipboard);
+
+        // A click anywhere else hides it, and so does a click on the blank row away from the mark.
+        try click(&view, &ctx, &report, 0, next_row.?);
+        try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
+        try click(&view, &ctx, &report, 2, answer_row.?);
+        try click(&view, &ctx, &report, 2, answer_gap);
+        try Check.frame(initial, try testFrame(&view, alloc, width, 12), null, view.look.quiet);
+    };
+}
+
+test "FeedView reveal draws in the gap above the activity tail and nowhere when no blank row is below the message" {
+    const T = @import("TerminalText.zig");
+    for ([_]bool{ false, true }) |working| {
+        const window = try testWindow();
+        defer std.testing.allocator.destroy(window);
+        var sent: viewport.Sized(256, true) = .{};
+        try sent.append(T.user_message_on ++ View.Mark.sidenote ++ "09:05" ++ View.Mark.reset ++ T.body_on ++ "hello" ++ T.body_off ++ "\n" ++ T.user_message_off);
+        try sent.prepare();
+        try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) }});
+        const activity: vxfw.Text = .{ .text = "Thinking" };
+        var anchor: Feed = .{};
+        var fixture: RetryClicks = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+        view.present(.{ .caps = .{ .width = .unicode }, .tail = if (working) activity.widget() else null });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const initial = try testFrame(&view, alloc, 46, 8);
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+        // "hello" is 5 cells, so its text starts at 46 - 2 - 5 = 39; the bubble's top cap is above it.
+        var row: u16 = 0;
+        while (!std.mem.eql(u8, testCell(initial, row, 39), "h")) row += 1;
+        var report: [32]u8 = undefined;
+        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;40;{d}M", .{row + 1}));
+        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;40;{d}m", .{row + 1}));
+        try std.testing.expect(view.reveal == .shown);
+        const frame = try testFrame(&view, alloc, 46, 8);
+        // The gap above the tail is the row under the lower cap; without a tail no blank row follows, so nothing is drawn.
+        for (0..frame.size.height) |r| for (0..46) |col| {
+            const drawn = frame.readCell(@intCast(col), @intCast(r));
+            if (working and r == row + 2 and col >= 44 - 8) continue;
+            try std.testing.expectEqualDeep(initial.readCell(@intCast(col), @intCast(r)), drawn);
+        };
+        if (working) for ("09:05  ", 36..) |byte, col| try std.testing.expectEqual(byte, testCell(frame, row + 2, col)[0]);
+        if (working) try std.testing.expectEqualStrings("⧉", testCell(frame, row + 2, 43));
+        try std.testing.expectEqual(working, view.drawn.reveal != null);
+    }
+}
+
+test "FeedView edge drag scrolls one step per interval whatever reveal ticks arrive" {
+    const T = @import("TerminalText.zig");
+    const Scrolls = struct {
+        count: usize = 0,
+        fn notice(_: *anyopaque, _: *vxfw.EventContext, _: []const u8) !void {}
+        fn scroll(raw: *anyopaque, _: *vxfw.EventContext, up: bool) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try std.testing.expect(up);
+            self.count += 1;
+        }
+    };
+    // Over two seconds from the first step, past both copies' deadlines, a drag held at the top edge scrolls at
+    // 0, 50, ..., 2000 ms: 41 steps.
+    const span_ms = 2000;
+    for ([_]bool{ false, true }) |copied_twice| {
+        const window = try testWindow();
+        defer std.testing.allocator.destroy(window);
+        var sent: viewport.Sized(256, true) = .{};
+        try sent.append(T.user_message_on ++ View.Mark.sidenote ++ "09:05" ++ View.Mark.reset ++ T.body_on ++ "hello" ++ T.body_off ++ "\n" ++ T.user_message_off);
+        try sent.prepare();
+        var next: viewport.Sized(256, true) = .{};
+        try next.append("next\n");
+        try next.prepare();
+        try window.append(&.{
+            .{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&sent) },
+            .{ .key = .{ .position = 2 }, .text = resident.Text.fromDocument(&next) },
+        });
+        var anchor: Feed = .{};
+        var scrolls: Scrolls = .{};
+        var view: Self = .{ .window = window, .anchor = &anchor, .handler = .{ .userdata = &scrolls, .on_notice = Scrolls.notice, .on_scroll = Scrolls.scroll } };
+        view.present(.{ .caps = .{ .width = .unicode } });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const frame = try testFrame(&view, alloc, 46, 8);
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+        var report: [32]u8 = undefined;
+        // "hello" ends 2 cells inside the right edge, at column 44; its row is followed by the lower cap and the gap.
+        var row: u16 = 0;
+        while (!std.mem.eql(u8, testCell(frame, row, 39), "h")) row += 1;
+        var deadlines: [2]u64 = .{ 0, 0 };
+        if (copied_twice) {
+            for ([_][2]u16{ .{ 40, row }, .{ 43, row + 2 }, .{ 43, row + 2 } }, 0..) |cell, index| {
+                try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}M", .{ cell[0] + 1, cell[1] + 1 }));
+                try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}m", .{ cell[0] + 1, cell[1] + 1 }));
+                if (index != 0) deadlines[index - 1] = Reveal.deadline(view.reveal).?;
+                _ = try testFrame(&view, alloc, 46, 8);
+            }
+            try std.testing.expectEqual(@as(usize, 2), clipboardCommands(&ctx));
+        }
+        // Press on "next", then drag to the top row: the drag is held at the top edge.
+        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;1;{d}M", .{row + 4}));
+        try quoteReport(&view, &ctx, "\x1b[<32;1;1M");
+        const first = view.selection.?.scroll_at.?;
+        try std.testing.expectEqual(@as(?u64, if (copied_twice) @min(first, deadlines[0]) else first), view.wake);
+        // Deliver every tick FeedView asked for, each twice, and stray ticks at both copies' deadlines and between steps.
+        const strays = [_]u64{ deadlines[0], deadlines[1], first + 25, first + 475 };
+        const end = first + span_ms;
+        var now: u64 = 0;
+        while (true) {
+            var at = view.wake orelse end + 1;
+            for (strays) |stray| if (stray > now and stray < at) {
+                at = stray;
+            };
+            if (at > end) break;
+            now = at;
+            try view.onTick(&ctx, now);
+            try view.onTick(&ctx, now);
+        }
+        try std.testing.expectEqual(@as(usize, span_ms / edge_scroll_ms + 1), scrolls.count);
+        // The confirmation ended at its last deadline, and the drag still asks for exactly its next step.
+        try std.testing.expect(!view.reveal.done());
+        try std.testing.expectEqual(view.selection.?.scroll_at, view.wake);
+    }
 }
 
 test "SUI-198 FeedView quote gesture latches press intent and preserves selected text" {

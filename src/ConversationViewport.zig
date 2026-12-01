@@ -21,6 +21,8 @@ const bubble_padding = 2;
 /// is measured from its own few lines each time it is laid out.
 const measured_message_bytes = 64;
 pub const Span = struct { x: u16, width: u16 };
+/// What a line says that a person can reveal: their sent message, or an answer.
+pub const Said = enum { sent, answer };
 /// Where one printed line sits in a view `width` wide. Pure; draw, lineRows and selection reach it only via printLine.
 pub const Box = struct { band: Span, text: Span };
 
@@ -795,6 +797,24 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             for (self.styles[position.offset..after]) |value| lower = lower or value & user_end_bit != 0;
             if (after == self.length and self.style & user_message_bit != 0) lower = true;
             return if (lower and position.row + 1 == self.lineRows(layout, position.offset)) end else position.offset;
+        }
+
+        /// What the line at `offset` says: a sent message's line, an answer's body line, or neither.
+        pub fn saidAt(self: *const Self, offset: usize) ?Said {
+            if (!styled or offset >= self.length) return null;
+            if (self.lineKind(offset, self.lineMarker(offset)) == .user_message) return .sent;
+            return if (self.lineMarker(offset) == null and self.lineHas(offset, body_bit)) .answer else null;
+        }
+
+        /// The first run of concealed sidenote text in `from..to`, such as a sent message's time.
+        pub fn sidenote(self: *const Self, from: usize, to: usize) ?[]const u8 {
+            if (!styled) return null;
+            const end = @min(to, self.text().len);
+            var start = from;
+            while (start < end and !isSidenote(self.styles[start])) start += 1;
+            var stop = start;
+            while (stop < end and isSidenote(self.styles[stop])) stop += 1;
+            return if (stop > start) self.bytes[start..stop] else null;
         }
 
         pub fn endsUserMessage(self: *const Self, end: usize) bool {

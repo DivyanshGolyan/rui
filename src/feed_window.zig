@@ -53,6 +53,17 @@ pub const LatestEnding = @import("feed_reads.zig").Ending(Key);
 pub const RetryHit = union(enum) { link: Key, padding };
 /// A click on a fold: a group's header toggles the group, a step row toggles that step's detail.
 pub const FoldHit = union(enum) { group: Key, step: Key };
+/// A message the feed can reveal, as the window holds it.
+pub const Said = struct {
+    kind: viewport.Said,
+    /// "HH:MM": a sent message's concealed time, or an answer's acceptance time; null when the window holds none.
+    time: ?[5]u8,
+    /// Whether the window holds all of its text: a collapsed message holds only its first lines.
+    whole: bool,
+    /// Its text in the window's document, without the trailing newlines.
+    from: usize,
+    to: usize,
+};
 pub const message_note_capacity = 64 + 4 * @import("outcome_code.zig").max_bytes;
 pub const MessageNote = struct { key: [36]u8, say: Say };
 pub const Presentation = struct {
@@ -459,6 +470,27 @@ pub const Window = struct {
                 return target.target;
         }
         return null;
+    }
+
+    /// The message the entry `key` holds, if it is a sent message or an answer.
+    pub fn said(self: *const Window, key: Key) ?Said {
+        const entry = self.entries[self.indexOf(key) orelse return null];
+        if (entry.length == 0) return null;
+        const kind = self.document.saidAt(entry.offset) orelse return null;
+        var to = entry.offset + entry.length;
+        while (to > entry.offset and self.document.bytes[to - 1] == '\n') to -= 1;
+        var time: ?[5]u8 = null;
+        switch (kind) {
+            .sent => if (self.document.sidenote(entry.offset, self.document.lineEnd(entry.offset))) |note| if (note.len == 5) {
+                time = note[0..5].*;
+            },
+            // An answer carries no time in its text; the Host's acceptance stamp is its time, and 0 is no stamp.
+            .answer => if (entry.at != 0) {
+                var buffer: [5]u8 = undefined;
+                if (View.clock(entry.at, &buffer)) |clock| time = clock[0..5].*;
+            },
+        }
+        return .{ .kind = kind, .time = time, .whole = self.document.collapsed(entry.offset, to).last == null, .from = entry.offset, .to = to };
     }
 
     pub fn retryAt(self: *const Window, position: viewport.Position, cells: []vaxis.Cell, col: usize, presentation: Presentation) ?RetryHit {

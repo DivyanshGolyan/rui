@@ -65,7 +65,7 @@ pub fn clock(second: u64, buffer: *[5]u8) ?[]const u8 {
     return std.fmt.bufPrint(buffer, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(local.hour)), @as(u8, @intCast(local.min)) }) catch unreachable;
 }
 
-/// A sent message's time, sent behind the concealed sidenote mark so no view draws it. The bubble marks the message, so its text starts the line with no mark.
+/// A sent message's time, sent behind the concealed sidenote mark so no line draws it; the feed shows it only on a reveal. The bubble marks the message, so its text starts the line with no mark.
 pub fn userPrefix(sink: anytype, admitted_at: u64) !void {
     var buffer: [5]u8 = undefined;
     const time = clock(admitted_at, &buffer) orelse return;
