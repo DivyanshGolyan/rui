@@ -1323,7 +1323,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .local_queued = local_waiting,
             .queued_note = if (local_preview) message_note else null,
             .method = caps.width,
-            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .bubble = if (caps.depth == .none) .{ .reverse = true, .dim = true } else style.of(caps, .{ .background = .user_message, .dim = true }) },
+            .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.colour, .colours = style.colours(caps) },
         },
         .list_visible = list_visible,
         .keyboard = keyboard,
@@ -3902,7 +3902,7 @@ const HeldFrontend = struct {
         try surface.render(window, held.self.app_input.composer.widget());
         var text: std.Io.Writer.Allocating = .init(gpa);
         for (0..height) |row| {
-            const faded = fadedColumn(&screen, @intCast(row), held.self.chrome.activity.view.styles.bubble);
+            const faded = fadedColumn(&screen, @intCast(row));
             for (0..width) |col| {
                 if (faded == col) try text.writer.writeAll(faded_tag);
                 try text.writer.writeAll(screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
@@ -7006,14 +7006,15 @@ test "Host recovery joins unavailable reads in every phase without losing the Se
     }
 }
 
-/// Rendered test text tags a Message the model has not read yet: `faded_tag` goes before the first cell drawn in the faded bubble's style.
+/// Rendered test text tags a Message the model has not read yet: `faded_tag` goes before the first faint text cell on a User-message band
+/// (tinted, or reversed without colour).
 const faded_tag = "(faded) ";
 
-fn fadedColumn(screen: *const vaxis.Screen, row: u16, bubble: vaxis.Style) ?usize {
+fn fadedColumn(screen: *const vaxis.Screen, row: u16) ?usize {
     var col: u16 = 0;
     while (screen.readCell(col, row)) |cell| : (col += 1) {
         const text = cell.char.grapheme.len != 0 and !std.mem.eql(u8, cell.char.grapheme, " ");
-        if (text and std.meta.eql(cell.style, bubble)) return col;
+        if (text and cell.style.dim and (cell.style.reverse or !std.meta.eql(cell.style.bg, vaxis.Color.default))) return col;
     }
     return null;
 }
@@ -7120,7 +7121,7 @@ const ChromeFixture = struct {
         var result: [24][]const u8 = undefined;
         for (&result, 0..) |*line, row| {
             var out: std.Io.Writer.Allocating = .init(arena);
-            const faded = fadedColumn(&screen, @intCast(row), fixture.self.chrome.activity.view.styles.bubble);
+            const faded = fadedColumn(&screen, @intCast(row));
             var col: u16 = 0;
             while (screen.readCell(col, @intCast(row))) |cell| : (col += 1) {
                 if (faded == col) try out.writer.writeAll(faded_tag);
