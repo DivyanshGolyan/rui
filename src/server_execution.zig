@@ -229,16 +229,23 @@ const AttemptOwner = struct {
 
 const model_unavailable_code = "provider_model_unavailable";
 
-// Refusal evidence is keyed on the epoch the attempt was routed under (see ConnectionUsage.refuseModel).
-// Takes the routed turn by value: a retired Transfer is undefined, so its key must be read before retirement.
-fn noteModelRefusal(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model) void {
-    const turn = routed orelse return;
-    usage.refuseModel(turn.provider, model.slice(), turn.epoch);
+// What one turn's outcome says about its model. Every outcome reaches the memory through noteModelOutcome,
+// whether it arrived as an HTTP failure or as a decoded stream rejection (HTTP 200 with response.failed).
+const ModelOutcome = enum { served, refused, unrelated };
+
+fn modelOutcome(code: []const u8) ModelOutcome {
+    return if (std.mem.eql(u8, code, model_unavailable_code)) .refused else .unrelated;
 }
 
-fn noteModelSuccess(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model) void {
+// Refusal evidence is keyed on the epoch the attempt was routed under (see ConnectionUsage.refuseModel).
+// Takes the routed turn by value: a retired Transfer is undefined, so its key must be read before retirement.
+fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
     const turn = routed orelse return;
-    usage.succeedModel(turn.provider, model.slice());
+    switch (outcome) {
+        .served => usage.succeedModel(turn.provider, model.slice()),
+        .refused => usage.refuseModel(turn.provider, model.slice(), turn.epoch),
+        .unrelated => {},
+    }
 }
 
 test "MRF-11 a model outcome is recorded from the captured routed turn: a refusal at its epoch holds until the captured success clears it, and an unrouted attempt records nothing" {
@@ -248,13 +255,38 @@ test "MRF-11 a model outcome is recorded from the captured routed turn: a refusa
     try model.set("gpt-6.1-sol");
     usage.begin(codex, 4);
     const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
-    noteModelSuccess(&usage, null, model);
+    noteModelOutcome(&usage, null, model, .served);
     try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelRefusal(&usage, null, model);
+    noteModelOutcome(&usage, null, model, .refused);
     try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelRefusal(&usage, routed, model);
+    noteModelOutcome(&usage, routed, model, .refused);
     try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
-    noteModelSuccess(&usage, routed, model);
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
+
+test "MRF-12 an HTTP refusal and a streamed refusal are one outcome; an unrelated rejection leaves the memory as it was; a served turn clears a refusal at its epoch" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    // Both encodings carry the same code: an HTTP 404 model_not_found and a streamed response.failed model_not_found.
+    const http_refusal = modelOutcome(model_unavailable_code);
+    const streamed_refusal = modelOutcome(model_unavailable_code);
+    try std.testing.expectEqual(ModelOutcome.refused, http_refusal);
+    try std.testing.expectEqual(http_refusal, streamed_refusal);
+
+    noteModelOutcome(&usage, routed, model, http_refusal);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, modelOutcome("malformed_provider_output"));
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, streamed_refusal);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
     try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
 }
 
@@ -2769,7 +2801,10 @@ fn completeTransfer(
     switch (decision) {
         .interpret_output => {
             var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
-            if (std.meta.activeTag(completed) != .rejected) noteModelSuccess(run.shared.usage, routed, owner.model);
+            noteModelOutcome(run.shared.usage, routed, owner.model, switch (completed) {
+                .rejected => modelOutcome(workspace.interpretation.rejected.code),
+                .cleanup, .named_scratch => .served,
+            });
             switch (completed) {
                 .cleanup => finishCustodyNow(run, slot),
                 .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
@@ -2785,7 +2820,7 @@ fn completeTransfer(
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
             const code = transferFailureCode(active.rejection, failure, &code_buffer);
-            if (std.mem.eql(u8, code, model_unavailable_code)) noteModelRefusal(run.shared.usage, routed, owner.model);
+            noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
             const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
             if (failure.answered) {
                 const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
