@@ -236,7 +236,7 @@ fn drawBubble(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, w
     const text = queued_line.bubbleText(buffer, waiting.line, waiting.count, room, self.view.method);
     // The band is the feed's own User-message band, drawn by its owner with faint text; a one-row bubble shows only the band's text row.
     const document = try ctx.arena.create(BubbleDocument);
-    document.* = .{ .sidenotes = true };
+    document.* = .{ .sidenotes = true, .width_method = self.view.method };
     // The line is plain and fits the fixed document, so nothing should refuse it; a refusal draws no bubble rather than a broken one.
     fill(document, text) catch return;
     const band_top = top + @as(i32, if (height == 1) 0 else 1);
@@ -295,8 +295,13 @@ fn style(self: *const Self, value: session_view.Style) vaxis.Style {
 /// A faded bubble of `height` rows from `top`: a ground row, then the feed's User-message band hugging `text` at the feed column's right edge,
 /// its cells reversed (these tests draw without colour) and faint, `text` on its middle row; one row is the text row alone.
 fn expectBubble(surface: vxfw.Surface, top: u16, height: usize, text: []const u8) !void {
+    try expectBubbleIn(surface, top, height, text, .unicode);
+}
+
+/// `expectBubble` measured by `method`, the width method the bubble was drawn with.
+fn expectBubbleIn(surface: vxfw.Surface, top: u16, height: usize, text: []const u8, method: vaxis.gwidth.Method) !void {
     const width = surface.size.width;
-    const geometry = ConversationViewport.box(width, ConversationViewport.feedGutter(width), @intCast(session_line.cells(text, .unicode)));
+    const geometry = ConversationViewport.box(width, ConversationViewport.feedGutter(width), @intCast(session_line.cells(text, method)));
     const line: u16 = if (height == 1) top else top + 2;
     for (top..top + height) |at| {
         const row: u16 = @intCast(at);
@@ -532,7 +537,31 @@ fn separateQueueDomain() !void {
     try std.testing.expect(!block.noteVisible());
 }
 
+/// The bubble is measured, escaped and drawn under the session's one width method, so its band hugs the text it shows under either method,
+/// including a joined emoji one method draws as a single cluster and the other spells out, and a cluster too large for any cell.
+fn wideClusterDomain() !void {
+    const cases = .{
+        .{ "ok 🧑‍🧑‍🧑‍🧑‍🧑", .unicode, "ok 🧑‍🧑‍🧑‍🧑‍🧑" },
+        .{ "ok 🧑‍🧑‍🧑‍🧑‍🧑", .wcwidth, "ok \\u{1f9d1}\\u{200d}\\u{1f9d1}\\u{200d}\\u{1f9d1}\\u{200d}…" },
+        .{ "b" ++ "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}!", .unicode, "\\u{62}\\u{301}×32!" },
+        .{ "b" ++ "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}!", .wcwidth, "\\u{62}\\u{301}×32!" },
+    };
+    var click: Click = .{};
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    inline for (cases) |case| {
+        var block: Self = .{ .more = .{ .label = "", .userdata = &click, .on_click = Click.status }, .view = .{
+            .method = case[1],
+            .work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 1 } },
+            .queued = .{ .line = case[0], .count = 1 },
+        } };
+        const frame = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 8 }, .cell_size = .{} });
+        try expectBubbleIn(frame, 1, bubble_rows, case[2], case[1]);
+    }
+}
+
 pub fn testActivityDomain() !void {
+    try wideClusterDomain();
     try runningCallDomain();
     try narrowTailDomain();
     try queuedRecoveryDomain();
