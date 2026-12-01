@@ -175,6 +175,14 @@ def rejection(fixture, row):
     leave(tty)
 
 
+def feed_text(screen):
+    """The conversation above the composer box. The box's top rule carries the chat name, which a new chat takes from
+    its first Message, so counting a Message across the whole frame would also count that name."""
+    box = composer_box(screen)
+    rows = screen.split("\n")
+    return conversation_text("\n".join(rows[:box.top] if box is not None else rows))
+
+
 def recovery(fixture, row):
     release = threading.Event()
     fixture.answer("TD4 original answer", release)
@@ -185,11 +193,11 @@ def recovery(fixture, row):
     tty = fixture.terminal()
     tty.send("original éZ\r".encode())
     note = "Not confirmed · ctrl+r retries original"
-    tty.wait(lambda: note in conversation_text(tty.screen.completed)
-        and conversation_text(tty.screen.completed).count("original éZ") == 1,
+    tty.wait(lambda: note in feed_text(tty.screen.completed)
+        and feed_text(tty.screen.completed).count("original éZ") == 1,
         label="unconfirmed note attached to the original optimistic Message")
     failed = tty.screen.completed
-    transcript = conversation_text(failed)
+    transcript = feed_text(failed)
     assert transcript.count(note) == 1 and transcript.index("original éZ") < transcript.index(note), failed
     assert "Sending" not in failed and "! Not confirmed" not in failed, failed
     assert note not in "\n".join(composer_line(failed, index)
@@ -206,7 +214,7 @@ def recovery(fixture, row):
     tty.marker("TD4 original answer")
     chunks(tty, row["chunks"])
     tty.wait(lambda: len(fixture.proxy.exchanges) == 2
-        and conversation_text(tty.screen.completed).count("original éZ") == 1
+        and feed_text(tty.screen.completed).count("original éZ") == 1
         and "Not confirmed" not in tty.screen.completed
         and "ctrl+r retries original" not in tty.screen.completed,
         label="original Message recovered once with its failure note cleared")

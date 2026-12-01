@@ -44,6 +44,46 @@ test "a fresh Store creates a Session with instructions, an output schema and th
     try std.testing.expectEqual(tool_texts + 2, try store_testing.queryU64(&storage, "SELECT count(*) FROM content", .{}));
 }
 
+test "a failed revision write rolls back the compaction choice" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var session: protocol.Bounded(protocol.max_session_bytes) = .{};
+    var revision: u64 = 0;
+    {
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+        var create = try completeConfiguration("choice-rollback-create", "", try canonicalCwd(std.testing.io, &workspace_buffer), "gpt-6.2-astra");
+        create.configuration.compaction_trigger.state = .omitted;
+        session = (try storage.configure(&create, .{})).accepted.session;
+        revision = (try storage.inspectSessionForTesting(session.slice())).revision;
+        try sqlite.exec(storage.sqliteDatabase(), "CREATE TEMP TRIGGER fail_choice_revision BEFORE INSERT ON main.session_revision WHEN NEW.revision>1 BEGIN SELECT RAISE(IGNORE); END");
+        var edit: wire_request.ConfigureCommand = .{};
+        try edit.key.set("choice-rollback-edit");
+        try edit.session.set(session.slice());
+        edit.configuration.compaction_trigger.state = .value;
+        try edit.configuration.compaction_trigger.value.set("244800");
+        try std.testing.expect(try storage.configure(&edit, .{}) == .infrastructure_failure);
+    }
+    {
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const saved = try storage.inspectSessionForTesting(session.slice());
+        try std.testing.expectEqual(revision, saved.revision);
+        try std.testing.expectEqual(@as(?u64, 244800), saved.compaction_trigger);
+        try std.testing.expect((try store_testing.observeCommandForTesting(&storage, "choice-rollback-edit")).status == .absent);
+        var move: wire_request.ConfigureCommand = .{};
+        try move.key.set("choice-rollback-move");
+        try move.session.set(session.slice());
+        move.configuration.provider.state = .value;
+        try move.configuration.provider.value.set("openai");
+        try std.testing.expect(try storage.configure(&move, .{}) == .accepted);
+        try std.testing.expectEqual(@as(?u64, 945000), (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
+    }
+}
+
 test "a Session's tools are saved once and read back as saved, not as today's built-ins" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
