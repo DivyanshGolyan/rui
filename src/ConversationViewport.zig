@@ -821,6 +821,7 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
                 } else if (value.quiet) colours.quiet else plain.fg,
                 .bg = plain.bg,
                 .reverse = plain.reverse,
+                .dim = plain.dim,
             };
         }
 
