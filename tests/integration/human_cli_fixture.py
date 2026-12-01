@@ -253,9 +253,10 @@ def assert_chat_info_layout(screen, *, context=None):
     assert "alt+i info" not in screen, ("live chat footer must be substituted", screen)
     assert not any(any(char in row for char in ("┌┐└┘" + VERTICAL_DIVIDER)) for row in box.rows), screen
     assert not box.row(actions[0] - 1).strip(), ("blank row before chat actions", screen)
-    assert not any(row.strip().startswith("Context") and "unknown" in row for row in contents), screen
+    # Rows inside the box are read without its sides, so a field reads the same in a closed or an open box.
+    assert not any(row.strip().startswith("Context") and "unknown" in row for row in others), screen
     if context is not None:
-        assert any(row.strip().startswith("Context") for row in contents) == context, screen
+        assert any(row.strip().startswith("Context") for row in others) == context, screen
 
 
 
