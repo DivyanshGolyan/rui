@@ -186,11 +186,11 @@ def recovery(fixture, row):
     tty.send("original éZ\r".encode())
     note = "Not confirmed · ctrl+r retries original"
     tty.wait(lambda: note in conversation_text(tty.screen.completed)
-        and conversation_text(tty.screen.completed).count("› original éZ") == 1,
+        and conversation_text(tty.screen.completed).count("original éZ") == 1,
         label="unconfirmed note attached to the original optimistic Message")
     failed = tty.screen.completed
     transcript = conversation_text(failed)
-    assert transcript.count(note) == 1 and transcript.index("› original éZ") < transcript.index(note), failed
+    assert transcript.count(note) == 1 and transcript.index("original éZ") < transcript.index(note), failed
     assert "Sending" not in failed and "! Not confirmed" not in failed, failed
     assert note not in "\n".join(composer_line(failed, index)
         for index in range(chat_footer_row(failed), len(failed.split("\n")))), failed
@@ -206,7 +206,7 @@ def recovery(fixture, row):
     tty.marker("TD4 original answer")
     chunks(tty, row["chunks"])
     tty.wait(lambda: len(fixture.proxy.exchanges) == 2
-        and conversation_text(tty.screen.completed).count("› original éZ") == 1
+        and conversation_text(tty.screen.completed).count("original éZ") == 1
         and "Not confirmed" not in tty.screen.completed
         and "ctrl+r retries original" not in tty.screen.completed,
         label="original Message recovered once with its failure note cleared")

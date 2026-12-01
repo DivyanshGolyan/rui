@@ -4,6 +4,7 @@ import os
 import pty
 from terminal_process import close_pty, COLUMNS, ROWS, open_pty, spawn
 from terminal_screen import BOX_TOP_RIGHT, ScreenCapture, shown
+import re
 import select
 import shutil
 import socketserver
@@ -393,7 +394,7 @@ def interactive_cases(state, binding=False, null_code=False):
                             output += human.read_terminal(master, "Decision confirmed.")
                         else:
                             recovered = human.keyed_frame(master, b"\x12", lambda frame, x, y:
-                                human.conversation_text(frame).count("› " + line) == 1
+                                [re.sub(r" +[0-9]{2}:[0-9]{2}$", "", row.strip()) for row in human.conversation_text(frame).splitlines()].count(line) == 1
                                 and "Not confirmed" not in frame
                                 and "ctrl+r retries original" not in frame
                                 and len(proxy.exchanges) == 2)

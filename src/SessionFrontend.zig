@@ -1,7 +1,6 @@
 const std = @import("std");
 const Caps = @import("terminal.zig").Caps;
 const activity_facts = @import("activity_facts.zig");
-const row_text = @import("testing/row_text.zig");
 const connection_names = @import("connection_names.zig");
 const provider_route = @import("provider_route.zig");
 const host_endpoint = @import("host_endpoint.zig");
@@ -4151,7 +4150,7 @@ test "SUI-143 SessionFrontend selection routes Root targets while links and quot
     held.size = .{ .width = 140, .height = 25 };
     const url = "https://example.com/selection";
     const link = TerminalText.link_open ++ url ++ TerminalText.link_end ++ "LinkText" ++ TerminalText.link_close;
-    const shown = TerminalText.user_message_on ++ TerminalText.user_marker ++ TerminalText.body_on ++ "UserAlpha" ++ TerminalText.body_off ++ TerminalText.user_message_off ++
+    const shown = TerminalText.user_message_on ++ TerminalText.body_on ++ "UserAlpha" ++ TerminalText.body_off ++ TerminalText.user_message_off ++
         "\n" ++ TerminalText.body_on ++ link ++ TerminalText.body_off ++ "\n";
     try seedFeed(held.screen, shown);
     var actions: Actions = .{ .frontend = &held.self };
@@ -4287,7 +4286,7 @@ fn dragEndpointWitness(path: DragEndpointPath) !void {
         defer held.destroy();
         held.size = .{ .width = 140, .height = 25 };
         try seedFeed(held.screen, if (path == .user_text)
-            TerminalText.user_message_on ++ TerminalText.user_marker ++ "abcdef\n" ++ TerminalText.user_message_off
+            TerminalText.user_message_on ++ "abcdef\n" ++ TerminalText.user_message_off
         else
             TerminalText.body_on ++ "abcdef\n" ++ TerminalText.body_off);
         _ = held.self.input.append("leftRIGHT");
@@ -4348,7 +4347,7 @@ test "SUI-144 SessionFrontend cancels copy selection when its feed context is co
         defer held.destroy();
         const initial_width: u16 = if (context == .focus) 140 else 46;
         held.size = .{ .width = initial_width, .height = 30 };
-        const text = TerminalText.user_message_on ++ TerminalText.user_marker ++ "UserAlpha" ++ TerminalText.user_message_off;
+        const text = TerminalText.user_message_on ++ "UserAlpha" ++ TerminalText.user_message_off;
         try seedFeed(held.screen, text);
         const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = held.size, .cell_size = .{} });
         const user = screenTextPoint(frame, "UserAlpha", 0, 0) orelse return error.MissingUserCell;
@@ -4569,7 +4568,7 @@ test "SUI-232 a Session frame is requested exactly when input was handled or a w
             },
             .focus_loss_with_selection => {
                 // A press on a feed word holds a copy selection; focus loss must drop it and request a frame.
-                const text = TerminalText.user_message_on ++ TerminalText.user_marker ++ "UserAlpha" ++ TerminalText.user_message_off;
+                const text = TerminalText.user_message_on ++ "UserAlpha" ++ TerminalText.user_message_off;
                 try seedFeed(held.screen, text);
                 const frame = try held.draw();
                 const user = screenTextPoint(frame, "UserAlpha", 0, 0) orelse return error.MissingUserCell;
@@ -7146,26 +7145,26 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
     try self.line.label.?.set("demo");
     try self.line.model.set("gpt-5.5");
     _ = self.input.replace(.{ .start = 0, .end = 0, .text = "kept draft" });
-    try seedFeed(fixture.screen, TerminalText.user_message_on ++ row_text.user_line ++ "Build the docs…\n" ++ TerminalText.user_message_off ++ "✓ Build the docs\n");
+    try seedFeed(fixture.screen, TerminalText.user_message_on ++ "Build the docs…\n" ++ TerminalText.user_message_off ++ "✓ Build the docs\n");
     const anchor = fixture.screen.anchor;
     try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
     const arena = fixture.arena.allocator();
-    // Hand-computed absolute column.x and marker text_x for the sent bubble "› Build the docs…" (17 cells, so a 21-wide band): the split pane
+    // Hand-computed absolute column.x and text_x for the sent bubble "Build the docs…" (15 cells, so a 19-wide band): the split pane
     // starts at col 41 when wide and app_screen insets its content by content_gutter (2 wide, 1 narrow). box(content, 7, message) centres the
-    // column in that content: 140 -> content 97 at col 43, x 6; 100 -> content 57 at col 43, x 0; 99 -> content 98 at col 1, x 7; 46 -> content 45
-    // at col 1, x 0. The bubble hugs the column's right edge, so its band starts at column.x + 84 - 21 (relative) and its marker is 2 cells in:
-    // 140 -> band 112, text 114; 100 -> band 72, text 74; 99 -> band 71, text 73; 46 -> band 18, text 20. The untinted checkmark line stays at column.x.
-    // The column's last cell (right_x) is where the bubble's band ends and the composer's right side sits: 140 -> 132; 46 -> content 45, column 38
-    // wide at col 1 -> 38; 100 -> 50 wide at col 43 -> 92; 99 -> 91. At 40 the content is 39, below the sidenote width, so it has no gutter: the column
-    // is all 39 cells at col 1 (right_x 39) and the 21-wide band starts at 19, text at 21.
+    // column in that content: 140 -> content 97 at col 43, x 6 w 84; 100 -> content 57 at col 43, x 0 w 50; 99 -> content 98 at col 1, x 7 w 84;
+    // 46 -> content 45 at col 1, x 0 w 38. The bubble hugs the column's right edge, so its band starts at column.x + w - 19 (relative) and its
+    // text is 2 cells in: 140 -> band 114, text 116; 100 -> band 74, text 76; 99 -> band 73, text 75; 46 -> band 20, text 22. The untinted
+    // checkmark line stays at column.x. The column's last cell (right_x) is where the bubble's band ends and the composer's right side sits:
+    // 140 -> 132; 46 -> 38; 100 -> 92; 99 -> 91. At 40 the content is 39, below the sidenote width, so it has no gutter: the column is all
+    // 39 cells at col 1 (right_x 39) and the 19-wide band starts at 21, text at 23.
     for ([_]struct { width: u16, column_x: u16, text_x: u16, right_x: u16 }{
-        .{ .width = 140, .column_x = 49, .text_x = 114, .right_x = 132 },
-        .{ .width = 46, .column_x = 1, .text_x = 20, .right_x = 38 },
-        .{ .width = 100, .column_x = 43, .text_x = 74, .right_x = 92 },
-        .{ .width = 99, .column_x = 8, .text_x = 73, .right_x = 91 },
-        .{ .width = 40, .column_x = 1, .text_x = 21, .right_x = 39 },
-        .{ .width = 140, .column_x = 49, .text_x = 114, .right_x = 132 },
-        .{ .width = 46, .column_x = 1, .text_x = 20, .right_x = 38 },
+        .{ .width = 140, .column_x = 49, .text_x = 116, .right_x = 132 },
+        .{ .width = 46, .column_x = 1, .text_x = 22, .right_x = 38 },
+        .{ .width = 100, .column_x = 43, .text_x = 76, .right_x = 92 },
+        .{ .width = 99, .column_x = 8, .text_x = 75, .right_x = 91 },
+        .{ .width = 40, .column_x = 1, .text_x = 23, .right_x = 39 },
+        .{ .width = 140, .column_x = 49, .text_x = 116, .right_x = 132 },
+        .{ .width = 46, .column_x = 1, .text_x = 22, .right_x = 38 },
     }) |case| {
         const width = case.width;
         const frame = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 26 }, .cell_size = .{} });
@@ -7177,7 +7176,7 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
         try std.testing.expectEqual(wide, fixture.root.listVisible());
         if (wide) try std.testing.expectEqualStrings("│", screen.readCell(40, 0).?.char.grapheme);
         var sent: u16 = 0;
-        while (sent < 24 and !std.mem.eql(u8, screen.readCell(case.text_x, sent).?.char.grapheme, "›")) sent += 1;
+        while (sent < 24 and !std.mem.eql(u8, screen.readCell(case.text_x, sent).?.char.grapheme, "B")) sent += 1;
         try std.testing.expect(sent < 24);
         // The tinted message draws its lower cap on sent + 1, so the untinted checkmark line is on sent + 2.
         for (start..case.text_x) |col| {
@@ -8140,7 +8139,7 @@ test "SUI-166 attached terminal rows fence older queue aggregates without losing
     self.live.queued_line = .{ .admission = 21, .line = .{} };
     try self.live.queued_line.?.line.set("queued-19");
     try std.testing.expect(self.queuedRow() != null);
-    try fixture.page(.fill_below, &.{.{ .key = 45, .text = row_text.user_line ++ "queued-19\n", .queue_terminal = true }}, false, true);
+    try fixture.page(.fill_below, &.{.{ .key = 45, .text = "queued-19\n", .queue_terminal = true }}, false, true);
     try std.testing.expect(self.queuedRow() == null);
     try std.testing.expect(std.mem.indexOf(u8, try fixture.held.shown(), "queued-19") != null);
     self.reading.phase = .activity;
@@ -8170,7 +8169,7 @@ test "SUI-166 a newer aggregate reuses its unchanged queued preview after anothe
     self.live.queued = .{ .count = 2, .oldest_position = 5, .newest_admission = 22, .newest_position = 24 };
     self.live.queued_line = .{ .admission = 22, .line = .{} };
     try self.live.queued_line.?.line.set("still waiting");
-    try fixture.page(.fill_below, &.{.{ .key = 45, .text = row_text.user_line ++ "taken earlier\n", .queue_terminal = true }}, false, true);
+    try fixture.page(.fill_below, &.{.{ .key = 45, .text = "taken earlier\n", .queue_terminal = true }}, false, true);
     try std.testing.expect(self.queuedRow() == null);
     try std.testing.expectEqual(@as(u64, 22), self.live.queued_line.?.admission);
     self.reading.phase = .activity;
@@ -8210,10 +8209,10 @@ fn queuedAndTakenAcrossWork() !void {
         defer fixture.destroy();
         const self = &fixture.held.self;
         fixture.held.size.width = width;
-        try fixture.page(.opening, &.{.{ .key = 9, .text = row_text.user_line ++ "first request\n" }}, true, true);
+        try fixture.page(.opening, &.{.{ .key = 9, .text = "first request\n" }}, true, true);
         self.live.work.state = .{ .working = .{ .since = 1 } };
         const working = try fixture.held.shown();
-        try std.testing.expect(std.mem.indexOf(u8, working, "› first request") != null);
+        try std.testing.expect(std.mem.indexOf(u8, working, "first request") != null);
         try std.testing.expect(std.mem.indexOf(u8, working, "Thinking") != null);
         const ticket = self.input.submitText("waiting one");
         self.submission.holdAccepted(ticket, @splat('K'), .{});
@@ -8243,7 +8242,7 @@ fn queuedAndTakenAcrossWork() !void {
         try std.testing.expect(std.mem.indexOf(u8, rejected, "Tool call · rejected") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rejected, "waiting one"));
         try std.testing.expect(std.mem.indexOf(u8, rejected, "◌ waiting one") != null);
-        try fixture.page(.scan, &.{.{ .key = 12, .text = row_text.user_line ++ "waiting one\n", .message_key = @splat('K') }}, true, true);
+        try fixture.page(.scan, &.{.{ .key = 12, .text = "waiting one\n", .message_key = @splat('K') }}, true, true);
         self.live.work.state = .{ .working = .{ .since = 1 } };
         self.live.queued = .{ .count = 1, .oldest_position = 13, .newest_admission = 2, .newest_position = 13 };
         self.live.queued_line = .{ .admission = 2, .line = .{} };
@@ -8251,7 +8250,7 @@ fn queuedAndTakenAcrossWork() !void {
         const taken = try fixture.held.shown();
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, "waiting one"));
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, taken, "waiting two"));
-        try std.testing.expect(std.mem.indexOf(u8, taken, "› waiting one") != null);
+        try std.testing.expect(std.mem.indexOf(u8, taken, "◌ waiting one") == null);
         try std.testing.expect(std.mem.indexOf(u8, taken, "◌ waiting two") != null);
     }
 
@@ -8264,7 +8263,6 @@ fn queuedAndTakenAcrossWork() !void {
             try std.testing.expect(std.mem.indexOf(u8, shown, "Thinking") != null);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "MIDTURN-HI"));
             try std.testing.expect((std.mem.indexOf(u8, shown, "◌ MIDTURN-HI") != null) == queued);
-            try std.testing.expect((std.mem.indexOf(u8, shown, "› MIDTURN-HI") != null) == !queued);
         }
     }.check;
     for ([_]u16{ 46, 140 }) |width| for ([_]bool{ true, false }) |rejection_first| {
@@ -8274,7 +8272,7 @@ fn queuedAndTakenAcrossWork() !void {
         const self = &held.self;
         held.size.width = width;
         held.size.height = if (width == 46) 30 else 40;
-        try fixture.page(.opening, &.{.{ .key = 9, .text = row_text.user_line ++ "FIRST-QUESTION\n" }}, true, true);
+        try fixture.page(.opening, &.{.{ .key = 9, .text = "FIRST-QUESTION\n" }}, true, true);
         self.live.work.state = .{ .working = .{ .since = 1 } };
         if (rejection_first) {
             try fixture.page(.scan, &.{.{ .key = 10, .text = "× Tool call · rejected\n" }}, true, true);
@@ -8294,12 +8292,11 @@ fn queuedAndTakenAcrossWork() !void {
             try std.testing.expect(std.mem.indexOf(u8, queued, "Thinking") != null);
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, queued, "MIDTURN-HI"));
             try std.testing.expect(std.mem.indexOf(u8, queued, "◌ MIDTURN-HI") != null);
-            try std.testing.expect(std.mem.indexOf(u8, queued, "› MIDTURN-HI") == null);
         }
         if (!rejection_first) {
             try fixture.page(.scan, &.{
                 .{ .key = 12, .text = "× Tool call · rejected\n" },
-                .{ .key = 13, .text = row_text.user_line ++ "MIDTURN-HI\n" },
+                .{ .key = 13, .text = "MIDTURN-HI\n" },
             }, true, true);
             self.live.queued = .{};
             self.live.queued_line = null;
@@ -8319,7 +8316,7 @@ fn queuedAndTakenAcrossWork() !void {
         if (rejection_first) {
             try fixture.page(.scan, &.{
                 .{ .key = 12, .text = "AFTER-REJECTION\n" },
-                .{ .key = 13, .text = row_text.user_line ++ "MIDTURN-HI\n" },
+                .{ .key = 13, .text = "MIDTURN-HI\n" },
             }, true, true);
             self.live.queued = .{};
             self.live.queued_line = null;
@@ -8346,7 +8343,7 @@ fn localQueueHandoff() !void {
             self.submission.intent = null;
             self.input.release(ticket) catch unreachable;
         }
-        try fixture.page(.opening, &.{.{ .key = 1, .text = row_text.user_line ++ "first\n" }}, true, true);
+        try fixture.page(.opening, &.{.{ .key = 1, .text = "first\n" }}, true, true);
         self.live.work.state = .{ .working = .{ .since = 1 } };
         self.live.queued = .{ .count = 1, .oldest_position = 1, .newest_admission = 8, .newest_position = 1 };
         self.live.queued_line = .{ .admission = 8, .line = .{} };
@@ -8356,7 +8353,6 @@ fn localQueueHandoff() !void {
         try std.testing.expect(std.mem.indexOf(u8, local, "◌ unrelated queued") != null);
         try std.testing.expect(std.mem.indexOf(u8, local, "◌ 2 ·") == null);
         try std.testing.expect(std.mem.indexOf(u8, local, "◌ queued original") != null);
-        try std.testing.expect(std.mem.indexOf(u8, local, "› queued original") == null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, local, "queued original"));
         self.live.queued = .{ .count = 2, .oldest_position = 1, .newest_admission = 9, .newest_position = 2 };
         self.live.queued_line = .{ .admission = 9, .line = .{} };
@@ -8375,10 +8371,10 @@ fn localQueueHandoff() !void {
         try std.testing.expect(std.mem.indexOf(u8, pending, "◌ queued original") != null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, pending, "queued original"));
         self.live.queued = .{};
-        try fixture.page(.opening, &.{.{ .key = 3, .text = row_text.user_line ++ "queued original\n", .message_key = @splat('K') }}, true, true);
+        try fixture.page(.opening, &.{.{ .key = 3, .text = "queued original\n", .message_key = @splat('K') }}, true, true);
         const applied = try held.shown();
         try std.testing.expect(std.mem.indexOf(u8, applied, "◌ queued original") == null);
-        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, applied, "› queued original"));
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, applied, "queued original"));
     }
 }
 
@@ -8396,10 +8392,10 @@ fn localAppliedFill() !void {
     self.live.queued_line = .{ .admission = 7, .line = .{} };
     try self.live.queued_line.?.line.set("local input");
     self.screen.feed.at_end = false;
-    try fixture.page(.fill_below, &.{.{ .key = 3, .text = row_text.user_line ++ "local input\n", .message_key = @splat('K') }}, false, true);
+    try fixture.page(.fill_below, &.{.{ .key = 3, .text = "local input\n", .message_key = @splat('K') }}, false, true);
     const shown = try fixture.held.shown();
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "local input"));
-    try std.testing.expect(std.mem.indexOf(u8, shown, "› local input") != null);
+    try std.testing.expect(std.mem.indexOf(u8, shown, "◌ local input") == null);
     try std.testing.expect(std.mem.indexOf(u8, shown, "◌ in Host queue") != null);
 }
 
@@ -8578,7 +8574,7 @@ fn keyedAcceptedHandoff() !void {
     try fixture.page(.opening, &.{.{ .key = 10, .text = "other message\n", .message_key = @splat('J') }}, true, true);
     try std.testing.expect(self.submission.messageHeld());
     try std.testing.expectEqualStrings("accepted keyed original", self.submission.messageText().?);
-    try fixture.page(.opening, &.{.{ .key = 11, .text = row_text.user_line ++ "accepted keyed original\n", .message_key = @splat('K') }}, true, true);
+    try fixture.page(.opening, &.{.{ .key = 11, .text = "accepted keyed original\n", .message_key = @splat('K') }}, true, true);
     try std.testing.expect(!self.submission.messageHeld());
     try std.testing.expect(self.input.submitted == null);
     try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
@@ -8599,7 +8595,7 @@ fn uncertainAppliedHandoff() !void {
         self.submission.intent = null;
         self.input.release(original) catch unreachable;
     }
-    try fixture.page(.opening, &.{.{ .key = 10, .text = row_text.user_line ++ "keyed original\n", .message_key = @splat('K') }}, true, true);
+    try fixture.page(.opening, &.{.{ .key = 10, .text = "keyed original\n", .message_key = @splat('K') }}, true, true);
     try std.testing.expect(!self.submission.queueView(null, true).held);
     try std.testing.expect(self.submission.view() != null);
     const shown = try fixture.held.shown();
@@ -8650,15 +8646,16 @@ fn freshQueueScroll() !void {
         const held = fixture.held;
         held.size = .{ .width = width, .height = 30 };
         try fixture.page(.opening, &.{
-            .{ .key = 1, .text = row_text.user_line ++ "fresh start\n" },
+            .{ .key = 1, .text = "fresh start\n" },
             .{ .key = 2, .text = "renderer answer fresh start\n" },
         }, true, true);
         for (0..3) |_| {
             try held.keys("\x1b[5~");
             const shown = try held.shown();
-            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "› fresh start"));
+            // "fresh start" shows once as the message and once inside the answer, and the message comes first.
+            try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, shown, "fresh start"));
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, shown, "renderer answer fresh start"));
-            try std.testing.expect(std.mem.indexOf(u8, shown, "› fresh start").? < std.mem.indexOf(u8, shown, "renderer answer fresh start").?);
+            try std.testing.expect(std.mem.indexOf(u8, shown, "fresh start").? < std.mem.indexOf(u8, shown, "renderer answer").?);
             try std.testing.expect(std.mem.indexOf(u8, shown, "Start of conversation") == null);
             try std.testing.expect(std.mem.indexOf(u8, shown, "Earlier messages unavailable") == null);
         }
@@ -8794,7 +8791,7 @@ test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a pr
     defer fixture.destroy();
     const held = fixture.held;
     const target: View.Collapsed = .{ .position = 40, .ordinal = 0, .content = .{ .text = .{ .length = 2000, .digest = @splat(7) } }, .row = false };
-    const summary = row_text.user_line ++ "preview\n  " ++ View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n";
+    const summary = "preview\n" ++ View.Mark.summary ++ "┄ 9 more lines" ++ View.Mark.reset ++ "\n";
     try fixture.page(.opening, &.{ .{ .key = 40, .text = summary, .target = target }, .{ .key = 50, .text = "settled\n" } }, true, true);
     _ = try held.draw();
     _ = try held.self.expand();
@@ -8808,12 +8805,12 @@ test "SessionFrontend feed reload restores keyed Ctrl-O target and replaces a pr
     _ = try held.self.expand();
     try std.testing.expectEqualDeep(target, held.self.expansion.queued.ready.target.message);
     try std.testing.expect(held.screen.feed.opened.has(.{ .position = 40 }));
-    try fixture.page(.scan, &.{ .{ .key = 60, .text = row_text.user_line ++ "provisional\n", .provisional = true }, .{ .key = 61, .text = "between\n" } }, false, true);
-    try fixture.page(.scan, &.{ .{ .key = 61, .text = "between\n" }, .{ .key = 62, .text = row_text.user_line ++ "applied\n" } }, false, true);
+    try fixture.page(.scan, &.{ .{ .key = 60, .text = "provisional\n", .provisional = true }, .{ .key = 61, .text = "between\n" } }, false, true);
+    try fixture.page(.scan, &.{ .{ .key = 61, .text = "between\n" }, .{ .key = 62, .text = "applied\n" } }, false, true);
     try std.testing.expect(held.screen.feed.firstProvisional() == null);
     try std.testing.expectEqual(@as(usize, 4), held.screen.feed.count);
     try std.testing.expect(std.mem.indexOf(u8, held.screen.feed.document.text(), "provisional") == null);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, held.screen.feed.document.text(), "› applied"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, held.screen.feed.document.text(), "applied"));
 }
 
 test "SessionFrontend feed resize inside a long answer preserves the same logical line on top" {
@@ -9102,7 +9099,7 @@ test "failed reply stale pre-admission scan must not authorize a fresh Ctrl-R af
     try self.settleReader();
     try std.testing.expectEqualDeep(ending, self.live.latest_ending.?);
     try std.testing.expect(self.live.work.state == .idle and self.live.queued.count == 0);
-    try fixture.page(.fill_below, &.{.{ .key = 37, .text = row_text.user_line ++ "new Message\n", .message_key = admitted_key }}, false, true);
+    try fixture.page(.fill_below, &.{.{ .key = 37, .text = "new Message\n", .message_key = admitted_key }}, false, true);
     try std.testing.expect(!self.submission.messageHeld());
     try std.testing.expectEqualDeep(ending, self.live.latest_ending.?);
     const io = self.init.io;
@@ -9420,7 +9417,7 @@ test "failed reply retry gesture waits behind a reader and drops every supersede
 }
 
 fn backwardReplayHandoff() !void {
-    for ([_][]const u8{ "", row_text.user_line ++ "queued\n" }) |pending| {
+    for ([_][]const u8{ "", "queued\n" }) |pending| {
         const fixture = try FeedFixture.create();
         defer fixture.destroy();
         const held = fixture.held;
@@ -9433,7 +9430,7 @@ fn backwardReplayHandoff() !void {
         const planned = FeedPolicy.request(.scan, held.self.feedState()).?;
         try std.testing.expectEqualDeep(@as(?feed_window.Key, replay), planned.from);
         try std.testing.expectEqualDeep(@as(?feed_window.Key, replay), planned.replace_from);
-        try fixture.page(.scan, &.{ .{ .key = 100, .text = "older answer\n" }, .{ .key = 110, .text = "settled turn\n" }, .{ .key = 120, .text = row_text.user_line ++ "applied\n" }, .{ .key = 130, .text = "new assistant answer\n" } }, true, true);
+        try fixture.page(.scan, &.{ .{ .key = 100, .text = "older answer\n" }, .{ .key = 110, .text = "settled turn\n" }, .{ .key = 120, .text = "applied\n" }, .{ .key = 130, .text = "new assistant answer\n" } }, true, true);
         try std.testing.expect(held.screen.feed.firstProvisional() == null);
         try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, held.screen.feed.document.text(), "older answer"));
         try std.testing.expectEqual(@as(usize, 4), held.screen.feed.count);

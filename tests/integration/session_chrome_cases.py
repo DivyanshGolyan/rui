@@ -55,6 +55,13 @@ def transcript_rows(screen):
     return [chat_content_row(composer_line(screen, index)) for index in range(feed_bottom(screen) + 1)]
 
 
+def sent_rows(screen, text):
+    """Indexes of the feed rows that show `text` as a sent message: the bubble's text starts the row, with no queued mark."""
+    if composer_bounds(screen) is None:
+        return []
+    return [index for index, row in enumerate(transcript_rows(screen)) if row.lstrip().startswith(text)]
+
+
 def tail_rows(screen):
     shown = transcript_rows(screen)[:-1]
     start = max((n for n, row in enumerate(shown) if not row.strip()), default=-1) + 1
@@ -215,7 +222,7 @@ def activity_case():
                 count = f"{index + 1} · " if index else ""
                 waiting = chrome.frame(master, b"", lambda screen, count=count, index=index:
                     f"◌ {count}WAITING-{index}" in screen and composing(screen, "")
-                    and all(f"› WAITING-{i}" not in screen
+                    and all(not sent_rows(screen, f"WAITING-{i}")
                         and f"second line {i}" not in screen for i in range(index + 1)))
                 assert "Sending" not in waiting, waiting
             assert admissions == sorted(admissions) and len(set(admissions)) == 3, admissions
@@ -226,7 +233,7 @@ def activity_case():
             assert transcript_rows(waiting)[bottom - 1] == "◌ 3 · WAITING-2" and not rows(waiting)[bottom].strip(), waiting
             assert "queued" not in waiting.lower(), waiting
             for index in range(3):
-                assert f"› WAITING-{index}" not in waiting, waiting
+                assert not sent_rows(waiting, f"WAITING-{index}"), waiting
                 assert f"second line {index}" not in waiting, waiting
             assert waiting.count("WAITING-2") == 1, waiting
             assert footer(waiting).endswith("▪ stop"), waiting
@@ -234,12 +241,12 @@ def activity_case():
             done = chrome.frame(master, b"", lambda screen: "HELD-DONE" in screen
                 and "◌" not in screen and "◝" not in screen, timeout=30)
             assert footer(done).startswith("‹ ") and "▪ stop" not in footer(done), done
-            order = [done.count(f"› WAITING-{i}") for i in range(3)]
+            order = [len(sent_rows(done, f"WAITING-{i}")) for i in range(3)]
             assert order == [1, 1, 1], done
-            positions = [done.index(f"› WAITING-{i}") for i in range(3)]
+            positions = [sent_rows(done, f"WAITING-{i}")[0] for i in range(3)]
             assert positions == sorted(positions), done
             assert [done.count(f"second line {i}") for i in range(3)] == [1, 1, 1], done
-            assert done.index("› WAITING-0") < done.index("› WAITING-1") < done.index("› WAITING-2"), done
+            assert positions[0] < positions[1] < positions[2], done
             chrome.leave(master, caller)
         finally:
             release.set()
@@ -274,7 +281,7 @@ def thinking_queue_case():
                         "◌ MIDTURN-HI" in screen and composing(screen, ""))
                     assert send_started.wait(8), "local submission never reached the gate"
                     assert "Thinking" in queued, queued
-                    assert queued.count("MIDTURN-HI") == 1 and "› MIDTURN-HI" not in queued, queued
+                    assert queued.count("MIDTURN-HI") == 1 and not sent_rows(queued, "MIDTURN-HI"), queued
                     def inspect():
                         return json.loads(run(chrome.home, "session", "inspect", "--store", chrome.store,
                             "--session", session, "--profile", "full"))
@@ -286,13 +293,13 @@ def thinking_queue_case():
                     original = next(m for m in pending["full"]["messages"] if m["content"].get("text") == "MIDTURN-HI")
                     assert original["application"] == "pending" and original["turn"] is None, original
                     queued = chrome.frame(master, b"", lambda screen: "◌ MIDTURN-HI" in screen)
-                    assert queued.count("MIDTURN-HI") == 1 and "› MIDTURN-HI" not in queued, queued
+                    assert queued.count("MIDTURN-HI") == 1 and not sent_rows(queued, "MIDTURN-HI"), queued
                 finally:
                     send_release.set()
                     proxy.close()
                 first_release.set()
                 taken = chrome.frame(master, b"", lambda screen:
-                    "FIRST-DONE" in screen and "› MIDTURN-HI" in screen and "Thinking" in screen, timeout=30)
+                    "FIRST-DONE" in screen and sent_rows(screen, "MIDTURN-HI") and "Thinking" in screen, timeout=30)
                 assert taken.count("MIDTURN-HI") == 1 and "◌ MIDTURN-HI" not in taken, taken
                 applied = inspect()
                 matched = next(m for m in applied["full"]["messages"] if m["command_key"] == original["command_key"])
@@ -329,7 +336,7 @@ def pending_second_enter_case():
             local = chrome.frame(master, b"ORIGINAL-HELD\r", lambda screen:
                 "◌ ORIGINAL-HELD" in screen and composing(screen, ""))
             assert send_started.wait(8), "original submission never reached the gate"
-            assert local.count("ORIGINAL-HELD") == 1 and "› ORIGINAL-HELD" not in local, local
+            assert local.count("ORIGINAL-HELD") == 1 and not sent_rows(local, "ORIGINAL-HELD"), local
             draft = chrome.frame(master, b"NEXT-ONE\nNEXT-TWO", lambda screen: composing_lines(screen, "NEXT-ONE", "NEXT-TWO"))
             assert composing_lines(draft, "NEXT-ONE", "NEXT-TWO"), draft
             refused = chrome.frame(master, b"\r", lambda screen: "Input still pending" in screen and
@@ -349,7 +356,7 @@ def pending_second_enter_case():
             original = next(m for m in admitted["full"]["messages"] if m["content"].get("text") == "ORIGINAL-HELD")
             assert original["application"] == "pending" and original["turn"] is None, original
             first_release.set()
-            applied_frame = chrome.frame(master, b"", lambda screen: "› ORIGINAL-HELD" in screen and
+            applied_frame = chrome.frame(master, b"", lambda screen: sent_rows(screen, "ORIGINAL-HELD") and
                 composing_lines(screen, "NEXT-ONE", "NEXT-TWO"), timeout=30)
             assert applied_frame.count("ORIGINAL-HELD") == 1, applied_frame
             applied = inspect()
@@ -421,7 +428,7 @@ def stopped_local_input_case():
                 read_release.set()
                 frame = chrome.frame(master, b"", lambda screen: "Stopped before it ran" in screen and
                     ("more summaries" in screen if capped else "LOCAL-EXCLUDED-UNIQUE" in screen), timeout=20)
-                assert "› LOCAL-EXCLUDED-UNIQUE" not in frame or frame.count("LOCAL-EXCLUDED-UNIQUE") == 1, frame
+                assert not sent_rows(frame, "LOCAL-EXCLUDED-UNIQUE") or frame.count("LOCAL-EXCLUDED-UNIQUE") == 1, frame
                 if not capped:
                     assert frame.count("LOCAL-EXCLUDED-UNIQUE") == 1, frame
                 chrome.frame(master, b"NEXT-DRAFT-UNIQUE", lambda screen: composing(screen, "NEXT-DRAFT-UNIQUE"))
@@ -471,8 +478,8 @@ def send_recovery_case():
             assert json.loads(run(chrome.home, "request", "inspect", key))["observation"]["status"] == "accepted"
             for frame in frames:
                 assert "Sending" not in frame, frame
-                assert "\n".join(transcript_rows(frame)).count("› RECOVER-ME") <= 1, frame
-            assert "\n".join(transcript_rows(frames[-1])).count("› RECOVER-ME") == 1, frames[-1]
+                assert len(sent_rows(frame, "RECOVER-ME")) <= 1, frame
+            assert len(sent_rows(frames[-1], "RECOVER-ME")) == 1, frames[-1]
             chrome.leave(master, caller)
         finally:
             proxy.close()

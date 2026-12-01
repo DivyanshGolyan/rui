@@ -74,7 +74,7 @@ class TerminalProcessTest(unittest.TestCase):
 
                     def paint(draft):
                         rows = [prefix + row for row in composer_drawing(30, [draft])]
-                        return ("\x1b[?2026h\x1b[2J\x1b[H" + "\r\n".join(["› " + text, *rows])
+                        return ("\x1b[?2026h\x1b[2J\x1b[H" + "\r\n".join([text, *rows])
                                 + f"\x1b[3;{column + len(draft) + 1}H\x1b[?2026l").encode()
 
                     capture = ScreenCapture(columns=80, rows=5)

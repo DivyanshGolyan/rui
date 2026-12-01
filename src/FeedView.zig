@@ -1,6 +1,5 @@
 const std = @import("std");
 const interruption = @import("interruption.zig");
-const row_text = @import("testing/row_text.zig");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const viewport = @import("ConversationViewport.zig");
@@ -1436,7 +1435,7 @@ test "SUI-233 FeedView and DocumentView derive styles from caps at every depth a
         const message_window = try testWindow();
         defer std.testing.allocator.destroy(message_window);
         var document: viewport.Sized(128, true) = .{};
-        try document.append(PendingText.user_message_on ++ row_text.user_line ++ "hello\n" ++ PendingText.user_message_off);
+        try document.append(PendingText.user_message_on ++ "hello\n" ++ PendingText.user_message_off);
         try document.prepare();
         try message_window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document) }});
         var message_anchor: Feed = .{};
@@ -1642,11 +1641,11 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try sink.document.append(bytes);
         }
     };
-    // Hand-computed from ConversationViewport.box for a 9-cell bubble "› " + "  › 雪e": text_x is the leader cell (the bubble's first text cell, band.x + 2), the body starts two cells later, the answer line's column is column_x and the time is note_x. The column is 39 wide at 39 and 46 columns (no gutter below 40) and 84 wide at 140, so the bubble's band is 13 cells ending on the column's right edge. Below 40 columns there is no sidenote gutter.
+    // Hand-computed from ConversationViewport.box for a 7-cell bubble "  › 雪e" (the person typed the "›"): text_x is the bubble's first text cell (band.x + 2), the answer line's column is column_x and the time is note_x. The column is 39 wide at 39 and 46 columns (no gutter below 40) and 84 wide at 140, so the bubble's band is 11 cells ending on the column's right edge. Below 40 columns there is no sidenote gutter.
     for ([_]struct { width: u16, text_x: u16, column_x: u16, note_x: u16 }{
-        .{ .width = 39, .text_x = 28, .column_x = 0, .note_x = 0 },
-        .{ .width = 46, .text_x = 28, .column_x = 0, .note_x = 41 },
-        .{ .width = 140, .text_x = 101, .column_x = 28, .note_x = 114 },
+        .{ .width = 39, .text_x = 30, .column_x = 0, .note_x = 0 },
+        .{ .width = 46, .text_x = 30, .column_x = 0, .note_x = 41 },
+        .{ .width = 140, .text_x = 103, .column_x = 28, .note_x = 114 },
     }) |case| for ([_]bool{ false, true }) |colour| {
         const width = case.width;
         const base = case.text_x;
@@ -1654,7 +1653,7 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
         defer gpa.destroy(window);
         var document: Document = .{};
         try document.append(PendingText.user_message_on);
-        try View.userPrefix(Sink{ .document = &document }, colour, 1);
+        try View.userPrefix(Sink{ .document = &document }, 1);
         try document.append("  › 雪e\u{301}\n" ++ PendingText.user_message_off);
         try document.prepare();
         try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document) }});
@@ -1673,7 +1672,7 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
         var message_row: ?u16 = null;
         var next_row: ?u16 = null;
         for (0..initial.size.height) |row| {
-            if (std.mem.eql(u8, testCell(initial, row, base), "›")) message_row = @intCast(row);
+            if (std.mem.eql(u8, testCell(initial, row, base + 2), "›")) message_row = @intCast(row);
             if (std.mem.eql(u8, testCell(initial, row, case.column_x), "n")) next_row = @intCast(row);
         }
         const row = message_row orelse return error.TestUnexpectedResult;
@@ -1682,7 +1681,8 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
         if (width >= 40) try std.testing.expectEqualStrings(":", testCell(initial, row, note + 2));
         for ([_]bool{ false, true }) |backwards| {
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
-            const marker: [2]u16 = .{ base + 1, row + 1 };
+            // The drag starts on the bubble's left padding, which is chrome: it selects from the text's first cell.
+            const marker: [2]u16 = .{ base - 1, row + 1 };
             const answer: [2]u16 = .{ case.column_x + 5, next + 1 };
             const start = if (backwards) answer else marker;
             const end = if (backwards) marker else answer;
@@ -1690,6 +1690,8 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}M", .{ start[0], start[1] }));
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<32;{d};{d}M", .{ end[0], end[1] }));
             const selected = try testFrame(&view, alloc, width, 10);
+            for ([_]u16{ base - 2, base - 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
+            // The typed leading spaces are the line's hang indent, like any indented line's: a drag neither highlights nor copies them.
             for ([_]u16{ base, base + 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
             for ([_]u16{ base + 2, base + 4, base + 6 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
             if (width >= 40) for (0..5) |delta| {
@@ -1699,7 +1701,7 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}m", .{ end[0], end[1] }));
             try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
             for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) {
-                try std.testing.expectEqualStrings("  › 雪e\u{301}\nnext", command.copy_to_clipboard);
+                try std.testing.expectEqualStrings("› 雪e\u{301}\nnext", command.copy_to_clipboard);
             };
             const released = try testFrame(&view, alloc, width, 10);
             try std.testing.expectEqualDeep(initial.buffer, released.buffer);
@@ -1848,14 +1850,14 @@ fn appendQuoteTestRow(window: *Window, position: u64, bytes: []const u8) !void {
 }
 
 test "FeedView canonical failure annotation is exact-key frame decoration rather than a second Message" {
-    // With the sidenote gutter (ConversationViewport.box): the sent bubble's marker cell (text_x) at 46 and 140 columns, which hugs "› original" (10 cells, band 14 wide, band.x = 25 and 98), and the untinted column its note line hangs from.
-    for ([_]struct { width: u16, text_x: u16, column_x: u16 }{ .{ .width = 46, .text_x = 27, .column_x = 0 }, .{ .width = 140, .text_x = 100, .column_x = 28 } }) |case| {
+    // With the sidenote gutter (ConversationViewport.box): the sent bubble's first text cell (text_x) at 46 and 140 columns, which hugs "original" (8 cells, band 12 wide, band.x = 27 and 100), and the untinted column its note line hangs from.
+    for ([_]struct { width: u16, text_x: u16, column_x: u16 }{ .{ .width = 46, .text_x = 29, .column_x = 0 }, .{ .width = 140, .text_x = 102, .column_x = 28 } }) |case| {
         const width = case.width;
         const x = case.text_x;
         const window = try testWindow();
         defer std.testing.allocator.destroy(window);
         var prepared: viewport.Sized(256, true) = .{};
-        try prepared.append(PendingText.user_message_on ++ row_text.user_line ++ "original\n" ++ PendingText.user_message_off);
+        try prepared.append(PendingText.user_message_on ++ "original\n" ++ PendingText.user_message_off);
         try prepared.prepare();
         try window.append(&.{.{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&prepared), .message_key = @splat('A') }});
         const original = try std.testing.allocator.dupe(u8, window.document.text());
@@ -1867,7 +1869,7 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const first = try testFrame(&view, arena.allocator(), width, 6);
-        try std.testing.expectEqualStrings("›", testCell(first, 3, x));
+        try std.testing.expectEqualStrings("o", testCell(first, 3, x));
         // The note line is plain, so it is untinted and starts at the column; its two leading spaces put the N at column.x + 2 (feed_window.zig NoteLine).
         try std.testing.expectEqualStrings("N", testCell(first, 5, case.column_x + 2));
         try std.testing.expectEqual(@as(usize, 1), window.count);
@@ -1878,26 +1880,26 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
         note.key = @splat('B');
         view.present(.{ .caps = .{ .width = .unicode }, .message_note = note });
         const other = try testFrame(&view, arena.allocator(), width, 6);
-        try std.testing.expectEqualStrings("›", testCell(other, 4, x));
+        try std.testing.expectEqualStrings("o", testCell(other, 4, x));
         try std.testing.expectEqualStrings(original, window.document.text());
     }
 }
 
 test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
-    // Hand-computed from ConversationViewport.box: a sent message is a bubble on the column's right edge that hugs its text ("› " plus the message, capped at 56 cells). text_x is the leader's marker cell, band_x and band_w the bubble's span. A short message is 7 cells, so its band is 7 + 4 = 11 wide; the long message is capped at 56 cells (35 at 46 columns, where the band is 35 + 4 = 39).
+    // Hand-computed from ConversationViewport.box: a sent message is a bubble on the column's right edge that hugs its text (capped at 56 cells). text_x is the bubble's first text cell, band_x and band_w the bubble's span. "short" is 5 cells, so its band is 5 + 4 = 9 wide; the long message is capped at 56 cells (35 at 46 columns, where the band is 35 + 4 = 39).
     const Bubble = struct { text_x: u16, band_x: u16, band_w: u16 };
     for ([_]struct { width: u16, short: Bubble, long: Bubble }{
-        .{ .width = 46, .short = .{ .text_x = 30, .band_x = 28, .band_w = 11 }, .long = .{ .text_x = 2, .band_x = 0, .band_w = 39 } },
-        .{ .width = 140, .short = .{ .text_x = 103, .band_x = 101, .band_w = 11 }, .long = .{ .text_x = 54, .band_x = 52, .band_w = 60 } },
+        .{ .width = 46, .short = .{ .text_x = 32, .band_x = 30, .band_w = 9 }, .long = .{ .text_x = 2, .band_x = 0, .band_w = 39 } },
+        .{ .width = 140, .short = .{ .text_x = 105, .band_x = 103, .band_w = 9 }, .long = .{ .text_x = 54, .band_x = 52, .band_w = 60 } },
     }) |case| for ([_]bool{ false, true }) |colour| {
         const width = case.width;
         const window = try testWindow();
         defer std.testing.allocator.destroy(window);
         var short: viewport.Sized(512, true) = .{};
-        try short.append(PendingText.user_message_on ++ row_text.user_line ++ "short\n" ++ PendingText.user_message_off);
+        try short.append(PendingText.user_message_on ++ "short\n" ++ PendingText.user_message_off);
         try short.prepare();
         var long: viewport.Sized(512, true) = .{};
-        try long.append(PendingText.user_message_on ++ row_text.user_line ++ "");
+        try long.append(PendingText.user_message_on ++ "");
         const count: usize = if (width == 46) 75 else 265;
         for (0..count) |_| try long.append("x");
         try long.append("\n" ++ PendingText.user_message_off);
@@ -1918,12 +1920,11 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
         var first: ?u16 = null;
         var second: ?u16 = null;
         for (0..frame.size.height) |row| {
-            if (std.mem.eql(u8, testCell(frame, row, case.short.text_x), "›")) {
+            if (std.mem.eql(u8, testCell(frame, row, case.short.text_x), "s")) {
                 if (first == null) first = @intCast(row) else return error.TestUnexpectedResult;
             }
-            if (std.mem.eql(u8, testCell(frame, row, case.long.text_x), "›")) {
-                if (second == null) second = @intCast(row) else return error.TestUnexpectedResult;
-            }
+            // The long message wraps, so its first text row is the first row with an x at its text edge.
+            if (second == null and std.mem.eql(u8, testCell(frame, row, case.long.text_x), "x")) second = @intCast(row);
         }
         const first_row = first orelse return error.TestUnexpectedResult;
         const second_row = second orelse return error.TestUnexpectedResult;
@@ -1954,7 +1955,7 @@ fn activityGap() !void {
         defer std.testing.allocator.destroy(window);
         if (kind != 3) {
             var document: viewport.Sized(128, true) = .{};
-            try document.append(if (kind == 0 or kind == 2) PendingText.user_message_on ++ row_text.user_line ++ "hello\n" ++ PendingText.user_message_off else "assistant\n");
+            try document.append(if (kind == 0 or kind == 2) PendingText.user_message_on ++ "hello\n" ++ PendingText.user_message_off else "assistant\n");
             try document.prepare();
             try window.append(&.{.{ .key = .{ .position = 1 }, .text = resident.Text.fromDocument(&document) }});
         }
@@ -1973,8 +1974,8 @@ fn activityGap() !void {
         if (gap != 0) {
             try std.testing.expectEqual(@as(usize, 1), frame.children.len);
             const row: usize = @intCast(frame.children[0].origin.row - 1);
-            // The bubble's cap spans its band, which hugs "› hello" (7 cells) at the column's right edge: x = 28 + 84 - 11 = 101 at 140 columns, 0 + 39 - 11 = 28 at 46.
-            const cap = frame.readCell(if (width == 140) 101 else 28, row - 1);
+            // The bubble's cap spans its band, which hugs "hello" (5 cells) at the column's right edge: x = 28 + 84 - 9 = 103 at 140 columns, 0 + 39 - 9 = 30 at 46.
+            const cap = frame.readCell(if (width == 140) 103 else 30, row - 1);
             if (colour) try std.testing.expectEqual(user_band, cap.style.bg) else try std.testing.expect(cap.style.reverse);
             for (0..width) |column| {
                 const cell = frame.readCell(column, row);
@@ -2152,7 +2153,7 @@ fn decoratedRows() !void {
     const window = try testWindow();
     defer gpa.destroy(window);
     var user: viewport.Sized(256, true) = .{};
-    try user.append(T.user_message_on ++ row_text.user_line ++ "original\n" ++ T.user_message_off);
+    try user.append(T.user_message_on ++ "original\n" ++ T.user_message_off);
     try user.prepare();
     var assistant: viewport.Sized(256, true) = .{};
     try assistant.append(T.body_on ++ T.link_open ++ "https://example.com" ++ T.link_end ++ "linked words" ++ T.link_close ++ T.body_off ++ "\n");
