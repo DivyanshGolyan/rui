@@ -309,6 +309,8 @@ class PrShapeMainTest(unittest.TestCase):
         cases = (
             ("github-actions[bot]", f"{marker}\nHead: `{head}`  \n{image}", 0),
             ("github-actions[bot]", f"{marker}\nHead: `{'b' * 40}`\n{image}", 1),
+            # An earlier head stands when the PR head only adds commits that touch no UI path.
+            ("github-actions[bot]", f"{marker}\nHead: `{'c' * 40}`\n{image}", 0),
             ("other-user", f"{marker}\nHead: `{head}`\n{image}", 1),
             ("github-actions[bot]", f"{marker}\nHead: `{head}`\nNo images", 1),
             ("github-actions[bot]", f"Head: `{head}`\n{image}", 1),
@@ -318,6 +320,9 @@ class PrShapeMainTest(unittest.TestCase):
             def api(method, path):
                 if "/pulls/" in path:
                     return {"body": "", "head": {"sha": head}}
+                if "/compare/" in path:
+                    linear = path.endswith(f"/compare/{'c' * 40}...{head}")
+                    return {"status": "ahead" if linear else "diverged", "files": [{"filename": "tests/ci/x.py"}]}
                 return [{"user": {"login": author}, "body": comment_body}]
 
             with self.subTest(author=author, body=comment_body), \
@@ -326,6 +331,22 @@ class PrShapeMainTest(unittest.TestCase):
                  patch.object(pr_shape, "github", side_effect=api), \
                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(pr_shape.main(), expected)
+
+    def test_screens_from_an_earlier_head_stand_while_later_commits_touch_no_ui_path(self):
+        tests_only = [{"filename": "tests/integration/session_chrome_cases.py"}, {"filename": "README.md"}]
+        cases = (
+            ("ahead", tests_only, True),
+            ("ahead", [*tests_only, {"filename": "src/Overview.zig"}], False),
+            ("ahead", [{"filename": "tests/ci/moved.py", "previous_filename": "src/Overview.zig"}], False),
+            ("ahead", [{"filename": ".claude/skills/verify-rui/scripts/frames.json"}], False),
+            ("diverged", tests_only, False),
+            ("behind", tests_only, False),
+            ("ahead", tests_only * 150, False),
+            ("ahead", None, False),
+        )
+        for status, files, expected in cases:
+            with self.subTest(status=status, files=(files or [])[:3]):
+                self.assertEqual(pr_shape.screens_unchanged({"status": status, "files": files}), expected)
 
     def _screens_mode_accepts_rendered_screenshot_table(self):
         head = "a" * 40
