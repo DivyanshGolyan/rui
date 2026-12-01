@@ -763,6 +763,8 @@ def configure_refresh_case():
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/inspect-session", hold_current)
             try:
                 os.write(master, b"\x1b[A\r" if field == "effort" else b"gpt-5.5\r")
+                import time as _t; _t.sleep(2)
+                print("PROBE", field, repr(chrome.frame(master, b"", lambda frame: True, timeout=5)), flush=True)
                 if not captured.wait(10):
                     shown = chrome.frame(master, b"", lambda frame: True, timeout=5)
                     raise AssertionError(("accepted Current was not requested", click, opened, picker, shown))
@@ -874,6 +876,7 @@ def configure_receipt_case():
 
 def main():
     configure_refresh_case()
+    raise SystemExit("PROBE DONE")
     configure_receipt_case()
     send_recovery_case()
     activity_case()
