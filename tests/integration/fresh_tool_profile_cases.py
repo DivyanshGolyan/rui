@@ -87,7 +87,7 @@ def fresh_callers(world, engine):
             known = references(w)
             with w.overview(columns=columns, keep_launch=True) as screen:
                 if columns < 100:
-                    screen.wait(lambda frame: "+ New chat" in frame and "Settings" in frame
+                    screen.wait(lambda frame: "Chats  Archived" in frame and "Settings" in frame
                                 and "What shall we work on?" not in frame, "narrow overview ready")
                     screen.keys(b"\x1b[H\r")
                 screen.wait(lambda frame: "What shall we work on?" in frame and screen.capture.draft("", 0),

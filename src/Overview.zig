@@ -2529,12 +2529,8 @@ const Rig = struct {
     fn clickNewSession(rig: *Rig, width: u16, height: u16) !?Ending {
         var frame = try rig.shown(width, height);
         defer frame.deinit();
-        for (0..height) |row| {
-            if (std.mem.indexOf(u8, try frame.line(@intCast(row)), "New chat")) |column| {
-                return rig.click(@intCast(column), @intCast(row), width, height);
-            }
-        }
-        return error.NewSessionNotDrawn;
+        const mark = try newChatMark(&frame, height);
+        return rig.click(mark.col, mark.row, width, height);
     }
 
     fn signalled(rig: *Rig) []const u8 {
@@ -2706,12 +2702,10 @@ test "SUI-40 pinned Session separator is ground and inert" {
         const pinned_row: u16 = for (0..30) |row| {
             if (std.mem.indexOf(u8, try shown.line(@intCast(row)), "Pinned test Session") != null) break @intCast(row);
         } else return error.PinnedSessionNotDrawn;
-        const new_row: u16 = for (0..30) |row| {
-            if (std.mem.indexOf(u8, try shown.line(@intCast(row)), "New chat") != null) break @intCast(row);
-        } else return error.NewSessionNotDrawn;
-        try std.testing.expectEqual(selection == .new_session, std.meta.eql(highlight, shown.screen.readCell(1, new_row).?.style.bg));
+        const new_mark = try newChatMark(&shown, 30);
+        try std.testing.expectEqual(selection == .new_session, std.meta.eql(highlight, shown.screen.readCell(new_mark.col, new_mark.row).?.style.bg));
         try std.testing.expect((try shown.line(pinned_row + 2)).len != 0);
-        for ([_]u16{ new_row + 2, pinned_row + 1 }) |row| {
+        for ([_]u16{ new_mark.row + 1, pinned_row + 1 }) |row| {
             for (0..width) |col| {
                 const cell = shown.screen.readCell(@intCast(col), row).?;
                 try std.testing.expect(std.mem.trim(u8, cell.char.grapheme, " ").len == 0);
@@ -3911,7 +3905,7 @@ test "Settings composes the Overview list at most once with and without a retain
             try std.testing.expectEqual(@as(usize, 1), Count.widget(surface, overview.root.settings_page.widget()));
             var shown = try rig.shown(width, 30);
             defer shown.deinit();
-            try std.testing.expect(std.mem.count(u8, try shown.text(), "+ New chat") <= 1);
+            try std.testing.expect(std.mem.count(u8, try shown.text(), "Chats  Archived") <= 1);
         }
     }
 }
@@ -5380,10 +5374,13 @@ test "SUI-29 overview top space and drawn controls accept clicks" {
             try std.testing.expect(!rig.overview.state.creating());
             try std.testing.expect(!rig.overview.root.input.layer.settingsOpen());
 
-            const label = if (control == .new_session) "New chat" else "Settings";
             var column: u16 = undefined;
-            const row: u16 = for (0..30) |at| {
-                if (std.mem.indexOf(u8, try shown.line(@intCast(at)), label)) |col| {
+            const row: u16 = if (control == .new_session) at: {
+                const mark = try newChatMark(&shown, 30);
+                column = mark.col;
+                break :at mark.row;
+            } else for (0..30) |at| {
+                if (std.mem.indexOf(u8, try shown.line(@intCast(at)), "Settings")) |col| {
                     column = @intCast(col);
                     break @intCast(at);
                 }
@@ -5401,6 +5398,17 @@ test "SUI-29 overview top space and drawn controls accept clicks" {
             }
         }
     }
+}
+
+/// Where the tab row's new-chat mark is drawn: the last `+` on the row that holds the tabs.
+fn newChatMark(shown: anytype, height: u16) !struct { row: u16, col: u16 } {
+    for (0..height) |row| {
+        const line = try shown.line(@intCast(row));
+        if (std.mem.indexOf(u8, line, "Chats  Archived") == null) continue;
+        const at = std.mem.lastIndexOfScalar(u8, line, '+') orelse return error.NewSessionNotDrawn;
+        return .{ .row = @intCast(row), .col = @intCast(try std.unicode.utf8CountCodepoints(line[0..at])) };
+    }
+    return error.NewSessionNotDrawn;
 }
 
 test "SUI-30 clicking a scrolled Session opens the drawn row" {
@@ -6457,7 +6465,7 @@ fn controlsAboveScroll() !void {
             var marker: ?usize = null;
             for (0..9) |row| {
                 const line = try shown.line(@intCast(row));
-                if (std.mem.indexOf(u8, line, "New chat") != null) control = row;
+                if (std.mem.indexOf(u8, line, "Chats  Archived") != null) control = row;
                 if (std.mem.indexOf(u8, line, "↑") != null) marker = row;
             }
             try std.testing.expect(control != null and marker != null and control.? < marker.?);
@@ -6494,7 +6502,7 @@ fn sidebarControls() !void {
     _ = try rig.press("\x1b[F\x1b[A");
     var before = try rig.shown(140, 11);
     defer before.deinit();
-    try std.testing.expect(std.mem.indexOf(u8, try before.text(), "+ New chat") != null);
+    try std.testing.expect(std.mem.indexOf(u8, try before.text(), "Chats  Archived") != null);
     const selected = rig.overview.state.cursor.selected.session;
     _ = try rig.press("\r");
     for ([_]u16{ 140, 46, 140, 46 }) |width| {
@@ -6502,7 +6510,7 @@ fn sidebarControls() !void {
         defer shown.deinit();
         const text = try shown.text();
         try std.testing.expect(std.mem.indexOf(u8, text, "Chat transcript") != null);
-        try std.testing.expectEqual(width == 140, std.mem.indexOf(u8, text, "+ New chat") != null);
+        try std.testing.expectEqual(width == 140, std.mem.indexOf(u8, text, "Chats  Archived") != null);
         try std.testing.expectEqual(width == 140, std.mem.indexOf(u8, text, "Archived") != null);
         if (width == 140) {
             const line = rig.overview.app_sessions.props.selected.?;
@@ -6517,7 +6525,7 @@ fn sidebarControls() !void {
     for ([_]u16{ 46, 140 }) |width| {
         var shown = try rig.shown(width, 20);
         defer shown.deinit();
-        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "+ New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Chats") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Archived") != null);
     }
@@ -6560,7 +6568,7 @@ fn sidebarLateListing() !void {
         for ([_]vxfw.Size{ .{ .width = 140, .height = 40 }, .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 30 } }) |size| {
             var shown = try rig.shown(size.width, size.height);
             defer shown.deinit();
-            try std.testing.expectEqual(size.width == 140, std.mem.indexOf(u8, try shown.text(), "+ New chat") != null);
+            try std.testing.expectEqual(size.width == 140, std.mem.indexOf(u8, try shown.text(), "Chats  Archived") != null);
             try std.testing.expect(std.mem.indexOf(u8, try shown.line(size.height - 2), "alt+i info") == null);
             if (size.width == 140) {
                 try std.testing.expectEqual(if (listed) listed_references.len else 1, overview.app_sessions.shown_at.len);
@@ -6675,7 +6683,7 @@ fn sidebarLateListing() !void {
     for ([_]u16{ 140, 46 }) |width| {
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "+ New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Chats") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Fix the flaky test") != null);
@@ -6697,7 +6705,7 @@ fn controlsAboveProvider() !void {
         var shown = try rig.shown(width, 4);
         defer shown.deinit();
         try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(0), " "));
-        try std.testing.expect(std.mem.indexOf(u8, try shown.line(1), "New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, try shown.line(1), "Chats  Archived") != null);
     }
 }
 test "relaunch departure matrix preserves every screen and all unsent drafts" {
@@ -7273,18 +7281,17 @@ test "Overview pinned New Session hover survives unchanged frames without select
         var ctx = rig.context();
         defer ctx.cmds.deinit(std.testing.allocator);
         const pinned = rig.overview.app_new_session.widget();
-        const new_row: u16 = for (0..30) |row| {
-            if (std.mem.indexOf(u8, try plain.line(@intCast(row)), "New chat") != null) break @intCast(row);
-        } else return error.NewSessionNotDrawn;
-        const motion: vxfw.Event = .{ .mouse = .{ .col = 4, .row = 0, .button = .none, .type = .motion, .mods = .{} } };
+        const mark = try newChatMark(&plain, 30);
+        const new_row = mark.row;
+        const motion: vxfw.Event = .{ .mouse = .{ .col = @intCast(mark.col), .row = 0, .button = .none, .type = .motion, .mods = .{} } };
         try pinned.handleEvent(&ctx, .mouse_enter);
         try pinned.handleEvent(&ctx, motion);
         for (0..2) |_| {
             var hovered = try rig.shown(width, 30);
             defer hovered.deinit();
             const style = @import("widget_style.zig").of(rig.overview.caps, .{ .background = .hover });
-            try std.testing.expectEqual(style.bg, hovered.screen.readCell(4, new_row).?.style.bg);
-            try std.testing.expectEqual(style.reverse, hovered.screen.readCell(4, new_row).?.style.reverse);
+            try std.testing.expectEqual(style.bg, hovered.screen.readCell(mark.col, new_row).?.style.bg);
+            try std.testing.expectEqual(style.reverse, hovered.screen.readCell(mark.col, new_row).?.style.reverse);
             try std.testing.expect(rig.overview.app_new_session.row.inner.hover.pointing);
             try std.testing.expectEqual(selected, rig.overview.state.cursor.selected);
             for (ctx.cmds.items) |cmd| try std.testing.expect(cmd != .request_focus);
@@ -7297,7 +7304,7 @@ test "Overview pinned New Session hover survives unchanged frames without select
         try pinned.handleEvent(&ctx, .mouse_leave);
         var left = try rig.shown(width, 30);
         defer left.deinit();
-        try std.testing.expectEqual(plain.screen.readCell(4, new_row).?.style, left.screen.readCell(4, new_row).?.style);
+        try std.testing.expectEqual(plain.screen.readCell(mark.col, new_row).?.style, left.screen.readCell(mark.col, new_row).?.style);
         try std.testing.expect(!rig.overview.app_new_session.row.inner.hover.pointing);
     }
 }
@@ -8083,14 +8090,16 @@ const EmptySessionOwner = struct {
                 for (0..columns) |col| try text.writer.writeAll(shown.screen.readCell(@intCast(col), @intCast(row)).?.char.grapheme);
                 try text.writer.writeByte('\n');
             }
-            try std.testing.expectEqual(@as(usize, if (std.mem.eql(u8, name, "New chat")) 2 else 1), std.mem.count(u8, text.written(), name));
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text.written(), name));
             try std.testing.expect(std.mem.indexOf(u8, text.written(), &reference) == null);
             try std.testing.expectEqual(@as(?u32, 0), overview.app_sessions.props.selected);
-            var bold_name = false;
+            var named = false;
             for ((try view.Lines.at(shown.arena.allocator(), &overview.state, 0, columns, overview.caps, 0)).?.segments) |segment| {
-                if (std.mem.indexOf(u8, segment.text, name) != null) bold_name = segment.style.bold;
+                if (std.mem.indexOf(u8, segment.text, name) == null) continue;
+                named = true;
+                try std.testing.expect(!segment.style.bold);
             }
-            try std.testing.expect(bold_name);
+            try std.testing.expect(named);
         }
     }
 
@@ -9103,7 +9112,7 @@ test "wide launch draws late listing after presentation deadline without flashin
         {
             var frame = try rig.shown(140, 40);
             defer frame.deinit();
-            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") == null);
+            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") == null);
         }
         if (fast) {
             Seen.now.listed = 1;
@@ -9111,19 +9120,19 @@ test "wide launch draws late listing after presentation deadline without flashin
             try std.testing.expect(try rig.settle() == null);
             var frame = try rig.shown(140, 40);
             defer frame.deinit();
-            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") == null);
+            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") == null);
         } else {
             _ = try overview.event(.{ .presentation_tick = .{ .now_ms = 1149, .list_visible = true, .host_unavailable = false } });
             {
                 var frame = try rig.shown(140, 40);
                 defer frame.deinit();
-                try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") == null);
+                try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") == null);
             }
             _ = try overview.event(.{ .presentation_tick = .{ .now_ms = 1150, .list_visible = true, .host_unavailable = false } });
             {
                 var frame = try rig.shown(140, 40);
                 defer frame.deinit();
-                try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") != null);
+                try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") != null);
             }
             _ = try overview.event(.presentation_presented);
             Seen.now.listed = 1;
@@ -9131,14 +9140,14 @@ test "wide launch draws late listing after presentation deadline without flashin
             try std.testing.expect(try rig.settle() == null);
             var frame = try rig.shown(140, 40);
             defer frame.deinit();
-            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "+ New chat") != null);
+            try std.testing.expect(std.mem.indexOf(u8, try frame.text(), "Chats  Archived") != null);
         }
         try std.testing.expect(try rig.next(try overview.event(.launch_poll)) == null);
         try std.testing.expect(overview.state.launchPhase() == .creating);
         {
             var pending = try rig.shown(140, 40);
             defer pending.deinit();
-            try std.testing.expectEqual(!fast, std.mem.indexOf(u8, try pending.text(), "+ New chat") != null);
+            try std.testing.expectEqual(!fast, std.mem.indexOf(u8, try pending.text(), "Chats  Archived") != null);
         }
         try std.testing.expect(try rig.settle() == null);
         try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
@@ -9149,7 +9158,7 @@ test "wide launch draws late listing after presentation deadline without flashin
         defer split.deinit();
         const divider = split.screen.readCell(Root.list_width, 0).?.char.grapheme;
         try std.testing.expect(std.mem.eql(u8, divider, "│") or std.mem.eql(u8, divider, "|"));
-        try std.testing.expect(std.mem.indexOf(u8, try split.text(), "+ New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, try split.text(), "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try split.text(), "enter open") == null);
     }
 }
@@ -9177,7 +9186,7 @@ test "wide launch waits for listing and opens the newest empty Session without c
     _ = try view.step(&rig.overview.state, .{ .launch_start = .defaults });
     var shown = try rig.shown(140, 40);
     defer shown.deinit();
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try shown.text(), "+ New chat"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try shown.text(), "Chats  Archived"));
     try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try shown.text(), "enter open"));
     var ctx = rig.context();
     defer {
@@ -9312,7 +9321,7 @@ test "wide launch creates a focused empty chat and Escape returns to overview" {
     try std.testing.expect(overview.state.launchPhase() == .creating);
     var pending = try rig.shown(140, 40);
     defer pending.deinit();
-    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try pending.text(), "+ New chat"));
+    try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, try pending.text(), "Chats  Archived"));
     _ = try rig.settle();
     try std.testing.expectEqual(@as(usize, 1), Seen.now.creates);
     const frontend = overview.app_session.?.frontend.?;
@@ -9375,7 +9384,7 @@ test "wide launch refused and unconfirmed creation restore the overview" {
         var refused = try rig.shown(140, 40);
         defer refused.deinit();
         const text = try refused.text();
-        try std.testing.expect(std.mem.indexOf(u8, text, "+ New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, if (uncertain) "Creation unsure; details on exit" else "Not created") != null);
         try std.testing.expectEqual(uncertain, rig.overview.state.creating());
     }
@@ -9403,7 +9412,7 @@ test "wide launch shows stopped Host recovery and failed listing" {
         var recovered = try rig.shown(140, 40);
         defer recovered.deinit();
         const text = try recovered.text();
-        try std.testing.expect(std.mem.indexOf(u8, text, "+ New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, if (availability == .stopped) "Host stopped" else "Host unreachable") != null);
         if (availability == .stopped) try std.testing.expect(std.mem.indexOf(u8, text, "start") != null);
         try std.testing.expectEqual(.done, rig.overview.state.launchPhase());
@@ -9457,7 +9466,7 @@ test "SUI-43 overview rows survive chat exit animation and resize" {
             }
             errdefer std.debug.print("paint cells: {s}\n", .{text.written()});
             for (labels) |label| try std.testing.expect(std.mem.indexOf(u8, text.written(), label) != null);
-            try std.testing.expect(std.mem.indexOf(u8, text.written(), "+ New chat") != null);
+            try std.testing.expect(std.mem.indexOf(u8, text.written(), "Chats  Archived") != null);
             try std.testing.expect(std.mem.indexOf(u8, text.written(), "Settings") != null);
         }
     };

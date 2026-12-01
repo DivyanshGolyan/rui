@@ -454,30 +454,40 @@ class FramesTest(unittest.TestCase):
 
     def test_full_overview_rejects_blank_wide_chat_and_selects_drawn_row(self):
         is_overview = self.helper["is_full_overview"]
-        split = committed("+ New chat".ljust(40) + "│ chat\nChats  Archived\nSettings", columns=140)
+        split = committed("Chats  Archived".ljust(40) + "│ chat\n Root\nSettings", columns=140)
         self.assertFalse(is_overview(split))
-        full = committed("+ New chat".ljust(41) + " \nChats  Archived\n Root\nSettings", columns=140)
+        full = committed("Chats  Archived".ljust(41) + " \n Root\nSettings", columns=140)
         self.assertTrue(is_overview(full))
         captured = []
-        capture = types.SimpleNamespace(style=lambda text: types.SimpleNamespace(bold=text == "Root"))
+        def painted(selected, bold):
+            # The selection is the row's tint alone: the label's cell is painted unlike the gap after the Chats tab.
+            rows = ["   Chats  Archived", " Root"]
+            def cell(data, row):
+                tinted = row == 1 and selected
+                return types.SimpleNamespace(data=data, bold=row == 1 and bold, bg=(1, 2, 3) if tinted else None, reverse=False)
+            cells = [[cell(data, row) for data in text] for row, text in enumerate(rows)]
+            return types.SimpleNamespace(completed="\n".join(rows), completed_cells=cells,
+                                         style=lambda text: cells[1][1] if text == "Root" else None)
+        self.assertFalse(self.helper["overview_selected"](painted(False, True), "Root"))
+        capture = painted(True, False)
         terminal = types.SimpleNamespace(frame=full, status=None, write=captured.append,
                                          wait=lambda predicate, *_a, **_k: self.assertTrue(predicate(capture)))
         self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
         keys = self.helper["KEYS"]
         self.assertEqual(captured, [keys["Home"] + keys["S-Down"] * 2])
-        gap = committed("+ New chat\nChats  Archived\n\n Root\nSettings", columns=140)
+        gap = committed("Chats  Archived\n\n Root\nSettings", columns=140)
         terminal.frame = gap
         self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
         self.assertEqual(captured[-1], keys["Home"] + keys["S-Down"] * 2)
-        terminal.frame = committed("+ New chat\nChats  Archived\n↑ 1 needs you\n Root\nSettings", columns=140)
+        terminal.frame = committed("Chats  Archived\n↑ 1 needs you\n Root\nSettings", columns=140)
         with self.assertRaisesRegex(self.helper["FrameFailure"], "scrolled"):
             self.helper["frame_steps"](None, terminal, [{"select_row": "Root"}])
 
     def test_full_overview_is_required_at_readiness_and_capture(self):
         state = {"name": "fold", "full_overview": True, "expect": ["Root"]}
-        full = committed("+ New chat".ljust(41) + " \nChats  Archived\n Root\nSettings", columns=140)
+        full = committed("Chats  Archived".ljust(41) + " \n Root\nSettings", columns=140)
         for separator in ("│", "|"):
-            split = committed("+ New chat".ljust(40) + separator + " chat\nChats  Archived\n Root\nSettings", columns=140)
+            split = committed("Chats  Archived".ljust(40) + separator + " chat\n Root\nSettings", columns=140)
             observed = []
             def wait(predicate, *_args, **_kwargs):
                 for frame in (split, full):
@@ -490,6 +500,22 @@ class FramesTest(unittest.TestCase):
                 record = self.helper["frame_capture"](run, terminal, Path(temp), state, (140, 40), None)
             self.assertFalse(record["ok"])
             self.assertEqual(record["reason"], "state left full overview before capture")
+
+    def test_creator_tree_nesting_is_indent_only_in_overview_and_sidebar(self):
+        scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
+        frames = {
+            "tree-unicode": ("   ● Tree root\n   ●   Attached worker", "   ● Tree root\n   │ ╰ Attached worker"),
+            "tree-ascii": ("   * Tree root\n   *   Attached worker", "   * Tree root\n   | ` Attached worker"),
+            "sidebar-unicode": (" ● Tree root\n ●   Attached worker", " ● Tree root\n │ ╰ Attached worker"),
+            "sidebar-ascii": (" * Tree root\n *   Attached worker", " * Tree root\n | ` Attached worker"),
+        }
+        for name, (indented, guided) in frames.items():
+            state = next(item for item in scenario["states"] if item["name"] == name)
+            wide = self.helper["frame_viewport_state"](state, 140, 40)
+            self.assertTrue(wide["expect_regex"], name)
+            for pattern in wide["expect_regex"]:
+                self.assertRegex(indented, pattern, name)
+                self.assertNotRegex(guided, pattern, name)
 
     def test_edge_open_finishes_in_chat_only_on_the_new_version(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("creator-tree.json"))
@@ -505,7 +531,7 @@ class FramesTest(unittest.TestCase):
             self.assertEqual(narrow["expect"], ["Allow once", "Deny", "alt+i info"])
             self.assertIn("Opening", narrow["absent"])
             self.assertEqual(before["expect_viewport"], {})
-            split = committed("+ New chat".ljust(40) + "│ chat\nQuestion leaf\nAllow once\nSettings", columns=140)
+            split = committed("Chats  Archived".ljust(40) + "│ chat\nQuestion leaf\nAllow once\nSettings", columns=140)
             outcomes = []
             terminal = types.SimpleNamespace(frame=split, wait=lambda predicate, *_a, **_k:
                 outcomes.append(predicate(types.SimpleNamespace(frame=split, completed=split.text))))
@@ -1436,14 +1462,22 @@ while True:
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
         states = {state["name"]: state for state in scenario["states"]}
         wide, narrow = states["wide-launch"], states["narrow-launch"]
-        self.assertIn({"wait": "+ New chat"}, wide["steps"])
+        self.assertIn({"wait": "Chats  Archived"}, wide["steps"])
         self.assertIn({"wait": "What shall we work on?", "min_columns": 100}, wide["steps"])
         self.assertEqual(wide["expect"], ["What shall we work on?"])
         self.assertIn("enter open", wide["absent"])
         self.assertEqual(narrow["sizes"], [(46, 30)])
-        self.assertEqual(narrow["expect"], ["+ New chat", "Settings"])
+        self.assertEqual(narrow["expect"], ["Chats  Archived", "Settings"])
         self.assertIn("What shall we work on?", narrow["absent"])
         self.assertIn("enter open", narrow["absent"])
+        self.assertIn("+ New chat", narrow["absent"])
+        failure = self.helper["frame_row_failure"]
+        tabs = "     Chats  Archived" + " " * 19 + "⌕  + \n   Settings"
+        self.assertIsNone(failure(narrow, tabs))
+        self.assertIsNotNone(failure(narrow, " + New chat\n     Chats  Archived\n   Settings"))
+        before = {**narrow, **narrow["comparison"]["before"]}
+        self.assertNotIn("+ New chat", before["absent"])
+        self.assertIsNone(failure(before, " + New chat\n     Chats  Archived\n   Settings"))
 
     def test_settings_frame_opens_the_list_row_and_waits_for_the_page(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
@@ -1451,7 +1485,7 @@ while True:
         self.assertEqual(state["open"], "overview")
         self.assertEqual(state["sizes"], [(140, 40), (46, 30)])
         self.assertEqual(state["steps"], [
-            {"wait": "+ New chat"},
+            {"wait": "Chats  Archived"},
             {"wait": "What shall we work on?", "min_columns": 100},
             {"keys": ["Esc"]},
             {"gone": "What shall we work on?"},
@@ -2072,7 +2106,7 @@ while True:
                 self.assertTrue(records[0]["ok"])
 
     def test_initial_readiness_accepts_editorless_list_and_legacy_prompt(self):
-        listed = " + New chat\n   Settings"
+        listed = "     Chats  Archived\n   Settings"
         self.assertNotIn("What shall we work on?", listed)
         def accepts_list(predicate, _description, **_kwargs):
             self.assertTrue(predicate(types.SimpleNamespace(completed=listed)),
@@ -2080,7 +2114,7 @@ while True:
         self.helper["frame_initial_ready"](types.SimpleNamespace(wait=accepts_list))
         cases = [
             ([listed], None, 1),
-            ([listed.replace("+ New chat", ""), listed], None, 2),
+            ([listed.replace("Chats  Archived", ""), listed], None, 2),
             ([listed.replace("Settings", ""), listed], None, 2),
             ([listed + " Opening…", listed], None, 2),
             ([listed, listed + " Ready"], "Ready", 2),
@@ -2101,7 +2135,7 @@ while True:
 
     def test_initial_readiness_accepts_before_and_after_wording(self):
         def check(predicate, _description, **_kwargs):
-            for label in ("+ New Session", "+ New chat"):
+            for label in ("Sessions  Archived", "Chats  Archived"):
                 with self.subTest(label=label):
                     self.assertTrue(predicate(types.SimpleNamespace(completed=f" {label}\n Settings")))
                     self.assertFalse(predicate(types.SimpleNamespace(completed=f" {label}")))
@@ -2154,7 +2188,7 @@ while True:
                              ("What shall we work on?", "Type a task"),
                              ("Welcome to Rui", "Sign in to Rui")):
             def wait(predicate, _description, **_kwargs):
-                self.assertTrue(predicate(types.SimpleNamespace(completed=f" + New Session\n Settings\n {shown}")))
+                self.assertTrue(predicate(types.SimpleNamespace(completed=f" + New Session\n Sessions  Archived\n Settings\n {shown}")))
             self.helper["frame_initial_ready"](types.SimpleNamespace(wait=wait), first)
         for expected, displayed in (("No chats yet.", "No unarchived Sessions."),
                                     ("What shall we work on?", "Type a task")):
@@ -2178,7 +2212,8 @@ while True:
         )
         cases = [("", False), ("Welcome to Rui", False), (modal, True),
                  (modal + "Opening…", False),
-                 (" + New chat\n   Settings", True), (COMPOSER, True), (" › What shall we work on?", False)]
+                 ("     Chats  Archived\n   Settings", True), (" + New chat\n   Settings", False),
+                 (COMPOSER, True), (" › What shall we work on?", False)]
         cases.extend((modal.replace(label, ""), False) for label in
                      ("Welcome to Rui", "ChatGPT", "API key", "Close"))
 

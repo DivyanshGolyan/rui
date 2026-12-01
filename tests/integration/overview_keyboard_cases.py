@@ -2,6 +2,7 @@ import json
 
 import model_fixture as fixture
 from overview_fixture import world
+from terminal_screen import overview_selected
 from overview_groups_cases import Replies, answer, send, wait_state
 from product_defaults import compaction_trigger, start_effort
 
@@ -43,7 +44,7 @@ def keyboard_activation():
                 frame = screen.wait(lambda frame: "First chat" in frame and "Second chat" in frame, "both Sessions")
                 first_shown = frame.index("First chat") < frame.index("Second chat")
                 screen.keys(FIRST_ROW)
-                screen.wait(lambda _: screen.style("First chat" if first_shown else "Second chat").bold, "first Session selected")
+                screen.wait(lambda _: overview_selected(screen.capture, "First chat" if first_shown else "Second chat"), "first Session selected")
                 screen.keys(RIGHT)
                 screen.contains("First answer" if first_shown else "Second answer")
                 draft(screen, "")
@@ -100,7 +101,7 @@ def creator_gestures():
             with w.overview(columns=columns, rows=30) as screen:
                 screen.contains(task)
                 screen.keys(FIRST_ROW)
-                screen.wait(lambda _: screen.style("Tree parent").bold, "parent selected")
+                screen.wait(lambda _: overview_selected(screen.capture, "Tree parent"), "parent selected")
                 screen.keys(ALT_LEFT)
                 screen.wait(lambda frame: task not in frame and "▸ 1" in frame, "Option+Left collapses the parent")
                 screen.keys(ALT_RIGHT)

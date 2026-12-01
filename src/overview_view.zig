@@ -54,7 +54,7 @@ pub const max_requests = 8;
 
 pub const list_interval_ms = 1000;
 
-pub const spin_interval_ms = 200;
+pub const spin_interval_ms = 120;
 
 pub const mark_column = 1;
 pub const text_column = 3;
@@ -463,6 +463,8 @@ pub const Click = union(enum) {
     open: Reference,
     pin: PinRequest,
     new_session,
+    /// The list's find mark: the keys go to the list, on the row to look from.
+    find,
     sessions,
     archived,
     settings,
@@ -698,6 +700,8 @@ const Cursor = struct {
         view_changed,
         /// The Session before or after the open conversation, else the one selected, else the end the direction starts from.
         adjacent: struct { next: bool, conversation_at: ?usize },
+        /// The find mark was chosen: a listed selection stays, else the open conversation's row, else the first row, else the tab.
+        find: struct { conversation_at: ?usize },
         /// A listing was committed. A vanished row clears the selection (SUI-132), and the first listing selects the first row when nothing is chosen.
         listed: struct { opening: bool },
         /// The conversation closed or its rows moved. Leaving the row selects its neighbour at `was_at`, else New.
@@ -719,6 +723,13 @@ const Cursor = struct {
             .row => |reference| self.selected = .{ .session = reference },
             .new_session, .view_changed => self.selected = .new_session,
             .view => |filter| self.selected = if (filter == .archived) .archived else .sessions,
+            .find => |anchor| {
+                if (count == 0) {
+                    self.selected = if (shown.archive == .archived) .archived else .sessions;
+                } else if (shown.selected_at == null) {
+                    self.selected = .{ .session = shown.ref(anchor.conversation_at orelse 0) };
+                }
+            },
             .adjacent => |walk| {
                 if (count == 0) return;
                 const anchor = walk.conversation_at orelse shown.selected_at;
@@ -1995,7 +2006,6 @@ const Node = struct {
     descendants: u64 = 0,
     attention: u64 = 0,
     depth: u32 = 0,
-    last_sibling: bool = true,
     hidden: bool = false,
     old_position: ?usize = null,
     line: ?usize = null,
@@ -2190,6 +2200,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
                     selectCursor(state, .new_session);
                     try enterSelected(state, &effects);
                 },
+                .find => selectCursor(state, .{ .find = .{ .conversation_at = if (state.conversing) |open| position(state, open) else null } }),
                 .sessions => try selectView(state, .active, &effects),
                 .archived => try selectView(state, .archived, &effects),
                 .update => |target| if (input.upgrade_admitted and std.meta.eql(target, upgrade_status.Target{ .available = state.upgrade.available, .run = state.upgrade.run }) and !state.upgrading()) startUpgrade(state),
@@ -3153,11 +3164,8 @@ fn arrange(state: *State) error{OutOfMemory}!void {
             const index = state.scratch.items.ptr[state.scratch.items.len];
             state.order.appendAssumeCapacity(index);
             var child = nodes[index].first_child;
-            var last = true;
             while (child) |next| {
                 nodes[next].depth = nodes[index].depth + 1;
-                nodes[next].last_sibling = last;
-                last = false;
                 state.scratch.appendAssumeCapacity(next);
                 child = nodes[next].next_sibling;
             }
@@ -3211,7 +3219,6 @@ fn arrange(state: *State) error{OutOfMemory}!void {
         const node = nodes[index];
         hash = std.hash.Wyhash.hash(hash, &rows[index].reference);
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.depth));
-        hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&node.last_sibling));
         const folded = isFolded(state, rows[index].reference) and node.descendants != 0;
         hash = std.hash.Wyhash.hash(hash, std.mem.asBytes(&folded));
         if (folded) {
@@ -4200,28 +4207,7 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const tight = folded and row_width < 2 * inset + mark_and_gap + title_floor + archived_cells + hidden_cells + attention_cells + 5;
     const end = row_width -| (if (tight) @as(usize, 0) else inset);
     const origin = if (tight and end < inset + mark_and_gap + title_floor + normal_suffix_cells) 0 else inset;
-    if (depth != 0) {
-        const path = try arena.alloc(u32, depth);
-        var current: u32 = index;
-        var remaining = depth;
-        while (remaining != 0) {
-            remaining -= 1;
-            path[remaining] = current;
-            current = state.nodes.items[current].parent orelse break;
-        }
-        const guides = try arena.alloc(u8, depth * 4);
-        var used: usize = 0;
-        for (path, 0..) |member, level| {
-            const last = state.nodes.items[member].last_sibling;
-            const segment = if (!caps.unicode) "  " else if (level + 1 == depth)
-                if (last) "╰ " else "│ "
-            else if (last) "  " else "│ ";
-            @memcpy(guides[used..][0..segment.len], segment);
-            used += segment.len;
-        }
-        _ = try built.put(origin, guides[0..used], depth * 2, .{ .colour = .quiet, .background = background, .dim = quiet });
-    }
-    const mark_at = origin + depth * 2;
+    const mark_at = origin;
     const mark = marks.get(rowMark(state, row));
     const glyph = switch (activity) {
         .spin => spinner[frame % spinner.len],
@@ -4235,7 +4221,7 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
         .attention => Colour.attention,
     } else rule.colour;
     _ = try built.put(mark_at, glyph, 1, .{ .colour = colour, .background = background, .dim = quiet });
-    const start_name = mark_at + mark_and_gap;
+    const start_name = mark_at + mark_and_gap + depth * 2;
     const room = end -| start_name;
     const named = title(state, row).text;
     const name = if (row.archive_state == .archiving) try std.fmt.allocPrint(arena, "[Archiving] {s}", .{named}) else named;
@@ -4256,7 +4242,7 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
         (age_room >= useful_title_cells or age_room >= built.measure(name));
     const name_room = if (show_age) age_room else room -| suffix_cells;
     const selected = rowSelected(state, row);
-    const used = try built.put(start_name, name, name_room, .{ .colour = if (selected) .strong else .normal, .background = background, .bold = selected, .dim = quiet });
+    const used = try built.put(start_name, name, name_room, .{ .colour = if (selected) .strong else .normal, .background = background, .dim = quiet });
     var suffix_at = start_name + used;
     for (suffixes) |suffix| {
         if (suffix.cells == 0) continue;
@@ -4272,14 +4258,11 @@ pub fn headerSegments(arena: Allocator, state: *const State, width: u16, caps: C
     return segmentsOf(arena, try providerBand(&built, trouble, state.now_ms), width, .{});
 }
 
-pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}![2]Line {
+/// The tab row: the Chats and Archived tabs, then the find and new-chat marks at the row's right end, which leave first when the row is short.
+pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) error{OutOfMemory}!Line {
     var built: Spans = .of(arena, caps, width);
     built.begin();
-    _ = try built.put(mark_column, "+", 1, .{});
-    _ = try built.put(text_column, new_session_name, width -| (text_column + 1), .{});
-    const new_session = try segmentsOf(arena, try built.finish(), width, .{});
-    built.begin();
-    var regions: [2]Region = undefined;
+    var regions: [4]Region = undefined;
     var region_count: usize = 0;
     const drop = state.carry.dropTarget(state);
     const dropping = state.carry.dropping(state);
@@ -4299,14 +4282,24 @@ pub fn controls(arena: Allocator, state: *const State, width: u16, caps: Caps) e
             region_count += 1;
         }
     }
-    const hint_at = text_column + "Chats".len + 2 + "Archived".len + 2;
+    const gap = 2;
+    const hint_at = text_column + "Chats".len + gap + "Archived".len + gap;
+    var taken: usize = hint_at - gap;
     if (drop != null) {
-        _ = try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
+        taken = hint_at + try built.put(hint_at, if (caps.unicode) "· drop here" else ". drop here", width -| hint_at, .{ .colour = if (dropping) .strong else .quiet });
     }
-    return .{
-        .{ .segments = new_session, .target = .new_session },
-        .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, regions[0..region_count]) },
-    };
+    const new_at = width -| 2;
+    const find_at = new_at -| 3;
+    inline for (.{ .{ find_at, if (caps.unicode) "⌕" else "/", Colour.quiet, Click.find, false }, .{ new_at, "+", Colour.ink, Click.new_session, true } }) |mark| {
+        if (mark[0] >= taken + gap) {
+            try built.pad(mark[0], .{});
+            _ = try built.put(mark[0], mark[1], 1, .{ .colour = mark[2] });
+            regions[region_count] = .{ .start = @intCast(mark[0]), .end = @intCast(mark[0] + 1), .target = mark[3], .selected = mark[4] and state.cursor.selected == .new_session };
+            region_count += 1;
+            taken = mark[0] + 1;
+        }
+    }
+    return .{ .segments = try segmentsOf(arena, try built.finish(), width, .{}), .regions = try arena.dupe(Region, regions[0..region_count]) };
 }
 
 pub const LaunchChoice = union(enum) { reopen: Reference, create, wait };
@@ -4729,10 +4722,8 @@ const Frame = struct {
             count += 1;
         }
         const first = count;
-        for (try controls(gpa, state, width, caps)) |control| {
-            lines[count] = control.segments;
-            count += 1;
-        }
+        lines[count] = (try controls(gpa, state, width, caps)).segments;
+        count += 1;
         var list_at: usize = 0;
         while (list_at < Lines.count(state)) : (list_at += 1) {
             lines[count] = ((try Lines.at(gpa, state, list_at, width, caps, frame)).?).segments;
@@ -4857,7 +4848,7 @@ fn projectionCase4() !void {
     try std.testing.expect(std.mem.indexOf(u8, text, " Active ·") == null);
     var screen = try Frame.of(&state, 80, 24, .{ .depth = .none }, 0);
     defer screen.deinit();
-    try std.testing.expectEqual(Style{ .colour = .quiet, .dim = true }, screen.styleAt(2, 1).?);
+    try std.testing.expectEqual(Style{ .colour = .quiet, .dim = true }, screen.styleAt(1, 1).?);
 }
 
 fn projectionCase5() !void {
@@ -4866,7 +4857,7 @@ fn projectionCase5() !void {
     const text = try screenText(&state, 80, 40, .{});
     defer std.testing.allocator.free(text);
     inline for (.{ " Needs you ·", " Yours ·", " Active ·", " Idle ·", " Finished ·", " Stopped or failed ·", " more" }) |heading| try std.testing.expect(std.mem.indexOf(u8, text, heading) == null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "+ New chat") != null);
+    try std.testing.expect(std.mem.startsWith(u8, text, tab_row_80));
     try std.testing.expectEqual(mixed.len, Lines.count(&state));
 }
 
@@ -6027,6 +6018,10 @@ fn expectLines(text: []const u8, first: usize, expected: []const []const u8) !vo
     for (expected) |line| try std.testing.expectEqualStrings(line, std.mem.trimEnd(u8, lines.next().?, " "));
 }
 
+/// The tab row of an 80-column list: the tabs on the names' edge, the find and new-chat marks ending on the ages' edge.
+const tab_row_80 = "   Chats  Archived                                                         ⌕  +";
+const tab_row_80_ascii = "   Chats  Archived                                                         /  +";
+
 fn expectScreenLine(state: *State, line: usize, expected: []const u8) !void {
     const text = try screenText(state, 80, 24, .{});
     defer std.testing.allocator.free(text);
@@ -6065,7 +6060,7 @@ test "a first line arriving titles its unlabelled row" {
     try std.testing.expectEqualStrings("summarize yesterday's CI failures", state.lineOf(state.find("h8q2mz".*).?).?);
     try std.testing.expectEqual(FirstLineRead.unavailable, state.find("f6g7h8".*).?.line);
     try std.testing.expectEqual(FirstLineRead.requested, state.find("p3q4r5".*).?.line);
-    try expectScreenLine(&state, position(&state, "h8q2mz".*).? + 2, "   summarize yesterday's CI failures                                        12m");
+    try expectScreenLine(&state, position(&state, "h8q2mz".*).? + 1, "   summarize yesterday's CI failures                                        12m");
     try expectEffects(&.{}, try refresh(&state, .changed, testToken(2), &.{session("h8q2mz", .{ .working = ago(0) }, .{ .yours = true })}));
     try std.testing.expectEqualStrings("summarize yesterday's CI failures", state.lineOf(state.find("h8q2mz".*).?).?);
     const f6g7h8 = session("f6g7h8", .{ .idle = ago(0) }, .{ .workspace = "/home/d/code/other", .first = .{ .position = 1, .admission = 9, .sender = "k7m2qx".*, .content = test_first } });
@@ -6109,12 +6104,12 @@ test "Host facts change only the counts line, and a row from before a restart st
     defer state.deinit();
     const before = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(before);
-    try expectScreenLine(&state, 0, " + New chat");
+    try expectScreenLine(&state, 0, tab_row_80);
     _ = try step(&state, .{ .host = .{ .started_at = test_now_s - 20, .slots = 2, .slots_in_use = 2 } });
-    try expectScreenLine(&state, 0, " + New chat");
+    try expectScreenLine(&state, 0, tab_row_80);
     const after = try screenText(&state, 80, 24, .{});
     defer std.testing.allocator.free(after);
-    try std.testing.expectEqualStrings(before[std.mem.indexOf(u8, before, " + New chat").?..], after[std.mem.indexOf(u8, after, " + New chat").?..]);
+    try std.testing.expectEqualStrings(before[std.mem.indexOf(u8, before, tab_row_80).?..], after[std.mem.indexOf(u8, after, tab_row_80).?..]);
     try std.testing.expect(std.mem.indexOf(u8, after, " ◜ Admitted before the restart") != null);
 }
 
@@ -6622,13 +6617,13 @@ fn activeRosterRetry() !void {
     try std.testing.expect(hasEffect(try testWalk(&state), .list));
     try std.testing.expectEqual(@as(?Token, testToken(1)), state.walk.token);
     try expectEffects(&.{.{ .read_host = some_ticket }}, try step(&state, .{ .list = .failed }));
-    try expectScreenLine(&state, 0, " + New chat");
+    try expectScreenLine(&state, 0, tab_row_80);
     var screen = try Frame.of(&state, 80, 24, .{}, 0);
     defer screen.deinit();
-    try expectScreenLine(&state, 2, " ◌ Trace Host shutdown order                                                now");
-    try std.testing.expectEqual(Colour.quiet, screen.styleAt(2, 1).?.colour);
+    try expectScreenLine(&state, 1, " ◌ Trace Host shutdown order                                                now");
+    try std.testing.expectEqual(Colour.quiet, screen.styleAt(1, 1).?.colour);
     _ = try refresh(&state, .not_modified, testToken(1), &.{});
-    try expectScreenLine(&state, 0, " + New chat");
+    try expectScreenLine(&state, 0, tab_row_80);
 }
 
 fn projectionCase7() !void {
@@ -6785,7 +6780,7 @@ test "the overview's rows draw each band" {
         if (segments.len == 0) continue;
         const text = try screenText(&state, 80, 24, .{});
         defer std.testing.allocator.free(text);
-        try std.testing.expect(std.mem.indexOf(u8, text, " + New chat") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, tab_row_80) != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Host stopped") == null);
         try std.testing.expectEqual(Background.band, segments[0].style.background);
     }
@@ -6797,7 +6792,7 @@ test "the overview's rows draw an empty Store" {
     for ([_]u16{ 40, 80, 200 }) |width| {
         const text = try screenText(&state, width, 24, .{});
         defer std.testing.allocator.free(text);
-        try std.testing.expect(std.mem.startsWith(u8, text, " + New chat") and std.mem.indexOf(u8, text, "Archived\n") != null);
+        try std.testing.expect(std.mem.startsWith(u8, text, "   Chats  Archived") and std.mem.indexOf(u8, text, "New chat") == null);
         try std.testing.expectEqualStrings("", footerRight(&state));
         try std.testing.expect(std.mem.indexOf(u8, text, "new Session ·") == null);
     }
@@ -6809,7 +6804,7 @@ test "the overview's rows draw twenty mixed rows" {
     for ([_]u16{ 80, 200 }) |width| {
         var shown = try Frame.of(&state, width, 60, .{}, 0);
         defer shown.deinit();
-        try std.testing.expectEqual(@as(usize, mixed.len + 2), shown.list.len);
+        try std.testing.expectEqual(@as(usize, mixed.len + 1), shown.list.len);
         const text = try shown.text();
         defer std.testing.allocator.free(text);
         for (mixed) |row| if (row.label) |label| try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, label));
@@ -6873,7 +6868,7 @@ test "bidi controls in a title cannot reorder a row" {
 test "untrusted text cannot reach the terminal as control bytes" {
     var state = try opened(&.{session("k7m2qx", .{ .working = ago(5) }, .{ .label = "Bell\x07 and \x1b[31mred" })});
     defer state.deinit();
-    try expectScreenLine(&state, 2, " ◜ Bell? and ?[31mred");
+    try expectScreenLine(&state, 1, " ◜ Bell? and ?[31mred");
 }
 
 test "overview idle rows never fold" {
@@ -7172,7 +7167,7 @@ test "a chat already being archived takes no drop, as Alt-A refuses it" {
     try std.testing.expect(state.carry.carrying and state.carry.dropTarget(&state) == null);
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ((try controls(arena.allocator(), &state, 38, .{}))[1].segments) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
+    for ((try controls(arena.allocator(), &state, 38, .{})).segments) |segment| try std.testing.expectEqual(Background.ground, segment.style.background);
     for ([_]Click{ .archived, .sessions }) |over| {
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = archiving.reference } } });
         _ = try step(&state, .{ .pointer = .{ .over = over, .phase = .held } });
@@ -7228,7 +7223,7 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         _ = try step(&state, .{ .clicked = .{ .target = .{ .open = a.reference } } });
         const target: Click = if (archived_row) .sessions else .archived;
         _ = try step(&state, .{ .pointer = .{ .over = if (over_target) target else null, .phase = .held } });
-        const tabs = (try controls(arena.allocator(), &state, 38, caps))[1].segments;
+        const tabs = (try controls(arena.allocator(), &state, 38, caps)).segments;
         const text = try segmentText(arena.allocator(), tabs);
         try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_caps) "Archived  · drop here" else "Archived  . drop here") != null);
         const shaded = try styleOf(tabs, if (archived_row) "Chats" else "Archived");
@@ -7238,9 +7233,41 @@ test "the tab that takes a carried chat is shaded, strongly while the pointer ho
         try std.testing.expectEqual(Background.ground, other.background);
         for (tabs) |segment| if (segment.style.background != .ground) try std.testing.expectEqualStrings(if (archived_row) "Chats" else "Archived", segment.text);
         _ = try step(&state, .{ .pointer = .{ .over = null, .phase = .free } });
-        const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, 38, caps))[1].segments);
+        const after = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, 38, caps)).segments);
         try std.testing.expect(std.mem.indexOf(u8, after, "drop here") == null);
     };
+}
+
+test "SUI-45 the find mark gives the list's keys a row to look from and requests nothing" {
+    const listed = [_]Listed{
+        session("a1b2c3", .{ .finished = ago(30) }, .{ .label = "Oldest" }),
+        session("b4n8wd", .{ .finished = ago(20) }, .{ .label = "Middle" }),
+        session("c3d4e5", .{ .finished = ago(10) }, .{ .label = "Newest" }),
+    };
+    const absent: Reference = "zzzzzz".*;
+    for ([_]?Reference{ null, "b4n8wd".*, absent }) |conversing| for ([_]Selection{ .none, .new_session, .sessions, .archived, .settings, .{ .session = "a1b2c3".* }, .{ .session = absent } }) |prior| {
+        var state = try opened(&listed);
+        defer state.deinit();
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const top = (try Lines.at(arena.allocator(), &state, 0, 80, .{}, 0)).?.target.?.open;
+        state.conversing = conversing;
+        state.cursor.selected = prior;
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .find } }));
+        const kept = prior == .session and !std.mem.eql(u8, &prior.session, &absent);
+        const open_listed = if (conversing) |open| !std.mem.eql(u8, &open, &absent) else false;
+        const expected: Reference = if (kept) prior.session else if (open_listed) conversing.? else top;
+        try expectSelected(&state, &expected);
+    };
+    for ([_]ArchiveFilter{ .active, .archived }) |filter| {
+        var state = try opened(&.{});
+        defer state.deinit();
+        if (filter == .archived) try serveWindow(&state, &.{}, try step(&state, .{ .clicked = .{ .target = .archived } }));
+        state.cursor.selected = .new_session;
+        try expectEffects(&.{}, try step(&state, .{ .clicked = .{ .target = .find } }));
+        try std.testing.expectEqual(@as(Selection, if (filter == .archived) .archived else .sessions), state.cursor.selected);
+        try std.testing.expectEqual(filter, state.archive);
+    }
 }
 
 test "archive row marker follows the whole filter and row-state domain" {
@@ -7259,7 +7286,7 @@ test "archive row marker follows the whole filter and row-state domain" {
         try std.testing.expectEqual(@as(usize, @intFromBool(expected)), std.mem.count(u8, text, marker));
         try std.testing.expect(std.mem.indexOf(u8, text, "[Archived]") == null);
         try std.testing.expect(std.mem.startsWith(u8, std.mem.trimStart(u8, text, " "), "Archive audit"));
-        try std.testing.expectEqual(selected, (try styleOf(segments, "Archive audit")).bold);
+        try std.testing.expect(!(try styleOf(segments, "Archive audit")).bold);
         if (expected) {
             try std.testing.expect(std.mem.indexOf(u8, text, if (unicode_marks) "Archive audit · archived" else "Archive audit . archived") != null);
             const style = try styleOf(segments, "archived");
@@ -8515,7 +8542,7 @@ test "overview quiet rows: a chat never written in recedes unless it needs you, 
         defer arena.deinit();
         const first = (try Lines.at(arena.allocator(), &state, Lines.lineOf(&state, 0), width, caps, 0)).?;
         const name = try styleOf(first.segments, "Quiet row");
-        try std.testing.expectEqual(selected, name.bold);
+        try std.testing.expect(!name.bold);
         try std.testing.expectEqual(if (selected) Colour.strong else Colour.normal, name.colour);
         for (first.segments) |segment| try std.testing.expectEqual(quiet, segment.style.dim);
     };
@@ -9276,7 +9303,7 @@ test "empty chat name and selection agree across listing arrival orders and firs
                     try std.testing.expect(std.mem.indexOf(u8, segment.text, &empty.reference) == null);
                     if (std.mem.indexOf(u8, segment.text, "New chat") != null) {
                         name_found = true;
-                        try std.testing.expect(segment.style.bold);
+                        try std.testing.expect(!segment.style.bold);
                         try std.testing.expectEqual(Colour.strong, segment.style.colour);
                     }
                 }
@@ -9921,14 +9948,13 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
                 const text = try screenText(&state, 80, 24, caps);
                 defer std.testing.allocator.free(text);
                 var lines = std.mem.splitScalar(u8, text, '\n');
-                try std.testing.expectEqualStrings(" + New chat", lines.next().?);
-                try std.testing.expectEqualStrings("   Chats  Archived", lines.next().?);
+                try std.testing.expectEqualStrings(if (caps.unicode) tab_row_80 else tab_row_80_ascii, lines.next().?);
                 try std.testing.expectEqualStrings(expected, lines.next().?);
             }
             state.cursor.selected = .new_session;
             var unselected = try Frame.of(&state, 80, 24, .{}, 0);
             defer unselected.deinit();
-            try std.testing.expectEqual(case.colour, unselected.styleAt(2, 1).?.colour);
+            try std.testing.expectEqual(case.colour, unselected.styleAt(1, 1).?.colour);
         }
     }
     {
@@ -9982,7 +10008,7 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
             const expected = [_][]const u8{ prefix, age_text };
             try expectLine(first, width, if (age_text.len == 0) expected[0..1] else expected[0..]);
             try std.testing.expectEqual(Colour.strong, (try styleOf(first, "A useful Session name")).colour);
-            try std.testing.expect((try styleOf(first, "A useful Session name")).bold);
+            try std.testing.expect(!(try styleOf(first, "A useful Session name")).bold);
             const first_text = try segmentText(arena.allocator(), first);
             try std.testing.expect(std.mem.startsWith(u8, first_text, " "));
             try std.testing.expect(std.mem.endsWith(u8, first_text, " "));
@@ -10082,14 +10108,16 @@ test "OVM-1 overview marks and ages across states and spinner frames" {
         }
         try std.testing.expect(std.mem.indexOf(u8, text, "✓") == null);
         try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, text));
-        const action = try segmentText(arena.allocator(), ((try controls(arena.allocator(), &state, width, caps))[0]).segments);
-        try std.testing.expect(std.mem.startsWith(u8, action, " + New chat"));
-        try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, action, "New chat").?);
+        const tabs = try segmentText(arena.allocator(), (try controls(arena.allocator(), &state, width, caps)).segments);
+        try std.testing.expectEqual(@as(usize, text_column), std.mem.indexOf(u8, tabs, "Chats").?);
+        try std.testing.expect(std.mem.endsWith(u8, tabs, if (unicode_marks) "⌕  + " else "/  + "));
+        try std.testing.expectEqual(@as(usize, width), measured(caps, unicode_glyphs, tabs));
+        try std.testing.expect(std.mem.indexOf(u8, tabs, "New chat") == null);
     };
 }
 
 test "OVM-2 overview redraw deadlines follow visible changing content" {
-    try std.testing.expectEqual(@as(u64, 200), spin_interval_ms);
+    try std.testing.expectEqual(@as(u64, 120), spin_interval_ms);
     {
         var rows: [31]Listed = undefined;
         rows[0] = session("w0rk00", .{ .working = ago(0) }, .{ .label = "Write the notes", .yours = true });
@@ -10149,7 +10177,7 @@ test "OVM-2 overview redraw deadlines follow visible changing content" {
         var expected: ?u64 = if (header) case.delay else null;
         if (ages) expected = @min(expected orelse 9_750, 9_750);
         if (working and (screen == .unicode or screen == .indexed or screen == .peer)) {
-            const delay: u64 = if (awake_ms == 1000) 200 else 1;
+            const delay: u64 = if (awake_ms == 1000) 80 else 1;
             expected = @min(expected orelse delay, delay);
         }
         try std.testing.expectEqual(if (expected) |delay| @as(?u64, awake_ms + delay) else null, nextRedrawAt(&state, drawn, caps, awake_ms));
@@ -10852,7 +10880,10 @@ fn creatorActivityWidthCase() !void {
                 };
                 const prefix = text[0..name_start];
                 try std.testing.expectEqual(expected_col, gwidth.gwidth(prefix, .unicode));
-                try std.testing.expectEqual(use_unicode and expected_col > 3, std.mem.indexOf(u8, prefix, "╰") != null);
+                // Nesting is indent only: the mark keeps the list's mark column at every depth and only blanks follow it.
+                const mark_end = std.mem.trimEnd(u8, prefix, " ");
+                try std.testing.expectEqual(@as(usize, if (mark_end.len == 0) 0 else 2), gwidth.gwidth(mark_end, .unicode));
+                try std.testing.expectEqual(@as(usize, if (mark_end.len == 0) 0 else 1), gwidth.gwidth(std.mem.trim(u8, prefix, " "), .unicode));
                 const trimmed_row = std.mem.trimEnd(u8, text, " ");
                 const age_text = if (use_unicode) change.age else change.ascii_age orelse change.age;
                 if (age_text.len == 0) {
@@ -11155,9 +11186,9 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
                 try testWalkTo(&state, stale);
                 state.cursor.selected = selected;
                 state.conversing = conversing;
-                const bold_ref = conversing orelse selected_ref;
-                const expected_selected = D.lineOf(expected, &fixture, bold_ref);
-                const expected_highlight = D.lineOf(expected, &fixture, if (focused) selected_ref else bold_ref);
+                const named_ref = conversing orelse selected_ref;
+                const expected_selected = D.lineOf(expected, &fixture, named_ref);
+                const expected_highlight = D.lineOf(expected, &fixture, if (focused) selected_ref else named_ref);
                 try std.testing.expectEqual(@max(1, visible_count + @intFromBool(gap)), Lines.count(&state));
                 try std.testing.expectEqual(expected_selected, Lines.named(&state));
                 const highlight = Lines.highlighted(&state, focused);
@@ -11190,7 +11221,8 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
                         try std.testing.expectEqual(entry.listed.pin_order == null, alternate.pin.pinned);
                         try std.testing.expectEqual(Lines.spins(&state, index, caps), row.spins);
                         const name = if (entry.listed.first == null) "New chat" else entry.listed.label.?;
-                        try std.testing.expectEqual(D.same(bold_ref, entry.listed.reference), (try styleOf(row.segments, name)).bold);
+                        try std.testing.expectEqual(if (D.same(named_ref, entry.listed.reference)) Colour.strong else Colour.normal, (try styleOf(row.segments, name)).colour);
+                        try std.testing.expect(!(try styleOf(row.segments, name)).bold);
                         const text = try segmentText(arena.allocator(), row.segments);
                         const marker = if (caps.unicode) " · archived" else " . archived";
                         try std.testing.expectEqual(@as(usize, @intFromBool(archive == .archived and filter != .archived)), std.mem.count(u8, text, marker));
@@ -11254,7 +11286,7 @@ test "OVM-3 overview lines preserve navigation targets and presentation across l
         try std.testing.expect(state.cursor.selected == .new_session);
     };
     try D.checkBoundaries();
-    try std.testing.expectEqual(@as(u64, 0x55abcd8ea50af260), bytes_and_styles);
+    try std.testing.expectEqual(@as(u64, 0x5944239e8486dfec), bytes_and_styles);
 }
 
 fn projectionArchivedFullWalkCase() !void {

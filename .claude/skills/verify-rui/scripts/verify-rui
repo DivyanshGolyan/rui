@@ -39,7 +39,8 @@ HERE = pathlib.Path(__file__).resolve()
 if len(HERE.parents) > 4 and (HERE.parents[4] / "tests/integration/terminal_screen.py").is_file():
     sys.path.insert(0, str(HERE.parents[4] / "tests/integration"))
     from terminal_screen import (DIVIDER_GLYPHS, DIVIDER_PATTERN, RULE_GLYPHS, RULE_PATTERN, box_rule, composer_box,
-                                 composer_ready as composer_takes_typing, footer_text, split_pane_row, PANE_COLUMN)
+                                 composer_ready as composer_takes_typing, footer_text, overview_selected, split_pane_row,
+                                 PANE_COLUMN)
 REPO_URL = "https://github.com/DivyanshGolyan/rui.git"
 
 
@@ -2957,8 +2958,7 @@ def frame_steps(run, terminal, steps, exiting=False, processes=PROCESSES):
             if any("needs you" in line or "more above" in line for line in between):
                 raise FrameFailure(f"cannot select {label!r} from a scrolled viewport")
             terminal.write(KEYS["Home"] + KEYS["S-Down"] * (1 + sum(bool(line.strip()) for line in between)))
-            terminal.wait(lambda c: c.style(label) is not None and c.style(label).bold,
-                          f"selected overview row {label!r}")
+            terminal.wait(lambda c: overview_selected(c, label), f"selected overview row {label!r}")
         elif "birth" in step:
             creator_birth(run, step["birth"])
         elif "send" in step:
@@ -3016,7 +3016,7 @@ def frame_initial_ready(terminal, first_wait=None, allow_exit=False):
                           for label in ("ChatGPT", "API key"))
                   and any(re.search(side + re.escape(close) + r"(?: {2,}\S|" + end + ")", text, re.M)
                           for close in frame_wording("Close")))
-        return ((composer_box(text) is not None or ("Settings" in text and frame_wording_contains("+ New chat", text)) or guided)
+        return ((composer_box(text) is not None or ("Settings" in text and frame_wording_contains("Chats  Archived", text)) or guided)
                 and "Opening…" not in text and (not first_wait or frame_wording_contains(first_wait, text)))
 
     terminal.wait(ready, "initial screen ready" + (f" with {first_wait!r}" if first_wait else ""),
@@ -3143,7 +3143,7 @@ def frame_contains(text, plain):
 
 def is_full_overview(frame):
     text = frame.text
-    if "+ New chat" not in text or "Settings" not in text or "Type a task" in text:
+    if not frame_wording_contains("Chats  Archived", text) or "Settings" not in text or "Type a task" in text:
         return False
     return frame.columns < 100 or frame.cells[0][40].data not in ("│", "|")
 
