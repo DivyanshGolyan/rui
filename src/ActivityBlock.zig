@@ -123,14 +123,14 @@ fn plan(self: *const Self, height: usize, width: usize) Plan {
     var result: Plan = .{ .call = null, .work_row = self.view.work != null and clock_call == null, .queued = self.view.queued != null, .local_queued = self.view.local_queued != null, .queued_note_rows = 0 };
     const note_rows = if (result.queued or result.local_queued) self.noteRows(width) orelse 0 else 0;
     if (@as(usize, @intFromBool(result.work_row or live)) + result.bubbles() + note_rows > height) result.bubble_height = 1;
-    const priority = @as(usize, @intFromBool(result.work_row)) + result.bubbles();
+    // The work line is required: its own row, or the clocked call's row when a call carries the clock. Notes get only what is left.
+    const priority = @as(usize, @intFromBool(self.view.work != null)) + result.bubbles();
     result.queued_note_rows = if (note_rows <= height -| priority) note_rows else 0;
     const room = height -| (priority + result.queued_note_rows);
-    if (live and room >= 1) {
-        result.call = clock_call orelse self.view.live.count - 1;
-    } else if (self.view.work != null) {
-        // With no room for the call row, the work line keeps its clock.
-        result.work_row = true;
+    if (clock_call) |call| {
+        result.call = call;
+    } else if (live and room >= 1) {
+        result.call = self.view.live.count - 1;
     }
     return result;
 }
@@ -583,7 +583,38 @@ fn wideClusterDomain() !void {
     }
 }
 
+/// Every tail the Session can show, at every height: the work line always keeps a row (its own, or the clocked call's), the plan
+/// never outgrows a height that holds its required rows, and the recovery note and the unclocked call take only what is left.
+fn tailPriorityDomain() !void {
+    var click: Click = .{};
+    var block: Self = .{ .more = .{ .label = "", .userdata = &click, .on_click = Click.status } };
+    block.view.live.entries[0] = entry(7, 1, "Read src/overview_view.zig", .succeeded);
+    block.view.live.entries[1] = entry(7, 2, "Run zig build test", .unresolved);
+    const waiting: queued_line.Waiting = .{ .line = "and then summarize", .count = 1 };
+    for ([_]enum { none, unclocked, clocked }{ .none, .unclocked, .clocked }) |calls| for ([_]bool{ false, true }) |working| {
+        if (calls == .clocked and !working) continue;
+        for ([_]bool{ false, true }) |queued| for ([_]bool{ false, true }) |local| for ([_]bool{ false, true }) |noted| {
+            block.view.live.count = if (calls == .none) 0 else 2;
+            block.view.live.total = block.view.live.count;
+            block.view.work = if (!working) null else .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 3 }, .call = if (calls == .clocked) .{ .operation = 7, .ordinal = 2 } else null };
+            block.view.queued = if (queued) waiting else null;
+            block.view.local_queued = if (local) waiting else null;
+            block.view.queued_note = if (noted) .quiet("Rejected · /discard") else null;
+            for (0..10) |height| {
+                const kept = block.plan(height, 46);
+                const required = @as(usize, @intFromBool(working)) + @intFromBool(queued) + @intFromBool(local);
+                if (working) try std.testing.expect(kept.work_row or (kept.call != null and kept.call == block.clockCall()));
+                if (calls == .clocked) try std.testing.expectEqual(@as(?usize, 1), kept.call);
+                if (height >= required) try std.testing.expect(kept.rows() <= height);
+                if (kept.queued_note_rows != 0) try std.testing.expect(kept.rows() <= height);
+                if (calls == .unclocked and kept.call != null) try std.testing.expect(kept.rows() <= height);
+            }
+        };
+    };
+}
+
 pub fn testActivityDomain() !void {
+    try tailPriorityDomain();
     try wideClusterDomain();
     try runningCallDomain();
     try narrowTailDomain();
