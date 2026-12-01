@@ -12,6 +12,7 @@ const targets = [_]Target{
     .{ .pin = .{ .reference = "k7m2qx".*, .pinned = true } },
     .{ .pin = .{ .reference = "rhvzwc".*, .pinned = false } },
     .new_session,
+    .find,
     .sessions,
     .archived,
     .settings,

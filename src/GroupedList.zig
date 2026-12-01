@@ -307,7 +307,7 @@ test "GroupedList quiet rows normalize whole lines before selection and hover in
             try std.testing.expectEqual(highlight.ul_style, cell.style.ul_style);
             if (depth == .none) try std.testing.expectEqual(vaxis.Color.default, cell.style.fg);
         }
-        try std.testing.expectEqual(selected, surface.children[0].surface.readCell(5, 0).style.bold);
+        try std.testing.expect(!surface.children[0].surface.readCell(5, 0).style.bold);
     };
 }
 

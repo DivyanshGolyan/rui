@@ -209,7 +209,7 @@ def settings_dialog_open(frame):
 
 
 def overview_title(frame):
-    return ("   + New chat" in frame and "     Settings" in frame and "What shall we work on?" not in frame
+    return ("     Chats  Archived" in frame and "     Settings" in frame and "What shall we work on?" not in frame
             and not settings_dialog_open(frame))
 
 

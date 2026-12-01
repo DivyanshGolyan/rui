@@ -1745,7 +1745,7 @@ def main():
             output = bytearray()
             screen = ScreenCapture(COLUMNS, ROWS, reply=answers_to(master))
             until = time.monotonic() + COMMAND_TIMEOUT
-            while not all(marker in screen.completed for marker in ("+ New chat", "Settings")):
+            while not all(marker in screen.completed for marker in ("Chats  Archived", "Settings")):
                 remaining = until - time.monotonic()
                 assert remaining > 0 and select.select([master], [], [], remaining)[0], (screen.completed, output)
                 chunk = os.read(master, 65536)

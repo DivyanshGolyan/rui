@@ -2,6 +2,7 @@ import json
 
 import model_fixture as fixture
 from overview_fixture import world
+from terminal_screen import overview_selected
 from overview_groups_cases import Replies, answer, send, wait_state
 from product_defaults import compaction_trigger, start_effort
 
@@ -37,13 +38,13 @@ def tree_key_custody():
             with w.overview(columns=columns, rows=30) as screen:
                 screen.contains(task)
                 screen.keys(FIRST_ROW)
-                screen.wait(lambda _: screen.style("Tree parent").bold, "parent selected")
+                screen.wait(lambda _: overview_selected(screen.capture, "Tree parent"), "parent selected")
                 for left, right in ENCODINGS:
                     screen.keys(left)
                     screen.wait(lambda frame: task not in frame and "▸ 1" in frame and
-                                screen.style("Tree parent").bold, "selected parent folds with one descendant")
+                                overview_selected(screen.capture, "Tree parent"), "selected parent folds with one descendant")
                     screen.keys(right)
-                    screen.wait(lambda frame: task in frame and screen.style("Tree parent").bold,
+                    screen.wait(lambda frame: task in frame and overview_selected(screen.capture, "Tree parent"),
                                 "selected parent expands")
 
                 def tree_state(folded, description):
@@ -76,7 +77,7 @@ def tree_key_custody():
                             tree_state(folded, owner + " retains custody of one tree key")
 
                 screen.keys(FIRST_ROW)
-                screen.wait(lambda _: screen.style("Tree parent").bold, "parent selected after Settings")
+                screen.wait(lambda _: overview_selected(screen.capture, "Tree parent"), "parent selected after Settings")
                 for left, right in ENCODINGS:
                     screen.keys(left)
                     screen.wait(lambda frame: task not in frame and "▸ 1" in frame,
@@ -96,7 +97,7 @@ def tree_key_custody():
                     screen.wait(lambda _: screen.capture.draft("", 0), "composer cleared")
                 if columns == 140:
                     screen.keys(LEFT)
-                    screen.wait(lambda _: screen.style("Tree parent").bold, "split list focused")
+                    screen.wait(lambda _: overview_selected(screen.capture, "Tree parent"), "split list focused")
                     for left, right in ENCODINGS:
                         screen.keys(left)
                         screen.wait(lambda frame: task not in frame and "▸ 1" in frame and "Parent answer" in frame,
@@ -113,7 +114,7 @@ def tree_key_custody():
         with w.overview(columns=140, rows=30) as screen:
             screen.wait(lambda frame: task in frame and "Tree parent" in frame, "pinned child and parent")
             screen.keys(FIRST_ROW + DOWN)
-            screen.wait(lambda _: screen.style("Tree parent").bold, "unpinned parent selected")
+            screen.wait(lambda _: overview_selected(screen.capture, "Tree parent"), "unpinned parent selected")
             screen.keys(b"\x1bb" + RIGHT)
             screen.wait(lambda frame: "Parent answer" in frame and task in frame and "▸ 1" not in frame,
                         "pinned child stays visible outside the parent count")

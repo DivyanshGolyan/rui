@@ -64,7 +64,7 @@ from session_list_fixture import session_values
 import codex_fixture
 import os_semantics
 from terminal_screen import (BOX_TEXT_INSET, composer_bounds, composer_box, composer_drawing, composer_ready,
-                             composer_text, footer_text)
+                             composer_text, footer_text, overview_selected)
 from human_cli_fixture import chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
 
@@ -472,7 +472,7 @@ def conversation_wait_oracles():
         def rows(answer, draft="", listed=marker):
             chat = ["", answer, "◝ Waiting" if answer != marker else "", *composer_drawing(30, [draft])]
             lines = ([f"{left:40}│ {right}" for left, right in zip(
-                ("+ New chat", listed) + ("",) * (len(chat) - 2), chat)] if wide else [" " + row for row in chat])
+                ("    Chats  Archived", listed) + ("",) * (len(chat) - 2), chat)] if wide else [" " + row for row in chat])
             # The cursor sits after the draft on the box's one typing row.
             return terminal_frame(lines, (len(lines) - 1, (43 if wide else 2) + BOX_TEXT_INSET + len(draft)))
 
@@ -634,21 +634,11 @@ def clipboard_paste_case(*, protocol_only=False):
     def reopen_fixture(master):
         capture = terminal_capture(master)
 
-        def highlighted(label):
-            cell = capture.style(label)
-            for row, cells in zip(capture.completed.splitlines(), capture.completed_cells):
-                start = row.find("Chats")
-                if start >= 0 and "Archived" in row:
-                    ground = cells[start + len("Chats")]
-                    assert ground.data == " ", "overview tab gap was not rendered"
-                    return cell is not None and (cell.bg, cell.reverse) != (ground.bg, ground.reverse)
-            return False
-
-        if not highlighted("Clipboard fixture"):
-            if not highlighted("+ New chat"):
-                keyed_frame(master, b"\x1b[H", lambda screen, x, y: highlighted("+ New chat"))
-            keyed_frame(master, b"\x1b[1;2B", lambda screen, x, y: highlighted("Chats"))
-            keyed_frame(master, b"\x1b[1;2B", lambda screen, x, y: highlighted("Clipboard fixture"))
+        if not overview_selected(capture, "Clipboard fixture"):
+            if not overview_selected(capture, "+"):
+                keyed_frame(master, b"\x1b[H", lambda screen, x, y: overview_selected(capture, "+"))
+            keyed_frame(master, b"\x1b[1;2B", lambda screen, x, y: overview_selected(capture, "Chats"))
+            keyed_frame(master, b"\x1b[1;2B", lambda screen, x, y: overview_selected(capture, "Clipboard fixture"))
         return keyed_frame(master, b"\x1b[C", lambda screen, x, y: composer_ready(screen, x, y) and "Image received." in conversation_text(screen))
 
     try:
@@ -1406,7 +1396,7 @@ def renderer_cases():
         master, writer = os.pipe()
         try:
             tty = Terminal(master, None, None)
-            sidebar = ("   + New chat".ljust(40), "    edited 2".ljust(40), " " * 40)
+            sidebar = ("     Chats  Archived".ljust(40), "    edited 2".ljust(40), " " * 40)
             os.write(writer, terminal_frame([f"{sidebar[0]}│", f"{sidebar[1]}│ edited 1", f"{sidebar[2]}│ ◝ Waiting"])
                 + terminal_frame([f"{sidebar[0]}│", f"{sidebar[1]}│ edited 2", f"{sidebar[2]}│"]))
             observed = tty.wait("edited 2", after=0)

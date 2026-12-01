@@ -737,7 +737,7 @@ class TerminalScreen:
 
     def launch_overview(self):
         frame = wait_for(self.observe, "wide launch chat beside the overview", timeout=15,
-                         ready=lambda screen: "+ New chat" in screen and any(split_pane_row(row)[1] for row in screen.splitlines())
+                         ready=lambda screen: "Chats  Archived" in screen and any(split_pane_row(row)[1] for row in screen.splitlines())
                          and "What shall we work on?" in screen and self.capture.draft("", 0))
         assert "Settings" in frame, frame
         self.send("\x1b")
@@ -746,7 +746,7 @@ class TerminalScreen:
     def overview(self, *, ready=True):
         frame = wait_for(self.observe, "terminal overview list and footer", timeout=15,
                          ready=lambda screen: all(shown(marker, screen) for marker in
-                                                  ("+ New chat", "Settings"))
+                                                  ("Chats  Archived", "Settings"))
                          and "Notifications" not in screen
                          and "What shall we work on?" not in screen
                          and not composer_shown(screen))
