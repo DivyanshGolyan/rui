@@ -557,6 +557,39 @@ test "Model choice bounds scrolling and mouse picking use the visible list" {
     };
 }
 
+test "Model choice opened over a held menu while its list reads stays open on that menu, then rebinds when the read lands" {
+    const entry = struct {
+        fn of(id: []const u8) picker.Entry {
+            return .{ .id = id, .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
+        }
+    };
+    const held = [_]picker.Entry{ entry.of("held-a"), entry.of("held-b") };
+    const fresh = [_]picker.Entry{ entry.of("fresh-b"), entry.of("held-b") };
+    const cached: picker.Menu = .{ .entries = &held };
+    const replaced: picker.Menu = .{ .entries = &fresh };
+    const Reading = struct {
+        menu: *const picker.Menu,
+        revision: u64 = 1,
+        fn read(raw: *anyopaque) Snapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .menu = self.menu, .revision = self.revision };
+        }
+    };
+    var reading: Reading = .{ .menu = &cached };
+    var choice: Self = .{};
+    // The open lands while the Host's list is still being read: the held menu is what the picker shows.
+    choice.openSource(.{ .context = &reading, .read = Reading.read }, provider_route.nameOf(.codex), "held-b");
+    try std.testing.expect(choice.active);
+    try std.testing.expect(choice.menu == &cached);
+    try std.testing.expectEqualStrings("held-b", choice.menu.entries[choice.focus.selected().?].id);
+    // The read lands and replaces the held menu: the picker stays open on the replacement, focus on the same entry id.
+    reading.menu = &replaced;
+    reading.revision = 2;
+    try std.testing.expect(choice.validate());
+    try std.testing.expect(choice.menu == &replaced);
+    try std.testing.expectEqualStrings("held-b", choice.menu.entries[choice.focus.selected().?].id);
+}
+
 test "Model choice rebinds a replaced source by entry id and keeps the picker open" {
     const Live = struct {
         const old = [_]picker.Entry{
