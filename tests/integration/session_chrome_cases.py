@@ -215,7 +215,7 @@ def activity_case():
             assert transcript_rows(running)[bottom - 1].startswith("◝ Held call · ") and not rows(running)[bottom].strip(), running
             assert tail[-1].removeprefix("◝ Held call · ").rstrip("s").isdigit(), running
             last = footer(running)
-            assert last.startswith("‹ ") and last.endswith("▪ stop") and len(composer_line(running, chat_footer_row(running)).rstrip()) == 73, running
+            assert last.startswith("‹ ") and last.endswith("▪ stop") and len(composer_line(running, chat_footer_row(running)).rstrip()) == 80, running
             admissions = []
             for index in range(3):
                 text = f"WAITING-{index}\nsecond line {index}"

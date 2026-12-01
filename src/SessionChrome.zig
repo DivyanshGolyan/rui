@@ -163,9 +163,10 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
         input.facts = footer;
         input.status = null;
     }
-    // The feed and the composer share one inset, so the box sits on the column the feed prints in.
-    screen.content_gutter = feedInset(view.list_visible);
-    input.column = ConversationViewport.composerColumn(view.width, screen.content_gutter);
+    // The feed, its activity and the composer are drawn in one column, so they share both edges.
+    const column = ConversationViewport.feedColumn(view.width, feedInset(view.list_visible));
+    screen.column = column;
+    input.column = column;
     screen.tail = null;
     self.marker.label = chrome.marker(&self.marker_text, view.new_entries);
     screen.marker = if (view.browsing) self.marker.widget() else empty_marker.widget();
@@ -431,7 +432,7 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     const live = try screen.widget().draw(draw);
     try clickAt(live, arena.allocator(), &ctx, 22, 4); // the closed box starts at the feed inset (column 1): "╰─ " ends at column 3 and the back chip "‹" sits at column 4
     try clickAt(live, arena.allocator(), &ctx, 22, 55);
-    try clickAt(live, arena.allocator(), &ctx, 22, 66); // the stop chip sits inside the 71-cell footer, before its right corner
+    try clickAt(live, arena.allocator(), &ctx, 22, 73); // the stop chip sits inside the 79-cell footer, before its right corner
     try std.testing.expectEqual(@as(usize, 0), recorder.clicked.get(.status_page));
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.back));
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.key));

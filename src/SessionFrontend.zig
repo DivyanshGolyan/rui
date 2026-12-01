@@ -3367,7 +3367,7 @@ fn showStaged(self: *Self) !void {
 }
 
 fn stagedRow(self: *Self, row: *const reads.RenderedRow, document: *viewport.Document) !void {
-    document.* = .{ .sidenotes = true, .quotes = true, .width_method = self.screen.vx.caps.unicode };
+    document.* = .{ .quotes = true, .width_method = self.screen.vx.caps.unicode };
     var buffer: [4096]u8 = undefined;
     var copied: u64 = 0;
     while (copied < row.length) {
@@ -3418,7 +3418,7 @@ fn insertFeed(self: *Self, entry: feed_window.Entry, backward: bool) bool {
 fn seedFeed(screen: *Screen, bytes: []const u8) !void {
     const document = try std.testing.allocator.create(viewport.Document);
     defer std.testing.allocator.destroy(document);
-    document.* = .{ .sidenotes = true, .width_method = screen.vx.caps.unicode };
+    document.* = .{ .width_method = screen.vx.caps.unicode };
     try document.append(bytes);
     try document.prepare();
     const key: feed_window.Key = .{ .position = if (screen.feed.high) |high| high.position + 1 else 1 };
@@ -5613,8 +5613,8 @@ test "chat info opens from the chat line above the input at 140 and 46 columns a
         const panel = try held.drawnPanel(base);
         const input = try held.drawnInput(base);
         try std.testing.expectEqual(input.origin.row + 1, panel.origin.row);
-        // The panel sits inside the closed box: its columns are the feed column less the │ edge and the two padding cells on each side.
-        try std.testing.expectEqual(viewport.composerColumn(width, held.self.app_screen.content_gutter).width - 4, panel.surface.size.width);
+        // The panel sits inside the closed box: its columns are the feed column less the │ and one cell of ground on each side.
+        try std.testing.expectEqual(held.self.app_screen.column.?.width - 4, panel.surface.size.width);
         try std.testing.expect(panel.surface.size.height > 0);
         try std.testing.expectEqual(input.surface.children[1].origin.row - 2, panel.surface.size.height);
         try std.testing.expect((try rowWith(held, "Fix retry deadline")) != null);
@@ -7168,22 +7168,17 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
     const anchor = fixture.screen.anchor;
     try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
     const arena = fixture.arena.allocator();
-    // Hand-computed absolute column.x and text_x for the sent bubble "Build the docs…" (15 cells, so a 19-wide band): the split pane
-    // starts at col 41 when wide and app_screen insets its content by content_gutter (2 wide, 1 narrow). box(content, 7, message) centres the
-    // column in that content: 140 -> content 97 at col 43, x 6 w 84; 100 -> content 57 at col 43, x 0 w 50; 99 -> content 98 at col 1, x 7 w 84;
-    // 46 -> content 45 at col 1, x 0 w 38. The bubble hugs the column's right edge, so its band starts at column.x + w - 19 (relative) and its
-    // text is 2 cells in: 140 -> band 114, text 116; 100 -> band 74, text 76; 99 -> band 73, text 75; 46 -> band 20, text 22. The untinted
-    // checkmark line stays at column.x. The column's last cell (right_x) is where the bubble's band ends and the composer's right side sits:
-    // 140 -> 132; 46 -> 38; 100 -> 92; 99 -> 91. At 40 the content is 39, below the sidenote width, so it has no gutter: the column is all
-    // 39 cells at col 1 (right_x 39) and the 19-wide band starts at 21, text at 23.
+    // Hand-computed absolute column.x, text_x and right_x for the sent bubble "Build the docs…" (15 cells, so a 19-wide band). The feed
+    // is a view exactly as wide as its column: the split pane starts at col 41 when wide, and the column is at most 84 wide, centred in
+    // the room left after the inset (2 with the list, 1 without). The bubble hugs the column's right edge with its text 2 cells in:
+    // 140 -> column 49..132, text 116; 100 -> column 43..99, text 83; 99 -> column 8..91, text 75; 46 -> column 1..45, text 29; 40 -> column
+    // 1..39, text 23. The untinted checkmark line stays at column.x. The composer's box spans the same column.
     for ([_]struct { width: u16, column_x: u16, text_x: u16, right_x: u16 }{
         .{ .width = 140, .column_x = 49, .text_x = 116, .right_x = 132 },
-        .{ .width = 46, .column_x = 1, .text_x = 22, .right_x = 38 },
-        .{ .width = 100, .column_x = 43, .text_x = 76, .right_x = 92 },
+        .{ .width = 46, .column_x = 1, .text_x = 29, .right_x = 45 },
+        .{ .width = 100, .column_x = 43, .text_x = 83, .right_x = 99 },
         .{ .width = 99, .column_x = 8, .text_x = 75, .right_x = 91 },
         .{ .width = 40, .column_x = 1, .text_x = 23, .right_x = 39 },
-        .{ .width = 140, .column_x = 49, .text_x = 116, .right_x = 132 },
-        .{ .width = 46, .column_x = 1, .text_x = 22, .right_x = 38 },
     }) |case| {
         const width = case.width;
         const frame = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = width, .height = 26 }, .cell_size = .{} });
@@ -7204,13 +7199,11 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
         }
         for (start..case.column_x) |col| try std.testing.expectEqualStrings(" ", screen.readCell(@intCast(col), sent + 2).?.char.grapheme);
         try std.testing.expectEqualStrings("✓", screen.readCell(case.column_x, sent + 2).?.char.grapheme);
-        // The footer is inline on the composer's bottom edge: the "╰" closes the box at the feed column, then "─ " and the back chip (hidden list) and the model, closed by ─╯.
-        const column = viewport.composerColumn(width - start, if (wide) 2 else 1);
-        const left = start + column.x;
-        const right = left + column.width - 1;
-        // The box lines up with what the feed drew: its left edge on the checkmark line's column, its right side on the bubble's last cell.
-        try std.testing.expectEqual(case.column_x, left);
-        try std.testing.expectEqual(case.right_x, right);
+        // The footer is inline on the composer's bottom edge: "╰" closes the box on the feed column, then "─ " and the back chip
+        // (hidden list) and the model, closed by ─╯. The box's left edge is the checkmark line's column and its right side is the
+        // bubble's last cell.
+        const left = case.column_x;
+        const right = case.right_x;
         var bottom: u16 = 0;
         while (bottom < 26 and !std.mem.eql(u8, screen.readCell(right, bottom).?.char.grapheme, "╯")) bottom += 1;
         try std.testing.expect(bottom < 26);
@@ -7979,9 +7972,16 @@ test "App Session keeps its real draft browsing anchor and focused composer acro
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 26, .screen = &screen };
         try surface.render(window, focused);
         try std.testing.expect(screen.cursor_vis);
-        // The caret sits after the four typed cells, which start two cells in from the box's left "│" on the feed column of the pane it is in.
-        const pane: u16 = if (width >= 100) width - 41 else width;
-        try std.testing.expectEqual(viewport.composerColumn(pane, if (width >= 100) 2 else 1).x + 2 + "kept".len, screen.cursor.col - @as(u16, if (width >= 100) 41 else 0));
+        // The caret sits after the four typed cells, which start two cells in from the box's left │ on the feed column's left edge in the absolute frame: col 49 at 140
+        // (the 99-cell pane at 41, column x 8), col 43 at 100 (the 59-cell pane, column x 2), col 8 at 99 and col 1 at 46.
+        const column_x: u16 = switch (width) {
+            140 => 49,
+            46 => 1,
+            99 => 8,
+            100 => 43,
+            else => unreachable,
+        };
+        try std.testing.expectEqual(column_x + 2 + "kept".len, screen.cursor.col);
     }
 }
 
@@ -7990,12 +7990,13 @@ test "App Session footer takes list visibility from Root across desktop and phon
     try fixture.init();
     defer fixture.deinit();
     try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
-    for ([_]struct { width: u16, list: bool }{
-        .{ .width = 140, .list = true },
-        .{ .width = 46, .list = false },
-        .{ .width = Root.split_at, .list = true },
-        .{ .width = Root.split_at - 1, .list = false },
-        .{ .width = 140, .list = true },
+    // The feed column's right edge in the absolute frame: 132 at 140 (column 49..132), 99 at 100 (43..99), 91 at 99 (8..91), 45 at 46 (1..45).
+    for ([_]struct { width: u16, list: bool, right: u16 }{
+        .{ .width = 140, .list = true, .right = 132 },
+        .{ .width = 46, .list = false, .right = 45 },
+        .{ .width = Root.split_at, .list = true, .right = 99 },
+        .{ .width = Root.split_at - 1, .list = false, .right = 91 },
+        .{ .width = 140, .list = true, .right = 132 },
     }) |case| {
         const arena = fixture.arena.allocator();
         const surface = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = case.width, .height = 30 }, .cell_size = .{} });
@@ -8009,8 +8010,7 @@ test "App Session footer takes list visibility from Root across desktop and phon
         try std.testing.expectEqual(@as(usize, if (case.list) 0 else 1), std.mem.count(u8, row.written(), "‹"));
         try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, row.written(), "k7m2qx"));
         // The open line box has no left side; its right side closes the typing row at the feed column's right edge.
-        const column = viewport.composerColumn(case.width - chat_col, if (case.list) 2 else 1);
-        try std.testing.expectEqualStrings("│", screen.readCell(chat_col + column.x + column.width - 1, 27).?.char.grapheme);
+        try std.testing.expectEqualStrings("│", screen.readCell(case.right, 27).?.char.grapheme);
         try std.testing.expect(std.mem.trim(u8, row.written(), " ").len != 0);
     }
 }
@@ -9867,7 +9867,7 @@ fn retryCellForTest(self: *Self) !struct { row: i16, col: i16 } {
     const text = "× The model's reply didn't come through · ctrl+r retries\n";
     const start = std.mem.indexOf(u8, text, "ctrl+r retries").?;
     const width = self.app_content.drawn.width;
-    var expected: viewport.Sized(128, true) = .{ .sidenotes = true, .quotes = true };
+    var expected: viewport.Sized(128, true) = .{ .quotes = true };
     try expected.append(text);
     try expected.prepare();
     const height = expected.lineRows(.{ .width = width, .method = self.app_content.props.caps.width }, 0);
@@ -11251,10 +11251,10 @@ test "chat input stays untinted and bottom anchored with fixed rules at 140 and 
                         const rows: u16 = if (draft.len == 0) 1 else 3;
                         const first = size.height - rows - 1;
                         // The box sits on the feed column; its rules and right side use the same glyphs and ink as the composer.
-                        // The session draws alone here, so its feed column is the whole width.
-                        const column = viewport.composerColumn(size.width, held.self.app_screen.content_gutter);
-                        const left = column.x;
-                        const right = left + column.width - 1;
+                        // The session draws alone here, so the box spans exactly the feed column the chrome placed.
+                        const column = held.self.app_screen.column.?;
+                        const left: u16 = column.x;
+                        const right: u16 = column.x + column.width - 1;
                         // The top rule runs from the left corner to ╮ at the right; │ closes each typing row; ╯ closes the footer row.
                         try std.testing.expectEqualStrings(style.frame(held.caps, .top_left, lit).char.grapheme, rendered.readCell(left, first - 1).?.char.grapheme);
                         try std.testing.expectEqualStrings(style.frame(held.caps, .horizontal, lit).char.grapheme, rendered.readCell(left + 1, first - 1).?.char.grapheme);
