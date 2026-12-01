@@ -734,9 +734,10 @@ class TerminalProcessTest(unittest.TestCase):
         self.assertIn("already visible", human.read_terminal(master, "already visible", timeout=.1))
         with self.assertRaises(AssertionError):
             human.read_terminal(master, "already visible", timeout=.05, fresh=True)
-        from terminal_screen import composer_drawing
+        from terminal_screen import BOX_TEXT_INSET, composer_drawing
         box = "\r\n".join(composer_drawing(20))
-        os.write(slave, f"\x1b[?2026h\x1b[H\x1b[2Janswer\r\n{box}\x1b[3;1H\x1b[?2026l".encode())
+        # The cursor sits where the box's typing row starts, inside its │ and one cell of ground.
+        os.write(slave, f"\x1b[?2026h\x1b[H\x1b[2Janswer\r\n{box}\x1b[3;{BOX_TEXT_INSET + 1}H\x1b[?2026l".encode())
         wait_for(lambda: "answer" in human.current_screen(master), "drained composer")
         self.assertIn("answer", human.read_terminal(master, "answer", timeout=.1, composer=True))
 
