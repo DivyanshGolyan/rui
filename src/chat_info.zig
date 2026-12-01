@@ -1780,10 +1780,18 @@ test "Chat info standalone choices reuse edits hide pending preserve failures an
 }
 
 test "Chat info standalone draw invalidation never falls through to enclosing page" {
+    const picker = @import("model_picker.zig");
+    const entries = comptime blk: {
+        var result: [10]picker.Entry = undefined;
+        for (&result, 0..) |*entry, index| entry.* = .{ .id = std.fmt.comptimePrint("model-{d}", .{index}), .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) };
+        break :blk result;
+    };
+    const menu: picker.Menu = .{ .entries = &entries };
     const Live = struct {
+        const Source = struct { revision: u64 = 0, menu: ?*const picker.Menu = &menu };
         fn read(raw: *anyopaque) ModelChoice.Snapshot {
-            const revision: *u64 = @ptrCast(@alignCast(raw));
-            return .{ .revision = revision.* };
+            const live: *Source = @ptrCast(@alignCast(raw));
+            return .{ .menu = live.menu, .revision = live.revision };
         }
     };
     var fixture: Fixture = .{};
@@ -1794,11 +1802,18 @@ test "Chat info standalone draw invalidation never falls through to enclosing pa
     var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 30 }, .cell_size = .{} };
     try page.openStandaloneChoice(&events, .model);
-    var revision: u64 = 0;
-    page.model_choice.source = .{ .context = &revision, .read = Live.read };
-    page.model_choice.revision = revision;
-    _ = try page.standaloneWidget().draw(ctx);
-    revision += 1;
+    var live: Live.Source = .{};
+    page.model_choice.source = .{ .context = &live, .read = Live.read };
+    page.model_choice.revision = live.revision;
+    const first = try page.standaloneWidget().draw(ctx);
+    try std.testing.expect(first.size.height > 0);
+    // A revision bump while the menu is still held rebinds the open picker: it stays open on the same menu.
+    live.revision += 1;
+    const rebound = try page.standaloneWidget().draw(ctx);
+    try std.testing.expect(rebound.size.height > 0);
+    try std.testing.expect(page.standaloneOpen());
+    // Releasing the held menu ends the borrow: the draw is empty and does not fall through to the page.
+    live.menu = null;
     const closed = try page.standaloneWidget().draw(ctx);
     try std.testing.expectEqual(@as(u16, 0), closed.size.height);
     try std.testing.expectEqual(@as(usize, 0), closed.buffer.len);
