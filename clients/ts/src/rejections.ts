@@ -31,6 +31,7 @@ export const REJECTION_SENTENCES: Readonly<Record<string, string>> = {
 	"missing_settings": "A new Session is missing a required setting.",
 	"model_capability_unavailable": "This Host does not serve the Session's required provider.",
 	"model_is_immutable": "This saved command was rejected when a Session could not change its model.",
+	"model_not_allowed": "The model is not allowed by the connection settings.",
 	"operation_resolved": "That Operation has already resolved.",
 	"parent_on_update": "spec.parent: an existing Session cannot change its parent. Nothing was changed.",
 	"parent_provider_forbidden": "A child Session always uses its parent's provider.",

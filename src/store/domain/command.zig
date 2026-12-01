@@ -291,6 +291,8 @@ pub const SubmitMessage = struct {
     input: Input,
     scratch: union { plain: MessageReads, receipt: creation_receipt_read.Row } = undefined,
     target: target_session.Result = null,
+    model_selection: *selected_model.Row = undefined,
+    selected_found: store_access.Found = .missing,
     creation: *configuration_domain.ConfigurationReads = undefined,
     creation_message: *MessageReads = undefined,
     applied: ?*const configuration_domain.Applied = null,
@@ -372,6 +374,10 @@ pub const SubmitMessage = struct {
             configuration_domain.prepareConfiguration(r, "", configuration, t.creation);
         } else {
             readTarget(r, command.session.slice(), &t.target);
+            if (session_id.valid(command.session.slice())) {
+                t.model_selection = try r.declarationArena().create(selected_model.Row);
+                r.readInto(selected_model, .{ .session = command.session.slice() }, t.model_selection, &t.selected_found);
+            }
             if (t.input.parts_saving == null) content_domain.lookup(r, &message.text);
         }
         return .{ .round = .facts };
@@ -402,6 +408,7 @@ pub const SubmitMessage = struct {
         if (command.configuration != null) return t.decideCreation(r);
         const session = command.session.slice();
         const target = t.target;
+        if (target != null and !t.selected_found.get()) return error.CorruptStore;
         const rejection: ?message_admission.Rejection = if (!session_id.valid(session))
             .invalid_session_reference
         else if (target == null)
@@ -417,6 +424,7 @@ pub const SubmitMessage = struct {
             .failed => |failed| return t.refuse(r, failed.skill.rejection(), failed.skill.bytes),
             .bound => |bound| message.bound = bound,
         };
+        if (!t.input.served.allowsModel(t.model_selection.provider.slice(), t.model_selection.model.slice())) return t.refuse(r, .model_not_allowed, null);
         if (target.?.archive_state == .archived) archive_membership.restore(r, target.?.session);
         t.head = target.?.session;
         return t.admit(r, null);
@@ -1980,6 +1988,13 @@ pub const PinSession = struct {
         return if (t.rejection) |code| .{ .rejected = .{ .replayed = false, .code = code } } else .{ .accepted = .{ .replayed = false, .pinned = t.input.command.pinned } };
     }
 };
+
+const selected_model = rsql.Read(.{
+    .sql = "SELECT provider,model FROM session WHERE session_ref=?1",
+    .Args = struct { session: []const u8 },
+    .Row = struct { provider: connection.Name, model: Bounded(@import("../../model_capability.zig").max_model_bytes) },
+    .cardinality = .optional,
+});
 
 const target_session = rsql.Read(.{
     .sql = "SELECT session_ref,workspace_key,next_position,@served(provider) AS served," ++ archive_membership.stateSql("session") ++ " AS archive_state FROM session WHERE session_ref=?1",
