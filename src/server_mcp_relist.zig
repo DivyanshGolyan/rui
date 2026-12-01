@@ -127,25 +127,24 @@ pub const Relist = struct {
         return earliest;
     }
 
-    pub fn startup(self: *Relist, io: std.Io, store: *store_module.Store, saved: ?*const tools.HostToolSet, stop: ?std.posix.fd_t) !void {
+    pub fn startup(self: *Relist, io: std.Io, store: *store_module.Store, saved: ?*const tools.HostToolSet, stop: ?*const std.atomic.Value(bool)) !void {
         var held: [hs.max_mcp_servers]bool = @splat(false);
         self.held = &held;
         defer self.held = null;
         for (0..self.servers.len) |index| _ = self.ask(index);
         while (true) {
+            if (stop) |cancel| if (cancel.load(.acquire)) return error.Stopped;
             var failure: ?anyerror = null;
             _ = self.service(store, offered.nowMs(io), &failure);
             if (failure) |err| return err;
             if (self.firstAttemptsEnded()) break;
-            var fds: [hs.max_mcp_servers + 1]std.posix.pollfd = undefined;
+            var fds: [hs.max_mcp_servers]std.posix.pollfd = undefined;
             var polled: usize = 0;
             for (self.pending[0..self.servers.len], held[0..self.servers.len]) |slot_pending, waiting| if (slot_pending) |pending| if (!waiting) {
                 fds[polled] = .{ .fd = pending.fd(), .events = pending.events(), .revents = 0 };
                 polled += 1;
             };
-            fds[polled] = .{ .fd = stop orelse -1, .events = std.posix.POLL.IN, .revents = 0 };
-            _ = std.posix.poll(fds[0 .. polled + 1], 100) catch {};
-            if (fds[polled].revents != 0) return error.Stopped;
+            _ = std.posix.poll(fds[0..polled], 100) catch {};
         }
         try self.publish(store, saved, held[0..self.servers.len]);
         const now_ms = offered.nowMs(io);

@@ -147,10 +147,12 @@ fn armShutdownAlarm() void {
 pub const StartupLifetime = struct {
     stop: std.atomic.Value(bool) = .init(false),
     closed: std.atomic.Value(bool) = .init(false),
+    deadline_armed: std.atomic.Value(bool) = .init(false),
+    lifetime: host_settings.Interface.Lifetime = .detached,
     thread: ?std.Thread = null,
 
     pub fn start(self: *StartupLifetime, lifetime: host_settings.Interface.Lifetime) !void {
-        self.* = .{};
+        self.* = .{ .lifetime = lifetime };
         child_exit_wake.install();
         StopSignals.install();
         errdefer {
@@ -178,15 +180,13 @@ pub const StartupLifetime = struct {
         const count = std.c.read(0, &bytes, bytes.len);
         if (count > 0 or (count < 0 and std.posix.errno(count) == .INTR)) return;
         self.closed.store(true, .release);
-        armShutdownAlarm();
+        self.armShutdownDeadline();
         StopSignals.handle(.HUP);
     }
 
-    fn handoff(self: *StartupLifetime, intake: *Intake) void {
-        self.stop.store(true, .release);
-        if (self.thread) |thread| thread.join();
-        self.thread = null;
-        if (self.closed.load(.acquire)) intake.deadline_armed = true else intake.stdin = 0;
+    fn armShutdownDeadline(self: *StartupLifetime) void {
+        if (self.lifetime != .stdin or self.deadline_armed.swap(true, .acq_rel)) return;
+        armShutdownAlarm();
     }
 
     pub fn deinit(self: *StartupLifetime) void {
@@ -196,6 +196,27 @@ pub const StartupLifetime = struct {
         child_exit_wake.restore();
     }
 };
+
+test "stdin lifetime arms one deadline across repeated stop requests" {
+    const pid = std.c.fork();
+    try std.testing.expect(pid >= 0);
+    if (pid == 0) {
+        var detached: StartupLifetime = .{};
+        detached.armShutdownDeadline();
+        if (std.c.alarm(0) != 0) std.c._exit(1);
+        var lifetime: StartupLifetime = .{ .lifetime = .stdin };
+        lifetime.armShutdownDeadline();
+        const first = std.c.alarm(3);
+        if (first == 0 or first > product_defaults.host_shutdown_seconds) std.c._exit(2);
+        lifetime.armShutdownDeadline();
+        const remaining = std.c.alarm(0);
+        if (remaining == 0 or remaining > 3) std.c._exit(3);
+        std.c._exit(0);
+    }
+    var status: c_int = 0;
+    try std.testing.expectEqual(pid, std.c.waitpid(pid, &status, 0));
+    try std.testing.expectEqual(@as(c_int, 0), status);
+}
 
 const Intake = struct {
     facts: Facts,
@@ -210,9 +231,7 @@ const Intake = struct {
     workers: [2]Worker = undefined,
     threads: [2]std.Thread = undefined,
     started: usize = 0,
-    stdin: ?std.posix.fd_t = null,
-    lifetime: host_settings.Interface.Lifetime = .detached,
-    deadline_armed: bool = false,
+    lifetime: ?*StartupLifetime = null,
     lines: line_intake.Pool = .{},
 
     const Facts = struct {
@@ -764,23 +783,6 @@ const Intake = struct {
         }
     }
 
-    fn readStdin(self: *Intake) void {
-        var bytes: [256]u8 = undefined;
-        const count = std.c.read(self.stdin.?, &bytes, bytes.len);
-        if (count > 0) return;
-        if (count < 0 and std.posix.errno(count) == .INTR) return;
-        self.stdin = null;
-        self.probes.traceSubject("launch_stdin_closed", "host", "launch");
-        self.armShutdownDeadline();
-        _ = self.lifecycle.stopAsked();
-    }
-
-    fn armShutdownDeadline(self: *Intake) void {
-        if (self.lifetime != .stdin or self.deadline_armed) return;
-        self.deadline_armed = true;
-        armShutdownAlarm();
-    }
-
     fn serveLineWake(self: *Intake) void {
         var bytes: [256]u8 = undefined;
         var woke = false;
@@ -805,7 +807,7 @@ const Intake = struct {
             self.serveLineWake();
             StopSignals.apply(self.lifecycle);
             if (self.lifecycle.stopping()) {
-                self.armShutdownDeadline();
+                if (self.lifetime) |lifetime| lifetime.armShutdownDeadline();
                 for (self.exchanges.items) |exchange| exchange.retireUnhanded();
             }
             self.serviceWorkers();
@@ -868,7 +870,6 @@ const Intake = struct {
             const lines_base = self.polls.items.len;
             try self.lines.appendPolls(self.facts.allocator, &self.polls, nowNs(self.facts.io) / std.time.ns_per_ms);
             const lines_end = self.polls.items.len;
-            try self.polls.append(self.facts.allocator, .{ .fd = self.stdin orelse -1, .events = std.posix.POLL.IN, .revents = 0 });
             self.serviceWorkers();
             for (self.exchanges.items) |exchange| {
                 if (exchange.state == .working) continue;
@@ -881,7 +882,6 @@ const Intake = struct {
             const count = std.c.poll(self.polls.items.ptr, @intCast(self.polls.items.len), wait_ms);
             if (count < 0 and std.posix.errno(count) != .INTR) return error.IntakePollFailed;
             self.lines.service(self.polls.items[lines_base..lines_end], nowNs(self.facts.io) / std.time.ns_per_ms);
-            if (self.polls.items[self.polls.items.len - 1].revents != 0) self.readStdin();
             for (self.exchanges.items, self.polls.items[2..][0..self.exchanges.items.len]) |exchange, poll| {
                 if (poll.revents == 0) continue;
                 switch (exchange.state) {
@@ -1024,7 +1024,7 @@ fn reserveMcpDescriptors(requirement: *descriptor_capacity.Requirement) !void {
     requirement.total = try std.math.add(usize, requirement.total, sockets);
 }
 
-noinline fn offerMcpTools(io: std.Io, scratch: std.mem.Allocator, storage: *store_module.Store, relist_owner: *server_mcp_relist.Relist, stop: ?std.posix.fd_t) !void {
+noinline fn offerMcpTools(io: std.Io, scratch: std.mem.Allocator, storage: *store_module.Store, relist_owner: *server_mcp_relist.Relist, stop: ?*const std.atomic.Value(bool)) !void {
     var arena: std.heap.ArenaAllocator = .init(scratch);
     defer arena.deinit();
     var saved = try storage.readHostToolSet(arena.allocator());
@@ -1256,7 +1256,7 @@ fn serveOpened(
     readiness_owned: *bool,
     startup_lifetime: *StartupLifetime,
 ) !void {
-    if (mcp_relist) |owner| try offerMcpTools(io, allocator, storage, owner, if (settings.interface.lifetime.value == .stdin) 0 else null);
+    if (mcp_relist) |owner| try offerMcpTools(io, allocator, storage, owner, startup_lifetime.cancellation());
     try storage.validateRetryWaits(limits.retry_waits_ms);
     try lease.prepareForServing(hooks.fails(.startup_cleanup));
     host_endpoint.sweepNeighbors(allocator, endpoint);
@@ -1360,7 +1360,7 @@ fn serveOpened(
     intake.lines.attach(intake.wake[1], settings.interface.line_capacity.value);
     intake.lines.subscribe(storage.commitSubscriber());
     defer line_intake.Pool.unsubscribe(storage.commitSubscriber());
-    intake.lifetime = settings.interface.lifetime.value;
+    intake.lifetime = startup_lifetime;
     StopSignals.attach(intake.wake[1]);
     defer StopSignals.detach();
     if (comptime test_pause.enabled) if (pause_adapter) |adapter| try adapter.waitStart();
@@ -1412,7 +1412,6 @@ fn serveOpened(
         lifecycle.attachDiagnostics(writer);
     }
 
-    if (intake.lifetime == .stdin) startup_lifetime.handoff(&intake);
     return intake.run(&listener, &listener_open, endpoint);
 }
 
@@ -3120,17 +3119,12 @@ test "Host settings fields decide fenced MySQL shutdown once at the return bound
                     _ = host.lifecycle.advance(.stopping);
                     var replies = Replies.init(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), &execution_state);
                     var intake = Intake.parts(server_replies.testing_parts.sharedOf(&host), server_replies.testing_parts.factsOf(&host), host.limits.client_send_buffer_bytes, &replies);
-                    intake.lifetime = lifetime;
-                    intake.deadline_armed = true;
+                    var startup_lifetime: StartupLifetime = .{ .lifetime = lifetime, .deadline_armed = .init(true) };
+                    intake.lifetime = &startup_lifetime;
                     for (&intake.workers) |*worker| worker.* = .{ .owner = &intake };
                     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &intake.wake));
                     try setNonblocking(intake.wake[0]);
                     defer intake.deinit();
-                    var stdin: [2]c_int = undefined;
-                    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&stdin));
-                    defer _ = std.c.close(stdin[0]);
-                    _ = std.c.close(stdin[1]);
-                    intake.stdin = stdin[0];
                     var listener = try endpoint.listen(.{ .kernel_backlog = 8 });
                     var open = true;
                     defer if (open) listener.deinit(io);

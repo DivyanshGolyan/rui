@@ -324,10 +324,36 @@ test "HST connections: SH-154 a sign-in connection seals only at the Adapter's e
     }
 }
 
+test "HST connections: command key admission preserves the command without executing it" {
+    const gpa = std.testing.allocator;
+    const io = std.testing.io;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const root = try dir.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const command = try std.fmt.allocPrint(gpa, "touch {s}/executed", .{root});
+    defer gpa.free(command);
+    const source = try std.fmt.allocPrint(gpa, "{{\"kind\":\"command\",\"command\":\"{s}\"}}", .{command});
+    defer gpa.free(source);
+    const entry = try replaced(gpa, alpha_connection, "{\"kind\":\"saved\"}", source);
+    defer gpa.free(entry);
+    const settings_text = try connectionDocument(gpa, &.{entry});
+    defer gpa.free(settings_text);
+    const settings = try gpa.create(hs.Settings);
+    defer gpa.destroy(settings);
+    settings.* = .{};
+    defer settings.deinit();
+    var failure: start_report.Failure = .init(.settings_invalid, "");
+    try hs.apply(settings, gpa, settings_text, .file, checks, &failure);
+    try hs.anchor(settings, "/tmp/host-settings");
+    _ = try hs.seal(settings, &failure);
+    try std.testing.expectEqualStrings(command, settings.connections.entries[0].value.credential.key.source.command);
+    try std.testing.expectError(error.FileNotFound, dir.dir.access(io, "executed", .{}));
+}
+
 test "HST connections: SH-154 seal refuses each shape this Rui version does not serve, by name" {
     const gpa = std.testing.allocator;
     const cases = [_]struct { from: []const u8, to: []const u8, field: []const u8 }{
-        .{ .from = "{\"kind\":\"saved\"}", .to = "{\"kind\":\"command\",\"command\":\"printf x\"}", .field = "credential.source" },
         .{ .from = "\"placement\":\"bearer\"", .to = "\"placement\":\"x-api-key\"", .field = "credential" },
         .{ .from = "\"credential\":{\"kind\":\"key\",\"source\":{\"kind\":\"saved\"},\"placement\":\"bearer\"}", .to = "\"credential\":{\"kind\":\"openai-device\",\"client_id\":\"app_x\",\"audience\":\"https://alpha.example/v1\"}", .field = "credential" },
         .{ .from = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", .to = "\"formats\":[{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":false}]", .field = "formats" },

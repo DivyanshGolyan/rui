@@ -11,8 +11,8 @@ pub fn helper(io: std.Io, env: *const std.process.Environ.Map, argv: []const []c
     return helperWithClock(io, env, argv, output, deadline, cancel, RealHelperClock{}, options);
 }
 
-const RealHelperClock = struct {
-    fn now(_: RealHelperClock, io: std.Io, clock: std.Io.Clock) std.Io.Timestamp {
+pub const RealHelperClock = struct {
+    pub fn now(_: RealHelperClock, io: std.Io, clock: std.Io.Clock) std.Io.Timestamp {
         return clock.now(io);
     }
 };

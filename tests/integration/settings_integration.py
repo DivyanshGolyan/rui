@@ -19,6 +19,7 @@ import host_process
 import model_fixture as model
 import os_semantics
 from command_key_cases import command_key_cases
+from stdin_lifetime_cases import run as stdin_lifetime_cases
 from preset_creation_cases import preset_creation
 from empty_creation_cases import empty_creation
 from preferences_bridge_cases import preferences_bridge
@@ -409,6 +410,7 @@ def main(network, ci):
     token_endpoint_refusals(root)
     credential_location_matrix()
     command_key_cases(RUI)
+    stdin_lifetime_cases(RUI)
     signin_dispatch_matrix()
 
     other = root / "other"
