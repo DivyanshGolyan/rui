@@ -63,11 +63,12 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     children[0] = .{ .origin = .{ .row = 0, .col = at.x }, .surface = content };
     const status_row = content.size.height + facts_rows;
     if (facts_drawn) {
-        // On the edge the footer runs from the box's left corner to the cell before its right corner, over the box's bottom edge row.
+        // On the edge the footer runs over the box's bottom edge row from the cell after its ╰ to the cell before its ─╯.
         const facts_row = if (on_edge) content.size.height -| 1 else content.size.height;
-        const facts_width = if (on_edge) at.width -| 2 else at.width;
+        const facts_x = at.x + @intFromBool(on_edge);
+        const facts_width = if (on_edge) at.width -| 3 else at.width;
         const row = ctx.withConstraints(.{ .width = facts_width, .height = 1 }, .{ .width = facts_width, .height = 1 });
-        children[1] = .{ .origin = .{ .row = facts_row, .col = at.x }, .surface = try self.facts.draw(row) };
+        children[1] = .{ .origin = .{ .row = facts_row, .col = facts_x }, .surface = try self.facts.draw(row) };
     }
     if (status) |drawn| children[1 + @as(usize, @intFromBool(facts_drawn))] = .{ .origin = .{ .row = status_row, .col = at.x }, .surface = drawn };
     return .{ .widget = self.widget(), .size = .{ .width = size.width, .height = content.size.height + footer_rows }, .buffer = &.{}, .children = children };
@@ -93,7 +94,8 @@ test "InputArea seats the footer on the composer's bottom edge and lets a notice
         try std.testing.expectEqual(@as(u16, 3), box);
         try std.testing.expectEqual(box + 1, idle.size.height);
         try std.testing.expectEqual(@as(i17, box - 1), idle.children[1].origin.row);
-        try std.testing.expectEqual(@as(i17, 0), idle.children[1].origin.col);
+        // On the edge the footer starts the cell after the box's ╰, so it sits in column 1.
+        try std.testing.expectEqual(@as(i17, 1), idle.children[1].origin.col);
         try std.testing.expectEqualStrings("n", idle.children[1].surface.readCell(0, 0).char.grapheme);
         try std.testing.expectEqual(@as(i17, box), idle.children[2].origin.row);
         try std.testing.expectEqualStrings("e", idle.children[2].surface.readCell(0, 0).char.grapheme);
@@ -115,8 +117,8 @@ test "InputArea seats the footer on the composer's bottom edge and lets a notice
     const box = small.children[0].surface.size.height;
     try std.testing.expectEqual(@as(u16, 3), box);
     try std.testing.expectEqual(box + 1, small.size.height);
-    // "six" starts at the box's left edge, so its third letter is at column 2.
-    try std.testing.expectEqualStrings("x", small.children[0].surface.readCell(2, 1).char.grapheme);
+    // "six" starts at the box's text column (2, past the side line and its ground), so its third letter is at column 4.
+    try std.testing.expectEqualStrings("x", small.children[0].surface.readCell(4, 1).char.grapheme);
     try std.testing.expectEqualStrings("n", small.children[1].surface.readCell(0, 0).char.grapheme);
     try std.testing.expectEqualStrings("N", small.children[2].surface.readCell(0, 0).char.grapheme);
 }
@@ -215,10 +217,10 @@ test "InputArea sets its box and footer on the feed column and leaves the cells 
     try std.testing.expectEqual(@as(u16, 40), idle.children[0].surface.size.width);
     try std.testing.expectEqualStrings("╮", idle.children[0].surface.readCell(39, 0).char.grapheme);
     try std.testing.expectEqualStrings("╯", idle.children[0].surface.readCell(39, 2).char.grapheme);
-    try std.testing.expectEqual(@as(i17, 10), idle.children[1].origin.col);
+    try std.testing.expectEqual(@as(i17, 11), idle.children[1].origin.col);
     try std.testing.expectEqual(@as(i17, 2), idle.children[1].origin.row);
-    // The footer is inline on the bottom rule: it leaves two cells for the rule's "─" and the closing "╯".
-    try std.testing.expectEqual(@as(u16, 38), idle.children[1].surface.size.width);
+    // The footer is inline on the bottom rule: it starts after the "╰" and leaves two cells for the rule's "─" and the closing "╯".
+    try std.testing.expectEqual(@as(u16, 37), idle.children[1].surface.size.width);
     try std.testing.expectEqualStrings("─", idle.children[0].surface.readCell(38, 2).char.grapheme);
 }
 
@@ -263,8 +265,8 @@ test "InputArea approval has one document title above a choice between composer 
         try std.testing.expectEqual(null, card.choice_row);
         const composed = drafting.children[0].surface.children[1];
         try std.testing.expect(composed.surface.widget.eql(input.composer.widget()));
-        // The caret is after the four letters of "kept", which start at the box's left edge.
-        try std.testing.expectEqual(@as(u16, 4), composed.surface.cursor.?.col);
+        // The caret is after the four letters of "kept", which start two columns in, after the box's left "│" and padding.
+        try std.testing.expectEqual(@as(u16, 6), composed.surface.cursor.?.col);
         try std.testing.expect(composed.origin.row > 0);
         try std.testing.expectEqualStrings("kept draft", editor.text());
         _ = consent.route(.escape);
@@ -287,7 +289,7 @@ test "InputArea has no empty status row under the footer on the box's bottom edg
         try std.testing.expectEqual(@as(u16, 3), idle.size.height);
         try std.testing.expectEqual(@as(usize, 2), idle.children.len);
         try std.testing.expectEqual(@as(i17, 2), idle.children[1].origin.row);
-        try std.testing.expectEqual(@as(i17, 0), idle.children[1].origin.col);
+        try std.testing.expectEqual(@as(i17, 1), idle.children[1].origin.col);
         notice.text = "Copied 12 lines";
         const noticed = try input.widget().draw(ctx);
         try std.testing.expectEqual(@as(u16, 4), noticed.size.height);
@@ -311,7 +313,7 @@ test "InputArea puts the status rows under the footer, which stays on the box's 
     try std.testing.expectEqual(@as(u16, 3), box);
     try std.testing.expectEqual(box + 2, drawn.size.height);
     try std.testing.expectEqual(@as(i17, box - 1), drawn.children[1].origin.row);
-    try std.testing.expectEqual(@as(i17, 0), drawn.children[1].origin.col);
+    try std.testing.expectEqual(@as(i17, 1), drawn.children[1].origin.col);
     try std.testing.expectEqualStrings("f", drawn.children[1].surface.readCell(0, 0).char.grapheme);
     try std.testing.expectEqual(@as(i17, box), drawn.children[2].origin.row);
     try std.testing.expectEqualStrings("!", drawn.children[2].surface.readCell(0, 1).char.grapheme);
@@ -330,7 +332,7 @@ test "InputArea a modal footer replaces status and sits on the box's bottom edge
         try std.testing.expectEqual(box, drawn.size.height);
         try std.testing.expectEqual(@as(usize, 2), drawn.children.len);
         try std.testing.expectEqual(@as(i17, box - 1), drawn.children[1].origin.row);
-        try std.testing.expectEqual(@as(i17, 0), drawn.children[1].origin.col);
+        try std.testing.expectEqual(@as(i17, 1), drawn.children[1].origin.col);
         try std.testing.expectEqual(@as(u16, 1), drawn.children[1].surface.size.height);
     }
 }
@@ -373,7 +375,7 @@ test "InputArea footer lands on the box's bottom edge only without a card, and s
         try std.testing.expectEqual(1 + @as(usize, @intFromBool(facts_drawn)) + @as(usize, @intFromBool(status_rows > 0)), drawn.children.len);
         if (on_edge) {
             try std.testing.expectEqual(@as(i17, box - 1), drawn.children[1].origin.row);
-            try std.testing.expectEqual(@as(i17, 0), drawn.children[1].origin.col);
+            try std.testing.expectEqual(@as(i17, 1), drawn.children[1].origin.col);
         }
         try std.testing.expectEqualStrings("kept", editor.text());
     };

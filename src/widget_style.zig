@@ -13,20 +13,22 @@ pub fn line(caps: Caps, which: Line) vaxis.Cell {
     return rule.cell(caps.unicode, which, of(caps, .{ .colour = .rule }));
 }
 
-/// A line of the open box: the thread colour, or indigo while `lit` (the keyboard is here).
+/// A line of the composer's box: the thread colour, or indigo while `lit` (the keyboard is here).
 pub fn frame(caps: Caps, which: rule.Line, lit: bool) vaxis.Cell {
     return rule.cell(caps.unicode, which, of(caps, .{ .colour = if (lit) .ink else .rule }));
 }
 
 test "frame cells are the box glyph for each line, indigo when lit and thread-coloured otherwise" {
-    const lines = [_]rule.Line{ .horizontal, .vertical, .top_right, .bottom_right };
+    const lines = std.enums.values(rule.Line);
     for (std.enums.values(Caps.Depth)) |depth| for ([_]bool{ false, true }) |unicode| for ([_]bool{ false, true }) |lit| for (lines) |which| {
         const caps: Caps = .{ .depth = depth, .unicode = unicode };
         const cell = frame(caps, which, lit);
         const glyph: []const u8 = switch (which) {
             .horizontal => if (unicode) "─" else "-",
             .vertical => if (unicode) "│" else "|",
+            .top_left => if (unicode) "╭" else "+",
             .top_right => if (unicode) "╮" else "+",
+            .bottom_left => if (unicode) "╰" else "+",
             .bottom_right => if (unicode) "╯" else "+",
         };
         try std.testing.expectEqualStrings(glyph, cell.char.grapheme);
@@ -45,7 +47,9 @@ test "line rules are solid in the thread colour in every capability" {
             const glyph = switch (which) {
                 .horizontal => if (unicode) "─" else "-",
                 .vertical => if (unicode) "│" else "|",
+                .top_left => if (unicode) "╭" else "+",
                 .top_right => if (unicode) "╮" else "+",
+                .bottom_left => if (unicode) "╰" else "+",
                 .bottom_right => if (unicode) "╯" else "+",
             };
             try std.testing.expectEqualStrings(glyph, cell.char.grapheme);
