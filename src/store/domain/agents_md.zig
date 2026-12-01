@@ -24,33 +24,11 @@ pub const Candidate = struct {
 };
 
 /// A capture's key: MySQL cannot index a directory path of up to 4 KiB, so rows are found by its digest.
-fn directoryDigest(directory: []const u8) [32]u8 {
+pub fn directoryDigest(directory: []const u8) [32]u8 {
     return content_string.digest(directory);
 }
 
-/// How many captured directories the Host's pre-filter reads; past it, the writer's own check still decides.
-pub const shown_limit = 64;
-
-/// The Host's pre-filter: the Session's Workspace and the directories it already captured, at most `shown_limit`.
-pub const Shown = struct {
-    directories: [shown_limit][32]u8 = undefined,
-    count: usize = 0,
-
-    pub fn has(shown: *const Shown, directory: []const u8) bool {
-        const wanted = directoryDigest(directory);
-        for (shown.directories[0..shown.count]) |*one| if (std.mem.eql(u8, one, &wanted)) return true;
-        return false;
-    }
-
-    pub fn visit(shown: *Shown, row: *const shown_directories.Row) bool {
-        if (shown.count == shown_limit) return false;
-        shown.directories[shown.count] = row.directory_digest;
-        shown.count += 1;
-        return true;
-    }
-};
-
-/// The Session's Workspace, which the Message doors read the AGENTS.md chain for.
+/// The Session's Workspace, whose AGENTS.md chain the Message doors read.
 pub const workspace = rsql.Read(.{
     .sql = "SELECT s.workspace FROM session s WHERE s.session_ref=?1",
     .Args = struct { session: []const u8 },
@@ -58,14 +36,8 @@ pub const workspace = rsql.Read(.{
     .cardinality = .optional,
 });
 
-pub const shown_directories = rsql.Read(.{
-    .sql = "SELECT c.directory_digest FROM agents_md_capture c WHERE c.session_ref=?1 ORDER BY c.sequence",
-    .Args = struct { session: []const u8 },
-    .Row = struct { directory_digest: [32]u8 },
-    .cardinality = .each,
-});
-
-/// The writer's check for one candidate. PR 1 captures a directory once; PR 3 widens this to "its text changed".
+/// Whether the Session captured a directory: the writer's check for one candidate, and the Host's pre-filter before it
+/// opens a file. PR 1 captures a directory once; PR 3 widens this to "its text changed".
 pub const captured = rsql.Read(.{
     .sql = "SELECT 1 AS captured FROM agents_md_capture c WHERE c.session_ref=?1 AND c.directory_digest=?2 LIMIT 1",
     .Args = struct { session: []const u8, directory_digest: [32]u8 },

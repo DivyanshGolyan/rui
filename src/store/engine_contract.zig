@@ -1948,12 +1948,14 @@ fn skillTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_test
     meter.start();
     const saved = try replies.keep(storage.readSkills(arena.allocator(), session.slice()));
     try meter.stop(.readSkills);
-    const agents_md = try arena.allocator().create(Store.AgentsMdState);
-    agents_md.* = .{};
+    const agents_md = try arena.allocator().create(Store.AgentsMdQuery);
+    const agents_md_domain = @import("domain/agents_md.zig");
+    var shown: [3]Store.AgentsMdCaptured = undefined;
+    agents_md.* = .{ .directories = &.{ agents_md_domain.directoryDigest("/a"), agents_md_domain.directoryDigest("/a/b"), agents_md_domain.directoryDigest("/c") }, .captured = &shown };
     meter.start();
     try replies.keep(storage.readAgentsMd(session.slice(), agents_md));
     try meter.stop(.readAgentsMd);
-    try std.testing.expectEqual(@as(usize, 0), agents_md.shown.count);
+    for (0..shown.len) |index| try std.testing.expect(!agents_md.isCaptured(index));
     try std.testing.expectEqual(@as(usize, 1), saved.catalog.entries.len);
     try std.testing.expectEqualStrings("demo", saved.catalog.entries[0].name);
     try std.testing.expectEqualStrings("/budget/demo/SKILL.md", saved.catalog.entries[0].path);

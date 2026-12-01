@@ -596,29 +596,38 @@ pub const Store = struct {
         out.catalog = try skills_domain.read(a, allocator, session);
     }
 
-    pub const AgentsMdState = struct {
+    pub const AgentsMdCaptured = agents_md_domain.captured.Result;
+
+    /// A Host door's question before it reads AGENTS.md files: the Session's Workspace, and which of `directories`
+    /// (digests from `agentsMdDigest`) the Session already captured, `captured[i]` answering `directories[i]`.
+    pub const AgentsMdQuery = struct {
         workspace: Bounded(workspace_path.max_bytes) = .{ .len = 0 },
-        shown: agents_md_domain.Shown = .{},
+        directories: []const [32]u8 = &.{},
+        captured: []AgentsMdCaptured = &.{},
+
+        pub fn isCaptured(query: *const AgentsMdQuery, index: usize) bool {
+            return query.captured[index] != null;
+        }
     };
 
-    /// The Session's Workspace and the directories whose AGENTS.md it already captured, for a Message door's pre-filter.
-    pub fn readAgentsMd(self: *Store, session: []const u8, out: *AgentsMdState) !void {
-        try self.queue().run(readAgentsMdHeld, .{ self, session, out });
+    pub fn readAgentsMd(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
+        std.debug.assert(query.directories.len == query.captured.len);
+        try self.queue().run(readAgentsMdHeld, .{ self, session, query });
     }
 
-    fn readAgentsMdHeld(self: *Store, session: []const u8, out: *AgentsMdState) !void {
+    fn readAgentsMdHeld(self: *Store, session: []const u8, query: *AgentsMdQuery) !void {
         const entry = try enter(self, .none);
         defer entry.release();
         var access: Access(.read, error{SessionNotFound}) = .open(&entry);
         defer access.deinit();
-        return entry.finish(error{SessionNotFound}, readAgentsMdOn(&access, session, out));
+        return entry.finish(error{SessionNotFound}, readAgentsMdOn(&access, session, query));
     }
 
-    fn readAgentsMdOn(a: anytype, session: []const u8, out: *AgentsMdState) !void {
-        var row: agents_md_domain.workspace.Row = .{ .workspace = &out.workspace };
+    fn readAgentsMdOn(a: anytype, session: []const u8, query: *AgentsMdQuery) !void {
+        var row: agents_md_domain.workspace.Row = .{ .workspace = &query.workspace };
         var found: store_access.Found = .missing;
         a.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
-        a.readEach(agents_md_domain.shown_directories, .{ .session = session }, agents_md_domain.shown_limit, &out.shown);
+        for (query.directories, query.captured) |digest, *captured| a.read(agents_md_domain.captured, .{ .session = session, .directory_digest = digest }, captured);
         try a.run();
         if (!found.get()) return error.SessionNotFound;
     }

@@ -6,6 +6,7 @@ const store_testing = @import("../testing.zig");
 const skills_domain = @import("../domain/skills.zig");
 const command_domain = @import("../domain/command.zig");
 const shared_fixtures = @import("../tests.zig");
+const agents_md_domain = @import("../domain/agents_md.zig");
 
 const Message = struct { key: []const u8, text: []const u8, capture: skills_domain.MessageCapture };
 
@@ -19,6 +20,25 @@ fn offer(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, message
     defer command.removeTemporaryContent(std.testing.io) catch unreachable;
     return storage.submitMessageCapturedSkills(&command, null, null, &message.capture, .{});
 }
+
+/// Asks the Store which of up to four directories a Session captured.
+const Captured = struct {
+    digests: [4][32]u8 = undefined,
+    found: [4]agents_md_domain.captured.Result = undefined,
+    query: Store.AgentsMdQuery = .{},
+
+    fn read(captured: *Captured, storage: *Store, session: []const u8, directories: []const []const u8) !void {
+        for (directories, captured.digests[0..directories.len]) |directory, *digest| digest.* = agents_md_domain.directoryDigest(directory);
+        captured.query = .{ .directories = captured.digests[0..directories.len], .captured = captured.found[0..directories.len] };
+        try storage.readAgentsMd(session, &captured.query);
+    }
+
+    fn flags(captured: *const Captured, comptime count: usize) [count]bool {
+        var out: [count]bool = undefined;
+        for (&out, 0..) |*flag, index| flag.* = captured.query.isCaptured(index);
+        return out;
+    }
+};
 
 fn captures(storage: *Store, session: []const u8) !u64 {
     return store_testing.queryU64(storage, "SELECT count(*) FROM agents_md_capture WHERE session_ref=?1", .{session});
@@ -34,12 +54,13 @@ test "agents md captures save once per directory and show ahead of the next requ
             defer storage.close() catch unreachable;
             const session = try store_testing.configureTestSession(&storage, "agents-config");
 
-            var before: Store.AgentsMdState = .{};
-            try storage.readAgentsMd(session.slice(), &before);
-            try std.testing.expectEqual(@as(usize, 0), before.shown.count);
-            try std.testing.expect(before.workspace.len != 0);
-            var missing: Store.AgentsMdState = .{};
-            try std.testing.expectError(error.SessionNotFound, storage.readAgentsMd("zzzzzz", &missing));
+            const asked = [_][]const u8{ "/repo", "/repo/sub", "/repo/sub/deeper", "/repo/other" };
+            var before: Captured = .{};
+            try before.read(&storage, session.slice(), &asked);
+            try std.testing.expectEqual([_]bool{ false, false, false, false }, before.flags(asked.len));
+            try std.testing.expect(before.query.workspace.len != 0);
+            var missing: Captured = .{};
+            try std.testing.expectError(error.SessionNotFound, missing.read(&storage, "zzzzzz", &asked));
 
             const root = "# AGENTS.md instructions for /repo\n\n<INSTRUCTIONS>\nroot\n</INSTRUCTIONS>";
             const sub = "# AGENTS.md instructions for /repo/sub\n\n<INSTRUCTIONS>\nsub\n</INSTRUCTIONS>";
@@ -53,11 +74,9 @@ test "agents md captures save once per directory and show ahead of the next requ
             } } });
             try std.testing.expectEqual(@as(u64, 3), try store_testing.queryU64(&storage, "SELECT count(*) FROM agents_md_capture WHERE session_ref=?1", .{session.slice()}));
 
-            var after: Store.AgentsMdState = .{};
-            try storage.readAgentsMd(session.slice(), &after);
-            try std.testing.expectEqual(@as(usize, 3), after.shown.count);
-            for ([_][]const u8{ "/repo", "/repo/sub", "/repo/sub/deeper" }) |directory| try std.testing.expect(after.shown.has(directory));
-            try std.testing.expect(!after.shown.has("/repo/other"));
+            var after: Captured = .{};
+            try after.read(&storage, session.slice(), &asked);
+            try std.testing.expectEqual([_]bool{ true, true, true, false }, after.flags(asked.len));
 
             _ = (try storage.admitNextModelAttempt(.{})).?;
             const Entry = struct { kind: u64, bytes: []const u8 };
@@ -195,6 +214,33 @@ test "agents md files a Bash call reached roll back with its result" {
             try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
             try std.testing.expectEqual(@as(u64, 0), try captures(&storage, call.session));
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM action_operation WHERE action_id=?1 AND resolution_code IS NOT NULL", .{call.action.action_id}));
+        }
+    }.run);
+}
+
+test "agents md the Store answers for every captured directory, however many the Session holds" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try store_testing.configureTestSession(&storage, "agents-many-config");
+            var directories: [70][8]u8 = undefined;
+            var candidates: [70]agents_md_domain.Candidate = undefined;
+            for (&directories, &candidates, 0..) |*directory, *candidate, index| {
+                directory.* = "/dir-000".*;
+                _ = std.fmt.bufPrint(directory[5..], "{d:0>3}", .{index}) catch unreachable;
+                candidate.* = .{ .directory = directory, .text = directory };
+            }
+            try submit(&storage, &tmp, session.slice(), .{ .key = "agents-many", .text = "many", .capture = .{ .bound = .{ .agents_md = &candidates } } });
+            try std.testing.expectEqual(@as(u64, 70), try captures(&storage, session.slice()));
+            var answer: Captured = .{};
+            try answer.read(&storage, session.slice(), &.{ &directories[0], &directories[63], &directories[64], &directories[69] });
+            try std.testing.expectEqual([_]bool{ true, true, true, true }, answer.flags(4));
+            try answer.read(&storage, session.slice(), &.{ &directories[69], "/dir-070", &directories[0], "/dir-071" });
+            try std.testing.expectEqual([_]bool{ true, false, true, false }, answer.flags(4));
         }
     }.run);
 }

@@ -25,6 +25,7 @@ pub const Props = struct {
     tail: ?vxfw.Widget = null,
     latest_ending: ?resident.LatestEnding = null,
     retry_actionable: bool = false,
+    steps_running: bool = false,
 };
 
 const Look = struct {
@@ -66,13 +67,14 @@ pub const Handler = struct {
     on_notice: *const fn (*anyopaque, *vxfw.EventContext, []const u8) anyerror!void,
     on_scroll: *const fn (*anyopaque, *vxfw.EventContext, up: bool) anyerror!void,
     on_click: ?*const fn (*anyopaque, *vxfw.EventContext, resident.Point) anyerror!void = null,
+    on_fold: ?*const fn (*anyopaque, *vxfw.EventContext, resident.FoldHit) anyerror!void = null,
     on_retry: ?*const fn (*anyopaque, *vxfw.EventContext) anyerror!void = null,
     quote: ?struct {
         begin: *const fn (*anyopaque) ?SessionInput.Insertion,
         insert: *const fn (*anyopaque, *vxfw.EventContext, SessionInput.Insertion, []const u8) anyerror!void,
     } = null,
 };
-pub const Openable = union(enum) { message: View.Collapsed, session: [6]u8, tool: resident.Key };
+pub const Openable = union(enum) { message: View.Collapsed, session: [6]u8, tool: resident.Key, fold: resident.FoldHit };
 const Cell = struct { row: i32, col: i32 };
 const Spot = struct { start: resident.Point, end: resident.Point };
 const QuoteFrame = struct {
@@ -124,19 +126,24 @@ pub fn present(self: *Self, props: Props) void {
 }
 
 pub fn presentation(self: *const Self) resident.Presentation {
-    return .{ .latest_ending = self.props.latest_ending, .retry_actionable = self.props.retry_actionable, .message_note = self.props.message_note };
+    return .{ .latest_ending = self.props.latest_ending, .retry_actionable = self.props.retry_actionable, .message_note = self.props.message_note, .unicode = self.props.caps.unicode, .steps_running = self.props.steps_running };
 }
 
 fn layout(self: *const Self) viewport.Layout {
     return .{ .width = @max(1, self.size.width), .method = self.look.method };
 }
 
+/// The entries the anchor reads; every read of the anchor goes through the window's one normalization.
+fn laidEntries(self: *const Self) []const Feed.Entry {
+    return self.window.anchored(self.anchor, self.layout(), self.presentation());
+}
+
 pub fn need(self: *Self) Feed.Need {
-    return self.anchor.need(self.window.layoutEntriesWith(self.layout(), self.presentation()), self.size.height, self.window.edges());
+    return self.anchor.need(self.laidEntries(), self.size.height, self.window.edges());
 }
 
 pub fn scroll(self: *Self, rows: i32) void {
-    self.anchor.scroll(self.window.layoutEntriesWith(self.layout(), self.presentation()), self.size.height, rows, self.window.edges());
+    self.anchor.scroll(self.laidEntries(), self.size.height, rows, self.window.edges());
 }
 
 pub fn dragging(self: *const Self) bool {
@@ -274,18 +281,19 @@ pub fn toolAt(self: *const Self, point: resident.Point) ?resident.Key {
 
 pub fn openable(self: *Self, gpa: std.mem.Allocator) !?Openable {
     if (self.drawn.width == 0 or self.drawn.height == 0) return null;
-    const cells = try gpa.alloc(vaxis.Cell, self.drawn.width);
-    defer gpa.free(cells);
-    const positions = try gpa.alloc(?viewport.Position, self.drawn.height);
-    defer gpa.free(positions);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const cells = try scratch.allocator().alloc(vaxis.Cell, self.drawn.width);
+    const positions = try scratch.allocator().alloc(?viewport.Position, self.drawn.height);
     var rows = self.laidRows();
     for (positions) |*position| position.* = rows.next() orelse null;
     var row: u16 = self.drawn.height;
     while (row > 0) {
         row -= 1;
         const position = positions[row] orelse continue;
+        if (self.foldHit(position)) |hit| return .{ .fold = hit };
         if (self.window.document.toolHeading(position.offset)) return .{ .tool = self.window.pointAt(position.offset).?.key };
-        self.paintRow(cells, position);
+        try self.window.paintRow(cells, position, self.presentation(), scratch.allocator());
         var column: usize = cells.len;
         while (column > 0) {
             column -= 1;
@@ -317,15 +325,12 @@ fn rowPosition(self: *const Self, row: u16) ?viewport.Position {
     return self.window.positionAtWith(self.laidVisible(), row, self.layout(), self.presentation());
 }
 
-fn laidRows(self: *const Self) resident.Window.Rows {
-    return self.window.rowsWith(self.laidVisible(), self.layout(), self.presentation());
+fn foldHit(self: *const Self, position: viewport.Position) ?resident.FoldHit {
+    return self.window.foldAt(position, self.presentation(), self.layout());
 }
 
-fn paintRow(self: *const Self, cells: []vaxis.Cell, position: viewport.Position) void {
-    @memset(cells, .{});
-    var screen: vaxis.Screen = .{ .width = @intCast(cells.len), .height = 1, .width_method = self.look.method, .buf = cells };
-    const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = 1, .screen = &screen };
-    _ = self.window.document.draw(win, position, true, false, .{}, .{});
+fn laidRows(self: *const Self) resident.Window.Rows {
+    return self.window.rowsWith(self.laidVisible(), self.layout(), self.presentation());
 }
 
 fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?Spot {
@@ -351,9 +356,10 @@ fn spotAt(self: *const Self, gpa: std.mem.Allocator, at: Cell) !?Spot {
         };
     }
     const line = position orelse return null;
-    const cells = try gpa.alloc(vaxis.Cell, self.drawn.width);
-    defer gpa.free(cells);
-    self.paintRow(cells, line);
+    var scratch: std.heap.ArenaAllocator = .init(gpa);
+    defer scratch.deinit();
+    const cells = try scratch.allocator().alloc(vaxis.Cell, self.drawn.width);
+    try self.window.paintRow(cells, line, self.presentation(), scratch.allocator());
     return self.keyed((Row{ .document = &self.window.document, .cells = cells, .line = self.window.document.selectionLine(self.layout(), line) }).spot(col));
 }
 
@@ -361,7 +367,7 @@ fn linkHit(self: *const Self, at: Cell) ?LinkClick.Hit {
     if (at.row < 0 or at.col < 0 or at.row >= self.drawn.height or at.col >= self.drawn.width) return null;
     for (self.drawn.links) |link| {
         if (!link.rect.contains(@intCast(at.col), @intCast(at.row))) continue;
-        const visible = self.anchor.visible(self.window.layoutEntriesWith(self.layout(), self.presentation()), self.size.height);
+        const visible = self.anchor.visible(self.laidEntries(), self.size.height);
         if (!std.meta.eql(self.drawn.quote, self.quoteFrame()) or !std.meta.eql(self.drawn.visible, visible)) return null;
         return .{ .target = link.point, .freshness = .{ .quote = self.drawn.quote, .visible = self.drawn.visible } };
     }
@@ -578,6 +584,10 @@ fn mouse(self: *Self, ctx: *vxfw.EventContext, value: vaxis.Mouse) !void {
                 if (handler.on_open) |open| try open(handler.userdata, ctx, peer);
                 return;
             }
+            if (self.rowPosition(@intCast(at.row))) |position| if (self.foldHit(position)) |hit| {
+                if (handler.on_fold) |fold| try fold(handler.userdata, ctx, hit);
+                return;
+            };
             if (handler.on_click) |click| try click(handler.userdata, ctx, held.anchor.start);
         },
         .motion => {},
@@ -594,7 +604,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const tail = if (self.props.tail) |child| try child.draw(ctx.withConstraints(.{}, ctx.max)) else null;
     const tail_height: u16 = if (tail) |child| child.size.height else 0;
     const gap = self.window.placeTail(tail_height);
-    const entries = self.window.layoutEntriesWith(self.layout(), self.presentation());
+    const entries = self.laidEntries();
     const visible = self.anchor.visible(entries, self.size.height);
     var screen: vaxis.Screen = .{ .width = self.size.width, .height = self.size.height, .width_method = self.look.method, .buf = surface.buffer };
     const win: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = screen.width, .height = screen.height, .screen = &screen };
@@ -681,13 +691,14 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
     for (0..surface.size.height) |row| {
         const position = (rows.next() orelse break) orelse continue;
         const point = self.window.pointAt(position.offset);
-        const open_row = handler.on_click != null and (self.window.document.toolHeading(position.offset) or (if (point) |p| self.messageAt(p) != null else false));
+        const fold = if (handler.on_fold != null) self.foldHit(position) else null;
+        const open_row = fold != null or (handler.on_click != null and (self.window.document.toolHeading(position.offset) or (if (point) |p| self.messageAt(p) != null else false)));
         const retry = if (handler.on_retry != null) self.window.retryColumns(position, scratch, self.presentation()) else null;
         const cells = surface.buffer[row * surface.size.width ..][0..surface.size.width];
         if (open_row) {
             const rect: Hover.Rect = .{ .row = @intCast(row), .width = surface.size.width };
             try targets.append(arena, rect);
-            const open = self.colour and self.window.document.toolIsOpen(position.offset);
+            const open = self.colour and self.window.toolOpenAt(position, self.layout(), self.presentation());
             if (!open and self.hover.contains(rect)) for (cells) |*cell| {
                 cell.style = Hover.look(cell.style, self.look.hover_style);
             };
@@ -855,7 +866,7 @@ test "FeedView retry tail is frame-local, latest-key-only and gated by cause and
                 try expected.append(if (expected_hint) "× Provider unreachable · ctrl+r retries\n" else words);
                 try expected.prepare();
                 const rows = expected.lineRows(.{ .width = @intCast(width), .method = .unicode }, 0);
-                try std.testing.expectEqual(@as(u32, rows) + window.gapAfter(index), window.dimensions[index].lines[0]);
+                try std.testing.expectEqual(@as(u32, rows) + window.gapAfter(index, view.presentation()), window.dimensions[index].lines[0]);
                 var top: u32 = anchor.visible(window.dimensions[0..window.count], 180).pad;
                 for (window.dimensions[0..index]) |before| for (before.lines) |height| {
                     top += height;
@@ -1160,6 +1171,227 @@ test "FeedView open tool heading keeps its selection background under the pointe
     }
 }
 
+test "FeedView open grouped step row keeps its selection background under the pointer, as an open heading does" {
+    const Actions = struct {
+        fn tool(_: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {}
+        fn fold(_: *anyopaque, _: *vxfw.EventContext, _: resident.FoldHit) !void {}
+    };
+    const fold = @import("tool_fold.zig");
+    var read: viewport.Sized(256, true) = .{};
+    try read.append(fold.heading_marker ++ "Read the project configuration file\n");
+    try read.prepare();
+    var edit: viewport.Sized(256, true) = .{};
+    try edit.append(fold.heading_marker ++ "Edit b.zig\n" ++ fold.output_marker ++ "    edited\n");
+    try edit.prepare();
+    const selection: vaxis.Color = .{ .rgb = .{ 0x30, 0x37, 0x4f } };
+    const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
+    // Width 48 rows: user, the open header, the closed read step, the open edit step, its output, the answer.
+    const header = 1;
+    const closed_step = 2;
+    const open_step = 3;
+    for ([_]bool{ false, true }) |colour| {
+        const window = try testWindow();
+        defer std.testing.allocator.destroy(window);
+        try window.append(&.{
+            .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+            .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
+            .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 125, .step = .ok },
+            .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+        });
+        try window.toggleGroup(.{ .position = 20 });
+        window.opened = try window.opened.update(.{ .toggle = .{ .position = 30 } });
+        var anchor: Feed = .{};
+        var unused: u8 = 0;
+        var view: Self = .{
+            .window = window,
+            .anchor = &anchor,
+            .colour = colour,
+            .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+        };
+        view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none } });
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+        const initial = try testFrame(&view, arena.allocator(), 48, 6);
+        try std.testing.expectEqualStrings("▾", testCell(initial, open_step, 2));
+        for (0..48) |col| try std.testing.expectEqual(if (colour) selection else vaxis.Color.default, initial.readCell(@intCast(col), open_step).style.bg);
+        try view.widget().handleEvent(&ctx, .mouse_enter);
+        for ([_]u16{ header, closed_step, open_step }) |row| {
+            try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(row), .col = 6, .button = .none, .mods = .{}, .type = .motion } });
+            const hovered = try testFrame(&view, arena.allocator(), 48, 6);
+            for (0..48) |col| {
+                const before = initial.readCell(@intCast(col), row).style;
+                const after = hovered.readCell(@intCast(col), row).style;
+                if (!colour) {
+                    // Without colour no row has a selection look, so every fold row takes the hover look.
+                    try std.testing.expect(!std.meta.eql(before, after));
+                } else try std.testing.expectEqual(if (row == open_step) selection else hover, after.bg);
+            }
+        }
+    }
+}
+
+test "FeedView steps fold: a header click or Ctrl-O opens the group and a step click reports that step" {
+    const Actions = struct {
+        hits: usize = 0,
+        last: ?resident.FoldHit = null,
+        fn fold(raw: *anyopaque, _: *vxfw.EventContext, hit: resident.FoldHit) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.hits += 1;
+            self.last = hit;
+        }
+    };
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    const fold = @import("tool_fold.zig");
+    var read: viewport.Sized(256, true) = .{};
+    try read.append(fold.heading_marker ++ "Read the project configuration file\n");
+    try read.prepare();
+    var build: viewport.Sized(256, true) = .{};
+    try build.append(fold.heading_marker ++ "Run zig build\n");
+    try build.prepare();
+    var edit: viewport.Sized(256, true) = .{};
+    try edit.append(fold.heading_marker ++ "Edit b.zig\n");
+    try edit.prepare();
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
+        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&build), .tight = true, .at = 115, .step = .failed },
+        .{ .key = .{ .position = 40 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 160, .step = .ok },
+        .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+    });
+    var anchor: Feed = .{};
+    var actions: Actions = .{};
+    var view: Self = .{
+        .window = window,
+        .anchor = &anchor,
+        .handler = .{ .userdata = &actions, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+    };
+    view.present(.{ .caps = .{ .width = .unicode } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+
+    // Closed: user, one header row, assistant. The steps are hidden, so Ctrl-O can only reach the group.
+    _ = try testFrame(&view, arena.allocator(), 40, 3);
+    try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, (try view.openable(arena.allocator())).?.fold);
+
+    // A click on the header opens the group.
+    try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 1, .col = 1 }, .release);
+    try std.testing.expectEqual(@as(usize, 1), actions.hits);
+    try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, actions.last.?);
+
+    // Open: the steps are rows 2 to 4. A click on the read step reports that step.
+    try window.toggleGroup(.{ .position = 20 });
+    _ = try testFrame(&view, arena.allocator(), 40, 6);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 3 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 2, .col = 3 }, .release);
+    try std.testing.expectEqual(@as(usize, 2), actions.hits);
+    try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 20 } }, actions.last.?);
+
+    // Ctrl-O takes the lowest openable row, the edit step; the assistant row below it is not a target.
+    try std.testing.expectEqual(resident.FoldHit{ .step = .{ .position = 40 } }, (try view.openable(arena.allocator())).?.fold);
+    try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .press);
+    try retryMouse(&view, &ctx, .{ .row = 5, .col = 1 }, .release);
+    try std.testing.expectEqual(@as(usize, 2), actions.hits);
+
+    // Closing the group from the header hides the steps again.
+    try window.toggleGroup(.{ .position = 20 });
+    _ = try testFrame(&view, arena.allocator(), 40, 3);
+    try std.testing.expectEqual(resident.FoldHit{ .group = .{ .position = 20 } }, (try view.openable(arena.allocator())).?.fold);
+}
+
+test "FeedView step rows copy, quote and highlight the heading text they show" {
+    const gpa = std.testing.allocator;
+    const fold = @import("tool_fold.zig");
+    const window = try testWindow();
+    defer gpa.destroy(window);
+    var read: viewport.Sized(256, true) = .{};
+    try read.append(fold.heading_marker ++ "Read the project configuration file\n");
+    try read.prepare();
+    var build: viewport.Sized(256, true) = .{};
+    try build.append(fold.heading_marker ++ "Run zig build\n  build ok\n");
+    try build.prepare();
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&read), .tight = true, .at = 110, .step = .ok },
+        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&build), .tight = true, .at = 115, .step = .ok },
+        .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+    });
+    try window.toggleGroup(.{ .position = 20 });
+    window.opened = try window.opened.update(.{ .toggle = .{ .position = 30 } });
+    const input = try gpa.create(SessionInput);
+    defer gpa.destroy(input);
+    var anchor: Feed = .{};
+    var fixture: QuoteFixture = .{ .input = input };
+    var view: Self = .{ .window = window, .anchor = &anchor, .handler = fixture.handler() };
+    view.present(.{ .caps = .{ .width = .unicode } });
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    // Width 48 rows (a 41-cell column): user, the open header, the read step, the open build step, its output, the answer.
+    // Width 20 wraps the read step's heading: "  › Read the project", then "  configuration file".
+    const Case = struct { width: u16, from: [2]u16, to: [2]u16, text: []const u8 };
+    const cases = [_]Case{
+        .{ .width = 48, .from = .{ 2, 4 }, .to = .{ 2, 38 }, .text = "Read the project configuration file" },
+        .{ .width = 48, .from = .{ 2, 0 }, .to = .{ 3, 16 }, .text = "Read the project configuration file\nRun zig build" },
+        .{ .width = 48, .from = .{ 3, 8 }, .to = .{ 4, 9 }, .text = "zig build\n  build ok" },
+        .{ .width = 48, .from = .{ 1, 0 }, .to = .{ 2, 7 }, .text = "Read" },
+        .{ .width = 20, .from = .{ 2, 4 }, .to = .{ 3, 19 }, .text = "Read the project configuration file" },
+        .{ .width = 20, .from = .{ 3, 2 }, .to = .{ 4, 16 }, .text = "configuration file\nRun zig build" },
+    };
+    for (cases) |case| for ([_]bool{ false, true }) |quote| {
+        var height: u16 = 0;
+        for (window.layoutEntriesWith(.{ .width = case.width, .method = .unicode }, view.presentation())) |entry| for (entry.lines) |rows| {
+            height += @intCast(rows);
+        };
+        const initial = try testFrame(&view, alloc, case.width, height);
+        var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
+        input.init();
+        const press: u8 = if (quote) 8 else 0;
+        var report: [32]u8 = undefined;
+        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<{d};{d};{d}M", .{ press, case.from[1] + 1, case.from[0] + 1 }));
+        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<{d};{d};{d}M", .{ press + 32, case.to[1] + 1, case.to[0] + 1 }));
+        const selected = try testFrame(&view, alloc, case.width, height);
+        // The highlight covers the selected heading cells and never the step marker or the group header.
+        for (0..height) |row| for (0..case.width) |col| {
+            const before = initial.readCell(@intCast(col), @intCast(row));
+            const after = selected.readCell(@intCast(col), @intCast(row));
+            const inside = (row > case.from[0] or (row == case.from[0] and col >= case.from[1])) and (row < case.to[0] or (row == case.to[0] and col <= case.to[1]));
+            const offset = window.document.cellOffset(before) orelse {
+                if (row == 1 or (row == case.from[0] and col < 4)) try std.testing.expectEqual(before.style.reverse, after.style.reverse);
+                continue;
+            };
+            if (window.document.selectable(offset)) try std.testing.expectEqual(inside, after.style.reverse != before.style.reverse);
+        };
+        try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<{d};{d};{d}m", .{ press, case.to[1] + 1, case.to[0] + 1 }));
+        if (quote) {
+            var expected: std.ArrayList(u8) = .empty;
+            var lines = std.mem.splitScalar(u8, case.text, '\n');
+            while (lines.next()) |line| try expected.print(alloc, "> {s}\n", .{line});
+            try std.testing.expectEqualStrings(expected.items, input.composition().bytes);
+            try std.testing.expectEqual(@as(usize, 0), clipboardCommands(&ctx));
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
+            for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) {
+                try std.testing.expectEqualStrings(case.text, command.copy_to_clipboard);
+            };
+        }
+    };
+
+    // The production draw keeps a pin on a step's output on the run's header when the group closes.
+    anchor.anchor = .{ .at = .{ .key = .{ .position = 30 }, .line = 1 } };
+    const open = try testFrame(&view, alloc, 48, 2);
+    try std.testing.expectEqualStrings(" ", testCell(open, 0, 0));
+    try std.testing.expectEqualStrings("b", testCell(open, 0, 2));
+    try window.toggleGroup(.{ .position = 20 });
+    const closed = try testFrame(&view, alloc, 48, 2);
+    try std.testing.expectEqualStrings("✓", testCell(closed, 0, 0));
+    try std.testing.expectEqualStrings("a", testCell(closed, 1, 0));
+}
+
 test "SUI-189 FeedView underlines a complete visible Session link" {
     try feedHoverWitness(.peer);
 }
@@ -1410,11 +1642,11 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try sink.document.append(bytes);
         }
     };
-    // Hand-computed from ConversationViewport.box: the tinted user line's text (text_x), the untinted answer line's column (column_x), and the time (note_x) per pane width.
+    // Hand-computed from ConversationViewport.box for a 9-cell bubble "› " + "  › 雪e": text_x is the leader cell (the bubble's first text cell, band.x + 2), the body starts two cells later, the answer line's column is column_x and the time is note_x. The column is 39 wide at 39 and 46 columns (no gutter below 40) and 84 wide at 140, so the bubble's band is 13 cells ending on the column's right edge. Below 40 columns there is no sidenote gutter.
     for ([_]struct { width: u16, text_x: u16, column_x: u16, note_x: u16 }{
-        .{ .width = 39, .text_x = 2, .column_x = 0, .note_x = 0 },
-        .{ .width = 46, .text_x = 2, .column_x = 0, .note_x = 39 },
-        .{ .width = 140, .text_x = 30, .column_x = 28, .note_x = 112 },
+        .{ .width = 39, .text_x = 28, .column_x = 0, .note_x = 0 },
+        .{ .width = 46, .text_x = 28, .column_x = 0, .note_x = 41 },
+        .{ .width = 140, .text_x = 101, .column_x = 28, .note_x = 114 },
     }) |case| for ([_]bool{ false, true }) |colour| {
         const width = case.width;
         const base = case.text_x;
@@ -1459,7 +1691,7 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<32;{d};{d}M", .{ end[0], end[1] }));
             const selected = try testFrame(&view, alloc, width, 10);
             for ([_]u16{ base, base + 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
-            for ([_]u16{ base + 2, base + 4, base + 18 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
+            for ([_]u16{ base + 2, base + 4, base + 6 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
             if (width >= 40) for (0..5) |delta| {
                 const col = note + @as(u16, @intCast(delta));
                 try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
@@ -1616,8 +1848,8 @@ fn appendQuoteTestRow(window: *Window, position: u64, bytes: []const u8) !void {
 }
 
 test "FeedView canonical failure annotation is exact-key frame decoration rather than a second Message" {
-    // With the sidenote gutter (ConversationViewport.box): the tinted user line's text at 46 and 140 columns, and the untinted column its note line hangs from.
-    for ([_]struct { width: u16, text_x: u16, column_x: u16 }{ .{ .width = 46, .text_x = 2, .column_x = 0 }, .{ .width = 140, .text_x = 30, .column_x = 28 } }) |case| {
+    // With the sidenote gutter (ConversationViewport.box): the sent bubble's marker cell (text_x) at 46 and 140 columns, which hugs "› original" (10 cells, band 14 wide, band.x = 25 and 98), and the untinted column its note line hangs from.
+    for ([_]struct { width: u16, text_x: u16, column_x: u16 }{ .{ .width = 46, .text_x = 27, .column_x = 0 }, .{ .width = 140, .text_x = 100, .column_x = 28 } }) |case| {
         const width = case.width;
         const x = case.text_x;
         const window = try testWindow();
@@ -1652,10 +1884,11 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
 }
 
 test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
-    // Hand-computed from ConversationViewport.box: a message band is the column plus the sidenote gutter (x, width); its tinted text starts two cells inside it.
-    for ([_]struct { width: u16, text_x: u16, band_x: u16, band_w: u16 }{
-        .{ .width = 46, .text_x = 2, .band_x = 0, .band_w = 46 },
-        .{ .width = 140, .text_x = 30, .band_x = 28, .band_w = 91 },
+    // Hand-computed from ConversationViewport.box: a sent message is a bubble on the column's right edge that hugs its text ("› " plus the message, capped at 56 cells). text_x is the leader's marker cell, band_x and band_w the bubble's span. A short message is 7 cells, so its band is 7 + 4 = 11 wide; the long message is capped at 56 cells (35 at 46 columns, where the band is 35 + 4 = 39).
+    const Bubble = struct { text_x: u16, band_x: u16, band_w: u16 };
+    for ([_]struct { width: u16, short: Bubble, long: Bubble }{
+        .{ .width = 46, .short = .{ .text_x = 30, .band_x = 28, .band_w = 11 }, .long = .{ .text_x = 2, .band_x = 0, .band_w = 39 } },
+        .{ .width = 140, .short = .{ .text_x = 103, .band_x = 101, .band_w = 11 }, .long = .{ .text_x = 54, .band_x = 52, .band_w = 60 } },
     }) |case| for ([_]bool{ false, true }) |colour| {
         const width = case.width;
         const window = try testWindow();
@@ -1685,8 +1918,11 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
         var first: ?u16 = null;
         var second: ?u16 = null;
         for (0..frame.size.height) |row| {
-            if (std.mem.eql(u8, testCell(frame, row, case.text_x), "›")) {
-                if (first == null) first = @intCast(row) else if (second == null) second = @intCast(row) else return error.TestUnexpectedResult;
+            if (std.mem.eql(u8, testCell(frame, row, case.short.text_x), "›")) {
+                if (first == null) first = @intCast(row) else return error.TestUnexpectedResult;
+            }
+            if (std.mem.eql(u8, testCell(frame, row, case.long.text_x), "›")) {
+                if (second == null) second = @intCast(row) else return error.TestUnexpectedResult;
             }
         }
         const first_row = first orelse return error.TestUnexpectedResult;
@@ -1698,10 +1934,11 @@ test "SUI-38 FeedView separates consecutive message bands on the chat ground" {
             try std.testing.expectEqualStrings(" ", gap.char.grapheme);
             try std.testing.expectEqual(ground, gap.style.bg);
             try std.testing.expect(!gap.style.reverse);
-            const in_band = column >= case.band_x and column < case.band_x + case.band_w;
-            for ([_]u16{ gap_row - 1, gap_row + 1 }) |row| {
-                const padding = frame.readCell(@intCast(column), row);
+            // The row above the gap is the short bubble's bottom cap, the row below is the long bubble's top cap; each is tinted only across its own bubble.
+            for ([_]struct { row: u16, bubble: Bubble }{ .{ .row = gap_row - 1, .bubble = case.short }, .{ .row = gap_row + 1, .bubble = case.long } }) |pad| {
+                const padding = frame.readCell(@intCast(column), pad.row);
                 try std.testing.expectEqualStrings(" ", padding.char.grapheme);
+                const in_band = column >= pad.bubble.band_x and column < pad.bubble.band_x + pad.bubble.band_w;
                 if (!in_band) {
                     try std.testing.expectEqual(ground, padding.style.bg);
                     try std.testing.expect(!padding.style.reverse);
@@ -1736,8 +1973,8 @@ fn activityGap() !void {
         if (gap != 0) {
             try std.testing.expectEqual(@as(usize, 1), frame.children.len);
             const row: usize = @intCast(frame.children[0].origin.row - 1);
-            // The band starts at the centred column: x = (140 - 84) / 2 = 28 at 140 columns, 0 at 46.
-            const cap = frame.readCell(if (width == 140) 28 else 0, row - 1);
+            // The bubble's cap spans its band, which hugs "› hello" (7 cells) at the column's right edge: x = 28 + 84 - 11 = 101 at 140 columns, 0 + 39 - 11 = 28 at 46.
+            const cap = frame.readCell(if (width == 140) 101 else 28, row - 1);
             if (colour) try std.testing.expectEqual(user_band, cap.style.bg) else try std.testing.expect(cap.style.reverse);
             for (0..width) |column| {
                 const cell = frame.readCell(column, row);

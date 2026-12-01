@@ -120,7 +120,7 @@ pub fn prepareCreation(allocator: std.mem.Allocator, scratch_allocator: std.mem.
     const initial_value = try allocator.create(storage.InitialSkills);
     initial_value.* = try prepareInitial(allocator, scratch_allocator, io, workspace, home, &found);
     if (initial_value.* == .unavailable) return .{ .initial = initial_value };
-    return .{ .initial = initial_value, .captured = with(try bind(allocator, io, text, found), try agents_md_chain.candidates(allocator, io, &.{workspace}, null, .{})) };
+    return .{ .initial = initial_value, .captured = with(try bind(allocator, io, text, found), try agents_md_chain.candidates(allocator, io, &.{workspace}, .{})) };
 }
 
 /// What a Message to an existing Session brings with it: the skills it invokes, and the AGENTS.md files of its
