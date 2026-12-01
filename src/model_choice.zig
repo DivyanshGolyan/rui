@@ -1126,3 +1126,44 @@ test "MRF-9 a model refused on this connection's last turn shows a quiet note an
     try std.testing.expect(std.mem.indexOf(u8, rows[1], "refused earlier") == null);
     try std.testing.expectEqual(@as(usize, 2), choice.hits.len);
 }
+
+test "MRF-13 a same-chat refusal the Host later clears is gone on the next read, and the picker stays open on its entry" {
+    const work = connection.Name.parse("work").?;
+    const home = connection.Name.parse("home").?;
+    const refused_entries = [_]picker.Entry{
+        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{ work, home }), .refused = connection_names.NameSet.of(&.{work}) },
+        .{ .id = "gpt-5.5", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{work}) },
+    };
+    const cleared_entries = [_]picker.Entry{
+        .{ .id = "gpt-6.1-sol", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{ work, home }) },
+        .{ .id = "gpt-5.5", .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&.{work}) },
+    };
+    const refused_menu: picker.Menu = .{ .entries = &refused_entries };
+    const cleared_menu: picker.Menu = .{ .entries = &cleared_entries };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const Refresh = struct {
+        menu: *const picker.Menu,
+        revision: u64 = 1,
+        fn read(raw: *anyopaque) Snapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return .{ .menu = self.menu, .revision = self.revision };
+        }
+    };
+    var refresh: Refresh = .{ .menu = &refused_menu };
+    var choice: Self = .{ .props = .{ .unicode = true } };
+    choice.openSource(.{ .context = &refresh, .read = Refresh.read }, work, "gpt-6.1-sol");
+    const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 4 }, .cell_size = .{} };
+    const first = try choice.widget().draw(draw_ctx);
+    var first_text: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (0..first.size.width) |x| try first_text.writer.writeAll(first.readCell(@intCast(x), 0).char.grapheme);
+    try std.testing.expect(std.mem.indexOf(u8, first_text.written(), "refused earlier") != null);
+
+    refresh.menu = &cleared_menu;
+    refresh.revision += 1;
+    const second = try choice.widget().draw(draw_ctx);
+    var second_text: std.Io.Writer.Allocating = .init(arena.allocator());
+    for (0..second.size.width) |x| try second_text.writer.writeAll(second.readCell(@intCast(x), 0).char.grapheme);
+    try std.testing.expect(std.mem.indexOf(u8, second_text.written(), "refused earlier") == null);
+    try std.testing.expect(choice.active);
+}
