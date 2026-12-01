@@ -69,10 +69,13 @@ pub fn get(self: *Self, name: connection.Name) ?Reading {
     return (self.latest.get(name) orelse return null).reading;
 }
 
-// Keyed on the epoch the failed attempt was routed under, not the connection's latest one: a newer owner must not inherit it.
+// Keyed on the epoch the failed attempt was routed under. Only a refusal from the connection's current epoch is admitted,
+// so a late reply from an older owner cannot overwrite a current refusal or inherit into a newer owner.
 pub fn refuseModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
+    const kept = self.latest.find(name) orelse return;
+    if (kept.epoch != epoch) return;
     self.refusals.observe(name, model, epoch);
 }
 
@@ -165,6 +168,26 @@ test "MRF-7 a refused model is read at the connection's latest begun epoch: a ne
     usage.refuseModel(work, "gpt-a", 1);
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
     usage.refuseModel(work, "gpt-a", 2);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    // A stale refusal after a current one must not overwrite it, nor refuse another model.
+    usage.refuseModel(work, "gpt-a", 1);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    usage.refuseModel(work, "gpt-b", 1);
+    try std.testing.expect(!usage.modelRefused(work, "gpt-b"));
+    usage.refuseModel(work, "gpt-b", 2);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    try std.testing.expect(usage.modelRefused(work, "gpt-b"));
+    usage.succeedModel(work, "gpt-a");
+    try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
+    try std.testing.expect(usage.modelRefused(work, "gpt-b"));
+    usage.refuseModel(work, "gpt-a", 2);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    usage.begin(work, 3);
+    try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
+    try std.testing.expect(!usage.modelRefused(work, "gpt-b"));
+    usage.refuseModel(work, "gpt-a", 2);
+    try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
+    usage.refuseModel(work, "gpt-a", 3);
     try std.testing.expect(usage.modelRefused(work, "gpt-a"));
     usage.succeedModel(work, "gpt-a");
     try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
