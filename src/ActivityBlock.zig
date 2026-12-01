@@ -6,6 +6,7 @@ const session_line = @import("session_line.zig");
 const work_line = @import("work_line.zig");
 const queued_line = @import("queued_line.zig");
 const Chip = @import("Chip.zig");
+const ConversationViewport = @import("ConversationViewport.zig");
 const Say = @import("marks.zig").Say;
 const Hover = @import("widgets/Hover.zig");
 const Self = @This();
@@ -18,7 +19,13 @@ pub const Styles = struct {
     quiet: vaxis.Style = .{ .dim = true },
     attention: vaxis.Style = .{},
     failure: vaxis.Style = .{},
+    /// A Message the model has not read yet: the User-message tint with its text faint (SGR 2), in colour and without it.
+    bubble: vaxis.Style = .{ .reverse = true, .dim = true },
 };
+
+/// A waiting Message draws as the User band it becomes once the model reads it, faded: a ground row, then a tinted row above and below its line.
+/// Where the tail has no room for that, the bubble is its one tinted line.
+const bubble_rows = 4;
 
 pub const View = struct {
     live: session_view.Live = .{},
@@ -63,9 +70,14 @@ const Plan = struct {
     queued: bool,
     local_queued: bool,
     queued_note_rows: usize,
+    bubble_height: usize = bubble_rows,
 
     fn rows(self: Plan) usize {
-        return self.shown + @intFromBool(self.more) + @intFromBool(self.work_row) + @intFromBool(self.queued) + @intFromBool(self.local_queued) + self.queued_note_rows;
+        return self.shown + @intFromBool(self.more) + @intFromBool(self.work_row) + bubbles(self) + self.queued_note_rows;
+    }
+
+    fn bubbles(self: Plan) usize {
+        return self.bubble_height * (@as(usize, @intFromBool(self.queued)) + @intFromBool(self.local_queued));
     }
 };
 
@@ -108,8 +120,10 @@ fn plan(self: *const Self, height: usize, width: usize) Plan {
     const beyond = self.view.live.total > self.view.live.count;
     var result: Plan = .{ .shown = 0, .more = false, .work_row = self.view.work != null and clock_call == null, .queued = self.view.queued != null, .local_queued = self.view.local_queued != null, .queued_note_rows = 0 };
     for (0..2) |_| {
-        const priority = @as(usize, @intFromBool(result.work_row)) + @intFromBool(result.queued) + @intFromBool(result.local_queued);
         const note_rows = if (result.queued or result.local_queued) self.noteRows(width) orelse 0 else 0;
+        result.bubble_height = bubble_rows;
+        if (@as(usize, @intFromBool(result.work_row)) + result.bubbles() + note_rows > height) result.bubble_height = 1;
+        const priority = @as(usize, @intFromBool(result.work_row)) + result.bubbles();
         result.queued_note_rows = if (note_rows <= height -| priority) note_rows else 0;
         const room = height -| (priority + result.queued_note_rows);
         const all_fit = self.view.live.count + @intFromBool(beyond) <= room;
@@ -188,20 +202,10 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             self.printFitted(surface, row, column, fitted, words, width);
         }
     };
-    if (self.view.queued) |waiting| {
-        defer index += 1;
-        if (index >= skip) {
-            const buffer = try ctx.arena.create([queued_line.waiting_capacity]u8);
-            _ = Chip.print(surface, self.view.method, 0, index - skip, queued_line.waitingRow(buffer, waiting.line, waiting.count, width, self.view.method), self.view.styles.quiet, width);
-        }
-    }
-    if (self.view.local_queued) |waiting| {
-        defer index += 1;
-        if (index >= skip) {
-            const buffer = try ctx.arena.create([queued_line.waiting_capacity]u8);
-            _ = Chip.print(surface, self.view.method, 0, index - skip, queued_line.waitingRow(buffer, waiting.line, waiting.count, width, self.view.method), self.view.styles.quiet, width);
-        }
-    }
+    for ([_]?queued_line.Waiting{ self.view.queued, self.view.local_queued }) |held| if (held) |waiting| {
+        defer index += @intCast(kept.bubble_height);
+        try self.drawBubble(ctx, surface, waiting, @as(i32, index) - skip, kept.bubble_height);
+    };
     if (kept.queued_note_rows != 0) {
         const note = self.view.queued_note.?;
         var remaining = note.words;
@@ -221,6 +225,22 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     }
     surface.children = children;
     return surface;
+}
+
+fn drawBubble(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, waiting: queued_line.Waiting, top: i32, height: usize) !void {
+    const width = surface.size.width;
+    const gutter = ConversationViewport.feedGutter(width);
+    const room = ConversationViewport.box(width, gutter, ConversationViewport.bubble_text_width).text.width;
+    const buffer = try ctx.arena.create([queued_line.bubble_capacity]u8);
+    const text = queued_line.bubbleText(buffer, waiting.line, waiting.count, room, self.view.method);
+    const geometry = ConversationViewport.box(width, gutter, @intCast(session_line.cells(text, self.view.method)));
+    const line_offset: usize = if (height == 1) 0 else 2;
+    for (height - @min(height, 3)..height) |offset| {
+        const row = top + @as(i32, @intCast(offset));
+        if (row < 0 or row >= surface.size.height) continue;
+        for (geometry.band.x..geometry.band.x + geometry.band.width) |column| surface.writeCell(@intCast(column), @intCast(row), .{ .style = self.view.styles.bubble });
+        if (offset == line_offset) _ = Chip.print(surface, self.view.method, geometry.text.x, @intCast(row), text, self.view.styles.bubble, geometry.text.x + geometry.text.width);
+    }
 }
 
 const Fitted = struct { words: []const u8, cut: bool, clock: []const u8 };
@@ -251,6 +271,25 @@ fn style(self: *const Self, value: session_view.Style) vaxis.Style {
         .attention => self.view.styles.attention,
         .failure => self.view.styles.failure,
     };
+}
+
+/// A faded bubble of `height` rows from `top`: a ground row, then its tint over the band that hugs `text` at the feed column's right edge, with `text` on its middle row; one row is the text row alone.
+fn expectBubble(surface: vxfw.Surface, top: u16, height: usize, text: []const u8, bubble: vaxis.Style) !void {
+    const width = surface.size.width;
+    const geometry = ConversationViewport.box(width, ConversationViewport.feedGutter(width), @intCast(session_line.cells(text, .unicode)));
+    const line: u16 = if (height == 1) top else top + 2;
+    for (top..top + height) |at| {
+        const row: u16 = @intCast(at);
+        const tinted = height == 1 or row != top;
+        for (0..width) |column| {
+            const on_band = column >= geometry.band.x and column < geometry.band.x + geometry.band.width;
+            try std.testing.expectEqual(tinted and on_band, std.meta.eql(surface.readCell(@intCast(column), row).style, bubble));
+        }
+        if (row != line) try std.testing.expectEqualStrings("", try rowText(surface, row));
+    }
+    const shown = try rowText(surface, line);
+    try std.testing.expectEqualStrings(text, std.mem.trimStart(u8, shown, " "));
+    try std.testing.expectEqual(geometry.text.x, shown.len - std.mem.trimStart(u8, shown, " ").len);
 }
 
 fn rowText(surface: vxfw.Surface, row: u16) ![]const u8 {
@@ -342,14 +381,17 @@ fn runningCallDomain() !void {
     block.view.work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 12 } };
     block.view.queued = .{ .line = "also update docs/using-rui.md", .count = 1 };
     const waiting = try block.widget().draw(ctx);
-    try std.testing.expectEqual(@as(u16, 2), waiting.size.height);
+    try std.testing.expectEqual(@as(u16, 5), waiting.size.height);
     try std.testing.expectEqualStrings("◝ Thinking · 12s", try rowText(waiting, 0));
-    try std.testing.expectEqualStrings("◌ also update docs/using-rui.md", try rowText(waiting, 1));
+    // Hand-computed: at 80 cells the feed column is 73 wide at 0 (7-cell sidenote gutter), so the 29-cell line's 33-cell band ends on the column's right edge at 40 and its text starts at 42.
+    try std.testing.expectEqualStrings("", try rowText(waiting, 1));
+    try std.testing.expectEqual(@as(usize, 42), std.mem.indexOfNone(u8, try rowText(waiting, 3), " ").?);
+    try expectBubble(waiting, 1, bubble_rows, "also update docs/using-rui.md", block.view.styles.bubble);
     try std.testing.expectEqual(@as(usize, 0), waiting.children.len);
 
     block.view.work = .{ .mark = "◝", .tone = .attention, .words = "Rate limited", .clock = .{ .retry = .{ .attempt = 2, .seconds = 18 } } };
     const retry = try block.widget().draw(ctx);
-    try std.testing.expectEqual(@as(u16, 2), retry.size.height);
+    try std.testing.expectEqual(@as(u16, 5), retry.size.height);
     try std.testing.expectEqualStrings("◝ Rate limited · retry 2 in 18s", try rowText(retry, 0));
 
     block.view.work = null;
@@ -371,17 +413,17 @@ fn narrowTailDomain() !void {
     const narrow = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 20 }, .cell_size = .{} });
     try std.testing.expectEqualStrings("◝ Run the whole store… · 1m 1s", try rowText(narrow, 1));
     try std.testing.expectEqualStrings("+28 more running · info", block.more.label);
-    try std.testing.expectEqualStrings("◌ 3 · and then summarize", try rowText(narrow, 3));
+    try expectBubble(narrow, 3, bubble_rows, "3 · and then summarize", block.view.styles.bubble);
     _ = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 21, .height = 20 }, .cell_size = .{} });
     try std.testing.expectEqualStrings("+28 · info", block.more.label);
     const short = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 2 }, .cell_size = .{} });
     try std.testing.expectEqual(@as(u16, 2), short.size.height);
     try std.testing.expectEqualStrings("◝ Run the whole store… · 1m 1s", try rowText(short, 0));
-    try std.testing.expectEqualStrings("◌ 3 · and then summarize", try rowText(short, 1));
+    try expectBubble(short, 1, 1, "3 · and then summarize", block.view.styles.bubble);
     const three = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 3 }, .cell_size = .{} });
     try std.testing.expectEqualStrings("+30 more running · info", block.more.label);
     try std.testing.expectEqualStrings("◝ Run the whole store… · 1m 1s", try rowText(three, 1));
-    try std.testing.expectEqualStrings("◌ 3 · and then summarize", try rowText(three, 2));
+    try expectBubble(three, 2, 1, "3 · and then summarize", block.view.styles.bubble);
     const work = block.view.work;
     block.view.work = null;
     const oldest = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 3 }, .cell_size = .{} });
@@ -391,7 +433,7 @@ fn narrowTailDomain() !void {
     const clipped = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 2 }, .cell_size = .{} });
     try std.testing.expectEqual(@as(usize, 1), clipped.children.len);
     try std.testing.expectEqualStrings("+2 more running · info", block.more.label);
-    try std.testing.expectEqualStrings("◌ 3 · and then summarize", try rowText(clipped, 1));
+    try expectBubble(clipped, 1, 1, "3 · and then summarize", block.view.styles.bubble);
     block.view.live.total = 30;
     block.view.work = work;
     for ([_]vxfw.Size{ .{ .width = 0, .height = 4 }, .{ .width = 1, .height = 1 }, .{ .width = 4, .height = 0 } }) |size| {
@@ -412,12 +454,16 @@ fn queuedRecoveryDomain() !void {
     };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    for ([_]u16{ 2, 3 }) |height| {
+    for ([_]u16{ 2, 3, 5, 6 }) |height| {
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = height }, .cell_size = .{} };
         const frame = try block.widget().draw(ctx);
+        // The recovery note outranks the bubble's tinted rows: the bubble keeps them only when the note fits too.
+        const bubble: usize = if (height >= 6) bubble_rows else 1;
         try std.testing.expect(std.mem.indexOf(u8, try rowText(frame, 0), "Thinking") != null);
-        try std.testing.expectEqualStrings("◌ original", try rowText(frame, 1));
-        if (height == 3) try std.testing.expectEqualStrings("  Rejected · /discard", try rowText(frame, 2));
+        try expectBubble(frame, 1, bubble, "original", block.view.styles.bubble);
+        try std.testing.expectEqual(height != 2, block.noteVisible());
+        if (height != 2) try std.testing.expectEqualStrings("  Rejected · /discard", try rowText(frame, @intCast(1 + bubble)));
+        try std.testing.expectEqual(@as(u16, @intCast(@min(height, 1 + bubble + 1))), frame.size.height);
     }
 }
 
@@ -435,24 +481,25 @@ fn separateQueueDomain() !void {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const identity = block.widget();
-    const full = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 20, .height = 6 }, .cell_size = .{} });
+    const full = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 20, .height = 12 }, .cell_size = .{} });
     try std.testing.expect(block.noteVisible());
-    try std.testing.expectEqual(@as(u16, 6), full.size.height);
+    try std.testing.expectEqual(@as(u16, 12), full.size.height);
     try std.testing.expectEqualStrings("◝ Thinking · 1s", try rowText(full, 0));
-    try std.testing.expectEqualStrings("◌ 3 · durable", try rowText(full, 1));
-    try std.testing.expectEqualStrings("◌ local", try rowText(full, 2));
-    try std.testing.expectEqualStrings("  Not confirmed ·", try rowText(full, 3));
-    try std.testing.expectEqualStrings("  ctrl+r retries", try rowText(full, 4));
-    try std.testing.expectEqualStrings("  original", try rowText(full, 5));
+    try expectBubble(full, 1, bubble_rows, "3 · durable", block.view.styles.bubble);
+    try expectBubble(full, 5, bubble_rows, "local", block.view.styles.bubble);
+    try std.testing.expectEqualStrings("  Not confirmed ·", try rowText(full, 9));
+    try std.testing.expectEqualStrings("  ctrl+r retries", try rowText(full, 10));
+    try std.testing.expectEqualStrings("  original", try rowText(full, 11));
     const short = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 20, .height = 5 }, .cell_size = .{} });
     try std.testing.expect(!block.noteVisible());
     try std.testing.expectEqual(@as(u16, 3), short.size.height);
     try std.testing.expectEqualStrings("◝ Thinking · 1s", try rowText(short, 0));
-    try std.testing.expectEqualStrings("◌ 3 · durable", try rowText(short, 1));
-    try std.testing.expectEqualStrings("◌ local", try rowText(short, 2));
+    try expectBubble(short, 1, 1, "3 · durable", block.view.styles.bubble);
+    try expectBubble(short, 2, 1, "local", block.view.styles.bubble);
     block.view.queued = null;
     block.view.queued_note = .quiet("Rejected · /discard");
     const rejected = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 12, .height = 5 }, .cell_size = .{} });
+    try expectBubble(rejected, 1, 1, "local", block.view.styles.bubble);
     try std.testing.expectEqualStrings("  Rejected ·", try rowText(rejected, 2));
     try std.testing.expectEqualStrings("  /discard", try rowText(rejected, 3));
     try std.testing.expect(block.noteVisible());
@@ -460,7 +507,7 @@ fn separateQueueDomain() !void {
     try std.testing.expect(!block.noteVisible());
     try std.testing.expect(identity.eql(block.widget()));
     const next = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 20, .height = 6 }, .cell_size = .{} });
-    try std.testing.expectEqualStrings("◌ new", try rowText(next, 0));
+    try expectBubble(next, 0, bubble_rows, "new", block.view.styles.bubble);
     try std.testing.expect(!block.noteVisible());
 }
 
