@@ -68,9 +68,6 @@ hover: Hover = .{},
 /// A replaced source frees its old entries, so a rebind finds the row by id here.
 kept_bytes: [catalog.max_model_bytes]u8 = undefined,
 kept_len: usize = 0,
-/// Set when a rebind moved the focus off the row last drawn. Input is consumed
-/// until a draw paints the focused row, so no key or click acts on a row unseen.
-unpainted: bool = false,
 
 pub fn present(self: *Self, props: Props) void {
     self.props = props;
@@ -87,24 +84,27 @@ fn keepFocus(self: *Self) void {
     self.kept_len = id.len;
 }
 
-/// Points the open picker at a replacement of its source, keeping the query
-/// and the focused entry by id; the focused row falls back to the first match.
-fn rebind(self: *Self, menu: *const picker.Menu, revision: u64) void {
-    self.menu = menu;
-    self.revision = revision;
-    self.hits = &.{};
-    self.hover.targets = &.{};
+/// Points the open picker at a replacement of its source and keeps the query.
+/// A focused entry stays focused while the replacement still shows its id.
+/// When the replacement drops it, returns false and the caller cancels, so the
+/// user reopens onto the fresh list. With nothing focused, the rows are rebound
+/// and the first match is focused, as `open` does.
+fn rebind(self: *Self, menu: *const picker.Menu, revision: u64) bool {
     var first: ?usize = null;
     var kept: ?usize = null;
     for (menu.entries, 0..) |entry, at| if (self.row(entry) != null) {
         if (first == null) first = at;
         if (self.kept_len > 0 and std.mem.eql(u8, entry.id, self.kept_bytes[0..self.kept_len])) kept = at;
     };
+    if (self.focus.selected() != null and kept == null) return false;
+    self.menu = menu;
+    self.revision = revision;
+    self.hits = &.{};
+    self.hover.targets = &.{};
     self.no_match = first == null;
-    // A retained entry is the row the user already sees; any other focus is new and must be painted first.
-    self.unpainted = kept == null;
     self.focus.select(kept orelse first);
     self.keepFocus();
+    return true;
 }
 
 pub fn open(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, current: []const u8) void {
@@ -116,7 +116,6 @@ pub fn open(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, c
     self.no_match = false;
     self.failure = null;
     self.pasting = false;
-    self.unpainted = false;
     self.scroll = 0;
     self.focus = .{ .filter = null };
     for (self.menu.entries, 0..) |entry, at| if (self.row(entry) != null) {
@@ -140,7 +139,7 @@ pub fn validate(self: *Self) bool {
         if (snapshot.menu == null and self.menu != &fallback) {
             self.cancel();
         } else if (snapshot.revision != self.revision or (snapshot.menu orelse &fallback) != self.menu) {
-            self.rebind(snapshot.menu orelse &fallback, snapshot.revision);
+            if (!self.rebind(snapshot.menu orelse &fallback, snapshot.revision)) self.cancel();
         }
     }
     return self.active;
@@ -232,10 +231,6 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.consumeAndRedraw();
         return;
     }
-    if (self.unpainted) {
-        ctx.consumeAndRedraw();
-        return;
-    }
     try self.hover.handleEvent(ctx, input);
     if (input == .key_press and !self.pasting and !takesKey(input.key_press)) return;
     if (input == .mouse) {
@@ -321,7 +316,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.props.ground });
     if (size.width == 0 or size.height == 0) return surface;
-    self.unpainted = false;
     var capacity = size.height - @intFromBool(self.props.show_more and indices.items.len > size.height and size.height > 1);
     if (selected_row < self.scroll) self.scroll = selected_row;
     if (selected_row >= self.scroll + capacity) self.scroll = selected_row - capacity + 1;
@@ -590,92 +584,135 @@ test "Model choice opened over a held menu while its list reads stays open on th
     try std.testing.expectEqualStrings("held-b", choice.menu.entries[choice.focus.selected().?].id);
 }
 
-test "Model choice rebinds a replaced source by entry id and keeps the picker open" {
-    const Live = struct {
-        const old = [_]picker.Entry{
-            .{ .id = "old-a", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&provider_route.built_in_names) },
-            .{ .id = "old-b", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&provider_route.built_in_names) },
-        };
-        const replacements = [_][]const picker.Entry{
-            &.{old[0]},
-            &.{ old[1], old[0] },
-            &.{},
-            &.{ .{ .id = "new-a", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&provider_route.built_in_names) }, old[0] },
-        };
-        /// The focused id after each replacement: kept when still listed, else the first row, else none.
-        const focused = [_]?[]const u8{ "old-a", "old-b", null, "new-a" };
-        menu: picker.Menu = .{ .entries = &old },
-        revision: u64 = 0,
-        fn read(raw: *anyopaque) Snapshot {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            return .{ .menu = &self.menu, .revision = self.revision };
+const swap_providers = connection_names.NameSet.of(&provider_route.built_in_names);
+const swap_old = [_]picker.Entry{
+    .{ .id = "old-a", .known = false, .catalogued = false, .providers = swap_providers },
+    .{ .id = "old-b", .known = false, .catalogued = false, .providers = swap_providers },
+};
+const swap_new_a: picker.Entry = .{ .id = "new-a", .known = false, .catalogued = false, .providers = swap_providers };
+/// Replacements that still list the focused old-b.
+const swap_retained = [_][]const picker.Entry{
+    &.{ swap_new_a, swap_old[1] },
+    &.{ swap_old[1], swap_old[0] },
+};
+/// Replacements that drop the focused old-b.
+const swap_removed = [_][]const picker.Entry{
+    &.{swap_old[0]},
+    &.{},
+    &.{ swap_new_a, swap_old[0] },
+};
+const Swap = struct {
+    menu: picker.Menu = .{ .entries = &swap_old },
+    revision: u64 = 0,
+    fn read(raw: *anyopaque) Snapshot {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        return .{ .menu = &self.menu, .revision = self.revision };
+    }
+    fn replace(self: *@This(), entries: []const picker.Entry) void {
+        self.menu = .{ .entries = entries };
+        self.revision += 1;
+    }
+};
+
+test "Model choice keeps a focused entry the replacement still lists, by keyboard and by mouse" {
+    for (swap_retained) |entries| {
+        for (0..2) |operation| {
+            var live: Swap = .{};
+            var fixture: Fixture = .{};
+            var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = Fixture.pickModel } };
+            choice.openSource(.{ .context = &live, .read = Swap.read }, provider_route.nameOf(.codex), "old-b");
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} };
+            _ = try choice.widget().draw(draw_ctx);
+            live.replace(entries);
+            try std.testing.expect(choice.validate());
+            try std.testing.expectEqualStrings("old-b", live.menu.entries[choice.focus.selected().?].id);
+            var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+            if (operation == 0) {
+                // Keyboard: the focus did not move, so Enter picks the row the user already sees.
+                try press(&choice, &ctx, vaxis.Key.enter);
+            } else {
+                _ = try choice.widget().draw(draw_ctx);
+                const selected = choice.focus.selected().?;
+                const y = for (choice.hits, 0..) |at, index| {
+                    if (at == selected) break index;
+                } else unreachable;
+                try choice.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(y), .col = 4 } });
+            }
+            try std.testing.expectEqualStrings("old-b", fixture.picked.?);
+            try std.testing.expect(!choice.active);
         }
-    };
-    for (Live.replacements, Live.focused) |entries, expected| for (0..2) |operation| {
-        var live: Live = .{};
+    }
+}
+
+test "Model choice cancels when a replacement drops its focused entry, by keyboard and by mouse" {
+    for (swap_removed) |entries| {
+        for (0..2) |operation| {
+            var live: Swap = .{};
+            var fixture: Fixture = .{};
+            var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = Fixture.pickModel } };
+            choice.openSource(.{ .context = &live, .read = Swap.read }, provider_route.nameOf(.codex), "old-b");
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} };
+            _ = try choice.widget().draw(draw_ctx);
+            live.replace(entries);
+            var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+            if (operation == 0) {
+                try press(&choice, &ctx, vaxis.Key.enter);
+            } else {
+                // The click lands on the row the old list drew at y = 1, which the replacement no longer lists.
+                try choice.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 1, .col = 4 } });
+            }
+            try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
+            try std.testing.expect(!choice.active);
+            try std.testing.expectEqual(@as(usize, 0), choice.hits.len);
+            try std.testing.expect(!choice.validate());
+        }
+    }
+}
+
+test "Model choice with nothing focused keeps its filter editable through a zero-match replacement, by keyboard and by mouse" {
+    const home = connection.Name.parse("home").?;
+    const elsewhere = [_]picker.Entry{.{ .id = "home-only", .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{home}) }};
+    for (0..2) |operation| {
+        var live: Swap = .{};
         var fixture: Fixture = .{};
         var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = Fixture.pickModel } };
-        choice.openSource(.{ .context = &live, .read = Live.read }, provider_route.nameOf(.codex), "old-b");
+        choice.openSource(.{ .context = &live, .read = Swap.read }, provider_route.nameOf(.codex), "old-b");
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = 8 }, .cell_size = .{} };
         _ = try choice.widget().draw(draw_ctx);
-        try std.testing.expectEqual(@as(usize, 2), choice.hits.len);
-        live.revision += 1;
-        live.menu.entries = entries;
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
-        switch (operation) {
-            0 => {
-                _ = try choice.widget().draw(draw_ctx);
-                try std.testing.expect(choice.active);
-                if (expected) |id| {
-                    try std.testing.expectEqualStrings(id, live.menu.entries[choice.focus.selected().?].id);
-                } else try std.testing.expectEqual(@as(?usize, null), choice.focus.selected());
-            },
-            1 => {
-                // Enter before the paint of a changed selection picks nothing; a retained selection picks at once.
-                const retained = if (expected) |id| std.mem.eql(u8, id, "old-b") else false;
-                try press(&choice, &ctx, vaxis.Key.enter);
-                try std.testing.expect(choice.hits.len == 0);
-                if (retained) {
-                    try std.testing.expectEqualStrings("old-b", fixture.picked.?);
-                    try std.testing.expect(!choice.active);
-                } else {
-                    try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
-                    try std.testing.expect(choice.active);
-                    _ = try choice.widget().draw(draw_ctx);
-                    try press(&choice, &ctx, vaxis.Key.enter);
-                    if (expected) |id| {
-                        try std.testing.expectEqualStrings(id, fixture.picked.?);
-                        try std.testing.expect(!choice.active);
-                    } else {
-                        try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
-                        try std.testing.expect(choice.active);
-                    }
-                }
-            },
-            2 => {
-                // A click cannot resolve a row before the paint, because the rebind cleared the rows it would hit.
-                try choice.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 0, .col = 4 } });
-                try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
-                try std.testing.expect(choice.active);
-                _ = try choice.widget().draw(draw_ctx);
-                if (expected) |id| {
-                    const selected = choice.focus.selected().?;
-                    const y = for (choice.hits, 0..) |at, index| {
-                        if (at == selected) break index;
-                    } else unreachable;
-                    try choice.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(y), .col = 4 } });
-                    try std.testing.expectEqualStrings(id, fixture.picked.?);
-                    try std.testing.expect(!choice.active);
-                } else {
-                    try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
-                    try std.testing.expect(choice.hits.len == 0);
-                }
-            },
-            else => unreachable,
+        // Nothing focused is the state a zero-match filter leaves behind; the replacement has no row for this provider.
+        choice.focus = .{ .filter = null };
+        live.replace(&elsewhere);
+        try std.testing.expect(choice.validate());
+        try std.testing.expect(choice.no_match);
+        _ = try choice.widget().draw(draw_ctx);
+        try std.testing.expectEqual(@as(usize, 0), choice.hits.len);
+        try press(&choice, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
+        try std.testing.expect(choice.active);
+        // The Host lists matching entries again: the rows rebind, the first match takes focus, and the picker stays open.
+        live.replace(&swap_old);
+        try std.testing.expect(choice.validate());
+        try std.testing.expect(!choice.no_match);
+        _ = try choice.widget().draw(draw_ctx);
+        if (operation == 0) {
+            try press(&choice, &ctx, vaxis.Key.enter);
+        } else {
+            const selected = choice.focus.selected().?;
+            const y = for (choice.hits, 0..) |at, index| {
+                if (at == selected) break index;
+            } else unreachable;
+            try choice.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(y), .col = 4 } });
         }
-    };
+        try std.testing.expectEqualStrings("old-a", fixture.picked.?);
+        try std.testing.expect(!choice.active);
+    }
 }
 
 test "Model choice cancels a released source before keys mouse or drawing" {

@@ -1629,6 +1629,7 @@ test "Chat info Model asks the shared model read before it opens the choice" {
     var fixture: Fixture = .{};
     fixture.init();
     var page: Self = .{ .backend = fixture.backend() };
+    page.refresh();
     page.openModel();
     try std.testing.expectEqual(@as(usize, 1), fixture.model_asks);
     page.openModel();
@@ -1783,7 +1784,8 @@ test "Chat info standalone draw invalidation never falls through to enclosing pa
     const picker = @import("model_picker.zig");
     const entries = comptime blk: {
         var result: [10]picker.Entry = undefined;
-        for (&result, 0..) |*entry, index| entry.* = .{ .id = std.fmt.comptimePrint("model-{d}", .{index}), .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) };
+        // The picker opens focused on the session model, so the replacement lists it: the focus stays put.
+        for (&result, 0..) |*entry, index| entry.* = .{ .id = if (index == 0) "gpt-6.1-sol" else std.fmt.comptimePrint("model-{d}", .{index}), .known = false, .catalogued = false, .providers = connection_names.NameSet.of(&.{provider_route.nameOf(.codex)}) };
         break :blk result;
     };
     const menu: picker.Menu = .{ .entries = &entries };
