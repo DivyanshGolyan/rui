@@ -364,11 +364,11 @@ def app_model_open(master, query=b"", *, catalog=None):
     shown = model_choice_frame(master, b"\r", query="")
     if catalog is not None:
         _fixture().wait_for(catalog.entered.is_set, "initial Model catalog requested")
-        held = shown
         catalog.release.set()
         _fixture().wait_for(lambda: bool(catalog.proxy.exchanges), "initial Model catalog reply")
-        # The reply replaces the held menu under the open picker: it stays open on the replacement with no reopen Enter.
-        shown = panel_frame(master, lambda screen: screen != held and model_choice_shown(screen, ""))
+        # The reply replaces the menu under the open picker. The replacement may draw the same rows, so no visible change
+        # is awaited: once the screen settles, the picker must still be open on the replacement with no reopen Enter.
+        shown = settle_screen(master, quiet=0.5)
         assert_model_choice(shown, query="")
         catalog.close()
     if query:
