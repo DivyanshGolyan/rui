@@ -230,14 +230,15 @@ const AttemptOwner = struct {
 const model_unavailable_code = "provider_model_unavailable";
 
 // Refusal evidence is keyed on the epoch the attempt was routed under (see ConnectionUsage.refuseModel).
-fn noteModelRefusal(run: *Run, transfer: *const provider.Transfer, model: model_refusals.Model) void {
-    const routed = transfer.routedTurn() orelse return;
-    run.shared.usage.refuseModel(routed.provider, model.slice(), routed.epoch);
+// Takes the routed turn by value: a retired Transfer is undefined, so its key must be read before retirement.
+fn noteModelRefusal(run: *Run, routed: ?provider.TurnStateKey, model: model_refusals.Model) void {
+    const turn = routed orelse return;
+    run.shared.usage.refuseModel(turn.provider, model.slice(), turn.epoch);
 }
 
-fn noteModelSuccess(run: *Run, transfer: *const provider.Transfer, model: model_refusals.Model) void {
-    const routed = transfer.routedTurn() orelse return;
-    run.shared.usage.succeedModel(routed.provider, model.slice());
+fn noteModelSuccess(run: *Run, routed: ?provider.TurnStateKey, model: model_refusals.Model) void {
+    const turn = routed orelse return;
+    run.shared.usage.succeedModel(turn.provider, model.slice());
 }
 
 const ProviderSlot = struct {
@@ -2746,10 +2747,12 @@ fn completeTransfer(
             .request_id = active.transfer.requestId(),
         });
     }
+    // Capture the routed turn while the transfer is live: completeSuccessfulTransfer retires it.
+    const routed = active.transfer.routedTurn();
     switch (decision) {
         .interpret_output => {
             var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
-            if (std.meta.activeTag(completed) != .rejected) noteModelSuccess(run, &active.transfer, owner.model);
+            if (std.meta.activeTag(completed) != .rejected) noteModelSuccess(run, routed, owner.model);
             switch (completed) {
                 .cleanup => finishCustodyNow(run, slot),
                 .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
@@ -2765,7 +2768,7 @@ fn completeTransfer(
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
             const code = transferFailureCode(active.rejection, failure, &code_buffer);
-            if (std.mem.eql(u8, code, model_unavailable_code)) noteModelRefusal(run, &active.transfer, owner.model);
+            if (std.mem.eql(u8, code, model_unavailable_code)) noteModelRefusal(run, routed, owner.model);
             const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
             if (failure.answered) {
                 const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
