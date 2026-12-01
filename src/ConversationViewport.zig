@@ -47,9 +47,12 @@ pub fn feedGutter(width: u16) u16 {
     return if (width >= sidenote_width) sidenote_margin else 0;
 }
 
-/// The feed column's text span in a pane `width` wide, where the composer box sits: the same span the feed's messages print in.
-pub fn composerColumn(width: u16) Span {
-    return box(width, feedGutter(width), null).text;
+/// The feed column's text span in a pane `width` wide whose feed is inset `inset` cells from its left edge, in pane columns:
+/// the span the feed's messages print in, where the composer box sits.
+pub fn composerColumn(width: u16, inset: u16) Span {
+    const feed = width -| inset;
+    const text = box(feed, feedGutter(feed), null).text;
+    return .{ .x = @min(width, inset) + text.x, .width = text.width };
 }
 
 pub const capacity = 256 * 1024;

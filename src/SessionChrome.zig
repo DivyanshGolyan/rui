@@ -115,6 +115,11 @@ pub fn init(actions: Actions) Self {
     };
 }
 
+/// Cells the chat feed is inset from its pane's left edge: two beside the Session list's divider, one alone.
+fn feedInset(list_visible: bool) u16 {
+    return if (list_visible) 2 else 1;
+}
+
 pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea.zig"), view: View) void {
     const caps = view.caps;
     const quiet = widget_style.of(caps, .{ .colour = .quiet });
@@ -159,7 +164,9 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
         input.facts = footer;
         input.status = null;
     }
-    input.column = ConversationViewport.composerColumn(view.width);
+    // The feed and the composer share one inset, so the box sits on the column the feed prints in.
+    screen.content_gutter = feedInset(view.list_visible);
+    input.column = ConversationViewport.composerColumn(view.width, screen.content_gutter);
     screen.tail = null;
     self.marker.label = chrome.marker(&self.marker_text, view.new_entries);
     screen.marker = if (view.browsing) self.marker.widget() else empty_marker.widget();
