@@ -6852,7 +6852,9 @@ test "relaunch startup restores chat drafts and open conversation without upgrad
     try std.testing.expect(rig.overview.options.restoration == null);
 }
 
-test "App settings Model borrow ends on every Overview menu replacement or release" {
+// A replaced menu rebinds the open picker by entry id, so a focused row that survives is still chosen by Enter.
+// A release ends the borrow: the next input cancels it before the Enter reaches the Model row.
+test "App settings Model borrow rebinds on every Overview menu replacement and ends on release" {
     for ([_]bool{ false, true }) |release| {
         const rig = try openOverview();
         defer rig.close();
@@ -6874,7 +6876,8 @@ test "App settings Model borrow ends on every Overview menu replacement or relea
         }
         try page.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = vaxis.Key.enter } });
         try std.testing.expect(!page.hasChoice());
-        try std.testing.expectEqual(AppSettings.SaveState.idle, overview.defaults_save);
+        // Released: no row is chosen, so nothing saves. Replaced: the retained focused row (gpt-5.5) is chosen and saves.
+        try std.testing.expectEqual(if (release) AppSettings.SaveState.idle else AppSettings.SaveState.pending, overview.defaults_save);
         try std.testing.expect(overview.root.input.layer.settingsOpen());
     }
 }
