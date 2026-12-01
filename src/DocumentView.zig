@@ -430,7 +430,7 @@ const Harness = struct {
         const gpa = std.testing.allocator;
         const self = try gpa.create(Harness);
         self.* = .{ .document = try gpa.create(viewport.Document), .arena = .init(gpa), .ctx = .{ .io = std.testing.io, .alloc = gpa, .cmds = .empty }, .size = size };
-        self.document.* = .{ .sidenotes = true };
+        self.document.* = .{};
         try self.document.append(text);
         try self.document.prepare();
         self.transcript = .{ .handler = .{ .userdata = self, .on_open = open, .on_notice = notice, .on_scroll = scroll, .on_click = click } };

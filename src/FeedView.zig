@@ -861,7 +861,7 @@ test "FeedView retry tail is frame-local, latest-key-only and gated by cause and
             const surface = try testFrame(&view, arena.allocator(), @intCast(width), 180);
             for (window.entries[0..window.count], 0..) |entry, index| {
                 const expected_hint = actionable and latest != null and latest.?.cause.retry and std.meta.eql(entry.key, latest.?.key);
-                var expected: viewport.Sized(128, true) = .{ .sidenotes = true, .quotes = true };
+                var expected: viewport.Sized(128, true) = .{ .quotes = true };
                 try expected.append(if (expected_hint) "× Provider unreachable · ctrl+r retries\n" else words);
                 try expected.prepare();
                 const rows = expected.lineRows(.{ .width = @intCast(width), .method = .unicode }, 0);
@@ -923,7 +923,7 @@ test "FeedView retry click hits only painted suffix cells including wrapped tail
     defer ctx.cmds.deinit(gpa);
     const shown = older ++ "× The model's reply didn't come through · ctrl+r retries\n";
     const start = std.mem.lastIndexOf(u8, shown, "ctrl+r retries").?;
-    var expected: viewport.Sized(256, true) = .{ .sidenotes = true, .quotes = true };
+    var expected: viewport.Sized(256, true) = .{ .quotes = true };
     try expected.append(shown);
     try expected.prepare();
     for (1..141) |width| {
@@ -1641,11 +1641,11 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try sink.document.append(bytes);
         }
     };
-    // Hand-computed from ConversationViewport.box for a 7-cell bubble "  › 雪e" (the person typed the "›"): text_x is the bubble's first text cell (band.x + 2), the answer line's column is column_x and the time is note_x. The column is 39 wide at 39 and 46 columns (no gutter below 40) and 84 wide at 140, so the bubble's band is 11 cells ending on the column's right edge. Below 40 columns there is no sidenote gutter.
-    for ([_]struct { width: u16, text_x: u16, column_x: u16, note_x: u16 }{
-        .{ .width = 39, .text_x = 30, .column_x = 0, .note_x = 0 },
-        .{ .width = 46, .text_x = 30, .column_x = 0, .note_x = 41 },
-        .{ .width = 140, .text_x = 103, .column_x = 28, .note_x = 114 },
+    // Hand-computed from ConversationViewport.box for a 7-cell bubble "  › 雪e" (the person typed the "›"). The view is exactly the feed column, so the bubble's band is 11 cells ending on the view's right edge and text_x is its first text cell (band.x + 2). The answer line starts at column 0, and the time is not drawn.
+    for ([_]struct { width: u16, text_x: u16 }{
+        .{ .width = 39, .text_x = 30 },
+        .{ .width = 46, .text_x = 37 },
+        .{ .width = 140, .text_x = 131 },
     }) |case| for ([_]bool{ false, true }) |colour| {
         const width = case.width;
         const base = case.text_x;
@@ -1673,17 +1673,17 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
         var next_row: ?u16 = null;
         for (0..initial.size.height) |row| {
             if (std.mem.eql(u8, testCell(initial, row, base + 2), "›")) message_row = @intCast(row);
-            if (std.mem.eql(u8, testCell(initial, row, case.column_x), "n")) next_row = @intCast(row);
+            if (std.mem.eql(u8, testCell(initial, row, 0), "n")) next_row = @intCast(row);
         }
         const row = message_row orelse return error.TestUnexpectedResult;
         const next = next_row orelse return error.TestUnexpectedResult;
-        const note = case.note_x;
-        if (width >= 40) try std.testing.expectEqualStrings(":", testCell(initial, row, note + 2));
+        // The time is not drawn, so no cell of the bubble's row is a colon at any width.
+        for (0..width) |col| try std.testing.expect(!std.mem.eql(u8, testCell(initial, row, col), ":"));
         for ([_]bool{ false, true }) |backwards| {
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = alloc, .cmds = .empty };
             // The drag starts on the bubble's left padding, which is chrome: it selects from the text's first cell.
             const marker: [2]u16 = .{ base - 1, row + 1 };
-            const answer: [2]u16 = .{ case.column_x + 5, next + 1 };
+            const answer: [2]u16 = .{ 5, next + 1 };
             const start = if (backwards) answer else marker;
             const end = if (backwards) marker else answer;
             var report: [32]u8 = undefined;
@@ -1694,10 +1694,6 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             // The typed leading spaces are the line's hang indent, like any indented line's: a drag neither highlights nor copies them.
             for ([_]u16{ base, base + 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
             for ([_]u16{ base + 2, base + 4, base + 6 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
-            if (width >= 40) for (0..5) |delta| {
-                const col = note + @as(u16, @intCast(delta));
-                try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
-            };
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}m", .{ end[0], end[1] }));
             try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
             for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) {
@@ -1850,8 +1846,8 @@ fn appendQuoteTestRow(window: *Window, position: u64, bytes: []const u8) !void {
 }
 
 test "FeedView canonical failure annotation is exact-key frame decoration rather than a second Message" {
-    // With the sidenote gutter (ConversationViewport.box): the sent bubble's first text cell (text_x) at 46 and 140 columns, which hugs "original" (8 cells, band 12 wide, band.x = 27 and 100), and the untinted column its note line hangs from.
-    for ([_]struct { width: u16, text_x: u16, column_x: u16 }{ .{ .width = 46, .text_x = 29, .column_x = 0 }, .{ .width = 140, .text_x = 102, .column_x = 28 } }) |case| {
+    // Hand-computed from ConversationViewport.box: the view is the feed column, so the sent bubble hugs "original" (8 cells, band 12 wide) against the view's right edge, band.x = 34 at 46 and 128 at 140, and its first text cell is text_x. The note line starts at column 0.
+    for ([_]struct { width: u16, text_x: u16 }{ .{ .width = 46, .text_x = 36 }, .{ .width = 140, .text_x = 130 } }) |case| {
         const width = case.width;
         const x = case.text_x;
         const window = try testWindow();
@@ -1870,8 +1866,8 @@ test "FeedView canonical failure annotation is exact-key frame decoration rather
         defer arena.deinit();
         const first = try testFrame(&view, arena.allocator(), width, 6);
         try std.testing.expectEqualStrings("o", testCell(first, 3, x));
-        // The note line is plain, so it is untinted and starts at the column; its two leading spaces put the N at column.x + 2 (feed_window.zig NoteLine).
-        try std.testing.expectEqualStrings("N", testCell(first, 5, case.column_x + 2));
+        // The note line is plain, so it is untinted and starts at column 0; its two leading spaces put the N at x 2 (feed_window.zig NoteLine).
+        try std.testing.expectEqualStrings("N", testCell(first, 5, 2));
         try std.testing.expectEqual(@as(usize, 1), window.count);
         try std.testing.expectEqual(@as(u32, 0), window.tail_rows);
         try std.testing.expectEqualStrings(original, window.document.text());

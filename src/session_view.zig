@@ -65,7 +65,7 @@ pub fn clock(second: u64, buffer: *[5]u8) ?[]const u8 {
     return std.fmt.bufPrint(buffer, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(local.hour)), @as(u8, @intCast(local.min)) }) catch unreachable;
 }
 
-/// A sent message's time, for the sidenote gutter. The bubble marks the message, so its text starts the line with no mark.
+/// A sent message's time, sent behind the concealed sidenote mark so no view draws it. The bubble marks the message, so its text starts the line with no mark.
 pub fn userPrefix(sink: anytype, admitted_at: u64) !void {
     var buffer: [5]u8 = undefined;
     const time = clock(admitted_at, &buffer) orelse return;
@@ -74,7 +74,7 @@ pub fn userPrefix(sink: anytype, admitted_at: u64) !void {
     try sink.feed(Mark.reset);
 }
 
-test "peer Messages render as one dim line each, named, with time in the margin and never their text" {
+test "peer Messages render as one dim line each, named, with time concealed and never their text" {
     const Sink = struct {
         bytes: [1024]u8 = undefined,
         length: usize = 0,
