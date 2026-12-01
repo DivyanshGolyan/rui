@@ -93,6 +93,13 @@ const no_connected: Connected = .{};
 pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, connected: *const Connected) Providers {
     var result: Providers = .{ .ca_file = if (settings.network.ca_file) |*ca| ca.slice() else null };
     for (connected.entries[0..connected.len]) |*entry| {
+        var policy: ?*const connection.Connection = null;
+        for (settings.connections.entries) |*configured| {
+            if (configured.value.name.eql(entry.name)) {
+                policy = &configured.value;
+                break;
+            }
+        }
         result.table.set(entry.name, .{
             .endpoint = entry.url[0..entry.url_len],
             .credential = if (entry.sign_in) |kind| switch (kind) {
@@ -103,6 +110,7 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
             .codec = entry.codec,
             .web_search = entry.web_search,
             .live_list = entry.live_list,
+            .policy = policy,
         }) catch unreachable;
     }
     inline for (std.enums.values(Provider)) |named| {
@@ -361,6 +369,7 @@ pub const Served = struct {
     codec: provider_name.Codec = .@"openai-responses/2",
     web_search: bool = false,
     live_list: bool = false,
+    policy: ?*const connection.Connection = null,
 };
 
 pub const none: Providers = .{};
@@ -402,6 +411,7 @@ pub const Providers = struct {
                 .route = value.credential.route(),
                 .codec = value.codec,
                 .web_search = value.web_search,
+                .policy = value.policy,
             }) catch unreachable;
         }
         return out;

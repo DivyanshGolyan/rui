@@ -470,9 +470,30 @@ def named_key_connections_run():
             assert observation["result"]["status"] == "completed", observation
             assert answer == f"answer-{name}".encode(), answer
 
+        invalid = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="beta-invalid-before-policy", session="",
+            configuration={"workspace": str(root / "missing-workspace"), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+        )
+        assert invalid["answer"]["status"] == "rejected" and invalid["answer"]["code"] == "invalid_workspace", invalid
+        refused = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="beta-disallowed", session="",
+            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+        )
+        assert refused["answer"]["status"] == "rejected" and refused["answer"]["code"] == "model_not_allowed", refused
+        replay = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="beta-disallowed", session="",
+            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+        )
+        assert replay["answer"]["replayed"] and replay["answer"]["code"] == "model_not_allowed", replay
+        creating = h2_fixture.closed_host_request(
+            ready["socket"], store, "message", key="beta-message-disallowed", session="",
+            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+            text={"state": "value", "value": "hello"},
+        )
+        assert creating["answer"]["status"] == "rejected" and creating["answer"]["code"] == "model_not_allowed", creating
         alpha_session = configure("alpha", "alpha", "custom-model")
         answer_for("named-alpha", alpha_session)
-        beta_session = configure("beta", "beta", "custom-model")
+        beta_session = configure("beta", "beta", "listed-only-model")
         answer_for("named-beta", beta_session)
 
         def provider_requests():
@@ -504,6 +525,54 @@ def named_key_connections_run():
         assert set(gets) == {b"/alpha/v1/models", b"/beta/v1/models"}, sorted(gets)
         assert gets[b"/alpha/v1/models"][b"authorization"] == ("Bearer " + codex.OPENAI_KEY).encode(), gets[b"/alpha/v1/models"]
         assert gets[b"/beta/v1/models"][b"authorization"] == ("Bearer " + beta_value).encode(), gets[b"/beta/v1/models"]
+        message_fields = {"key": "alpha-policy-replay", "session": alpha_session,
+                          "text": {"state": "value", "value": "policy replay"}}
+        creation_fields = {"key": "alpha-creation-replay", "session": "",
+                           "configuration": {"workspace": str(fixture.ROOT), "connection": "alpha", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+                           "text": {"state": "value", "value": "create for replay"}}
+        created = h2_fixture.closed_host_request(ready["socket"], store, "message", **creation_fields)
+        assert created["answer"]["status"] == "accepted" and not created["answer"]["replayed"], created
+        accepted = h2_fixture.closed_host_request(ready["socket"], store, "message", **message_fields)
+        assert accepted["answer"]["status"] == "accepted", accepted
+        fixture.stop_host(host)
+        host = None
+        alpha_changed = connection("alpha", "Alpha", "alpha", {"kind": "file", "path": str(alpha_key)})
+        beta_changed = connection("beta", "Beta", "beta", {"kind": "env", "name": "RUI_NAMED_BETA_KEY"})
+        alpha_changed["models"]["allow"] = ["listed-*"]
+        beta_changed["models"]["allow"] = ["custom-*"]
+        settings_file.write_text(json.dumps({"connections": [alpha_changed, beta_changed]}))
+        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file), "--set", "execution.activeCapacity=1", "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
+            **os.environ, "RUI_NAMED_BETA_KEY": beta_value, **os_semantics.system_trust(root / "cert.pem"),
+        })
+        replayed_creation = h2_fixture.closed_host_request(ready["socket"], store, "message", **creation_fields)
+        assert replayed_creation["answer"]["status"] == "accepted" and replayed_creation["answer"]["replayed"], replayed_creation
+        assert replayed_creation["answer"]["session"] == created["answer"]["session"], replayed_creation
+        replayed_message = h2_fixture.closed_host_request(ready["socket"], store, "message", **message_fields)
+        assert replayed_message["answer"]["status"] == "accepted" and replayed_message["answer"]["replayed"], replayed_message
+        fresh_message = h2_fixture.closed_host_request(ready["socket"], store, "message", **{**message_fields, "key": "alpha-policy-refused"})
+        assert fresh_message["answer"]["code"] == "model_not_allowed", fresh_message
+        replayed_refusal = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="beta-disallowed", session="",
+            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+        )
+        assert replayed_refusal["answer"]["replayed"] and replayed_refusal["answer"]["code"] == "model_not_allowed", replayed_refusal
+        fixture.stop_host(host)
+        host = None
+        settings_file.write_text(json.dumps({"connections": [alpha_changed], "presets": {"restricted": {"model": "custom-model"}}}))
+        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file), "--set", "providers={}", "--set", "execution.activeCapacity=1", "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
+            **os.environ, **os_semantics.system_trust(root / "cert.pem"),
+        })
+        missing = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="default-model-missing", session="",
+            configuration={"workspace": str(fixture.ROOT)},
+        )
+        assert missing["answer"]["status"] == "rejected" and missing["answer"]["code"] == "missing_settings", missing
+        assert missing["answer"]["missing"] == ["model"], missing
+        preset = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="default-preset-disallowed", session="", preset="restricted",
+            configuration={"workspace": str(fixture.ROOT)},
+        )
+        assert preset["answer"]["status"] == "rejected" and preset["answer"]["code"] == "model_not_allowed", preset
         print("named key connections passed: alpha and beta each answer a session and list their models on their own endpoint with their own key")
         complete = True
     finally:
