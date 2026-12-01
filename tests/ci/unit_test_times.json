@@ -474,7 +474,7 @@
   "SessionFrontend.test.App Session retains Permission Decision state past a key and five seconds": 0.009139297000047009,
   "SessionFrontend.test.App Session retains the draft across a permission card arriving during paste": 0.009404695000000629,
   "SessionFrontend.test.App Session shows a command's two-line result as a page, both lines whole": 0.0034908879999875353,
-  "SessionFrontend.test.App Session shows running calls as one row above the input, the others counted at its end, and the work line below it": 0.008470262000003004,
+  "SessionFrontend.test.App Session shows one tail row above the input: while the model thinks, calls still running stay off it": 0.008470262000003004,
   "SessionFrontend.test.App Session's facts row ends with the archive badge while the Session is archived or archiving": 0.01466262900004267,
   "SessionFrontend.test.App Session's status bar never says Sent: an accepted Message's row is its feedback, at the latest view and scrolled back": 0.01916105000003654,
   "SessionFrontend.test.Ctrl-D leaves the Session detached with no notice": 0.0034460489999901256,

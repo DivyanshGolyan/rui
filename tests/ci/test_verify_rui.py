@@ -1516,7 +1516,7 @@ while True:
                 self.assertEqual(states[name]["steps"], [{"wait": words}])
                 self.assertEqual(states[name]["expect"], [words])
         self.assertEqual(states["tools-running"]["expect"],
-                         ["◝ Build the docs", "+1 more running · info", "\u25aa stop"])
+                         ["◝ Run the slow tests", "\u25aa stop"])
 
     def test_default_frames_cover_keys_reference(self):
         scenario = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))
