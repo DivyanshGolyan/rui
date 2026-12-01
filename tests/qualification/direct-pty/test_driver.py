@@ -113,7 +113,7 @@ class NavigationTests(unittest.TestCase):
         for changed, expected in (
                 ([*lines, " Chat                esc"], "single bottom info footer"),
                 ([line.replace("…/long-parent/specimen", "…/long-parent/spec    ") for line in lines], "Folder retains basename"),
-                ([*lines[:8], "not a gap".ljust(79) + "│", *lines[9:]], "chat info action separator")):
+                ([*lines[:8], composer_drawing(80, ["not a gap"])[1], *lines[9:]], "chat info action separator")):
             with self.subTest(expected=expected), self.assertRaisesRegex(AssertionError, expected):
                 chat_info_ready(Terminal(changed), "specimen")
 
