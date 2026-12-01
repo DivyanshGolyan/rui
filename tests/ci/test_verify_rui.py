@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import site
 import shutil
@@ -3275,7 +3276,7 @@ class UpgradeFramesTest(unittest.TestCase):
                         self.assertFalse(ready(chat("Other chat", ("Upgrade witness",)), "Upgrade witness"))
                         if rule != "┄":
                             # Without its right side the box is not a composer.
-                            broken = chat().replace("retained draft" + " " * 15 + ("|" if rule == "-" else "│"), "no composer")
+                            broken = re.sub("retained draft +" + re.escape("|" if rule == "-" else "│"), "no composer", chat())
                             self.assertNotEqual(broken, chat())
                             self.assertFalse(ready(broken))
                         if split:

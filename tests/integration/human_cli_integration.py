@@ -63,7 +63,7 @@ import model_fixture as fixture
 from session_list_fixture import session_values
 import codex_fixture
 import os_semantics
-from terminal_screen import (composer_bounds, composer_box, composer_drawing, composer_ready,
+from terminal_screen import (BOX_TEXT_INSET, composer_bounds, composer_box, composer_drawing, composer_ready,
                              composer_text, footer_text)
 from human_cli_fixture import chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
@@ -416,7 +416,7 @@ def command_wait_oracles():
 
     def frame(page, draft=""):
         # The cursor sits after the draft on the box's one typing row.
-        return terminal_frame([*page, *composer_drawing(30, [draft])], (len(page) + 2, len(draft) + 1))
+        return terminal_frame([*page, *composer_drawing(30, [draft])], (len(page) + 2, BOX_TEXT_INSET + len(draft) + 1))
 
     old, new = ["Saved.", "Model: old"], ["Saved.", "Model: new"]
     for accept, refused in ((lambda shown: "Saved." in shown, True), (lambda shown: "new" in shown, False)):
@@ -474,7 +474,7 @@ def conversation_wait_oracles():
             lines = ([f"{left:40}│ {right}" for left, right in zip(
                 ("+ New chat", listed) + ("",) * (len(chat) - 2), chat)] if wide else [" " + row for row in chat])
             # The cursor sits after the draft on the box's one typing row.
-            return terminal_frame(lines, (len(lines) - 1, (43 if wide else 2) + len(draft)))
+            return terminal_frame(lines, (len(lines) - 1, (43 if wide else 2) + BOX_TEXT_INSET + len(draft)))
 
         pending, complete = rows("edited 1"), rows(marker)
         for mode in ("shown", "fresh", "await"):
@@ -1392,8 +1392,8 @@ def renderer_cases():
             tty = Terminal(master, None, None)
             frames = tty.every_frame()
             listener = tty.capture.listener
-            os.write(writer, b"\x1b[?1049h" + terminal_frame(["m" * 40, *composer_drawing(20)], (3, 1))
-                     + terminal_frame(["REPLY-04399", *composer_drawing(20)], (3, 1)))
+            os.write(writer, b"\x1b[?1049h" + terminal_frame(["m" * 40, *composer_drawing(20)], (3, BOX_TEXT_INSET + 1))
+                     + terminal_frame(["REPLY-04399", *composer_drawing(20)], (3, BOX_TEXT_INSET + 1)))
             os.close(writer)
             writer = None
             observed = tty.wait(predicate=lambda: tty.capture.draft("", 0) and "m" * 40 in tty.capture.completed,
