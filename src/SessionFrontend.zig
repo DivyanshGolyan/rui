@@ -7223,7 +7223,7 @@ test "SUI-33 App Session shell gutter and back control follow list visibility th
     }
 }
 
-test "App Session shows running calls in order above the input, with +N more running and the work line below them" {
+test "App Session shows one tail row above the input: while the model thinks, calls still running stay off it" {
     var fixture: ChromeFixture = undefined;
     try fixture.init();
     defer fixture.deinit();
@@ -7234,13 +7234,14 @@ test "App Session shows running calls in order above the input, with +N more run
     self.live.work.state = .{ .working = .{ .since = ChromeFixture.now() / 1000 - 12 } };
     self.live.work.actions.stop = true;
     const shown = try fixture.rows();
-    const first = ChromeFixture.find(&shown, "◝ Read src/overview_view.zig").?;
-    try std.testing.expectEqualStrings("◝ Run zig build test", shown[first + 1]);
-    try std.testing.expectEqualStrings("◝ Read docs/using-rui.md", shown[first + 2]);
-    try std.testing.expectEqualStrings("+2 more running · info", shown[first + 3]);
-    try std.testing.expect(std.mem.eql(u8, shown[first + 4], "◝ Thinking · 12s") or std.mem.eql(u8, shown[first + 4], "◝ Thinking · 13s"));
-    try std.testing.expectEqualStrings("", shown[first + 5]);
-    try std.testing.expect(std.mem.startsWith(u8, shown[first + 6], "╭") and std.mem.endsWith(u8, shown[first + 6], "╮"));
+    // The model is thinking, so the calls still running run in the background: the work line is the only tail row, uncounted.
+    const first = ChromeFixture.find(&shown, "◝ Thinking").?;
+    try std.testing.expect(std.mem.eql(u8, shown[first], "◝ Thinking · 12s") or std.mem.eql(u8, shown[first], "◝ Thinking · 13s"));
+    for ([_][]const u8{ "Read src/overview_view.zig", "Run zig build test", "Read docs/using-rui.md", "more running" }) |gone| {
+        for (shown) |line| try std.testing.expect(std.mem.indexOf(u8, line, gone) == null);
+    }
+    try std.testing.expectEqualStrings("", shown[first + 1]);
+    try std.testing.expect(std.mem.startsWith(u8, shown[first + 2], "╭") and std.mem.endsWith(u8, shown[first + 2], "╮"));
     var waiting: usize = 0;
     for (shown) |line| waiting += @intFromBool(std.mem.startsWith(u8, line, "◝ Thinking"));
     try std.testing.expectEqual(@as(usize, 1), waiting);

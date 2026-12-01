@@ -9,10 +9,7 @@ const Chip = @import("Chip.zig");
 const ConversationViewport = @import("ConversationViewport.zig");
 const TerminalText = @import("TerminalText.zig");
 const Say = @import("marks.zig").Say;
-const Hover = @import("widgets/Hover.zig");
 const Self = @This();
-
-const more_bytes = std.fmt.count("+{d} more running · info", .{std.math.maxInt(u64)});
 
 pub const Styles = struct {
     ink: vaxis.Style = .{},
@@ -41,8 +38,6 @@ pub const View = struct {
 
 view: View = .{},
 note_drawn: bool = false,
-more: Chip,
-more_label: [more_bytes]u8 = undefined,
 
 pub fn present(self: *Self, view: View) void {
     self.view = view;
@@ -65,9 +60,30 @@ fn clockCall(self: *const Self) ?usize {
     return null;
 }
 
+/// The tail's one row while calls run: the newest call shown that still runs. While the work line names a running call
+/// (the model waits on its tools) that call stands in when none shown still runs; any other work line (thinking, retrying)
+/// takes the row itself, since calls running then are background ones. With no work at all the newest call shown is the row.
+fn tailCall(self: *const Self) ?usize {
+    if (self.view.work) |work| {
+        if (work.call == null) return null;
+        return self.newestRunning() orelse self.clockCall();
+    }
+    if (self.view.live.count == 0) return null;
+    return self.newestRunning() orelse self.view.live.count - 1;
+}
+
+fn newestRunning(self: *const Self) ?usize {
+    var index = self.view.live.count;
+    while (index > 0) {
+        index -= 1;
+        if (self.view.live.entries[index].presentation.sign == .active) return index;
+    }
+    return null;
+}
+
 const Plan = struct {
-    shown: usize,
-    more: bool,
+    /// The tail's one row when it is a call (`tailCall`); otherwise the work line is the row.
+    call: ?usize,
     work_row: bool,
     queued: bool,
     local_queued: bool,
@@ -75,7 +91,7 @@ const Plan = struct {
     bubble_height: usize = bubble_rows,
 
     fn rows(self: Plan) usize {
-        return self.shown + @intFromBool(self.more) + @intFromBool(self.work_row) + bubbles(self) + self.queued_note_rows;
+        return @as(usize, @intFromBool(self.call != null)) + @intFromBool(self.work_row) + bubbles(self) + self.queued_note_rows;
     }
 
     fn bubbles(self: Plan) usize {
@@ -118,22 +134,14 @@ fn noteRows(self: *const Self, width: usize) ?usize {
 }
 
 fn plan(self: *const Self, height: usize, width: usize) Plan {
-    const clock_call = self.clockCall();
-    const beyond = self.view.live.total > self.view.live.count;
-    var result: Plan = .{ .shown = 0, .more = false, .work_row = self.view.work != null and clock_call == null, .queued = self.view.queued != null, .local_queued = self.view.local_queued != null, .queued_note_rows = 0 };
-    for (0..2) |_| {
-        const note_rows = if (result.queued or result.local_queued) self.noteRows(width) orelse 0 else 0;
-        result.bubble_height = bubble_rows;
-        if (@as(usize, @intFromBool(result.work_row)) + result.bubbles() + note_rows > height) result.bubble_height = 1;
-        const priority = @as(usize, @intFromBool(result.work_row)) + result.bubbles();
-        result.queued_note_rows = if (note_rows <= height -| priority) note_rows else 0;
-        const room = height -| (priority + result.queued_note_rows);
-        const all_fit = self.view.live.count + @intFromBool(beyond) <= room;
-        result.shown = if (all_fit) self.view.live.count else room -| 1;
-        result.more = if (all_fit) beyond else room >= 1;
-        if (result.work_row or self.view.work == null or clock_call.? < result.shown) break;
-        result.work_row = true;
-    }
+    const call = self.tailCall();
+    var result: Plan = .{ .call = call, .work_row = self.view.work != null and call == null, .queued = self.view.queued != null, .local_queued = self.view.local_queued != null, .queued_note_rows = 0 };
+    const note_rows = if (result.queued or result.local_queued) self.noteRows(width) orelse 0 else 0;
+    // The tail row (a call or the work line) and the bubbles come first; the recovery note gets only what is left.
+    const tail = @as(usize, @intFromBool(call != null or result.work_row));
+    if (tail + result.bubbles() + note_rows > height) result.bubble_height = 1;
+    const priority = tail + result.bubbles();
+    result.queued_note_rows = if (note_rows <= height -| priority) note_rows else 0;
     return result;
 }
 
@@ -144,46 +152,28 @@ pub fn rows(self: *const Self) u16 {
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const max = ctx.max.size();
-    const clock_call = self.clockCall();
     const kept = self.plan(max.height, max.width);
     self.note_drawn = kept.queued_note_rows != 0;
-    const shown = kept.shown;
-    const more = kept.more;
     const work_row = kept.work_row;
     const total: u16 = @intCast(kept.rows());
     const height = @min(total, max.height);
-    var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = max.width, .height = height });
+    const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = max.width, .height = height });
     @memset(surface.buffer, .{ .style = self.view.styles.normal });
     if (max.width == 0 or height == 0) return surface;
     const width = max.width;
     const skip = total - height;
     var index: u16 = 0;
-    var children: []vxfw.SubSurface = &.{};
     const clock = try ctx.arena.create([work_line.max_clock_bytes]u8);
 
-    for (0..shown) |call| {
-        defer index += 1;
-        if (index < skip) continue;
-        const buffer = try ctx.arena.create([session_view.Live.line_bytes]u8);
-        const words = self.view.live.line(call, buffer, "") catch unreachable;
-        const running = if (clock_call == call) work_line.clockText(clock, self.view.work.?.clock, .conversation, .unicode) else "";
-        const look = self.style(self.view.live.style(call));
-        const row = index - skip;
-        const fitted = fitWords(words, running, width, self.view.method);
-        self.printFitted(surface, row, 0, fitted, look, width);
-    }
-    if (more) {
+    if (kept.call) |call| {
         defer index += 1;
         if (index >= skip) {
-            const omitted = self.view.live.total - shown;
-            const indent: u16 = @min(2, width - 1);
-            const full = std.fmt.bufPrint(&self.more_label, "+{d} more running · info", .{omitted}) catch unreachable;
-            self.more.label = if (vaxis.gwidth.gwidth(full, self.view.method) <= width - indent) full else std.fmt.bufPrint(&self.more_label, "+{d} · info", .{omitted}) catch unreachable;
-            self.more.style = self.view.styles.quiet;
-            self.more.hover = Hover.underlined(self.view.styles.quiet);
-            self.more.method = self.view.method;
-            children = try ctx.arena.alloc(vxfw.SubSurface, 1);
-            children[0] = .{ .origin = .{ .row = index - skip, .col = indent }, .surface = try self.more.widget().draw(ctx.withConstraints(.{}, .{ .width = width - indent, .height = 1 })) };
+            const row = index - skip;
+            const buffer = try ctx.arena.create([session_view.Live.line_bytes]u8);
+            const words = self.view.live.line(call, buffer, "") catch unreachable;
+            const running = if (self.view.work) |work| work_line.clockText(clock, work.clock, .conversation, .unicode) else "";
+            const look = self.style(self.view.live.style(call));
+            self.printFitted(surface, row, 0, fitWords(words, running, width, self.view.method), look, width);
         }
     }
     if (self.view.work) |line| if (work_row) {
@@ -225,7 +215,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             remaining = remaining[length..];
         }
     }
-    surface.children = children;
     return surface;
 }
 
@@ -343,22 +332,13 @@ fn entry(operation: u64, ordinal: u64, description: []const u8, code: @import("p
     return value;
 }
 
-const Click = struct {
-    count: usize = 0,
-    fn status(raw: *anyopaque, _: *vxfw.EventContext) !void {
-        const self: *@This() = @ptrCast(@alignCast(raw));
-        self.count += 1;
-    }
-};
-
 fn runningCallDomain() !void {
-    var click: Click = .{};
     const coloured: Styles = .{
         .normal = .{ .fg = .{ .index = 7 } },
         .ink = .{ .fg = .{ .index = 4 } },
         .quiet = .{ .fg = .{ .index = 8 } },
     };
-    var block: Self = .{ .more = .{ .label = "", .userdata = &click, .on_click = Click.status }, .view = .{ .styles = coloured } };
+    var block: Self = .{ .view = .{ .styles = coloured } };
     block.view.live.entries[0] = entry(7, 1, "Read src/overview_view.zig", .succeeded);
     block.view.live.entries[1] = entry(7, 2, "Run zig build test", .unresolved);
     block.view.live.entries[2] = entry(7, 3, "Run zig build test-store", .unresolved);
@@ -369,22 +349,29 @@ fn runningCallDomain() !void {
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 20 }, .cell_size = .{} };
     const drawn = try block.widget().draw(ctx);
-    try std.testing.expectEqual(@as(u16, 4), drawn.size.height);
-    try std.testing.expectEqualStrings("✓ Read src/overview_view.zig", try rowText(drawn, 0));
-    try std.testing.expectEqualStrings("◝ Run zig build test · 42s", try rowText(drawn, 1));
-    try std.testing.expectEqualStrings("◝ Run zig build test-store", try rowText(drawn, 2));
-    try std.testing.expectEqual(vaxis.Color{ .index = 8 }, drawn.readCell(2, 0).style.fg);
-    for ([_]u16{ 1, 2 }) |row| {
-        try std.testing.expectEqual(vaxis.Color{ .index = 4 }, drawn.readCell(0, row).style.fg);
-        try std.testing.expectEqual(vaxis.Color{ .index = 4 }, drawn.readCell(2, row).style.fg);
-        try std.testing.expectEqual(vaxis.Color{ .index = 7 }, drawn.readCell(79, row).style.fg);
-    }
-    try std.testing.expectEqual(vaxis.Color{ .index = 8 }, drawn.readCell(24, 1).style.fg);
-    try std.testing.expectEqual(@as(usize, 1), drawn.children.len);
-    try std.testing.expectEqual(@as(i17, 3), drawn.children[0].origin.row);
-    try std.testing.expectEqual(@as(i17, 2), drawn.children[0].origin.col);
-    try std.testing.expectEqualStrings("+2 more running · info", block.more.label);
-    try std.testing.expect(drawn.children[0].surface.widget.eql(block.more.widget()));
+    // The model waits on its tools: the tail is one row, the newest call still running, timed by the work line's clock; no count.
+    try std.testing.expectEqual(@as(u16, 1), drawn.size.height);
+    try std.testing.expectEqualStrings("◝ Run zig build test-store · 42s", try rowText(drawn, 0));
+    try std.testing.expectEqual(@as(usize, 0), drawn.children.len);
+    // Once that call finishes, the row is the newest call still running, with the line's call colours and a quiet clock.
+    block.view.live.entries[2] = entry(7, 3, "Run zig build test-store", .succeeded);
+    const older = try block.widget().draw(ctx);
+    try std.testing.expectEqualStrings("◝ Run zig build test · 42s", try rowText(older, 0));
+    try std.testing.expectEqual(vaxis.Color{ .index = 4 }, older.readCell(0, 0).style.fg);
+    try std.testing.expectEqual(vaxis.Color{ .index = 4 }, older.readCell(2, 0).style.fg);
+    try std.testing.expectEqual(vaxis.Color{ .index = 8 }, older.readCell(21, 0).style.fg);
+    // With none running the named call stands in.
+    block.view.live.entries[1] = entry(7, 2, "Run zig build test", .succeeded);
+    try std.testing.expectEqualStrings("✓ Run zig build test · 42s", try rowText(try block.widget().draw(ctx), 0));
+    block.view.live.entries[1] = entry(7, 2, "Run zig build test", .unresolved);
+    // Without work the row is the newest call running, with no clock.
+    const clocked = block.view.work;
+    block.view.work = null;
+    try std.testing.expectEqualStrings("◝ Run zig build test", try rowText(try block.widget().draw(ctx), 0));
+    // Thinking while calls run: those run in the background, so the work line is the row.
+    block.view.work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 9 } };
+    try std.testing.expectEqualStrings("◝ Thinking · 9s", try rowText(try block.widget().draw(ctx), 0));
+    block.view.work = clocked;
 
     const widget_style = @import("widget_style.zig");
     block.view.styles = .{
@@ -395,8 +382,7 @@ fn runningCallDomain() !void {
         .failure = widget_style.of(.{ .depth = .none }, .{ .colour = .failure }),
     };
     const plain = try block.widget().draw(ctx);
-    try std.testing.expectEqualStrings("◝ Run zig build test · 42s", try rowText(plain, 1));
-    try std.testing.expectEqualStrings("◝ Run zig build test-store", try rowText(plain, 2));
+    try std.testing.expectEqualStrings("◝ Run zig build test · 42s", try rowText(plain, 0));
     for (plain.buffer) |cell| {
         try std.testing.expectEqual(vaxis.Color.default, cell.style.fg);
         try std.testing.expectEqual(vaxis.Color.default, cell.style.bg);
@@ -426,8 +412,7 @@ fn runningCallDomain() !void {
 }
 
 fn narrowTailDomain() !void {
-    var click: Click = .{};
-    var block: Self = .{ .more = .{ .label = "", .userdata = &click, .on_click = Click.status } };
+    var block: Self = .{};
     block.view.live.entries[0] = entry(7, 1, "Read src/overview_view.zig", .succeeded);
     block.view.live.entries[1] = entry(7, 2, "Run the whole store conformance suite on every dialect", .unresolved);
     block.view.live.count = 2;
@@ -436,30 +421,30 @@ fn narrowTailDomain() !void {
     block.view.queued = .{ .line = "and then summarize", .count = 3 };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const narrow = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 20 }, .cell_size = .{} });
-    try std.testing.expectEqualStrings("◝ Run the whole store… · 1m 1s", try rowText(narrow, 1));
-    try std.testing.expectEqualStrings("+28 more running · info", block.more.label);
-    try expectBubble(narrow, 3, bubble_rows, "3 · and then summarize");
-    _ = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 21, .height = 20 }, .cell_size = .{} });
-    try std.testing.expectEqualStrings("+28 · info", block.more.label);
-    const short = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 2 }, .cell_size = .{} });
+    const at = struct {
+        fn draw(owner: *Self, allocator: std.mem.Allocator, width: u16, height: u16) !vxfw.Surface {
+            return owner.widget().draw(.{ .arena = allocator, .cell_arena = allocator, .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} });
+        }
+    };
+    // At 30 cells the call is cut to fit before its clock.
+    const narrow = try at.draw(&block, arena.allocator(), 30, 20);
+    try std.testing.expectEqualStrings("◝ Run the whole store… · 1m 1s", try rowText(narrow, 0));
+    try std.testing.expectEqual(@as(usize, 0), narrow.children.len);
+    try expectBubble(narrow, 1, bubble_rows, "3 · and then summarize");
+    // Two rows: the call keeps its row and the bubble shrinks to its line.
+    const short = try at.draw(&block, arena.allocator(), 30, 2);
     try std.testing.expectEqual(@as(u16, 2), short.size.height);
-    try std.testing.expectEqualStrings("◝ Run the whole store… · 1m 1s", try rowText(short, 0));
+    try std.testing.expectEqualStrings(try rowText(narrow, 0), try rowText(short, 0));
     try expectBubble(short, 1, 1, "3 · and then summarize");
-    const three = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 3 }, .cell_size = .{} });
-    try std.testing.expectEqualStrings("+30 more running · info", block.more.label);
-    try std.testing.expectEqualStrings("◝ Run the whole store… · 1m 1s", try rowText(three, 1));
-    try expectBubble(three, 2, 1, "3 · and then summarize");
+    // One row goes to the bubble, and the work line keeps the clock the call row would have carried.
+    const one = try at.draw(&block, arena.allocator(), 30, 1);
+    try std.testing.expectEqual(@as(u16, 1), one.size.height);
+    try expectBubble(one, 0, 1, "3 · and then summarize");
     const work = block.view.work;
     block.view.work = null;
-    const oldest = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 3 }, .cell_size = .{} });
-    try std.testing.expectEqualStrings("✓ Read src/overview_view.zig", try rowText(oldest, 0));
-    try std.testing.expectEqualStrings("+29 more running · info", block.more.label);
-    block.view.live.total = 2;
-    const clipped = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 30, .height = 2 }, .cell_size = .{} });
-    try std.testing.expectEqual(@as(usize, 1), clipped.children.len);
-    try std.testing.expectEqualStrings("+2 more running · info", block.more.label);
-    try expectBubble(clipped, 1, 1, "3 · and then summarize");
+    // Without a clock the row is the newest call shown, cut to the width.
+    const newest = try at.draw(&block, arena.allocator(), 20, 3);
+    try std.testing.expectEqualStrings("◝ Run the whole sto…", try rowText(newest, 0));
     block.view.live.total = 30;
     block.view.work = work;
     for ([_]vxfw.Size{ .{ .width = 0, .height = 4 }, .{ .width = 1, .height = 1 }, .{ .width = 4, .height = 0 } }) |size| {
@@ -469,9 +454,7 @@ fn narrowTailDomain() !void {
 }
 
 fn queuedRecoveryDomain() !void {
-    var click: Click = .{};
     var block: Self = .{
-        .more = .{ .label = "", .userdata = &click, .on_click = Click.status },
         .view = .{
             .work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 1 } },
             .queued = .{ .line = "original", .count = 1 },
@@ -494,9 +477,7 @@ fn queuedRecoveryDomain() !void {
 }
 
 fn separateQueueDomain() !void {
-    var click: Click = .{};
     var block: Self = .{
-        .more = .{ .label = "", .userdata = &click, .on_click = Click.status },
         .view = .{
             .work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 1 } },
             .queued = .{ .line = "durable", .count = 3 },
@@ -546,11 +527,10 @@ fn wideClusterDomain() !void {
         .{ "b" ++ "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}!", .unicode, "\\u{62}\\u{301}×32!" },
         .{ "b" ++ "\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}\u{301}!", .wcwidth, "\\u{62}\\u{301}×32!" },
     };
-    var click: Click = .{};
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     inline for (cases) |case| {
-        var block: Self = .{ .more = .{ .label = "", .userdata = &click, .on_click = Click.status }, .view = .{
+        var block: Self = .{ .view = .{
             .method = case[1],
             .work = .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 1 } },
             .queued = .{ .line = case[0], .count = 1 },
@@ -560,7 +540,41 @@ fn wideClusterDomain() !void {
     }
 }
 
+/// Every tail the Session can show, at every height: the tail is one row (the newest running call while the model waits on
+/// tools, else the work line, else the newest call), the plan never outgrows a height that holds its required rows, and the
+/// recovery note takes only what is left.
+fn tailPriorityDomain() !void {
+    var block: Self = .{};
+    block.view.live.entries[0] = entry(7, 1, "Read src/overview_view.zig", .succeeded);
+    block.view.live.entries[1] = entry(7, 2, "Run zig build test", .unresolved);
+    const waiting: queued_line.Waiting = .{ .line = "and then summarize", .count = 1 };
+    for ([_]enum { none, unclocked, clocked }{ .none, .unclocked, .clocked }) |calls| for ([_]bool{ false, true }) |working| {
+        if (calls == .clocked and !working) continue;
+        for ([_]bool{ false, true }) |queued| for ([_]bool{ false, true }) |local| for ([_]bool{ false, true }) |noted| {
+            block.view.live.count = if (calls == .none) 0 else 2;
+            block.view.live.total = block.view.live.count;
+            block.view.work = if (!working) null else .{ .mark = "◝", .tone = .normal, .words = "Thinking", .clock = .{ .elapsed = 3 }, .call = if (calls == .clocked) .{ .operation = 7, .ordinal = 2 } else null };
+            block.view.queued = if (queued) waiting else null;
+            block.view.local_queued = if (local) waiting else null;
+            block.view.queued_note = if (noted) .quiet("Rejected · /discard") else null;
+            for (0..10) |height| {
+                const kept = block.plan(height, 46);
+                const tail = @as(usize, @intFromBool(kept.call != null)) + @intFromBool(kept.work_row);
+                try std.testing.expectEqual(@as(usize, @intFromBool(working or calls != .none)), tail);
+                // Waiting on tools, the row is the newest running call; thinking with calls running, the work line; idle, the newest call.
+                if (calls == .clocked) try std.testing.expectEqual(@as(?usize, 1), kept.call);
+                if (working and calls != .clocked) try std.testing.expect(kept.work_row);
+                if (!working and calls != .none) try std.testing.expectEqual(@as(?usize, 1), kept.call);
+                const required = tail + @intFromBool(queued) + @intFromBool(local);
+                if (height >= required) try std.testing.expect(kept.rows() <= height);
+                if (kept.queued_note_rows != 0) try std.testing.expect(kept.rows() <= height);
+            }
+        };
+    };
+}
+
 pub fn testActivityDomain() !void {
+    try tailPriorityDomain();
     try wideClusterDomain();
     try runningCallDomain();
     try narrowTailDomain();
