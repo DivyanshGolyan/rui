@@ -12,8 +12,11 @@ HORIZONTAL_RULE = "─"
 VERTICAL_DIVIDER = "│"
 # Rules and dividers drawn before the solid glyphs; old recipes and frames still carry them.
 LEGACY_HORIZONTAL_RULE = "┄"
-# The composer is an open line box: its top rule ends in ╮, its bottom rule in ╯, and its footer sits on the bottom rule.
+# The composer is a closed line box: its top rule starts with ╭ and ends in ╮, its bottom rule starts with ╰ and ends in ╯,
+# its rows are closed by │ on both sides with text from two cells in, and its footer sits on the bottom rule.
+BOX_TOP_LEFT = "╭"
 BOX_TOP_RIGHT = "╮"
+BOX_BOTTOM_LEFT = "╰"
 BOX_BOTTOM_RIGHT = "╯"
 LEGACY_VERTICAL_DIVIDER = "┆"
 RULE_GLYPHS = (HORIZONTAL_RULE, LEGACY_HORIZONTAL_RULE, "-")
@@ -59,15 +62,20 @@ def cell_width(text):
 
 BOX_TOP_CORNERS = (BOX_TOP_RIGHT, "+")
 BOX_BOTTOM_CORNERS = (BOX_BOTTOM_RIGHT, "+")
+BOX_TOP_LEFT_CORNERS = (BOX_TOP_LEFT, "+")
+BOX_BOTTOM_LEFT_CORNERS = (BOX_BOTTOM_LEFT, "+")
 BOX_SIDES = (VERTICAL_DIVIDER, "|")
+# Text starts this many cells in from the box's left edge: the side line and one cell of ground.
+BOX_TEXT_INSET = 2
 LEGACY_PROMPTS = ("›", ">")
 PLACEHOLDER = "What shall we work on?"
 
 
 class ComposerBox(collections.namedtuple("ComposerBox", "top bottom column rows boxed")):
-    """The composer as drawn: `top` and `bottom` are its rule rows, `column` the screen column of its left edge where
-    typing starts, and `rows` each row between the rules read from that edge with the right side dropped. `boxed` is
-    False for plain rules: a permission card in the box's place, or a build from before the box."""
+    """The composer as drawn: `top` and `bottom` are its rule rows, `column` the screen column where typing starts (two
+    cells in from the box's left edge, after the │ and one cell of ground), and `rows` each row between the rules read
+    from that column with both sides dropped. `boxed` is False for plain rules: a permission card in the box's place,
+    or a build from before the box."""
     __slots__ = ()
 
     def row(self, y):
@@ -88,9 +96,10 @@ def _uniform_rule(pane):
 
 
 def composer_box(screen):
-    """The composer, found by its open line box: a top rule closing in ╮ (+ in ASCII), rows closing in │ (|) at the same
-    right edge, and a bottom rule closing in ╯ (+) that carries the footer. The lowest such box on screen is the composer.
-    Without the corners (a permission card, or a build before the box) the last two uniform rule rows bound it."""
+    """The composer, found by its closed line box: a top rule starting with ╭ and closing in ╮ (+ in ASCII), rows closed
+    by │ (|) on both edges, and a bottom rule starting with ╰ and closing in ╯ (+) that carries the footer. The lowest such
+    box on screen is the composer. A box open on the left (a build before the box closed) is read from its left edge. Without the corners (a permission card, or a build before the box) the last two
+    uniform rule rows bound it."""
     lines = screen.split("\n")
     for bottom in range(len(lines) - 1, 0, -1):
         sidebar, divider, pane = split_pane_row(lines[bottom])
@@ -104,12 +113,20 @@ def composer_box(screen):
             if (split is not None and not found) or cell_width(text) != right:
                 break
             if box_rule(text, BOX_TOP_CORNERS):
-                # The rules start at the box's left edge, unless a name or footer padded with a space starts there
-                # instead; one of the two always draws from the edge. Every row between starts there too.
-                edge = min(len(rule) - len(rule.lstrip(" ")) for rule in (text, pane))
-                if all(not row[:edge].strip() for row in rows):
-                    return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge,
-                                       tuple(row[edge:-1].rstrip() for row in reversed(rows)), True)
+                # The box's left edge is the column of ╭ on the top rule and ╰ on the bottom one; every row between
+                # draws │ there too. A name or footer padded with spaces never shifts it: the leading spaces are the edge.
+                edge = len(text) - len(text.lstrip(" "))
+                corners = text[edge:edge + 1] in BOX_TOP_LEFT_CORNERS and pane[edge:edge + 1] in BOX_BOTTOM_LEFT_CORNERS
+                if corners and all(row[edge:edge + 1] in BOX_SIDES for row in rows):
+                    return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge + BOX_TEXT_INSET,
+                                       tuple(row[edge + BOX_TEXT_INSET:-1].rstrip() for row in reversed(rows)), True)
+                if not corners:
+                    # The open-left box (the before side of a frame comparison): text starts at the left edge, where one
+                    # of the two rules starts unless a name or footer padded with a space starts there instead.
+                    edge = min(len(rule) - len(rule.lstrip(" ")) for rule in (text, pane))
+                    if all(not row[:edge].strip() for row in rows):
+                        return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge,
+                                           tuple(row[edge:-1].rstrip() for row in reversed(rows)), True)
                 break
             if text[-1] not in BOX_SIDES:
                 break
@@ -131,12 +148,14 @@ def _legacy_row(pane):
 
 def composer_drawing(width, rows=("",), footer="", right=""):
     """The composer box `width` cells wide as Rui draws it, with `rows` between its rules and the footer's `footer` and
-    `right` ends on the bottom rule: the frame an oracle's own test feeds it."""
-    lead = HORIZONTAL_RULE * 2 + (f" {footer} " if footer else "")
+    `right` ends on the bottom rule: the frame an oracle's own test feeds it. Each row is │, one cell of ground, the text
+    from two cells in, ground, and │."""
+    lead = HORIZONTAL_RULE * 1 + (f" {footer} " if footer else "")
     tail = f" {right} {HORIZONTAL_RULE}" if right else ""
-    return [HORIZONTAL_RULE * (width - 1) + BOX_TOP_RIGHT,
-            *(row + " " * (width - 1 - cell_width(row)) + VERTICAL_DIVIDER for row in rows),
-            lead + HORIZONTAL_RULE * (width - 1 - cell_width(lead) - cell_width(tail)) + tail + BOX_BOTTOM_RIGHT]
+    inner = width - 2 * BOX_TEXT_INSET
+    return [BOX_TOP_LEFT + HORIZONTAL_RULE * (width - 2) + BOX_TOP_RIGHT,
+            *(VERTICAL_DIVIDER + " " + row + " " * (inner - cell_width(row)) + " " + VERTICAL_DIVIDER for row in rows),
+            BOX_BOTTOM_LEFT + lead + HORIZONTAL_RULE * (width - 2 - cell_width(lead) - cell_width(tail)) + tail + BOX_BOTTOM_RIGHT]
 
 
 def composer_shown(screen):
@@ -175,17 +194,17 @@ def chat_footer_row(screen):
     # The footer sits on the box's bottom rule. Below a plain rule, or a bare box bottom (the draft inside a permission
     # card), the footer keeps its own row.
     line = composer_line(screen, bounds[1]).strip()
-    inline = line.endswith(BOX_BOTTOM_CORNERS) and line.strip("".join(RULE_GLYPHS + BOX_BOTTOM_CORNERS) + " ")
+    inline = line.endswith(BOX_BOTTOM_CORNERS) and line.strip("".join(RULE_GLYPHS + BOX_BOTTOM_CORNERS + BOX_BOTTOM_LEFT_CORNERS) + " ")
     return bounds[1] if inline else bounds[1] + 1
 
 
 def footer_text(screen):
-    """The composer's inline footer as a reader sees it: the lead rule and the closing ─╯ dropped, rule gaps as spaces.
-    In ASCII a gap is a run of - between spaces, so a - inside a model name stays."""
+    """The composer's inline footer as a reader sees it: the lead rule, the ╰ at its left edge and the closing ─╯ dropped,
+    rule gaps as spaces. In ASCII a gap is a run of - between spaces, so a - inside a model name stays."""
     inline = composer_line(screen, chat_footer_row(screen)).rstrip()
     inline = inline[:-1] if inline.endswith(BOX_BOTTOM_CORNERS) else inline
     inline = re.sub(HORIZONTAL_RULE + "+|(?<= )-+(?= )", lambda match: " " * len(match.group()),
-                    inline.strip(" -" + HORIZONTAL_RULE))
+                    inline.strip(" -" + HORIZONTAL_RULE + "".join(BOX_BOTTOM_LEFT_CORNERS)))
     return inline
 
 

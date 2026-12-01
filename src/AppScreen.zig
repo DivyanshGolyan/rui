@@ -322,7 +322,8 @@ test "App screens render the original composition with painted marker rows" {
             std.hash.autoHash(&hash, cell.style);
         }
     };
-    try std.testing.expectEqual(@as(u64, 7577327331392200428), hash.final());
+    // Digest refreshed for the closed composer box with a one-cell footer lead (2026-12-01).
+    try std.testing.expectEqual(@as(u64, 3947209404781037085), hash.final());
 }
 
 test "App screens update layout state through exhausted resizes for every optional row combination" {

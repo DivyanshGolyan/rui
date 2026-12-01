@@ -674,12 +674,14 @@ test "App settings and nested Keys share Composer input lines and preserve the d
             const composer = shown.children[0].surface;
             try std.testing.expect(composer.widget.eql(input.composer.widget()));
             try std.testing.expectEqual(@as(i17, 1), composer.children[0].origin.row);
+            try std.testing.expectEqual(@as(i17, 2), composer.children[0].origin.col);
             try std.testing.expect(composer.children[0].surface.widget.eql(page.widget()));
-            // The open line box: rules across the top and bottom, and the draft text starting at the box's left edge.
-            try std.testing.expectEqualStrings("─", composer.readCell(0, 0).char.grapheme);
+            // The closed line box: rounded corners on the top and bottom rules, and the draft text starting two columns in, past the side line and its ground.
+            try std.testing.expectEqualStrings("╭", composer.readCell(0, 0).char.grapheme);
             try std.testing.expectEqualStrings("─", composer.readCell(1, 0).char.grapheme);
+            try std.testing.expectEqualStrings("╰", composer.readCell(0, composer.size.height - 1).char.grapheme);
             try std.testing.expectEqualStrings("─", composer.readCell(1, composer.size.height - 1).char.grapheme);
-            try std.testing.expectEqualStrings("r", composer.readCell(0, composer.size.height - 2).char.grapheme);
+            try std.testing.expectEqualStrings("r", composer.readCell(2, composer.size.height - 2).char.grapheme);
             try std.testing.expectEqualStrings("S", shown.children[1].surface.readCell(1, 0).char.grapheme);
             try std.testing.expectEqualStrings("retained draft", editor.text());
             try std.testing.expectEqual(@as(usize, 4), editor.cursor());
