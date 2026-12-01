@@ -68,6 +68,9 @@ hover: Hover = .{},
 /// A replaced source frees its old entries, so a rebind finds the row by id here.
 kept_bytes: [catalog.max_model_bytes]u8 = undefined,
 kept_len: usize = 0,
+/// Set when a rebind moved the focus off the row last drawn. Input is consumed
+/// until a draw paints the focused row, so no key or click acts on a row unseen.
+unpainted: bool = false,
 
 pub fn present(self: *Self, props: Props) void {
     self.props = props;
@@ -98,6 +101,8 @@ fn rebind(self: *Self, menu: *const picker.Menu, revision: u64) void {
         if (self.kept_len > 0 and std.mem.eql(u8, entry.id, self.kept_bytes[0..self.kept_len])) kept = at;
     };
     self.no_match = first == null;
+    // A retained entry is the row the user already sees; any other focus is new and must be painted first.
+    self.unpainted = kept == null;
     self.focus.select(kept orelse first);
     self.keepFocus();
 }
@@ -111,6 +116,7 @@ pub fn open(self: *Self, menu: ?*const picker.Menu, provider: connection.Name, c
     self.no_match = false;
     self.failure = null;
     self.pasting = false;
+    self.unpainted = false;
     self.scroll = 0;
     self.focus = .{ .filter = null };
     for (self.menu.entries, 0..) |entry, at| if (self.row(entry) != null) {
@@ -226,6 +232,10 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
         ctx.consumeAndRedraw();
         return;
     }
+    if (self.unpainted) {
+        ctx.consumeAndRedraw();
+        return;
+    }
     try self.hover.handleEvent(ctx, input);
     if (input == .key_press and !self.pasting and !takesKey(input.key_press)) return;
     if (input == .mouse) {
@@ -311,6 +321,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.props.ground });
     if (size.width == 0 or size.height == 0) return surface;
+    self.unpainted = false;
     var capacity = size.height - @intFromBool(self.props.show_more and indices.items.len > size.height and size.height > 1);
     if (selected_row < self.scroll) self.scroll = selected_row;
     if (selected_row >= self.scroll + capacity) self.scroll = selected_row - capacity + 1;
@@ -589,15 +600,44 @@ test "Model choice rebinds a replaced source by entry id and keeps the picker op
                 } else try std.testing.expectEqual(@as(?usize, null), choice.focus.selected());
             },
             1 => {
-                // Enter before any redraw acts on the rebound entry, and hits were cleared so no mouse row can resolve to a stale index.
+                // Enter before the paint of a changed selection picks nothing; a retained selection picks at once.
+                const retained = if (expected) |id| std.mem.eql(u8, id, "old-b") else false;
                 try press(&choice, &ctx, vaxis.Key.enter);
                 try std.testing.expect(choice.hits.len == 0);
-                if (expected) |id| {
-                    try std.testing.expectEqualStrings(id, fixture.picked.?);
+                if (retained) {
+                    try std.testing.expectEqualStrings("old-b", fixture.picked.?);
                     try std.testing.expect(!choice.active);
                 } else {
                     try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
                     try std.testing.expect(choice.active);
+                    _ = try choice.widget().draw(draw_ctx);
+                    try press(&choice, &ctx, vaxis.Key.enter);
+                    if (expected) |id| {
+                        try std.testing.expectEqualStrings(id, fixture.picked.?);
+                        try std.testing.expect(!choice.active);
+                    } else {
+                        try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
+                        try std.testing.expect(choice.active);
+                    }
+                }
+            },
+            2 => {
+                // A click cannot resolve a row before the paint, because the rebind cleared the rows it would hit.
+                try choice.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = 0, .col = 4 } });
+                try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
+                try std.testing.expect(choice.active);
+                _ = try choice.widget().draw(draw_ctx);
+                if (expected) |id| {
+                    const selected = choice.focus.selected().?;
+                    const y = for (choice.hits, 0..) |at, index| {
+                        if (at == selected) break index;
+                    } else unreachable;
+                    try choice.widget().handleEvent(&ctx, .{ .mouse = .{ .button = .left, .type = .press, .mods = .{}, .row = @intCast(y), .col = 4 } });
+                    try std.testing.expectEqualStrings(id, fixture.picked.?);
+                    try std.testing.expect(!choice.active);
+                } else {
+                    try std.testing.expectEqual(@as(?[]const u8, null), fixture.picked);
+                    try std.testing.expect(choice.hits.len == 0);
                 }
             },
             else => unreachable,
