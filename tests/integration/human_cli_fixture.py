@@ -104,6 +104,17 @@ def current_screen(master):
     return terminal_capture(master).completed
 
 
+def faded_text(capture):
+    """Rows holding the faded bubble, {row index: its text}: the faint cells on a tinted background (or reversed where no colour is set)."""
+    found = {}
+    for index, row in enumerate(capture.completed_cells):
+        text = "".join(cell.data if cell.faint and (cell.bg or cell.reverse) else "\n" for cell in row)
+        runs = [run.strip() for run in text.split("\n") if run.strip()]
+        if runs:
+            found[index] = " ".join(runs)
+    return found
+
+
 def shown(text, screen):
     from terminal_screen import shown as wrapped
     return wrapped(text, screen)

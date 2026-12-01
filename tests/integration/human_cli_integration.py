@@ -65,7 +65,7 @@ import codex_fixture
 import os_semantics
 from terminal_screen import (composer_bounds, composer_box, composer_drawing, composer_ready,
                              composer_text, footer_text)
-from human_cli_fixture import chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
+from human_cli_fixture import chat_info_geometry, model_choice_frame, model_choice_shown, chat_info_frame, chat_info_open, panel_frame, ALLOW, CAPTURE_NOTICE, CHOICE, highlighted, _captures, action_ready, admit, await_screen, chat_content_row, command_frame, conversation_text, current_screen, draining, drop_spent_readiness, faded_text, keyed_frame, next_frame, overview_frame, overview_title, pick_deny, read_terminal, return_to_live, run, settle_screen, shown, terminal_capture, terminal_exit, terminal_gate, terminal_step
 
 
 def terminal_safe_json(text):
@@ -2993,7 +2993,7 @@ def main(selected="all"):
             terminal_gate(entered, master, observation_held, "accepted Message before activity loss", timeout=8)
             optimistic = await_screen(master, "observe after Host loss", composer=True)
             assert "Sending" not in optimistic, optimistic
-            assert conversation_text(optimistic).count("◌ observe after Host loss") == 1, optimistic
+            assert "observe after Host loss" in faded_text(terminal_capture(master)).values(), optimistic
             assert conversation_text(optimistic).count("observe after Host loss") == 1, optimistic
             after = set(json.loads(run(home, "request", "list")))
             assert len(after - before) == 1, (before, after)
