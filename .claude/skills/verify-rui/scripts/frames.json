@@ -3893,7 +3893,7 @@
     },
     {
       "name": "tools-running",
-      "note": "14-tools-running: \u25dd marks active tool calls; owns its parallel jobs, leaving the retry transcript unchanged",
+      "note": "14-tools-running: \u25dd marks the one tail row, the newest call still running, with no count; owns its parallel jobs, leaving the retry transcript unchanged",
       "open": "Run parallel checks",
       "steps": [
         {
@@ -3904,9 +3904,6 @@
           }
         },
         {
-          "wait": "Build the docs"
-        },
-        {
           "wait": "Run the slow tests"
         },
         {
@@ -3914,8 +3911,7 @@
         }
       ],
       "expect": [
-        "\u25dd Build the docs",
-        "Run the slow tests",
+        "\u25dd Run the slow tests",
         "\u25aa stop"
       ],
       "cast": [

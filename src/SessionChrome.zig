@@ -80,7 +80,7 @@ facts: struct {
     focus: ?chrome.FooterFocus = null,
     selected: vaxis.Style = .{ .reverse = true },
 },
-activity: ActivityBlock,
+activity: ActivityBlock = .{},
 marker: Chip,
 marker_text: [chrome.marker_bytes]u8 = undefined,
 state: vxfw.Text = .{ .text = "", .softwrap = false, .overflow = .clip, .width_basis = .parent },
@@ -105,7 +105,6 @@ pub fn init(actions: Actions) Self {
     return .{
         .status = .{ .key = chip(actions.key, actions.userdata), .stop = chip(actions.stop, actions.userdata) },
         .facts = .{ .back = chip(actions.back, actions.userdata), .model = chip(actions.model orelse actions.status_page, actions.userdata), .effort = chip(actions.effort orelse actions.status_page, actions.userdata) },
-        .activity = .{ .more = chip(actions.status_page, actions.userdata) },
         .marker = .{ .label = "", .style = .{ .reverse = true }, .userdata = actions.userdata, .on_click = actions.latest },
         .info = chip(actions.status_page, actions.userdata),
         .pick = chip(actions.pick orelse actions.status_page, actions.userdata),
