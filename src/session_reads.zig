@@ -2772,7 +2772,7 @@ test "SUI-56 selection extraction includes shown Messages and excludes undisplay
         const selected = result.text.bytes;
         errdefer std.debug.print("selected={s}\n", .{selected});
         try std.testing.expect(std.mem.indexOf(u8, selected, "Finished\nunknown lookalike body") != null);
-        for ([_][]const u8{ "雪e\u{301}", "body\n\n  last", "not sent" }) |visible| {
+        for ([_][]const u8{ "雪e\u{301}", "body\n\nlast", "not sent" }) |visible| {
             try std.testing.expectEqual(case == .stopped, std.mem.indexOf(u8, selected, visible) != null);
         }
         if (case != .person) try std.testing.expect(std.mem.indexOf(u8, selected, "Other Session") != null);

@@ -1691,7 +1691,9 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<32;{d};{d}M", .{ end[0], end[1] }));
             const selected = try testFrame(&view, alloc, width, 10);
             for ([_]u16{ base - 2, base - 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
-            for ([_]u16{ base, base + 2, base + 4, base + 6 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
+            // The typed leading spaces are the line's hang indent, like any indented line's: a drag neither highlights nor copies them.
+            for ([_]u16{ base, base + 1 }) |col| try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
+            for ([_]u16{ base + 2, base + 4, base + 6 }) |col| try std.testing.expectEqual(!initial.readCell(col, row).style.reverse, selected.readCell(col, row).style.reverse);
             if (width >= 40) for (0..5) |delta| {
                 const col = note + @as(u16, @intCast(delta));
                 try std.testing.expectEqualDeep(initial.readCell(col, row), selected.readCell(col, row));
@@ -1699,7 +1701,7 @@ test "SUI-111 FeedView drag excludes message chrome from highlight and clipboard
             try quoteReport(&view, &ctx, try std.fmt.bufPrint(&report, "\x1b[<0;{d};{d}m", .{ end[0], end[1] }));
             try std.testing.expectEqual(@as(usize, 1), clipboardCommands(&ctx));
             for (ctx.cmds.items) |command| if (command == .copy_to_clipboard) {
-                try std.testing.expectEqualStrings("  › 雪e\u{301}\nnext", command.copy_to_clipboard);
+                try std.testing.expectEqualStrings("› 雪e\u{301}\nnext", command.copy_to_clipboard);
             };
             const released = try testFrame(&view, alloc, width, 10);
             try std.testing.expectEqualDeep(initial.buffer, released.buffer);
