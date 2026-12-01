@@ -332,11 +332,13 @@ class PrShapeMainTest(unittest.TestCase):
                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 self.assertEqual(pr_shape.main(), expected)
 
-    def test_screens_from_an_earlier_head_stand_while_later_commits_touch_no_ui_path(self):
+    def test_screens_from_an_earlier_head_stand_while_later_commits_touch_no_source(self):
         tests_only = [{"filename": "tests/integration/session_chrome_cases.py"}, {"filename": "README.md"}]
         cases = (
             ("ahead", tests_only, True),
             ("ahead", [*tests_only, {"filename": "src/Overview.zig"}], False),
+            # Any source file needs a new capture, UI or not: admission's sparse checkout cannot tell them apart.
+            ("ahead", [{"filename": "src/cli.zig"}], False),
             ("ahead", [{"filename": "tests/ci/moved.py", "previous_filename": "src/Overview.zig"}], False),
             ("ahead", [{"filename": ".claude/skills/verify-rui/scripts/frames.json"}], False),
             ("diverged", tests_only, False),

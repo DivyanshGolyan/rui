@@ -116,9 +116,12 @@ def refusal(changed_paths, body, *, base=None) -> str | None:
     return None
 
 
+FRAMES = ".claude/skills/verify-rui/scripts/frames.json"
+
+
 def screens_required(changed_paths, *, base=None, graph=None) -> bool:
     paths = set(changed_paths)
-    if ".claude/skills/verify-rui/scripts/frames.json" in paths:
+    if FRAMES in paths:
         return True
     if not any(path.startswith("src/") for path in paths):
         return False
@@ -174,13 +177,15 @@ def live_body(env_body) -> str:
 
 def screens_unchanged(compare) -> bool:
     """Screens captured at an earlier head still show the PR head when GitHub's `compare` of the two says the PR head
-    only adds commits that touch no UI path: a push that changes tests or docs keeps its screens."""
+    only adds commits that touch no source file: a push that changes tests or docs keeps its screens."""
     files = compare.get("files")
     # Compare lists at most 300 files; a longer or non-linear history is judged changed.
     if compare.get("status") != "ahead" or not isinstance(files, list) or len(files) >= 300:
         return False
     paths = {name for entry in files for name in (entry.get("filename"), entry.get("previous_filename")) if name}
-    return not screens_required(paths)
+    # Any source file counts: admission's sparse checkout has no source tree to tell UI files from the rest, and both
+    # stages must judge alike, so this rule reads only the paths.
+    return not any(path.startswith("src/") or path == FRAMES for path in paths)
 
 
 def sticky_screen_evidence(repo=None, number=None) -> bool:
