@@ -1078,6 +1078,8 @@ fn finishValidation(request: *const Request, reads: *ConfigurationReads) Validat
 
     if (request.session.len == 0) if (request.initial_skills) |captured| if (captured.* == .unavailable) return .{ .rejected = .skills_unavailable };
 
+    if (!request.served.allowsModel(next.provider.slice(), next.model.slice())) return .{ .rejected = .model_not_allowed };
+
     reads.validated.content_actions = content_actions;
     return .{ .ready = &reads.validated };
 }

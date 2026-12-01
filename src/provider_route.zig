@@ -32,6 +32,7 @@ pub const Entry = struct {
     route: Route,
     codec: provider_name.Codec,
     web_search: bool,
+    policy: ?*const connection.Connection = null,
 };
 
 pub const Served = struct {
@@ -51,6 +52,12 @@ pub const Served = struct {
     pub fn of(self: *const Served, name: []const u8) ?*const Entry {
         for (self.items()) |*entry| if (std.mem.eql(u8, entry.name.slice(), name)) return entry;
         return null;
+    }
+
+    pub fn allowsModel(self: *const Served, name: []const u8, model: []const u8) bool {
+        const entry = self.of(name) orelse return true;
+        const policy = entry.policy orelse return true;
+        return connection.allows(policy, model);
     }
 
     pub fn servesModel(self: *const Served) bool {

@@ -1533,3 +1533,47 @@ test "standalone creation always requires Workspace and replays saved refusal ac
         }
     }.run);
 }
+
+test "configuration enforces selected connection model policy and replays its answer" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var policy: connection.Connection = undefined;
+            policy.models = .{ .list = .catalog, .allow = &.{"allowed-*"} };
+            for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.policy = &policy;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var refused = try completeConfiguration("policy-config-refused", "", workspace, "blocked-model");
+            const first = try storage.configure(&refused, .{});
+            try std.testing.expectEqual(protocol.ConfigurationRejection.model_not_allowed, first.rejected.code);
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+            var single: protocol.Served = .{};
+            var codex = @import("../../provider_route.zig").builtIn(.codex, .endpoint);
+            codex.policy = &policy;
+            try single.put(codex);
+            storage.servedSet().* = single;
+            var defaulted = try completeConfiguration("policy-config-default", "", workspace, "blocked-model");
+            defaulted.configuration.provider.state = .omitted;
+            const default_reply = try storage.configure(&defaulted, .{});
+            try std.testing.expectEqual(protocol.ConfigurationRejection.model_not_allowed, default_reply.rejected.code);
+            policy.models.allow = null;
+            const replay = try storage.configure(&refused, .{});
+            try std.testing.expect(replay.rejected.replayed);
+            try std.testing.expectEqual(protocol.ConfigurationRejection.model_not_allowed, replay.rejected.code);
+            var allowed = try completeConfiguration("policy-config-allowed", "", workspace, "blocked-model");
+            const parent = (try storage.configure(&allowed, .{})).accepted.session;
+            policy.models.allow = &.{"allowed-*"};
+            var child = try completeConfiguration("policy-config-child", "", workspace, "blocked-model");
+            child.configuration.workspace.state = .omitted;
+            child.configuration.provider.state = .omitted;
+            child.configuration.parent.state = .value;
+            try child.configuration.parent.value.set(parent.slice());
+            const child_reply = try storage.configure(&child, .{});
+            try std.testing.expectEqual(protocol.ConfigurationRejection.model_not_allowed, child_reply.rejected.code);
+        }
+    }.run);
+}
