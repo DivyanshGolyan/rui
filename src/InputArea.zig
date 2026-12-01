@@ -35,14 +35,14 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     // The box sits on `column` unless a permission card replaces it, which keeps the whole pane.
     // The footer sits on the box's bottom edge; the box keeps min_rule_height rows under any status.
     const at: Span = if (permission == null) self.column orelse .{ .x = 0, .width = size.width } else .{ .x = 0, .width = size.width };
-    const edge = permission == null and at.width >= 4;
+    const edge = permission == null and Composer.edged(at.width, layout.min_rule_height);
     const status_room = if (edge) size.height -| layout.min_rule_height else layout.fixedBottom(size.height, status_lines, .chat).status_rows;
     const status = if (status_room == 0) null else if (self.status) |shown| status: {
         const drawn = try shown.draw(ctx.withConstraints(.{ .width = at.width }, .{ .width = at.width, .height = status_room }));
         break :status if (drawn.size.height == 0) null else drawn;
     } else null;
     const status_rows: u16 = if (status) |drawn| drawn.size.height else 0;
-    const on_edge = edge and size.height - status_rows >= layout.min_rule_height;
+    const on_edge = edge and Composer.edged(at.width, size.height - status_rows);
     const bottom: layout.FixedBottom = if (on_edge)
         .{ .footer_rows = 0, .status_rows = status_rows, .rule = size.height - status_rows - layout.min_rule_height }
     else
@@ -378,5 +378,27 @@ test "InputArea footer lands on the box's bottom edge only without a card, and s
             try std.testing.expectEqual(@as(i17, 1), drawn.children[1].origin.col);
         }
         try std.testing.expectEqualStrings("kept", editor.text());
+    };
+}
+
+test "InputArea seats the footer on the box's bottom edge exactly when the composer closes its box, at every size" {
+    const facts: vxfw.RichText = .{ .text = &.{.{ .text = "facts" }}, .softwrap = false, .width_basis = .parent };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_][]const u8{ "", "kept" }) |draft| for (1..9) |width| for (1..7) |height| {
+        errdefer std.debug.print("draft={s} width={d} height={d}\n", .{ draft, width, height });
+        var bytes: [8]u8 = undefined;
+        @memcpy(bytes[0..draft.len], draft);
+        var editor: @import("DraftEditor.zig") = .initText(&bytes, bytes[0..draft.len], draft.len);
+        var input: Self = .{ .composer = .{ .editor = &editor }, .facts = facts.widget(), .status = null };
+        const drawn = try input.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = @intCast(width), .height = @intCast(height) }, .cell_size = .{} });
+        const box = drawn.children[0].surface.size.height;
+        // The footer covers a box row only when that row is the closed box's bottom edge; otherwise it takes its own row.
+        const boxed = Composer.edged(@intCast(width), box);
+        if (drawn.children.len > 1) {
+            const row = drawn.children[1].origin.row;
+            try std.testing.expectEqual(@as(i17, if (boxed) box - 1 else box), row);
+        } else try std.testing.expect(!boxed);
+        try std.testing.expectEqualStrings(draft, editor.text());
     };
 }

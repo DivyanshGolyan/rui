@@ -66,6 +66,12 @@ pub fn frame(self: *Self, panel: ?vxfw.Widget, area_height: u16) vxfw.Widget {
 /// The columns each side of the box takes before the text: the side line and one cell of ground.
 pub const box_side = 2;
 
+/// Whether a composer drawn `width` by `height` closes its line box: the one rule the footer's place on the bottom edge
+/// follows too.
+pub fn edged(width: u16, height: u16) bool {
+    return height >= layout.min_rule_height and width >= 2 * box_side + 1;
+}
+
 pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
@@ -79,9 +85,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     if (width == 0 or height == 0) return vxfw.Surface.init(ctx.cell_arena, self.widget(), .{});
     // The line box closes on all four sides with rounded corners; `rule` is the row inset and `side` the column inset each side:
     // the side line and one cell of ground, so the text never touches either side.
-    const edged = height >= layout.min_rule_height and width >= 2 * box_side + 1;
-    const rule: u16 = @intFromBool(edged);
-    const side: u16 = if (edged) box_side else 0;
+    const boxed = edged(width, height);
+    const rule: u16 = @intFromBool(boxed);
+    const side: u16 = if (boxed) box_side else 0;
     const inner: u16 = width - 2 * side;
     const image_rows: u16 = @intFromBool(self.image_attached and height > 2 * rule + 1);
     const text_drawn = try self.editor.draw(ctx.withConstraints(.{}, .{ .width = inner, .height = @min(height - 2 * rule - image_rows, self.max_rows) }), self.style, self.method);
@@ -104,7 +110,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
         surface.writeCell(@intCast(col + side), @intCast(row + text_row), cell);
     };
-    if (edged) {
+    if (boxed) {
         // The top and bottom rules meet the sides at ╭ ╮ and ╰ ╯; each side is │ on the rows between.
         for (1..width - 1) |col| {
             surface.writeCell(@intCast(col), 0, widget_style.frame(self.caps, .horizontal, self.caret));
@@ -138,11 +144,11 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const label_storage = try ctx.arena.create([64]u8);
     const label = layout.label(label_storage, shown.hidden_above, shown.hidden_below, if (self.ascii) .{ .up = "^", .down = "v", .dot = "-" } else .{ .up = "↑", .down = "↓", .dot = "·" });
     const label_cells = vaxis.gwidth.gwidth(label, self.method);
-    const label_column: ?usize = if (!edged) null else if (layout.labelColumn(label_cells, inner)) |column| column + side else null;
+    const label_column: ?usize = if (!boxed) null else if (layout.labelColumn(label_cells, inner)) |column| column + side else null;
     if (label_column) |column| {
         _ = window.child(.{ .x_off = @intCast(column), .height = 1 }).printSegment(.{ .text = label, .style = self.legend }, .{ .wrap = .none });
     }
-    if (edged and self.title.len != 0) {
+    if (boxed and self.title.len != 0) {
         // The name starts no further left than the ─ after the ╭.
         const first_free: usize = if (label_column) |column| column + label_cells + 1 else side;
         // The name ends before the ─ that meets the ╮, so its last cell is width - 3.
@@ -396,11 +402,11 @@ test "Composer colours the list owner's exact word without taking TextArea's lay
                 const surface = try composer.widget().draw(ctx);
                 // A box of five columns or more closes with a rule above and below the text and a side line, then one cell of ground, on each side.
                 // Narrower than that the text takes the whole width and no rule.
-                const edged = width >= 5;
-                const first_row: u16 = if (edged) 1 else 0;
-                const end_row: u16 = if (edged) surface.size.height - 1 else surface.size.height;
-                const first_col: u16 = if (edged) 2 else 0;
-                const end_col: u16 = if (edged) width - 2 else width;
+                const closed = width >= 5;
+                const first_row: u16 = if (closed) 1 else 0;
+                const end_row: u16 = if (closed) surface.size.height - 1 else surface.size.height;
+                const first_col: u16 = if (closed) 2 else 0;
+                const end_col: u16 = if (closed) width - 2 else width;
                 for (first_row..end_row) |row| for (first_col..end_col) |col| {
                     const cell = surface.readCell(@intCast(col), @intCast(row));
                     const at = @intFromPtr(cell.char.grapheme.ptr);
@@ -441,9 +447,9 @@ test "Composer measures panels once between its rules without changing draft or 
         const after = try composer.frame(panel.widget(), 6).draw(ctx);
         const child = after.children[0];
         // A closed box needs three rows and five columns; the panel sits two columns in (side line plus ground) when it is drawn.
-        const edged = height >= 3 and width >= 5;
-        const rule: u16 = @intFromBool(edged);
-        const side: i17 = if (edged) 2 else 0;
+        const closed = height >= 3 and width >= 5;
+        const rule: u16 = @intFromBool(closed);
+        const side: i17 = if (closed) 2 else 0;
         try std.testing.expectEqual(@as(usize, 1), panel.draws);
         try std.testing.expectEqual(@as(i17, rule), child.origin.row);
         try std.testing.expectEqual(side, child.origin.col);

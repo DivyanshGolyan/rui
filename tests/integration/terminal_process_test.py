@@ -164,6 +164,14 @@ class TerminalProcessTest(unittest.TestCase):
                 # The lowest box is the composer; a box-like block in the feed above it is not.
                 ("lowest", [*composer_drawing(30, ["quoted"]), *composer_drawing(30, ["draft"], "low")],
                  (3, 5, 2, ("draft",), True)),
+                # Before the box closed: open on the left, text from the edge, in Unicode, ASCII and beside the list.
+                ("open left", ["─" * 29 + "╮", "draft".ljust(29) + "│", "── low " + "─" * 22 + "╯"],
+                 (0, 2, 0, ("draft",), True)),
+                ("open left ascii", ["-" * 29 + "+", "a | b".ljust(29) + "|", "-- low " + "-" * 22 + "+"],
+                 (0, 2, 0, ("a | b",), True)),
+                ("open left wide", [sidebar + "  " + "─" * 29 + "╮", sidebar + "  " + "中 draft".ljust(28) + "│",
+                                    sidebar + "  " + "── low " + "─" * 22 + "╯"],
+                 (0, 2, 43, ("中 draft",), True)),
                 # Before the box: plain rules, the footer below, and a › prompt before the draft.
                 ("legacy", ["feed", " " + "─" * 29, " › draft", "   more", " " + "─" * 29, " model · low"],
                  (1, 4, 0, ("draft", "more"), False))):

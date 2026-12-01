@@ -98,7 +98,7 @@ def _uniform_rule(pane):
 def composer_box(screen):
     """The composer, found by its closed line box: a top rule starting with ╭ and closing in ╮ (+ in ASCII), rows closed
     by │ (|) on both edges, and a bottom rule starting with ╰ and closing in ╯ (+) that carries the footer. The lowest such
-    box on screen is the composer. Without the corners (a permission card, or a build before the box) the last two
+    box on screen is the composer. A box open on the left (a build before the box closed) is read from its left edge. Without the corners (a permission card, or a build before the box) the last two
     uniform rule rows bound it."""
     lines = screen.split("\n")
     for bottom in range(len(lines) - 1, 0, -1):
@@ -120,6 +120,13 @@ def composer_box(screen):
                 if corners and all(row[edge:edge + 1] in BOX_SIDES for row in rows):
                     return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge + BOX_TEXT_INSET,
                                        tuple(row[edge + BOX_TEXT_INSET:-1].rstrip() for row in reversed(rows)), True)
+                if not corners:
+                    # The open-left box (the before side of a frame comparison): text starts at the left edge, where one
+                    # of the two rules starts unless a name or footer padded with a space starts there instead.
+                    edge = min(len(rule) - len(rule.lstrip(" ")) for rule in (text, pane))
+                    if all(not row[:edge].strip() for row in rows):
+                        return ComposerBox(y, bottom, cell_width(sidebar) + len(divider) + edge,
+                                           tuple(row[edge:-1].rstrip() for row in reversed(rows)), True)
                 break
             if text[-1] not in BOX_SIDES:
                 break
