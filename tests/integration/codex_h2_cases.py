@@ -264,7 +264,7 @@ def openai_base_url_run(*, catalog_available=False):
             lambda: (value if (value := model_list())[0]["source"] != "pending" else None),
             "the OpenAI model list", timeout=20)
         assert listed == [{"connection": "openai", "source": "live", "models": [
-            {"id": "gpt-6-sol", "known": True}, {"id": "custom-model", "known": False}]}], listed
+            {"id": "gpt-6-sol", "known": True, "refused": []}, {"id": "custom-model", "known": False, "refused": []}]}], listed
         def provider_headers():
             return [headers for headers in endpoint.request_headers if headers[b":path"] != b"/api.json"]
         fixture.wait_for(
@@ -304,7 +304,7 @@ def openai_base_url_run(*, catalog_available=False):
         assert fallback[0]["models"] and all(model["known"] for model in fallback[0]["models"]), fallback
         if catalog_available:
             assert fallback == [{"connection": "openai", "source": "catalog_fallback", "models": [
-                {"id": "catalog-only", "known": True}, {"id": "gpt-6-sol", "known": True}]}], fallback
+                {"id": "catalog-only", "known": True, "refused": []}, {"id": "gpt-6-sol", "known": True, "refused": []}]}], fallback
         print("openai catalog fallback passed: failed live list exposes catalog_fallback with known catalog models")
         complete = True
     finally:
@@ -511,16 +511,16 @@ def named_key_connections_run():
             lists = {entry["connection"]: entry for entry in h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]}
             return lists if lists["alpha"]["source"] == "live" and lists["beta"]["source"] == "live" else None
         lists = fixture.wait_for(lists_published, "the alpha and beta model lists", timeout=20)
-        assert lists["alpha"]["models"] == [{"id": "custom-model", "known": False}], lists
-        assert lists["beta"]["models"] == [{"id": "listed-only-model", "known": False}], lists
+        assert lists["alpha"]["models"] == [{"id": "custom-model", "known": False, "refused": []}], lists
+        assert lists["beta"]["models"] == [{"id": "listed-only-model", "known": False, "refused": []}], lists
         ticket = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="refresh", connection="alpha")
         def observed():
             result = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="observe", connection="alpha", instance=ticket["instance"], generation=ticket["generation"])
             return result if result["status"] == "succeeded" else None
         completion = fixture.wait_for(observed, "filtered alpha refresh", timeout=20)
         refreshed = {entry["connection"]: entry for entry in completion["connections"]}
-        assert refreshed["alpha"]["models"] == [{"id": "custom-model", "known": False}], completion
-        assert refreshed["beta"]["models"] == [{"id": "listed-only-model", "known": False}], completion
+        assert refreshed["alpha"]["models"] == [{"id": "custom-model", "known": False, "refused": []}], completion
+        assert refreshed["beta"]["models"] == [{"id": "listed-only-model", "known": False, "refused": []}], completion
         gets = {headers[b":path"]: headers for headers in provider_requests() if headers[b":method"] == b"GET"}
         assert set(gets) == {b"/alpha/v1/models", b"/beta/v1/models"}, sorted(gets)
         assert gets[b"/alpha/v1/models"][b"authorization"] == ("Bearer " + codex.OPENAI_KEY).encode(), gets[b"/alpha/v1/models"]
@@ -644,7 +644,7 @@ def saved_catalog_run():
 
     def expected(source, ids, known=None):
         return [{"connection": "openai", "source": source,
-                 "models": [{"id": model, "known": True if known is None else model in known} for model in ids]}]
+                 "models": [{"id": model, "known": True if known is None else model in known, "refused": []} for model in ids]}]
 
     def await_list(wanted, description):
         value = fixture.wait_for(lambda: (value if (value := listed()) == wanted else None), description, timeout=30)
@@ -777,7 +777,7 @@ def saved_catalog_run():
         host, ready = start_ready_process(codex_arguments, env={**env, "RUI_CODEX_CREDENTIAL_FILE": str(credential)})
         codex_list = h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]
         assert codex_list == [{"connection": "codex", "source": "catalog",
-                               "models": [{"id": model, "known": True} for model in large_ids]}], codex_list
+                               "models": [{"id": model, "known": True, "refused": []} for model in large_ids]}], codex_list
         ticket = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="refresh", connection="codex")
         assert ticket["status"] == "accepted", ticket
         completion = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="observe", connection="codex", instance=ticket["instance"], generation=ticket["generation"])

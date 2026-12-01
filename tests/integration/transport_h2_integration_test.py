@@ -663,12 +663,12 @@ class OpenAiBaseUrlCleanupTests(unittest.TestCase):
         phases = []
         original_wait = codex_h2.fixture.wait_for
         listed = {"connections": [{"connection": "openai", "source": "live", "models": [
-            {"id": "gpt-6-sol", "known": True}, {"id": "custom-model", "known": False}]}]}
+            {"id": "gpt-6-sol", "known": True, "refused": []}, {"id": "custom-model", "known": False, "refused": []}]}]}
         pending = {"connections": [{"connection": "openai", "source": "pending", "models": []}]}
         fallback = {"connections": [{"connection": "openai", "source": "catalog_fallback", "models": [
-            {"id": "gpt-6-sol", "known": True}]}]}
+            {"id": "gpt-6-sol", "known": True, "refused": []}]}]}
         if catalog_available:
-            fallback["connections"][0]["models"].insert(0, {"id": "catalog-only", "known": True})
+            fallback["connections"][0]["models"].insert(0, {"id": "catalog-only", "known": True, "refused": []})
         host_models = {}
         discovery_calls = []
 
