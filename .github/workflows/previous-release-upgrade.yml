@@ -231,7 +231,7 @@ jobs:
             options+=(--screen-observer "$RUI_CI_SCREEN_OBSERVER")
           fi
           python3 -B tests/ci/run_selected.py '["upgrade-integration"]' \
-            --rui-under-test "$RUI_UNDER_TEST" --quarantine promotion "${options[@]}"
+            --rui-under-test "$RUI_UNDER_TEST" --quarantine promotion ${options[@]+"${options[@]}"}
       - name: Retain bounded failed-fixture diagnostics
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
