@@ -762,7 +762,10 @@ def configure_refresh_case():
                 return response
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/inspect-session", hold_current)
             try:
-                os.write(master, b"\x1b[A\r" if field == "effort" else b"gpt-5.5\r")
+                os.write(master, b"\x1b[A" if field == "effort" else b"gpt-5.5")
+                import time as _t0; _t0.sleep(1.5)
+                print("TYPED", field, repr(chrome.frame(master, b"", lambda frame: True, timeout=5)), flush=True)
+                os.write(master, b"\r")
                 import time as _t; _t.sleep(2)
                 print("PROBE", field, repr(chrome.frame(master, b"", lambda frame: True, timeout=5)), flush=True)
                 if not captured.wait(10):
