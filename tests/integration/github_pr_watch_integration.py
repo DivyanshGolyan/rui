@@ -517,6 +517,7 @@ def prove_watch(state, mode):
     if mode == "queue":
         polls = []
         limited = None
+        limited_request = None
         for request in github.requests:
             if request["path"] == "/user":
                 polls.append([])
@@ -524,9 +525,12 @@ def prove_watch(state, mode):
             if request.get("queue_state") == "rate_limited":
                 assert limited is None, polls
                 limited = len(polls)
+                limited_request = len(polls[-1])
         assert limited is not None and len(polls) >= limited + 2, polls
         assert all(poll == first_poll for poll in polls[:limited - 1]), polls
-        assert polls[limited - 1] == first_poll[:-2], polls
+        limited_poll = polls[limited - 1]
+        # Rotation allows discussion before the first queue 429, never after it.
+        assert limited_poll in (first_poll[:-2], first_poll) and len(limited_poll) == limited_request, polls
         assert all(poll == first_poll[:-3] for poll in polls[limited:]), polls
         receipt.update(open_polls=len(polls) - 1, open_requests_per_poll=len(first_poll),
                        cooldown_open_polls=len(polls) - 1 - limited,
