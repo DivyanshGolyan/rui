@@ -1165,7 +1165,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     rows.* = .{ .state = &self.state, .width = @import("widgets/RowInset.zig").contentWidth(size.width), .caps = self.caps, .frame = frame };
     self.app_sessions.present(.{
         .selected = if (view.Lines.highlighted(&self.state, self.root.input.listFocused() or self.root.session == null)) |line| @intCast(line) else null,
-        .selection_background = if (self.root.session != null and !self.root.input.listFocused()) .bar else .selection,
+        .kept = self.root.session != null and !self.root.input.listFocused(),
         .rows = .{ .userdata = rows, .count = @intCast(view.listLength(&self.state)), .rowFn = SessionRows.row, .countFromFn = SessionRows.count, .findFn = SessionRows.find },
         .edges = .{ .userdata = rows, .lineFn = SessionRows.edge },
         .caps = self.caps,

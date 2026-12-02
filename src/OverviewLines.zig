@@ -158,14 +158,21 @@ pub const Settings = struct {
         for (0..size.width) |column| surface.writeCell(@intCast(column), 0, widget_style.line(self.props.caps, .horizontal));
         if (height < 2) return surface;
         self.settings_target = target;
-        const ground: overview_view.Background = if (self.props.selected) .selection else if (self.hover.contains(target)) .hover else .ground;
+        const lit = @import("widgets/lit.zig");
+        const ground: overview_view.Background = switch (lit.row(.{ .live = .{ .cursor = if (self.props.selected) .enter else .none, .hovered = self.hover.contains(target) } })) {
+            .plain => .ground,
+            .cursor => .selection,
+            .hover => .hover,
+            .kept => .bar,
+        };
         const row_style = widget_style.of(self.props.caps, .{});
+        const word_style = widget_style.of(self.props.caps, .{ .background = ground });
         @memset(surface.buffer[size.width .. 2 * size.width], .{ .style = row_style });
-        try @import("widgets/RowInset.zig").draw(ctx, surface, 1, &.{ .{ .text = "   ", .style = row_style }, .{ .text = "Settings", .style = widget_style.of(self.props.caps, .{ .colour = if (self.props.selected) .strong else .normal, .background = ground }) } }, row_style);
+        try @import("widgets/RowInset.zig").draw(ctx, surface, 1, &.{ .{ .text = "   ", .style = row_style }, .{ .text = "Settings", .style = word_style } }, row_style);
         for (0..size.width) |col| {
             if (!target.contains(@intCast(col), 1)) surface.buffer[size.width + col].style = row_style;
         }
-        for (@as(usize, @intCast(target.col))..@as(usize, @intCast(target.col)) + target.width) |col| surface.buffer[size.width + col].style = widget_style.of(self.props.caps, .{ .colour = if (self.props.selected) .strong else .normal, .background = ground });
+        for (@as(usize, @intCast(target.col))..@as(usize, @intCast(target.col)) + target.width) |col| surface.buffer[size.width + col].style = word_style;
         self.hover.targets = try ctx.arena.dupe(Hover.Rect, &.{target});
         const status = @import("upgrade_status.zig");
         var buffer: [status.max_line_bytes]u8 = undefined;
