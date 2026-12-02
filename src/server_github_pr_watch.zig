@@ -790,35 +790,28 @@ test "PRW-83 a background watch publishes each change as a value and keeps watch
     try std.testing.expectEqual(@as(usize, 1), parsed.value.object.count());
 }
 
-test "PRW-85 one terminal poll drains check events in order or reports how many missed the deadline" {
+test "PRW-85 a terminal poll drains a full Action backlog in publication order" {
     if (!os.supported) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const capacity = test_value_backlog;
-    for ([_]bool{ false, true }) |drain| {
-        var github = newGithub();
-        defer github.arena.deinit();
-        github.first = .{ .failed = true };
-        github.switch_after = 4;
-        github.later = .{ .failed = true, .passing = capacity + 2, .state = "closed", .merged = true };
-        var limits: Limits = .loopback;
-        if (!drain) limits.deadline_ms = 3000;
-        const finished = try runWatch(arena, .{ .github = &github, .background = true, .drain_on_full = drain, .limits = limits });
-        const final = try expectOutcome(finished, "succeeded", "merged");
-        defer final.deinit();
-        try std.testing.expectEqual(@as(u32, 6), github.pull_reads);
-        try std.testing.expectEqual(@as(usize, capacity + if (drain) @as(usize, 2) else 0), finished.values.len);
-        const undelivered = final.value.object.get("undelivered_events");
-        if (drain) try std.testing.expect(undelivered == null) else try std.testing.expectEqual(@as(i64, 2), undelivered.?.integer);
-        for (finished.values, 2..) |value, id| {
-            try std.testing.expect(value.delivered);
-            const parsed = try expectJson(std.testing.allocator, value.text);
-            defer parsed.deinit();
-            const event = (try expectEvent(parsed.value, "check_changed")).object;
-            try std.testing.expectEqual(@as(i64, @intCast(id)), event.get("id").?.integer);
-            try std.testing.expectEqualStrings("success", event.get("conclusion").?.string);
-        }
+    var github = newGithub();
+    defer github.arena.deinit();
+    github.first = .{ .failed = true };
+    github.switch_after = 4;
+    github.later = .{ .failed = true, .passing = test_value_backlog + 2, .state = "closed", .merged = true };
+    const finished = try runWatch(arena_state.allocator(), .{ .github = &github, .background = true, .drain_on_full = true });
+    const final = try expectOutcome(finished, "succeeded", "merged");
+    defer final.deinit();
+    try std.testing.expectEqual(@as(u32, 6), github.pull_reads);
+    try std.testing.expectEqual(@as(usize, test_value_backlog + 2), finished.values.len);
+    try std.testing.expect(final.value.object.get("undelivered_events") == null);
+    for (finished.values, 2..) |value, id| {
+        try std.testing.expect(value.delivered);
+        const parsed = try expectJson(std.testing.allocator, value.text);
+        defer parsed.deinit();
+        const event = (try expectEvent(parsed.value, "check_changed")).object;
+        try std.testing.expectEqual(@as(i64, @intCast(id)), event.get("id").?.integer);
+        try std.testing.expectEqualStrings("success", event.get("conclusion").?.string);
     }
 }
 

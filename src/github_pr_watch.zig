@@ -665,18 +665,31 @@ test "PRW-77 expiration returns the earliest deferred event or the terminal outc
     }
 }
 
-test "PRW-87 expiry after an acknowledgement counts only the remaining events" {
-    var watch = Watch.init(std.testing.allocator, .loopback, 0);
-    defer watch.deinit();
+test "PRW-87 expiry while a terminal report is backpressured counts only unsaved events" {
     const head: Digest = @splat(0xab);
-    _ = watch.step(sample(head, .open, &.{}, .complete));
-    const first = run(1, .{ .completed = .success });
-    const second = run(2, .{ .completed = .success });
-    try expectCheck(watch.step(sample(head, .closed, &.{ first, second }, .complete)), first, null);
-    try expectCheck(watch.step(.{ .reported = .delivered }), second, null);
-    const end = watch.step(.expired).end;
-    try std.testing.expectEqual(Outcome.closed, end.outcome);
-    try std.testing.expectEqual(@as(usize, 1), end.undelivered_events);
+    const runs = [_]ObservedCheck{
+        run(1, .{ .completed = .success }),
+        run(2, .{ .completed = .failure }),
+        run(3, .{ .completed = .success }),
+    };
+    for ([_]Lifecycle{ .closed, .merged }) |lifecycle| {
+        for (0..runs.len) |saved| {
+            var watch = Watch.init(std.testing.allocator, .loopback, 0);
+            defer watch.deinit();
+            _ = watch.step(sample(head, .open, &.{}, .complete));
+            var decision = watch.step(sample(head, lifecycle, &runs, .complete));
+            for (runs[0..saved]) |check| {
+                try expectCheck(decision, check, null);
+                decision = watch.step(.{ .reported = .delivered });
+            }
+            try expectCheck(decision, runs[saved], null);
+            try std.testing.expect(watch.step(.{ .reported = .deferred }) == .retry_ms);
+            const end = watch.step(.expired).end;
+            try std.testing.expectEqual(if (lifecycle == .closed) Outcome.closed else .merged, end.outcome);
+            try std.testing.expectEqual(null, end.change);
+            try std.testing.expectEqual(runs.len - saved, end.undelivered_events);
+        }
+    }
 }
 
 test "PRW-76 watch faults back off, recover and settle with typed outcomes" {
