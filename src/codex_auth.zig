@@ -5,7 +5,7 @@ const wire = @import("codex_token_wire.zig");
 const plan_wire = @import("chatgpt_plan_wire.zig");
 const pages = @import("os/pages.zig");
 
-const h2 = @import("h2");
+const http = @import("http");
 
 pub const issuer = wire.issuer;
 pub const client_id = wire.client_id;
@@ -198,14 +198,14 @@ pub const Response = struct {
 pub fn post(io: std.Io, request: wire.Request, response: *Response, cancelled: ?*const fn () bool) !u16 {
     response.* = .{};
     if (cancelled) |check| if (check()) return error.LoginInterrupted;
-    const fields = [_]h2.Field{.{ .name = "content-type", .value = request.content_type }};
-    const outcome = h2.exchange(io, .{
+    const fields = [_]http.Field{.{ .name = "content-type", .value = request.content_type }};
+    const outcome = http.exchange(io, .{
         .url = request.url,
         .fields = &fields,
         .body = request.body,
         .response = &response.bytes,
         .trust = .system,
-        .proxy = h2.proxyFromEnvironment(),
+        .proxy = http.proxyFromEnvironment(),
         .connect_timeout_ns = 15 * std.time.ns_per_s,
         .total_timeout_ns = 60 * std.time.ns_per_s,
         .cancelled = cancelled,
@@ -308,14 +308,6 @@ const empty_settings = [_]u8{ 0, 0, 0, 4, 0, 0, 0, 0, 0 };
 test "refresh transport keeps not-sent evidence when the peer goes before it is ready" {
     var answer: Response = .{};
     const outcome, const saw = try RawPeer.exchangeWith("", preface, "", &answer);
-    try std.testing.expect(saw);
-    try std.testing.expectError(error.TransportFailed, outcome);
-    try std.testing.expect(answer.request_not_sent);
-}
-
-test "refresh transport keeps not-sent evidence when the peer does not speak HTTP/2" {
-    var answer: Response = .{};
-    const outcome, const saw = try RawPeer.exchangeWith("", preface, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", &answer);
     try std.testing.expect(saw);
     try std.testing.expectError(error.TransportFailed, outcome);
     try std.testing.expect(answer.request_not_sent);

@@ -397,7 +397,7 @@ WIRE_VERSION = _owned("src/wire_version.zig", r'^pub const wire_version = "(\d+)
 STORE_SCHEMA = int(_owned("src/store/schema.zig", r"^pub const schema_version: u32 = (\d+);$", "schema_version"))
 
 
-NGHTTP2_VERSION = _owned("src/h2/h2.zig", r'^pub const nghttp2_version = "([^"]+)";$', "nghttp2_version")
+NGHTTP2_VERSION = _owned("src/http/http.zig", r'^pub const nghttp2_version = "([^"]+)";$', "nghttp2_version")
 READY_TRANSPORT = {"execution": "enabled", "nghttp2": NGHTTP2_VERSION}
 
 
@@ -626,9 +626,15 @@ class TestHTTPServer(http.server.ThreadingHTTPServer):
         super().serve_forever(poll_interval=poll_interval)
 
     h2_connections = 0
+    h2c = True
 
     def finish_request(self, request, client_address):
         if not isinstance(request, ssl.SSLSocket) and _opens_with_h2_preface(request):
+            if not self.h2c:
+                # Like a gateway: an HTTP/1 status line, since BaseHTTPRequestHandler sends a bare body for "HTTP/2.0".
+                request.recv(4096)
+                request.sendall(b"HTTP/1.1 505 HTTP Version Not Supported\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                return
             with _h2_connection_lock:
                 self.h2_connections += 1
             _H2Connection(self, request, client_address).serve()

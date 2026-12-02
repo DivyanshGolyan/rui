@@ -18,6 +18,7 @@ const ActionConsent = @import("ActionConsent.zig");
 const PermissionCard = @import("PermissionCard.zig");
 const Palette = @import("Palette.zig");
 const SessionChrome = @import("SessionChrome.zig");
+const ActivityBlock = @import("ActivityBlock.zig");
 const viewport = @import("ConversationViewport.zig");
 const style = @import("widget_style.zig");
 const session_chrome = @import("session_chrome.zig");
@@ -155,6 +156,7 @@ live: struct {
     queued_line: ?queued_line.Shown = null,
 } = .{},
 new_below: usize = 0,
+open_group: @import("activity_group.zig").OpenGroup = .{},
 expansion: struct {
     queued: union(enum) { none, after_frame, ready: OpenRequest } = .none,
     reading: ?OpenRequest = null,
@@ -897,6 +899,14 @@ fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !
     try self.afterInput(ctx);
 }
 
+fn appGroup(raw: *anyopaque, ctx: *vxfw.EventContext, operation: u64) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.presence != .here or self.pagePlace() == .elsewhere) return;
+    self.open_group = self.open_group.clicked(operation);
+    ctx.redraw = true;
+    try self.afterInput(ctx);
+}
+
 fn appRetry(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.retryable() == null) return;
@@ -1327,6 +1337,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .queued = self.queueWaiting(presentation.durable),
             .local_queued = local_waiting,
             .queued_note = if (local_preview) message_note else null,
+            .open_group = self.open_group,
+            .on_group = .{ .userdata = self, .on_group = appGroup },
             .method = caps.width,
             .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.colour, .colours = style.colours(caps) },
         },
@@ -7250,8 +7262,9 @@ test "App Session shows one tail row above the input: while the model thinks, ca
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.live.view.entries = .{ ChromeFixture.call(7, 1, "Read src/overview_view.zig"), ChromeFixture.call(7, 2, "Run zig build test"), ChromeFixture.call(7, 3, "Read docs/using-rui.md") };
-    self.live.view.count = 3;
+    const running = [_]View.Live.Entry{ ChromeFixture.call(7, 1, "Read src/overview_view.zig"), ChromeFixture.call(7, 2, "Run zig build test"), ChromeFixture.call(7, 3, "Read docs/using-rui.md") };
+    for (running, 0..) |entry, index| self.live.view.entries[index] = entry;
+    self.live.view.count = running.len;
     self.live.view.total = 5;
     self.live.work.state = .{ .working = .{ .since = ChromeFixture.now() / 1000 - 12 } };
     self.live.work.actions.stop = true;
@@ -7272,6 +7285,42 @@ test "App Session shows one tail row above the input: while the model thinks, ca
     self.live.work.actions.stop = false;
     const idle = try fixture.rows();
     try std.testing.expect(ChromeFixture.find(&idle, "◝") == null and ChromeFixture.find(&idle, "+") == null);
+}
+
+test "App Session tail click opens its batch group and a click on the group closes it" {
+    var fixture: ChromeFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const self = fixture.self;
+    const calls = [_]View.Live.Entry{ ChromeFixture.call(9, 1, "Grep other"), ChromeFixture.call(7, 2, "Read a.zig"), ChromeFixture.call(7, 3, "Read b.zig") };
+    for (calls, 0..) |entry, index| self.live.view.entries[index] = entry;
+    self.live.view.count = calls.len;
+    self.live.view.total = calls.len;
+    const Rows = struct {
+        fn has(shown: *const [24][]const u8, text: []const u8) bool {
+            for (shown) |line| if (std.mem.indexOf(u8, line, text) != null) return true;
+            return false;
+        }
+    };
+    const closed = try fixture.rows();
+    try std.testing.expect(Rows.has(&closed, "Read b.zig"));
+    try std.testing.expect(!Rows.has(&closed, "Read a.zig"));
+    const arena = fixture.arena.allocator();
+    const Pointer = @import("testing/app_events.zig");
+    const tail_frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
+    const tail = screenTextPoint(tail_frame, "Read b.zig", 0, 0) orelse return error.MissingTailRow;
+    try Pointer.mouse(&fixture.ctx, tail_frame, .{ .col = tail.col, .row = tail.row, .button = .left, .type = .press, .mods = .{} });
+    try std.testing.expectEqual(@as(?u64, 7), self.open_group.operation);
+    const open = try fixture.rows();
+    try std.testing.expect(Rows.has(&open, "Read a.zig"));
+    try std.testing.expect(Rows.has(&open, "Read b.zig"));
+    const group_frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
+    const member = screenTextPoint(group_frame, "Read a.zig", 0, 0) orelse return error.MissingGroupRow;
+    try Pointer.mouse(&fixture.ctx, group_frame, .{ .col = member.col, .row = member.row, .button = .left, .type = .press, .mods = .{} });
+    try std.testing.expectEqual(@as(?u64, null), self.open_group.operation);
+    const reclosed = try fixture.rows();
+    try std.testing.expect(!Rows.has(&reclosed, "Read a.zig"));
+    try std.testing.expect(Rows.has(&reclosed, "Read b.zig"));
 }
 
 fn queuedPresentation() !void {
@@ -8013,6 +8062,7 @@ test "App Session footer takes list visibility from Root across desktop and phon
     try fixture.init();
     defer fixture.deinit();
     try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
+    const height = 30;
     // The feed column's right edge in the absolute frame: 132 at 140 (column 49..132), 99 at 100 (43..99), 91 at 99 (8..91), 45 at 46 (1..45).
     for ([_]struct { width: u16, list: bool, right: u16 }{
         .{ .width = 140, .list = true, .right = 132 },
@@ -8022,18 +8072,18 @@ test "App Session footer takes list visibility from Root across desktop and phon
         .{ .width = 140, .list = true, .right = 132 },
     }) |case| {
         const arena = fixture.arena.allocator();
-        const surface = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = case.width, .height = 30 }, .cell_size = .{} });
+        const surface = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = case.width, .height = height }, .cell_size = .{} });
         try std.testing.expectEqual(case.list, fixture.root.listVisible());
-        var screen: vaxis.Screen = try .init(arena, .{ .rows = 30, .cols = case.width, .x_pixel = 0, .y_pixel = 0 });
-        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = case.width, .height = 30, .screen = &screen };
+        var screen: vaxis.Screen = try .init(arena, .{ .rows = height, .cols = case.width, .x_pixel = 0, .y_pixel = 0 });
+        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = case.width, .height = height, .screen = &screen };
         try surface.render(window, fixture.self.app_input.composer.widget());
         const chat_col: u16 = if (case.list) Root.list_width + 1 else 0;
         var row: std.Io.Writer.Allocating = .init(arena);
-        for (chat_col..case.width) |col| try row.writer.writeAll(screen.readCell(@intCast(col), 28).?.char.grapheme);
+        for (chat_col..case.width) |col| try row.writer.writeAll(screen.readCell(@intCast(col), height - 1).?.char.grapheme);
         try std.testing.expectEqual(@as(usize, if (case.list) 0 else 1), std.mem.count(u8, row.written(), "‹"));
         try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, row.written(), "k7m2qx"));
-        // The open line box has no left side; its right side closes the typing row at the feed column's right edge.
-        try std.testing.expectEqualStrings("│", screen.readCell(case.right, 27).?.char.grapheme);
+        // The typing row sits immediately above the footer and closes at the feed column's right edge.
+        try std.testing.expectEqualStrings("│", screen.readCell(case.right, height - 2).?.char.grapheme);
         try std.testing.expect(std.mem.trim(u8, row.written(), " ").len != 0);
     }
 }

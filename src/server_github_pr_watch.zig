@@ -87,15 +87,16 @@ const Worker = struct {
 
     fn release(self: *Worker) void {
         self.cache.deinit(self.allocator);
+        self.watch_state.deinit();
     }
 
     fn work(self: *Worker) error{Cancelled}!void {
-        const environment = self.environment orelse return self.end(.gh_unavailable, null, null);
+        const environment = self.environment orelse return self.end(.{ .outcome = .gh_unavailable });
         var login_buffer: [descriptor.max_login_bytes]u8 = undefined;
         const login = (try self.bindAccount(environment, &login_buffer)) orelse return;
         var secret = transport.token(self.allocator, self.io, environment, login, self.stepDeadline(), &self.cancel, self.gh) catch |err| {
             if (err == error.Cancelled) return error.Cancelled;
-            return self.end(if (err == error.GhUnavailable) .gh_unavailable else .account_unavailable, null, null);
+            return self.end(.{ .outcome = if (err == error.GhUnavailable) .gh_unavailable else .account_unavailable });
         };
         defer secret.deinit(self.allocator);
         return self.poll(login, &secret);
@@ -105,7 +106,7 @@ const Worker = struct {
         if (self.account) |*explicit| return explicit.slice();
         var accounts = transport.discover(self.allocator, self.io, environment, self.stepDeadline(), &self.cancel, self.gh) catch |err| {
             if (err == error.Cancelled) return error.Cancelled;
-            self.end(if (err == error.GhUnavailable) .gh_unavailable else .account_discovery_failed, null, null);
+            self.end(.{ .outcome = if (err == error.GhUnavailable) .gh_unavailable else .account_discovery_failed });
             return null;
         };
         defer accounts.deinit(self.allocator);
@@ -122,7 +123,7 @@ const Worker = struct {
     }
 
     fn poll(self: *Worker, login: []const u8, secret: *const transport.Secret) error{Cancelled}!void {
-        const pr = watch.parseUrl(self.url.slice()) catch return self.end(.pr_inaccessible, null, null);
+        const pr = watch.parseUrl(self.url.slice()) catch return self.end(.{ .outcome = .pr_inaccessible });
         var decision = try self.pollOnce(secret, login, pr);
         while (true) {
             if (self.cancel.load(.acquire)) return error.Cancelled;
@@ -131,27 +132,30 @@ const Worker = struct {
                     try self.wait(milliseconds);
                     break :next try self.pollOnce(secret, login, pr);
                 },
-                .report => |latest| self.watch_state.step(.{ .reported = try self.report(latest) }),
-                .end => |ending| return self.end(ending.outcome, ending.latest, ending.retry_at),
+                .retry_ms => |milliseconds| next: {
+                    try self.wait(milliseconds);
+                    break :next self.watch_state.step(.retry_report);
+                },
+                .report => |change| self.watch_state.step(if (self.expired()) .expired else .{ .reported = try self.report(change) }),
+                .end => |ending| return self.end(ending),
             };
         }
     }
 
-    /// Publishes one change as a value of this call. Any refusal other than a full backlog means nobody will
-    /// hear the value, so the change ends the watch as its result, exactly as while the call is held; a stop
-    /// the dispatch side sees still settles the call cancelled instead.
-    fn report(self: *Worker, latest: watch.Latest) error{Cancelled}!watch.Watch.Report {
+    /// The publication key advances only when the Store saves the value, even if its call is still held.
+    fn report(self: *Worker, change: watch.Change) error{Cancelled}!watch.Watch.Report {
         comptime std.debug.assert(watch.max_resolution_bytes <= @import("action_value_limits.zig").max_value_bytes);
-        var text: [watch.max_resolution_bytes]u8 = undefined;
         var key: [32]u8 = undefined;
-        self.reports += 1;
-        return switch (self.publisher.publish(
-            std.fmt.bufPrint(&key, "change-{d}", .{self.reports}) catch unreachable,
-            watch.encodeOutcome(&text, .changed, latest, null) catch unreachable,
-        )) {
-            .delivered => .delivered,
-            .held => .held,
-            .refused => |reason| if (reason == .backlog_full) .deferred else .held,
+        const published = self.publisher.publish(
+            std.fmt.bufPrint(&key, "change-{d}", .{self.reports + 1}) catch unreachable,
+            watch.encodeOutcome(&self.text, .{ .outcome = .changed, .change = change }) catch unreachable,
+        );
+        return switch (published) {
+            .delivered, .held => saved: {
+                self.reports += 1;
+                break :saved if (published == .delivered) .delivered else .held;
+            },
+            .refused => |reason| if (reason == .backlog_full) .deferred else .unavailable,
             .fenced => error.Cancelled,
         };
     }
@@ -214,9 +218,9 @@ const Worker = struct {
         }
     }
 
-    fn end(self: *Worker, outcome: watch.Outcome, latest: ?watch.Latest, retry_at: ?i64) void {
-        const text = watch.encodeOutcome(&self.text, outcome, latest, retry_at) catch unreachable;
-        self.finish(if (outcome.succeeds()) .succeeded else .failed, text.len);
+    fn end(self: *Worker, ending: watch.Watch.End) void {
+        const text = watch.encodeOutcome(&self.text, ending) catch unreachable;
+        self.finish(if (ending.outcome.succeeds()) .succeeded else .failed, text.len);
     }
 
     fn finish(self: *Worker, code: store.ActionResolutionCode, length: usize) void {
@@ -286,7 +290,7 @@ const Active = struct {
             .origin = setup.origin,
             .budget = .{ .context = setup.budget, .acquire = pressure.Budget.acquireOpaque },
         };
-        self.worker.watch_state.init(setup.limits.pacing, self.action());
+        self.worker.watch_state = .init(self.worker.allocator, setup.limits.pacing, self.action());
         switch (self.attempt.launch(.effect, now, self, spawn)) {
             .started => {},
             .authority, .handoff => |err| return err,
@@ -461,7 +465,7 @@ pub const Calls = struct {
 };
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
-const h2 = @import("h2");
+const http = @import("http");
 const os = @import("os");
 
 const Github = struct {
@@ -474,14 +478,14 @@ const Github = struct {
     final_after: u32 = std.math.maxInt(u32),
     final: View = .{},
 
-    const View = struct { head: u8 = 1, state: []const u8 = "open", merged: bool = false, passing: bool = false, draft: bool = false, requested: bool = false };
+    const View = struct { head: u8 = 1, state: []const u8 = "open", merged: bool = false, failed: bool = false, passing: u8 = 0, draft: bool = false, requested: bool = false };
 
     fn view(self: *const Github) View {
         if (self.pull_reads > self.final_after) return self.final;
         return if (self.pull_reads > self.switch_after) self.later else self.first;
     }
 
-    fn handle(peer: *h2.testing.Peer, stream: *h2.testing.Peer.Stream) void {
+    fn handle(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream) void {
         const self: *Github = @ptrCast(@alignCast(peer.options.context.?));
         const path = stream.path.items;
         const authorization = stream.authorization.items;
@@ -505,8 +509,16 @@ const Github = struct {
         } else if (std.mem.startsWith(u8, path, "/repos/org/repo/commits/")) {
             const head = path["/repos/org/repo/commits/".len..][0..40];
             if (std.mem.indexOf(u8, path, "/check-runs") != null) {
-                const runs = if (self.view().passing) std.fmt.allocPrint(allocator, "{{\"id\":1,\"app\":{{\"id\":1}},\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"success\",\"head_sha\":\"{s}\"}}", .{head}) catch unreachable else "";
-                peer.respond(stream, 200, std.fmt.allocPrint(allocator, "{{\"total_count\":{d},\"check_runs\":[{s}]}}", .{ @intFromBool(runs.len != 0), runs }) catch unreachable);
+                const current = self.view();
+                const run_count = @as(usize, current.passing) + @intFromBool(current.failed);
+                var runs: std.ArrayList(u8) = .empty;
+                for (0..run_count) |index| {
+                    if (index > 0) runs.append(allocator, ',') catch unreachable;
+                    runs.print(allocator, "{{\"id\":{d},\"app\":{{\"id\":1}},\"name\":\"ci\",\"status\":\"completed\",\"conclusion\":\"{s}\",\"head_sha\":\"{s}\"}}", .{
+                        index + 1, if (current.failed and index == 0) "failure" else "success", head,
+                    }) catch unreachable;
+                }
+                peer.respond(stream, 200, std.fmt.allocPrint(allocator, "{{\"total_count\":{d},\"check_runs\":[{s}]}}", .{ run_count, runs.items }) catch unreachable);
             } else {
                 peer.respond(stream, 200, std.fmt.allocPrint(allocator, "{{\"sha\":\"{s}\",\"state\":\"pending\",\"total_count\":0,\"statuses\":[]}}", .{head}) catch unreachable);
             }
@@ -520,6 +532,8 @@ const Github = struct {
     }
 };
 
+const test_value_backlog = 32;
+
 const Case = struct {
     arguments: []const u8 = "{\"url\":\"https://github.com/org/repo/pull/42\",\"account\":\"alice\"}",
     accounts: []const []const u8 = &.{"alice"},
@@ -529,6 +543,7 @@ const Case = struct {
     gh_blocks: bool = false,
     ending: enum { natural, stop, stop_while_binding, shutdown } = .natural,
     background: bool = false,
+    drain_on_full: bool = false,
     github: *Github,
 };
 
@@ -616,7 +631,7 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     try environment.put("PATH", "/usr/bin:/bin");
     try environment.put("HOME", root);
 
-    var peer = try h2.testing.Peer.start(std.testing.allocator, .{ .context = case.github, .on_request = Github.handle });
+    var peer = try http.testing.Peer.start(std.testing.allocator, .{ .context = case.github, .on_request = Github.handle });
     defer peer.stop();
     const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{peer.port});
 
@@ -642,6 +657,8 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     try std.testing.expectEqual(Admission.retry_later, calls.admit(parts, results, selected));
     try std.testing.expectEqual(@as(usize, 1), parts.custody.occupied());
 
+    const backlog = if (case.drain_on_full) try arena.create(@import("action_read.zig").Read) else null;
+    var backlog_seen = false;
     var acted = false;
     var spins: usize = 0;
     while (calls.any()) : (spins += 1) {
@@ -667,9 +684,21 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
                 },
             };
         }
+        if (backlog) |read| {
+            if (!backlog_seen and case.github.pull_reads >= 6) {
+                try storage.readAction(&.{ .session = session, .action_id = selected.action_id, .after = test_value_backlog - 1 }, read);
+                backlog_seen = read.values.count != 0;
+            }
+            if (backlog_seen) {
+                if (try storage.admitNextModelAttempt(.{})) |attempt| {
+                    try testing.settleItemsForTesting(&storage, &tmp, attempt.permit.binding, &.{"{\"type\":\"message\",\"id\":\"done\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"done\"}]}"}, "done");
+                }
+            }
+        }
         _ = calls.service(results);
         try std.Io.sleep(io, .fromMilliseconds(5), .awake);
     }
+    if (case.drain_on_full) try std.testing.expect(backlog_seen);
     try std.testing.expect(!calls.any());
     try std.testing.expectEqual(@as(usize, 0), parts.custody.occupied());
 
@@ -727,10 +756,11 @@ fn expectOutcome(finished: Finished, code: []const u8, outcome: []const u8) !std
     return parsed;
 }
 
-fn expectChanged(snapshot: std.json.Value, names: []const []const u8) !void {
-    const changed = snapshot.object.get("changed").?.array.items;
-    try std.testing.expectEqual(names.len, changed.len);
-    for (names, changed) |name, item| try std.testing.expectEqualStrings(name, item.string);
+fn expectEvent(value: std.json.Value, kind: []const u8) !std.json.Value {
+    try std.testing.expectEqual(@as(usize, 2), value.object.count());
+    const event = value.object.get("event") orelse return error.MissingEvent;
+    try std.testing.expectEqualStrings(kind, event.object.get("kind").?.string);
+    return event;
 }
 
 fn newGithub() Github {
@@ -754,14 +784,60 @@ test "PRW-83 a background watch publishes each change as a value and keeps watch
     const change = try expectJson(std.testing.allocator, finished.values[0].text);
     defer change.deinit();
     try std.testing.expectEqualStrings("changed", change.value.object.get("outcome").?.string);
-    try std.testing.expectEqualStrings("2222222222222222222222222222222222222222", change.value.object.get("snapshot").?.object.get("head_sha").?.string);
-    try expectChanged(change.value, &.{"head"});
+    try std.testing.expectEqualStrings("2222222222222222222222222222222222222222", (try expectEvent(change.value, "head_changed")).object.get("head_sha").?.string);
     const parsed = try expectOutcome(finished, "succeeded", "merged");
     defer parsed.deinit();
-    try std.testing.expectEqualStrings("merged", parsed.value.object.get("snapshot").?.object.get("lifecycle").?.string);
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.object.count());
 }
 
-test "PRW-64 a foreground watch baselines then ends with the typed snapshot of the change, which it also saves undelivered" {
+test "PRW-85 a terminal poll drains a full Action backlog in publication order" {
+    if (!os.supported) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var github = newGithub();
+    defer github.arena.deinit();
+    github.first = .{ .failed = true };
+    github.switch_after = 4;
+    github.later = .{ .failed = true, .passing = test_value_backlog + 2, .state = "closed", .merged = true };
+    const finished = try runWatch(arena_state.allocator(), .{ .github = &github, .background = true, .drain_on_full = true });
+    const final = try expectOutcome(finished, "succeeded", "merged");
+    defer final.deinit();
+    try std.testing.expectEqual(@as(u32, 6), github.pull_reads);
+    try std.testing.expectEqual(@as(usize, test_value_backlog + 2), finished.values.len);
+    try std.testing.expect(final.value.object.get("undelivered_events") == null);
+    for (finished.values, 2..) |value, id| {
+        try std.testing.expect(value.delivered);
+        const parsed = try expectJson(std.testing.allocator, value.text);
+        defer parsed.deinit();
+        const event = (try expectEvent(parsed.value, "check_changed")).object;
+        try std.testing.expectEqual(@as(i64, @intCast(id)), event.get("id").?.integer);
+        try std.testing.expectEqualStrings("success", event.get("conclusion").?.string);
+    }
+}
+
+test "PRW-88 a foreground terminal observation keeps the merge result and saves preceding events" {
+    if (!os.supported) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    var github = newGithub();
+    defer github.arena.deinit();
+    github.switch_after = 4;
+    github.later = .{ .passing = 2, .state = "closed", .merged = true };
+    const finished = try runWatch(arena_state.allocator(), .{ .github = &github });
+    const final = try expectOutcome(finished, "succeeded", "merged");
+    defer final.deinit();
+    try std.testing.expectEqual(@as(usize, 1), final.value.object.count());
+    try std.testing.expectEqual(@as(usize, 2), finished.values.len);
+    for (finished.values, 1..) |value, id| {
+        try std.testing.expect(!value.delivered);
+        const parsed = try expectJson(std.testing.allocator, value.text);
+        defer parsed.deinit();
+        const event = (try expectEvent(parsed.value, "check_changed")).object;
+        try std.testing.expectEqual(@as(i64, @intCast(id)), event.get("id").?.integer);
+    }
+}
+
+test "PRW-64 a foreground watch baselines then ends with the typed event, which it also saves undelivered" {
     if (!os.supported) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -776,44 +852,35 @@ test "PRW-64 a foreground watch baselines then ends with the typed snapshot of t
     try std.testing.expectEqualStrings(finished.text, finished.values[0].text);
     const parsed = try expectOutcome(finished, "succeeded", "changed");
     defer parsed.deinit();
-    const snapshot = parsed.value.object.get("snapshot").?.object;
-    try std.testing.expectEqualStrings("2222222222222222222222222222222222222222", snapshot.get("head_sha").?.string);
-    try std.testing.expectEqualStrings("open", snapshot.get("lifecycle").?.string);
-    try std.testing.expectEqualStrings("complete", parsed.value.object.get("coverage").?.string);
-    try expectChanged(parsed.value, &.{"head"});
+    const event = (try expectEvent(parsed.value, "head_changed")).object;
+    try std.testing.expectEqualStrings("2222222222222222222222222222222222222222", event.get("head_sha").?.string);
     try std.testing.expect(github.pull_reads >= 6);
     try std.testing.expectEqualStrings("auth token --hostname github.com --user alice --no-refresh\n", finished.gh_calls);
     for (finished.authorizations) |authorization| try std.testing.expectEqualStrings("Bearer token-alice", authorization);
     try std.testing.expect(std.mem.indexOf(u8, finished.text, "token") == null);
 }
 
-test "PRW-65 only checks settling, not pending, ends a watch and a merge ends it at once" {
+test "PRW-65 a passing rerun on a still failing head ends a foreground watch" {
     if (!os.supported) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var settled = newGithub();
     defer settled.arena.deinit();
+    settled.first = .{ .failed = true };
     settled.switch_after = 4;
-    settled.later = .{ .passing = true };
+    settled.later = .{ .failed = true, .passing = 1 };
     const checks = try runWatch(arena, .{ .github = &settled });
     const checks_parsed = try expectOutcome(checks, "succeeded", "changed");
     defer checks_parsed.deinit();
-    try expectChanged(checks_parsed.value, &.{"checks"});
-    try std.testing.expectEqualStrings("passing", checks_parsed.value.object.get("snapshot").?.object.get("checks").?.string);
-
-    var merged = newGithub();
-    defer merged.arena.deinit();
-    merged.first = .{ .state = "closed", .merged = true };
-    const done = try runWatch(arena, .{ .github = &merged, .arguments = "{\"url\":\"https://github.com/org/repo/pull/42\"}" });
-    const merged_parsed = try expectOutcome(done, "succeeded", "merged");
-    defer merged_parsed.deinit();
-    try std.testing.expectEqualStrings("merged", merged_parsed.value.object.get("snapshot").?.object.get("lifecycle").?.string);
-    try std.testing.expectEqualStrings("auth status --hostname github.com --json hosts --no-refresh\nauth token --hostname github.com --user alice --no-refresh\n", done.gh_calls);
-    for (done.authorizations) |authorization| try std.testing.expectEqualStrings("Bearer token-alice", authorization);
+    const event = (try expectEvent(checks_parsed.value, "check_changed")).object;
+    try std.testing.expectEqualStrings("check_run", event.get("source").?.string);
+    try std.testing.expectEqualStrings("success", event.get("conclusion").?.string);
+    try std.testing.expectEqual(@as(i64, 2), event.get("id").?.integer);
+    try std.testing.expect(event.get("previous_status") == null);
 }
 
-test "PRW-66 a watch with no change ends at its deadline with the latest snapshot, or none if it never saw one" {
+test "PRW-66 a watch with no change ends at its deadline with a no-change outcome" {
     if (!os.supported) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -825,8 +892,8 @@ test "PRW-66 a watch with no change ends at its deadline with the latest snapsho
     const finished = try runWatch(arena, .{ .github = &github, .limits = limits });
     const parsed = try expectOutcome(finished, "succeeded", "no_change");
     defer parsed.deinit();
-    try expectChanged(parsed.value, &.{});
-    try std.testing.expectEqualStrings("pending", parsed.value.object.get("snapshot").?.object.get("checks").?.string);
+    try std.testing.expectEqual(@as(usize, 1), parsed.value.object.count());
+    try std.testing.expectEqual(@as(usize, 0), finished.values.len);
     try std.testing.expect(github.pull_reads >= 4);
 }
 
@@ -902,7 +969,7 @@ test "PRW-69 repeated rate limits end the watch as rate_limited" {
     const finished = try runWatch(arena, .{ .github = &github });
     const parsed = try expectOutcome(finished, "failed", "rate_limited");
     defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.get("snapshot").? == .null);
+    try std.testing.expect(parsed.value.object.get("event") == null);
     try std.testing.expect(parsed.value.object.get("retry_at").? == .null);
     try std.testing.expectEqual(@as(u32, 5), github.pull_reads);
 }
@@ -942,7 +1009,7 @@ test "PRW-78 a closed pull request, a draft made ready and a reviews change each
     const closed_run = try runWatch(arena, .{ .github = &closed });
     const closed_parsed = try expectOutcome(closed_run, "succeeded", "closed");
     defer closed_parsed.deinit();
-    try std.testing.expectEqualStrings("closed", closed_parsed.value.object.get("snapshot").?.object.get("lifecycle").?.string);
+    try std.testing.expectEqual(@as(usize, 1), closed_parsed.value.object.count());
 
     var ready = newGithub();
     defer ready.arena.deinit();
@@ -952,8 +1019,7 @@ test "PRW-78 a closed pull request, a draft made ready and a reviews change each
     const ready_run = try runWatch(arena, .{ .github = &ready });
     const ready_parsed = try expectOutcome(ready_run, "succeeded", "changed");
     defer ready_parsed.deinit();
-    try expectChanged(ready_parsed.value, &.{"lifecycle"});
-    try std.testing.expectEqualStrings("open", ready_parsed.value.object.get("snapshot").?.object.get("lifecycle").?.string);
+    try std.testing.expectEqualStrings("open", (try expectEvent(ready_parsed.value, "lifecycle_changed")).object.get("lifecycle").?.string);
 
     var requested = newGithub();
     defer requested.arena.deinit();
@@ -962,8 +1028,7 @@ test "PRW-78 a closed pull request, a draft made ready and a reviews change each
     const requested_run = try runWatch(arena, .{ .github = &requested });
     const requested_parsed = try expectOutcome(requested_run, "succeeded", "changed");
     defer requested_parsed.deinit();
-    try expectChanged(requested_parsed.value, &.{"reviews"});
-    try std.testing.expectEqualStrings("pending", requested_parsed.value.object.get("snapshot").?.object.get("reviews").?.string);
+    try std.testing.expectEqualStrings("pending", (try expectEvent(requested_parsed.value, "reviews_changed")).object.get("reviews").?.string);
 }
 
 test "PRW-79 an account that cannot be listed or is not signed in ends the watch before any request" {

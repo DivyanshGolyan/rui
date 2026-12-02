@@ -39,7 +39,6 @@ pub fn of(code: []const u8) Class {
         .{ "cancelled", Class.interrupted },
         .{ "provider_transport_permanent", Class.unreachable_provider },
         .{ "provider_tls_verification_failed", Class.unreachable_provider },
-        .{ "provider_http2_required", Class.unreachable_provider },
         .{ "invalid_provider_headers", Class.unreachable_provider },
     };
     inline for (fixed) |entry| if (std.mem.eql(u8, code, entry[0])) return entry[1];

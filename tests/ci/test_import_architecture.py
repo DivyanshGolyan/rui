@@ -137,7 +137,7 @@ const y = @import("after.zig");
         }
         for name, text, error in (
                 ("src/unreached.zig", 'test { _ = @import("store/domain/a.zig"); }', "import src/store.zig instead"),
-                ("src/h2/deep.zig", 'const s = @import("../store/Store.zig");', "import src/store.zig instead"),
+                ("src/http/deep.zig", 'const s = @import("../store/Store.zig");', "import src/store.zig instead"),
                 ("src/tests.zig", 'test { _ = @import("store/tests.zig"); }', "import src/store.zig instead"),
                 ("src/store/domain/a.zig", 'test { _ = @import("../../store.zig"); }', "import each other directly"),
                 ("src/store/schema.zig", 'const facade = @import("../store.zig");', "import each other directly"),

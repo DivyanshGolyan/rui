@@ -4197,7 +4197,7 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
     const tight = folded and row_width < 2 * inset + mark_and_gap + title_floor + archived_cells + hidden_cells + attention_cells + 5;
     const end = row_width -| (if (tight) @as(usize, 0) else inset);
     const origin = if (tight and end < inset + mark_and_gap + title_floor + normal_suffix_cells) 0 else inset;
-    const mark_at = origin;
+    const mark_at = origin + depth * 2;
     const mark = marks.get(rowMark(state, row));
     const glyph = switch (activity) {
         .spin => spinner[frame % spinner.len],
@@ -4211,7 +4211,7 @@ fn rowSegments(arena: Allocator, state: *const State, at: usize, width: u16, cap
         .attention => Colour.attention,
     } else rule.colour;
     _ = try built.put(mark_at, glyph, 1, .{ .colour = colour, .background = background, .dim = quiet });
-    const start_name = mark_at + mark_and_gap + depth * 2;
+    const start_name = mark_at + mark_and_gap;
     const room = end -| start_name;
     const named = title(state, row).text;
     const name = if (row.archive_state == .archiving) try std.fmt.allocPrint(arena, "[Archiving] {s}", .{named}) else named;
@@ -10867,9 +10867,9 @@ fn creatorActivityWidthCase() !void {
                 };
                 const prefix = text[0..name_start];
                 try std.testing.expectEqual(expected_col, gwidth.gwidth(prefix, .unicode));
-                // Nesting is indent only: the mark keeps the list's mark column at every depth and only blanks follow it.
+                // Nesting indents the mark with its row: the mark sits two cells before the name at every depth.
                 const mark_end = std.mem.trimEnd(u8, prefix, " ");
-                try std.testing.expectEqual(@as(usize, if (mark_end.len == 0) 0 else 2), gwidth.gwidth(mark_end, .unicode));
+                try std.testing.expectEqual(@as(usize, if (mark_end.len == 0) 0 else expected_col - 1), gwidth.gwidth(mark_end, .unicode));
                 try std.testing.expectEqual(@as(usize, if (mark_end.len == 0) 0 else 1), gwidth.gwidth(std.mem.trim(u8, prefix, " "), .unicode));
                 const trimmed_row = std.mem.trimEnd(u8, text, " ");
                 const age_text = if (use_unicode) change.age else change.ascii_age orelse change.age;

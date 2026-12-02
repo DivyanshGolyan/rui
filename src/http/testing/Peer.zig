@@ -30,7 +30,6 @@ pub const Options = struct {
     untrusted_issuer: bool = false,
     url_host: []const u8 = "127.0.0.1",
     max_concurrent_streams: u32 = 100,
-    speak_http11: bool = false,
     /// Raw response bytes written after each complete HTTP/1.1 request.
     http1_reply: ?[]const u8 = null,
     ignore_ping: bool = false,
@@ -325,8 +324,10 @@ pub fn pump(self: *Peer) !void {
 }
 
 fn speaksHttp1(self: *const Peer) bool {
-    return self.options.speak_http11 or self.options.tls == .http1 or (self.options.tls == .no_alpn and self.options.http1_reply != null);
+    return self.options.tls == .http1 or ((self.options.tls == .none or self.options.tls == .no_alpn) and self.options.http1_reply != null);
 }
+
+const h2_preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 
 /// Answers each complete request in the connection's inbox with `http1_reply`,
 /// and closes when the reply does. Without a reply, the request gets a 400.
@@ -339,16 +340,25 @@ fn serveHttp1(self: *Peer, connection: *Connection, bytes: []const u8) void {
     };
     connection.inbox.appendSlice(self.allocator, bytes) catch return self.closeConnection(connection);
     while (true) {
-        const head_end = std.mem.indexOf(u8, connection.inbox.items, "\r\n\r\n") orelse return;
-        const request_end = head_end + 4 + bodyLength(connection.inbox.items[0..head_end]);
-        if (connection.inbox.items.len < request_end) return;
+        const request_end = requestEnd(connection.inbox.items) orelse return;
+        const is_preface = std.mem.eql(u8, connection.inbox.items[0..request_end], h2_preface);
         const rest = connection.inbox.items[request_end..];
         std.mem.copyForwards(u8, connection.inbox.items[0..rest.len], rest);
         connection.inbox.shrinkRetainingCapacity(rest.len);
-        self.seen.requests += 1;
+        if (!is_preface) self.seen.requests += 1;
         if (!self.sendAll(connection, reply)) return;
         if (replyCloses(reply)) return self.closeConnection(connection);
     }
+}
+
+/// The end of the request at the start of `inbox`, or null while it is incomplete.
+/// The h2 client preface is one request, so a probe is answered once, like any request line.
+fn requestEnd(inbox: []const u8) ?usize {
+    if (inbox.len < h2_preface.len and std.mem.startsWith(u8, h2_preface, inbox)) return null;
+    if (std.mem.startsWith(u8, inbox, h2_preface)) return h2_preface.len;
+    const head_end = std.mem.indexOf(u8, inbox, "\r\n\r\n") orelse return null;
+    const end = head_end + 4 + bodyLength(inbox[0..head_end]);
+    return if (inbox.len < end) null else end;
 }
 
 /// The reply asks to close, or its body runs until the connection closes.

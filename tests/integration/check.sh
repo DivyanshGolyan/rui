@@ -16,7 +16,7 @@ pause_socket_binary=${RUI_TEST_PAUSE_SOCKET_BINARY:?pause socket fixture binary 
 debug=$2
 printf 'Actual native platform: %s %s\n' "$(uname -s)" "$(uname -m)"
 
-parallel_execution=false
+parallel_execution=
 if [ "${3:-}" = parallel ]; then
     part=parallel
     test_binary=$4
@@ -37,7 +37,8 @@ else
     mysql_launch_admin=${9}
     case "$part" in
         all|execution|callers) ;;
-        parallel-execution) part=execution; parallel_execution=true ;;
+        parallel-execution|parallel-execution-batch|parallel-execution-exclusive)
+            parallel_execution=$part; part=execution ;;
         *) printf 'Unknown full-check part: %s\n' "$part" >&2; exit 2 ;;
     esac
 fi
@@ -119,10 +120,13 @@ run_case() {
     case "$part:$group" in
         execution:callers|execution:isolated|callers:execution|callers:execution-exclusive) return ;;
     esac
+    case "$parallel_execution:$group" in
+        parallel-execution-batch:execution-exclusive|parallel-execution-exclusive:execution) return ;;
+    esac
     case "$phase:$group" in
         batch:isolated|isolated:execution|isolated:callers) return ;;
-        batch:execution-exclusive) [ "$parallel_execution" = false ] || return 0 ;;
-        isolated:execution-exclusive) [ "$parallel_execution" = true ] || return 0 ;;
+        batch:execution-exclusive) [ -z "$parallel_execution" ] || return 0 ;;
+        isolated:execution-exclusive) [ -n "$parallel_execution" ] || return 0 ;;
     esac
     if [ "$phase" = serial ]; then
         run_timed "$@"
@@ -142,7 +146,7 @@ run_case() {
     fi
 }
 
-if [ "$part" = parallel ] || [ "$part" = callers ] || [ "$parallel_execution" = true ]; then
+if [ "$part" = parallel ] || [ "$part" = callers ] || [ -n "$parallel_execution" ]; then
     output=$(mktemp -d "${TMPDIR:-/tmp}/rui-check.XXXXXX")
     trap 'rm -rf "$output"' EXIT
     pids=

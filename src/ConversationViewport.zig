@@ -1044,18 +1044,25 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             self.seal(source.width_method);
         }
 
-        /// Copies the tool heading at `offset` as one line with plain `head` and `tail` pieces around its text. The copy
+        /// Copies the tool heading at `offset` behind `marker` (spaces, a glyph and a space), then `tail`. The marker's glyph
+        /// joins the heading's own leader, so a heading too wide for one row hangs its wrapped rows under its text. The copy
         /// keeps the heading's marker and, under an open heading, its output's marker on a second line, so lineKind reads
         /// it as the same kind of line: an open heading draws its selection band and answers toolIsOpen.
         /// Returns where the heading's text starts in the copy.
-        pub fn copyHeading(self: *Self, source: anytype, offset: usize, head: []const []const u8, tail: []const []const u8) usize {
+        pub fn copyHeading(self: *Self, source: anytype, offset: usize, marker: []const u8, tail: []const []const u8) usize {
             const mark = source.lineMarker(offset).?;
             std.debug.assert(mark.marker == .heading);
             self.length = 0;
             self.place(source, offset, mark.end);
-            self.placePlain(head);
+            self.placePlain(&.{marker});
             const at = self.length;
             self.place(source, mark.end, source.lineEnd(offset));
+            if (styled) {
+                // The glyph leads; its trailing space joins the lead only when the heading's own leader follows it.
+                const glyph = at - marker.len + (std.mem.indexOfNone(u8, marker, " ") orelse marker.len);
+                const joined = at < self.length and self.styles[at] & leader_bit != 0;
+                for (self.styles[glyph .. at - @intFromBool(!joined)]) |*style| style.* |= leader_bit;
+            }
             self.placePlain(tail);
             self.placePlain(&.{"\n"});
             if (source.headingOpen(offset)) {
@@ -1219,6 +1226,37 @@ test "SUI-173 only a row's tagged leader hangs and quotes its wrapped lines, wha
             if (!tagged) {
                 try std.testing.expect(shown.len != 0 and shown[0] != ' ' and !std.mem.startsWith(u8, shown, "┆"));
             } else try std.testing.expect(std.mem.startsWith(u8, shown, if (quoted) "┆ " else "  "));
+        }
+    };
+}
+
+test "a copied tool heading's text starts at its copied span, and its wrapped rows hang under that text, with or without a leader, for every marker and width" {
+    inline for (.{ "  › ", "  > ", "  ▾ ", "  v " }) |marker| inline for (.{ false, true }) |leader| {
+        // The heading's text is the leader's glyph and space (when it has one) then the words.
+        const source_heading = if (leader) comptime lead("✓") ++ " alpha bravo charlie delta echo" else "alpha bravo charlie delta echo";
+        const plain = if (leader) "✓ alpha bravo charlie delta echo" else "alpha bravo charlie delta echo";
+        const indent = if (leader) "      " else "    ";
+        const head = if (leader) "✓ " else "";
+        const cases = [_]struct { width: u16, rows: []const []const u8 }{
+            .{ .width = 40, .rows = &.{marker ++ head ++ "alpha bravo charlie delta echo"} },
+            .{ .width = 28, .rows = &.{ marker ++ head ++ "alpha bravo charlie", indent ++ "delta echo" } },
+            .{ .width = 20, .rows = &.{ marker ++ head ++ "alpha bravo", indent ++ "charlie delta", indent ++ "echo" } },
+        };
+        for (cases) |case| {
+            errdefer std.debug.print("marker={s} leader={} width={}\n", .{ marker, leader, case.width });
+            var source: Sized(256, true) = .{};
+            try source.append(tool_fold.heading_marker ++ source_heading ++ "\n");
+            try source.prepare();
+            var copy: Sized(256, true) = .{};
+            const at = copy.copyHeading(&source, 0, marker, &.{});
+            // The copied span starts right after the given marker (behind the source's own marker bytes) and covers exactly the heading's text, then the line's newline.
+            try std.testing.expectEqualStrings(marker, copy.text()[at - marker.len .. at]);
+            try std.testing.expectEqualStrings(plain ++ "\n", copy.text()[at..]);
+            var screen: TestScreen = undefined;
+            const drawn = copy.draw(screen.window(case.width, 6), .{}, true, false, .{}, .{});
+            try std.testing.expectEqual(case.rows.len, drawn.rows);
+            var storage: [128]u8 = undefined;
+            for (case.rows, 0..) |want, row| try std.testing.expectEqualStrings(want, screen.row(@intCast(row), &storage));
         }
     };
 }

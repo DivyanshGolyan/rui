@@ -1,5 +1,5 @@
 const std = @import("std");
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const Waker = @import("os").Waker;
 const job = @import("job.zig");
 const Resolver = @This();
@@ -9,7 +9,7 @@ pub const Job = job.Job(Resolver);
 pub const max_addresses = 8;
 
 port: u16,
-host: [h2.max_host_bytes + 1]u8,
+host: [http.max_host_bytes + 1]u8,
 count: u8,
 addresses: [max_addresses]Address,
 
@@ -56,7 +56,7 @@ pub const Pinned = struct {
 
     pub fn of(host: []const u8, port: u16) Pinned {
         if (Address.literal(host, port)) |address| return .{ .addresses = .{ address, undefined }, .len = 1 };
-        if (!h2.isLoopbackHost(host)) return .{};
+        if (!http.isLoopbackHost(host)) return .{};
         return .{
             .addresses = .{ Address.literal("127.0.0.1", port).?, Address.literal("::1", port).? },
             .len = 2,
@@ -69,7 +69,7 @@ pub const Pinned = struct {
 };
 
 pub fn start(waker: *Waker, host: []const u8, port: u16) ?*Job {
-    std.debug.assert(host.len <= h2.max_host_bytes);
+    std.debug.assert(host.len <= http.max_host_bytes);
     var lookup: Resolver = .{ .port = port, .host = undefined, .count = 0, .addresses = undefined };
     @memcpy(lookup.host[0..host.len], host);
     lookup.host[host.len] = 0;

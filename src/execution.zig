@@ -78,7 +78,6 @@ pub fn transferDecision(
             .temporary_http => .{ .temporary_http = evidence.http_status },
             .temporary_connection => .{ .named = "provider_transport_failure" },
             .permanent_transport => .{ .named = "provider_transport_permanent" },
-            .unsupported_http_version => .{ .named = "provider_http2_required" },
             .tls_verification_failure => .{ .named = "provider_tls_verification_failed" },
             .invalid_headers => .{ .named = "invalid_provider_headers" },
         },
@@ -155,7 +154,6 @@ test "transfer decisions exhaust transport dispositions and error response prece
         .{ .disposition = .permanent_transport, .code = "provider_transport_permanent" },
         .{ .disposition = .tls_verification_failure, .code = "provider_tls_verification_failed" },
         .{ .disposition = .invalid_headers, .code = "invalid_provider_headers" },
-        .{ .disposition = .unsupported_http_version, .code = "provider_http2_required" },
     };
     try std.testing.expectEqual(std.enums.values(transport_policy.Disposition).len - 1, cases.len);
     for (testing_error_responses) |response| {

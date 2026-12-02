@@ -313,16 +313,16 @@ test "h2/h2.zig is the node of directory h2" {
     defer arena.deinit();
     var failure: Failure = .{};
     const s = try loadWith(arena.allocator(), &.{
-        .{ .path = "src/cli.zig", .text = "const h2 = @import(\"h2/h2.zig\");\n" },
-        .{ .path = "src/h2/h2.zig", .text = "const f = @import(\"frame.zig\");\n" },
-        .{ .path = "src/h2/frame.zig", .text = "" },
+        .{ .path = "src/cli.zig", .text = "const http = @import(\"http/http.zig\");\n" },
+        .{ .path = "src/http/http.zig", .text = "const f = @import(\"frame.zig\");\n" },
+        .{ .path = "src/http/frame.zig", .text = "" },
     }, "src/cli.zig", &.{}, &failure);
-    try expectPaths(&.{ "src/cli.zig", "src/h2/frame.zig", "src/h2/h2.zig" }, s);
+    try expectPaths(&.{ "src/cli.zig", "src/http/frame.zig", "src/http/http.zig" }, s);
     try testing.expectEqual(@as(usize, 4), s.nodes.len);
-    const h2 = nodeOf(&s, "src/h2/h2.zig");
-    try testing.expectEqualStrings("h2", s.display(h2));
-    try testing.expectEqualStrings("h2/frame", s.display(nodeOf(&s, "src/h2/frame.zig")));
-    try testing.expectEqual(h2, s.parent(nodeOf(&s, "src/h2/frame.zig")).?);
+    const http = nodeOf(&s, "src/http/http.zig");
+    try testing.expectEqualStrings("http", s.display(http));
+    try testing.expectEqualStrings("http/frame", s.display(nodeOf(&s, "src/http/frame.zig")));
+    try testing.expectEqual(http, s.parent(nodeOf(&s, "src/http/frame.zig")).?);
 }
 
 test "display and commonParent" {

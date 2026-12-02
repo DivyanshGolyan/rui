@@ -543,7 +543,7 @@ fn writeLine(sink: anytype, line: ?protocol.ToolLine, resume_style: []const u8) 
 
 pub const Live = struct {
     pub const Entry = protocol.CallActivity.Entry;
-    entries: [3]Entry = undefined,
+    entries: [protocol.CallActivity.max_entries]Entry = undefined,
     count: usize = 0,
     total: u64 = 0,
 

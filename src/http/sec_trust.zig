@@ -1,6 +1,6 @@
 const std = @import("std");
 const c = @import("tls_client").c;
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const os = @import("os");
 const Waker = os.Waker;
 const job = @import("job.zig");
@@ -20,14 +20,14 @@ fn acceptForNow(_: ?*c.X509_STORE_CTX, _: ?*anyopaque) callconv(.c) c_int {
 }
 
 pub const Verification = struct {
-    host: [h2.max_host_bytes]u8,
+    host: [http.max_host_bytes]u8,
     host_len: u8,
     der: []u8,
     ends: []u32,
     verdict: Verdict,
 
     pub fn start(waker: *Waker, ssl: *c.SSL, host: []const u8) ?*Job {
-        std.debug.assert(host.len <= h2.max_host_bytes);
+        std.debug.assert(host.len <= http.max_host_bytes);
         const chain: ?*c.OPENSSL_STACK = @ptrCast(c.SSL_get_peer_cert_chain(ssl));
         const count: usize = if (chain) |sent| @intCast(@max(0, c.OPENSSL_sk_num(sent))) else 0;
         var total: usize = 0;

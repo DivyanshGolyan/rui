@@ -1,6 +1,6 @@
 const std = @import("std");
 const http1 = @import("http1");
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const policy = @import("policy.zig");
 const Record = @import("Stream.zig");
 const Origin = @import("Origin.zig");
@@ -15,7 +15,7 @@ parser: http1.Parser = .{},
 record: ?*Record = null,
 request: []u8 = &.{},
 request_sent: usize = 0,
-fields: std.ArrayList(h2.Field) = .empty,
+fields: std.ArrayList(http.Field) = .empty,
 reusable: bool = false,
 cancelled: bool = false,
 facts: Env.Report = .{},
@@ -23,7 +23,7 @@ facts: Env.Report = .{},
 pub fn start(self: *H1Session, env: *const Env, _: *Wire) Env.Report {
     self.env = env;
     self.inbox = env.allocator.alloc(u8, http1.Parser.max_head_bytes) catch return .{ .failure = .local_failure };
-    return .{ .settings = 1 };
+    return .{ .learned = .http1 };
 }
 
 pub fn submit(self: *H1Session, record: *Record, origin: *const Origin, path: []const u8) ?i32 {
@@ -90,7 +90,7 @@ fn bodyChunk(self: *H1Session, record: *Record, remaining: usize) ?[]const u8 {
 
 pub fn receive(self: *H1Session, wire: *Wire) Env.Report {
     var total: usize = 0;
-    while (total < h2.read_allowance_bytes) {
+    while (total < http.read_allowance_bytes) {
         const room = self.inbox[self.held..];
         if (room.len == 0) return self.finish(.drained, .protocol_error);
         const count = switch (wire.readSome(room)) {

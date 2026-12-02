@@ -13,7 +13,6 @@ from host_process import HostDiagnostics, TestHTTPServer, dispose_all
 
 TOKEN = "rui-fixture-credential-should-never-be-persisted"
 FIRST_HEAD = "1" * 40
-SECOND_HEAD = "2" * 40
 URL = "https://github.com/org/repo/pull/42"
 AMBIENT = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 
@@ -55,7 +54,7 @@ def gh_calls(directory):
 class GitHub(TestHTTPServer):
     def __init__(self):
         super().__init__(("127.0.0.1", 0), Handler)
-        self.head = FIRST_HEAD
+        self.rerun_succeeded = False
         self.merged = False
         self.requests = []
         self.lock = threading.Lock()
@@ -65,9 +64,9 @@ class GitHub(TestHTTPServer):
         self.thread.start()
         return loopback_url(self)
 
-    def move_head(self):
+    def complete_rerun(self):
         with self.lock:
-            self.head = SECOND_HEAD
+            self.rerun_succeeded = True
 
     def merge(self):
         with self.lock:
@@ -90,7 +89,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self):
         with self.server.lock:
-            head = self.server.head
+            head = FIRST_HEAD
+            rerun_succeeded = self.server.rerun_succeeded
             merged = self.server.merged
             self.server.requests.append({"path": self.path, "authorized": self.headers.get("Authorization") == f"Bearer {TOKEN}"})
         path = self.path.split("?")[0]
@@ -105,7 +105,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path == "/repos/org/repo/pulls/42/reviews":
             status, body = 200, []
         elif path == f"/repos/org/repo/commits/{head}/check-runs":
-            status, body = 200, {"total_count": 0, "check_runs": []}
+            runs = [{"id": id_, "head_sha": head, "name": "build", "app": {"id": 1},
+                     "status": "completed", "conclusion": conclusion}
+                    for id_, conclusion in [(1, "failure"), (2, "failure"), *([(3, "success")] if rerun_succeeded else [])]]
+            status, body = 200, {"total_count": len(runs), "check_runs": runs}
         elif path == f"/repos/org/repo/commits/{head}/status":
             status, body = 200, {"sha": head, "state": "pending", "total_count": 0, "statuses": []}
         else:
@@ -148,7 +151,7 @@ def prove_watch(state, mode):
     provider = fixture.SuccessEndpoint([
         fixture.sse_tool_calls("watch-call", [("watch_github_pr", "watch", arguments)]),
         fixture.sse_answer("continued", "continued-r", "continued-m", "watch started")[0],
-        *([fixture.sse_answer("change", "change-r", "change-m", "head change received")[0]] if mode == "change" else []),
+        *([fixture.sse_answer("change", "change-r", "change-m", "rerun received")[0]] if mode != "stop" else []),
         *([] if mode == "stop" else [fixture.sse_answer("woken", "woken-r", "woken-m", "watch result received")[0]]),
         fixture.sse_answer("barrier", "barrier-r", "barrier-m", "barrier complete")[0],
     ])
@@ -187,20 +190,23 @@ def prove_watch(state, mode):
         assert all(request["authorized"] for request in github.requests), github.requests
         final_key = f"rui.core/action-final/{action}"
 
-        if mode == "change":
-            github.move_head()
+        if mode != "stop":
+            github.complete_rerun()
             value_key = f"rui.core/action-value/{action}/1"
-            wait(lambda: fixture.completed_observation(store, value_key), "head change wakes the model")
-            assert fixture.read_result(store, value_key) == b"head change received"
+            wait(lambda: fixture.completed_observation(store, value_key), "passing rerun wakes the model")
+            assert fixture.read_result(store, value_key) == b"rerun received"
             running = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
             assert running["state"] == "attempted" and running["final"] is None, running
             woken = json.loads(provider.requests[-1])
             message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
             assert message[0]["text"] == f"[Rui: background Action {action} published value 1. The value follows.]\n", message
             change = json.loads(message[1]["text"])
-            assert change["outcome"] == "changed" and change["changed"] == ["head"], change
-            assert change["snapshot"]["head_sha"] == SECOND_HEAD and change["snapshot"]["lifecycle"] == "open", change
-            assert set(change) == {"outcome", "snapshot", "changed", "coverage"}, change
+            assert change.keys() == {"outcome", "event"} and change["outcome"] == "changed", change
+            event = change["event"]
+            assert event == {"kind": "check_changed", "head_sha": FIRST_HEAD, "observed_at": event["observed_at"],
+                             "source": "check_run", "id": 3, "status": "completed", "conclusion": "success"}, change
+
+        if mode == "change":
             github.merge()
             wait(lambda: fixture.completed_observation(store, final_key), "merge ends the watch")
             assert fixture.read_result(store, final_key) == b"watch result received"
@@ -209,7 +215,7 @@ def prove_watch(state, mode):
             woken = json.loads(provider.requests[-1])
             message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
             assert message[0]["text"] == f"[Rui: background Action {action} reached its final Resolution. The result follows.]\n", message
-            assert json.loads(message[1]["text"])["outcome"] == "merged", message
+            assert json.loads(message[1]["text"]) == {"outcome": "merged"}, message
             assert len(provider.requests) == 4, provider.requests
         elif mode == "stop":
             stopped = fixture.command("action", "stop", "--store", store, "--session", session, "--action", action,
@@ -233,6 +239,7 @@ def prove_watch(state, mode):
             woken = json.loads(provider.requests[-1])
             message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
             assert "The Host stopped while watching this pull request." in message[1]["text"], message
+            assert [json.loads(value["text"]) for value in final["values"]["items"]] == [change], final
             assert github.request_count() == before, "a recovered Host replayed the watch"
             assert len(gh_calls(gh)) == 1, gh_calls(gh)
 
