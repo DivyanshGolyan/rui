@@ -60,8 +60,15 @@ pub const ModelFailureClass = union(enum) {
 
 pub const ModelFailure = union(enum) {
     uncorrelated: []const u8,
+    unanswered: Unanswered,
     correlated: Correlated,
     rejected: Rejected,
+
+    /// The provider never answered; the report says why in the transport's own words.
+    pub const Unanswered = struct {
+        code: []const u8,
+        report: failure_report.Report,
+    };
 
     pub const Correlated = struct {
         code: []const u8,
@@ -79,6 +86,7 @@ pub const ModelFailure = union(enum) {
     pub fn code(self: *const ModelFailure) []const u8 {
         return switch (self.*) {
             .uncorrelated => |value| value,
+            .unanswered => |value| value.code,
             .correlated => |value| value.code,
             .rejected => |value| value.code,
         };
@@ -87,13 +95,14 @@ pub const ModelFailure = union(enum) {
     pub fn diagnostic(self: *const ModelFailure) ?[]const u8 {
         return switch (self.*) {
             .rejected => |value| value.diagnostic,
-            .uncorrelated, .correlated => null,
+            .uncorrelated, .unanswered, .correlated => null,
         };
     }
 
     pub fn report(self: *const ModelFailure) *const failure_report.Report {
         return switch (self.*) {
             .uncorrelated => &failure_report.Report.empty,
+            .unanswered => |*value| &value.report,
             .correlated => |*value| &value.report,
             .rejected => |*value| &value.report,
         };
@@ -101,7 +110,7 @@ pub const ModelFailure = union(enum) {
 
     fn requestId(self: *const ModelFailure) []const u8 {
         return switch (self.*) {
-            .uncorrelated => "",
+            .uncorrelated, .unanswered => "",
             .correlated => |*value| value.request_id.slice(),
             .rejected => |*value| value.request_id.slice(),
         };
