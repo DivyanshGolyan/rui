@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-OWNER_FILE = "src/h2/h2.zig"
+OWNER_FILE = "src/http/http.zig"
 OWNER = re.compile(r'^pub const nghttp2_version = "([^"]+)";$', re.MULTILINE)
 SCANNED = (("tests/integration", (".py", ".sh", ".go")), ("tests/qualification", (".py", ".sh", ".go")))
 PINNED = re.compile(r'''["']nghttp2["']\s*[:=]\s*["'](\d+\.\d+\.\d+)["']|\bnghttp2=(\d+\.\d+\.\d+)\b''')

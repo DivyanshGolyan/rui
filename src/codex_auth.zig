@@ -5,7 +5,7 @@ const wire = @import("codex_token_wire.zig");
 const plan_wire = @import("chatgpt_plan_wire.zig");
 const pages = @import("os/pages.zig");
 
-const h2 = @import("h2");
+const http = @import("http");
 
 pub const issuer = wire.issuer;
 pub const client_id = wire.client_id;
@@ -198,14 +198,14 @@ pub const Response = struct {
 pub fn post(io: std.Io, request: wire.Request, response: *Response, cancelled: ?*const fn () bool) !u16 {
     response.* = .{};
     if (cancelled) |check| if (check()) return error.LoginInterrupted;
-    const fields = [_]h2.Field{.{ .name = "content-type", .value = request.content_type }};
-    const outcome = h2.exchange(io, .{
+    const fields = [_]http.Field{.{ .name = "content-type", .value = request.content_type }};
+    const outcome = http.exchange(io, .{
         .url = request.url,
         .fields = &fields,
         .body = request.body,
         .response = &response.bytes,
         .trust = .system,
-        .proxy = h2.proxyFromEnvironment(),
+        .proxy = http.proxyFromEnvironment(),
         .connect_timeout_ns = 15 * std.time.ns_per_s,
         .total_timeout_ns = 60 * std.time.ns_per_s,
         .cancelled = cancelled,

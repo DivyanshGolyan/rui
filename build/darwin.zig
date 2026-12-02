@@ -21,8 +21,33 @@ pub fn unitStrip(filter_count: usize, target: std.Build.ResolvedTarget) ?bool {
     return if (filter_count == 0 and target.result.os.tag == .macos) true else null;
 }
 
-pub fn processOnlyCheckPart(target: std.Build.ResolvedTarget) []const u8 {
-    return if (target.result.os.tag == .macos) "parallel-execution" else "execution";
+pub const ExecutionSchedule = enum {
+    serial,
+    parallel,
+    batch,
+    exclusive,
+
+    pub fn checkPart(self: ExecutionSchedule, ordinary: []const u8) []const u8 {
+        return switch (self) {
+            .serial => ordinary,
+            .parallel => "parallel-execution",
+            .batch => "parallel-execution-batch",
+            .exclusive => "parallel-execution-exclusive",
+        };
+    }
+};
+
+pub fn executionSchedule(b: *std.Build, target: std.Build.ResolvedTarget, processes_only: bool) ExecutionSchedule {
+    if (!processes_only) return .serial;
+    const requested = b.graph.environ_map.get("RUI_DARWIN_EXECUTION_PHASE");
+    if (target.result.os.tag != .macos) {
+        if (requested != null) @panic("Darwin execution phases require macOS");
+        return .serial;
+    }
+    const phase = requested orelse return .parallel;
+    if (std.mem.eql(u8, phase, "batch")) return .batch;
+    if (std.mem.eql(u8, phase, "exclusive")) return .exclusive;
+    @panic("Unknown Darwin execution phase");
 }
 
 pub fn addSdkPaths(b: *std.Build, module: *std.Build.Module, bindings: Translator, output: std.Build.LazyPath) void {

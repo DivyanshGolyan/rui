@@ -80,8 +80,6 @@ const cores = .{
     .{ "github_pr_watch.zig", @import("github_pr_watch.zig") },
     .{ "github_pr_watch_descriptor.zig", @import("github_pr_watch_descriptor.zig") },
     .{ "github_watch_origin.zig", @import("github_watch_origin.zig") },
-    .{ "h2/connection_state.zig", @import("h2/connection_state.zig") },
-    .{ "h2/job_state.zig", @import("h2/job_state.zig") },
     .{ "hex_value.zig", @import("hex_value.zig") },
     .{ "home_path.zig", @import("home_path.zig") },
     .{ "host_activation.zig", @import("host_activation.zig") },
@@ -93,6 +91,8 @@ const cores = .{
     .{ "host_settings_handoff.zig", @import("host_settings_handoff.zig") },
     .{ "hosted_action.zig", @import("hosted_action.zig") },
     .{ "HostStartupWait.zig", @import("HostStartupWait.zig") },
+    .{ "http/connection_state.zig", @import("http/connection_state.zig") },
+    .{ "http/job_state.zig", @import("http/job_state.zig") },
     .{ "idempotency_key.zig", @import("idempotency_key.zig") },
     .{ "input_media.zig", @import("input_media.zig") },
     .{ "input_parts.zig", @import("input_parts.zig") },
@@ -337,29 +337,29 @@ test "the HTTP/1.1 request writer stays within the core boundary" {
 }
 
 test "the HTTP/2 client's proxy logic stays within the core boundary" {
-    if (core_boundary.check(@embedFile("h2/proxy.zig"), &.{})) |violation| {
-        std.debug.print("h2/proxy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+    if (core_boundary.check(@embedFile("http/proxy.zig"), &.{})) |violation| {
+        std.debug.print("http/proxy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
         return error.CoreBoundaryViolation;
     }
 }
 
 test "the HTTP/2 client's policy stays within the core boundary" {
-    if (core_boundary.check(@embedFile("h2/policy.zig"), &.{})) |violation| {
-        std.debug.print("h2/policy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+    if (core_boundary.check(@embedFile("http/policy.zig"), &.{})) |violation| {
+        std.debug.print("http/policy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
         return error.CoreBoundaryViolation;
     }
 }
 
 test "the HTTP/2 client's liveness stays within the core boundary" {
-    if (core_boundary.check(@embedFile("h2/liveness.zig"), &.{})) |violation| {
-        std.debug.print("h2/liveness.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+    if (core_boundary.check(@embedFile("http/liveness.zig"), &.{})) |violation| {
+        std.debug.print("http/liveness.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
         return error.CoreBoundaryViolation;
     }
 }
 
 test "the HTTP/2 client's dial policy stays within the core boundary" {
-    if (core_boundary.check(@embedFile("h2/dial_policy.zig"), &.{"policy.zig"})) |violation| {
-        std.debug.print("h2/dial_policy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+    if (core_boundary.check(@embedFile("http/dial_policy.zig"), &.{"policy.zig"})) |violation| {
+        std.debug.print("http/dial_policy.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
         return error.CoreBoundaryViolation;
     }
 }

@@ -13,9 +13,9 @@ class MatrixIdentityTest(unittest.TestCase):
 
     def test_every_unit_gate_round_trips_standalone_and_packed(self):
         gates = ("test", "test-native", "test-store", "test-full", "test-logic", "test-logic-only",
-                 "fuzz-parsers", "test-h2", "test-pg", "mysql-wire-integration", "check", "check-full")
+                 "fuzz-parsers", "test-http", "test-pg", "mysql-wire-integration", "check", "check-full")
         for gate in gates:
-            for targets in ([gate], [gate, "test-logic", "test-h2", "test-store"]):
+            for targets in ([gate], [gate, "test-logic", "test-http", "test-store"]):
                 with self.subTest(targets=targets):
                     rows = shards(list(dict.fromkeys(targets)), mysql_suites=set())["include"]
                     for row in rows:

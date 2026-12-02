@@ -109,18 +109,18 @@ pub fn build(b: *std.Build) void {
     update_catalog.addCopyFileToSource(snapshot, "src/model_catalog_snapshot.zig");
     b.step("model-catalog", "Write the shipped catalog from a models.dev api.json snapshot").dependOn(&update_catalog.step);
 
-    const h2_root = unit_module.root(.h2);
+    const http_root = unit_module.root(.http);
     const pg_root = unit_module.root(.pg);
-    const h2_test_step = b.step(h2_root.target, "Run the HTTP/2 client's own tests");
+    const http_test_step = b.step(http_root.target, "Run the HTTP/2 client's own tests");
     const pg_test_step = b.step(pg_root.target, "Run the Postgres wire client's tests (live ones against RUI_TEST_PG_PORT)");
     if (product.addTlsClient(b, target, .ReleaseSafe, pinned_transport, product.addUrl(b), product.addOs(b))) |tls_client| {
-        const h2 = product.addH2(b, target, .ReleaseSafe, pinned_transport, product.addTestPoll(b), tls_client, product.addHttp1(b));
-        h2.root_source_file = b.path(h2_root.source);
-        const h2_tests = b.addTest(.{ .name = h2_root.name, .root_module = h2, .filters = test_filters });
-        const run_h2_tests = ci.run(h2_tests);
-        run_h2_tests.has_side_effects = true;
-        unit_runs.set(.h2, &run_h2_tests.step);
-        unit_module.attach(h2_root.target, .all, h2_test_step, &unit_runs, .runs);
+        const http = product.addHttp(b, target, .ReleaseSafe, pinned_transport, product.addTestPoll(b), tls_client, product.addHttp1(b));
+        http.root_source_file = b.path(http_root.source);
+        const http_tests = b.addTest(.{ .name = http_root.name, .root_module = http, .filters = test_filters });
+        const run_http_tests = ci.run(http_tests);
+        run_http_tests.has_side_effects = true;
+        unit_runs.set(.http, &run_http_tests.step);
+        unit_module.attach(http_root.target, .all, http_test_step, &unit_runs, .runs);
         const pg = product.addPg(b, target, .ReleaseSafe, tls_client);
         pg.root_source_file = b.path(pg_root.source);
         const pg_tests = b.addTest(.{ .name = pg_root.name, .root_module = pg, .filters = test_filters });
@@ -241,15 +241,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     session_list_client.root_module.link_libc = true;
-    const read_client = b.createModule(.{
-        .root_source_file = b.path("src/client.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-    });
-    product.configurePosix(b, read_client);
-    read_client.addImport("url", product.addUrl(b));
-    read_client.addImport("mysql_limits", product.addMysqlLimits(b));
-    read_client.addImport("http1", product.addHttp1(b));
+    const read_client = product.addSettingsReader(b, "src/client.zig", target);
     session_list_client.root_module.addImport("rui_client", read_client);
     const session_list_integration = b.addSystemCommand(&.{"python3"});
     session_list_integration.addFileArg(b.path("tests/integration/session_list_integration.py"));
@@ -329,14 +321,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     preference_policy_actor.root_module.link_libc = true;
-    const preferences_module = b.createModule(.{
-        .root_source_file = b.path("src/preferences.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-    });
-    product.configurePosix(b, preferences_module);
-    preferences_module.addImport("url", product.addUrl(b));
-    preferences_module.addImport("mysql_limits", product.addMysqlLimits(b));
+    const preferences_module = product.addSettingsReader(b, "src/preferences.zig", target);
     preference_policy_actor.root_module.addImport("preferences", preferences_module);
     const preference_policy_integration = b.addSystemCommand(&.{"python3"});
     preference_policy_integration.addFileArg(b.path("tests/integration/preference_policy_integration.py"));
@@ -565,6 +550,7 @@ pub fn build(b: *std.Build) void {
     const check_part = b.option(unit_module.Part, "check-part", "Isolated full-check part (default all)") orelse .all;
     const full_execution = b.option(enum { all, units, processes }, "full-execution", "Run one part of full execution") orelse .all;
     if (full_execution != .all and check_part != .execution) @panic("Only full execution has separate unit and process parts");
+    const execution_schedule = darwin.executionSchedule(b, target, full_execution == .processes);
     const process_integrations = screen_module.screenCommand(b, screen, &.{"env"});
     process_integrations.addPrefixedFileArg("RUI_TEST_MYSQL_ADMIN=", ci.path(mysql_launch_admin));
     process_integrations.addPrefixedFileArg("RUI_TEST_PAUSE_BINARY=", ci.path(pause_rui));
@@ -577,16 +563,13 @@ pub fn build(b: *std.Build) void {
     process_integrations.addFileArg(ci.path(session_list_client));
     process_integrations.addFileArg(ci.path(activity_client));
     process_integrations.addFileArg(ci.path(preference_policy_actor));
-    process_integrations.addArg(if (full_execution == .processes)
-        darwin.processOnlyCheckPart(target)
-    else
-        @tagName(check_part));
+    process_integrations.addArg(execution_schedule.checkPart(@tagName(check_part)));
     process_integrations.addFileArg(ci.path(terminal_notice));
     process_integrations.addFileArg(ci.path(mysql_launch_admin));
     process_integrations.step.dependOn(&format.step);
     const native_gate = if (check_part == .execution) full_check_step else &process_integrations.step;
     if (full_execution != .processes) unit_module.attach("check-full", check_part, native_gate, &unit_runs, .runs);
-    if (full_execution != .units and unit_module.includes("check-full", check_part, .native_pair)) {
+    if (full_execution != .units and execution_schedule != .exclusive and unit_module.includes("check-full", check_part, .native_pair)) {
         native_gate.dependOn(&units.run_renderer_allocation.step);
         native_gate.dependOn(&units.run_os_tests.step);
     }
