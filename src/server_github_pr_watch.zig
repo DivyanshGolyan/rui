@@ -461,7 +461,7 @@ pub const Calls = struct {
 };
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
-const h2 = @import("h2");
+const http = @import("http");
 const os = @import("os");
 
 const Github = struct {
@@ -481,7 +481,7 @@ const Github = struct {
         return if (self.pull_reads > self.switch_after) self.later else self.first;
     }
 
-    fn handle(peer: *h2.testing.Peer, stream: *h2.testing.Peer.Stream) void {
+    fn handle(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream) void {
         const self: *Github = @ptrCast(@alignCast(peer.options.context.?));
         const path = stream.path.items;
         const authorization = stream.authorization.items;
@@ -616,7 +616,7 @@ fn runWatch(arena: std.mem.Allocator, case: Case) !Finished {
     try environment.put("PATH", "/usr/bin:/bin");
     try environment.put("HOME", root);
 
-    var peer = try h2.testing.Peer.start(std.testing.allocator, .{ .context = case.github, .on_request = Github.handle });
+    var peer = try http.testing.Peer.start(std.testing.allocator, .{ .context = case.github, .on_request = Github.handle });
     defer peer.stop();
     const origin = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}", .{peer.port});
 

@@ -365,9 +365,9 @@ AssertionError
     def test_composed_and_packed_parts_preserve_each_failed_binary(self):
         roots = (("unit-native-tests", "codex_auth.test.refresh", "test-native"),
                  ("unit-store-tests", "store.tests.test.previous Store root failure", "test-store"),
-                 ("test-h2", "tests.test.a read cap defers expiry only for streams on that connection", "test-h2"),
+                 ("test-http", "tests.test.a read cap defers expiry only for streams on that connection", "test-http"),
                  ("test-pg", "pg.test.live query", None))
-        for matrix in ("check", "check-full", "full-execution", "check+test-logic", "test-native+test-store+test-h2+test-pg"):
+        for matrix in ("check", "check-full", "full-execution", "check+test-logic", "test-native+test-store+test-http+test-pg"):
             for index, (binary, test, target) in enumerate(roots):
                 with self.subTest(matrix=matrix, binary=binary):
                     self.configure(jobs=[job(f"linux suites ({matrix})")], run=dict(RUN, run_attempt=len(matrix) * 10 + index),
@@ -479,7 +479,7 @@ AssertionError
             "test-logic_tests": ("test-logic-only", {"test-logic", "test-logic-only"}),
             "parser-fuzz-parser_fuzz_tests": ("fuzz-parsers", {"test-logic"}),
             "parser-fuzz-llvm-parser_fuzz_tests": ("fuzz-parsers", {"fuzz-parsers"}),
-            "test-h2": ("test-h2", {"test-h2", "check", "check-full", "full-execution"}),
+            "test-http": ("test-http", {"test-http", "check", "check-full", "full-execution"}),
             "test-pg": ("test-pg", {"test-pg", "check", "check-full", "full-execution"}),
             "rui-mysql-wire-test-mysql_wire_test": ("mysql-wire-integration", {"mysql-wire-integration"}),
         }
