@@ -1,4 +1,5 @@
 const std = @import("std");
+const http1 = @import("http1");
 const c = @import("h2_c");
 const openssl = @import("tls_client").c;
 const http = @import("http.zig");
@@ -371,7 +372,11 @@ fn onHeader(
     const name = bytesOf(name_buffer.?);
     const value = bytesOf(value_buffer.?);
     if (std.mem.eql(u8, name, ":status")) {
-        self.head.status = std.fmt.parseInt(u16, value, 10) catch 0;
+        self.head.status = http1.Parser.parseStatusCode(value) orelse {
+            self.releaseHead();
+            self.endOpen(record, .protocol_error);
+            return 0;
+        };
         return 0;
     }
     if (name.len > 0 and name[0] == ':') return 0;
@@ -436,6 +441,10 @@ fn onFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_da
 fn emitHead(self: *H2Session, record: *Record) void {
     defer self.releaseHead();
     const status = self.head.status;
+    if (status == 0 and !record.flags.final_seen) {
+        self.endOpen(record, .protocol_error);
+        return;
+    }
     const kind = record.apply(.{ .status = status }).head.?;
     const streams_port = self.env.streams;
     const refused = streams_port.head(streams_port.context, record, .{
