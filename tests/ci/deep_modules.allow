@@ -41,7 +41,6 @@ field-leak store/domain/configuration.Applied.head
 field-leak tool_result.Result.writer
 field-leak widgets/Hover.Hover.targets
 hand-set-flag Overview.Overview.lent_failed
-hand-set-flag call_classification.BashParser.has_description
 hand-set-flag h2/H2Session.H2Session.protocol_failure
 hand-set-flag line.Line.resync_owed
 hand-set-flag server_execution.NativeTurn.fenced
@@ -55,7 +54,6 @@ scattered-transition Overview.Overview.host_observation
 scattered-transition SessionSubmission.SessionSubmission.publication
 scattered-transition SessionSubmission.SessionSubmission.state
 scattered-transition activity_facts.Item.value
-scattered-transition call_classification.BashParser.phase
 scattered-transition clipboard_paste.Transaction.Read.outcome
 scattered-transition clipboard_paste.Transaction.phase
 scattered-transition command_input.ToolsField.state
