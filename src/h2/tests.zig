@@ -957,8 +957,8 @@ test "https by name: the lookup runs, every address is tried, and the name is ve
     defer harness.destroy();
     var stream: h2.Stream = .idle;
     var sink: [64]u8 = undefined;
-    // A closed loopback port answers first and refuses, so the peer is reached only by trying the next address.
-    try launchRacing(harness, &stream, &sink, &.{Resolver.Address.literal("127.0.0.1", 1).?});
+    // A loopback port whose listener just closed answers first and refuses, so the peer is reached only by trying the next address.
+    try launchRacing(harness, &stream, &sink, &.{Resolver.Address.literal("127.0.0.1", try @import("socket_fixture").refusedPort()).?});
     try harness.runUntilFinished(1);
     try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
 }

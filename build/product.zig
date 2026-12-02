@@ -417,6 +417,7 @@ pub fn addH2(
     module.addImport("os", tls_client.import_table.get("os").?);
     module.addImport("test_poll", test_poll);
     module.addImport("tls_client", tls_client);
+    module.addImport("socket_fixture", b.createModule(.{ .root_source_file = b.path("src/socket_fixture.zig"), .target = target, .optimize = optimize }));
     const bindings = addBindings(b, module, "h2_c",
         \\#include <nghttp2/nghttp2.h>
         \\

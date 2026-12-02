@@ -49,7 +49,7 @@ MODULES = {
     "codex_credentials": "src/codex_credentials.zig", "AnswerRenderer": "src/AnswerRenderer.zig",
     "openapi.json": "openapi.json", "rejections.ts": "clients/ts/src/rejections.ts",
     "host-environment.ts": "clients/ts/src/host-environment.ts", "turn-endings.ts": "clients/ts/src/turn-endings.ts",
-    "transport_environment": "src/tls_client/environment.zig",
+    "transport_environment": "src/tls_client/environment.zig", "socket_fixture": "src/socket_fixture.zig",
 }
 PACKAGES = {"std", "builtin", "vaxis", "terminal_width", "terminal_unicode", "h2_c", "openssl_c", "posix",
             "transport_options", "build_options", "yaml", "sqlite", "unit_test_options", "unit_test_partition"}
