@@ -1472,7 +1472,7 @@ while True:
         self.assertIn("enter open", narrow["absent"])
         self.assertIn("+ New chat", narrow["absent"])
         failure = self.helper["frame_row_failure"]
-        tabs = "     Chats  Archived" + " " * 19 + "⌕  + \n   Settings"
+        tabs = "     Chats  Archived" + " " * 22 + "+ \n   Settings"
         self.assertIsNone(failure(narrow, tabs))
         self.assertIsNotNone(failure(narrow, " + New chat\n     Chats  Archived\n   Settings"))
         before = {**narrow, **narrow["comparison"]["before"]}
