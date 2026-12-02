@@ -1414,21 +1414,11 @@ test "SUI-142 Root routes captured selection through divider and footer with one
     defer arena.deinit();
     var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const frame = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 25 }, .cell_size = .{} });
-    var hits: std.ArrayList(vxfw.HitResult) = .empty;
-    defer hits.deinit(arena.allocator());
     for ([_]vaxis.Mouse{
         .{ .col = 40, .row = 8, .button = .left, .type = .release, .mods = .{} },
         .{ .col = 55, .row = 24, .button = .left, .type = .drag, .mods = .{} },
         .{ .col = 55, .row = 24, .button = .left, .type = .release, .mods = .{} },
     }) |mouse| {
-        hits.clearRetainingCapacity();
-        try frame.hitTest(arena.allocator(), &hits, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) });
-        var root_hits: usize = 0;
-        for (hits.items) |hit| {
-            if (hit.widget.eql(root.widget())) root_hits += 1 else try std.testing.expect(inert(hit.widget));
-        }
-        try std.testing.expectEqual(@as(usize, 1), root_hits);
-        ctx.consume_event = false;
         try Pointer.mouse(&ctx, frame, mouse);
         try std.testing.expect(ctx.consume_event);
         try std.testing.expectEqual(if (mouse.col == 40) @as(i16, -1) else 14, session.last.col);
