@@ -28,7 +28,7 @@ ALLOW = b"\r"
 
 
 # The choice row: inside the composer's box (│  Allow once), or before the box (› Allow once) on earlier builds.
-CHOICE_ROW = re.compile(r"(?:^(?: [›>])?|[│|] ) Allow once")
+CHOICE_ROW = re.compile(r"(?:^(?: [›>])?|[│|] ) Allow once", re.M)
 
 
 def highlighted(capture):
