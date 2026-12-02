@@ -1903,6 +1903,9 @@ pub fn stop(self: *Self) void {
 fn settle(self: *Self, restored: anyerror!void) Settled {
     var skills_error = self.dropSkills();
     const reader = self.joinReader();
+    self.answerChatRead(reader) catch |err| {
+        if (skills_error == null) skills_error = err;
+    };
     if (self.info_effect == .configure) {
         if (reader != .absent and self.reading.phase == .inspection and self.configureJob()) {
             self.settleConfigure() catch |err| {
@@ -3255,12 +3258,16 @@ fn scanDueNs(self: *const Self) i96 {
     };
 }
 
+/// Answers host_link's ticket the ended scan carried, whether it ended in the feed or on departure.
+fn answerChatRead(self: *Self, end: ReadEnd) !void {
+    const ticket = self.answering_read orelse return;
+    self.answering_read = null;
+    _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = end == .complete } });
+}
+
 fn settleReader(self: *Self) !void {
     const end = self.joinReader();
-    if (self.answering_read) |ticket| {
-        self.answering_read = null;
-        _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = end == .complete } });
-    }
+    try self.answerChatRead(end);
     const fenced = if (self.reading.pending_diagnostic) |pending|
         pending.failure.status == 503 and std.mem.eql(u8, pending.failure.diagnostic.code.slice(), "dispatch_fenced")
     else
@@ -8250,6 +8257,14 @@ test "a scan answers the read host_link owes only if it started after host_link 
     try std.testing.expectEqual(self.poll_at, self.feedState().scan_due_ns);
     try std.testing.expect(self.poll_at < std.math.maxInt(i96));
     self.live.scan.catchup = null;
+    // A chat that departs while a scan carries the ticket still answers it, through the same path.
+    link.owed = .{ .slot = .target0, .epoch = 3 };
+    try self.launch(self.freeze(.activity), struct {
+        fn complete(_: *anyopaque, _: *Task) !void {}
+    }.complete);
+    _ = self.settle({});
+    try std.testing.expectEqual(@as(usize, 2), link.count);
+    try std.testing.expectEqual(@as(u64, 3), link.last.ticket.epoch);
     // When host_link stops reading (dialing, held, a lost Host), the chat's own poll is due again.
     link.reads = false;
     try std.testing.expect(self.feedState().scan_due_ns < std.math.maxInt(i96));

@@ -2416,6 +2416,9 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .conversation => |ref| {
             const selected_at = if (state.cursor.selected == .session) position(state, state.cursor.selected.session) else null;
             state.conversing = ref;
+            // host_link follows the open chat at once: a chat reopened before the next tick is
+            // watched afresh, never left behind a read its departed scan never answered.
+            state.linked(.{ .interest = state.interest() }, &effects);
             try retainRows(state);
             try arrange(state);
             selectCursor(state, .{ .conversation = .{ .was_at = selected_at } });
@@ -6651,15 +6654,30 @@ test "the open chat joins host_link's interest: a poll owes it a read, answered 
         try std.testing.expect(state.takeChatRead() == null);
     }
     // A read owed to one chat is no other's: opening another before its scan starts drops it,
-    // and the new chat waits for its own.
+    // and host_link owes the new chat its own read at once.
     _ = try step(&state, .{ .conversation = ref });
-    _ = try step(&state, .{ .tick = start + 5000 });
     try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    const first = state.chat_owed.?.ticket;
     _ = try step(&state, .{ .conversation = "d5e5f5".* });
-    try std.testing.expectEqual(ChatReads.linked, state.chatReads());
-    try std.testing.expect(state.takeChatRead() == null);
-    _ = try step(&state, .{ .tick = start + 5000 });
     try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    try std.testing.expectEqualStrings("d5e5f5", &state.chat_owed.?.chat);
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = first, .read = true } } } });
+    try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    // A chat that closes with its read taken and unanswered, and reopens before the next tick,
+    // is owed a fresh read at once; the departed scan's late answer changes nothing.
+    for ([_]bool{ false, true }) |ticked| for ([_]bool{ false, true }) |answered| {
+        const taken = state.takeChatRead() orelse blk: {
+            _ = try step(&state, .{ .tick = state.now_ms + 250 });
+            break :blk state.takeChatRead().?;
+        };
+        _ = try step(&state, .{ .conversation = null });
+        if (answered) _ = try step(&state, .{ .conversed = .{ .reference = "d5e5f5".*, .work = .working, .input = .{ .chat_read = .{ .ticket = taken, .read = false } } } });
+        if (ticked) _ = try step(&state, .{ .tick = state.now_ms });
+        _ = try step(&state, .{ .conversation = "d5e5f5".* });
+        try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+        _ = try step(&state, .{ .conversed = .{ .reference = "d5e5f5".*, .work = .working, .input = .{ .chat_read = .{ .ticket = taken, .read = true } } } });
+        try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    };
     // Leaving the Overview drops it too.
     _ = try step(&state, .leave);
     try std.testing.expectEqual(ChatReads.own, state.chatReads());
