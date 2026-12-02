@@ -1956,6 +1956,9 @@ fn skillTurn(case: *store_testing.Case, meter: *RoundMeter, replies: *store_test
     try replies.keep(storage.readAgentsMd(session.slice(), agents_md));
     try meter.stop(.readAgentsMd);
     for (0..shown.len) |index| try std.testing.expect(!agents_md.isCaptured(index));
+    meter.start();
+    try std.testing.expectEqual(@as(usize, 0), (try replies.keep(storage.readAgentsMdLatest(arena.allocator(), session.slice()))).len);
+    try meter.stop(.readAgentsMdLatest);
     try std.testing.expectEqual(@as(usize, 1), saved.catalog.entries.len);
     try std.testing.expectEqualStrings("demo", saved.catalog.entries[0].name);
     try std.testing.expectEqualStrings("/budget/demo/SKILL.md", saved.catalog.entries[0].path);

@@ -186,18 +186,21 @@ pub const Reading = struct {
     }
 };
 
-pub const ReloadRound = enum { latest, window, append };
+pub const ReloadRound = enum { latest, window, append, capture };
 
+/// Reloads a Session's skills catalog, then saves the AGENTS.md files the Host found changed, one paged round each, so
+/// both commit with the reload's outcome.
 pub const Reloading = struct {
     session: rsql.SessionHead,
     candidate: catalog.Catalog,
     allocator: std.mem.Allocator,
-    phase: union(enum) { reading: Reading, appending: Appending },
+    phase: union(enum) { reading: Reading, appending: Appending, capturing: struct { result: Result, saving: *agents_md.Saving } },
+    agents_md: []const agents_md.Candidate,
 
     pub const Step = union(enum) { round: ReloadRound, reloaded: Result };
 
-    pub fn init(session: rsql.SessionHead, candidate: catalog.Catalog, allocator: std.mem.Allocator) Reloading {
-        return .{ .session = session, .candidate = candidate, .allocator = allocator, .phase = .{ .reading = .{ .session = &.{}, .allocator = allocator } } };
+    pub fn init(session: rsql.SessionHead, reload: Reload, allocator: std.mem.Allocator) Reloading {
+        return .{ .session = session, .candidate = reload.catalog, .allocator = allocator, .phase = .{ .reading = .{ .session = &.{}, .allocator = allocator } }, .agents_md = reload.agents_md };
     }
 
     pub fn step(reloading: *Reloading, a: anytype, faults: store_core.Faults, ran: ?ReloadRound) !Step {
@@ -206,7 +209,11 @@ pub const Reloading = struct {
             .window => .window,
             .append => {
                 try reloading.phase.appending.finish(a, faults);
-                return .{ .reloaded = .{ .bytes = "Skills catalog reloaded.", .succeeded = true, .reload_status = .reloaded } };
+                return reloading.advance(a, .{ .settled = .{ .bytes = "Skills catalog reloaded.", .succeeded = true, .reload_status = .reloaded } });
+            },
+            .capture => {
+                try reloading.phase.capturing.saving.save(a, faults);
+                return reloading.nextCapture(a);
             },
         } else null;
         const reading = &reloading.phase.reading;
@@ -220,18 +227,42 @@ pub const Reloading = struct {
         };
         const allocator = reloading.allocator;
         const delta = try catalog.diff(allocator, previous, reloading.candidate);
-        if (delta.isEmpty()) return .{ .reloaded = .{ .bytes = "Skills are unchanged.", .succeeded = true, .reload_status = .unchanged } };
+        if (delta.isEmpty()) return reloading.advance(a, .{ .settled = .{ .bytes = "Skills are unchanged.", .succeeded = true, .reload_status = .unchanged } });
         const encoded = try catalog.encodeCatalog(allocator, reloading.candidate);
         const instruction = try catalog.deltaInstruction(allocator, delta);
-        reloading.phase = .{ .appending = .{ .session = reloading.session, .encoded = encoded, .instruction = instruction } };
-        reloading.phase.appending.queue(a);
-        return .{ .round = .append };
+        return reloading.advance(a, .{ .changed = .{ .session = reloading.session, .encoded = encoded, .instruction = instruction } });
+    }
+
+    /// What the catalog step found: a changed catalog to append, or the reload's settled outcome.
+    const Event = union(enum) { changed: Appending, settled: Result };
+
+    /// The one place `phase` moves: a changed catalog appends first; a settled outcome saves the AGENTS.md files next.
+    fn advance(reloading: *Reloading, a: anytype, event: Event) !Step {
+        switch (event) {
+            .changed => |appending| {
+                reloading.phase = .{ .appending = appending };
+                reloading.phase.appending.queue(a);
+                return .{ .round = .append };
+            },
+            .settled => |result| {
+                const saving = try reloading.allocator.create(agents_md.Saving);
+                saving.* = .of(&reloading.session, reloading.agents_md);
+                reloading.phase = .{ .capturing = .{ .result = result, .saving = saving } };
+                return reloading.nextCapture(a);
+            },
+        }
+    }
+
+    fn nextCapture(reloading: *Reloading, a: anytype) Step {
+        const capturing = &reloading.phase.capturing;
+        if (capturing.saving.lookupNext(a)) return .{ .round = .capture };
+        return .{ .reloaded = capturing.result };
     }
 
     pub fn deinit(reloading: *Reloading) void {
         switch (reloading.phase) {
             .reading => |*reading| reading.deinit(),
-            .appending => {},
+            .appending, .capturing => {},
         }
     }
 };
@@ -266,8 +297,14 @@ pub const ImportingFailure = struct {
 
 pub const Capture = union(enum) {
     invocation: []const u8,
-    reload: catalog.Catalog,
+    reload: Reload,
     failed: Failure,
+};
+
+/// What a reload re-read: the skills catalog, and the captured AGENTS.md files whose text changed.
+pub const Reload = struct {
+    catalog: catalog.Catalog,
+    agents_md: []const agents_md.Candidate = &.{},
 };
 
 pub const BoundSkill = struct { name: []const u8, bytes: []const u8 };
@@ -346,6 +383,7 @@ pub const SettleTool = struct {
         .skills = .{.branch},
         .skills_window = .{.raw},
         .skills_append = .{.branch},
+        .capture = .{.paged},
         .outcome = .{.always},
     });
     pub const round_budget = 3;
@@ -391,6 +429,7 @@ pub const SettleTool = struct {
             .skills => return t.reload(r, .latest),
             .skills_window => return t.reload(r, .window),
             .skills_append => return t.reload(r, .append),
+            .capture => return t.reload(r, .capture),
             .outcome => {
                 if (r.faults().content_import) return error.InjectedContentImportFailure;
                 const outcome_id = try content.importBytes(r, &t.outcome, t.bytes);
@@ -407,6 +446,7 @@ pub const SettleTool = struct {
                 .latest => .skills,
                 .window => .skills_window,
                 .append => .skills_append,
+                .capture => .capture,
             } },
             .reloaded => |value| value,
         };

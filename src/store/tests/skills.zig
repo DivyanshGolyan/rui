@@ -188,7 +188,7 @@ test "skills empty initial snapshot is valid and schema rejects mismatched catal
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM conversation_entry WHERE session_ref=?1 AND source_catalog_position IS NOT NULL", .{session.slice()}));
             var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
             try reload.key.set("skills-empty-reload");
-            const candidate: skills_fixture_domain.Capture = .{ .reload = .{ .entries = &.{.{ .name = "nonempty", .description = "now available", .path = "/skills/nonempty/SKILL.md" }} } };
+            const candidate: skills_fixture_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{.{ .name = "nonempty", .description = "now available", .path = "/skills/nonempty/SKILL.md" }} } } };
             try std.testing.expect(try storage.configureWithCapturedSkills(&reload, null, null, &candidate, std.testing.allocator, .{}) == .accepted);
             const constraint_error = if (case.engine == .mysql) error.MysqlFixtureFailed else error.StatementFailed;
             try std.testing.expectError(constraint_error, store_testing.exec(&storage, "UPDATE conversation_entry SET source_catalog_position=0 WHERE session_ref=?1 AND source_catalog_position IS NOT NULL", .{session.slice()}));
@@ -334,7 +334,7 @@ test "skills reload out of memory in configure or the skill tool rolls back with
 
             var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
             try reload.key.set("reload-oom-configure");
-            const configured: skills_fixture_domain.Capture = .{ .reload = .{ .entries = entries[0..65] } };
+            const configured: skills_fixture_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = entries[0..65] } } };
             var fail_index: usize = 0;
             while (true) : (fail_index += 1) {
                 var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
@@ -355,7 +355,7 @@ test "skills reload out of memory in configure or the skill tool rolls back with
             const calls = [_]TestingCall{.{ .item_id = "reload-item", .name = "skill", .encoded_call_id = "reload-call", .decoded_call_id = "reload-call", .encoded_arguments = "{\\\"operation\\\":\\\"reload\\\"}", .decoded_arguments = "{\"operation\":\"reload\"}" }};
             try settleCallsForTesting(&storage, &tmp, model, "reload-oom-calls", &calls);
             const input = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.action;
-            const tool: skills_fixture_domain.Capture = .{ .reload = .{ .entries = entries } };
+            const tool: skills_fixture_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = entries } } };
             fail_index = 0;
             while (true) : (fail_index += 1) {
                 var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index });
@@ -456,14 +456,14 @@ test "skills reload settles catalog and result atomically across faults retry re
                 const original_snapshot = try store_testing.queryU64(&storage, "SELECT position FROM session_skill_catalog WHERE session_ref=?1", .{session.slice()});
                 var command: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
                 try command.key.set("skills-reload-atomic");
-                const candidate: skills_fixture_domain.Capture = .{ .reload = .{ .entries = &.{.{
+                const candidate: skills_fixture_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{.{
                     .name = "reloaded-only",
                     .description = "A distinct catalog captured for this reload",
                     .path = "/skills/reloaded-only/SKILL.md",
-                }} } };
-                const encoded = try skills.encodeCatalog(arena.allocator(), candidate.reload);
+                }} } } };
+                const encoded = try skills.encodeCatalog(arena.allocator(), candidate.reload.catalog);
                 const old_catalog = try skills.decodeCatalog(arena.allocator(), skills_fixture_initial.ready.encoded);
-                const delta = try skills.diff(arena.allocator(), old_catalog, candidate.reload);
+                const delta = try skills.diff(arena.allocator(), old_catalog, candidate.reload.catalog);
                 const delta_text = try skills.deltaInstruction(arena.allocator(), delta);
                 const refused = try storage.configureWithCapturedSkills(&command, null, null, &candidate, std.testing.allocator, .{
                     .content_import = !before_commit,
@@ -495,7 +495,7 @@ test "skills reload settles catalog and result atomically across faults retry re
                 try expectCatalog(&storage, arena.allocator(), session.slice(), encoded);
                 try expectResult(&storage, command.key.slice(), "Skills catalog reloaded.");
                 const other_captures = [_]skills_fixture_domain.Capture{
-                    .{ .reload = .{ .entries = &.{} } },
+                    .{ .reload = .{ .catalog = .{ .entries = &.{} } } },
                     .{ .failed = .{ .code = .skills_unavailable, .bytes = "A later scan failed, but cannot replace the saved acknowledgment" } },
                 };
                 for (&other_captures) |*captured| {
@@ -552,7 +552,7 @@ test "skills preserve archive intent until a fresh invocation is admitted" {
             try std.testing.expectEqual(protocol.SessionArchiveState.archived, (try storage.inspectSessionForTesting(session.slice())).archive_state);
             var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
             try reload.key.set("skills-archive-reload");
-            const empty: skills_fixture_domain.Capture = .{ .reload = .{ .entries = &.{} } };
+            const empty: skills_fixture_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} } } };
             try std.testing.expect(try storage.configureWithCapturedSkills(&reload, null, null, &empty, std.testing.allocator, .{}) == .accepted);
             try std.testing.expectEqual(protocol.SessionArchiveState.archived, (try storage.inspectSessionForTesting(session.slice())).archive_state);
             try command.key.set("skills-archive-admitted");
@@ -580,7 +580,7 @@ test "skills native reload validates targets after replay without changing ordin
             var opened = true;
             defer if (opened) storage.close() catch unreachable;
             const session = try store_testing.configureTestSession(&storage, "reload-target-create");
-            const candidate: skills_fixture_domain.Capture = .{ .reload = .{ .entries = &.{} } };
+            const candidate: skills_fixture_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} } } };
             const targets = [_][]const u8{ "bad", "abcdefg", "ABCDEF", "iiiiii", "ab/cde", "ab\x00cde", "éabcd", "absent", "" };
             for (targets, 0..) |target, index| {
                 var key: [64]u8 = undefined;
@@ -644,7 +644,7 @@ test "a skills reload is refused when it carries settings or has no catalog, and
             try std.testing.expect(replay == .rejected and replay.rejected.replayed);
             try std.testing.expectEqual(protocol.ConfigurationRejection.skills_unavailable, replay.rejected.code);
             try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session_skill_catalog", .{}));
-            const empty: skills_fixture_domain.Capture = .{ .reload = .{ .entries = &.{} } };
+            const empty: skills_fixture_domain.Capture = .{ .reload = .{ .catalog = .{ .entries = &.{} } } };
             for (0..2) |index| {
                 var mixed: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
                 try mixed.key.set(if (index == 0) "reload-with-label" else "reload-requiring-model");
