@@ -787,3 +787,29 @@ test "retryable stream rejections retain only the settling Attempt diagnostic th
         }
     }.run);
 }
+
+test "retries that never reached the provider end the Turn with the last attempt's transport cause" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "unanswered-config");
+            try submitTestMessage(&storage, &tmp, "unanswered-input", "unanswered-message", session.slice(), "retry");
+            var binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            for (1..5) |ordinal| {
+                try storage.settleModelAttemptFailure(binding, .{ .unanswered = .{
+                    .code = "provider_transport_failure",
+                    .report = .ofMessage(if (ordinal == 4) "connection refused" else "name not found"),
+                } }, .{ .retryable = .{ .waits_ms = .{ 1, 1, 1 } } }, .{});
+                if (ordinal < 4) {
+                    try store_testing.exec(&storage, "UPDATE model_operation SET retry_due_at_ms=1 WHERE retry_due_at_ms IS NOT NULL", .{});
+                    binding = (try admitRetryForTesting(&storage)).?.permit.binding;
+                }
+            }
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM turn WHERE outcome_code='retry_exhausted' AND outcome_report_message=?1", .{"connection refused"}));
+        }
+    }.run);
+}
