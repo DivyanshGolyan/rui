@@ -2870,6 +2870,63 @@
       ]
     },
     {
+      "name": "settings-key-hides-hover",
+      "note": "Pointer resting on Version, then Down: only the keyboard row (Effort) is lit; the key hid the hover",
+      "open": "overview",
+      "steps": [
+        {
+          "wait": "Chats  Archived"
+        },
+        {
+          "wait": "What shall we work on?",
+          "min_columns": 100
+        },
+        {
+          "keys": [
+            "Esc"
+          ]
+        },
+        {
+          "gone": "What shall we work on?"
+        },
+        {
+          "keys": [
+            "End",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "Notifications"
+        },
+        {
+          "mouse": {
+            "at": "Version",
+            "do": "move"
+          }
+        },
+        {
+          "keys": [
+            "Down"
+          ]
+        },
+        {
+          "sleep": 1.0
+        }
+      ],
+      "expect": [
+        "Rui",
+        "Notifications",
+        "Sign-in",
+        "Version"
+      ],
+      "absent": [
+        "What shall we work on?"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "start",
       "note": "02-overview",
       "open": "overview",
@@ -4230,6 +4287,33 @@
       ],
       "absent_sidebar_regex": [
         "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
+      "name": "chat-unreachable",
+      "note": "A model call that never reaches its provider ends as 'Retries ran out' with the last cause and the connection after it",
+      "open": "Dropped connection witness",
+      "cast": [
+        {
+          "label": "Dropped connection witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "The upload test fails one run in ten. (provider drops)"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Retries ran out \u00b7 codex: connection"
+        }
+      ],
+      "absent": [
+        "asks before Bash/MCP"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
       ]
     },
     {

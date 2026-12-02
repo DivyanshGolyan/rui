@@ -314,6 +314,11 @@ pub fn closeSession(self: *Self, ctx: *vxfw.EventContext) !void {
 
 fn capture(raw: *anyopaque, ctx: *vxfw.EventContext, routed: vxfw.Event) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
+    // Every key reaches capture first, so a key hides every hover here, whichever widget then handles it.
+    if (routed == .key_press) {
+        @import("widgets/Hover.zig").keyPressed();
+        ctx.redraw = true;
+    }
     if (routed == .mouse) if (try self.captureSelection(ctx, routed.mouse)) return;
     if (routed == .mouse and (routed.mouse.type == .press or routed.mouse.type == .motion)) if (self.pointer_free) |hook| try hook.free(hook.context, ctx);
     var input: app_input.Input = switch (routed) {
@@ -1213,6 +1218,27 @@ test "Settings opens as a dialog on a cleared screen, and Sign-in from it takes 
         const ground = Dialog.Look.of(.{}).ground;
         for (content.surface.buffer) |cell| try std.testing.expect(cell.style.bg.eql(ground.bg));
     };
+}
+
+test "App root hides every hover on a key press before any widget handles the key, as Settings and Chat info shortcuts do" {
+    const Hover = @import("widgets/Hover.zig");
+    const background: vxfw.Text = .{ .text = "Retained draft" };
+    var root: Self = .{ .overview = background.widget(), .list = background.widget(), .input = .{ .layer = .settings } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const rect: Hover.Rect = .{ .row = 2, .width = 4 };
+    const motion: vxfw.Event = .{ .mouse = .{ .col = 1, .row = 2, .button = .none, .mods = .{}, .type = .motion } };
+    for ([_]vaxis.Key{ .{ .codepoint = vaxis.Key.down }, .{ .codepoint = vaxis.Key.left }, .{ .codepoint = vaxis.Key.tab }, .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } }, .{ .codepoint = 'a', .text = "a" } }) |key| {
+        var hover: Hover = .{ .targets = &.{rect} };
+        try hover.handleEvent(&ctx, motion);
+        try std.testing.expect(hover.contains(rect));
+        ctx.redraw = false;
+        try root.widget().captureEvent(&ctx, .{ .key_press = key });
+        try std.testing.expect(!hover.contains(rect));
+        try std.testing.expect(ctx.redraw);
+        ctx.consume_event = false;
+    }
 }
 
 test "Sign-in is centred on the cleared screen across every small bound" {

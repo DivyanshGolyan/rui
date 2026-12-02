@@ -321,7 +321,8 @@ test "SUI-246 the command list lights rows by lit.row" {
     for (0..3) |highlight| {
         shown.highlight = highlight;
         for ([_]?usize{ null, 0, 1, 2 }) |pointed| {
-            palette.hover.point = if (pointed) |row| .{ .col = 2, .row = @intCast(row) } else null;
+            var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+            try palette.hover.handleEvent(&events, if (pointed) |row| .{ .mouse = .{ .col = 2, .row = @intCast(row), .button = .none, .mods = .{}, .type = .motion } } else .mouse_leave);
             const surface = try palette.widget().draw(ctx);
             for (0..3) |row| {
                 const want = if (row == highlight) selection else if (pointed == row) tinted else palette.style;
@@ -354,7 +355,8 @@ test "Palette selection uses the shared ink wash for plain and matching cells in
             const strong = widget_style.of(caps, .{ .bold = true, .background = .selection });
             const column = commands.conversation.description_column;
             for ([_]i17{ 0, 1 }) |pointed| {
-                palette.hover.point = .{ .col = 2, .row = pointed };
+                var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+                try palette.hover.handleEvent(&events, .{ .mouse = .{ .col = 2, .row = @intCast(pointed), .button = .none, .mods = .{}, .type = .motion } });
                 const surface = try palette.widget().draw(ctx);
                 for (0..80) |col| {
                     const marked = (col >= 3 and col < 6) or (col >= column + 2 and col < column + 4);
