@@ -953,13 +953,29 @@ test "https: large bodies both ways stay within the stream window" {
 }
 
 test "https by name: the lookup runs, every address is tried, and the name is verified" {
-    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "localhost" } });
+    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "racer.test", .leaf_names = "DNS:racer.test" } });
     defer harness.destroy();
     var stream: h2.Stream = .idle;
     var sink: [64]u8 = undefined;
-    try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
+    // A loopback port whose listener just closed answers first and refuses, so the peer is reached only by trying the next address.
+    try launchRacing(harness, &stream, &sink, &.{try refusedAddress()});
     try harness.runUntilFinished(1);
     try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+}
+
+/// A loopback address whose listener just closed, so a connect to it is
+/// refused at once on Linux and on Darwin (as socket_fixture.refusedPort,
+/// which the h2 module cannot import).
+fn refusedAddress() !Resolver.Address {
+    var address = Resolver.Address.literal("127.0.0.1", 0).?;
+    const listener = std.c.socket(std.c.AF.INET, std.c.SOCK.STREAM, 0);
+    if (listener < 0) return error.SocketFailed;
+    defer _ = std.c.close(listener);
+    if (std.c.bind(listener, @ptrCast(&address.storage), address.length) != 0) return error.BindFailed;
+    if (!os.socket.listen(listener, 1)) return error.ListenFailed;
+    var length = address.length;
+    if (std.c.getsockname(listener, @ptrCast(&address.storage), &length) != 0) return error.SocketFailed;
+    return address;
 }
 
 /// A loopback listener whose accept queue is full, so a further connect to
@@ -1014,7 +1030,7 @@ fn launchRacing(harness: *Harness, stream: *h2.Stream, sink: []u8, before_peer: 
 test "https by name: an address that never answers does not keep the next from connecting" {
     var hole = try BlackHole.open();
     defer hole.close();
-    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "localhost" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
+    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "racer.test", .leaf_names = "DNS:racer.test" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
     defer harness.destroy();
     var stream: h2.Stream = .idle;
     var sink: [64]u8 = undefined;
@@ -1028,7 +1044,7 @@ test "https by name: two addresses that never answer do not keep the third from 
     defer holes[0].close();
     holes[1] = try BlackHole.open();
     defer holes[1].close();
-    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "localhost" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
+    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "racer.test", .leaf_names = "DNS:racer.test" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
     defer harness.destroy();
     var stream: h2.Stream = .idle;
     var sink: [64]u8 = undefined;
