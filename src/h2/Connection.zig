@@ -1,8 +1,7 @@
 const std = @import("std");
-const c = @import("h2_c");
 const openssl = @import("tls_client").c;
-const h2 = @import("h2.zig");
 const policy = @import("policy.zig");
+const H2Session = @import("H2Session.zig");
 const dial_policy = @import("dial_policy.zig");
 const Record = @import("Stream.zig");
 const Origin = @import("Origin.zig");
@@ -23,10 +22,7 @@ index: u32,
 state: State,
 origin: u8,
 carried_any: bool,
-received_any: bool,
 read_capped: bool,
-protocol_failure: bool,
-local_failure: bool,
 poll_slot: u32,
 revents: i16,
 wire: Wire,
@@ -39,32 +35,13 @@ tunnel_answer: proxy.Answer,
 uses_lookup: bool,
 address_index: u8,
 verification: if (sec_trust.enabled) ?*sec_trust.Job else void,
-session: ?*c.nghttp2_session,
-streams: u32,
-peer_max_streams: u32,
-goaway_last_stream_id: ?u32,
-closing_stream_id: i32,
-/// Bytes from the last mem_send not yet accepted by the socket. A view
-/// into nghttp2's frame buffer, valid until the next mem_send.
-unsent: []const u8,
+session: ?H2Session,
 setup_deadline_ns: u64,
 last_inbound_ns: u64,
 ping_sent_ns: ?u64,
 idle_since_ns: ?u64,
-/// The header block being decoded. HTTP/2 allows no other frame inside
-/// HEADERS + CONTINUATION, so a connection has at most one. Fields point
-/// into nghttp2 rcbufs held by `refs`, released at the end of the block.
-head: Head,
 
-pub const Head = struct {
-    record: ?*Record = null,
-    status: u16 = 0,
-    bytes: usize = 0,
-    fields: std.ArrayList(h2.Field) = .empty,
-    refs: std.ArrayList(*c.nghttp2_rcbuf) = .empty,
-};
-
-pub const Lost = struct { cause: policy.Cause, goaway_last_stream_id: ?u32 };
+pub const Lost = policy.Lost;
 pub const Failure = union(enum) { setup: policy.Cause, lost: Lost };
 
 pub fn vacant(env: *const Env, index: u32) Connection {
@@ -74,10 +51,7 @@ pub fn vacant(env: *const Env, index: u32) Connection {
         .state = .free,
         .origin = 0,
         .carried_any = false,
-        .received_any = false,
         .read_capped = false,
-        .protocol_failure = false,
-        .local_failure = false,
         .poll_slot = 0,
         .revents = 0,
         .wire = Wire.closed_wire,
@@ -91,21 +65,23 @@ pub fn vacant(env: *const Env, index: u32) Connection {
         .address_index = 0,
         .verification = if (sec_trust.enabled) null else {},
         .session = null,
-        .streams = 0,
-        .peer_max_streams = 0,
-        .goaway_last_stream_id = null,
-        .closing_stream_id = 0,
-        .unsent = &.{},
         .setup_deadline_ns = 0,
         .last_inbound_ns = 0,
         .ping_sent_ns = null,
         .idle_since_ns = null,
-        .head = .{},
     };
 }
 
 pub fn hasSession(self: *const Connection) bool {
     return self.session != null;
+}
+
+pub fn inFlight(self: *const Connection) u32 {
+    return if (self.session) |*session| session.inFlight() else 0;
+}
+
+pub fn maxStreams(self: *const Connection) u32 {
+    return if (self.session) |*session| session.maxStreams() else 0;
 }
 
 pub fn settingUp(self: *const Connection) bool {
@@ -122,15 +98,15 @@ pub fn tlsPending(self: *const Connection) bool {
 }
 
 pub fn hasRoom(self: *const Connection) bool {
-    return self.state == .ready and self.streams < self.peer_max_streams;
+    return self.state == .ready and self.inFlight() < self.maxStreams();
 }
 
 pub fn view(self: *const Connection) policy.ConnectionView {
     return .{
         .ready = self.state == .ready or self.state == .draining,
         .draining = self.state == .draining,
-        .streams = self.streams,
-        .peer_max_streams = self.peer_max_streams,
+        .streams = self.inFlight(),
+        .peer_max_streams = self.maxStreams(),
     };
 }
 
@@ -162,7 +138,7 @@ fn pollEvents(self: *const Connection) ?i16 {
         .tunneling => if (self.tunnel_sent < self.tunnel_request_len) std.c.POLL.OUT else std.c.POLL.IN,
         .handshaking => if (self.wire.wants_write) std.c.POLL.OUT else std.c.POLL.IN,
         .awaiting_settings, .ready, .draining => blk: {
-            const write = self.wire.wants_write or self.unsent.len > 0 or c.nghttp2_session_want_write(self.session) != 0;
+            const write = self.wire.wants_write or (&self.session.?).wantsWrite();
             break :blk if (write) std.c.POLL.IN | std.c.POLL.OUT else std.c.POLL.IN;
         },
     };
@@ -186,7 +162,24 @@ pub fn open(self: *Connection, origin_index: u8, serial: u64) ?Failure {
     return null;
 }
 
-pub fn finishLookup(self: *Connection) ?Failure {
+/// Takes the setup one step on from whatever its state is waiting for, and
+/// fails it once the connect deadline passes.
+pub fn advanceSetup(self: *Connection, time: u64) ?Failure {
+    if (!self.settingUp()) return null;
+    const stepped = switch (self.state) {
+        .resolving => self.finishLookup(),
+        .connecting => self.advanceConnect(time),
+        .tunneling => if (self.revents != 0) self.continueTunnel() else null,
+        .handshaking => if (self.revents != 0) self.continueHandshake() else null,
+        .verifying => self.finishVerification(),
+        else => null,
+    };
+    if (stepped != null) return stepped;
+    if (self.settingUp() and time >= self.setup_deadline_ns) return .{ .setup = .connect_timeout };
+    return null;
+}
+
+fn finishLookup(self: *Connection) ?Failure {
     const lookup = self.originOf().lookup.result() orelse return null;
     if (lookup.found().len == 0) return .{ .setup = .resolve_failed };
     return self.advanceAttempts(false, self.env.clock.now());
@@ -198,7 +191,7 @@ fn stopUsingLookup(self: *Connection) void {
     self.originOf().lookup.release();
 }
 
-pub fn advanceConnect(self: *Connection, time: u64) ?Failure {
+fn advanceConnect(self: *Connection, time: u64) ?Failure {
     var failed = false;
     if (self.earlier >= 0 and self.earlier_revents != 0) {
         if (connectSucceeded(self.earlier)) {
@@ -216,7 +209,7 @@ pub fn advanceConnect(self: *Connection, time: u64) ?Failure {
     return self.advanceAttempts(failed, time);
 }
 
-pub fn earlierAttempt(self: *const Connection) ?std.posix.fd_t {
+fn earlierAttempt(self: *const Connection) ?std.posix.fd_t {
     return if (self.state == .connecting and self.earlier >= 0) self.earlier else null;
 }
 
@@ -322,7 +315,7 @@ fn tunnelRequest(self: *const Connection, buffer: *[proxy.max_request_bytes]u8) 
     return proxy.connectRequest(buffer, origin.host, origin.port, origin.via.?.credentials);
 }
 
-pub fn continueTunnel(self: *Connection) ?Failure {
+fn continueTunnel(self: *Connection) ?Failure {
     if (self.tunnel_sent < self.tunnel_request_len) {
         var request: [proxy.max_request_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &request);
@@ -361,7 +354,7 @@ fn startTls(self: *Connection) ?Failure {
     return self.continueHandshake();
 }
 
-pub fn continueHandshake(self: *Connection) ?Failure {
+fn continueHandshake(self: *Connection) ?Failure {
     const progress = tls.handshake(self.wire.ssl.?);
     self.wire.noteTls(progress);
     switch (progress) {
@@ -375,11 +368,6 @@ pub fn continueHandshake(self: *Connection) ?Failure {
     return null;
 }
 
-/// Latches that the peer broke the protocol, so a later loss reports protocol_error.
-fn violate(self: *Connection) void {
-    self.protocol_failure = true;
-}
-
 fn startVerification(self: *Connection) ?Failure {
     std.debug.assert(self.verification == null);
     const server_name = self.originOf().server_name;
@@ -389,7 +377,7 @@ fn startVerification(self: *Connection) ?Failure {
     return null;
 }
 
-pub fn finishVerification(self: *Connection) ?Failure {
+fn finishVerification(self: *Connection) ?Failure {
     if (!sec_trust.enabled) unreachable else {
         const verdict = (self.verification.?.result() orelse return null).verdict;
         self.releaseVerification();
@@ -407,233 +395,58 @@ fn startTrustedSession(self: *Connection) ?Failure {
 }
 
 fn startSession(self: *Connection) ?Failure {
-    var session: ?*c.nghttp2_session = null;
-    if (c.nghttp2_session_client_new3(&session, self.env.callbacks, self, self.env.session_options, null) != 0)
-        return .{ .setup = .local_failure };
-    self.session = session;
-    const settings = [_]c.nghttp2_settings_entry{
-        .{ .settings_id = c.NGHTTP2_SETTINGS_ENABLE_PUSH, .value = 0 },
-        .{ .settings_id = c.NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = h2.stream_window_bytes },
-        .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, .value = h2.max_field_block_bytes },
-    };
-    if (c.nghttp2_submit_settings(session, c.NGHTTP2_FLAG_NONE, &settings, settings.len) != 0)
-        return .{ .setup = .local_failure };
+    self.session = .{};
     self.advance(.await_settings);
-    return self.send();
-}
-
-fn becomeReady(self: *Connection) void {
-    const time = self.env.clock.now();
-    self.advance(.ready);
-    self.idle_since_ns = time;
-    self.last_inbound_ns = time;
-}
-
-fn sizeWindow(self: *Connection) void {
-    const carried: u64 = @min(self.peer_max_streams, self.env.stream_capacity);
-    const window: i32 = @intCast(@min(@as(u64, h2.stream_window_bytes) * @max(carried, 1), std.math.maxInt(i32)));
-    self.check(c.nghttp2_session_set_local_window_size(self.session, c.NGHTTP2_FLAG_NONE, 0, window));
+    return self.apply((&self.session.?).start(self.env, &self.wire));
 }
 
 pub fn submit(self: *Connection, record: *Record, origin: *const Origin, path: []const u8) ?i32 {
     std.debug.assert(self.hasRoom());
-    var nva: [h2.max_fields + 6]c.nghttp2_nv = undefined;
-    const borrowed: u8 = c.NGHTTP2_NV_FLAG_NO_COPY_NAME | c.NGHTTP2_NV_FLAG_NO_COPY_VALUE;
-    nva[0] = nv(":method", if (record.flags.get) "GET" else "POST", borrowed);
-    nva[1] = nv(":scheme", switch (origin.scheme) {
-        .http => "http",
-        .https => "https",
-    }, borrowed);
-    nva[2] = nv(":authority", origin.authority, borrowed);
-    nva[3] = nv(":path", path, borrowed);
-    var count: usize = 4;
-    var length_text: [20]u8 = undefined;
-    // A GET has no content, so it sends no length (RFC 9110 8.6). nghttp2
-    // copies this value at submit.
-    if (!record.flags.get) {
-        nva[count] = nv("content-length", std.fmt.bufPrint(&length_text, "{d}", .{record.body_length}) catch unreachable, c.NGHTTP2_NV_FLAG_NO_COPY_NAME);
-        count += 1;
-    }
-    // No content coding is decoded here, so none is accepted (RFC 9110
-    // 12.5.3: a request without accept-encoding accepts any).
-    nva[count] = nv("accept-encoding", "identity", borrowed);
-    count += 1;
-    var entries = record.fieldEntries();
-    while (entries.next()) |entry| : (count += 1) {
-        nva[count] = nv(entry.name, entry.value, borrowed | if (entry.sensitive) @as(u8, c.NGHTTP2_NV_FLAG_NO_INDEX) else 0);
-    }
-    const provider: c.nghttp2_data_provider2 = .{ .source = .{ .ptr = record }, .read_callback = readBody };
-    const stream_id = c.nghttp2_submit_request2(
-        self.session,
-        null,
-        &nva,
-        count,
-        if (record.body_length > 0) &provider else null,
-        record,
-    );
-    return if (stream_id > 0) stream_id else null;
+    return (&self.session.?).submit(record, origin, path);
 }
 
 pub fn adopt(self: *Connection, record: *Record, stream_id: i32) void {
     _ = record.apply(.{ .open = .{ .stream_id = stream_id, .connection = self.index + 1, .first = !self.carried_any } });
     self.carried_any = true;
-    self.streams += 1;
     self.idle_since_ns = null;
 }
 
-fn nv(name: []const u8, value: []const u8, flags: u8) c.nghttp2_nv {
-    return .{
-        .name = @constCast(name.ptr),
-        .value = @constCast(value.ptr),
-        .namelen = name.len,
-        .valuelen = value.len,
-        .flags = flags,
-    };
-}
-
 pub fn detach(self: *Connection, record: *Record) void {
-    const stream_id = record.route.open.stream_id;
-    if (stream_id != self.closing_stream_id) {
-        self.check(c.nghttp2_submit_rst_stream(self.session, c.NGHTTP2_FLAG_NONE, stream_id, c.NGHTTP2_CANCEL));
-    }
-    _ = c.nghttp2_session_set_stream_user_data(self.session, stream_id, null);
-    if (self.head.record == record) self.head.record = null;
-}
-
-pub fn endOpen(self: *Connection, record: *Record, cause: policy.Cause) void {
-    self.detach(record);
-    self.settle(record, .{ .end = cause });
-}
-
-fn settle(self: *Connection, record: *Record, outcome: policy.Settle) void {
-    const port = self.env.streams;
-    port.settle(port.context, record, outcome);
-}
-
-pub fn consume(self: *Connection, stream_id: i32, bytes: usize) void {
-    self.check(c.nghttp2_session_consume(self.session, stream_id, bytes));
-}
-
-pub fn consumeConnection(self: *Connection, bytes: usize) void {
-    self.check(c.nghttp2_session_consume_connection(self.session, bytes));
-}
-
-fn flush(self: *Connection, only: ?*Record) void {
-    const scratch = self.env.scratch;
-    defer if (only == null) {
-        scratch.chunk_count = 0;
-    };
-    const chunks = scratch.chunks[0..scratch.chunk_count];
-    for (chunks, 0..) |*first, start| {
-        const record = first.record orelse continue;
-        if (only != null and only != record) continue;
-        var total: usize = 0;
-        var iovec_count: usize = 0;
-        for (chunks[start..]) |*chunk| {
-            if (chunk.record != record) continue;
-            scratch.iovecs[iovec_count] = .{ .base = chunk.bytes.ptr, .len = chunk.bytes.len };
-            iovec_count += 1;
-            total += chunk.bytes.len;
-            chunk.record = null;
-        }
-        const stream_id = record.route.open.stream_id;
-        if (record.state != .open) {
-            self.consume(stream_id, total);
-            continue;
-        }
-        const streams_port = self.env.streams;
-        if (streams_port.deliver(streams_port.context, record, scratch.iovecs[0..iovec_count], total)) |cause| {
-            self.consumeConnection(total);
-            self.endOpen(record, cause);
-            continue;
-        }
-        self.consume(stream_id, total);
-    }
-}
-
-fn gather(self: *Connection, record: *Record, bytes: []const u8) void {
-    const scratch = self.env.scratch;
-    if (scratch.chunk_count == Env.Scratch.max_chunks) self.flush(null);
-    scratch.chunks[scratch.chunk_count] = .{ .record = record, .bytes = bytes };
-    scratch.chunk_count += 1;
-}
-
-fn check(self: *Connection, result: c_int) void {
-    if (result != 0) self.local_failure = true;
+    (&self.session.?).detach(record);
 }
 
 pub fn ping(self: *Connection, time: u64) void {
-    if (c.nghttp2_submit_ping(self.session, c.NGHTTP2_FLAG_NONE, null) == 0) self.ping_sent_ns = time;
+    if ((&self.session.?).ping()) self.ping_sent_ns = time;
 }
-
-const ReadOutcome = union(enum) { drained, capped, closed, failed: Failure };
 
 pub fn readReady(self: *Connection) ?Failure {
     self.read_capped = false;
     if (!self.hasSession() or (self.revents == 0 and !self.tlsPending())) return null;
-    switch (self.receive()) {
-        .drained, .closed => return null,
-        .capped => {
-            self.read_capped = true;
-            return null;
-        },
-        .failed => |found| return found,
-    }
+    const report = (&self.session.?).receive(&self.wire);
+    self.read_capped = report.outcome == .capped;
+    return self.apply(report);
 }
 
-fn receive(self: *Connection) ReadOutcome {
-    const buffer = &self.env.scratch.read_buffer;
-    var total: usize = 0;
-    while (total < h2.read_allowance_bytes) {
-        const bytes = switch (self.wire.readSome(buffer)) {
-            .bytes => |count| buffer[0..count],
-            .again => return .drained,
-            .closed => return self.closedBy(.connection_lost),
-        };
-        self.last_inbound_ns = self.env.clock.now();
+/// The one place that turns what the session read into Connection state.
+fn apply(self: *Connection, report: H2Session.Report) ?Failure {
+    const time = self.env.clock.now();
+    if (report.inbound) {
+        self.last_inbound_ns = time;
         self.ping_sent_ns = null;
-        if (!self.received_any and self.state == .awaiting_settings and self.wire.ssl == null) {
-            self.received_any = true;
-            // An HTTP/1 server answers the preface with a status line; an
-            // HTTP/2 one starts with a SETTINGS frame, whose first byte is 0.
-            if (std.mem.startsWith(u8, "HTTP/", bytes[0..@min(bytes.len, 5)]))
-                return .{ .failed = .{ .setup = .h2_refused } };
-        }
-        const decoded = c.nghttp2_session_mem_recv2(self.session, bytes.ptr, bytes.len);
-        self.flush(null);
-        if (decoded < 0) {
-            self.violate();
-            return self.closedBy(.protocol_error);
-        }
-        if (self.local_failure) return self.closedBy(.local_failure);
-        total += bytes.len;
     }
-    return .capped;
-}
-
-fn closedBy(self: *const Connection, cause: policy.Cause) ReadOutcome {
-    return if (self.failure(cause)) |found| .{ .failed = found } else .closed;
+    if (report.settings) |streams| self.originOf().learned_max_streams = streams;
+    const was = self.state;
+    self.state = lifecycle.afterReport(was, .{ .settings = report.settings != null, .drain = report.goaway });
+    if (was == .awaiting_settings and self.state != .awaiting_settings) {
+        self.idle_since_ns = time;
+        self.last_inbound_ns = time;
+    }
+    if (report.went_idle) self.idle_since_ns = time;
+    return if (report.failure) |cause| self.failure(cause) else null;
 }
 
 pub fn send(self: *Connection) ?Failure {
-    if (self.local_failure) return self.failure(.local_failure);
-    while (true) {
-        if (self.unsent.len == 0) {
-            var data: [*c]const u8 = undefined;
-            const packed_len = c.nghttp2_session_mem_send2(self.session, &data);
-            if (packed_len < 0) return self.failure(.protocol_error);
-            if (packed_len == 0) break;
-            self.unsent = data[0..@intCast(packed_len)];
-        }
-        switch (self.wire.writeSome(self.unsent)) {
-            .bytes => |count| self.unsent = self.unsent[count..],
-            .again => return null,
-            .closed => return self.failure(.connection_lost),
-        }
-    }
-    if (c.nghttp2_session_want_read(self.session) == 0 and c.nghttp2_session_want_write(self.session) == 0)
-        return self.failure(if (self.protocol_failure) .protocol_error else .connection_lost);
-    return null;
+    return self.apply((&self.session.?).send(&self.wire));
 }
 
 fn failure(self: *const Connection, cause: policy.Cause) ?Failure {
@@ -645,41 +458,23 @@ fn failure(self: *const Connection, cause: policy.Cause) ?Failure {
 }
 
 pub fn lost(self: *const Connection, cause: policy.Cause) Lost {
-    return .{
-        .cause = if (self.protocol_failure and cause == .connection_lost) .protocol_error else cause,
-        .goaway_last_stream_id = self.goaway_last_stream_id,
-    };
+    if (self.session) |*session| return session.lostWith(cause);
+    return .{ .cause = cause, .goaway_last_stream_id = null };
 }
 
 pub fn retire(self: *Connection) void {
     std.debug.assert(self.state == .ready or self.state == .draining);
-    if (self.streams == 0) self.close(.goaway) else self.advance(.drain);
+    if (self.inFlight() == 0) self.close(.goaway) else self.advance(.drain);
 }
 
 pub fn close(self: *Connection, mode: enum { goaway, abrupt }) void {
-    if (self.session) |session| {
-        if (mode == .goaway and (self.state == .ready or self.state == .draining)) {
-            if (self.unsent.len == 0 and c.nghttp2_session_terminate_session(session, c.NGHTTP2_NO_ERROR) == 0) {
-                var data: [*c]const u8 = undefined;
-                const packed_len = c.nghttp2_session_mem_send2(session, &data);
-                const goaway_sent = packed_len > 0 and switch (self.wire.writeSome(data[0..@intCast(packed_len)])) {
-                    .bytes => |count| count == packed_len,
-                    .again, .closed => false,
-                };
-                if (goaway_sent) if (self.wire.ssl) |ssl| {
-                    _ = openssl.SSL_shutdown(ssl);
-                };
-            }
-        }
-        c.nghttp2_session_del(session);
+    if (self.session) |*session| {
+        session.close(&self.wire, mode == .goaway and (self.state == .ready or self.state == .draining));
     }
     if (self.wire.ssl) |ssl| openssl.SSL_free(ssl);
     self.stopUsingLookup();
     if (self.wire.socket >= 0) closeSocket(self.wire.socket);
     self.dropEarlier();
-    self.releaseHead();
-    self.head.fields.deinit(self.env.allocator);
-    self.head.refs.deinit(self.env.allocator);
     const verification = self.verification;
     self.* = .vacant(self.env, self.index);
     self.verification = verification;
@@ -698,228 +493,4 @@ pub fn releaseVerification(self: *Connection) void {
     if (!sec_trust.enabled) return;
     if (self.verification) |verification| verification.release();
     self.verification = null;
-}
-
-fn releaseHead(self: *Connection) void {
-    for (self.head.refs.items) |ref| c.nghttp2_rcbuf_decref(ref);
-    self.head.refs.clearRetainingCapacity();
-    self.head.fields.clearRetainingCapacity();
-    self.head.record = null;
-}
-
-pub fn setCallbacks(callbacks: *c.nghttp2_session_callbacks) void {
-    c.nghttp2_session_callbacks_set_before_frame_send_callback(callbacks, beforeFrameSend);
-    c.nghttp2_session_callbacks_set_on_frame_send_callback(callbacks, onFrameSend);
-    c.nghttp2_session_callbacks_set_on_begin_headers_callback(callbacks, onBeginHeaders);
-    c.nghttp2_session_callbacks_set_on_header_callback2(callbacks, onHeader);
-    c.nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, onFrameRecv);
-    c.nghttp2_session_callbacks_set_on_data_chunk_recv_callback(callbacks, onDataChunk);
-    c.nghttp2_session_callbacks_set_on_stream_close_callback(callbacks, onStreamClose);
-}
-
-fn of(user_data: ?*anyopaque) *Connection {
-    return @ptrCast(@alignCast(user_data.?));
-}
-
-fn recordOf(self: *Connection, stream_id: i32) ?*Record {
-    return @ptrCast(@alignCast(c.nghttp2_session_get_stream_user_data(self.session, stream_id)));
-}
-
-fn beforeFrameSend(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_data: ?*anyopaque) callconv(.c) c_int {
-    const self = of(user_data);
-    if (frame.*.hd.type != c.NGHTTP2_HEADERS) return 0;
-    const record = self.recordOf(frame.*.hd.stream_id) orelse return 0;
-    _ = record.apply(.request_sent);
-    return 0;
-}
-
-fn onFrameSend(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_data: ?*anyopaque) callconv(.c) c_int {
-    const self = of(user_data);
-    switch (frame.*.hd.type) {
-        c.NGHTTP2_HEADERS, c.NGHTTP2_DATA => {
-            if (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM == 0) return 0;
-            const record = self.recordOf(frame.*.hd.stream_id) orelse return 0;
-            if (record.apply(.body_done).retire_body) self.retireBody(record);
-        },
-        c.NGHTTP2_GOAWAY => if (frame.*.goaway.error_code != c.NGHTTP2_NO_ERROR) self.violate(),
-        else => {},
-    }
-    return 0;
-}
-
-fn responseStarted(self: *Connection, record: *Record) void {
-    const effect = record.apply(.response_started);
-    if (!effect.changed) return;
-    record.releaseFields(self.env.allocator);
-    if (effect.retire_body) self.retireBody(record);
-}
-
-fn retireBody(self: *Connection, record: *Record) void {
-    const streams_port = self.env.streams;
-    streams_port.retireBody(streams_port.context, record);
-}
-
-fn onBeginHeaders(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_data: ?*anyopaque) callconv(.c) c_int {
-    const self = of(user_data);
-    self.releaseHead();
-    if (frame.*.hd.type != c.NGHTTP2_HEADERS) return 0;
-    const record = self.recordOf(frame.*.hd.stream_id) orelse return 0;
-    self.responseStarted(record);
-    self.head.record = record;
-    self.head.status = 0;
-    self.head.bytes = 0;
-    return 0;
-}
-
-fn onHeader(
-    _: ?*c.nghttp2_session,
-    _: [*c]const c.nghttp2_frame,
-    name_buffer: ?*c.nghttp2_rcbuf,
-    value_buffer: ?*c.nghttp2_rcbuf,
-    _: u8,
-    user_data: ?*anyopaque,
-) callconv(.c) c_int {
-    const self = of(user_data);
-    const record = self.head.record orelse return 0;
-    const name = bytesOf(name_buffer.?);
-    const value = bytesOf(value_buffer.?);
-    if (std.mem.eql(u8, name, ":status")) {
-        self.head.status = std.fmt.parseInt(u16, value, 10) catch 0;
-        return 0;
-    }
-    if (name.len > 0 and name[0] == ':') return 0;
-    self.head.bytes += name.len + value.len;
-    const allocator = self.env.allocator;
-    if (self.head.bytes > h2.max_field_block_bytes) {
-        self.releaseHead();
-        self.endOpen(record, .rejected_headers);
-        return 0;
-    }
-    self.head.fields.ensureUnusedCapacity(allocator, 1) catch return self.headFailed(record);
-    self.head.refs.ensureUnusedCapacity(allocator, 2) catch return self.headFailed(record);
-    c.nghttp2_rcbuf_incref(name_buffer);
-    c.nghttp2_rcbuf_incref(value_buffer);
-    self.head.refs.appendAssumeCapacity(name_buffer.?);
-    self.head.refs.appendAssumeCapacity(value_buffer.?);
-    self.head.fields.appendAssumeCapacity(.{ .name = name, .value = value });
-    return 0;
-}
-
-fn headFailed(self: *Connection, record: *Record) c_int {
-    self.releaseHead();
-    self.endOpen(record, .local_failure);
-    return 0;
-}
-
-fn bytesOf(buffer: *c.nghttp2_rcbuf) []const u8 {
-    const vec = c.nghttp2_rcbuf_get_buf(buffer);
-    return vec.base[0..vec.len];
-}
-
-fn onFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_data: ?*anyopaque) callconv(.c) c_int {
-    const self = of(user_data);
-    switch (frame.*.hd.type) {
-        c.NGHTTP2_SETTINGS => {
-            if (frame.*.hd.flags & c.NGHTTP2_FLAG_ACK != 0) return 0;
-            self.peer_max_streams = c.nghttp2_session_get_remote_settings(self.session, c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
-            self.originOf().learned_max_streams = self.peer_max_streams;
-            if (self.state == .awaiting_settings) self.becomeReady();
-            self.sizeWindow();
-        },
-        c.NGHTTP2_GOAWAY => {
-            // nghttp2 closes the streams above `last_stream_id` as
-            // REFUSED_STREAM; those at or below it run to their end.
-            if (self.state == .ready) self.advance(.drain);
-            self.goaway_last_stream_id = @intCast(frame.*.goaway.last_stream_id);
-            if (frame.*.goaway.error_code != c.NGHTTP2_NO_ERROR) self.violate();
-        },
-        c.NGHTTP2_HEADERS => {
-            const record = self.recordOf(frame.*.hd.stream_id) orelse return 0;
-            if (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM != 0) _ = record.apply(.end_stream);
-            if (self.head.record == record) self.emitHead(record);
-        },
-        c.NGHTTP2_DATA => {
-            const record = self.recordOf(frame.*.hd.stream_id) orelse return 0;
-            if (frame.*.hd.flags & c.NGHTTP2_FLAG_END_STREAM != 0) _ = record.apply(.end_stream);
-        },
-        else => {},
-    }
-    return 0;
-}
-
-fn emitHead(self: *Connection, record: *Record) void {
-    defer self.releaseHead();
-    const status = self.head.status;
-    const kind = record.apply(.{ .status = status }).head.?;
-    if (kind == .final) {
-        for (self.head.fields.items) |field| {
-            if (std.mem.eql(u8, field.name, "content-encoding") and !policy.identityOnly(field.value))
-                return self.endOpen(record, .encoded_response);
-        }
-    }
-    const streams_port = self.env.streams;
-    const verdict = streams_port.head(streams_port.context, record, .{
-        .kind = kind,
-        .status = if (kind == .trailers) 0 else status,
-        .fields = self.head.fields.items,
-    });
-    if (verdict == .refuse) self.endOpen(record, .rejected_headers);
-}
-
-fn onDataChunk(_: ?*c.nghttp2_session, _: u8, stream_id: i32, data: [*c]const u8, length: usize, user_data: ?*anyopaque) callconv(.c) c_int {
-    const self = of(user_data);
-    const record = self.recordOf(stream_id) orelse {
-        self.consume(stream_id, length);
-        return 0;
-    };
-    self.responseStarted(record);
-    self.gather(record, data[0..length]);
-    return 0;
-}
-
-fn onStreamClose(_: ?*c.nghttp2_session, stream_id: i32, error_code: u32, user_data: ?*anyopaque) callconv(.c) c_int {
-    const self = of(user_data);
-    self.streams -= 1;
-    if (self.streams == 0) self.idle_since_ns = self.env.clock.now();
-    const closing = self.recordOf(stream_id) orelse return 0;
-    self.closing_stream_id = stream_id;
-    defer self.closing_stream_id = 0;
-    self.flush(closing);
-    const record = self.recordOf(stream_id) orelse return 0;
-    _ = c.nghttp2_session_set_stream_user_data(self.session, stream_id, null);
-    if (self.head.record == record) self.releaseHead();
-    self.settle(record, policy.streamClosed(@fromBackingInt(@intCast(error_code)), record.facts()));
-    return 0;
-}
-
-fn readBody(
-    session: ?*c.nghttp2_session,
-    stream_id: i32,
-    buffer: [*c]u8,
-    length: usize,
-    data_flags: [*c]u32,
-    source: [*c]c.nghttp2_data_source,
-    _: ?*anyopaque,
-) callconv(.c) c.nghttp2_ssize {
-    const record: *Record = @ptrCast(@alignCast(source.*.ptr.?));
-    if (c.nghttp2_session_get_stream_user_data(session, stream_id) != @as(?*anyopaque, record)) return c.NGHTTP2_ERR_DEFERRED;
-    const wanted: usize = @intCast(@min(length, record.body_length - record.body_offset));
-    if (record.flags.body_is_bytes) {
-        const bytes: [*]const u8 = @ptrFromInt(record.body_source);
-        @memcpy(buffer[0..wanted], bytes[@intCast(record.body_offset)..][0..wanted]);
-    } else {
-        var filled: usize = 0;
-        while (filled < wanted) {
-            const read = std.c.pread(@intCast(record.body_source), buffer + filled, wanted - filled, @intCast(record.body_offset + filled));
-            if (read < 0 and std.posix.errno(read) == .INTR) continue;
-            if (read <= 0) {
-                _ = record.apply(.body_failed);
-                return c.NGHTTP2_ERR_TEMPORAL_CALLBACK_FAILURE;
-            }
-            filled += @intCast(read);
-        }
-    }
-    _ = record.apply(.{ .body_advanced = wanted });
-    if (record.body_offset == record.body_length) data_flags.* |= c.NGHTTP2_DATA_FLAG_EOF;
-    return @intCast(wanted);
 }
