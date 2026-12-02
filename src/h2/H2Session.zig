@@ -57,8 +57,10 @@ pub fn receive(self: *H2Session, wire: *Wire) Env.Report {
             self.received_any = true;
             // An HTTP/1 server answers the preface with a status line; an
             // HTTP/2 one starts with a SETTINGS frame, whose first byte is 0.
-            if (std.mem.startsWith(u8, "HTTP/", bytes[0..@min(bytes.len, 5)]))
-                return self.finish(.drained, .h2_refused);
+            if (std.mem.startsWith(u8, "HTTP/", bytes[0..@min(bytes.len, 5)])) {
+                self.facts.learned = .http1;
+                return self.finish(.drained, null);
+            }
         }
         const decoded = c.nghttp2_session_mem_recv2(self.session, bytes.ptr, bytes.len);
         self.flush(null);
@@ -407,7 +409,7 @@ fn onFrameRecv(_: ?*c.nghttp2_session, frame: [*c]const c.nghttp2_frame, user_da
         c.NGHTTP2_SETTINGS => {
             if (frame.*.hd.flags & c.NGHTTP2_FLAG_ACK != 0) return 0;
             self.peer_max_streams = c.nghttp2_session_get_remote_settings(self.session, c.NGHTTP2_SETTINGS_MAX_CONCURRENT_STREAMS);
-            self.facts.settings = self.peer_max_streams;
+            self.facts.learned = .{ .h2 = self.peer_max_streams };
             self.sizeWindow();
         },
         c.NGHTTP2_GOAWAY => {

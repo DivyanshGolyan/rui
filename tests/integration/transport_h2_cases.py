@@ -824,37 +824,32 @@ def _retain_connection_failure(store, host, diagnostics, endpoint, observed, ses
         print(f"retained connection failure diagnostics: {path}", file=sys.stderr, flush=True)
 
 
-def unsupported_https(root):
+def http1_https(root):
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     tls.load_cert_chain(root / "cert.pem", root / "key.pem")
     tls.set_alpn_protocols(["http/1.1"])
-    endpoint = dispatch.SuccessEndpoint([])
+    endpoint = dispatch.SuccessEndpoint([dispatch.sse_answer("http1-response", "http1-reasoning", "http1-answer", "over http/1.1")[0]])
     endpoint.socket = tls.wrap_socket(endpoint.socket, server_side=True)
     thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
     thread.start()
-    store = root / "non-h2-store"
+    store = root / "http1-store"
     host = dispatch.start_host(
         store, f"https://localhost:{endpoint.server_port}/responses",
         "--set", "network.caFile=" + str(str(root / "cert.pem")),
     )
     try:
-        session = dispatch.configure(root, store, "non-h2-config", None, "gpt-6-sol")
-        dispatch.message(root, store, "non-h2-message", session, "non-h2")
+        session = dispatch.configure(root, store, "http1-config", None, "gpt-6-sol")
+        dispatch.message(root, store, "http1-message", session, "http1")
         result_deadline = time.monotonic() + 20
         result = dispatch.wait_for(
-            lambda: dispatch.observe(store, "non-h2-message", deadline=result_deadline).get("result"),
-            "non-H2 HTTPS failure", deadline=result_deadline,
+            lambda: dispatch.observe(store, "http1-message", deadline=result_deadline).get("result"),
+            "HTTP/1.1 HTTPS result", deadline=result_deadline,
         )
-        assert result["code"] == "provider_http2_required", result
-        assert endpoint.requests == []
+        assert result["status"] == "completed", result
+        assert len(endpoint.requests) == 1, endpoint.requests
         dispatch.stop_host(host)
-        with sqlite3.connect(store / "rui.sqlite3") as database:
-            attempts = database.execute(
-                "SELECT attempt_ordinal FROM model_operation"
-            ).fetchone()
-            assert attempts == (1,), attempts
-        print(json.dumps({"case": "non_h2_https", "result": result["code"],
-                          "posts": 0, "attempts": attempts[0]}), flush=True)
+        print(json.dumps({"case": "http1_https", "result": result["status"],
+                          "posts": len(endpoint.requests)}), flush=True)
     finally:
         dispatch.stop_host(host)
         endpoint.shutdown()
@@ -1056,4 +1051,4 @@ def main():
             endpoint.shutdown()
             endpoint.server_close()
             thread.join(timeout=5)
-        unsupported_https(root)
+        http1_https(root)
