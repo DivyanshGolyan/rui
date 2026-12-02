@@ -302,98 +302,14 @@ fn matchesHead(value: Value, digest: watch.Digest) bool {
     return std.mem.eql(u8, &actual, &digest);
 }
 
-// Link supplies continuation evidence only. All requests are independently serialized.
 fn nextPage(a: std.mem.Allocator, header: ?[]const u8, request: requests.Rest, pr: watch.PrKey, base_repo: workflow.RepoId, current: usize) !?bool {
-    if (header == null) return false;
+    const link = header orelse return false;
     const path = request.path(a, pr) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return null,
     };
     defer a.free(path);
-    const query_start = std.mem.indexOfScalar(u8, path, '?') orelse return null;
-    const named = path[0..query_start];
-    const repo_end = "/repos/".len + pr.owner.len + 1 + pr.repo.len;
-    var canonical_buffer: ["/repositories/".len + 20]u8 = undefined;
-    const canonical = std.fmt.bufPrint(&canonical_buffer, "/repositories/{d}", .{@backingInt(base_repo)}) catch unreachable;
-    const operation = named[repo_end..];
-    var entries: rest_link.Iterator = .{ .remaining = header };
-    var next = false;
-    var later_last = false;
-    while (entries.next() catch return null) |entry| {
-        const query = std.mem.indexOfScalar(u8, entry.target, '?') orelse return null;
-        const endpoint = entry.target[0..query];
-        const repo = std.mem.cutSuffix(u8, endpoint, operation) orelse return null;
-        const named_repo = std.mem.cutPrefix(u8, repo, "/repos/");
-        const same_repo = if (named_repo) |name|
-            std.ascii.eqlIgnoreCase(name, named["/repos/".len..repo_end])
-        else
-            @backingInt(base_repo) != 0 and std.mem.eql(u8, repo, canonical);
-        if (!same_repo) return null;
-        const number = matchingPage(entry.target[query + 1 ..], path[query_start + 1 ..]) orelse return null;
-        switch (entry.relation) {
-            .next => {
-                if (next or number != current + 1) return null;
-                next = true;
-            },
-            .last => {
-                if (number < current) return null;
-                later_last = later_last or number > current;
-            },
-            .prev, .first => {},
-        }
-    }
-    if (later_last and !next) return null;
-    return next;
-}
-
-fn matchingPage(query: []const u8, expected: []const u8) ?usize {
-    var parts = std.mem.splitScalar(u8, query, '&');
-    var page: ?usize = null;
-    var seen: u8 = 0;
-    while (parts.next()) |part| {
-        if (std.mem.startsWith(u8, part, "page=")) {
-            if (page != null) return null;
-            page = rest_link.pageNumber(usize, part[5..]) orelse return null;
-            continue;
-        }
-        var filters = std.mem.splitScalar(u8, expected, '&');
-        var mask: u8 = 1;
-        while (filters.next()) |filter| : (mask <<= 1) {
-            if (std.mem.startsWith(u8, filter, "page=")) continue;
-            if (!matchingFilter(part, filter)) continue;
-            if (seen & mask != 0) return null;
-            seen |= mask;
-            break;
-        } else return null;
-    }
-    // With page excluded, every remaining expected parameter has an ampersand.
-    return if (@popCount(seen) == std.mem.count(u8, expected, "&")) page else null;
-}
-
-fn matchingFilter(actual: []const u8, expected: []const u8) bool {
-    const head = "head=";
-    if (!std.mem.startsWith(u8, expected, head)) return std.mem.eql(u8, actual, expected);
-    if (!std.mem.startsWith(u8, actual, head)) return false;
-    // GitHub can re-encode the head owner/ref value when it generates a Link.
-    var actual_value = actual[head.len..];
-    var expected_value = expected[head.len..];
-    while (actual_value.len != 0 and expected_value.len != 0) {
-        const actual_byte = queryByte(&actual_value) orelse return false;
-        const expected_byte = queryByte(&expected_value) orelse return false;
-        if (actual_byte != expected_byte) return false;
-    }
-    return actual_value.len == 0 and expected_value.len == 0;
-}
-
-fn queryByte(value: *[]const u8) ?u8 {
-    const first = value.*[0];
-    value.* = value.*[1..];
-    if (first != '%') return if (first == '+') ' ' else first;
-    if (value.*.len < 2) return null;
-    const high = std.fmt.charToDigit(value.*[0], 16) catch return null;
-    const low = std.fmt.charToDigit(value.*[1], 16) catch return null;
-    value.* = value.*[2..];
-    return high * 16 + low;
+    return rest_link.validate(link, path, @backingInt(base_repo), .{ .sequential = current }) catch null;
 }
 
 const poll_test_sha = "0123456789abcdef0123456789abcdef01234567";

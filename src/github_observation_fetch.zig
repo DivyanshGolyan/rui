@@ -274,15 +274,16 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     var first_json = try json(&wiping, &first_response);
     defer first_json.deinit();
     const first = try parse.pull(first_json.value);
+    const repository_id = parse.pullRepositoryId(first_json.value, pr.number);
     const check_buffer = try allocator.alloc(watch.ObservedCheck, 2 * watch.observation_page_limit * watch.observation_page_size);
     errdefer allocator.free(check_buffer);
     const review_buffer = try allocator.alloc(watch.Review, watch.observation_page_limit * watch.observation_page_size);
     errdefer allocator.free(review_buffer);
     var checks: parse.Checks = .{ .items = check_buffer };
     var reviews: parse.Reviews = .{ .items = review_buffer };
-    const runs_complete = try pages(test_mode, backend, allocator, io, secret, pr, first.head, deadline, cancel, origin, retry_at, .runs, &checks, &reviews);
-    const statuses_complete = try pages(test_mode, backend, allocator, io, secret, pr, first.head, deadline, cancel, origin, retry_at, .statuses, &checks, &reviews);
-    const reviews_complete = try pages(test_mode, backend, allocator, io, secret, pr, first.head, deadline, cancel, origin, retry_at, .reviews, &checks, &reviews);
+    const runs_complete = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .runs, &checks, &reviews);
+    const statuses_complete = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .statuses, &checks, &reviews);
+    const reviews_complete = try pages(test_mode, backend, allocator, io, secret, pr, first.head, repository_id, deadline, cancel, origin, retry_at, .reviews, &checks, &reviews);
     var last_response = try backend.get(test_mode, allocator, io, secret, .{ .pr = pr }, deadline, cancel, origin, null);
     defer last_response.deinit(allocator);
     try responseStatus(&last_response, @intCast(std.Io.Clock.real.now(io).toSeconds()), retry_at);
@@ -467,7 +468,7 @@ fn optionalQueue(graphql: anytype, pr: watch.PrKey, head: watch.Digest, base: wa
 }
 
 const Kind = enum { runs, statuses, reviews };
-fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, head: watch.Digest, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, retry_at: *?i64, kind: Kind, checks: *parse.Checks, reviews: *parse.Reviews) !bool {
+fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, head: watch.Digest, repository_id: ?u64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, retry_at: *?i64, kind: Kind, checks: *parse.Checks, reviews: *parse.Reviews) !bool {
     var wiping: secrets.WipingAllocator = .{ .backing = allocator };
     var page: u8 = 1;
     var count: usize = 0;
@@ -486,7 +487,11 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
             error.AuthenticationFailed, error.RateLimited => return err,
             else => return false,
         };
-        if (!validLinks(response.link, pr, head, kind)) return false;
+        const has_next = if (response.link) |link| blk: {
+            var buffer: transport.Endpoint.PathBuffer = undefined;
+            const path = endpoint.path(&buffer) catch return false;
+            break :blk rest_link.validate(link, path, repository_id, .bounded_probe) catch return false;
+        } else false;
         var parsed = json(&wiping, &response) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return false,
@@ -518,67 +523,10 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
             if (count > total) return false;
         }
         if (result.count < watch.observation_page_size) {
-            const has_next = if (response.link) |link| std.mem.indexOf(u8, link, "; rel=\"next\"") != null else false;
             return !has_next and (if (expected) |total| count == total else true);
         }
     }
     return false;
-}
-
-fn validLinks(link: ?[]const u8, pr: watch.PrKey, head: watch.Digest, kind: Kind) bool {
-    if (link == null) return true;
-    var buffer: [512]u8 = undefined;
-    const prefix = switch (kind) {
-        .reviews => std.fmt.bufPrint(&buffer, "/repos/{s}/{s}/pulls/{d}/reviews?", .{ pr.owner, pr.repo, pr.number }),
-        .runs => std.fmt.bufPrint(&buffer, "/repos/{s}/{s}/commits/{s}/check-runs?", .{ pr.owner, pr.repo, std.fmt.bytesToHex(head, .lower) }),
-        .statuses => std.fmt.bufPrint(&buffer, "/repos/{s}/{s}/commits/{s}/status?", .{ pr.owner, pr.repo, std.fmt.bytesToHex(head, .lower) }),
-    } catch return false;
-    var entries: rest_link.Iterator = .{ .remaining = link };
-    while (entries.next() catch return false) |entry| {
-        const url = entry.target;
-        if (!std.mem.startsWith(u8, url, prefix)) return false;
-        const query = url[prefix.len..];
-        var parts = std.mem.splitScalar(u8, query, '&');
-        var per_page = false;
-        var page_number = false;
-        var all_runs = false;
-        while (parts.next()) |part| {
-            if (std.mem.eql(u8, part, std.fmt.comptimePrint("per_page={d}", .{watch.observation_page_size})) and !per_page) {
-                per_page = true;
-            } else if (std.mem.startsWith(u8, part, "page=") and !page_number) {
-                _ = rest_link.pageNumber(u16, part[5..]) orelse return false;
-                page_number = true;
-            } else if (kind == .runs and std.mem.eql(u8, part, "filter=all") and !all_runs) {
-                all_runs = true;
-            } else return false;
-        }
-        if (!per_page or !page_number or (kind == .runs and !all_runs)) return false;
-    }
-    return true;
-}
-
-test "PRW-6 pagination links stay on the approved endpoint" {
-    const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = 5 };
-    const head: watch.Digest = @splat(0);
-    try std.testing.expect(validLinks(null, pr, head, .reviews));
-    try std.testing.expect(validLinks("<https://api.github.com/repos/org/repo/pulls/5/reviews?page=2&per_page=100>; rel=\"next\"", pr, head, .reviews));
-    try std.testing.expect(validLinks("<https://api.github.com/repos/org/repo/pulls/5/reviews?per_page=100&page=2>; rel=\"next\"", pr, head, .reviews));
-    try std.testing.expect(validLinks("<https://api.github.com/repos/org/repo/commits/0000000000000000000000000000000000000000/check-runs?per_page=100&page=2&filter=all>; rel=\"next\"", pr, head, .runs));
-    try std.testing.expect(validLinks("<https://api.github.com/repos/org/repo/commits/0000000000000000000000000000000000000000/check-runs?filter=all&page=2&per_page=100>; rel=\"next\"", pr, head, .runs));
-    try std.testing.expect(!validLinks("<https://api.github.com/repos/org/repo/commits/0000000000000000000000000000000000000000/check-runs?per_page=100&page=2>; rel=\"next\"", pr, head, .runs));
-    try std.testing.expect(!validLinks("<https://api.github.com/repos/org/repo/commits/0000000000000000000000000000000000000000/check-runs?per_page=100&page=2&filter=latest>; rel=\"next\"", pr, head, .runs));
-    const bad = [_][]const u8{
-        "<https://evil.example/repos/org/repo/pulls/5/reviews?per_page=100&page=2>; rel=\"next\"",
-        "<https://api.github.com/repos/org/other/pulls/5/reviews?per_page=100&page=2>; rel=\"next\"",
-        "<https://api.github.com/repos/org/repo/pulls/5/reviews?per_page=100&page=2&access_token=x>; rel=\"next\"",
-        "<https://api.github.com/repos/org/repo/pulls/5/reviews?per_page=100&page=0>; rel=\"next\"",
-        "<https://api.github.com/repos/org/repo/pulls/5/reviews?per_page=100&page=+2>; rel=\"next\"",
-        "<https://api.github.com/repos/org/repo/pulls/5/reviews?page=2&per_page=100&page=3>; rel=\"next\"",
-        "<https://api.github.com/repos/org/repo/pulls/5/reviews?page=2&per_page=100&per_page=100>; rel=\"next\"",
-        "<https://api.github.com/repos/org/repo/pulls/5/reviews?page=2&per_page=100&filter=all>; rel=\"next\"",
-        "<https://api.github.com/repos/org/repo/pulls/5/reviews?per_page=100&page=2>; rel=\"other\"",
-    };
-    for (bad) |link| try std.testing.expect(!validLinks(link, pr, head, .reviews));
 }
 
 test "PRW-15 rate limits expose only bounded retry times" {
@@ -652,6 +600,8 @@ const Fixture = struct {
     mode: Mode,
     full_page: []const u8,
     check_pages: []const []const u8 = &.{},
+    pull_body: ?[]const u8 = null,
+    links: [3]?[]const u8 = @splat(null),
     pr_calls: usize = 0,
     review_calls: usize = 0,
     check_calls: usize = 0,
@@ -670,7 +620,7 @@ const Fixture = struct {
             .identity => .{ .body = "{\"login\":\"Alice\"}" },
             .pr => blk: {
                 self.pr_calls += 1;
-                break :blk .{ .body = if (self.mode == .stale and self.pr_calls == 2) pr_b else pr_a };
+                break :blk .{ .body = if (self.mode == .stale and self.pr_calls == 2) pr_b else self.pull_body orelse pr_a };
             },
             .check_runs => |request| blk: {
                 self.check_calls += 1;
@@ -679,14 +629,14 @@ const Fixture = struct {
                 if (self.mode == .rate_limited) break :blk .{ .status = 429, .body = "", .retry_after = "30" };
                 if (self.mode == .checks_limit) break :blk .{ .body = self.check_pages[request.page - 1] };
                 if (self.mode == .oversized_page) break :blk .{ .body = self.check_pages[self.check_pages.len - 1] };
-                break :blk .{ .body = "{\"total_count\":0,\"check_runs\":[]}" };
+                break :blk .{ .body = "{\"total_count\":0,\"check_runs\":[]}", .link = self.links[0] };
             },
-            .status => .{ .body = if (self.mode == .partial) "{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"total_count\":1,\"statuses\":[]}" else "{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"total_count\":0,\"statuses\":[]}" },
+            .status => .{ .body = if (self.mode == .partial) "{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"total_count\":1,\"statuses\":[]}" else "{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"total_count\":0,\"statuses\":[]}", .link = self.links[1] },
             .reviews => blk: {
                 self.review_calls += 1;
                 if (self.mode == .redirected) break :blk .{ .status = 302, .body = "" };
                 if (self.mode == .pages) break :blk .{ .body = self.full_page };
-                break :blk .{ .body = "[]" };
+                break :blk .{ .body = "[]", .link = self.links[2] };
             },
         };
     }
@@ -757,6 +707,45 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
         var graphql_backoff: SourceBackoff = .{};
         try std.testing.expectError(expected, fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &graphql_backoff, &retry));
         if (mode == .rate_limited) try std.testing.expect(retry != null);
+    }
+}
+
+test "PRW-6 mandatory pagination trusts a numeric repository only from the requested pull" {
+    const a = std.testing.allocator;
+    const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = 1 };
+    const secret: transport.Secret = .{ .bytes = &.{} };
+    const deadline = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var metadata_sets: watch.MetadataSets = undefined;
+    var graphql_backoff: SourceBackoff = .{};
+    const common = "\"head\":{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"state\":\"open\",\"draft\":false,\"merged_at\":null,\"requested_reviewers\":[],\"requested_teams\":[]";
+    const checked = "{\"number\":1,\"base\":{\"repo\":{\"id\":10}}," ++ common ++ "}";
+    const cases = [_]struct { body: []const u8, repository: []const u8, relation: []const u8 = "last", complete: bool }{
+        .{ .body = checked, .repository = "/repositories/10", .complete = true },
+        .{ .body = checked, .repository = "/repositories/10", .relation = "next", .complete = false },
+        .{ .body = checked, .repository = "/repositories/20", .complete = false },
+        .{ .body = "{\"number\":2,\"base\":{\"repo\":{\"id\":10}}," ++ common ++ "}", .repository = "/repositories/10", .complete = false },
+        .{ .body = "{\"number\":1,\"base\":{\"repo\":{\"id\":0}}," ++ common ++ "}", .repository = "/repositories/0", .complete = false },
+        .{ .body = "{" ++ common ++ "}", .repository = "/repos/Org/RePo", .complete = true },
+    };
+    for (cases) |case| {
+        var fixture: Fixture = .{ .mode = .normal, .full_page = "[]", .pull_body = case.body };
+        const targets = [_][]const u8{
+            "/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/check-runs?filter=all&per_page=100&page=1",
+            "/commits/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/status?per_page=100&page=1",
+            "/pulls/1/reviews?per_page=100&page=1",
+        };
+        var buffers: [targets.len][256]u8 = undefined;
+        for (targets, &buffers, &fixture.links) |target, *buffer, *link| {
+            link.* = try std.fmt.bufPrint(buffer, "<https://api.github.com{s}{s}>; rel=\"{s}\"", .{ case.repository, target, case.relation });
+        }
+        var retry: ?i64 = null;
+        var result = try fetchInternal(false, &fixture, a, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &graphql_backoff, &retry);
+        defer result.deinit(a);
+        const expected: watch.Coverage = if (case.complete) .complete else .partial;
+        try std.testing.expectEqual(expected, result.observation.runs_coverage);
+        try std.testing.expectEqual(expected, result.observation.statuses_coverage);
+        try std.testing.expectEqual(expected, result.observation.reviews_coverage);
     }
 }
 
