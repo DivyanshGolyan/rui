@@ -15,7 +15,7 @@ const Statement = engine.Statement;
 
 const Sqlite = @This();
 
-const max_result_columns = 50;
+const max_result_columns = 51;
 
 const column_limit = blk: {
     var widest: usize = max_result_columns;
