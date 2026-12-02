@@ -248,9 +248,10 @@ def chat_footer_shown(frame):
 
 
 def overview_selected(capture, label):
-    """Whether the overview's selection is on `label`. The selection is the tint alone (never bold), so the label's
-    first cell must be painted unlike the gap after the Chats tab. A label on the tab row (a tab or the
-    `+` new-chat mark) is read there; any other label is its first drawn match."""
+    """Whether the overview's selection is on `label`. A row's selection is the tint alone (never bold), so the
+    label's first cell must be painted unlike the gap after the Chats tab; a control on the tab row (a tab or the
+    `+` new-chat mark) shows the keyboard cursor as an underline instead. A label on the tab row is read there; any
+    other label is its first drawn match."""
     for row, cells in zip(capture.completed.splitlines(), capture.completed_cells):
         start = row.find("Chats")
         if start < 0 or "Archived" not in row:
@@ -259,7 +260,7 @@ def overview_selected(capture, label):
         assert ground.data == " ", "overview tab gap was not rendered"
         at = row.rfind(label)
         cell = cells[at] if at >= 0 else capture.style(label)
-        return cell is not None and (cell.bg, cell.reverse) != (ground.bg, ground.reverse)
+        return cell is not None and ((cell.bg, cell.reverse) != (ground.bg, ground.reverse) or cell.underline != 0)
     return False
 
 
