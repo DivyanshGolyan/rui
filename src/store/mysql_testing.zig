@@ -12,7 +12,6 @@ const Bounded = @import("../bounded.zig").Bounded;
 const rsql = @import("rsql.zig");
 const protocol = @import("../protocol.zig");
 const os = @import("os");
-const change_ring = @import("../change_ring.zig");
 const dialect = @import("mysql_dialect_check.zig");
 pub var mutex: std.Io.Mutex = .init;
 var root: wire.Connection = undefined;
@@ -279,38 +278,17 @@ fn readU64(source: *wire.Connection) !u64 {
     return result orelse error.QueryFailed;
 }
 
-pub fn clearTouchOracleForTesting(storage: *Store) void {
-    mutex.lockUncancelable(std.testing.io);
-    defer mutex.unlock(std.testing.io);
-    _ = connection() catch @panic("touch oracle connection failed");
-    var buffer: [128]u8 = undefined;
-    run(std.fmt.bufPrint(&buffer, "DELETE FROM {s}_oracle.touched_oracle", .{database(storage)}) catch unreachable) catch @panic("touch oracle clear failed");
+/// The engine-side touch oracle (`engine/Mysql.zig`) queries through this root connection under this lock.
+pub fn touchOracle() @import("Store.zig").TestingOracle {
+    return .{ .lock = lockRoot, .unlock = unlockRoot, .connection = connection };
 }
 
-pub fn untouchedForTesting(storage: *Store, touched: *const change_ring.Touched) ?change_ring.Id {
+fn lockRoot() void {
     mutex.lockUncancelable(std.testing.io);
-    defer mutex.unlock(std.testing.io);
-    _ = connection() catch @panic("touch oracle connection failed");
-    var buffer: [160]u8 = undefined;
-    root.query(std.fmt.bufPrint(&buffer, "SELECT DISTINCT session_ref FROM {s}_oracle.touched_oracle WHERE session_ref IS NOT NULL", .{database(storage)}) catch unreachable) catch @panic("touch oracle query failed");
-    const Row = struct { session: @import("../bounded.zig").Bounded(6) };
-    var columns: rows.Columns(Row) = undefined;
-    var missing: ?change_ring.Id = null;
-    while (!root.isReady()) switch (root.next() catch @panic("touch oracle read failed")) {
-        .columns => |n| columns = rows.readColumns(Row, &root, n) catch @panic("touch oracle columns failed"),
-        .row => {
-            var row: Row = undefined;
-            rows.decodeRow(Row, &columns, &root, &row) catch @panic("touch oracle row failed");
-            if (!touched.contains(row.session.slice())) {
-                var id: change_ring.Id = @splat('?');
-                @memcpy(id[0..row.session.len], row.session.slice());
-                missing = id;
-            }
-        },
-        .err => @panic("touch oracle refused"),
-        else => {},
-    };
-    return missing;
+}
+
+fn unlockRoot() void {
+    mutex.unlock(std.testing.io);
 }
 
 pub fn storeRawExec(storage: *Store, sql: []const u8) !void {

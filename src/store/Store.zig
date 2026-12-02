@@ -1939,6 +1939,14 @@ pub const SettlementTrace = struct {
 
 pub const AttemptBinding = attempt.AttemptBinding;
 
+/// Test-only touch oracle: the test layer's root connection and its lock, read by the MySQL engine at open.
+pub const TestingOracle = struct {
+    /// Takes and releases the test layer's lock on the shared root connection.
+    lock: *const fn () void,
+    unlock: *const fn () void,
+    connection: *const fn () anyerror!*mysql_connection.Connection,
+};
+
 pub const OpenOptions = struct {
     served: provider_route.Served = provider_route.builtIns(.endpoint),
     instance: ?[16]u8 = null,
@@ -1948,6 +1956,8 @@ pub const OpenOptions = struct {
     identity_mismatch: ?*store_schema.IdentityMismatch = null,
     migration_notice: ?store_schema.MigrationNotice = null,
     host_tool_set: ?*const tool_record.HostToolSet = &tool_record.built_in_tool_set,
+    /// Test-only: installed into the MySQL engine at open, before any open-time write.
+    testing_oracle: if (@import("builtin").is_test) ?TestingOracle else void = if (@import("builtin").is_test) null else {},
 };
 
 pub const Target = union(Kind) {
@@ -2425,7 +2435,7 @@ pub fn untouchedForTesting(self: *Store) ?change_ring.Id {
     if (self.touched.everything) return null;
     return switch (self.engine) {
         .sqlite => |*s| s.untouchedForTesting(&self.touched),
-        .mysql => @import("mysql_testing.zig").untouchedForTesting(self, &self.touched),
+        .mysql => |*m| m.untouchedForTesting(&self.touched),
     };
 }
 
@@ -2433,7 +2443,7 @@ fn clearTouchOracleForTesting(self: *Store) void {
     if (!@import("builtin").is_test) @compileError("test-only oracle");
     switch (self.engine) {
         .sqlite => |*s| s.clearTouchOracleForTesting(),
-        .mysql => @import("mysql_testing.zig").clearTouchOracleForTesting(self),
+        .mysql => |*m| m.clearTouchOracleForTesting(),
     }
 }
 

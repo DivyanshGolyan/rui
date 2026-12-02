@@ -452,7 +452,12 @@ pub fn openMysql(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options:
 
 /// Open a Store on the pooled MySQL database `name`, which mysql_testing has prepared.
 pub fn openMysqlDatabase(storage: *Store, io: std.Io, name: []const u8, selector: []const u8, options: TestingStoreOptions) !void {
-    return opening.openTarget(storage, io, try mysql_testing.target(name), selector, .{ .served = options.served, .host_tool_set = options.host_tool_set });
+    return openMysqlTarget(storage, io, try mysql_testing.target(name), selector, options);
+}
+
+/// Open a Store on any MySQL `target` with the touch oracle installed, so the Store's enter and release checks run in tests.
+pub fn openMysqlTarget(storage: *Store, io: std.Io, target: store_core.Target, selector: []const u8, options: TestingStoreOptions) !void {
+    return opening.openTarget(storage, io, target, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set, .testing_oracle = mysql_testing.touchOracle() });
 }
 
 pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: TestingStoreOptions) !void {

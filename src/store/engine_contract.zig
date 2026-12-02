@@ -1549,7 +1549,7 @@ fn sh109_store_mysql_touch_oracle_observes_and_clears() !void {
     const missing = store_core.untouchedForTesting(&storage);
     try std.testing.expectEqual(true, missing != null);
     try std.testing.expectEqualStrings(session.slice(), &missing.?);
-    mt.clearTouchOracleForTesting(&storage);
+    storage.engine.mysql.clearTouchOracleForTesting();
     try std.testing.expect(storage.engine.inTransaction());
     try std.testing.expect(store_core.untouchedForTesting(&storage) == null);
     try store_core.rollbackAfterError(&storage, .{});

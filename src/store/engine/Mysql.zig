@@ -11,6 +11,7 @@ const content = @import("mysql_content.zig");
 const mysql_open = @import("mysql_open.zig");
 const pass_plan = @import("../pass_plan.zig");
 const mysql_commit = @import("mysql_commit.zig");
+const change_ring = @import("../../change_ring.zig");
 const Mysql = @This();
 const Failure = engine.Failure;
 const allocator = std.heap.page_allocator;
@@ -50,6 +51,7 @@ pub const State = struct {
     doublewrite: Bounded(32) = .{},
     store_id: [32]u8 = undefined,
     testing_database: if (is_test) [40]u8 else void = if (is_test) @splat(0) else {},
+    testing_oracle: if (is_test) ?Store.TestingOracle else void = if (is_test) null else {},
     fence_result: u8 = 0,
     login: ?Login = null,
     connection_id: u64 = 0,
@@ -142,6 +144,7 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
     if (@import("builtin").is_test) {
         if (options.database.len >= state.testing_database.len) return error.MysqlConfigTooLong;
         @memcpy(state.testing_database[0..options.database.len], options.database);
+        state.testing_oracle = store_options.testing_oracle;
     }
     try state.connection.open(options, &refusal);
     const opened = try @import("mysql_open.zig").open(&state.connection, io, .{ .database = options.database, .found_schema_version = store_options.found_schema_version }, selector);
@@ -151,6 +154,66 @@ pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_optio
     state.commit_seq = opened.commit_seq;
     state.connection_id = opened.connection_id;
     return .{ .state = state };
+}
+
+fn touchOracle(self: *const Mysql) Store.TestingOracle {
+    if (!is_test) @compileError("test-only touch oracle");
+    return self.state.testing_oracle orelse @panic("touch oracle not installed");
+}
+
+fn testingDatabase(self: *const Mysql) []const u8 {
+    return std.mem.sliceTo(&self.state.testing_database, 0);
+}
+
+fn drainClear(source: *wire.Connection) void {
+    var failed = false;
+    while (!source.isReady()) switch (source.next() catch @panic("touch oracle clear failed")) {
+        .err => |err| {
+            std.debug.print("MySQL fixture error {d}: {s}\n", .{ err.code, err.message });
+            failed = true;
+        },
+        else => {},
+    };
+    if (failed) @panic("touch oracle clear failed");
+}
+
+pub fn clearTouchOracleForTesting(self: *Mysql) void {
+    const oracle = self.touchOracle();
+    oracle.lock();
+    defer oracle.unlock();
+    const root = oracle.connection() catch @panic("touch oracle connection failed");
+    var buffer: [128]u8 = undefined;
+    const sql = std.fmt.bufPrint(&buffer, "DELETE FROM {s}_oracle.touched_oracle", .{self.testingDatabase()}) catch unreachable;
+    root.query(sql) catch @panic("touch oracle clear failed");
+    drainClear(root);
+}
+
+pub fn untouchedForTesting(self: *Mysql, touched: *const change_ring.Touched) ?change_ring.Id {
+    const oracle = self.touchOracle();
+    oracle.lock();
+    defer oracle.unlock();
+    const root = oracle.connection() catch @panic("touch oracle connection failed");
+    var buffer: [160]u8 = undefined;
+    const sql = std.fmt.bufPrint(&buffer, "SELECT DISTINCT session_ref FROM {s}_oracle.touched_oracle WHERE session_ref IS NOT NULL", .{self.testingDatabase()}) catch unreachable;
+    root.query(sql) catch @panic("touch oracle query failed");
+    const Row = struct { session: Bounded(6) };
+    var columns: row_decoder.Columns(Row) = undefined;
+    var missing: ?change_ring.Id = null;
+    while (!root.isReady()) switch (root.next() catch @panic("touch oracle read failed")) {
+        .columns => |n| columns = row_decoder.readColumns(Row, root, n) catch @panic("touch oracle columns failed"),
+        .row => {
+            var row: Row = undefined;
+            row_decoder.decodeRow(Row, &columns, root, &row) catch @panic("touch oracle row failed");
+            if (!touched.contains(row.session.slice())) {
+                var id: change_ring.Id = @splat('?');
+                @memcpy(id[0..row.session.len], row.session.slice());
+                missing = id;
+            }
+        },
+        .err => @panic("touch oracle refused"),
+        else => {},
+    };
+    return missing;
 }
 
 pub fn close(self: *Mysql) error{StoreCloseFailed}!void {

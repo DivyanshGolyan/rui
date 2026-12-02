@@ -1,4 +1,3 @@
-const opening = @import("opening.zig");
 const std = @import("std");
 const wire_version = @import("../wire_version.zig").wire_version;
 const rsql = @import("rsql.zig");
@@ -1353,7 +1352,7 @@ test "schema 70 MySQL migration updates the saved wire label and preserves ordin
     const config = (try rootConfig()).?;
     for (0..2) |_| {
         var storage: @import("Store.zig").Store = undefined;
-        try opening.openTarget(&storage, io, .{ .mysql = .{
+        try store_testing.openMysqlTarget(&storage, io, .{ .mysql = .{
             .address = .{ .unix_socket = config.socket },
             .user = "root",
             .password = config.password,
