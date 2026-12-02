@@ -7,7 +7,6 @@ pub const Cause = enum(u8) {
     body_failed,
     rejected_headers,
     encoded_response,
-    h2_refused,
     untrusted_peer,
     proxy_auth_required,
     proxy_refused,
@@ -38,6 +37,9 @@ pub const Lost = struct { cause: Cause, goaway_last_stream_id: ?u32 };
 
 /// The protocol a trusted https peer speaks, as chosen by ALPN.
 pub const Protocol = enum { h2, http1 };
+
+/// What a session showed about its origin's protocol: an h2 peer's stream limit, or an HTTP/1 peer.
+pub const Learned = union(enum) { nothing, h2: u32, http1 };
 
 pub const max_unprocessed_replays = 4;
 

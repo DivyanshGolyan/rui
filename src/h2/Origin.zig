@@ -1,5 +1,6 @@
 const std = @import("std");
 const h2 = @import("h2.zig");
+const policy = @import("policy.zig");
 const proxy = @import("proxy.zig");
 const Resolver = @import("Resolver.zig");
 const Waker = @import("os").Waker;
@@ -87,7 +88,7 @@ server_name: []const u8,
 authority: []const u8,
 port: u16,
 literal: ?Resolver.Address,
-learned_max_streams: ?u32,
+learned: policy.Learned = .nothing,
 via: ?*const Route,
 target: Target,
 lookup: SharedLookup = .{},
@@ -105,13 +106,28 @@ pub fn init(url: h2.Url, via: ?*const Route) Origin {
         .authority = url.authority,
         .port = url.port,
         .literal = literal,
-        .learned_max_streams = null,
         .via = tunnel,
         .target = if (tunnel) |route|
             .{ .host = route.host, .port = route.port, .pinned = route.pinned }
         else
             .{ .host = url.host, .port = url.port, .pinned = Resolver.Pinned.of(url.host, url.port) },
     };
+}
+
+pub fn learn(self: *Origin, fact: policy.Learned) void {
+    self.learned = fact;
+}
+
+pub fn maxStreams(self: *const Origin) ?u32 {
+    return switch (self.learned) {
+        .nothing => null,
+        .h2 => |streams| streams,
+        .http1 => 1,
+    };
+}
+
+pub fn cleartextProtocol(self: *const Origin) policy.Protocol {
+    return if (self.learned == .http1) .http1 else .h2;
 }
 
 pub fn address(self: *const Origin, index: u8) ?Resolver.Address {

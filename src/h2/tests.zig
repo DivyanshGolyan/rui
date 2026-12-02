@@ -814,20 +814,29 @@ test "a quiet connection is pinged, and one that never answers is dead" {
     }
 }
 
-test "a request that never left is settled once, as never sent" {
-    const harness = try Harness.create(.{ .peer = .{ .speak_http11 = true } });
-    defer harness.destroy();
-    var streams: [2]h2.Stream = @splat(.idle);
-    var sinks: [2][8]u8 = undefined;
-    for (&streams, &sinks) |*stream, *sink| try harness.launch(stream, bytesRequest(harness.endpoint, "x", sink));
-    try harness.runUntilFinished(2);
-    for (&streams) |*stream| {
-        try std.testing.expectEqual(h2.End{ .cause = .h2_refused, .request_sent = false }, try harness.collect(stream));
-        stream.deinit();
+test "EXR-124 a cleartext peer that answers the h2c preface in HTTP/1 is redialled as HTTP/1.1 and keeps it" {
+    const keep_alive = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const refusal = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    const Row = struct { peer: Peer.Options, streams: u32, status: u16, connections: u32 };
+    const rows = [_]Row{
+        .{ .peer = .{}, .streams = 1, .status = 200, .connections = 1 },
+        .{ .peer = .{ .tls = .none, .http1_reply = keep_alive }, .streams = 2, .status = 200, .connections = 2 },
+        .{ .peer = .{ .tls = .none, .http1_reply = refusal }, .streams = 1, .status = 403, .connections = 2 },
+    };
+    for (rows) |row| {
+        const harness = try Harness.create(.{ .peer = row.peer });
+        defer harness.destroy();
+        for (0..row.streams) |_| {
+            var stream: h2.Stream = .idle;
+            var sink: [8]u8 = undefined;
+            try harness.launch(&stream, bytesRequest(harness.endpoint, "1", &sink));
+            try harness.runUntilFinished(1);
+            try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+            try std.testing.expectEqual(@as(?u16, row.status), stream.status());
+            stream.deinit();
+        }
+        try std.testing.expectEqual(row.connections, harness.peer.seen.connections);
     }
-    try std.testing.expectEqual(@as(u32, 2), harness.receiver.retired);
-    try harness.runFor(20 * ns_per_ms);
-    try std.testing.expectEqual(@as(?*h2.Stream, null), harness.client.nextFinished());
 }
 
 test "a refused connection fails its streams as never sent" {

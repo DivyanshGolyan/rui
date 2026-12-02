@@ -313,14 +313,6 @@ test "refresh transport keeps not-sent evidence when the peer goes before it is 
     try std.testing.expect(answer.request_not_sent);
 }
 
-test "refresh transport keeps not-sent evidence when the peer does not speak HTTP/2" {
-    var answer: Response = .{};
-    const outcome, const saw = try RawPeer.exchangeWith("", preface, "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n", &answer);
-    try std.testing.expect(saw);
-    try std.testing.expectError(error.TransportFailed, outcome);
-    try std.testing.expect(answer.request_not_sent);
-}
-
 test "refresh transport retains sent evidence when the peer loses its reply" {
     var answer: Response = .{};
     const outcome, const saw = try RawPeer.exchangeWith(&empty_settings, "synthetic", "", &answer);
