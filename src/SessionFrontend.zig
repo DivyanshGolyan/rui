@@ -18,6 +18,7 @@ const ActionConsent = @import("ActionConsent.zig");
 const PermissionCard = @import("PermissionCard.zig");
 const Palette = @import("Palette.zig");
 const SessionChrome = @import("SessionChrome.zig");
+const ActivityBlock = @import("ActivityBlock.zig");
 const viewport = @import("ConversationViewport.zig");
 const style = @import("widget_style.zig");
 const session_chrome = @import("session_chrome.zig");
@@ -155,6 +156,7 @@ live: struct {
     queued_line: ?queued_line.Shown = null,
 } = .{},
 new_below: usize = 0,
+open_group: @import("activity_group.zig").OpenGroup = .{},
 expansion: struct {
     queued: union(enum) { none, after_frame, ready: OpenRequest } = .none,
     reading: ?OpenRequest = null,
@@ -897,6 +899,14 @@ fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !
     try self.afterInput(ctx);
 }
 
+fn appGroup(raw: *anyopaque, ctx: *vxfw.EventContext, operation: u64) !void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    if (self.presence != .here or self.pagePlace() == .elsewhere) return;
+    self.open_group = self.open_group.clicked(operation);
+    ctx.redraw = true;
+    try self.afterInput(ctx);
+}
+
 fn appRetry(raw: *anyopaque, ctx: *vxfw.EventContext) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.retryable() == null) return;
@@ -1327,6 +1337,8 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
             .queued = self.queueWaiting(presentation.durable),
             .local_queued = local_waiting,
             .queued_note = if (local_preview) message_note else null,
+            .open_group = self.open_group,
+            .on_group = .{ .userdata = self, .on_group = appGroup },
             .method = caps.width,
             .styles = .{ .ink = style.of(caps, .{ .colour = .ink }), .normal = normal, .quiet = quiet, .attention = attention, .failure = failure, .colour = self.colour, .colours = style.colours(caps) },
         },
@@ -7273,6 +7285,42 @@ test "App Session shows one tail row above the input: while the model thinks, ca
     self.live.work.actions.stop = false;
     const idle = try fixture.rows();
     try std.testing.expect(ChromeFixture.find(&idle, "◝") == null and ChromeFixture.find(&idle, "+") == null);
+}
+
+test "App Session tail click opens its batch group and a click on the group closes it" {
+    var fixture: ChromeFixture = undefined;
+    try fixture.init();
+    defer fixture.deinit();
+    const self = fixture.self;
+    const calls = [_]View.Live.Entry{ ChromeFixture.call(9, 1, "Grep other"), ChromeFixture.call(7, 2, "Read a.zig"), ChromeFixture.call(7, 3, "Read b.zig") };
+    for (calls, 0..) |entry, index| self.live.view.entries[index] = entry;
+    self.live.view.count = calls.len;
+    self.live.view.total = calls.len;
+    const Rows = struct {
+        fn has(shown: *const [24][]const u8, text: []const u8) bool {
+            for (shown) |line| if (std.mem.indexOf(u8, line, text) != null) return true;
+            return false;
+        }
+    };
+    const closed = try fixture.rows();
+    try std.testing.expect(Rows.has(&closed, "Read b.zig"));
+    try std.testing.expect(!Rows.has(&closed, "Read a.zig"));
+    const arena = fixture.arena.allocator();
+    const Pointer = @import("testing/app_events.zig");
+    const tail_frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
+    const tail = screenTextPoint(tail_frame, "Read b.zig", 0, 0) orelse return error.MissingTailRow;
+    try Pointer.mouse(&fixture.ctx, tail_frame, .{ .col = tail.col, .row = tail.row, .button = .left, .type = .press, .mods = .{} });
+    try std.testing.expectEqual(@as(?u64, 7), self.open_group.operation);
+    const open = try fixture.rows();
+    try std.testing.expect(Rows.has(&open, "Read a.zig"));
+    try std.testing.expect(Rows.has(&open, "Read b.zig"));
+    const group_frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
+    const member = screenTextPoint(group_frame, "Read a.zig", 0, 0) orelse return error.MissingGroupRow;
+    try Pointer.mouse(&fixture.ctx, group_frame, .{ .col = member.col, .row = member.row, .button = .left, .type = .press, .mods = .{} });
+    try std.testing.expectEqual(@as(?u64, null), self.open_group.operation);
+    const reclosed = try fixture.rows();
+    try std.testing.expect(!Rows.has(&reclosed, "Read a.zig"));
+    try std.testing.expect(Rows.has(&reclosed, "Read b.zig"));
 }
 
 fn queuedPresentation() !void {
