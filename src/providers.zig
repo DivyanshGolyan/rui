@@ -34,7 +34,7 @@ pub const Connected = struct {
         label_len: usize = 0,
         codec: provider_name.Codec = .@"openai-responses/2",
         web_search: bool = false,
-        live_list: bool = false,
+        list: ?Listing = null,
         url: [max_url_bytes]u8 = undefined,
         url_len: usize = 0,
         key: secret_value.Key = .{},
@@ -51,13 +51,13 @@ pub const Connected = struct {
         label: []const u8,
         codec: provider_name.Codec,
         web_search: bool,
-        live_list: bool = false,
+        list: ?Listing = null,
     };
 
     pub fn add(self: *Connected, name: connection.Name, presentation: Presentation, url: []const u8, key: []const u8, fixture: bool) error{ServedFull}!*Entry {
         if (self.len == self.entries.len) return error.ServedFull;
         const entry = &self.entries[self.len];
-        entry.* = .{ .name = name, .codec = presentation.codec, .web_search = presentation.web_search, .live_list = presentation.live_list, .fixture = fixture };
+        entry.* = .{ .name = name, .codec = presentation.codec, .web_search = presentation.web_search, .list = presentation.list, .fixture = fixture };
         if (presentation.label.len > connection.max_label_bytes or url.len > max_url_bytes) return error.ServedFull;
         @memcpy(entry.label[0..presentation.label.len], presentation.label);
         entry.label_len = presentation.label.len;
@@ -118,7 +118,7 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
             .label = entry.label[0..entry.label_len],
             .codec = entry.codec,
             .web_search = entry.web_search,
-            .live_list = entry.live_list,
+            .list = entry.list,
             .policy = policy,
         }) catch unreachable;
     }
@@ -126,20 +126,21 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
         if (connectedFind(connected, named)) {} else if (@field(settings.providers.entries, @tagName(named))) |*entry| {
             const target = if (entry.endpoint) |*url| url.slice() else endpoint(named);
             const fixture = @import("host_settings.zig").fixtureEndpoint(settings, target);
+            const credential: Credential = if (entry.unauthenticated.value) .none else switch (comptime named.facts().credential) {
+                .api_key => .{ .key_file = .{ .key = entry.key.value(), .fixture = fixture } },
+                .sign_in => switch (named) {
+                    .codex => .{ .chatgpt_device = .{ .path = entry.credential_file.?.slice(), .refresh = if (fixture) .synthetic else .issuer } },
+                    .chatgpt => .{ .chatgpt_plan = .{ .path = entry.credential_file.?.slice(), .refresh = if (fixture and entry.token_endpoint != null) .{ .fixture_endpoint = entry.token_endpoint.?.slice() } else .issuer } },
+                    .openai => unreachable,
+                },
+            };
             result.table.set(provider_route.nameOf(named), .{
                 .endpoint = target,
-                .credential = if (entry.unauthenticated.value) .none else switch (comptime named.facts().credential) {
-                    .api_key => .{ .key_file = .{ .key = entry.key.value(), .fixture = fixture } },
-                    .sign_in => switch (named) {
-                        .codex => .{ .chatgpt_device = .{ .path = entry.credential_file.?.slice(), .refresh = if (fixture) .synthetic else .issuer } },
-                        .chatgpt => .{ .chatgpt_plan = .{ .path = entry.credential_file.?.slice(), .refresh = if (fixture and entry.token_endpoint != null) .{ .fixture_endpoint = entry.token_endpoint.?.slice() } else .issuer } },
-                        .openai => unreachable,
-                    },
-                },
+                .credential = credential,
                 .label = named.facts().shown,
                 .codec = named.facts().codec,
                 .web_search = named.runsTool("web_search"),
-                .live_list = named.facts().model_list == .live,
+                .list = if (named.facts().model_list == .live) credential.listing() else null,
             }) catch unreachable;
         }
     }
@@ -377,7 +378,7 @@ pub const Served = struct {
     label: []const u8 = "",
     codec: provider_name.Codec = .@"openai-responses/2",
     web_search: bool = false,
-    live_list: bool = false,
+    list: ?Listing = null,
     policy: ?*const connection.Connection = null,
 };
 
@@ -437,7 +438,7 @@ pub const Providers = struct {
         const index = slot.connectionIndex() orelse return null;
         if (index >= self.table.len) return null;
         const entry = &self.table.values[index];
-        if (!entry.live_list or entry.credential.listing() == null or responsesBase(entry.endpoint) == null) return null;
+        if (entry.list == null or responsesBase(entry.endpoint) == null) return null;
         return .{ .name = self.table.names[index], .served = entry };
     }
 
@@ -728,20 +729,29 @@ test "each route says how its model list reads, and a provider's list is live on
     for (std.enums.values(Provider)) |name| try std.testing.expect(providers.liveList(provider_route.nameOf(name)) == null);
     try std.testing.expectEqual(@as(usize, 0), providers.liveLists());
     providers.table.set(provider_route.nameOf(.codex), .{ .endpoint = endpoint(.codex), .credential = device }) catch unreachable;
-    providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = endpoint(.openai), .credential = keyed, .live_list = true }) catch unreachable;
-    providers.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = endpoint(.chatgpt), .credential = plan, .live_list = true }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = endpoint(.openai), .credential = keyed, .list = .openai }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = endpoint(.chatgpt), .credential = plan, .list = .chatgpt_plan }) catch unreachable;
     try std.testing.expect(providers.liveList(provider_route.nameOf(.codex)) == null);
     try std.testing.expectEqual(providers.get(provider_route.nameOf(.openai)).?, providers.liveList(provider_route.nameOf(.openai)).?);
     try std.testing.expectEqual(providers.get(provider_route.nameOf(.chatgpt)).?, providers.liveList(provider_route.nameOf(.chatgpt)).?);
     try std.testing.expectEqual(@as(usize, 2), providers.liveLists());
-    providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = .none, .live_list = true }) catch unreachable;
-    providers.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = "http://127.0.0.1:9/chat", .credential = plan, .live_list = true }) catch unreachable;
+    // A route with no list format is never listed, whatever its credential.
+    providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = .none, .list = null }) catch unreachable;
+    providers.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = "http://127.0.0.1:9/chat", .credential = plan, .list = .chatgpt_plan }) catch unreachable;
     try std.testing.expect(providers.liveList(provider_route.nameOf(.openai)) == null and providers.liveList(provider_route.nameOf(.chatgpt)) == null);
+    providers.table.set(provider_route.nameOf(.codex), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = keyed, .list = null }) catch unreachable;
+    try std.testing.expect(providers.liveList(provider_route.nameOf(.codex)) == null);
+    try std.testing.expectEqual(@as(usize, 0), providers.liveLists());
+    // A keyless route lists by the format it names, not by its credential.
+    providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = .none, .list = .openai }) catch unreachable;
+    try std.testing.expectEqual(providers.get(provider_route.nameOf(.openai)).?, providers.liveList(provider_route.nameOf(.openai)).?);
+    try std.testing.expectEqual(@as(usize, 1), providers.liveLists());
+    providers.table.set(provider_route.nameOf(.openai), .{ .endpoint = "http://127.0.0.1:9/responses", .credential = .none, .list = null }) catch unreachable;
     try std.testing.expectEqual(@as(usize, 0), providers.liveLists());
 
     const alpha = connection.Name.parse("alpha").?;
     const beta = connection.Name.parse("beta").?;
-    providers.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = keyed, .live_list = true }) catch unreachable;
+    providers.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = keyed, .list = .openai }) catch unreachable;
     providers.table.set(beta, .{ .endpoint = "https://beta.example/v1/responses", .credential = keyed }) catch unreachable;
     try std.testing.expectEqual(providers.get(alpha).?, providers.liveList(alpha).?);
     try std.testing.expect(providers.liveList(beta) == null);
@@ -754,7 +764,7 @@ test "fromSettings serves each key connection at its own URL with its own key, a
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
     var connected: Connected = .{};
-    const presentation: Connected.Presentation = .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false, .live_list = true };
+    const presentation: Connected.Presentation = .{ .label = "Alpha", .codec = .@"openai-responses/2", .web_search = false, .list = .openai };
     _ = try connected.add(connection.Name.parse("alpha").?, presentation, "https://alpha.example/v1/responses", "sk-alpha-key", false);
     _ = try connected.add(connection.Name.parse("beta").?, .{ .label = "Beta", .codec = .@"openai-responses/2", .web_search = false }, "https://beta.example/v1/responses", "sk-beta-key", false);
     defer connected.wipe();
@@ -767,21 +777,34 @@ test "fromSettings serves each key connection at its own URL with its own key, a
     try std.testing.expectEqualStrings("sk-beta-key", served.get(connection.Name.parse("beta").?).?.credential.key_file.key);
     try std.testing.expect(served.get(connection.Name.parse("gamma").?) == null);
     try std.testing.expectEqual(protocol.Route.key_file, served.served().route("alpha"));
-    try std.testing.expect(alpha.live_list and !served.get(connection.Name.parse("beta").?).?.live_list);
+    try std.testing.expect(alpha.list == .openai and served.get(connection.Name.parse("beta").?).?.list == null);
     try std.testing.expectEqual(@as(usize, 1), served.liveLists());
 }
 
-test "a keyless connected entry yields the none credential, which sends no header" {
+test "a keyless connected entry yields the none credential, which sends no header, and lists by its presentation's format" {
     var settings: @import("host_settings.zig").Settings = .{};
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
     var connected: Connected = .{};
     defer connected.wipe();
-    try connected.addKeyless(connection.Name.parse("gateway").?, .{ .label = "Gateway", .codec = .@"openai-responses/2", .web_search = false }, "http://localhost:42069/v1/responses", false);
+    try connected.addKeyless(connection.Name.parse("gateway").?, .{ .label = "Gateway", .codec = .@"openai-responses/2", .web_search = false, .list = .openai }, "http://localhost:42069/v1/responses", false);
     const served = fromSettings(&settings, &connected);
     const gateway = served.get(connection.Name.parse("gateway").?).?;
     try std.testing.expectEqual(@as(std.meta.Tag(Credential), .none), std.meta.activeTag(gateway.credential));
     try std.testing.expectEqualStrings("http://localhost:42069/v1/responses", gateway.endpoint);
     try std.testing.expectEqual(protocol.Route.endpoint, served.served().route("gateway"));
+    try std.testing.expectEqual(gateway, served.liveList(connection.Name.parse("gateway").?).?);
+    try std.testing.expectEqual(@as(usize, 1), served.liveLists());
+}
+
+test "a built-in route lists by its credential only when the credential is authenticated" {
+    var settings: @import("host_settings.zig").Settings = .{};
+    inline for (std.enums.values(Provider)) |named| if (named != .openai) {
+        @field(settings.providers.entries, @tagName(named)) = null;
+    };
+    settings.providers.entries.openai.?.unauthenticated.value = true;
+    try std.testing.expectEqual(@as(?Listing, null), fromSettings(&settings, &no_connected).get(provider_route.nameOf(.openai)).?.list);
+    settings.providers.entries.openai.?.unauthenticated.value = false;
+    try std.testing.expectEqual(@as(?Listing, .openai), fromSettings(&settings, &no_connected).get(provider_route.nameOf(.openai)).?.list);
 }
 
 test "two named sign-ins serve their own records and routes, apart from a key connection" {
@@ -789,7 +812,7 @@ test "two named sign-ins serve their own records and routes, apart from a key co
     inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
     var connected: Connected = .{};
     defer connected.wipe();
-    const presentation: Connected.Presentation = .{ .label = "Work", .codec = .@"openai-responses/3", .web_search = true, .live_list = true };
+    const presentation: Connected.Presentation = .{ .label = "Work", .codec = .@"openai-responses/3", .web_search = true, .list = .chatgpt_plan };
     try connected.addSignIn(connection.Name.parse("work").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .plan, "/records/work.json", false);
     try connected.addSignIn(connection.Name.parse("personal").?, presentation, "https://chatgpt.example/backend-api/codex/responses", .plan, "/records/personal.json", false);
     try connected.addSignIn(connection.Name.parse("device").?, .{ .label = "Device", .codec = .@"openai-responses/2", .web_search = false }, "https://chatgpt.example/backend-api/codex/responses", .device, "/records/device.json", true);

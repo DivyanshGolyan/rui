@@ -786,7 +786,11 @@ pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, 
             .label = served.label,
             .codec = resolved.codec,
             .web_search = if (served.endpointFor(.responses)) |endpoint| endpoint.web_search else false,
-            .live_list = served.models.list == .openai or served.models.list == .chatgpt_plan,
+            .list = switch (served.models.list) {
+                .openai => .openai,
+                .chatgpt_plan => .chatgpt_plan,
+                .catalog, .anthropic => null,
+            },
         };
         switch (access) {
             .sign_in => |kind| {

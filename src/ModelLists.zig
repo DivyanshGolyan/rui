@@ -92,7 +92,7 @@ pub fn deinit(self: *Self) void {
 
 pub fn publishGeneration(self: *Self, name: connection.Name, generation: ?u64, body: anyerror![]const u8) void {
     const served = self.providers.liveList(name).?;
-    const bytes = keep(self.allocator, served.credential.listing().?, body) catch |err| {
+    const bytes = keep(self.allocator, served.list.?, body) catch |err| {
         stderr.print("rui: {s} model list unavailable ({s}); the last available models remain\n", .{ if (served.label.len != 0) served.label else name.slice(), @errorName(err) });
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -186,9 +186,9 @@ test "EXR-100 each connection's model list is published and rendered on its own"
     const beta = connection.Name.parse("beta").?;
     var served: providers_module.Providers = .{};
     served.table.set(codex, .{ .endpoint = providers_module.endpoint(.codex), .credential = .{ .chatgpt_device = .{ .path = "/c" } } }) catch unreachable;
-    served.table.set(openai, .{ .endpoint = providers_module.endpoint(.openai), .credential = .{ .key_file = .{ .key = "sk-test" } }, .live_list = true }) catch unreachable;
-    served.table.set(chatgpt, .{ .endpoint = providers_module.endpoint(.chatgpt), .credential = .{ .chatgpt_plan = .{ .path = "/p" } }, .live_list = true }) catch unreachable;
-    served.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-alpha" } }, .live_list = true }) catch unreachable;
+    served.table.set(openai, .{ .endpoint = providers_module.endpoint(.openai), .credential = .{ .key_file = .{ .key = "sk-test" } }, .list = .openai }) catch unreachable;
+    served.table.set(chatgpt, .{ .endpoint = providers_module.endpoint(.chatgpt), .credential = .{ .chatgpt_plan = .{ .path = "/p" } }, .list = .chatgpt_plan }) catch unreachable;
+    served.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-alpha" } }, .list = .openai }) catch unreachable;
     served.table.set(beta, .{ .endpoint = "https://beta.example/v1/responses", .credential = .{ .key_file = .{ .key = "sk-beta" } } }) catch unreachable;
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served, &.{});
     defer lists.deinit();
@@ -242,7 +242,7 @@ test "refresh requests coalesce per connection without affecting another" {
     const a = connection.Name.parse("alpha").?;
     const b = connection.Name.parse("beta").?;
     var served: providers_module.Providers = .{};
-    for ([_]connection.Name{ a, b }) |name| try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .live_list = true });
+    for ([_]connection.Name{ a, b }) |name| try served.table.set(name, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } }, .list = .openai });
     const catalog_only = connection.Name.parse("catalog-only").?;
     try served.table.set(catalog_only, .{ .endpoint = "https://example.test/v1/responses", .credential = .{ .key_file = .{ .key = "synthetic" } } });
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served, &.{});
@@ -295,7 +295,7 @@ test "each connection filters every list source and observed refresh by its own 
     };
     var served: providers_module.Providers = .{};
     try served.table.set(alpha, .{ .endpoint = "https://alpha.example/v1/responses", .credential = .{ .key_file = .{ .key = "test" } } });
-    try served.table.set(beta, .{ .endpoint = "https://beta.example/v1/responses", .credential = .{ .key_file = .{ .key = "test" } }, .live_list = true });
+    try served.table.set(beta, .{ .endpoint = "https://beta.example/v1/responses", .credential = .{ .key_file = .{ .key = "test" } }, .list = .openai });
     var lists: Self = .init(std.testing.io, std.testing.allocator, &served, configured);
     defer lists.deinit();
     const facts: []const @import("model_catalog.zig").Entry = &.{
