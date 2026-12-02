@@ -15,6 +15,7 @@ const app_input = @import("app_input.zig");
 const widget_style = @import("widget_style.zig");
 const ConversationViewport = @import("ConversationViewport.zig");
 const Self = @This();
+const empty_footer: vxfw.Text = .{ .text = "" };
 
 pub const Actions = struct {
     userdata: *anyopaque,
@@ -85,7 +86,7 @@ state: vxfw.Text = .{ .text = "", .softwrap = false, .overflow = .clip, .width_b
 state_text: [state_text_bytes]u8 = undefined,
 info: Chip,
 /// Chat info's footer while it is open, drawn as the composer box's bottom edge with the same lit state as the chat footer.
-info_edge: struct { footer: vxfw.Widget = empty_marker.widget(), caps: Caps = .{}, lit: bool = false } = .{},
+info_edge: struct { footer: vxfw.Widget = empty_footer.widget(), caps: Caps = .{}, lit: bool = false } = .{},
 pick: Chip,
 close: Chip,
 keys: chrome.FooterKeys = chrome.footerKeys(.closed),
