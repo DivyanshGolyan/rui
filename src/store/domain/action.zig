@@ -943,10 +943,16 @@ const resolve_uncertain = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
 
+const unknown_tool_indeterminate = "The Host stopped while this Action was running, and its tool is no longer known. It was not automatically repeated.";
+
+fn indeterminateText(known: ?tool_defs.Runner) []const u8 {
+    return if (known) |runner| runner.indeterminateText() else unknown_tool_indeterminate;
+}
+
 fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.Import {
     const runner = known orelse return comptime blk: {
         @setEvalBranchQuota(1_000_000);
-        break :blk .ofBytes("The Host stopped while this Action was running, and its tool is no longer known. It was not automatically repeated.", false);
+        break :blk .ofBytes(unknown_tool_indeterminate, false);
     };
     return switch (runner) {
         inline .bash, .mcp, .read_image, .github_pr_watch => |kind| comptime blk: {
@@ -1015,7 +1021,7 @@ pub const RecoverUncertain = struct {
                 const found = &t.facts.?;
                 const turn_id = found.turn_id.get();
                 const positions = try r.positions(found.session);
-                const text = if (found.direct_stop) "Action was stopped." else found.runner.indeterminateText();
+                const text = if (found.direct_stop) "Action was stopped." else indeterminateText(found.runner);
                 const content_id = try content_domain.importBytes(r, &t.content, text);
                 r.write(resolve_uncertain, .{ .action_id = action_id, .content_id = content_id, .position = try positions.take(1), .session = found.session, .code = if (found.direct_stop) .cancelled else .indeterminate });
                 try t.final_input.admit(r, &found.session, action_id, content_id, .{ .background = found.background, .stopped = found.stopped });
