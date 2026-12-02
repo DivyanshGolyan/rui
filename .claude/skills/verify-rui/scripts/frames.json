@@ -5104,6 +5104,48 @@
       ]
     },
     {
+      "name": "chat-info-tools",
+      "note": "Allowed tools is a checklist: each enabled tool's ✓ sits in the same mark column as Effort's, in quiet ink, and the cursor row is tinted, not the ticked ones",
+      "open": "Retry deadline info",
+      "steps": [
+        {
+          "wait": "The retry draft is ready."
+        },
+        {
+          "keys": [
+            "M-i"
+          ]
+        },
+        {
+          "wait": "Copy last answer"
+        },
+        {
+          "keys": [
+            "Down",
+            "Down",
+            "Enter"
+          ]
+        },
+        {
+          "wait": "watch_github_pr"
+        }
+      ],
+      "expect": [
+        "Allowed tools",
+        "bash",
+        "web search",
+        "watch_github_pr",
+        "✓"
+      ],
+      "absent": [
+        "alt+i info",
+        "esc close"
+      ],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "model-refused-picker",
       "note": "Model picker marks the refused pair with a quiet refused earlier note and keeps the row selectable. Narrowed at 46x30: the note is cut to refused there, so that size expects refused and not refused earlier; 140x40 expects the full note",
       "open": "Model gone witness",

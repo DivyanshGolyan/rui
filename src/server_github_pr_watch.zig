@@ -50,6 +50,8 @@ const Worker = struct {
     origin: if (test_hooks) ?[]const u8 else void,
     budget: fetch.Budget,
     cache: pressure.Cache = .{},
+    queue_backoff: fetch.QueueBackoff = .{},
+    metadata_sets: watch.MetadataSets = undefined,
     cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     cancelled: bool = false,
@@ -179,6 +181,7 @@ const Worker = struct {
         defer observed.deinit(self.allocator);
         return self.watch_state.step(.{ .observed = .{
             .observation = observed.observation,
+            .retry_at = hint,
             .seen_at = @intCast(std.Io.Clock.real.now(self.io).toSeconds()),
             .remaining_ms = self.remainingMs(),
         } });
@@ -188,9 +191,9 @@ const Worker = struct {
         const now: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
         const deadline = self.stepDeadline();
         if (comptime test_hooks) if (self.origin) |origin| {
-            return fetch.fetchForTest(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, origin, &self.cache, &self.budget, retry_at);
+            return fetch.fetchForTest(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, origin, &self.cache, &self.budget, &self.metadata_sets, &self.queue_backoff, retry_at);
         };
-        return fetch.fetch(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, &self.cache, &self.budget, retry_at);
+        return fetch.fetch(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, &self.cache, &self.budget, &self.metadata_sets, &self.queue_backoff, retry_at);
     }
 
     fn stepDeadline(self: *const Worker) std.Io.Clock.Timestamp {

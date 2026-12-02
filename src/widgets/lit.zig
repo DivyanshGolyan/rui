@@ -7,9 +7,10 @@
 pub const Cursor = enum { none, kept, enter };
 
 /// What a row is. An inert row (a heading, a gap, an unselectable field) is never lit and is never the cursor.
+/// `current` says the row holds the value in force now; it shows only as the mark and never lights the row.
 pub const Row = union(enum) {
     inert,
-    live: struct { cursor: Cursor = .none, hovered: bool = false },
+    live: struct { cursor: Cursor = .none, hovered: bool = false, current: bool = false },
 };
 
 pub const Look = enum { plain, cursor, hover, kept };
@@ -23,6 +24,17 @@ pub fn row(facts: Row) Look {
     if (live.hovered) return .hover;
     if (live.cursor == .kept) return .kept;
     return .plain;
+}
+
+/// The glyph for a row's mark column, one cell wide: ✓ (ASCII +) on the current value, a space on every other row,
+/// so every picker draws its current value in the same column and in the same quiet ink over the row's own tint.
+pub fn mark(facts: Row, unicode: bool) []const u8 {
+    const current = switch (facts) {
+        .inert => false,
+        .live => |live| live.current,
+    };
+    if (!current) return " ";
+    return if (unicode) "✓" else "+";
 }
 
 /// A control is a tab, +, Allow once / Deny, a footer chip or a panel button. Its keyboard cursor is an underline, the
@@ -77,7 +89,7 @@ test "SUI-247 a control shows the keyboard with an underline, the open one in bo
     for (cases) |case| try std.testing.expectEqual(case.look, control(case.facts));
 }
 
-test "SUI-246 a row is lit by the cursor Enter acts on, then hover, then a kept cursor, and an inert row never" {
+test "SUI-246 a row is lit by the cursor Enter acts on, then hover, then a kept cursor, an inert row never, and the current value only marked" {
     const std = @import("std");
     const Case = struct { facts: Row, look: Look };
     const cases = [_]Case{
@@ -91,5 +103,16 @@ test "SUI-246 a row is lit by the cursor Enter acts on, then hover, then a kept 
     };
     // Every live combination is listed once, so a new Cursor value or fact fails here until it is given a look.
     try std.testing.expectEqual(1 + std.enums.values(Cursor).len * 2, cases.len);
-    for (cases) |case| try std.testing.expectEqual(case.look, row(case.facts));
+    for (cases) |case| {
+        try std.testing.expectEqual(case.look, row(case.facts));
+        try std.testing.expectEqualStrings(" ", mark(case.facts, true));
+        // The current value is marked, never lit: the same facts with `current` give the same look and a ✓.
+        if (case.facts == .live) {
+            var current = case.facts;
+            current.live.current = true;
+            try std.testing.expectEqual(case.look, row(current));
+            try std.testing.expectEqualStrings("✓", mark(current, true));
+            try std.testing.expectEqualStrings("+", mark(current, false));
+        }
+    }
 }

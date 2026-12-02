@@ -92,7 +92,7 @@ pending: ?usize = null,
 effort_labels: [std.enums.values(catalog.ReasoningEffort).len + 1][]const u8 = undefined,
 effort_count: usize = 0,
 tool_draft: ?tools.Selection = null,
-tool_labels: [std.enums.values(tools.BuiltInTool).len][]const u8 = undefined,
+tool_checked: [std.enums.values(tools.BuiltInTool).len]bool = @splat(false),
 model_choice: ModelChoice = .{},
 accounts: connection_names.NameSet = .{},
 account_choices: connection_names.NameSet = .{},
@@ -306,7 +306,7 @@ fn activate(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize) !void {
         2 => {
             self.tool_draft = self.session.builtInTools();
             self.updateTools();
-            self.panel.openChoice(&self.tool_labels, null);
+            self.panel.openChecklist(&tool_labels, &self.tool_checked);
         },
         model_row => self.openModel(),
         account_row => self.openAccounts(),
@@ -368,11 +368,14 @@ fn contextReading(self: *const Self) ?session_line.Context {
     return session_line.Context.of(self.session.context_estimate, self.session.compaction_trigger);
 }
 
+const tool_labels: [std.enums.values(tools.BuiltInTool).len][]const u8 = labels: {
+    var names: [std.enums.values(tools.BuiltInTool).len][]const u8 = undefined;
+    for (std.enums.values(tools.BuiltInTool), 0..) |tool, at| names[at] = tools.shown(tool);
+    break :labels names;
+};
+
 fn updateTools(self: *Self) void {
-    inline for (std.enums.values(tools.BuiltInTool), 0..) |tool, at| {
-        const name = comptime tools.shown(tool);
-        self.tool_labels[at] = if (self.tool_draft.?.contains(tool)) "✓ " ++ name else "  " ++ name;
-    }
+    for (std.enums.values(tools.BuiltInTool), 0..) |tool, at| self.tool_checked[at] = self.tool_draft.?.contains(tool);
 }
 
 fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !void {
@@ -384,7 +387,7 @@ fn pick(raw: *anyopaque, ctx: *vxfw.EventContext, row: usize, choice: usize) !vo
         2 => {
             self.tool_draft.?.toggle(std.enums.values(tools.BuiltInTool)[choice]);
             self.updateTools();
-            self.panel.openChoice(&self.tool_labels, null);
+            self.panel.openChecklist(&tool_labels, &self.tool_checked);
             self.panel.selectChoice(choice);
         },
         else => unreachable,
@@ -879,6 +882,67 @@ test "Chat info effort permissions and tools choices pick and cancel typed edits
     try std.testing.expect(!fixture.edit.?.tools.allowed.contains("bash"));
     try std.testing.expect(fixture.edit.?.tools.allowed.contains("skill"));
     try std.testing.expect(fixture.edit.?.tools.allowed.contains("web_search"));
+}
+
+fn labelRow(surface: vxfw.Surface, label: []const u8) ?u16 {
+    for (0..surface.size.height) |row| {
+        for (label, 0..) |byte, at| {
+            const grapheme = surface.readCell(@intCast(7 + at), @intCast(row)).char.grapheme;
+            if (grapheme.len != 1 or grapheme[0] != byte) break;
+        } else return @intCast(row);
+    }
+    return null;
+}
+
+fn expectMarkOnly(surface: vxfw.Surface, row: u16, current: bool) !void {
+    for (0..surface.size.width) |col| {
+        const grapheme = surface.readCell(@intCast(col), row).char.grapheme;
+        try std.testing.expectEqual(current and col == 5, std.mem.eql(u8, grapheme, "✓"));
+    }
+    try std.testing.expectEqualStrings(if (current) "✓" else " ", surface.readCell(5, row).char.grapheme);
+}
+
+test "Chat info Allowed tools marks checked tools in the column Effort uses and a pick moves only its row" {
+    var fixture: Fixture = .{};
+    fixture.init();
+    fixture.session.tools = try .of(&.{ "bash", "skill", "web_search" });
+    fixture.session.effort_override = false;
+    var page: Self = .{ .backend = fixture.backend() };
+    page.refresh();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 60 }, .cell_size = .{} };
+    page.panel.selected = 0;
+    try press(&page, &ctx, vaxis.Key.enter);
+    const effort = try page.widget().draw(draw_ctx);
+    const effort_mark_row = labelRow(effort.children[0].surface, page.panel.choice.?.labels[0]) orelse return error.TestUnexpectedResult;
+    try expectMarkOnly(effort.children[0].surface, effort_mark_row, true);
+    try press(&page, &ctx, vaxis.Key.escape);
+    page.panel.selected = 2;
+    try press(&page, &ctx, vaxis.Key.enter);
+    const drawn = try page.widget().draw(draw_ctx);
+    for (std.enums.values(tools.BuiltInTool)) |tool| {
+        const row = labelRow(drawn.children[0].surface, tools.shown(tool)) orelse return error.TestUnexpectedResult;
+        const on = switch (tool) {
+            .bash, .skill, .web_search => true,
+            else => false,
+        };
+        try expectMarkOnly(drawn.children[0].surface, row, on);
+    }
+    const find_row = labelRow(drawn.children[0].surface, tools.shown(.find_tools)) orelse return error.TestUnexpectedResult;
+    try @import("testing/app_events.zig").mouse(&ctx, drawn, .{ .col = 7, .row = @intCast(find_row), .button = .left, .type = .press, .mods = .{} });
+    try std.testing.expect(page.tool_draft.?.contains(.find_tools));
+    try std.testing.expectEqual(@as(usize, 1), page.panel.choice.?.selected);
+    const picked = try page.widget().draw(draw_ctx);
+    for (std.enums.values(tools.BuiltInTool)) |tool| {
+        const row = labelRow(picked.children[0].surface, tools.shown(tool)) orelse return error.TestUnexpectedResult;
+        const on = switch (tool) {
+            .bash, .skill, .web_search, .find_tools => true,
+            else => false,
+        };
+        try expectMarkOnly(picked.children[0].surface, row, on);
+    }
 }
 
 test "Chat info read-only rows are skipped by arrows and never activated" {
@@ -1841,13 +1905,13 @@ test "Chat info standalone effort checks the actual Session effort without chang
         page.refresh();
         try press(&page, &ctx, vaxis.Key.enter);
         const actual: ?usize = if (effort == null) 0 else if (effort == .high) 1 else null;
-        try std.testing.expectEqual(if (!explicit) @as(?usize, 0) else actual, page.panel.choice.?.current);
+        try std.testing.expectEqual(if (!explicit) @as(?usize, 0) else actual, page.panel.choice.?.current.one);
         page.cancelChoice();
         try page.openStandaloneChoice(&ctx, .effort);
         try std.testing.expectEqual(@as(usize, 2), page.effort_count);
         try std.testing.expectEqualStrings("model default", page.effort_labels[0]);
         try std.testing.expectEqualStrings("high", page.effort_labels[1]);
-        try std.testing.expectEqual(actual, page.panel.choice.?.current);
+        try std.testing.expectEqual(actual, page.panel.choice.?.current.one);
         for ([_]u16{ 46, 140 }) |width| {
             const drawn = try page.standaloneWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 20 }, .cell_size = .{} });
             for (0..page.effort_count) |row| try std.testing.expectEqualStrings(if (actual == row) "✓" else " ", drawn.readCell(3, @intCast(row + 1)).char.grapheme);
@@ -1917,7 +1981,7 @@ test "Chat info standalone failure retry preserves field-only presentation and t
     try press(&page, &ctx, vaxis.Key.enter);
     try std.testing.expectEqual(Row.effort, page.standalone.?.row);
     try std.testing.expectEqual(Row.effort, page.standalone.?.row);
-    try std.testing.expectEqual(@as(?usize, 1), page.panel.choice.?.current);
+    try std.testing.expectEqual(@as(?usize, 1), page.panel.choice.?.current.one);
     try press(&page, &ctx, vaxis.Key.enter);
     fixture.state_value = .saved;
     try page.widget().handleEvent(&ctx, .tick);
@@ -1982,7 +2046,7 @@ test "Chat info standalone Model and Effort retry read and save failures by draw
             try std.testing.expectEqualStrings(fixture.session.model.slice(), page.model_choice.current);
         } else {
             const choice = page.panel.choice.?;
-            try std.testing.expectEqualStrings("high", choice.labels[choice.current.?]);
+            try std.testing.expectEqualStrings("high", choice.labels[choice.current.one.?]);
         }
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expectEqual(before_save + 1, fixture.save_calls);

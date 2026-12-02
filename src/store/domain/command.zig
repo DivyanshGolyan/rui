@@ -1130,6 +1130,7 @@ pub const Configure = struct {
         .skills = .{.branch},
         .skills_window = .{.raw},
         .skills_append = .{.branch},
+        .capture = .{.paged},
         .outcome = .{.branch},
         .failure = .{.branch},
         .receipt = .{.branch},
@@ -1192,6 +1193,7 @@ pub const Configure = struct {
             .skills => return t.reload(r, .latest),
             .skills_window => return t.reload(r, .window),
             .skills_append => return t.reload(r, .append),
+            .capture => return t.reload(r, .capture),
             .outcome => return t.settleReload(r),
             .failure => return t.rejectDiagnosed(r),
         }
@@ -1327,6 +1329,7 @@ pub const Configure = struct {
                 .latest => .skills,
                 .window => .skills_window,
                 .append => .skills_append,
+                .capture => .capture,
             } },
             .reloaded => |value| value,
         };
