@@ -256,12 +256,12 @@ test "HST connections: SH-153 each entry refusal names its entry and field" {
     defer gpa.free(bad_name);
     const doc_2 = try connectionDocument(gpa, &.{bad_name});
     defer gpa.free(doc_2);
-    try expectRefusal(gpa, doc_2, "connections[0].name", "invalid_name");
+    try expectRefusal(gpa, doc_2, "connections[0].name", "lowercase letters, digits or -");
     const no_format = try replaced(gpa, alpha_connection, "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", "\"formats\":[]");
     defer gpa.free(no_format);
     const doc_3 = try connectionDocument(gpa, &.{no_format});
     defer gpa.free(doc_3);
-    try expectRefusal(gpa, doc_3, "connections[0].formats", "no_format");
+    try expectRefusal(gpa, doc_3, "connections[0].formats", "needs at least one format");
     const label_twice = try replaced(gpa, alpha_connection, "\"label\":\"Alpha\"", "\"label\":\"Alpha\",\"label\":\"Again\"");
     defer gpa.free(label_twice);
     const doc_4 = try connectionDocument(gpa, &.{label_twice});
@@ -326,13 +326,13 @@ test "HST connections: SH-154 a sign-in connection seals only at the Adapter's e
 
 test "HST connections: SH-154 seal refuses each shape this Rui version does not serve, by name" {
     const gpa = std.testing.allocator;
-    const cases = [_]struct { from: []const u8, to: []const u8, field: []const u8 }{
-        .{ .from = "{\"kind\":\"saved\"}", .to = "{\"kind\":\"command\",\"command\":\"printf x\"}", .field = "credential.source" },
-        .{ .from = "\"placement\":\"bearer\"", .to = "\"placement\":\"x-api-key\"", .field = "credential" },
-        .{ .from = "\"credential\":{\"kind\":\"key\",\"source\":{\"kind\":\"saved\"},\"placement\":\"bearer\"}", .to = "\"credential\":{\"kind\":\"openai-device\",\"client_id\":\"app_x\",\"audience\":\"https://alpha.example/v1\"}", .field = "credential" },
-        .{ .from = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", .to = "\"formats\":[{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":false}]", .field = "formats" },
-        .{ .from = "\"headers\":[]", .to = "\"headers\":[{\"name\":\"x-team\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}}]", .field = "headers" },
-        .{ .from = "\"refusals\":[]", .to = "\"refusals\":[{\"status\":403,\"body_contains\":\"x\",\"means\":\"key_rejected\"}]", .field = "refusals" },
+    const cases = [_]struct { from: []const u8, to: []const u8, field: []const u8, why: []const u8 }{
+        .{ .from = "{\"kind\":\"saved\"}", .to = "{\"kind\":\"command\",\"command\":\"printf x\"}", .field = "credential.source", .why = "not from a command" },
+        .{ .from = "\"placement\":\"bearer\"", .to = "\"placement\":\"x-api-key\"", .field = "credential", .why = "only as a bearer token" },
+        .{ .from = "\"credential\":{\"kind\":\"key\",\"source\":{\"kind\":\"saved\"},\"placement\":\"bearer\"}", .to = "\"credential\":{\"kind\":\"openai-device\",\"client_id\":\"app_x\",\"audience\":\"https://alpha.example/v1\"}", .field = "credential", .why = "openai-responses/2 dialect" },
+        .{ .from = "\"formats\":[{\"family\":\"responses\",\"dialect\":\"openai-responses/3\",\"web_search\":false}]", .to = "\"formats\":[{\"family\":\"messages\",\"dialect\":\"anthropic-messages/1\",\"web_search\":false}]", .field = "formats", .why = "exactly one format" },
+        .{ .from = "\"headers\":[]", .to = "\"headers\":[{\"name\":\"x-team\",\"from\":{\"kind\":\"literal\",\"value\":\"a\"}}]", .field = "headers", .why = "no extra headers" },
+        .{ .from = "\"refusals\":[]", .to = "\"refusals\":[{\"status\":403,\"body_contains\":\"x\",\"means\":\"key_rejected\"}]", .field = "refusals", .why = "no refusal rules" },
     };
     for (cases) |case| {
         const entry = try replaced(gpa, alpha_connection, case.from, case.to);
@@ -352,6 +352,6 @@ test "HST connections: SH-154 seal refuses each shape this Rui version does not 
         if (std.mem.eql(u8, case.field, "credential")) {
             try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), "connections.alpha.credential") != null);
         } else try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), expected) != null);
-        try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), "not served by this Rui version") != null);
+        try std.testing.expect(std.mem.indexOf(u8, failure.message.slice(), case.why) != null);
     }
 }

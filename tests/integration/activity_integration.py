@@ -25,11 +25,6 @@ from one_reply import one_reply
 CALLER = pathlib.Path(sys.argv[2]).resolve()
 SESSION = None
 TEXT = "é中🙂\n\\\"/" * 12000
-# The permission-pending call comes last so it stays inside the newest calls the page's `call_activity` carries.
-CALLS = [("unknown", f"rejected-{i}", TEXT if i == 1 else "{}") for i in range(1, 18)]
-CALLS += [("bash", "exact-call", '{"cmd":"exit 0","timeout_ms":null,"description":"Exit with success"}')]
-# src/activity_facts.zig CallActivity.max_entries: how many of the newest calls awaiting presentation a page carries.
-CALL_ACTIVITY_ENTRIES = 16
 
 
 def caller(store, mode, *args, session=None, ok=True, timeout=10):
@@ -82,6 +77,11 @@ def mock_reply(path, store, mode, body, advertised=None, ok=False):
 
 def main():
     global SESSION
+    # How many of the newest calls awaiting presentation a page carries, read from the client's own CallActivity.
+    CALL_ACTIVITY_ENTRIES = int(subprocess.run([str(CALLER), "limits"], capture_output=True, check=True, timeout=10).stdout)
+    # Two calls more than a page carries, so the oldest fall outside it; the permission-pending call comes last so it stays inside.
+    CALLS = [("unknown", f"rejected-{i}", TEXT if i == 1 else "{}") for i in range(1, CALL_ACTIVITY_ENTRIES + 2)]
+    CALLS += [("bash", "exact-call", '{"cmd":"exit 0","timeout_ms":null,"description":"Exit with success"}')]
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def do_POST(self):
@@ -134,7 +134,7 @@ def main():
                     wait_for(lambda: idle_resources(process.pid, fields["socket"]) is None, "held peer excluded from idle census")
                 baseline = wait_for(lambda: idle_resources(process.pid, fields["socket"]), "idle reader baseline")
             message(state, store, "first", SESSION, TEXT)
-            pending_end, pending = wait_for(lambda: (h := history(store)) and (h if len([r for r in h[1] if kind(r) == "call"]) == 18 else None), "complete pending proposals")
+            pending_end, pending = wait_for(lambda: (h := history(store)) and (h if len([r for r in h[1] if kind(r) == "call"]) == len(CALLS) else None), "complete pending proposals")
             assert [kind(r) for r in pending[:2]] == ["admission", "user"]
             stamps = {r["value"][kind(r)]["admitted_at"] for r in pending[:2]}
             assert len(stamps) == 1 and int(next(iter(stamps))) > 0, pending[:2]
@@ -148,7 +148,7 @@ def main():
             assert pending[index - 1] is calls[-1] and approval["position"] == calls[-1]["position"] and approval["ordinal"] == "1", approval
             assert approval["value"]["approval_requested"]["action"] == calls[-1]["value"]["call"]["action"]
             live = page(store)["page"]["aggregates"]["call_activity"]
-            assert live["total"] == "18" and [int(e["ordinal"]) for e in live["entries"]] == list(range(18 - CALL_ACTIVITY_ENTRIES, 18)), live
+            assert live["total"] == str(len(CALLS)) and [int(e["ordinal"]) for e in live["entries"]] == list(range(len(CALLS) - CALL_ACTIVITY_ENTRIES, len(CALLS))), live
             assert live["entries"][-1]["presentation"]["code"] == "pending_permission", live
             assert live["entries"][-1]["presentation"]["line"] == {"before": "Exit with success", "peer": None, "after": None}, live
             assert history(store, calls[1]["position"])[1][-1] == calls[1], "interior end changed immutable rejection classification"
@@ -186,10 +186,10 @@ def main():
             assert pending_again == pending, ("pending snapshot", pending, pending_again)
             assert queued_again == queued, ("queued snapshot", queued, queued_again)
             results = [r for r in complete if kind(r) == "tool_result"]
-            assert len(results) == 18 and len({r["position"] for r in results}) == 1
-            assert [int(r["ordinal"]) for r in results] == list(range(1, 19))
+            assert len(results) == len(CALLS) and len({r["position"] for r in results}) == 1
+            assert [int(r["ordinal"]) for r in results] == list(range(1, len(CALLS) + 1))
             projected = page(store)
-            assert projected["page"]["aggregates"]["call_activity"]["total"] == "18", projected
+            assert projected["page"]["aggregates"]["call_activity"]["total"] == str(len(CALLS)), projected
             while True:
                 facts = projected["page"]
                 boundary = (int(facts["items"][-1]["position"]), int(facts["items"][-1]["ordinal"])) if facts["more"] else (int(facts["end"]), 2**63-1)

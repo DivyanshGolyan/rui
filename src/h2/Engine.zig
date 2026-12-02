@@ -127,9 +127,17 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2
     };
 }
 
-fn streamsHead(context: *anyopaque, record: *Record, head: h2.Head) h2.Verdict {
+/// One owner for whether a head may reach the receiver: no content coding is
+/// decoded here, so a final head carrying one ends the stream first.
+fn streamsHead(context: *anyopaque, record: *Record, head: h2.Head) ?policy.Cause {
     const self: *Engine = @ptrCast(@alignCast(context));
-    return self.observe(record, .{ .head = head });
+    if (head.kind == .final) for (head.fields) |field| {
+        if (std.mem.eql(u8, field.name, "content-encoding") and !policy.identityOnly(field.value)) return .encoded_response;
+    };
+    return switch (self.observe(record, .{ .head = head })) {
+        .accept => null,
+        .refuse => .rejected_headers,
+    };
 }
 
 fn streamsDeliver(context: *anyopaque, record: *Record, iovecs: []std.posix.iovec_const, total: usize) ?policy.Cause {
@@ -549,6 +557,7 @@ fn livenessFacts(self: *Engine, connection: *const Connection, time: u64) livene
         .streams = connection.inFlight(),
         .idle_since_ns = connection.idle_since_ns,
         .is_only_idle = only_idle,
+        .pings = connection.pings(),
     };
 }
 

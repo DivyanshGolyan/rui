@@ -11,14 +11,16 @@ ssl: ?*openssl.SSL,
 wants_write: bool,
 serial: u64,
 faults: if (builtin.is_test) ?*Faults else void,
+received: u64 = 0,
 
 pub const Transfer = union(enum) { bytes: usize, again, closed };
 
 pub const closed_wire: Wire = .{ .socket = -1, .ssl = null, .wants_write = false, .serial = 0, .faults = if (builtin.is_test) null else {} };
 
 pub fn readSome(self: *Wire, buffer: []u8) Transfer {
-    if (!builtin.is_test) return self.readSocket(buffer);
-    return self.withFaults(.read, buffer, readSocket);
+    const transfer = if (builtin.is_test) self.withFaults(.read, buffer, readSocket) else self.readSocket(buffer);
+    if (transfer == .bytes) self.received += transfer.bytes;
+    return transfer;
 }
 
 pub fn writeSome(self: *Wire, bytes: []const u8) Transfer {

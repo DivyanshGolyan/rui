@@ -154,6 +154,52 @@ class PrShapeTest(unittest.TestCase):
                     self.assertIsNone(refusal(paths, body))
 
 
+class ClosingReferenceTest(unittest.TestCase):
+    def test_only_the_goal_line_may_name_a_closing_reference(self):
+        refused = (
+            ("Failure before the fix: #2723's linux job", "fix: #2723"),
+            ("Closes #5 as well", "Closes #5"),
+            ("Context: fixed: owner/repo#7 was the cause", "fixed: owner/repo#7"),
+            ("Also resolves https://github.com/owner/repo/issues/9 soon", "resolves https://github.com/owner/repo/issues/9"),
+            ("Also closed https://github.com/owner/repo/pull/10 earlier", "closed https://github.com/owner/repo/pull/10"),
+            ("Fixes #12 makes the thing finish, and fixes #9 too", "fixes #9"),
+            ("- Fixes #12 makes the thing finish", "Fixes #12"),
+            ("Fixes: #12 makes the thing finish", "Fixes: #12"),
+            ("fixes #12 makes the thing finish", "fixes #12"),
+            ("Resolve #4", "Resolve #4"),
+        )
+        allowed = (
+            "Fixes #12 makes the thing finish",
+            "Fixes https://github.com/owner/repo/issues/123 by restoring the binding",
+            "fixture #3 is unchanged",
+            "prefix #4 stays",
+            "fix the #9 flake",
+            "This change does not close anything here.",
+        )
+        for line, offending in refused:
+            with self.subTest(line=line):
+                reason = refusal(["docs/guide.md"], line + "\n")
+                self.assertIsNotNone(reason)
+                self.assertIn(offending, reason)
+                self.assertIn("Reword it without the closing word", reason)
+                self.assertIn("Body edits do not re-trigger", reason)
+                self.assertIn("re-run the failed jobs", reason)
+        for line in allowed:
+            with self.subTest(line=line):
+                self.assertIsNone(refusal(["docs/guide.md"], line + "\n"))
+
+    def test_closing_words_in_fences_and_comments_follow_visible_lines(self):
+        # GitHub's own handling of hidden text may differ; visible_lines decides what this check sees.
+        hidden = (
+            "```text\nFailure before the fix: #2723's linux job\n```\n",
+            "<!-- Closes #5 -->\n",
+            "<!--\nFixes #12 makes the thing finish\n-->\n",
+        )
+        for body in hidden:
+            with self.subTest(body=body):
+                self.assertIsNone(refusal(["docs/guide.md"], body))
+
+
 class ScreenEvidenceTest(unittest.TestCase):
     def test_ui_sketch_does_not_require_screens(self):
         self.assertIsNone(refusal(["src/overview_view.zig"], SKETCH))
