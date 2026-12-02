@@ -1,6 +1,7 @@
 const std = @import("std");
 const vaxis = @import("vaxis");
 const Hover = @import("widgets/Hover.zig");
+const lit = @import("widgets/lit.zig");
 
 pub const Look = enum { plain, hovered, selected };
 
@@ -31,16 +32,13 @@ pub fn segments(labels: [2][]const u8, looks: [2]Look, style: vaxis.Style, hover
     };
 }
 
+/// A choice is a control, so its keyboard cursor is an underline and never a reverse or a tint (lit.control SUI-247).
 fn labelStyle(look: Look, style: vaxis.Style, hover: vaxis.Style) vaxis.Style {
-    return switch (look) {
-        .plain => style,
-        .selected => selected: {
-            var drawn = style;
-            drawn.reverse = true;
-            break :selected drawn;
-        },
-        .hovered => Hover.look(style, hover),
-    };
+    const control = lit.control(.{ .cursor = look == .selected, .hovered = look == .hovered });
+    if (control.tint == .hover) return Hover.look(style, hover);
+    var drawn = style;
+    if (control.underline) drawn.ul_style = .single;
+    return drawn;
 }
 
 test "Choice row preserves the approval labels and draws each label plain, hovered or selected" {
@@ -57,9 +55,9 @@ test "Choice row preserves the approval labels and draws each label plain, hover
                 switch (look) {
                     .plain => try std.testing.expectEqual(style, segment.style),
                     .selected => {
-                        try std.testing.expect(segment.style.reverse);
+                        try std.testing.expect(!segment.style.reverse);
                         try std.testing.expectEqual(style.bg, segment.style.bg);
-                        try std.testing.expectEqual(style.ul_style, segment.style.ul_style);
+                        try std.testing.expectEqual(vaxis.Style.Underline.single, segment.style.ul_style);
                     },
                     .hovered => {
                         try std.testing.expectEqual(hover.reverse, segment.style.reverse);

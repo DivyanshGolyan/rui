@@ -192,8 +192,10 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
     const shown = try card.widget().draw(ctx);
     try std.testing.expectEqualStrings("─", shown.readCell(0, 2).char.grapheme);
     try std.testing.expectEqualStrings("─", shown.readCell(39, 4).char.grapheme);
-    try std.testing.expect(shown.readCell(3, 3).style.reverse);
+    try std.testing.expect(!shown.readCell(3, 3).style.reverse);
+    try std.testing.expectEqual(vaxis.Style.Underline.single, shown.readCell(3, 3).style.ul_style);
     try std.testing.expect(!shown.readCell(17, 3).style.reverse);
+    try std.testing.expectEqual(vaxis.Style.Underline.off, shown.readCell(17, 3).style.ul_style);
     const click: vaxis.Mouse = .{ .col = 0, .row = 3, .button = .left, .type = .press, .mods = .{} };
     try card.widget().handleEvent(&events, .{ .mouse = click });
     try std.testing.expectEqual(null, owner.decision);
@@ -278,14 +280,16 @@ test "PermissionCard hover is quieter than the choice selection and changes neit
         try std.testing.expect(!hovered.readCell(col, 3).style.reverse);
         try std.testing.expectEqual(vaxis.Style.Underline.single, hovered.readCell(col, 3).style.ul_style);
         try std.testing.expectEqual(card.look.style.fg, hovered.readCell(col, 3).style.fg);
-        try std.testing.expect(hovered.readCell(if (choice == .deny) 3 else 17, 3).style.reverse);
+        try std.testing.expect(!hovered.readCell(if (choice == .deny) 3 else 17, 3).style.reverse);
+        try std.testing.expectEqual(vaxis.Style.Underline.single, hovered.readCell(if (choice == .deny) 3 else 17, 3).style.ul_style);
         card.present(.{ .depth = .direct });
         const coloured = try card.widget().draw(ctx);
         try std.testing.expect(card.look.hover_style.bg != .default);
         try std.testing.expectEqual(card.look.hover_style.bg, coloured.readCell(col, 3).style.bg);
         consent.highlight = if (choice == .deny) .deny else .allow_once;
         const both = try card.widget().draw(ctx);
-        try std.testing.expect(both.readCell(col, 3).style.reverse);
+        try std.testing.expect(!both.readCell(col, 3).style.reverse);
+        try std.testing.expectEqual(vaxis.Style.Underline.single, both.readCell(col, 3).style.ul_style);
         consent.highlight = before;
         try std.testing.expect(card.hover.pointing);
         try std.testing.expectEqual(before, consent.highlight);
@@ -363,7 +367,8 @@ test "SUI-236 a permission card draws with its caps' styles and signals readines
         try std.testing.expectEqualStrings(glyph, shown.readCell(0, 2).char.grapheme);
         try expectSui235Colour(depth, shown.readCell(0, 2).style.fg, .{ 75, 83, 117 });
         if (depth == .none) {
-            try std.testing.expect(shown.readCell(3, 3).style.reverse);
+            try std.testing.expect(!shown.readCell(3, 3).style.reverse);
+            try std.testing.expectEqual(vaxis.Style.Underline.single, shown.readCell(3, 3).style.ul_style);
         } else {
             try expectSui235Colour(depth, shown.readCell(3, 3).style.bg, .{ 27, 33, 54 });
         }
