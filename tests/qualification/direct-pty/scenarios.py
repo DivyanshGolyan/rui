@@ -237,13 +237,14 @@ HISTORY_LINES = 100
 # The navigation chat's feed, row by row: the answer's history lines, its last line, then the blank row under the last
 # answer where a click reveals its time (#2730). A view is a window of feed_rows consecutive rows of it.
 HISTORY_FEED = [f"History line {number:03d}" for number in range(HISTORY_LINES)] + ["TD4 history end", ""]
-NAVIGATION_MARKER = re.compile(r"↓( \d+ new)?\s*$")
+# The way back to the end sits centred on the composer's top edge (#2585 follow-up), so it reserves no feed row.
+NAVIGATION_MARKER = re.compile(r"─ ↓( \d+ new)? ─")
 
 
 def navigation_rows(screen):
     box = composer_box(screen)
     assert box is not None and box.boxed and box.top > 1, ("navigation composer", screen)
-    return box.top - 1
+    return box.top
 
 
 def navigation_top(feed_rows, back):
@@ -264,7 +265,8 @@ def assert_navigation_history(screen, top, browsing, feed_rows):
     assert actual == expected, ("navigation history anchor/distance", actual, expected)
     marked = [number for number, line in enumerate(lines) if NAVIGATION_MARKER.search(line)]
     assert len(marked) == (1 if browsing else 0), ("navigation marker", marked)
-    assert not browsing or (lines[marked[0]].strip() == "↓" and window[-1] in lines[marked[0] - 1]), \
+    assert not browsing or (NAVIGATION_MARKER.search(lines[marked[0]]).group(1) is None and marked[0] == feed_rows
+                            and window[-1] in lines[marked[0] - 1]), \
         ("navigation marker row", lines[marked[0]], lines[marked[0] - 1], window[-1])
 
 

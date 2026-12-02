@@ -39,10 +39,11 @@ def rows(screen):
     return screen.split("\n")
 
 
-def feed_bottom(screen):
+def feed_end(screen):
+    """The row past the feed's last: the composer's top edge."""
     bounds = composer_bounds(screen)
     assert bounds is not None, ("composer rules", screen)
-    return bounds[0] - 1
+    return bounds[0]
 
 
 def status(screen):
@@ -54,7 +55,7 @@ def footer(screen):
 
 
 def transcript_rows(screen):
-    return [chat_content_row(composer_line(screen, index)) for index in range(feed_bottom(screen) + 1)]
+    return [chat_content_row(composer_line(screen, index)) for index in range(feed_end(screen))]
 
 
 def feed_text_rows(screen, text):
@@ -77,11 +78,11 @@ def bubble_texts(master):
 
 
 def marker(screen):
+    """The way back to the feed's end, centred on the composer's top edge as "─ ↓ ─" or "─ ↓ N new ─"; None when absent."""
     shown = rows(screen)
-    row = shown[feed_bottom(screen)].rstrip() if len(shown) == ROWS else ""
-    if row.endswith(" new") and "↓ " in row:
-        return row[row.rindex("↓ "):]
-    return "↓" if row.endswith("↓") else None
+    bounds = composer_bounds(screen) if len(shown) == ROWS else None
+    found = re.search(r"─ (↓(?: \d+ new)?) ─", shown[bounds[0]]) if bounds is not None else None
+    return found.group(1) if found else None
 
 
 class Chrome:
@@ -208,11 +209,11 @@ def activity_case():
             os.write(master, b"HOLD-QUESTION\r")
             release.set()
             running = chrome.frame(master, b"", lambda screen: "◝ Held call · " in screen)
-            bottom = feed_bottom(running)
+            bottom = feed_end(running)
             tail = transcript_rows(running)[bottom - 1:bottom]
             assert [line for line in transcript_rows(running)[:bottom] if line.startswith(("◝", "◌"))] == tail, running
             assert tail == [tail[-1]] and tail[-1].startswith("◝ Held call · "), running
-            assert transcript_rows(running)[bottom - 1].startswith("◝ Held call · ") and not rows(running)[bottom].strip(), running
+            assert transcript_rows(running)[bottom - 1].startswith("◝ Held call · "), running
             assert tail[-1].removeprefix("◝ Held call · ").rstrip("s").isdigit(), running
             last = footer(running)
             assert last.startswith("‹ ") and last.endswith("▪ stop") and len(composer_line(running, chat_footer_row(running)).rstrip()) == 80, running
@@ -234,15 +235,15 @@ def activity_case():
                         and f"second line {i}" not in screen for i in range(index + 1)))
                 assert "Sending" not in waiting, waiting
             assert admissions == sorted(admissions) and len(set(admissions)) == 3, admissions
-            bottom = feed_bottom(waiting)
+            bottom = feed_end(waiting)
             lines = transcript_rows(waiting)
-            # The 4-row bubble: a ground row, a tinted row, its text, then a tinted row above the feed's blank padding.
+            # The 4-row bubble: a ground row, a tinted row, its text, then a tinted row above the composer.
             text_row = bottom - 2
             assert faded_text(terminal_capture(master)) == {text_row: "3 · WAITING-2"}, waiting
             held = [index for index, line in enumerate(lines[:bottom]) if line.startswith("◝")]
             assert len(held) == 1 and lines[held[0]].startswith("◝ Held call · ") and not any(
                 line.strip() for line in lines[held[0] + 1:text_row]), waiting
-            assert not rows(waiting)[text_row + 1].strip() and not rows(waiting)[bottom].strip(), waiting
+            assert not rows(waiting)[text_row + 1].strip(), waiting
             assert "queued" not in waiting.lower(), waiting
             for index in range(3):
                 assert not sent_rows(master, f"WAITING-{index}"), waiting
@@ -706,7 +707,7 @@ def opening_case():
             release.set()
             master, caller, opened = chrome.open(session, lambda screen: "2 · WAITING-1" in screen and "◝ Held call · " in screen)
             # The bubble of a waiting Message is faded text, so its count prefix reads only from the bubble.
-            lines, bottom = transcript_rows(opened), feed_bottom(opened)
+            lines, bottom = transcript_rows(opened), feed_end(opened)
             assert faded_text(terminal_capture(master)) == {bottom - 2: "2 · WAITING-1"}, opened
             held = [index for index, line in enumerate(lines[:bottom]) if line.startswith("◝")]
             assert held and lines[held[-1]].startswith("◝ Held call · ") and not any(

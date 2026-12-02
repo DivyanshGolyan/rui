@@ -15,7 +15,6 @@ const app_input = @import("app_input.zig");
 const widget_style = @import("widget_style.zig");
 const ConversationViewport = @import("ConversationViewport.zig");
 const Self = @This();
-const empty_marker: vxfw.Text = .{ .text = "" };
 
 pub const Actions = struct {
     userdata: *anyopaque,
@@ -104,7 +103,7 @@ pub fn init(actions: Actions) Self {
     return .{
         .status = .{ .key = chip(actions.key, actions.userdata), .stop = chip(actions.stop, actions.userdata) },
         .facts = .{ .back = chip(actions.back, actions.userdata), .model = chip(actions.model orelse actions.status_page, actions.userdata), .effort = chip(actions.effort orelse actions.status_page, actions.userdata) },
-        .marker = .{ .label = "", .style = .{ .reverse = true }, .userdata = actions.userdata, .on_click = actions.latest },
+        .marker = .{ .label = "", .userdata = actions.userdata, .on_click = actions.latest },
         .info = chip(actions.status_page, actions.userdata),
         .pick = chip(actions.pick orelse actions.status_page, actions.userdata),
         .close = chip(actions.close orelse actions.status_page, actions.userdata),
@@ -166,7 +165,10 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     input.column = column;
     screen.tail = null;
     self.marker.label = chrome.marker(&self.marker_text, view.new_entries);
-    screen.marker = if (view.browsing) self.marker.widget() else empty_marker.widget();
+    // The way back to the end is a control in the middle of the input box's top edge, in ink, shown only while reading back.
+    self.marker.style = widget_style.of(caps, .{ .colour = .ink });
+    self.marker.hover = Hover.underlined(self.marker.style);
+    input.marker = if (view.browsing) self.marker.widget() else null;
     input.panel = view.overlay;
 }
 
@@ -440,7 +442,7 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     };
 
     self.place(&screen, &input, view);
-    try std.testing.expect(screen.tail == null and screen.marker != null);
+    try std.testing.expect(screen.tail == null and input.marker == null);
     const live = try screen.widget().draw(draw);
     try clickAt(live, arena.allocator(), &ctx, 22, 4); // the closed box starts at the feed inset (column 1): "╰─ " ends at column 3 and the back chip "‹" sits at column 4
     try clickAt(live, arena.allocator(), &ctx, 22, 55);
@@ -457,7 +459,7 @@ test "the Session chrome fills the slots for the latest view and for browsing, a
     try std.testing.expect(screen.tail == null);
     const back = try screen.widget().draw(draw);
     try std.testing.expectEqualStrings("↓ 3 new", self.marker.label);
-    try clickAt(back, arena.allocator(), &ctx, 19, 75);
+    try clickAt(back, arena.allocator(), &ctx, 20, 40); // "↓ 3 new" sits centred on the box's top edge, the row above the draft
     try std.testing.expectEqual(@as(usize, 1), recorder.clicked.get(.latest));
 }
 
@@ -528,9 +530,11 @@ test "SUI-237 the chrome draws its status, facts and marker in its caps' styles 
         try std.testing.expectEqualDeep(if (footer == .model) underlined else quiet, Found.find(frame, self.facts.model.widget()).?.readCell(0, 0).style);
         try std.testing.expectEqualDeep(if (footer == .effort) underlined else quiet, Found.find(frame, self.facts.effort.widget()).?.readCell(0, 0).style);
         try std.testing.expectEqual(browsing, Found.find(frame, self.marker.widget()) != null);
-        // The marker draws reversed whether or not it holds focus (its focus is an underline), and the info chip is a click target with no cells of its own,
-        // so their focus is visible only through the chip state the focus ring reads.
-        if (browsing) try std.testing.expectEqualDeep(vaxis.Style{ .reverse = true, .ul_style = if (focused == .latest) .single else .off }, Found.find(frame, self.marker.widget()).?.readCell(0, 0).style);
+        // The marker sits on the input box's top edge in ink, never reversed, and its keyboard cursor is an underline (lit.control SUI-247);
+        // the info chip is a click target with no cells of its own, so its focus is visible only through the chip state the focus ring reads.
+        var ink = widget_style.of(caps, .{ .colour = .ink });
+        if (focused == .latest) ink.ul_style = .single;
+        if (browsing) try std.testing.expectEqualDeep(ink, Found.find(frame, self.marker.widget()).?.readCell(0, 0).style);
         try std.testing.expect(Found.find(frame, self.info.widget()) == null);
     };
 }

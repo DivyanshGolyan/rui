@@ -24,10 +24,9 @@ fn Screen(comptime Body: type) type {
         header: ?vxfw.Widget = null,
         tail: ?vxfw.Widget = null,
         host: ?vxfw.Widget = null,
-        /// The columns the content, the marker, the activity tail and the Host row are drawn in; null is the whole pane.
+        /// The columns the content, the activity tail and the Host row are drawn in; null is the whole pane.
         /// Each is drawn exactly this wide, so nothing it paints passes the column's edges.
         column: ?@import("ConversationViewport.zig").Span = null,
-        marker: ?vxfw.Widget = null,
         userdata: *anyopaque,
         on_event: *const fn (*anyopaque, *vxfw.EventContext, vxfw.Event) anyerror!void,
 
@@ -64,15 +63,9 @@ fn Screen(comptime Body: type) type {
             const size = ctx.max.size();
             if (size.width == 0 or size.height == 0) return .empty(own);
             const lower = try ctx.arena.create(Stack);
-            const lower_children = try ctx.arena.alloc(Stack.Child, 4);
+            const lower_children = try ctx.arena.alloc(Stack.Child, 3);
             var count: usize = 1;
             lower_children[0] = .{ .widget = self.content.widget(), .sizing = .fill };
-            if (part == .whole) if (self.marker) |marker| {
-                const row = try ctx.arena.create(Marker);
-                row.* = .{ .child = marker, .style = self.style };
-                lower_children[count] = .{ .widget = row.widget() };
-                count += 1;
-            };
             if (part == .whole) if (self.tail) |tail| {
                 lower_children[count] = .{ .widget = tail };
                 count += 1;
@@ -170,28 +163,6 @@ const Ground = struct {
     }
 };
 
-const Marker = struct {
-    child: vxfw.Widget,
-    style: @import("vaxis").Style,
-
-    fn widget(self: *Marker) vxfw.Widget {
-        return .{ .userdata = self, .drawFn = draw };
-    }
-
-    fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *Marker = @ptrCast(@alignCast(raw));
-        const width = ctx.max.width.?;
-        if (width == 0 or ctx.max.height.? == 0) return .empty(self.widget());
-        var row = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = 1 });
-        @memset(row.buffer, .{ .style = self.style });
-        const drawn = try self.child.draw(ctx.withConstraints(.{}, .{ .width = width, .height = 1 }));
-        const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
-        children[0] = .{ .origin = .{ .row = 0, .col = width - drawn.size.width }, .surface = drawn, .z_index = 1 };
-        row.children = children;
-        return row;
-    }
-};
-
 test "App screens compose content input facts status and an overlay without owning the draft" {
     var bytes = "kept draft".*;
     var editor: @import("DraftEditor.zig") = .initText(&bytes, &bytes, 4);
@@ -234,38 +205,31 @@ test "App screens compose content input facts status and an overlay without owni
     try std.testing.expectEqual(@as(usize, 2), events);
     const header: vxfw.Text = .{ .text = "Counts" };
     const tail: vxfw.Text = .{ .text = "Working\nQueued" };
-    const marker: vxfw.Text = .{ .text = "Up" };
     session.header = header.widget();
     session.tail = tail.widget();
-    session.marker = marker.widget();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} };
     const active = try session.widget().draw(ctx);
     try std.testing.expectEqual(@as(usize, 1), active.children.len);
     const column = active.children[0].surface;
     const upper = column.children[0].surface;
     const lower = upper.children[1];
-    try std.testing.expectEqual(@as(i17, 19), lower.origin.row + lower.surface.children[2].origin.row);
-    const marker_row = lower.surface.children[1];
-    try std.testing.expectEqual(vxfw.RelativePoint{ .row = 18, .col = 0 }, vxfw.RelativePoint{ .row = lower.origin.row + marker_row.origin.row, .col = marker_row.origin.col });
-    try std.testing.expectEqual(@as(u16, 80), marker_row.surface.size.width);
-    try std.testing.expectEqual(@as(i17, 78), marker_row.surface.children[0].origin.col);
-    try std.testing.expectEqual(@as(u8, 1), marker_row.surface.children[0].z_index);
-    try std.testing.expectEqual(@as(u16, 17), lower.surface.children[0].surface.size.height);
+    // No row is reserved above the input: the way back to the end lives on the input box's top edge, so the tail sits right under the content.
+    try std.testing.expectEqual(@as(usize, 2), lower.surface.children.len);
+    try std.testing.expectEqual(@as(i17, 19), lower.origin.row + lower.surface.children[1].origin.row);
+    try std.testing.expectEqual(@as(u16, 18), lower.surface.children[0].surface.size.height);
     try std.testing.expectEqual(@as(i17, 21), column.children[1].origin.row);
     session.tail = null;
     const browsing = try session.widget().draw(ctx);
     const browsing_lower = browsing.children[0].surface.children[0].surface.children[1];
-    const browsing_marker = browsing_lower.surface.children[1];
-    try std.testing.expectEqual(vxfw.RelativePoint{ .row = 20, .col = 0 }, vxfw.RelativePoint{ .row = browsing_lower.origin.row + browsing_marker.origin.row, .col = browsing_marker.origin.col });
-    try std.testing.expectEqual(@as(u16, 19), browsing_lower.surface.children[0].surface.size.height);
+    try std.testing.expectEqual(@as(usize, 1), browsing_lower.surface.children.len);
+    try std.testing.expectEqual(@as(u16, 20), browsing_lower.surface.children[0].surface.size.height);
     for ([_]vxfw.Size{ .{ .width = 1, .height = 1 }, .{ .width = 0, .height = 1 }, .{ .width = 1, .height = 0 } }) |size| {
         const tiny = try session.widget().draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = size.height }));
         try std.testing.expect(tiny.size.width <= size.width and tiny.size.height <= size.height);
-        for (tiny.children) |child| try std.testing.expect(child.z_index != 1);
     }
 }
 
-test "App screens render the original composition with painted marker rows" {
+test "App screens render the original composition with the way back on the input box's top edge" {
     const vaxis = @import("vaxis");
     const TestContent = struct {
         fn widget(self: *@This()) vxfw.Widget {
@@ -295,7 +259,7 @@ test "App screens render the original composition with painted marker rows" {
         defer arena.deinit();
         screen.header = if (flags & 1 != 0) header.widget() else null;
         screen.tail = if (flags & 2 != 0) tail.widget() else null;
-        screen.marker = if (flags & 4 != 0) marker.widget() else null;
+        input.marker = if (flags & 4 != 0) marker.widget() else null;
         input.panel = if (flags & 8 != 0) .{ .inline_panel = overlay.widget() } else null;
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = height }, .cell_size = .{} };
         const surface = try screen.widget().draw(ctx);
@@ -304,26 +268,14 @@ test "App screens render the original composition with painted marker rows" {
         @memset(terminal.buf, .{});
         const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = height, .screen = &terminal };
         try surface.render(window, input.composer.widget());
-        if (screen.marker != null and input.panel == null and width > 0 and height > 0) {
-            const upper = surface.children[0].surface.children[0].surface;
-            const lower = upper.children[upper.children.len - 1];
-            const row = lower.surface.children[1];
-            if (row.surface.size.height > 0) {
-                const y: u16 = @intCast(lower.origin.row + row.origin.row);
-                const chip = row.surface.children[0];
-                for (0..@intCast(chip.origin.col)) |x| {
-                    try std.testing.expectEqual(screen.style.bg, terminal.readCell(@intCast(x), y).?.style.bg);
-                }
-            }
-        }
         for (terminal.buf) |cell| {
             hash.update(cell.char.grapheme);
             std.hash.autoHash(&hash, cell.char.width);
             std.hash.autoHash(&hash, cell.style);
         }
     };
-    // Digest refreshed for the closed composer box with a one-cell footer lead (2026-12-01).
-    try std.testing.expectEqual(@as(u64, 3947209404781037085), hash.final());
+    // Digest refreshed when the way back moved from its own row to the input box's top edge (2026-12-02).
+    try std.testing.expectEqual(@as(u64, 7439237918696307135), hash.final());
 }
 
 test "App screens update layout state through exhausted resizes for every optional row combination" {
@@ -354,7 +306,7 @@ test "App screens update layout state through exhausted resizes for every option
     document.* = .{};
     const rows: [4]GroupedList.Row = @splat(.{ .segments = &.{.{ .text = "Session", .style = .{} }} });
 
-    for (0..8) |flags| for (1..11) |small_height| {
+    for (0..4) |flags| for (1..11) |small_height| {
         var all: []const GroupedList.Row = rows[0..3];
         var list: GroupedList = .{ .props = .{ .rows = .of(&all) } };
         var transcript: @import("DocumentView.zig") = .{};
@@ -365,10 +317,8 @@ test "App screens update layout state through exhausted resizes for every option
         inline for (.{ &overview, &session }) |screen| {
             var header: Row = .{ .text = .{ .text = "Header" } };
             var tail: Row = .{ .text = .{ .text = "Tail\nSecond" } };
-            var marker: Row = .{ .text = .{ .text = "Up" } };
             screen.header = if (flags & 1 != 0) header.widget() else null;
             screen.tail = if (flags & 2 != 0) tail.widget() else null;
-            screen.marker = if (flags & 4 != 0) marker.widget() else null;
             const heights = [_]u16{ 24, @intCast(small_height), @intCast(small_height), @intCast(small_height), @intCast(small_height), 24 };
             for (heights, [_]usize{ 3, 3, 0, 1, 4, 4 }) |height, count| {
                 var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
@@ -381,19 +331,14 @@ test "App screens update layout state through exhausted resizes for every option
                 const header_height = if (screen.header != null) @min(1, header_room) else 0;
                 const tail_room = header_room - header_height;
                 const tail_height = if (screen.tail != null) @min(2, tail_room) else 0;
-                const marker_room = tail_room - tail_height;
-                const marker_height: u16 = if (screen.marker != null and marker_room > 0) 1 else 0;
-                const content_height = marker_room - marker_height;
+                const content_height = tail_room - tail_height;
                 header.calls = 0;
                 tail.calls = 0;
-                marker.calls = 0;
                 _ = try screen.widget().draw(ctx);
                 try std.testing.expectEqual(@intFromBool(screen.header != null), header.calls);
                 try std.testing.expectEqual(@intFromBool(screen.tail != null), tail.calls);
-                try std.testing.expectEqual(marker_height, marker.calls);
                 if (screen.header != null) try std.testing.expectEqual(vxfw.Size{ .width = 80, .height = header_room }, header.max);
                 if (screen.tail != null) try std.testing.expectEqual(vxfw.Size{ .width = 80, .height = tail_room }, tail.max);
-                if (marker_height > 0) try std.testing.expectEqual(vxfw.Size{ .width = 80, .height = 1 }, marker.max);
                 if (@TypeOf(screen) == *Session) {
                     try std.testing.expectEqual(vxfw.Size{ .width = 80, .height = content_height }, transcript.size);
                 } else {
