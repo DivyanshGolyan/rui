@@ -47,7 +47,8 @@ pub fn handleEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !voi
                 if (self.contains(rect)) break true;
             } else false;
         },
-        .mouse_leave => leave: {
+        // A key hides the hover until the pointer moves, so only the keyboard's row stays lit.
+        .mouse_leave, .key_press => leave: {
             self.point = null;
             break :leave false;
         },
