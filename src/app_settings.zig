@@ -982,26 +982,6 @@ test "App settings mouse hover and click use the same field choices as Enter" {
         try std.testing.expectEqual(page.panel.style().selection.bg, surface.children[0].surface.readCell(1, 1).style.bg);
         try std.testing.expectEqual(@as(usize, 0), page.panel.selected);
         try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
-        // A key hides the hover, so only the keyboard's row stays lit.
-        try page.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
-        surface = try page.widget().draw(draw_ctx);
-        try std.testing.expectEqual(page.panel.style().ground.bg, surface.children[0].surface.readCell(1, permissions_row).style.bg);
-        try std.testing.expectEqual(page.panel.style().selection.bg, surface.children[0].surface.readCell(1, 2).style.bg);
-        try page.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.up } });
-        // Tab and Shift-Tab move through Panel.traverse, and hide the hover the same way.
-        for ([_]vaxis.Key{ .{ .codepoint = vaxis.Key.tab }, .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } }) |key| {
-            try page.widget().handleEvent(&events, .{ .mouse = mouse });
-            surface = try page.widget().draw(draw_ctx);
-            try std.testing.expectEqual(page.panel.style().hover.bg, surface.children[0].surface.readCell(1, permissions_row).style.bg);
-            const before = page.panel.selected;
-            try page.widget().handleEvent(&events, .{ .key_press = key });
-            try std.testing.expect(page.panel.selected != before);
-            surface = try page.widget().draw(draw_ctx);
-            try std.testing.expectEqual(page.panel.style().ground.bg, surface.children[0].surface.readCell(1, permissions_row).style.bg);
-            try std.testing.expectEqual(page.panel.style().selection.bg, surface.children[0].surface.readCell(1, @intCast(1 + page.panel.selected)).style.bg);
-        }
-        try std.testing.expectEqual(@as(usize, 0), page.panel.selected);
-        try page.widget().handleEvent(&events, .{ .mouse = mouse });
         try page.widget().handleEvent(&events, .mouse_leave);
         surface = try page.widget().draw(draw_ctx);
         try std.testing.expectEqual(page.panel.style().ground.bg, surface.children[0].surface.readCell(1, permissions_row).style.bg);

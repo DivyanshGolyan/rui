@@ -28,33 +28,36 @@ pub fn underlined(style: vaxis.Style) vaxis.Style {
     return drawn;
 }
 
-const Point = struct { col: i17, row: i17 };
+/// Counts key presses. A point remembers the count it was set at and shows only while no key has come since, so a key
+/// hides every hover until its pointer moves again, whichever widget handled the key. There is one keyboard and one
+/// pointer per terminal, so this count is one per process.
+var keys: u32 = 0;
+
+/// The keyboard took over. Root calls this for every key press before routing it.
+pub fn keyPressed() void {
+    keys +%= 1;
+}
+
+const Point = struct { col: i17, row: i17, keys: u32 };
 point: ?Point = null,
 pointing: bool = false,
 targets: []const Rect = &.{},
 
 pub fn contains(self: *const Self, rect: Rect) bool {
     const point = self.point orelse return false;
-    return rect.contains(point.col, point.row);
-}
-
-/// The keyboard took over through a shortcut a parent handled before any key reached this owner: hide the hover as a key
-/// press does.
-pub fn keyboard(self: *Self, ctx: *vxfw.EventContext) !void {
-    try self.handleEvent(ctx, .mouse_leave);
+    return point.keys == keys and rect.contains(point.col, point.row);
 }
 
 pub fn handleEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const previous = self.point;
     const pointing = switch (input) {
         .mouse => |mouse| pointing: {
-            self.point = .{ .col = mouse.col, .row = mouse.row };
+            self.point = .{ .col = mouse.col, .row = mouse.row, .keys = keys };
             break :pointing for (self.targets) |rect| {
                 if (self.contains(rect)) break true;
             } else false;
         },
-        // A key hides the hover until the pointer moves, so only the keyboard's row stays lit.
-        .mouse_leave, .key_press => leave: {
+        .mouse_leave => leave: {
             self.point = null;
             break :leave false;
         },
