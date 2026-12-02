@@ -335,7 +335,7 @@ fn begin(context: anytype) !void {
 fn readContent(canonical: *store.Store, allocator: std.mem.Allocator, reference: store.ContentReference) ![]const u8 {
     const bytes = try allocator.alloc(u8, std.math.cast(usize, reference.length) orelse return error.OutOfMemory);
     var reader: store.ContentReader = undefined;
-    reader.open(try canonical.openContent(reference));
+    reader.openStream(try canonical.openContent(reference));
     defer reader.close();
     var offset: usize = 0;
     while (offset < bytes.len) {

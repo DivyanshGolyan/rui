@@ -225,8 +225,7 @@ pub const RequestPage = struct {
         length: u64,
         digest: [32]u8,
         next: u64 = 0,
-        read: u64 = 0,
-        hash: @TypeOf(content_string.hasher()) = content_string.hasher(),
+        check: content_domain.DigestCheck = .{},
     };
 
     pub const Coverage = struct {
@@ -513,15 +512,18 @@ pub const RequestPage = struct {
     }
 
     pub fn openContent(self: *RequestPage, reference: HistoricalContent, out: *HistoricalReader) !void {
+        return self.openEncodedContent(reference, null, out);
+    }
+
+    pub fn openEncodedContent(self: *RequestPage, reference: HistoricalContent, encoded_extent: ?u64, out: *HistoricalReader) !void {
         std.debug.assert(reference.belongsTo(self));
         const first = reference.text_start orelse 0;
         out.* = .{
             .view = self,
             .reference = reference,
-            .window = .of(reference.content_id, .{ .length = first + reference.length, .digest = reference.digest }),
+            .window = .of(reference.content_id, .{ .length = first + reference.length, .digest = reference.digest }, .{ .stream = encoded_extent }),
         };
-        out.window.first = first;
-        out.window.check.verified = reference.verified or reference.text_start != null;
+        if (reference.verified or reference.text_start != null) out.window.check.verdict = .verified;
         if (self.pageBytes(reference)) |bytes| {
             out.window.inline_bytes = bytes;
             self.inline_readers += 1;
@@ -608,25 +610,25 @@ pub const HistoricalReader = struct {
     }
 
     pub fn read(self: *HistoricalReader, start: u64, destination: []u8) !usize {
-        std.debug.assert(self.usable() and (self.view.answered() or self.window.check.verified or start == self.window.check.position));
-        const base = self.reference.text_start orelse return self.readWindow(start, destination);
-        const text = &self.view.output_parts.?.text.?;
-        std.debug.assert(start <= self.reference.length and base + start == text.read);
-        const wanted: usize = @intCast(@min(destination.len, self.reference.length - start));
-        const count = try self.readWindow(base + start, destination[0..wanted]);
-        text.hash.update(destination[0..count]);
-        text.read += count;
-        if (count != 0 and text.read == text.length and !std.mem.eql(u8, &text.hash.finalResult(), &text.digest))
-            return self.view.corrupt();
-        return count;
+        const answered = self.view.answered();
+        std.debug.assert(self.usable() and (answered or self.window.check.verdict == .verified or start == self.window.check.position));
+        if (start > self.reference.length) return error.RangeOutOfBounds;
+        const absolute = (self.reference.text_start orelse 0) + start;
+        const count = try self.window.fills(absolute, destination);
+        const bytes = destination[0..count];
+        if (!answered and self.reference.text_start == null and self.window.check.verdict == .verified and self.window.copyInline(absolute, bytes, count)) return count;
+        if (!answered) self.window.prepareRead(absolute, count);
+        return (try self.view.ask(.{ .content = .{ .reader = self, .start = absolute, .destination = bytes } })).content;
     }
 
-    fn readWindow(self: *HistoricalReader, start: u64, destination: []u8) !usize {
-        const count = try self.window.fills(start, destination);
-        if (!self.window.copyInline(start, destination, count))
-            return (try self.view.ask(.{ .content = .{ .reader = self, .start = start, .destination = destination } })).content;
-        if (!self.window.absorb(start, destination[0..count])) return self.view.corrupt();
-        return count;
+    fn readHeld(self: *HistoricalReader, a: *ReadAccess, start: u64, bytes: []u8) !usize {
+        try self.window.readHeld(a, start, bytes);
+        if (self.reference.text_start != null) {
+            const text = &self.view.output_parts.?.text.?;
+            std.debug.assert(start == text.check.position);
+            if (!text.check.absorb(.{ .length = text.length, .digest = text.digest }, start, bytes)) return error.CorruptStore;
+        }
+        return bytes.len;
     }
 
     pub fn close(self: *HistoricalReader) void {
@@ -1017,9 +1019,19 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, seal });
             break :answer .record_seal;
         },
-        .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self, &content.reader.window, content.start, content.destination }) },
+        .content => |content| .{ .content = try self.queue().run(readHistoricalContentHeld, .{ self, content.reader, content.start, content.destination }) },
         .corrupt => return store_core.fence(self, error.CorruptStore),
     };
+}
+
+fn readHistoricalContentHeld(self: *Store, reader: *HistoricalReader, start: u64, bytes: []u8) !usize {
+    const entry = try store_core.enter(self, .none);
+    defer entry.release();
+    var access: ReadAccess = .open(&entry);
+    defer access.deinit();
+    const count = try entry.finish(Ordinary.none, reader.readHeld(&access, start, bytes));
+    if (@import("builtin").is_test) _ = self.testing_content_work.read.fetchAdd(count, .monotonic);
+    return count;
 }
 
 fn readHistoricalEntry(self: *Store, view: *RequestPage, after_position: u64) !RequestPage.EntryProgress {

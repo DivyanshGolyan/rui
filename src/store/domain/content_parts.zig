@@ -365,7 +365,7 @@ pub const Cursor = struct {
                 self.trailer_length += 1;
                 self.position += 1;
             }
-            if (try self.decoder.finish(&self.trailer) != self.ordinal or !self.check.verified or
+            if (try self.decoder.finish(&self.trailer) != self.ordinal or self.check.verdict != .verified or
                 self.offset != self.value.reference.parts.length or self.position != self.length) return error.CorruptStore;
             if (self.row < self.row_count) return error.CorruptStore;
             _ = self.indexRow(a);
