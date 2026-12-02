@@ -1,7 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const c = @import("h2_c");
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const policy = @import("policy.zig");
 const Record = @import("Stream.zig");
 const Origin = @import("Origin.zig");
@@ -12,7 +12,7 @@ const Env = @This();
 
 pub const Scratch = struct {
     pub const max_chunks = 256;
-    read_buffer: [h2.read_buffer_bytes]u8,
+    read_buffer: [http.read_buffer_bytes]u8,
     chunks: [max_chunks]Chunk,
     chunk_count: u16,
     iovecs: [max_chunks]std.posix.iovec_const,
@@ -23,7 +23,7 @@ pub const Scratch = struct {
 pub const Streams = struct {
     context: *anyopaque,
     /// Null when the head is accepted, else the cause that ends the stream.
-    head: *const fn (context: *anyopaque, record: *Record, head: h2.Head) ?policy.Cause,
+    head: *const fn (context: *anyopaque, record: *Record, head: http.Head) ?policy.Cause,
     deliver: *const fn (context: *anyopaque, record: *Record, iovecs: []std.posix.iovec_const, total: usize) ?policy.Cause,
     retireBody: *const fn (context: *anyopaque, record: *Record) void,
     settle: *const fn (context: *anyopaque, record: *Record, settle: policy.Settle) void,
@@ -50,5 +50,5 @@ tls: *?@import("tls.zig").Context,
 connect_timeout_ns: u64,
 stream_capacity: u32,
 streams: Streams,
-origins: *[h2.max_endpoints]Origin,
+origins: *[http.max_endpoints]Origin,
 faults: if (builtin.is_test) ?*Faults else void = if (builtin.is_test) null else {},

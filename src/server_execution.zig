@@ -52,7 +52,7 @@ const environment = @import("environment.zig");
 const SessionEnvironments = @import("SessionEnvironments.zig");
 const child_environment = @import("child_environment.zig");
 const find_tools = @import("find_tools.zig");
-const h2 = @import("h2");
+const http = @import("http");
 const read_transcript = @import("read_transcript.zig");
 const session_skills = @import("session_skills.zig");
 const agents_md = @import("agents_md.zig");
@@ -1431,15 +1431,15 @@ noinline fn startListing(run: *Run, reactor: *provider.Reactor, kind: listing_sl
     var headers: providers.Headers = .{};
     defer headers.deinit();
     var source: ?store_module.ModelCatalogSource = null;
-    var fields: [1]h2.Field = undefined;
-    const request_fields: []const h2.Field = if (listingCredential(run, kind)) |credential| fields: {
+    var fields: [1]http.Field = undefined;
+    const request_fields: []const http.Field = if (listingCredential(run, kind)) |credential| fields: {
         try credential.fields(work.url.?, run.settings.providers.ca_file, lease, &run.credentials, &headers);
         work.credential = headers.takeCredential();
         break :fields headers.fields();
     } else fields: {
         source = try run.shared.store.readModelCatalogSource();
         if (source) |*saved| if (saved.etag) |*etag| {
-            fields[0] = h2.Field{ .name = "if-none-match", .value = etag.slice() };
+            fields[0] = http.Field{ .name = "if-none-match", .value = etag.slice() };
             break :fields &fields;
         };
         break :fields &.{};
@@ -3774,7 +3774,7 @@ test "HTTP error capture retires before execution custody" {
         errdefer if (slot == .provider) slot.provider.transfer.deinit();
         const body = if (kind == 2) "{\"error\":{\"code\":\"invalid_api_key\"}}" else "{\"error\":{\"code\":\"context_length_exceeded\"}}";
         const response = &slot.provider.transfer.response;
-        try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
         try response.file.writeStreamingAll(io, body);
         try response.seal(io, false, body.len);
         Boundary.response_fd = response.file.handle;
@@ -3916,7 +3916,7 @@ test "forced refresh captures retire before custody publication across Store cla
         const body = "{\"error\":{\"code\":\"invalid_api_key\"}}";
         const response = &fixture.slot.provider.transfer.response;
         try std.testing.expectEqual(@as(usize, @sizeOf(PendingFailure)), response.workspace.len);
-        try std.testing.expectEqual(h2.Verdict.accept, fixture.reactor.observe(&fixture.slot.provider.transfer.stream, .{ .body = body.len }));
+        try std.testing.expectEqual(http.Verdict.accept, fixture.reactor.observe(&fixture.slot.provider.transfer.stream, .{ .body = body.len }));
         try response.file.writePositionalAll(io, body, 0);
         try response.seal(io, false, body.len);
         try std.testing.expectEqual(@as(u64, @max(@sizeOf(PendingFailure), body.len)), response.charged);
@@ -5255,7 +5255,7 @@ test "Host fences dispose admitted preparation without touching canonical state"
 
 test "an encode failure settles unanswered and releases request scratch" {
     const CountedEndpoint = struct {
-        peer: *h2.testing.Peer,
+        peer: *http.testing.Peer,
         reactor: provider.Reactor,
         credentials: provider.Credentials,
         requests: usize,
@@ -5263,10 +5263,10 @@ test "an encode failure settles unanswered and releases request scratch" {
         fn init(self: *@This(), root: []const u8, budget: ScratchBudget) !void {
             self.requests = 0;
             const Counter = @This();
-            self.peer = try h2.testing.Peer.start(std.testing.allocator, .{
+            self.peer = try http.testing.Peer.start(std.testing.allocator, .{
                 .context = self,
                 .on_request = struct {
-                    fn received(peer: *h2.testing.Peer, stream: *h2.testing.Peer.Stream) void {
+                    fn received(peer: *http.testing.Peer, stream: *http.testing.Peer.Stream) void {
                         const counter: *Counter = @ptrCast(@alignCast(peer.options.context.?));
                         counter.requests += 1;
                         peer.respond(stream, 200, "ok");
@@ -6408,7 +6408,7 @@ test "pending compound overflow advances round robin while another completion se
     try transfer.start(&reactor, &request, normal.binding, .{ .response_workspace_bytes = body.len }, &retained);
     moveSlot(&fixture.run, &fixture.slots[2], .provider, .{ .owner = normal, .transfer = transfer });
     try fixture.slots[2].provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
-    try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&fixture.slots[2].provider.transfer.stream, .{ .body = body.len }));
+    try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&fixture.slots[2].provider.transfer.stream, .{ .body = body.len }));
     try fixture.slots[2].provider.transfer.response.seal(std.testing.io, false, body.len);
     completeTransfer(&fixture.run, work, &fixture.slots[2], .{ .transfer = &fixture.slots[2].provider.transfer, .outcome = .{ .transport_finished = .{ .disposition = .success, .http_status = 200 } }, .queued_after = 0 });
     try std.testing.expect(fixture.slots[2] == .free);
@@ -6520,12 +6520,12 @@ test "pending compound overflow from HTTP and SSE retains original failure throu
         try transfer.start(&reactor, &request, owner.binding, .{ .response_workspace_bytes = @sizeOf(PendingFailure) }, &retained);
         const slot = &fixture.slots[0];
         moveSlot(&fixture.run, slot, .provider, .{ .owner = owner, .transfer = transfer });
-        try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .head = .{
             .kind = .final,
             .status = status,
             .fields = &.{.{ .name = "x-request-id", .value = correlation }},
         } }));
-        try std.testing.expectEqual(h2.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
+        try std.testing.expectEqual(http.Verdict.accept, reactor.observe(&slot.provider.transfer.stream, .{ .body = body.len }));
         try slot.provider.transfer.response.file.writePositionalAll(std.testing.io, body, 0);
         try slot.provider.transfer.response.seal(std.testing.io, false, body.len);
         const response_fd = slot.provider.transfer.response.file.handle;

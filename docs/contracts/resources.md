@@ -225,8 +225,8 @@ Startup raises only its own soft descriptor limit and never reduces Active Capac
 | Repeat-work footprint | `transport_h2_integration.py zig-out/bin/rui --observed-shape-churn` | macOS ReleaseSmall, opt-in; fails above 25,000,000 bytes. Not the Go repeat-work profile |
 | Original result and release deadlines: one deadline per population, forwarded through reads and global release | `transport_h2_integration_test.py`, `host_process_test.py` | A clean reply at or after the deadline fails. Held cleanup must refuse through the deadline |
 | Transfer finalization | `test-logic` Transfer and execution-custody tests | None |
-| Address racing (RFC 8305) | `test-h2` address-racing tests | A never-answering address is a loopback listener with a full accept queue. Name resolution itself is not raced (RFC 8305 section 3) |
-| Proxy tunnel (CONNECT over an `http://` proxy) | `proxy.zig` tests, `test-logic` core-boundary test, `test-h2` proxy exchange tests | The proxy is an in-process test proxy. No `https://` proxy, no proxy auto-configuration or system proxy settings |
+| Address racing (RFC 8305) | `test-http` address-racing tests | A never-answering address is a loopback listener with a full accept queue. Name resolution itself is not raced (RFC 8305 section 3) |
+| Proxy tunnel (CONNECT over an `http://` proxy) | `proxy.zig` tests, `test-logic` core-boundary test, `test-http` proxy exchange tests | The proxy is an in-process test proxy. No `https://` proxy, no proxy auto-configuration or system proxy settings |
 
 #### Scratch and cleanup
 
@@ -241,7 +241,7 @@ Startup raises only its own soft descriptor limit and never reduces Active Capac
 | --- | --- | --- |
 | Migration-aware launch wait and adapter progress | `HostStartupWait.zig` and `cli.zig` launch-owner tests | Injected native effects, no wall-clock migration-duration claim |
 | [New-Host provider selection](model-io.md#codex-wire-binding) | `host_start.zig` provider-edit tests; `host_launch_integration.py provider-policy` in `host-launch-integration` | Synthetic local credentials only; the proxy pins HTTPS to a loopback CONNECT-refusing server that forwards nothing. A signed-out Codex route is not authenticated availability or a successful model call. Upgrade selection preservation belongs to the Upgrade checks below. |
-| Provider request and discovery endpoint capacity | `provider.zig` Reactor registration tests, `test-h2` registration up to `h2.max_endpoints` | Registration and cleanup only, with no DNS or requests. |
+| Provider request and discovery endpoint capacity | `provider.zig` Reactor registration tests, `test-http` registration up to `http.max_endpoints` | Registration and cleanup only, with no DNS or requests. |
 | Limit and schema refusal under 5 s | `host-launch-integration` | 256/256 and minimum-1 refuse; exact minimum serves ten clients. Linux and Apple Silicon macOS |
 | Moved SQLite Store refuses startup (`store_identity_mismatch`, exit 6) | `host_launch_integration.py store-identity` in `host-launch-integration` | Private stopped fixture Store only |
 | [Installed upgrade](store.md#store-format-and-upgrades) | `previous-release-upgrade.yml`, `previous_release_upgrade.py` | Running v0.88.0 → rendered candidate release installer: named restart, new instance, exact saved work and configuration without replay; also stopped-Store migration/backup and unsupported-format refusal; no reset policy |

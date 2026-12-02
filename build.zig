@@ -109,18 +109,18 @@ pub fn build(b: *std.Build) void {
     update_catalog.addCopyFileToSource(snapshot, "src/model_catalog_snapshot.zig");
     b.step("model-catalog", "Write the shipped catalog from a models.dev api.json snapshot").dependOn(&update_catalog.step);
 
-    const h2_root = unit_module.root(.h2);
+    const http_root = unit_module.root(.http);
     const pg_root = unit_module.root(.pg);
-    const h2_test_step = b.step(h2_root.target, "Run the HTTP/2 client's own tests");
+    const http_test_step = b.step(http_root.target, "Run the HTTP/2 client's own tests");
     const pg_test_step = b.step(pg_root.target, "Run the Postgres wire client's tests (live ones against RUI_TEST_PG_PORT)");
     if (product.addTlsClient(b, target, .ReleaseSafe, pinned_transport, product.addUrl(b), product.addOs(b))) |tls_client| {
-        const h2 = product.addH2(b, target, .ReleaseSafe, pinned_transport, product.addTestPoll(b), tls_client, product.addHttp1(b));
-        h2.root_source_file = b.path(h2_root.source);
-        const h2_tests = b.addTest(.{ .name = h2_root.name, .root_module = h2, .filters = test_filters });
-        const run_h2_tests = ci.run(h2_tests);
-        run_h2_tests.has_side_effects = true;
-        unit_runs.set(.h2, &run_h2_tests.step);
-        unit_module.attach(h2_root.target, .all, h2_test_step, &unit_runs, .runs);
+        const http = product.addHttp(b, target, .ReleaseSafe, pinned_transport, product.addTestPoll(b), tls_client, product.addHttp1(b));
+        http.root_source_file = b.path(http_root.source);
+        const http_tests = b.addTest(.{ .name = http_root.name, .root_module = http, .filters = test_filters });
+        const run_http_tests = ci.run(http_tests);
+        run_http_tests.has_side_effects = true;
+        unit_runs.set(.http, &run_http_tests.step);
+        unit_module.attach(http_root.target, .all, http_test_step, &unit_runs, .runs);
         const pg = product.addPg(b, target, .ReleaseSafe, tls_client);
         pg.root_source_file = b.path(pg_root.source);
         const pg_tests = b.addTest(.{ .name = pg_root.name, .root_module = pg, .filters = test_filters });
