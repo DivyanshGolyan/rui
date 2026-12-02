@@ -125,7 +125,7 @@ A hosted web search stays a model output item, not a Tool Call, and the Store sa
 Lightweight Current, Activity, Conversation and idle-classification reads validate linkage and public field metadata against the admission certificate without reopening command or private provider payloads, trusting immutable admitted metadata; later corruption confined to undisplayed payload bytes need not be detected by polling.
 Full inspection, Action arguments, execution input and model replay verify every byte they read against its digest. Descriptions grant neither execution nor permission authority.
 
-An Activity page that asks for every kind also carries `aggregates`, read under the same Store lock: `call_activity` (an exact total and the oldest three call identities awaiting presentation) and `queued` (senderless Messages admitted and neither applied nor excluded) at `as_of`, the page's boundary.
+An Activity page that asks for every kind also carries `aggregates`, read under the same Store lock: `call_activity` (an exact total and the newest sixteen call identities awaiting presentation, in ascending order) and `queued` (senderless Messages admitted and neither applied nor excluded) at `as_of`, the page's boundary.
 A page whose `kinds` are not every kind has `aggregates` `null`: not read, never an empty count that reads as none waiting.
 Unpublished groups keep all calls including settled siblings, and Turn completion retires nothing; the fixed page end limits history rows, not current call activity, so newer calls stay visible during frozen catch-up. The frontend commits the snapshot and its cursor together only after successful joined presentation.
 

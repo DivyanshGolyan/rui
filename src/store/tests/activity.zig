@@ -461,10 +461,10 @@ test "live tool activity survives completed Turns and split result pages" {
             try std.testing.expectEqual(page.items[page.count - 1].position, page.aggregates.?.as_of);
             for (page.items[0..page.count]) |item| try std.testing.expect(item.value != .tool_result);
             try std.testing.expectEqual(@as(u64, 20), page.aggregates.?.call_activity.total);
-            try std.testing.expectEqual(@as(usize, 3), page.aggregates.?.call_activity.count);
+            try std.testing.expectEqual(@as(usize, 16), page.aggregates.?.call_activity.count);
             for (page.aggregates.?.call_activity.entries, 0..) |entry, index| {
                 try std.testing.expectEqual(binding.operation_id, entry.operation);
-                try std.testing.expectEqual(index, entry.ordinal);
+                try std.testing.expectEqual(@as(u64, 4 + index), entry.ordinal);
                 try std.testing.expect(entry.presentation.code == .unknown_tool);
             }
             const last = page.items[page.count - 1];
@@ -536,7 +536,7 @@ test "live tool activity counts calls past the sixteenth Operation" {
             const after = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE acceptance_position>?1", .{page.items[page.count - 1].position});
             try std.testing.expect(after > 16);
             try std.testing.expectEqual(after, page.aggregates.?.call_activity.total);
-            try std.testing.expectEqual(@as(usize, 3), page.aggregates.?.call_activity.count);
+            try std.testing.expectEqual(@as(usize, 16), page.aggregates.?.call_activity.count);
             try std.testing.expect(page.aggregates.?.call_activity.entries[0].operation > first);
         }
     }.run);

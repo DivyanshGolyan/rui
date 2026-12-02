@@ -528,14 +528,49 @@ test "activity judges every candidate Operation's tool outcomes, not only its ke
         var request: protocol.ActivityPage = .{};
         try request.session.set(session.slice());
         const page = try store_core.activityPageForTesting(&storage, request);
-        try std.testing.expectEqual(@as(usize, 3), page.aggregates.?.call_activity.count);
-        try std.testing.expect(page.aggregates.?.call_activity.total >= 4);
+        const call_activity = page.aggregates.?.call_activity;
+        try std.testing.expectEqual(@min(@as(u64, protocol.CallActivity.max_entries), call_activity.total), @as(u64, call_activity.count));
+        try std.testing.expect(call_activity.total >= 4);
         if (shape == .many_operations) try std.testing.expect(page.aggregates.?.call_activity.total > 32);
         try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET item_kind=1 WHERE (operation_id,item_ordinal)=" ++
             "(SELECT operation_id,item_ordinal FROM model_tool_call ORDER BY operation_id DESC,call_ordinal DESC LIMIT 1)", .{});
         try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
         try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
         try std.testing.expect(storage.isFenced());
+    }
+}
+
+test "activity carries the newest sixteen calls across many Operations, ascending" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try testingStore(&storage, &tmp, std.testing.io);
+    defer storage.close() catch unreachable;
+    const session = try configureTestSessionAsk(&storage, "newest-config");
+    try submitTestMessage(&storage, &tmp, "newest-input", "input", session.slice(), "propose");
+    var operations: [40]u64 = undefined;
+    for (&operations, 0..) |*operation, index| {
+        const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+        operation.* = binding.operation_id;
+        var identity: [24]u8 = undefined;
+        const id = try std.fmt.bufPrint(&identity, "newest-{d}", .{index});
+        var prefix: [24]u8 = undefined;
+        const calls = [_]TestingCall{.{ .item_id = id, .name = "unknown", .encoded_call_id = id, .decoded_call_id = id, .encoded_arguments = "", .decoded_arguments = "" }};
+        try settleCallsForTesting(&storage, &tmp, binding, try std.fmt.bufPrint(&prefix, "newest-calls-{d}", .{index}), &calls);
+    }
+    var request: protocol.ActivityPage = .{};
+    try request.session.set(session.slice());
+    const page = try store_core.activityPageForTesting(&storage, request);
+    const call_activity = page.aggregates.?.call_activity;
+    // Calls at or before the page's last item are presented in the page, so the total is the calls accepted after `as_of`.
+    const awaiting = try store_testing.queryU64(&storage, "SELECT count(*) FROM model_tool_call WHERE acceptance_position>?1", .{page.aggregates.?.as_of});
+    try std.testing.expectEqual(awaiting, call_activity.total);
+    try std.testing.expect(call_activity.total > 16);
+    try std.testing.expectEqual(@as(usize, 16), call_activity.count);
+    const newest = operations.len - call_activity.count;
+    for (call_activity.entries, 0..) |entry, index| {
+        try std.testing.expectEqual(operations[newest + index], entry.operation);
+        try std.testing.expectEqual(@as(u64, 0), entry.ordinal);
     }
 }
 

@@ -949,6 +949,7 @@ pub noinline fn activityPage(a: *ReadAccess, request: *const activity_read.Activ
     try readItems(page.items.len, a, session_ref, end, at[0..page.count], page.items[0..page.count], &calls, null);
     if (missing != null) return error.CorruptStore;
     if (request.kinds.eql(.full)) {
+        calls.presentAscending();
         page.aggregates = .{ .as_of = call_position, .call_activity = call_activity_facts, .queued = waiting.queued };
         if (waiting.queued.count != 0) page.aggregates.?.queued.newest_content = try content_parts.publicValue(&(waiting.newest orelse return error.CorruptStore), .{ .message = waiting.queued.newest_admission });
     } else page.aggregates = null;
@@ -1145,7 +1146,7 @@ const CallArgs = struct { session: []const u8, position: u64, ordinal: ?u64 };
 const CallRow = struct { operation_id: rsql.Positive, call_ordinal: u64, position: ?rsql.Positive };
 
 const call_activity = rsql.Read(.{
-    .sql = "WITH " ++ call_candidates_sql ++ " SELECT operation_id,call_ordinal,position FROM candidates ORDER BY operation_id,call_ordinal",
+    .sql = "WITH " ++ call_candidates_sql ++ " SELECT operation_id,call_ordinal,position FROM candidates ORDER BY operation_id DESC,call_ordinal DESC",
     .Args = CallArgs,
     .Row = CallRow,
     .cardinality = .each,
@@ -1180,6 +1181,12 @@ const CallRows = struct {
             activity.count += 1;
         }
         return true;
+    }
+
+    /// Rows arrive newest first, so `visit` keeps the newest calls; the page presents them ascending.
+    /// Call after every read finished: `presentations` point into the entries this reverses.
+    fn presentAscending(rows: *CallRows) void {
+        std.mem.reverse(activity_facts.CallActivity.Entry, rows.activity.entries[0..rows.activity.count]);
     }
 
     fn queue(rows: *CallRows, a: *ReadAccess, round: u8) bool {
