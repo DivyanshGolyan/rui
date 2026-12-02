@@ -771,6 +771,14 @@ def configure_refresh_case():
             marker = "high" if field == "effort" else "gpt-6.1-terra"
             click = footer_click(opened, marker=marker)
             picker = chrome.frame(master, click, lambda frame: "✓" in frame)
+            if field == "effort":
+                # DIAG: is the TUI taking keys before the proxy goes in? Esc closes the picker, a click reopens it.
+                try:
+                    chrome.frame(master, b"\x1b", lambda frame: "esc close" not in frame, timeout=5)
+                    print("DIAG esc closed the picker before the proxy", flush=True)
+                except AssertionError as error:
+                    print("DIAG esc did not close the picker before the proxy", repr(error)[-3000:], flush=True)
+                picker = chrome.frame(master, click, lambda frame: "✓" in frame)
             def hold_current(response):
                 statuses.append(json.loads(response.split(b"\r\n\r\n", 1)[1]))
                 captured.set()
@@ -790,6 +798,7 @@ def configure_refresh_case():
                         captured.wait(3)
                         probes.append((probe, captured.is_set(), chrome.frame(master, b"", lambda frame: True, timeout=5)))
                     print("DIAG probes", repr(probes), flush=True)
+                    print("DIAG proxy exchanges", len(proxy.exchanges), [record for record, _ in proxy.exchanges][:5], "lines", len(proxy.lines), flush=True)
                     raise AssertionError(("accepted Current was not requested", click, opened, picker, shown))
                 expected_model = "gpt-6.1-terra" if field == "effort" else "gpt-5.5"
                 expected_effort = "medium" if field == "effort" else "high"
