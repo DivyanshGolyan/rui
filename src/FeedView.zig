@@ -801,6 +801,9 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
     var peer_hover: selecting.PeerHover = .{};
     var targets: std.ArrayList(Hover.Rect) = .empty;
     const scratch = try ctx.cell_arena.alloc(vaxis.Cell, surface.size.width);
+    // A clickable line is one target however many rows it wraps onto, so hovering any of its rows lights all of them.
+    const Line = struct { offset: usize, fold: ?resident.FoldHit, target: usize, lit: bool };
+    var lines: std.ArrayList(Line) = .empty;
     var rows = self.laidRows();
     for (0..surface.size.height) |row| {
         const position = (rows.next() orelse break) orelse continue;
@@ -810,12 +813,15 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
         const retry = if (handler.on_retry != null) self.window.retryColumns(position, scratch, self.presentation()) else null;
         const cells = surface.buffer[row * surface.size.width ..][0..surface.size.width];
         if (open_row) {
-            const rect: Hover.Rect = .{ .row = @intCast(row), .width = surface.size.width };
-            try targets.append(arena, rect);
-            const open = self.colour and self.window.toolOpenAt(position, self.layout(), self.presentation());
-            if (!open and self.hover.contains(rect)) for (cells) |*cell| {
-                cell.style = Hover.look(cell.style, self.look.hover_style);
-            };
+            const last: ?*Line = if (lines.items.len == 0) null else &lines.items[lines.items.len - 1];
+            const continues = if (last) |line| line.offset == position.offset and std.meta.eql(line.fold, fold) and targets.items[line.target].row + targets.items[line.target].height == row else false;
+            if (continues) {
+                targets.items[last.?.target].height += 1;
+            } else {
+                const open = self.colour and self.window.toolOpenAt(position, self.layout(), self.presentation());
+                try lines.append(arena, .{ .offset = position.offset, .fold = fold, .target = targets.items.len, .lit = !open });
+                try targets.append(arena, .{ .row = @intCast(row), .width = surface.size.width });
+            }
         }
         // A sent message's rows are clickable, but keep their tint: a click reveals the message's time.
         if (!open_row and handler.on_click != null and self.window.document.saidAt(position.offset) == .sent)
@@ -835,6 +841,13 @@ fn drawHover(self: *Self, ctx: vxfw.DrawContext, surface: vxfw.Surface) !void {
             cell.style = Hover.underlined(cell.style);
         };
     };
+    for (lines.items) |line| {
+        const rect = targets.items[line.target];
+        if (!line.lit or !self.hover.contains(rect)) continue;
+        for (surface.buffer[@as(usize, @intCast(rect.row)) * surface.size.width ..][0 .. @as(usize, rect.height) * surface.size.width]) |*cell| {
+            cell.style = Hover.look(cell.style, self.look.hover_style);
+        }
+    }
     peer_hover.paint(surface);
     self.hover.targets = targets.items;
 }
@@ -1354,6 +1367,65 @@ test "FeedView open grouped step row keeps its selection background under the po
     }
 }
 
+test "FeedView a step row too wide for one row is one object: its wrapped rows hang under its text and light together" {
+    const Actions = struct {
+        fn tool(_: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {}
+        fn fold(_: *anyopaque, _: *vxfw.EventContext, _: resident.FoldHit) !void {}
+    };
+    const fold = @import("tool_fold.zig");
+    const TerminalText = @import("TerminalText.zig");
+    var place: viewport.Sized(256, true) = .{};
+    try place.append(fold.heading_marker ++ TerminalText.leader_on ++ "✓" ++ TerminalText.leader_off ++ " Place Finicky beyond the whole hidden group\n");
+    try place.prepare();
+    var edit: viewport.Sized(256, true) = .{};
+    try edit.append(fold.heading_marker ++ "Edit b.zig\n");
+    try edit.prepare();
+    const window = try testWindow();
+    defer std.testing.allocator.destroy(window);
+    try window.append(&.{
+        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&place), .tight = true, .at = 110, .step = .ok },
+        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 125, .step = .ok },
+        .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+    });
+    try window.toggleGroup(.{ .position = 20 });
+    var anchor: Feed = .{};
+    var unused: u8 = 0;
+    var view: Self = .{
+        .window = window,
+        .anchor = &anchor,
+        .colour = true,
+        .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+    };
+    view.present(.{ .caps = .{ .width = .unicode, .depth = .direct } });
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
+    // Width 30 rows: user, the open header, the place step's two rows, the edit step, the answer.
+    const width = 30;
+    const header = 1;
+    const step = [_]u16{ 2, 3 };
+    const initial = try testFrame(&view, arena.allocator(), width, 6);
+    try std.testing.expectEqualStrings("›", testCell(initial, step[0], 2));
+    try std.testing.expectEqualStrings("✓", testCell(initial, step[0], 4));
+    try std.testing.expectEqualStrings("P", testCell(initial, step[0], 6));
+    for (0..6) |col| try std.testing.expectEqualStrings(" ", testCell(initial, step[1], @intCast(col)));
+    try std.testing.expect(!std.mem.eql(u8, " ", testCell(initial, step[1], 6)));
+    try std.testing.expectEqualStrings("E", testCell(initial, step[1] + 1, 4));
+    try view.widget().handleEvent(&ctx, .mouse_enter);
+    for (step) |pointed| {
+        try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(pointed), .col = 8, .button = .none, .mods = .{}, .type = .motion } });
+        const hovered = try testFrame(&view, arena.allocator(), width, 6);
+        for (step) |row| for (0..width) |col| try std.testing.expectEqual(hover, hovered.readCell(@intCast(col), row).style.bg);
+        for ([_]u16{ header, step[1] + 1 }) |row| try std.testing.expect(!std.meta.eql(hover, hovered.readCell(8, row).style.bg));
+    }
+    try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = header, .col = 8, .button = .none, .mods = .{}, .type = .motion } });
+    const on_header = try testFrame(&view, arena.allocator(), width, 6);
+    try std.testing.expectEqual(hover, on_header.readCell(8, header).style.bg);
+    for (step) |row| try std.testing.expect(!std.meta.eql(hover, on_header.readCell(8, row).style.bg));
+}
+
 test "FeedView steps fold: a header click or Ctrl-O opens the group and a step click reports that step" {
     const Actions = struct {
         hits: usize = 0,
@@ -1455,15 +1527,15 @@ test "FeedView step rows copy, quote and highlight the heading text they show" {
     const alloc = arena.allocator();
 
     // Width 48 rows (a 41-cell column): user, the open header, the read step, the open build step, its output, the answer.
-    // Width 20 wraps the read step's heading: "  › Read the project", then "  configuration file".
+    // Width 20 wraps the read step's heading under its text: "  › Read the project", "    configuration", "    file".
     const Case = struct { width: u16, from: [2]u16, to: [2]u16, text: []const u8 };
     const cases = [_]Case{
         .{ .width = 48, .from = .{ 2, 4 }, .to = .{ 2, 38 }, .text = "Read the project configuration file" },
         .{ .width = 48, .from = .{ 2, 0 }, .to = .{ 3, 16 }, .text = "Read the project configuration file\nRun zig build" },
         .{ .width = 48, .from = .{ 3, 8 }, .to = .{ 4, 9 }, .text = "zig build\n  build ok" },
         .{ .width = 48, .from = .{ 1, 0 }, .to = .{ 2, 7 }, .text = "Read" },
-        .{ .width = 20, .from = .{ 2, 4 }, .to = .{ 3, 19 }, .text = "Read the project configuration file" },
-        .{ .width = 20, .from = .{ 3, 2 }, .to = .{ 4, 16 }, .text = "configuration file\nRun zig build" },
+        .{ .width = 20, .from = .{ 2, 4 }, .to = .{ 4, 7 }, .text = "Read the project configuration file" },
+        .{ .width = 20, .from = .{ 3, 4 }, .to = .{ 5, 16 }, .text = "configuration file\nRun zig build" },
     };
     for (cases) |case| for ([_]bool{ false, true }) |quote| {
         var height: u16 = 0;

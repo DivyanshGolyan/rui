@@ -822,7 +822,7 @@ pub const Window = struct {
         const pad = @as(usize, layout.width) -| used;
         const fits = timed and pad >= 1 and pad <= fold_pad.len;
         const tail: []const []const u8 = if (fits) &.{ fold_pad[0..pad], duration } else &.{};
-        const at = doc.copyHeading(&self.document, self.entries[index].offset, &.{marker}, tail);
+        const at = doc.copyHeading(&self.document, self.entries[index].offset, marker, tail);
         return .{ .doc = doc, .copied = .{ .at = at, .source = start, .len = end - start } };
     }
 

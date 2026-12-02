@@ -1052,14 +1052,22 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
         /// keeps the heading's marker and, under an open heading, its output's marker on a second line, so lineKind reads
         /// it as the same kind of line: an open heading draws its selection band and answers toolIsOpen.
         /// Returns where the heading's text starts in the copy.
-        pub fn copyHeading(self: *Self, source: anytype, offset: usize, head: []const []const u8, tail: []const []const u8) usize {
+        /// Copies the heading at `offset` behind `marker` (spaces, a glyph and a space), then `tail`. The marker's glyph joins
+        /// the heading's own leader, so a heading too wide for one row hangs its wrapped rows under its text.
+        pub fn copyHeading(self: *Self, source: anytype, offset: usize, marker: []const u8, tail: []const []const u8) usize {
             const mark = source.lineMarker(offset).?;
             std.debug.assert(mark.marker == .heading);
             self.length = 0;
             self.place(source, offset, mark.end);
-            self.placePlain(head);
+            self.placePlain(&.{marker});
             const at = self.length;
             self.place(source, mark.end, source.lineEnd(offset));
+            if (styled) {
+                // The glyph leads; its trailing space joins the lead only when the heading's own leader follows it.
+                const glyph = at - marker.len + (std.mem.indexOfNone(u8, marker, " ") orelse marker.len);
+                const joined = at < self.length and self.styles[at] & leader_bit != 0;
+                for (self.styles[glyph .. at - @intFromBool(!joined)]) |*style| style.* |= leader_bit;
+            }
             self.placePlain(tail);
             self.placePlain(&.{"\n"});
             if (source.headingOpen(offset)) {
