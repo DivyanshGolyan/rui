@@ -76,23 +76,24 @@ fn card(ctx: vxfw.DrawContext, owner: vxfw.Widget, look: Look, content: vxfw.Siz
     const surface = try vxfw.Surface.init(ctx.cell_arena, owner, size);
     @memset(surface.buffer, .{ .style = look.ground });
     card_box.box(surface, look.caps, true);
-    // Each label sits over the content's columns with one ground cell either side, as the composer's name does: the title
-    // starts where the content starts, and the key ends where the content ends.
-    const last = size.width - inset.width;
-    if (edges.title.len > 0) {
-        const end = cell_line.paint(ctx, surface, edges.title, inset.width, 0, look.title, last);
-        surface.writeCell(inset.width - 1, 0, .{ .style = look.ground });
-        if (end < size.width - 1) surface.writeCell(end, 0, .{ .style = look.ground });
-    }
-    // A key that does not fit whole is not drawn: half a key name tells the user nothing.
+    // The title starts where the content starts; the key ends where the content ends, and is left off when it does not
+    // fit whole, since half a key name tells the user nothing.
+    try label(ctx, surface, 0, look, edges.title, inset.width, look.title);
     const leave = cell_line.fit(ctx, edges.leave, content.width);
-    if (leave.width > 0 and leave.text.len == edges.leave.len) {
-        const start = last - leave.width;
-        _ = cell_line.paint(ctx, surface, leave.text, start, size.height - 1, look.quiet, last);
-        surface.writeCell(start - 1, size.height - 1, .{ .style = look.ground });
-        surface.writeCell(last, size.height - 1, .{ .style = look.ground });
-    }
+    if (leave.text.len == edges.leave.len) try label(ctx, surface, size.height - 1, look, leave.text, size.width - inset.width - leave.width, look.quiet);
     return surface;
+}
+
+/// Draws `text` on edge row `row` of the box at column `start`, then turns the rest of the row between the corners
+/// into the box's line through `card_box.edge`, the one rule for labels on a box edge.
+fn label(ctx: vxfw.DrawContext, surface: vxfw.Surface, row: u16, look: Look, text: []const u8, start: u16, style: vaxis.Style) std.mem.Allocator.Error!void {
+    if (text.len == 0) return;
+    const width = surface.size.width - 2;
+    const inner = try vxfw.Surface.init(ctx.arena, surface.widget, .{ .width = width, .height = 1 });
+    @memset(inner.buffer, .{ .style = look.ground });
+    _ = cell_line.paint(ctx, inner, text, start - 1, 0, style, width - (inset.width - 1));
+    card_box.edge(inner, 0, look.caps, true);
+    @memcpy(surface.buffer[@as(usize, row) * surface.size.width + 1 ..][0..width], inner.buffer);
 }
 
 test "A dialog clears the screen to page ground and lays its content centred in the lit composer box when framed" {
