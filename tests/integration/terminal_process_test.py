@@ -330,6 +330,11 @@ class TerminalProcessTest(unittest.TestCase):
         predicate = keyed.call_args.args[2]
         listed = "     Chats  Archived\n     Settings"
         self.assertTrue(predicate(listed, 0, 0))
+        # The list card is a closed box like the composer's, every row as wide, with or without memory on its bottom edge.
+        for bottom in ("╰──── Settings ──────── 14 MB ─╯", "╰──── Settings ────────────────╯", "╰──── Settings ───────── 14 MB ╯"):
+            card = ["╭──── Chats  Archived ───── + ─╮", "│   ● Asks before running  now │", bottom]
+            self.assertEqual({len(row) for row in card}, {32})
+            self.assertTrue(predicate("\n".join(card), 0, 0), card)
         self.assertFalse(predicate(listed.replace("Settings", ""), 0, 0))
         box = composer_drawing(30, ["draft"], "low")
         self.assertFalse(predicate(listed + "\n" + "\n".join(box), 0, 3))

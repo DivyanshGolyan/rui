@@ -7,7 +7,7 @@ import time
 import model_fixture as fixture
 from host_process import wait_for
 from overview_fixture import world
-from terminal_screen import chat_footer_shown, names_chat, overview_selected
+from terminal_screen import card_inside, chat_footer_shown, names_chat, overview_selected
 
 PEER_PREFIX = (pathlib.Path(__file__).resolve().parents[2] / "src" / "peer_message.txt").read_text().split("{}", 1)[0]
 
@@ -33,7 +33,7 @@ def wait_state(w, session, kind):
 
 
 def row(frame, title):
-    rows = [line for line in frame.split("\n") if title in line]
+    rows = [card_inside(line) for line in frame.split("\n") if title in line]
     assert len(rows) == 1, (title, frame)
     return rows[0]
 
@@ -41,7 +41,8 @@ def row(frame, title):
 def cells(screen, title):
     for line in screen.capture.completed_cells:
         if title in "".join(cell.data for cell in line):
-            return [cell for cell in line if cell.data]
+            # The card's left side is the first drawn cell; a row's own cells follow it.
+            return [cell for cell in line if cell.data][1:]
     raise AssertionError(("no row", title, screen.text))
 
 
@@ -62,12 +63,12 @@ def needs_you():
         wait_state(w, asking, "approval")
         with w.overview(columns=99, rows=20) as screen:
             frame = screen.contains("Asks before running")
-            lines = frame.split("\n")
+            lines = [card_inside(line) for line in frame.split("\n")]
             headings = [line for line in lines if re.fullmatch(r"   \S.* · \d+", line)]
             assert headings == [], frame
             asked = row(frame, "Asks before running")
             assert re.fullmatch(r"   ● Asks before running {2,}now", asked), asked
-            assert len(asked) == 96, asked
+            assert len(asked) == 94, asked
             assert "second line" not in frame, frame
             assert lines.index(asked) < lines.index(row(frame, "Answered already")), frame
             assert "echo first line" not in frame and "workspace" not in frame, frame
@@ -105,7 +106,7 @@ def queued_in_active():
             with w.overview(columns=99, rows=20) as screen:
                 frame = screen.wait(lambda shown: "Second peer task" in shown and "First peer task" in shown,
                                     "both peer rows")
-                lines = frame.split("\n")
+                lines = [card_inside(line) for line in frame.split("\n")]
                 headings = [line for line in lines if re.fullmatch(r"   \S.* · \d+", line)]
                 assert headings == [], frame
                 assert "Queued" not in frame, frame
@@ -162,11 +163,11 @@ def narrow():
         with w.overview(columns=40, rows=16) as screen:
             frame = screen.wait(lambda shown: "Narrow title" in shown and "A much" in shown, "both narrow rows")
             fits = row(frame, "Narrow title")
-            assert re.fullmatch(r"     Narrow title {2,}now", fits) and len(fits) == 37, (fits, frame)
+            assert re.fullmatch(r"     Narrow title {2,}now", fits) and len(fits) == 35, (fits, frame)
             cut = row(frame, "A much")
             match = re.fullmatch(r"     (.+) +(now)", cut)
-            assert match and len(cut) == 37, (cut, frame)
-            room = 40 - 7 - len(match[2]) - 2
+            assert match and len(cut) == 35, (cut, frame)
+            room = 40 - 2 - 7 - len(match[2]) - 2
             assert match[1].rstrip() == "A much longer title that cannot fit here"[:room - 1] + "…", cut
             assert "workspace" not in frame, frame
 

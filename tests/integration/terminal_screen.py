@@ -28,6 +28,7 @@ PANE_COLUMN = 40
 JUNCTION_GLYPHS = ("┼", "┤", "+")
 # The sidebar is a closed card: every row starts with its left side or corner in column 0 and ends with its right side or
 # corner in the column before PANE_COLUMN, which is page ground between the card and the chat.
+LIST_TABS = "Chats  Archived"
 CARD_LEFT_GLYPHS = ("│", "╭", "╰", "|", "+")
 CARD_RIGHT_GLYPHS = ("│", "╮", "╯", "|", "+")
 
@@ -69,6 +70,13 @@ def _split_card_row(row):
         if offset > PANE_COLUMN - 1:
             return None
     return None
+
+
+def card_inside(line):
+    """A full-width list row with the card's sides taken off and trailing ground trimmed; other lines unchanged."""
+    if line.startswith(CARD_LEFT_GLYPHS) and line.rstrip().endswith(CARD_RIGHT_GLYPHS):
+        return line.rstrip()[1:-1].rstrip()
+    return line
 
 
 def pane_content(row):
@@ -123,7 +131,7 @@ def _uniform_rule(pane):
 def composer_box(screen):
     """The composer, found by its closed line box: a top rule starting with ╭ and closing in ╮ (+ in ASCII), rows closed
     by │ (|) on both edges, and a bottom rule starting with ╰ and closing in ╯ (+) that carries the footer. The lowest such
-    box on screen is the composer. A box open on the left (a build before the box closed) is read from its left edge. Without the corners (a permission card, or a build before the box) the last two
+    box on screen is the composer; the session list's card, whose top edge carries the tabs, is not. A box open on the left (a build before the box closed) is read from its left edge. Without the corners (a permission card, or a build before the box) the last two
     uniform rule rows bound it."""
     lines = screen.split("\n")
     for bottom in range(len(lines) - 1, 0, -1):
@@ -138,6 +146,9 @@ def composer_box(screen):
             if (split is not None and not found) or cell_width(text) != right:
                 break
             if box_rule(text, BOX_TOP_CORNERS):
+                if LIST_TABS in text:
+                    # The session list's card is drawn with the same box and carries its tabs on the top edge.
+                    break
                 # The box's left edge is the column of ╭ on the top rule and ╰ on the bottom one; every row between
                 # draws │ there too. A name or footer padded with spaces never shifts it: the leading spaces are the edge.
                 edge = len(text) - len(text.lstrip(" "))
