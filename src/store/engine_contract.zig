@@ -2879,3 +2879,33 @@ test "SH-117 an admission closes the request's view it opened when its COMMIT an
         }
     }.run);
 }
+
+fn content_repair_a_lost_row_with_no_payload_is_restored_as_its_marker(case: *store_testing.Case) !void {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var storage: Store = undefined;
+    try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+    const session = try configureTestSession(&storage, "content-repair-gone");
+    const lost = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
+    // The payload goes with its row. On MySQL the chunks are deleted first, so no chunk outlives the row.
+    if (case.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{lost});
+    try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{lost});
+    try storage.close();
+
+    var reopened: Store = undefined;
+    try store_testing.testingStore(case, &reopened, &tmp, std.testing.io);
+    defer reopened.close() catch unreachable;
+    try std.testing.expect(!reopened.isFenced());
+    const marker = try std.fmt.allocPrint(std.testing.allocator, "[removed content {d}]", .{lost});
+    defer std.testing.allocator.free(marker);
+    try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&reopened, "SELECT count(*) FROM content WHERE content_id=?1", .{lost}));
+    try std.testing.expectEqual(@as(u64, marker.len), try store_testing.queryU64(&reopened, "SELECT byte_length FROM content WHERE content_id=?1", .{lost}));
+}
+
+test "content repair restores a lost row that has no payload left, on both engines" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try content_repair_a_lost_row_with_no_payload_is_restored_as_its_marker(case);
+        }
+    }.run);
+}

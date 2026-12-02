@@ -208,6 +208,64 @@ pub noinline fn lookup(a: anytype, value: *Import) void {
     a.read(lookup_content, .{ .digest = value.digest, .length = value.length, .private = value.private }, &value.found);
 }
 
+/// The last spelling `Spelling` tries: `base`, then `base (2)` through `base (99)`.
+pub const max_spellings = 99;
+
+/// The spelling a recreated content row takes: the first of `base` and `base (2)` through `base (99)` that no ordinary
+/// (non-private) content row holds. The content table's unique key is the digest, length and private flag, so a second
+/// row with the same bytes is refused; the spelling is what makes the bytes distinct. Each probe is a queued read, so
+/// choosing takes one round per taken spelling: `start` queues the first probe, the caller runs the round, and `settle`
+/// reads what it found and either settles or queues the next. The text lives in the Spelling until the caller writes it.
+pub const Spelling = struct {
+    pub const capacity = 48;
+    /// Room left for the longest suffix, " (99)".
+    pub const max_base = capacity - " (99)".len;
+
+    buffer: [capacity]u8 = undefined,
+    base_len: usize = 0,
+    len: usize = 0,
+    n: usize = 1,
+    found: lookup_content.Result = null,
+    done: bool = false,
+
+    pub fn start(self: *Spelling, a: anytype, base: []const u8) void {
+        std.debug.assert(base.len <= max_base);
+        @memcpy(self.buffer[0..base.len], base);
+        self.base_len = base.len;
+        self.n = 1;
+        self.done = false;
+        self.queue(a);
+    }
+
+    /// Reads the probe that the last round ran. Returns true when the spelling is free; otherwise queues the next one.
+    pub fn settle(self: *Spelling, a: anytype) error{SpellingsExhausted}!bool {
+        std.debug.assert(!self.done);
+        if (self.found == null) {
+            self.done = true;
+            return true;
+        }
+        if (self.n == max_spellings) return error.SpellingsExhausted;
+        self.n += 1;
+        self.queue(a);
+        return false;
+    }
+
+    pub fn text(self: *const Spelling) []const u8 {
+        return self.buffer[0..self.len];
+    }
+
+    fn queue(self: *Spelling, a: anytype) void {
+        self.len = self.base_len;
+        if (self.n > 1) {
+            // The buffer has room for the suffix: `start` checked that the base leaves it.
+            const suffix = std.fmt.bufPrint(self.buffer[self.base_len..], " ({d})", .{self.n}) catch unreachable;
+            self.len += suffix.len;
+        }
+        const digest = content_string.digest(self.text());
+        a.read(lookup_content, .{ .digest = digest, .length = @intCast(self.len), .private = false }, &self.found);
+    }
+};
+
 const lookup_pair = rsql.Read(.{
     .sql = "SELECT (SELECT content_id FROM content WHERE digest=?1 AND byte_length=?2 AND private=?3) AS first," ++
         "(SELECT content_id FROM content WHERE digest=?4 AND byte_length=?5 AND private=?6) AS second",
