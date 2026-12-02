@@ -1,6 +1,7 @@
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
+const test_poll = @import("test_poll");
 const protocol = @import("../../protocol.zig");
 const store_core = @import("../Store.zig");
 const store_access = @import("../access.zig");
@@ -253,16 +254,17 @@ test "a corrupt final content window fences a writer already waiting on the Stor
             };
         }
 
+        fn writerQueued(self: *const @This()) bool {
+            return self.storage.queue().writeWaiting();
+        }
+
         fn duringBlobOpen(context: ?*anyopaque) callconv(.c) c_int {
             const self: *@This() = @ptrCast(@alignCast(context.?));
             if (self.waiting) return 0;
+            const clock_io = std.testing.io;
             std.debug.assert(self.storage.queue().owned());
-            self.go.set(std.testing.io);
-            const deadline = std.Io.Clock.Timestamp.now(std.testing.io, .awake).raw.nanoseconds + 5 * std.time.ns_per_s;
-            while (!self.storage.queue().writeWaiting()) {
-                if (std.Io.Clock.Timestamp.now(std.testing.io, .awake).raw.nanoseconds >= deadline) return 1;
-                std.Thread.yield() catch {};
-            }
+            self.go.set(clock_io);
+            test_poll.waitUntil(clock_io, test_poll.after(clock_io, .fromSeconds(5)), self, writerQueued) catch return 1;
             self.waiting = true;
             return 0;
         }
