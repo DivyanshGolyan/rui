@@ -85,6 +85,8 @@ marker_text: [chrome.marker_bytes]u8 = undefined,
 state: vxfw.Text = .{ .text = "", .softwrap = false, .overflow = .clip, .width_basis = .parent },
 state_text: [state_text_bytes]u8 = undefined,
 info: Chip,
+/// Chat info's footer while it is open, drawn as the composer box's bottom edge with the same lit state as the chat footer.
+info_edge: struct { footer: vxfw.Widget = empty_marker.widget(), caps: Caps = .{}, lit: bool = false } = .{},
 pick: Chip,
 close: Chip,
 keys: chrome.FooterKeys = chrome.footerKeys(.closed),
@@ -157,7 +159,8 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     input.facts = .{ .userdata = self, .drawFn = drawFooter };
     input.status = self.state.widget();
     if (view.info_footer) |footer| {
-        input.facts = footer;
+        self.info_edge = .{ .footer = footer, .caps = caps, .lit = view.keyboard };
+        input.facts = .{ .userdata = self, .drawFn = drawInfoEdge };
         input.status = null;
     }
     // The feed, its activity and the composer are drawn in one column, so they share both edges.
@@ -199,6 +202,14 @@ fn stateText(buffer: *[state_text_bytes]u8, said: chrome.Say, key: []const u8) [
         if (std.mem.endsWith(u8, prefix, " · ")) words = prefix[0 .. prefix.len - " · ".len];
     }
     return std.fmt.bufPrint(buffer, "{s}{s}", .{ said.sign(), words }) catch unreachable;
+}
+
+/// Chat info draws only its labels; the box's line around them comes from the one edge rule, lit as the box is.
+fn drawInfoEdge(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const surface = try self.info_edge.footer.draw(ctx);
+    @import("card_box.zig").edge(surface, 0, self.info_edge.caps, self.info_edge.lit);
+    return surface;
 }
 
 const state_text_bytes = @import("marks.zig").attention_sign.len + @import("session_notice.zig").max_line_bytes;
@@ -596,14 +607,21 @@ test "SUI-162 recovery notice priority follows the current view" {
     var text: std.Io.Writer.Allocating = .init(arena.allocator());
     for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
     try std.testing.expect(std.mem.indexOf(u8, text.written(), "ctrl+r retries") != null);
-    var info_footer: vxfw.Text = .{ .text = "info footer" };
-    view.info_footer = info_footer.widget();
-    view.notice_priority = .recovery;
-    self.place(&screen, &input, view);
-    try std.testing.expect(input.facts.eql(info_footer.widget()) and input.status == null);
-    view.notice_priority = .normal;
-    self.place(&screen, &input, view);
-    try std.testing.expect(input.facts.eql(info_footer.widget()) and input.status == null);
+    const labels: Footer = .{ .left = "Chat", .right = "esc ", .left_inset = 2, .style = widget_style.of(view.caps, .{ .colour = .quiet }) };
+    view.info_footer = labels.widget();
+    for ([_]bool{ false, true }) |lit| for ([_]@TypeOf(view.notice_priority){ .recovery, .normal }) |priority| {
+        view.notice_priority = priority;
+        view.keyboard = lit;
+        self.place(&screen, &input, view);
+        try std.testing.expect(input.status == null);
+        // Chat info's labels become the composer box's bottom edge, lit as the chat footer's line is.
+        const edge = try input.facts.draw(ctx.withConstraints(.{}, .{ .width = 14, .height = 1 }));
+        var shown: std.ArrayList(u8) = .empty;
+        for (0..14) |col| try shown.appendSlice(arena.allocator(), edge.readCell(@intCast(col), 0).char.grapheme);
+        try std.testing.expectEqualStrings("\u{2500} Chat \u{2500}\u{2500} esc ", shown.items);
+        try std.testing.expectEqualDeep(widget_style.frame(view.caps, .horizontal, lit), edge.readCell(0, 0));
+        try std.testing.expectEqualDeep(self.facts.fill, edge.readCell(7, 0));
+    };
 }
 
 test "SessionChrome footer keeps identity left and active keys right, with back only while the list is hidden" {
