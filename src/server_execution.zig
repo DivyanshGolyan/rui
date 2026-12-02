@@ -34,6 +34,7 @@ const protocol = @import("protocol.zig");
 const ScratchBudget = @import("ScratchBudget.zig");
 const wire_request = @import("wire_request.zig");
 const retry_policy = @import("retry_policy.zig");
+const transport_policy = @import("transport_policy.zig");
 const store_module = @import("store.zig");
 const stderr = @import("stderr.zig");
 const server_host = @import("server_host.zig");
@@ -406,7 +407,7 @@ const PendingFailure = struct {
         self.report = failure.report().*;
         if (failure.diagnostic()) |detail| self.diagnostic.set(detail) catch unreachable;
         switch (failure) {
-            .uncorrelated => {},
+            .uncorrelated, .unanswered => {},
             .correlated => |record| self.request_id = record.request_id,
             .rejected => |record| self.request_id = record.request_id,
         }
@@ -416,6 +417,7 @@ const PendingFailure = struct {
     fn value(self: *const PendingFailure) store_module.ModelFailure {
         return switch (self.kind) {
             .uncorrelated => .{ .uncorrelated = self.code.slice() },
+            .unanswered => .{ .unanswered = .{ .code = self.code.slice(), .report = self.report } },
             .correlated => .{ .correlated = .{ .code = self.code.slice(), .request_id = self.request_id, .report = self.report } },
             .rejected => .{ .rejected = .{ .code = self.code.slice(), .request_id = self.request_id, .report = self.report, .diagnostic = self.diagnostic.slice() } },
         };
@@ -2877,7 +2879,11 @@ fn completeTransfer(
                     .length = response.length,
                     .transfer = if (completion.outcome == .response_capture_failed) .capture_failed else .interrupted,
                 }, .{ .binding = owner.binding, .code = code, .request_id = active.transfer.requestId() });
-                settleFailure(run, owner.token, owner.binding, .{ .uncorrelated = code }, disposition);
+                const unanswered: store_module.ModelFailure = if (transport_policy.unansweredWords(completion.outcome)) |words|
+                    .{ .unanswered = .{ .code = code, .report = .ofMessage(words) } }
+                else
+                    .{ .uncorrelated = code };
+                settleFailure(run, owner.token, owner.binding, unanswered, disposition);
             }
         },
     }
