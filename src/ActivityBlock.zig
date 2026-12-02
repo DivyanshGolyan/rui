@@ -633,16 +633,26 @@ fn tailPriorityDomain() !void {
 }
 
 /// The tail call's batch group, for every open state, group size, running member and height, with and without a bubble and
-/// the recovery note. Closed, the tail call alone shows. Open, the group shows the newest members that fit above the bubbles,
-/// ascending, and the tail call's row is among them; the note appears only when the whole plan fits; the tail's row carries
-/// the work line's clock and is the only call row that does.
+/// the recovery note, read only from the drawn rows and from clicks. Closed, the tail call alone shows. Open, the group shows
+/// its newest members that fit, ascending from the top, always including the tail call, and fills the block unless every
+/// member shows. A click on a shown call row names the group's operation; a click below them names nothing.
 fn groupDomain() !void {
     const names = [_][]const u8{ "Read call one", "Read call two", "Read call three", "Read call four", "Read call five" };
     const waiting: queued_line.Waiting = .{ .line = "and then summarize", .count = 1 };
-    for ([_]bool{ false, true }) |open| for (1..names.len + 1) |members| for (0..members + 1) |running| for (0..9) |height| for ([_]bool{ false, true }) |queued| for ([_]bool{ false, true }) |noted| {
+    const Clicks = struct {
+        named: ?u64 = null,
+        fn group(raw: *anyopaque, _: *vxfw.EventContext, operation: u64) anyerror!void {
+            const clicks: *@This() = @ptrCast(@alignCast(raw));
+            clicks.named = operation;
+        }
+    };
+    for ([_]bool{ false, true }) |open| for (1..names.len + 1) |members| for (0..members + 1) |running| for (1..9) |height| for ([_]bool{ false, true }) |queued| for ([_]bool{ false, true }) |noted| {
+        // Only heights that hold the tail call and a whole bubble; shorter frames are tailPriorityDomain's.
+        if (height < 1 + @as(usize, if (queued) bubble_rows else 0)) continue;
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        var block: Self = .{ .view = .{ .open_group = .{ .operation = if (open) 7 else null } } };
+        var clicks: Clicks = .{};
+        var block: Self = .{ .view = .{ .open_group = .{ .operation = if (open) 7 else null }, .on_group = .{ .userdata = &clicks, .on_group = Clicks.group } } };
         // One call of another operation leads, so the group is picked by operation and not by position.
         block.view.live.entries[0] = entry(9, 1, "Grep other", .succeeded);
         for (0..members) |member| {
@@ -654,38 +664,37 @@ fn groupDomain() !void {
         block.view.queued = if (queued) waiting else null;
         block.view.queued_note = if (noted) .quiet("Rejected · /discard") else null;
         // The tail is the running member; with none running it is the newest call.
-        const tail_member = if (running < members) running else members - 1;
-        const tail_index = tail_member + 1;
-        const kept = block.plan(height, 46);
-        try std.testing.expectEqual(@as(?usize, tail_index), kept.call);
-        const position = tail_member;
-        const group = kept.group;
-        try std.testing.expect(group.rows >= 1 and group.rows <= members);
-        try std.testing.expect(group.from <= position and position < group.from + group.rows);
-        if (!open) {
-            try std.testing.expectEqual(@as(usize, 1), group.rows);
-            try std.testing.expectEqual(position, group.from);
-        } else {
-            const room = height -| kept.bubbles();
-            try std.testing.expectEqual(@max(1, @min(members, room)), group.rows);
-            try std.testing.expectEqual(@min(members - group.rows, position), group.from);
-        }
-        if (height >= 1 + kept.bubbles()) try std.testing.expect(kept.rows() <= height);
-        if (kept.queued_note_rows != 0) try std.testing.expect(kept.rows() <= height);
-        // The draw shows the window's members, ascending, from the top, with the tail's clock and the hit over them.
-        if (height >= 1 + kept.bubbles()) {
-            const drawn = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = @intCast(height) }, .cell_size = .{} });
-            try std.testing.expectEqual(@as(u16, @intCast(@min(kept.rows(), height))), drawn.size.height);
-            for (0..group.rows) |row| {
-                const member = group.from + row;
-                const mark: []const u8 = if (member == running) "◝" else "✓";
+        const tail = if (running < members) running else members - 1;
+        const drawn = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = @intCast(height) }, .cell_size = .{} });
+        try std.testing.expect(drawn.size.height <= height);
+        // The call rows are the leading rows that read as a member of the group.
+        var shown: usize = 0;
+        var first: ?usize = null;
+        while (shown < drawn.size.height) : (shown += 1) {
+            const text = try rowText(drawn, @intCast(shown));
+            // A member's row reads its mark (running or done) and its name, nothing else.
+            const member = for (names[0..members], 0..) |name, at| {
                 var want: [64]u8 = undefined;
-                const line = try std.fmt.bufPrint(&want, "{s} {s}", .{ mark, names[member] });
-                try std.testing.expectEqualStrings(line, try rowText(drawn, @intCast(row)));
-            }
-            const hit = block.call_hit orelse return error.TestUnexpectedResult;
-            try std.testing.expectEqual(group.rows, hit.rows);
-            try std.testing.expectEqual(@as(u64, 7), hit.operation);
+                if (std.mem.eql(u8, text, try std.fmt.bufPrint(&want, "{s} {s}", .{ if (at == running) "◝" else "✓", name }))) break at;
+            } else break;
+            if (first == null) first = member;
+            try std.testing.expectEqual(first.? + shown, member);
+        }
+        try std.testing.expect(shown >= 1);
+        const from = first.?;
+        try std.testing.expect(from <= tail and tail < from + shown);
+        if (!open) {
+            try std.testing.expectEqual(@as(usize, 1), shown);
+        } else {
+            try std.testing.expect(shown == members or drawn.size.height == height);
+            // The newest members that fit, still holding the tail.
+            try std.testing.expectEqual(@min(members - shown, tail), from);
+        }
+        for (0..drawn.size.height) |row| {
+            clicks.named = null;
+            var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+            try block.widget().handleEvent(&ctx, .{ .mouse = .{ .col = 4, .row = @intCast(row), .button = .left, .mods = .{}, .type = .press } });
+            try std.testing.expectEqual(if (row < shown) @as(?u64, 7) else null, clicks.named);
         }
     };
 }
