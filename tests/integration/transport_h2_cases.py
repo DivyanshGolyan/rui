@@ -831,13 +831,16 @@ def http1_https(root):
     endpoint = dispatch.SuccessEndpoint([dispatch.sse_answer("http1-response", "http1-reasoning", "http1-answer", "over http/1.1")[0]])
     endpoint.socket = tls.wrap_socket(endpoint.socket, server_side=True)
     thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
-    store = root / "http1-store"
-    host = dispatch.start_host(
-        store, f"https://localhost:{endpoint.server_port}/responses",
-        "--set", "network.caFile=" + str(str(root / "cert.pem")),
-    )
+    endpoints = {endpoint: thread}
+    processes = []
     try:
+        thread.start()
+        store = root / "http1-store"
+        host = dispatch.start_host(
+            store, f"https://localhost:{endpoint.server_port}/responses",
+            "--set", "network.caFile=" + str(str(root / "cert.pem")),
+        )
+        processes.append(host)
         session = dispatch.configure(root, store, "http1-config", None, "gpt-6-sol")
         dispatch.message(root, store, "http1-message", session, "http1")
         result_deadline = time.monotonic() + 20
@@ -851,10 +854,7 @@ def http1_https(root):
         print(json.dumps({"case": "http1_https", "result": result["status"],
                           "posts": len(endpoint.requests)}), flush=True)
     finally:
-        dispatch.stop_host(host)
-        endpoint.shutdown()
-        endpoint.server_close()
-        thread.join(timeout=5)
+        dispatch.dispose_dispatch(processes, endpoints, [])
 
 
 def http1_gateway(root):
@@ -866,11 +866,15 @@ def http1_gateway(root):
     ])
     endpoint.h2c = False
     thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
-    thread.start()
-    store = root / "http1-gateway-store"
-    host = dispatch.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
-    diagnostics = HostDiagnostics(host)
+    endpoints = {endpoint: thread}
+    processes = []
+    diagnostics = None
     try:
+        thread.start()
+        store = root / "http1-gateway-store"
+        host = dispatch.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
+        processes.append(host)
+        diagnostics = HostDiagnostics(host)
         session = dispatch.configure(root, store, "gateway-config", None, "gpt-6-sol")
 
         def settle(key, text):
@@ -896,13 +900,11 @@ def http1_gateway(root):
         print(json.dumps({"case": "http1_gateway", "completed": completed, "failed": 1,
                           "refused_code": refused["code"], "posts": len(endpoint.requests)}), flush=True)
     except BaseException:
-        print(diagnostics.tail().decode(errors="replace"), file=sys.stderr, flush=True)
+        if diagnostics is not None:
+            print(diagnostics.tail().decode(errors="replace"), file=sys.stderr, flush=True)
         raise
     finally:
-        dispatch.stop_host(host)
-        endpoint.shutdown()
-        endpoint.server_close()
-        thread.join(timeout=5)
+        dispatch.dispose_dispatch(processes, endpoints, [])
 
 
 def negotiated_h2_early_error(root, endpoint):
