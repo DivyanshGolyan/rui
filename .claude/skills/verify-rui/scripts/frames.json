@@ -4046,7 +4046,7 @@
       "open": "Watch the release PR",
       "steps": [
         {"send": {"to": "Watch the release PR", "text": "Start the background watchers for the release.", "wait": false}},
-        {"wait": "Watch PR #2761"},
+        {"wait": "Tail the host log"},
         {"wait": "& 2", "timeout": 75}
       ],
       "expect": ["& 2"],
