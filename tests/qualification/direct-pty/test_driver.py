@@ -26,9 +26,14 @@ class NavigationTests(unittest.TestCase):
 
     def screen(self, top, count, chip="↓"):
         feed = self.scenarios().HISTORY_FEED
-        return "\n".join(feed[top:top + count] + [chip, *composer_drawing(80, [""], "‹ fixture")])
+        box = composer_drawing(80, [""], "‹ fixture")
+        if chip:
+            label = f" {chip} "
+            start = (80 - 4 - len(label)) // 2 + 2
+            box[0] = box[0][:start] + label + box[0][start + len(label):]
+        return "\n".join(feed[top:top + count] + box)
 
-    def test_continuous_feed_ranges_and_reserved_chip(self):
+    def test_continuous_feed_ranges_and_edge_chip(self):
         for feed_rows in (8, 18, 19, 27):
             live_top = len(self.scenarios().HISTORY_FEED) - feed_rows
             self.check(self.screen(live_top, feed_rows, ""), live_top, False, feed_rows)
@@ -58,26 +63,26 @@ class NavigationTests(unittest.TestCase):
         with patch.object(sys, "argv", [sys.argv[0], sys.executable]):
             from human_cli_fixture import footer_click
             from terminal_screen import composer_bounds
-            from session_chrome_cases import composing, feed_bottom, status, transcript_rows
+            from session_chrome_cases import composing, feed_end, status, transcript_rows
         for persistent in ([], ["Opening…"], ["held line 1", "held line 2", "held line 3"]):
             for draft in ("", "kept draft"):
                 for split in (False, True):
                     for right in ("alt+i info", "! Unknown command /nosuch"):
                         with self.subTest(persistent=persistent, draft=draft, split=split, right=right):
-                            feed = 24 - len(persistent) - 4
+                            feed = 24 - len(persistent) - 3
                             # The open line box: a top rule ending in ╮, the text row with │ at the right edge, and the
                             # bottom rule carrying the footer inline and closing with ─╯.
                             bottom = "── ‹ Archived " + "─" * (46 - 14 - len(right) - 4) + " " + right + " ─╯"
-                            lines = (["history"] * feed + ["", "─" * 45 + "╮", draft.ljust(45) + "│", bottom]
+                            lines = (["history"] * feed + ["─" * 45 + "╮", draft.ljust(45) + "│", bottom]
                                      + persistent)
                             if split:
                                 lines = [" " * 40 + "│" + line for line in lines]
                             screen = "\n".join(lines)
-                            self.assertEqual(composer_bounds(screen), (feed + 1, feed + 3))
+                            self.assertEqual(composer_bounds(screen), (feed, feed + 2))
                             self.assertTrue(composing(screen, draft))
                             self.assertFalse(composing(screen, draft + "x"))
-                            self.assertEqual(feed_bottom(screen), feed)
-                            self.assertEqual(len(transcript_rows(screen)), feed + 1)
+                            self.assertEqual(feed_end(screen), feed)
+                            self.assertEqual(len(transcript_rows(screen)), feed)
                             self.assertEqual(status(screen), "\n".join(persistent))
                             self.assertIn(f";{24 - len(persistent)}M".encode(), footer_click(screen, column=1))
                             self.assertIn(f";{24 - len(persistent)}M".encode(), footer_click(screen, marker="Archived"))

@@ -5346,7 +5346,8 @@ test "the /requests page lists its rows over an empty draft, Enter takes a row a
     self.line.read = .{ .revision = 1, .end = 1 };
     try self.line.model.set("gpt-5.5");
     try held.frame();
-    try held.keys("\t\t");
+    // The way back to the feed's end sits on the composer's top edge, so Tab reaches it before the footer.
+    try held.keys("\t\t\t");
     try std.testing.expectEqual(@as(usize, 1), held.self.menu.shown.?.highlight);
     try std.testing.expectEqualStrings("", self.input.composition().bytes);
     try std.testing.expectEqual(session_chrome.FooterFocus.model, self.app_hooks.root.input.field);
@@ -7312,8 +7313,7 @@ test "App Session shows one tail row above the input: while the model thinks, ca
     for ([_][]const u8{ "Read src/overview_view.zig", "Run zig build test", "Read docs/using-rui.md", "more running" }) |gone| {
         for (shown) |line| try std.testing.expect(std.mem.indexOf(u8, line, gone) == null);
     }
-    try std.testing.expectEqualStrings("", shown[first + 1]);
-    try std.testing.expect(std.mem.startsWith(u8, shown[first + 2], "╭") and std.mem.endsWith(u8, shown[first + 2], "╮"));
+    try std.testing.expect(std.mem.startsWith(u8, shown[first + 1], "╭") and std.mem.endsWith(u8, shown[first + 1], "╮"));
     var waiting: usize = 0;
     for (shown) |line| waiting += @intFromBool(std.mem.startsWith(u8, line, "◝ Thinking"));
     try std.testing.expectEqual(@as(usize, 1), waiting);
@@ -7375,8 +7375,8 @@ fn queuedPresentation() !void {
     try std.testing.expectEqualStrings("(faded) 3 · also update docs/using-rui.md", three[row]);
     // The bubble is the User band the Message becomes: a ground row and a tinted row above its line, a tinted row below it.
     try std.testing.expect(std.mem.startsWith(u8, three[row - 3], "◝ Thinking"));
-    for ([_]usize{ row - 2, row - 1, row + 1, row + 2 }) |blank| try std.testing.expectEqualStrings("", three[blank]);
-    try std.testing.expect(std.mem.startsWith(u8, three[row + 3], "╭") and std.mem.endsWith(u8, three[row + 3], "╮"));
+    for ([_]usize{ row - 2, row - 1, row + 1 }) |blank| try std.testing.expectEqualStrings("", three[blank]);
+    try std.testing.expect(std.mem.startsWith(u8, three[row + 2], "╭") and std.mem.endsWith(u8, three[row + 2], "╮"));
     for (three) |line| try std.testing.expect(std.ascii.findIgnoreCase(line, "queued") == null);
     self.live.queued.count = 1;
     self.live.queued.oldest_position = 70;
@@ -7404,7 +7404,8 @@ fn optimisticInputRows() !void {
         }
         try std.testing.expectEqual(@as(usize, 1), messages);
         try std.testing.expect(std.mem.startsWith(u8, idle[21], "╭") and std.mem.endsWith(u8, idle[21], "╮"));
-        for (idle[20..24], pending[20..24]) |before, during| try std.testing.expectEqualStrings(before, during);
+        // From the box's top edge down nothing moves; the feed above it ends one row lower now that no row is reserved for the way back.
+        for (idle[21..24], pending[21..24]) |before, during| try std.testing.expectEqualStrings(before, during);
         self.submission.state = .unconfirmed;
         const unconfirmed = try fixture.rowsAtWidth(width);
         errdefer for (unconfirmed, 0..) |line, row| std.debug.print("optimistic width={d} row={d}: {s}\n", .{ width, row, line });
@@ -7413,14 +7414,14 @@ fn optimisticInputRows() !void {
         try std.testing.expect(message_row != null);
         try std.testing.expect(note_row != null);
         try std.testing.expect(note_row.? > message_row.?);
-        for (idle[20..23], unconfirmed[20..23]) |before, after| try std.testing.expectEqualStrings(before, after);
+        for (idle[21..23], unconfirmed[21..23]) |before, after| try std.testing.expectEqualStrings(before, after);
         try std.testing.expectEqualStrings("original model input", try self.input.message(original));
         self.submission.state = .rejected;
         const rejected = try fixture.rowsAtWidth(width);
         try std.testing.expect(ChromeFixture.find(&rejected, "(faded) original model input") != null);
         const rejected_note = ChromeFixture.find(&rejected, "Rejected · /discard");
         try std.testing.expect(rejected_note != null);
-        for (idle[20..23], rejected[20..23]) |before, after| try std.testing.expectEqualStrings(before, after);
+        for (idle[21..23], rejected[21..23]) |before, after| try std.testing.expectEqualStrings(before, after);
         _ = self.input.append("next draft");
         _ = try fixture.rowsAtWidth(width);
         try std.testing.expectEqualStrings("next draft", self.input.composition().bytes);
@@ -7697,7 +7698,7 @@ test "SessionFrontend attached rejection keeps its code until discard past a key
     const rejected = try fixture.rows();
     const note = ChromeFixture.find(&rejected, "! Input rejected: message_too_long");
     try std.testing.expect(note != null);
-    try std.testing.expect(note.? < 20);
+    try std.testing.expect(note.? < 21);
     try std.testing.expect(std.mem.endsWith(u8, rejected[note.?], "/discard"));
     try std.testing.expectEqualStrings("", self.chrome.status.bar.left.words);
     try std.testing.expectEqualStrings("", self.chrome.status.key.label);
@@ -9985,16 +9986,16 @@ test "SessionFrontend history physical feed geometry" {
     try words.writeAll("TD4 history end\n");
     try fixture.page(.opening, &.{.{ .key = 1, .text = words.buffered() }}, true, true);
     const initial = try held.shown();
-    try std.testing.expectEqual(@as(u16, 20), held.screen.height);
+    try std.testing.expectEqual(@as(u16, 21), held.screen.height);
     var initial_rows = std.mem.splitScalar(u8, initial, '\n');
-    for (81..100) |line| {
+    for (80..100) |line| {
         var expected: [32]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, " History line{d:0>3}", .{line}), std.mem.trimEnd(u8, initial_rows.next().?, " "));
     }
     try std.testing.expectEqualStrings(" TD4 history end", std.mem.trimEnd(u8, initial_rows.next().?, " "));
     try held.keys("\x1b[5~");
     var older_rows = std.mem.splitScalar(u8, try held.shown(), '\n');
-    for (71..91) |line| {
+    for (70..91) |line| {
         var expected: [32]u8 = undefined;
         try std.testing.expectEqualStrings(try std.fmt.bufPrint(&expected, " History line{d:0>3}", .{line}), std.mem.trimEnd(u8, older_rows.next().?, " "));
     }

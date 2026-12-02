@@ -15,6 +15,8 @@ permission: ?*PermissionCard = null,
 panel: ?Panel = null,
 facts: vxfw.Widget = empty.widget(),
 status: ?vxfw.Widget = empty.widget(),
+/// The way back to the end of the feed, drawn in the middle of the box's top edge; null while the feed is at its end.
+marker: ?vxfw.Widget = null,
 bottom: ?*@import("draft_layout.zig").FixedBottom = null,
 /// The columns the box and its footer sit in; null is the whole pane. The feed sets this to its message column.
 column: ?Span = null,
@@ -55,7 +57,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const room = size.height - footer_rows;
     const composer = self.composer.frame(if (self.panel) |panel| switch (panel) {
         .inline_panel, .full => |widget_| widget_,
-    } else null, size.height);
+    } else null, self.marker, size.height);
     const content = if (permission) |card|
         try card.drawInput(ctx.withConstraints(.{}, .{ .width = at.width, .height = room }), if (card.consent.row == .draft) composer else null)
     else
