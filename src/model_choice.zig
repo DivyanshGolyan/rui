@@ -340,7 +340,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     for (shown, 0..) |at, y| {
         const entry = self.menu.entries[at];
         const line = try picker_view.modelLine(ctx.arena, entry, self.row(entry).?, widest, RowInset.bounds(size.width).end -| 3, self.props.unicode);
-        const style = if (self.focus == .row and self.focus.row == at) self.props.selection else if (self.hover.contains(targets[y])) self.props.hover_style else self.props.ground;
+        // The row Enter picks is lit whether the keyboard is on the filter or on the list.
+        const style = if (self.focus.selected() == at) self.props.selection else if (self.hover.contains(targets[y])) self.props.hover_style else self.props.ground;
         for (0..size.width) |x| surface.writeCell(@intCast(x), @intCast(y), .{ .style = style });
         const inset = RowInset.bounds(size.width);
         paint(ctx, surface, line.text, @intCast(y), @min(3, inset.end), inset.end, style);
@@ -449,6 +450,39 @@ test "SUI-185 a model choice uses the inputs it was last given, all of them at o
     drawn = try choice.widget().draw(draw_ctx);
     try std.testing.expect(!std.mem.eql(u8, "↓", drawn.readCell(3, 2).char.grapheme));
     try std.testing.expectEqual(@as(usize, 2), styledRows(drawn, (Props{}).ground));
+}
+
+test "Model choice lights the row Enter picks from the moment it opens, while typing filters, and after moving" {
+    const ids = [_][]const u8{ "gpt-5.1", "gpt-5.2", "gpt-5.3" };
+    var entries: [ids.len]picker.Entry = undefined;
+    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
+    const menu: picker.Menu = .{ .entries = &entries };
+    var fixture: Fixture = .{};
+    var choice: Self = .{ .props = .{ .userdata = &fixture, .on_pick = Fixture.pickModel } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 6 }, .cell_size = .{} };
+    const Step = enum { opened, typed, moved };
+    // Each step: what happens, the one lit row, and what Enter then picks.
+    const cases = [_]struct { step: Step, lit: u16, picks: []const u8 }{
+        .{ .step = .opened, .lit = 1, .picks = "gpt-5.2" },
+        .{ .step = .typed, .lit = 0, .picks = "gpt-5.3" },
+        .{ .step = .moved, .lit = 2, .picks = "gpt-5.3" },
+    };
+    for (cases) |case| {
+        choice.open(&menu, provider_route.nameOf(.codex), "gpt-5.2");
+        switch (case.step) {
+            .opened => {},
+            .typed => try choice.widget().handleEvent(&ctx, .{ .key_press = .{ .codepoint = '3', .text = "3" } }),
+            .moved => try press(&choice, &ctx, vaxis.Key.down),
+        }
+        const drawn = try choice.widget().draw(draw_ctx);
+        try std.testing.expectEqual(@as(usize, 1), styledRows(drawn, (Props{}).selection));
+        try std.testing.expectEqual((Props{}).selection, drawn.readCell(5, case.lit).style);
+        try press(&choice, &ctx, vaxis.Key.enter);
+        try std.testing.expectEqualStrings(case.picks, fixture.picked.?);
+    }
 }
 
 test "Model choice shares picker rows filters never empty and picks only its provider" {
