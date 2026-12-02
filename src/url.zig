@@ -35,10 +35,17 @@ pub fn parseUrl(url: []const u8) UrlError!Url {
         .https => 443,
         .http => 80,
     });
-    if (scheme == .http and !std.mem.eql(u8, host, "127.0.0.1") and !std.mem.eql(u8, host, "::1"))
-        return error.CleartextNotLoopback;
+    if (scheme == .http and !isLoopbackHost(host)) return error.CleartextNotLoopback;
     const server_name = if (host.len > 1 and host[host.len - 1] == '.') host[0 .. host.len - 1] else host;
     return .{ .scheme = scheme, .host = host, .server_name = server_name, .port = port, .authority = authority, .path = path };
+}
+
+/// Hosts that name this machine's loopback interface: the literals 127.0.0.1 and ::1, and
+/// `localhost`. Rui never looks `localhost` up; the transport connects it only to the two loopback
+/// addresses (src/h2/Resolver.zig Pinned), so the name cannot send traffic off the machine.
+pub fn isLoopbackHost(host: []const u8) bool {
+    return std.mem.eql(u8, host, "127.0.0.1") or std.mem.eql(u8, host, "::1") or
+        std.ascii.eqlIgnoreCase(host, "localhost");
 }
 
 pub fn parseHostPort(authority: []const u8, default_port: u16) UrlError!struct { []const u8, u16 } {
@@ -107,7 +114,7 @@ test "percentDecode decodes escapes and reads plus as asked" {
         try std.testing.expectEqual(@as(?[]u8, null), percentDecode(bad, &out, .literal));
 }
 
-test "URLs: https anywhere, cleartext only to loopback literals" {
+test "URLs: https anywhere, cleartext only to loopback hosts" {
     const parsed = try parseUrl("https://chatgpt.com/backend-api/codex/responses");
     try std.testing.expectEqual(Scheme.https, parsed.scheme);
     try std.testing.expectEqualStrings("chatgpt.com", parsed.host);
@@ -128,8 +135,21 @@ test "URLs: https anywhere, cleartext only to loopback literals" {
     try std.testing.expectEqualStrings("::1", six.host);
     try std.testing.expectEqualStrings("[::1]:9", six.authority);
 
-    try std.testing.expectError(error.CleartextNotLoopback, parseUrl("http://localhost:80/"));
-    try std.testing.expectError(error.CleartextNotLoopback, parseUrl("http://10.0.0.1/"));
+    const named = try parseUrl("http://localhost:80/");
+    try std.testing.expectEqual(Scheme.http, named.scheme);
+    try std.testing.expectEqualStrings("localhost", named.host);
+    try std.testing.expectEqual(@as(u16, 80), named.port);
+    const cased = try parseUrl("http://LocalHost:9/v1");
+    try std.testing.expectEqualStrings("LocalHost", cased.host);
+    try std.testing.expectEqual(@as(u16, 9), cased.port);
+    try std.testing.expectEqualStrings("/v1", cased.path);
+    for ([_][]const u8{
+        "http://localhost.example/",
+        "http://api.localhost/",
+        "http://localhost./",
+        "http://10.0.0.1/",
+    }) |cleartext|
+        try std.testing.expectError(error.CleartextNotLoopback, parseUrl(cleartext));
     for ([_][]const u8{
         "ftp://example.com/",
         "https://user@example.com/",

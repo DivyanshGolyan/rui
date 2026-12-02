@@ -220,7 +220,7 @@ pub fn open(self: *Connection, origin_index: u8, serial: u64) ?Failure {
     self.serial = serial;
     self.setup_deadline_ns = self.env.clock.now() +| self.env.connect_timeout_ns;
     const origin = self.originOf();
-    if (origin.target.literal != null) return self.advanceAttempts(false, self.env.clock.now());
+    if (origin.target.pinned.len != 0) return self.advanceAttempts(false, self.env.clock.now());
     self.advance(.resolve);
     if (!origin.lookup.acquire(self.env.waker, origin.target)) return .{ .setup = .local_failure };
     self.uses_lookup = true;

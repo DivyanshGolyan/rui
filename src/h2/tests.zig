@@ -953,11 +953,12 @@ test "https: large bodies both ways stay within the stream window" {
 }
 
 test "https by name: the lookup runs, every address is tried, and the name is verified" {
-    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "localhost" } });
+    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "racer.test", .leaf_names = "DNS:racer.test" } });
     defer harness.destroy();
     var stream: h2.Stream = .idle;
     var sink: [64]u8 = undefined;
-    try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
+    // A closed loopback port answers first and refuses, so the peer is reached only by trying the next address.
+    try launchRacing(harness, &stream, &sink, &.{Resolver.Address.literal("127.0.0.1", 1).?});
     try harness.runUntilFinished(1);
     try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
 }
@@ -1014,7 +1015,7 @@ fn launchRacing(harness: *Harness, stream: *h2.Stream, sink: []u8, before_peer: 
 test "https by name: an address that never answers does not keep the next from connecting" {
     var hole = try BlackHole.open();
     defer hole.close();
-    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "localhost" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
+    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "racer.test", .leaf_names = "DNS:racer.test" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
     defer harness.destroy();
     var stream: h2.Stream = .idle;
     var sink: [64]u8 = undefined;
@@ -1028,7 +1029,7 @@ test "https by name: two addresses that never answer do not keep the third from 
     defer holes[0].close();
     holes[1] = try BlackHole.open();
     defer holes[1].close();
-    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "localhost" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
+    const harness = try Harness.create(.{ .peer = .{ .tls = .h2, .url_host = "racer.test", .leaf_names = "DNS:racer.test" }, .connect_timeout_ns = 3 * std.time.ns_per_s });
     defer harness.destroy();
     var stream: h2.Stream = .idle;
     var sink: [64]u8 = undefined;

@@ -18,7 +18,7 @@ pub fn validateEndpoint(endpoint: []const u8) !void {
     const host = component.toRaw(&host_buffer) catch return error.InvalidProviderEndpoint;
     if (host.len == 0) return error.InvalidProviderEndpoint;
     if (std.mem.eql(u8, uri.scheme, "http")) {
-        if (!std.mem.eql(u8, host, "127.0.0.1") and !std.mem.eql(u8, host, "::1")) return error.InsecureProviderEndpoint;
+        if (!url.isLoopbackHost(host)) return error.InsecureProviderEndpoint;
     } else if (!std.mem.eql(u8, uri.scheme, "https")) return error.InvalidProviderEndpoint;
     _ = url.parseUrl(endpoint) catch |err| return switch (err) {
         error.CleartextNotLoopback => error.InsecureProviderEndpoint,
@@ -56,7 +56,9 @@ pub fn endpointUnder(allocator: std.mem.Allocator, base: []const u8, path: []con
 test "endpoint validation permits TLS and loopback fixture HTTP only" {
     try validateEndpoint("https://example.com/responses");
     try validateEndpoint("http://127.0.0.1:9876/fail");
+    try validateEndpoint("http://localhost:42069/v1/responses");
     try std.testing.expectError(error.InsecureProviderEndpoint, validateEndpoint("http://example.com/fail"));
+    try std.testing.expectError(error.InsecureProviderEndpoint, validateEndpoint("http://localhost.evil.com/x"));
     try std.testing.expectError(
         error.InvalidProviderEndpoint,
         validateEndpoint("http://127.0.0.1:80@example.com/fail"),
