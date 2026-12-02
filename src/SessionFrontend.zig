@@ -38,6 +38,7 @@ const Screen = @import("SessionScreen.zig");
 const keymap = @import("keymap.zig");
 const keypress = @import("keypress.zig");
 const overview_view = @import("overview_view.zig");
+const host_link = @import("host_link.zig");
 const test_poll = @import("test_poll");
 const View = @import("session_view.zig");
 const departure = @import("session_departure.zig");
@@ -127,6 +128,8 @@ skill_read: SkillRead = clientSkills,
 upgrade_stale: bool = false,
 job: Job = .{},
 poll_at: i96 = 0,
+/// The ticket the scan under way answers when it ends. A scan started before host_link asked carries none.
+answering_read: ?host_link.Ticket = null,
 reading: struct {
     phase: ReadPhase = .activity,
     opening: bool = true,
@@ -226,6 +229,9 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
     if (phase == .activity or phase == .permission) {
         self.reading.feed_read = if (self.reading.opening and phase == .activity) .opening else .scan;
         job.feed_page = FeedPolicy.request(self.reading.feed_read, self.feedState());
+    }
+    if (phase == .activity and self.reading.feed_read == .scan) {
+        if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
 }
@@ -344,6 +350,10 @@ pub const Lender = struct {
     configure_latest: ?*const fn (*anyopaque) ?@import("configure_outcome.zig").Original = null,
     models: ?*const fn (*anyopaque) ModelChoice.Snapshot = null,
     ask_models: ?*const fn (*anyopaque) void = null,
+    /// Who paces this chat's scans now; null when nothing links it, so it paces them itself.
+    chat_reads: ?*const fn (*anyopaque) overview_view.ChatReads = null,
+    /// Takes the read host_link owes this chat, for the scan starting now to answer.
+    take_chat_read: ?*const fn (*anyopaque) ?host_link.Ticket = null,
 
     pub const Said = struct {
         notice: ?Say = null,
@@ -2923,7 +2933,7 @@ fn converse(self: *Self, input: overview_view.ConversationInput) !void {
 
 fn converseAdmission(self: *Self, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
     const host_intent = switch (input) {
-        .other, .configure, .cancel_upgrade, .upgrade_failed => false,
+        .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => false,
         .stop, .archive, .unarchive, .pin => true,
     };
     if (host_intent and self.hostHeld()) return .refused;
@@ -3058,7 +3068,7 @@ fn feedState(self: *Self) FeedPolicy.State {
     const screen = self.screen;
     return .{
         .now_ns = std.Io.Clock.awake.now(self.init.io).nanoseconds,
-        .scan_due_ns = self.poll_at,
+        .scan_due_ns = self.scanDueNs(),
         .opening = self.reading.opening,
         .need = screen.anchor.need(screen.feed.anchored(&screen.anchor, screen.textLayout(), self.app_content.presentation()), screen.height, screen.feed.edges()),
         .at_end = screen.feed.at_end,
@@ -3230,8 +3240,25 @@ fn heldFailure(self: *const Self) ?@TypeOf(self.failure.?) {
     return if (failure.state == held.state and std.mem.eql(u8, &failure.key, &held.key)) failure else null;
 }
 
+/// When the next scan is due. A read host_link owes is due at once. While host_link reads this
+/// chat it paces the polls, so only a scan asked for now (`poll_at` 0) goes on the chat's own;
+/// when no Overview links the chat, or the link cannot read (dialing, held, a lost Host), the
+/// chat polls on its own schedule.
+fn scanDueNs(self: *const Self) i96 {
+    const pacing: overview_view.ChatReads = if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own;
+    return switch (pacing) {
+        .owed => 0,
+        .linked => if (self.poll_at == 0) 0 else std.math.maxInt(i96),
+        .own => self.poll_at,
+    };
+}
+
 fn settleReader(self: *Self) !void {
     const end = self.joinReader();
+    if (self.answering_read) |ticket| {
+        self.answering_read = null;
+        _ = try self.lender.step(self.lender.context, self.shownWork(), .{ .chat_read = .{ .ticket = ticket, .read = end == .complete } });
+    }
     const fenced = if (self.reading.pending_diagnostic) |pending|
         pending.failure.status == 503 and std.mem.eql(u8, pending.failure.diagnostic.code.slice(), "dispatch_fenced")
     else
@@ -6127,7 +6154,7 @@ const ArchiveOverview = struct {
     fn step(raw: *anyopaque, work: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
         const self: *ArchiveOverview = @ptrCast(@alignCast(raw));
         switch (input) {
-            .other, .configure, .cancel_upgrade, .upgrade_failed => {},
+            .other, .configure, .chat_read, .cancel_upgrade, .upgrade_failed => {},
             .stop, .archive, .unarchive, .pin => self.host_inputs += 1,
         }
         const effects = try overview_view.step(&self.state, .{ .conversed = .{ .reference = "k7m2qx".*, .work = work, .input = input } });
@@ -8148,6 +8175,76 @@ test "SessionFrontend failed historical fills retain the edge while scans approv
         try self.jumpToEnd();
         try std.testing.expect(self.reading.fills.blocked == null);
     }
+}
+
+/// A lender that records the answers the chat gives host_link.
+const ChatLink = struct {
+    count: usize = 0,
+    last: @FieldType(overview_view.ConversationInput, "chat_read") = undefined,
+    reads: bool = true,
+    owed: ?host_link.Ticket = null,
+
+    fn chatReads(raw: *anyopaque) overview_view.ChatReads {
+        const link: *ChatLink = @ptrCast(@alignCast(raw));
+        if (link.owed != null) return .owed;
+        return if (link.reads) .linked else .own;
+    }
+
+    fn take(raw: *anyopaque) ?host_link.Ticket {
+        const link: *ChatLink = @ptrCast(@alignCast(raw));
+        defer link.owed = null;
+        return link.owed;
+    }
+
+    fn step(raw: *anyopaque, _: protocol.session_work.Kind, input: overview_view.ConversationInput) !overview_view.IntentAdmission {
+        const link: *ChatLink = @ptrCast(@alignCast(raw));
+        if (input == .chat_read) {
+            link.count += 1;
+            link.last = input.chat_read;
+        }
+        return .refused;
+    }
+
+    fn lender(link: *ChatLink) Lender {
+        var lent = quiet_overview;
+        lent.context = link;
+        lent.step = ChatLink.step;
+        lent.chat_reads = ChatLink.chatReads;
+        lent.take_chat_read = ChatLink.take;
+        return lent;
+    }
+};
+
+test "a scan answers the read host_link owes only if it started after host_link asked, and the next scan waits for host_link while it reads" {
+    const fixture = try FeedFixture.create();
+    defer fixture.destroy();
+    const self = &fixture.held.self;
+    var link: ChatLink = .{};
+    self.lender = link.lender();
+    try fixture.page(.opening, &.{}, true, true);
+    // A scan nobody owed answers nothing, and no scan falls due after it on the chat's own clock.
+    try fixture.page(.scan, &.{}, true, true);
+    try std.testing.expectEqual(@as(usize, 0), link.count);
+    try std.testing.expect((FeedPolicy.nextRead(self.feedState()) orelse .permission) != .scan);
+    // host_link asks while a scan is under way: that scan carries nothing.
+    const ticket: host_link.Ticket = .{ .slot = .target0, .epoch = 2 };
+    try self.launch(self.freeze(.activity), struct {
+        fn complete(_: *anyopaque, _: *Task) !void {}
+    }.complete);
+    link.owed = ticket;
+    try self.settleReader();
+    try std.testing.expectEqual(@as(usize, 0), link.count);
+    // The next scan is due at once and answers the ticket, once.
+    try std.testing.expectEqual(feed_reads.Read.scan, FeedPolicy.nextRead(self.feedState()).?);
+    try fixture.page(.scan, &.{}, true, true);
+    try std.testing.expectEqual(@as(usize, 1), link.count);
+    try std.testing.expectEqualDeep(ticket, link.last.ticket);
+    try std.testing.expect(link.last.read);
+    try fixture.page(.scan, &.{}, true, true);
+    try std.testing.expectEqual(@as(usize, 1), link.count);
+    // When host_link stops reading (dialing, held, a lost Host), the chat's own poll is due again.
+    link.reads = false;
+    try std.testing.expect(self.feedState().scan_due_ns < std.math.maxInt(i96));
 }
 
 const FeedFixture = struct {

@@ -1120,6 +1120,9 @@ const ReasoningEffort = model_capability.ReasoningEffort;
 
 pub const Observed = struct { read_version: Token, reference: Reference, work: session_work.Work, opening: bool };
 
+/// Who paces the open chat's scans: itself, host_link, or a read host_link owes it now.
+pub const ChatReads = enum { own, linked, owed };
+
 pub const ConversationInput = union(enum) {
     other,
     stop: bool,
@@ -1131,6 +1134,8 @@ pub const ConversationInput = union(enum) {
         completed: struct { outcome: @import("configure_outcome.zig").Outcome, connection: ?@import("connection.zig").Name = null },
         observed: @import("configure_outcome.zig").Resolved,
     },
+    /// The chat's scan that carried host_link's ticket ended: `read` when it landed.
+    chat_read: struct { ticket: host_link.Ticket, read: bool },
 
     cancel_upgrade,
 
@@ -1450,6 +1455,8 @@ pub const State = struct {
     cursor: Cursor = .{},
 
     conversing: ?Reference = null,
+    /// The read host_link owes the open chat, until a scan of it starts.
+    chat_owed: ?host_link.Ticket = null,
     read_instance: ?[16]u8 = null,
     notice: ?Notice = null,
 
@@ -1626,16 +1633,37 @@ pub const State = struct {
                     effects.add(.{ .list = list });
                     self.askModels(effects, .refresh);
                 },
-                .chat, .command => unreachable,
+                // Only the open chat is watched, so the read is its own.
+                .chat => self.chat_owed = read.ticket,
+                .command => unreachable,
             },
             .read_host => |ticket| effects.add(.{ .read_host = ticket }),
             else => effects.add(.{ .link = effect }),
         };
     }
 
-    /// What the view keeps current through host_link: the roster, until the Overview is left.
+    /// What the view keeps current through host_link until the Overview is left: the roster,
+    /// and the chat open beside it.
     fn interest(self: *const State) host_link.Interest {
-        return .{ .list = !self.left };
+        var wanted: host_link.Interest = .{ .list = !self.left };
+        if (!self.left) if (self.conversing) |chat| wanted.addChat(chat);
+        return wanted;
+    }
+
+    /// Who paces the open chat's scans now: a read host_link owes is due at once; while
+    /// host_link reads the chat it paces the polls; otherwise (no chat beside the Overview, or a
+    /// link that cannot read: dialing, held, a lost Host) the chat polls on its own.
+    pub fn chatReads(self: *const State) ChatReads {
+        if (self.left or self.conversing == null) return .own;
+        if (self.chat_owed != null) return .owed;
+        return if (host_link.reads(&self.link)) .linked else .own;
+    }
+
+    /// Takes the read host_link owes the open chat, for the scan starting now to answer with
+    /// `chat_read`. A scan that started earlier read too early, so it carries none.
+    pub fn takeChatRead(self: *State) ?host_link.Ticket {
+        defer self.chat_owed = null;
+        return self.chat_owed;
     }
 
     fn started(self: *State, event: StartupEvent) void {
@@ -2206,6 +2234,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         .conversed => |input| {
             switch (input.input) {
                 .other => state.notice = null,
+                .chat_read => |read| state.linked(if (read.read) .{ .read_done = read.ticket } else .{ .read_failed = read.ticket }, &effects),
                 .stop => |can_stop| stopKey(state, .{ .reference = input.reference, .work = input.work, .can_stop = can_stop }, &effects),
                 .archive => |archive| archiveIntent(state, .{ .ask = .{ .reference = input.reference, .work = input.work, .archive = archive } }, &effects),
                 .unarchive => archiveIntent(state, .{ .restore = input.reference }, &effects),
@@ -6570,6 +6599,48 @@ fn activeRosterDuplicates() !void {
     _ = try step(&state, .{ .list = .{ .page = .{ .rows = rows[8..], .answer = .{ .delta = .full, .since = testToken(2) } } } });
     try expectEachOnce(&state, &.{ "rrrrr0", "rrrrr1", "rrrrr2", "rrrrr3", "rrrrr4", "rrrrr5", "rrrrr6", "rrrrr7", "rrrrr8", "rrrrr9" });
     for (&rows) |*row| try std.testing.expectEqual(row.state, state.find(row.reference).?.state);
+}
+
+test "the open chat joins host_link's interest: a poll owes it a read, answered by its scan" {
+    const ref = "c4h4t4".*;
+    {
+        // A link that cannot read yet leaves the chat to poll on its own.
+        var idle: State = undefined;
+        try idle.init(std.testing.allocator, .{ .cwd = "/home/d/code/rui", .home = "/home/d" });
+        defer idle.deinit();
+        _ = try step(&idle, .{ .conversation = ref });
+        _ = try step(&idle, .{ .tick = test_now_s * 1000 });
+        try std.testing.expectEqual(ChatReads.own, idle.chatReads());
+    }
+    var state = try testState();
+    defer state.deinit();
+    const start = state.now_ms;
+    // No chat is open: none is owed a read.
+    _ = try step(&state, .{ .tick = start });
+    try std.testing.expectEqual(ChatReads.own, state.chatReads());
+    try std.testing.expect(state.takeChatRead() == null);
+    _ = try step(&state, .{ .conversation = ref });
+    _ = try step(&state, .{ .tick = start });
+    try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    const owed = state.takeChatRead().?;
+    // One read in flight: until the chat answers, nothing more is owed and host_link paces it.
+    _ = try step(&state, .{ .tick = start + 100 });
+    try std.testing.expectEqual(ChatReads.linked, state.chatReads());
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = owed, .read = true } } } });
+    // Without a line, the chat's poll falls due every 250 ms.
+    _ = try step(&state, .{ .tick = start + 200 });
+    try std.testing.expectEqual(ChatReads.linked, state.chatReads());
+    _ = try step(&state, .{ .tick = start + 250 });
+    try std.testing.expectEqual(ChatReads.owed, state.chatReads());
+    const next = state.takeChatRead().?;
+    // A closed chat is owed nothing more, and its late answer changes nothing.
+    _ = try step(&state, .{ .conversation = null });
+    _ = try step(&state, .{ .conversed = .{ .reference = ref, .work = .working, .input = .{ .chat_read = .{ .ticket = next, .read = false } } } });
+    for (0..4) |at| {
+        _ = try step(&state, .{ .tick = start + 500 + at * 1000 });
+        try std.testing.expectEqual(ChatReads.own, state.chatReads());
+        try std.testing.expect(state.takeChatRead() == null);
+    }
 }
 
 test "the overview says when it next needs a tick" {
