@@ -1,11 +1,13 @@
 //! Opens a Store. Store.zig opens the engine and loads identities; this file runs the
-//! open-time domain transitions after the engine is ready: the queue opens, then the
-//! caller's host tool set is saved (or the built-in set is adopted).
+//! open-time domain transitions after the engine is ready: the queue opens, a served
+//! Host repairs lost content rows, then the caller's host tool set is saved (or the
+//! built-in set is adopted).
 const std = @import("std");
 const store_core = @import("Store.zig");
 const tool_record = @import("../tool_record.zig");
 const tool_set_domain = @import("domain/tool_set.zig");
 const transition = @import("transition.zig");
+const content_repair = @import("domain/content_repair.zig");
 
 const Store = store_core.Store;
 const Target = store_core.Target;
@@ -22,9 +24,26 @@ pub fn openTarget(self: *Store, io: std.Io, target: Target, selector: []const u8
     try self.openEngine(io, target, selector, options);
     errdefer self.close() catch {};
     self.queue().opened();
+    if (options.served.len != 0) try repairContent(self);
     if (options.host_tool_set) |offered| try saveHostToolSet(self, offered) else {
         self.adoptHostTools(.{ .host_tool_set = &tool_record.built_in_tool_set, .set_id = 0 });
     }
+}
+
+/// Recreates content rows that references still name, then reloads the content id ceiling so a repaired row at the
+/// top of the id range is not handed out again.
+pub fn repairContent(self: *Store) !void {
+    var restored: u64 = 0;
+    while (true) {
+        const count = try self.queue().write(repairContentHeld, .{self});
+        if (count == 0) break;
+        restored += count;
+    }
+    if (restored != 0) try self.reloadContentCeiling();
+}
+
+fn repairContentHeld(self: *Store) !u64 {
+    return transition.apply(self, content_repair.Repair, .{}, .{});
 }
 
 /// Saves `offered` as the store's host tool set, in batches, and adopts the saved set id.

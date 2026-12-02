@@ -204,6 +204,12 @@ pub const Store = struct {
         owned.tools = tools;
     }
 
+    /// Reloads the content id ceiling after the open sequence restored content rows, so a restored row at the top of
+    /// the id range is not handed out again.
+    pub fn reloadContentCeiling(self: *Store) !void {
+        return loadIdentities(self, std.EnumSet(Identity).initOne(.content_id));
+    }
+
     pub fn saveModelFacts(self: *Store, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
         if (etag) |value| if (value.len > 512) return error.InvalidCatalogEtag;
         return self.queue().write(saveModelFactsHeld, .{ self, entries, etag });

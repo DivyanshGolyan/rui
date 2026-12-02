@@ -257,9 +257,13 @@ fn acquireSlot(a: anytype, value: *Import, policy: enum { tracked, sequential })
 
 pub fn insertRow(a: anytype, value: *const Import) !u64 {
     const id = try a.identity(.content_id);
-    a.write(insert_content, .{ .content_id = id, .digest = value.digest, .length = value.length, .private = value.private, .form = @backingInt(value.form) });
+    insertAt(a, id, value);
     a.recordContentRow(id);
     return id;
+}
+
+pub fn insertAt(a: anytype, id: u64, value: *const Import) void {
+    a.write(insert_content, .{ .content_id = id, .digest = value.digest, .length = value.length, .private = value.private, .form = @backingInt(value.form) });
 }
 
 pub fn importBytes(a: anytype, value: *Import, bytes: []const u8) !u64 {

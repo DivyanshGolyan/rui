@@ -60,3 +60,26 @@ fn reference(comptime table: []const u8, comptime key: schema.ForeignKey) Check 
         .sql = "SELECT COUNT(*) FROM " ++ table ++ " c WHERE " ++ set ++ " AND NOT EXISTS (SELECT 1 FROM " ++ key.references ++ " p WHERE " ++ same ++ ")",
     };
 }
+
+/// One statement per content reference: the content ids that the referencing column names and the content table lacks.
+/// Each statement is a single SELECT, because SQLite caps a compound SELECT at 4 terms. The repair reads them in batches,
+/// so the statements carry no limit of their own.
+pub const missing_content_sqls: []const []const u8 = missingContentSqls();
+
+fn missingContentSqls() []const []const u8 {
+    var result: []const []const u8 = &.{};
+    for (schema.tables) |table| for (table.foreign_keys) |key| {
+        if (!std.mem.eql(u8, key.references, "content") or excludedFromContentRepair(table.name, key)) continue;
+        if (key.columns.len != 1) @compileError("content repair needs single-column content references: " ++ table.name);
+        if (table.engines != .all) @compileError("content repair needs engine-neutral tables: " ++ table.name);
+        const column = key.columns[0];
+        result = result ++ .{"SELECT c." ++ column ++ " AS content_id FROM " ++ table.name ++ " c WHERE c." ++ column ++ " IS NOT NULL AND NOT EXISTS (SELECT 1 FROM content p WHERE p.content_id=c." ++ column ++ ")"};
+    };
+    return result;
+}
+
+// content_chunk exists only on MySQL, and one statement text serves both engines.
+fn excludedFromContentRepair(comptime table: []const u8, comptime key: schema.ForeignKey) bool {
+    if (std.mem.eql(u8, table, "content_chunk")) return true;
+    return std.mem.eql(u8, table, "content_part") and key.columns.len == 1 and std.mem.eql(u8, key.columns[0], "part_content_id");
+}

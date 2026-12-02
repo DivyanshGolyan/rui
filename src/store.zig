@@ -198,6 +198,7 @@ test {
     _ = @import("store/sqlite_tests/constraints.zig");
     _ = @import("store/sqlite_tests/content.zig");
     _ = @import("store/sqlite_tests/content_unavailable.zig");
+    _ = @import("store/sqlite_tests/content_repair.zig");
     _ = @import("store/sqlite_tests/context_window.zig");
     _ = @import("store/sqlite_tests/context_window_migration.zig");
     _ = @import("store/sqlite_tests/controls.zig");
