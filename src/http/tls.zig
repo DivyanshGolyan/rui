@@ -1,7 +1,7 @@
 const std = @import("std");
 const tls_client = @import("tls_client");
 const c = tls_client.c;
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const policy = @import("policy.zig");
 const sec_trust = @import("sec_trust.zig");
 const socket_os = @import("os").socket;
@@ -15,7 +15,7 @@ pub const Context = struct {
     bio_method: *c.BIO_METHOD,
     deferred: bool,
 
-    pub fn init(trust: h2.Trust) h2.EndpointError!Context {
+    pub fn init(trust: http.Trust) http.EndpointError!Context {
         const ctx = tls_client.newContext() orelse return error.OutOfMemory;
         errdefer c.SSL_CTX_free(ctx);
         if (c.SSL_CTX_set_alpn_protos(ctx, alpn_offer, alpn_offer.len) != 0) return error.OutOfMemory;
@@ -33,7 +33,7 @@ pub const Context = struct {
     }
 
     pub fn newSession(self: *const Context, fd: std.posix.fd_t, host: []const u8, kind: HostKind) ?*c.SSL {
-        var host_z: [h2.max_host_bytes + 1]u8 = undefined;
+        var host_z: [http.max_host_bytes + 1]u8 = undefined;
         @memcpy(host_z[0..host.len], host);
         host_z[host.len] = 0;
         const ssl = c.SSL_new(self.ctx) orelse return null;

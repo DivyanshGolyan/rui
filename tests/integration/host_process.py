@@ -397,7 +397,7 @@ WIRE_VERSION = _owned("src/wire_version.zig", r'^pub const wire_version = "(\d+)
 STORE_SCHEMA = int(_owned("src/store/schema.zig", r"^pub const schema_version: u32 = (\d+);$", "schema_version"))
 
 
-NGHTTP2_VERSION = _owned("src/h2/h2.zig", r'^pub const nghttp2_version = "([^"]+)";$', "nghttp2_version")
+NGHTTP2_VERSION = _owned("src/http/http.zig", r'^pub const nghttp2_version = "([^"]+)";$', "nghttp2_version")
 READY_TRANSPORT = {"execution": "enabled", "nghttp2": NGHTTP2_VERSION}
 
 

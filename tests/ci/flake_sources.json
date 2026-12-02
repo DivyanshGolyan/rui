@@ -42,7 +42,7 @@
       ]
     }
   },
-  "src/h2/tests.zig": {
+  "src/http/tests.zig": {
     "fixed_sleep": {
       "PeerThread": [
         1,

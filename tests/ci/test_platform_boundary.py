@@ -324,7 +324,7 @@ class PlatformBoundaryTest(unittest.TestCase):
                      "tests/integration/terminal_process.py",
                      "tests/integration/terminal_leader.py", "tests/integration/terminal_restoration_cases.py"):
             self.assertTrue(mac_path(path), path)
-        for path in ("src/session_view.zig", "src/server.zig", "src/h2/Connection.zig", "src/h2/testing/Peer.zig",
+        for path in ("src/session_view.zig", "src/server.zig", "src/http/Connection.zig", "src/http/testing/Peer.zig",
                      "tests/integration/dispatch_integration.py",
                      "tests/integration/upgrade_integration.py", "tests/integration/host_launch_integration.py",
                      "tests/integration/terminal_process_test.py",

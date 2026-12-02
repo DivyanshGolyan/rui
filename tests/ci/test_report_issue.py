@@ -51,8 +51,8 @@ ZIG_CRASH = logged(
     "terminated with signal ABRT with stderr:",
     "       expected 1, found 6",
     "       thread 22928 panic: reached unreachable code",
-    "       ???:?:?: 0x10481c1e3 in _h2.Client.deinit (test-h2)",
-    "failed command: ./.zig-cache/o/ci-compiled/test-h2 --listen=-",
+    "       ???:?:?: 0x10481c1e3 in _h2.Client.deinit (test-http)",
+    "failed command: ./.zig-cache/o/ci-compiled/test-http --listen=-",
 )
 ZIG_FAIL = logged(
     "5/793 codex_auth.test.refresh transport keeps not-sent evidence...FAIL (TestUnexpectedResult)",
@@ -201,13 +201,13 @@ class CauseTest(unittest.TestCase):
 
     def test_zig_binary_identity_stays_with_each_failed_root(self):
         [h2] = report_issue.failure_causes(ZIG_CRASH, self.cases)
-        self.assertEqual(h2.zig_binary, "test-h2")
-        log = ZIG_CRASH + ZIG_CRASH.replace("test-h2", "test-pg")
+        self.assertEqual(h2.zig_binary, "test-http")
+        log = ZIG_CRASH + ZIG_CRASH.replace("test-http", "test-pg")
         causes = report_issue.failure_causes(log, self.cases)
-        self.assertEqual([cause.zig_binary for cause in causes], ["test-h2", "test-pg"])
+        self.assertEqual([cause.zig_binary for cause in causes], ["test-http", "test-pg"])
         numbered = logged("1/2 tests.test.shared...FAIL (TestUnexpectedResult)",
-                          "failed command: ./.zig-cache/o/ci-compiled/test-h2 --listen=-")
-        self.assertEqual(report_issue.failure_causes(numbered, self.cases)[0].zig_binary, "test-h2")
+                          "failed command: ./.zig-cache/o/ci-compiled/test-http --listen=-")
+        self.assertEqual(report_issue.failure_causes(numbered, self.cases)[0].zig_binary, "test-http")
         separated = ZIG_FAIL + logged("failed command: ./.zig-cache/o/ci-compiled/test-pg --listen=-")
         self.assertEqual(report_issue.failure_causes(separated, self.cases)[0].zig_binary, "")
 

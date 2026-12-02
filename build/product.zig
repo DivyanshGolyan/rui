@@ -321,7 +321,7 @@ fn configureTransportWithIdentity(
     const os = useOs(b, compile.root_module);
     const tls_client = addTlsClient(b, target, optimize, maybe_pinned, url, os) orelse return;
     compile.root_module.addImport("tls_client", tls_client);
-    compile.root_module.addImport("h2", addH2(b, target, optimize, maybe_pinned, test_poll, tls_client, http1));
+    compile.root_module.addImport("http", addHttp(b, target, optimize, maybe_pinned, test_poll, tls_client, http1));
 }
 
 pub fn addTestPoll(b: *std.Build) *std.Build.Module {
@@ -419,7 +419,7 @@ pub fn addTlsClient(
     return module;
 }
 
-pub fn addH2(
+pub fn addHttp(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
@@ -429,7 +429,7 @@ pub fn addH2(
     http1: *std.Build.Module,
 ) *std.Build.Module {
     const module = b.createModule(.{
-        .root_source_file = b.path("src/h2/h2.zig"),
+        .root_source_file = b.path("src/http/http.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

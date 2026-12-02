@@ -37,14 +37,14 @@ HOST_MODULES = ('HostDiagnostics', 'TerminalText', 'TestObservation', 'bash', 'b
                 'named_scratch', 'os.descriptor_limit', 'os.pages', 'output_decode', 'output_format',
                 'output_retention', 'platform', 'preference_values', 'preferences', 'protocol', 'provider',
                 'server', 'server_execution', 'server_host', 'cli_grammar', 'session_work', 'signal_stack',
-                'stderr', 'store', 'transport_policy', 'h2', 'Connection', 'Engine', 'Resolver',
+                'stderr', 'store', 'transport_policy', 'http', 'Connection', 'Engine', 'Resolver',
                 'Stream', 'proxy', 'tls', 'job', 'tls_client')
 LINK_TABLE = "build/link_table.json"
 DEPENDENCY_MANIFEST = "build.zig.zon"
 
 MODULES = {
     "url": "src/url.zig", "http1": "src/http1/http1.zig", "mysql_limits": "src/mysql_limits.zig", "os": "src/os/os.zig",
-    "test_poll": "src/testing/poll.zig", "h2": "src/h2/h2.zig", "tls_client": "src/tls_client/tls_client.zig", "rui_client": CALLER, "client": CALLER,
+    "test_poll": "src/testing/poll.zig", "http": "src/http/http.zig", "tls_client": "src/tls_client/tls_client.zig", "rui_client": CALLER, "client": CALLER,
     "mysql_connection": "src/store/wire/mysql_connection.zig", "preferences": "src/preferences.zig",
     "codex_credentials": "src/codex_credentials.zig", "AnswerRenderer": "src/AnswerRenderer.zig",
     "openapi.json": "openapi.json", "rejections.ts": "clients/ts/src/rejections.ts",
@@ -59,7 +59,7 @@ UNIT_ROOTS = {
                     "tests/integration/answer_renderer_allocation.zig"),
     "test-store": ("src/store_tests.zig", "src/unit_test_partition.zig"),
     "test-logic": (FUNCTIONAL_CORES, "tests/integration/answer_renderer_allocation.zig"),
-    "test-h2": ("src/h2/h2.zig",),
+    "test-http": ("src/http/http.zig",),
     "test-pg": ("src/store/wire/pg.zig",),
     "mysql-wire-integration": ("tests/integration/mysql_wire_test.zig",),
 }
@@ -593,7 +593,7 @@ BUILD_MODULES = {
     "build/product.zig": BUILD_HUB,
     "build/ci.zig": BUILD_HUB,
     "build/screen.zig": ("check-full", "skills-integration", "upgrade-integration"),
-    "build/unit.zig": ("test", "test-full", "test-logic", "test-h2", "test-pg", "mysql-wire-integration"),
+    "build/unit.zig": ("test", "test-full", "test-logic", "test-http", "test-pg", "mysql-wire-integration"),
     "build/measurement.zig": ("measurement-check",),
     FIXTURE_TABLE: tuple(sorted(step for step, owner in build_files.steps().items() if owner == FIXTURE_TABLE)),
     "build/cross.zig": (),
@@ -629,7 +629,7 @@ DEEP_MODULES_ALLOWANCE_INPUTS = ("tests/ci/deep_modules.allow", "tests/ci/deep_m
                                  "tests/ci/test_deep_modules_allowance.py")
 
 CHECK_COVERS = {
-    "test", "test-native", "test-store", "test-h2", "test-pg", "admission-integration", "dispatch-integration",
+    "test", "test-native", "test-store", "test-http", "test-pg", "admission-integration", "dispatch-integration",
     "read-image-integration", "bash-owner-integration", "bash-lifecycle-integration", "bash-recovery-integration",
     "bash-integration", "bash-environment-integration", "codex-integration", "control-integration",
     "host-status-integration", "host-launch-integration", "host-stop-integration",
@@ -762,7 +762,7 @@ def normalize(targets: set) -> set:
 
 
 WHOLE_SUITE_GATES = frozenset({"check", "check-full", "test", "test-full"})
-PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-h2", "test-pg"})
+PR_UNIT_ROOTS = frozenset({"test-native", "test-store", "test-logic", "test-http", "test-pg"})
 
 CI_RUNNABLE = frozenset(PR_UNIT_ROOTS | CHECK_COVERS | {covered for cases in FIXTURE_COVERS.values() for covered in cases}
                         | set(FIXTURE_COVERS) | {"test-vaxis-clipboard"})
