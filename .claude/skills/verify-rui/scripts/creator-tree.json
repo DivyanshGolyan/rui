@@ -147,7 +147,7 @@
         "Deep worker 6"
       ],
       "expect_regex": [
-        "(?m)^   . {3}Attached worker"
+        "(?m)^ {5}\\S Attached worker"
       ],
       "absent": [
         "│",
@@ -186,7 +186,7 @@
         "Deep worker 6"
       ],
       "expect_regex": [
-        "(?m)^   . {3}Attached worker"
+        "(?m)^ {5}\\S Attached worker"
       ],
       "absent": [
         "│",
@@ -474,7 +474,7 @@
             "Detached lead"
           ],
           "expect_regex": [
-            "(?m)^ *\\S {3}Attached worker"
+            "(?m)^ *\\S Attached worker"
           ]
         },
         "46x30": {
@@ -536,7 +536,7 @@
             "Attached worker"
           ],
           "expect_regex": [
-            "(?m)^ *\\S {3}Attached worker"
+            "(?m)^ *\\S Attached worker"
           ],
           "absent": [
             "│",
