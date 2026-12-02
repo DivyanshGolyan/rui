@@ -195,10 +195,34 @@ def uses_live_mysql(source, *, entry):
 
 
 
+SELECTOR = "tests/ci/select_tests.py"
+
+
+def module_table(source):
+    constants, table = {}, {}
+    for node in ast.parse(source).body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            value = _Constants(constants).visit(node.value)
+            try:
+                constants[node.targets[0].id] = ast.literal_eval(value)
+            except ValueError:
+                continue
+    return constants["MODULES"], constants["PACKAGES"]
+
+
+class _Constants(ast.NodeTransformer):
+    def __init__(self, constants):
+        self.constants = constants
+
+    def visit_Name(self, node):
+        return ast.Constant(self.constants[node.id]) if isinstance(self.constants.get(node.id), str) else node
+
+
 class Graph:
 
     def __init__(self, names, read):
         names = set(names)
+        self.modules, self.packages = module_table(read(SELECTOR)) if SELECTOR in names else (MODULES, PACKAGES)
         self.production, self.every, self.python, self.missing = {}, {}, {}, {}
         entries = {script for scripts, _, _ in FIXTURES.values() for script in scripts}
         mysql_cases = set()
@@ -261,16 +285,16 @@ class Graph:
         directory = Path(name).parent
 
         def resolve(imported):
-            if imported in MODULES:
-                return {MODULES[imported]}
-            if imported in PACKAGES:
+            if imported in self.modules:
+                return {self.modules[imported]}
+            if imported in self.packages:
                 return set()
             if not imported.endswith(".zig"):
                 raise ValueError(f"{name} imports module {imported!r}: name its file in select_tests.MODULES "
                                  "or list it in PACKAGES")
             return {os.path.normpath(directory / imported)}
 
-        embedded = {MODULES.get(path) or os.path.normpath(directory / path) for path in EMBED.findall(source)}
+        embedded = {self.modules.get(path) or os.path.normpath(directory / path) for path in EMBED.findall(source)}
         self.production[name] = embedded.union(*map(resolve, production))
         self.every[name] = self.production[name].union(*map(resolve, tested))
 
