@@ -221,7 +221,6 @@ fn bind(self: *Self) void {
             .hover = look.hover,
             .title = look.title,
             .quiet = look.quiet,
-            .rule = look.rule(.horizontal),
         },
     });
 }
