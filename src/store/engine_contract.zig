@@ -2880,15 +2880,30 @@ test "SH-117 an admission closes the request's view it opened when its COMMIT an
     }.run);
 }
 
-fn content_repair_a_lost_row_with_no_payload_is_restored_as_its_marker(case: *store_testing.Case) !void {
+const LostPayload = enum { none, surviving_chunks };
+
+/// A lost content row's header is deleted and its payload goes with it, except on MySQL where chunk rows outlive the header.
+/// `surviving_chunks` leaves a two-chunk payload behind; the restore must still read back as the marker.
+fn content_repair_restores_a_lost_row_as_its_marker(case: *store_testing.Case, payload: LostPayload) !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var storage: Store = undefined;
     try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
     const session = try configureTestSession(&storage, "content-repair-gone");
     const lost = try store_testing.queryU64(&storage, "SELECT instructions_content_id FROM session WHERE session_ref=?1", .{session.slice()});
-    // The payload goes with its row. On MySQL the chunks are deleted first, so no chunk outlives the row.
-    if (case.engine == .mysql) try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{lost});
+    if (case.engine == .mysql) {
+        try store_testing.withoutForeignKeys(&storage, "DELETE FROM content_chunk WHERE content_id=?1", .{lost});
+        if (payload == .surviving_chunks) {
+            // The first chunk is full, so the restore overwrites all of it; the second chunk is the one a restore leaves in place.
+            const first = try std.testing.allocator.alloc(u8, store_schema.content_chunk_bytes);
+            defer std.testing.allocator.free(first);
+            @memset(first, 'a');
+            var second: [17]u8 = undefined;
+            @memset(&second, 'b');
+            try store_testing.exec(&storage, "INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES(?1,?2,?3)", .{ lost, @as(u64, 0), store_testing.Blob{ .bytes = first } });
+            try store_testing.exec(&storage, "INSERT INTO content_chunk(content_id,chunk_index,bytes) VALUES(?1,?2,?3)", .{ lost, @as(u64, 1), store_testing.Blob{ .bytes = &second } });
+        }
+    }
     try store_testing.withoutForeignKeys(&storage, "DELETE FROM content WHERE content_id=?1", .{lost});
     try storage.close();
 
@@ -2900,12 +2915,29 @@ fn content_repair_a_lost_row_with_no_payload_is_restored_as_its_marker(case: *st
     defer std.testing.allocator.free(marker);
     try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&reopened, "SELECT count(*) FROM content WHERE content_id=?1", .{lost}));
     try std.testing.expectEqual(@as(u64, marker.len), try store_testing.queryU64(&reopened, "SELECT byte_length FROM content WHERE content_id=?1", .{lost}));
+
+    const entry = try store_core.enter(&reopened, .none);
+    defer entry.release();
+    var a: reads_domain.ReadAccess = .open(&entry);
+    defer a.deinit();
+    const read = try std.testing.allocator.alloc(u8, marker.len);
+    defer std.testing.allocator.free(read);
+    try a.readRaw(lost, 0, read);
+    try std.testing.expectEqualStrings(marker, read);
 }
 
 test "content repair restores a lost row that has no payload left, on both engines" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
-            try content_repair_a_lost_row_with_no_payload_is_restored_as_its_marker(case);
+            try content_repair_restores_a_lost_row_as_its_marker(case, .none);
+        }
+    }.run);
+}
+
+test "content repair restores a lost row whose chunks survive its header, on both engines" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            try content_repair_restores_a_lost_row_as_its_marker(case, .surviving_chunks);
         }
     }.run);
 }

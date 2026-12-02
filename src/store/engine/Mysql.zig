@@ -133,6 +133,18 @@ pub const insert_chunk = rsql.Write(.{
     .Args = struct { content_id: u64, chunk_index: u64, bytes: rsql.Bytes },
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.CorruptStore } },
 });
+/// A restored row's first chunk may survive its deleted header (MySQL keeps
+/// content_chunk rows), so restore overwrites chunk 0 in place and inserts it only when absent.
+pub const restore_chunk = rsql.Write(.{
+    .sql = "UPDATE content_chunk SET bytes=?3 WHERE content_id=?1 AND chunk_index=?2",
+    .Args = struct { content_id: u64, chunk_index: u64, bytes: rsql.Bytes },
+    .expect = .{ .at_most = 1 },
+});
+pub const restore_absent_chunk = rsql.Write(.{
+    .sql = "INSERT INTO content_chunk(content_id,chunk_index,bytes) SELECT ?1,?2,?3 FROM content WHERE content_id=?1 AND NOT EXISTS(SELECT 1 FROM content_chunk WHERE content_id=?1 AND chunk_index=?2)",
+    .Args = struct { content_id: u64, chunk_index: u64, bytes: rsql.Bytes },
+    .expect = .{ .at_most = 1 },
+});
 
 pub fn open(io: std.Io, options: wire.Options, selector: []const u8, store_options: Store.OpenOptions) !Mysql {
     const state = try allocator.create(State);
@@ -789,6 +801,18 @@ pub fn queuePayload(_: *Mysql, id: u64, bytes: []const u8, host: anytype) void {
     while (at < bytes.len) {
         const n = @min(content.chunk_bytes, bytes.len - at);
         if (!host.statement(insert_chunk, .{ .content_id = id, .chunk_index = at / content.chunk_bytes, .bytes = .{ .bytes = bytes[at..][0..n] } })) break;
+        at += n;
+    }
+}
+
+/// Restore writes each chunk as an UPDATE, then an INSERT for chunks that are absent, in the caller's transaction.
+pub fn queueRestoredPayload(_: *Mysql, id: u64, bytes: []const u8, host: anytype) void {
+    var at: usize = 0;
+    while (at < bytes.len) {
+        const n = @min(content.chunk_bytes, bytes.len - at);
+        const index = at / content.chunk_bytes;
+        if (!host.statement(restore_chunk, .{ .content_id = id, .chunk_index = index, .bytes = .{ .bytes = bytes[at..][0..n] } })) break;
+        if (!host.statement(restore_absent_chunk, .{ .content_id = id, .chunk_index = index, .bytes = .{ .bytes = bytes[at..][0..n] } })) break;
         at += n;
     }
 }

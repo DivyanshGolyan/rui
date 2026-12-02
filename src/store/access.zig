@@ -348,6 +348,14 @@ pub fn Access(comptime mode: Mode, comptime Guards: type) type {
             a.store.engine.queuePayload(content_id, bytes, PayloadHost{ .access = a });
         }
 
+        /// Restores a content row whose old payload may still be on disk; see Engine.queueRestoredPayload.
+        pub fn writeRestoredContent(a: *Self, content_id: u64, bytes: []const u8) void {
+            comptime std.debug.assert(!reads_only and mode != .single);
+            a.ensureOpen();
+            if (a.failure != null) return;
+            a.store.engine.queueRestoredPayload(content_id, bytes, PayloadHost{ .access = a });
+        }
+
         const PayloadHost = struct {
             access: *Self,
 

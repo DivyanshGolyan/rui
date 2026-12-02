@@ -151,6 +151,11 @@ fn RoundOf(comptime R: type, comptime commit: Commit, comptime Guards: type, com
             r.get().writer.writeContent(content_id, bytes);
         }
 
+        pub fn writeRestoredContent(r: *Self, content_id: u64, bytes: []const u8) void {
+            transacts("writes restored content");
+            r.get().writer.writeRestoredContent(content_id, bytes);
+        }
+
         pub fn insertedContent(r: *Self, digest: *const [32]u8, length: u64, private: bool) ?u64 {
             transacts("inserts content");
             return r.get().writer.insertedContent(digest, length, private);

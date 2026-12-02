@@ -94,7 +94,7 @@ pub const Repair = struct {
                     const text = t.spellings[slot].text();
                     var value: content_domain.Import = .ofBytes(text, false);
                     content_domain.insertAt(r, id, &value);
-                    r.writeContent(id, text);
+                    r.writeRestoredContent(id, text);
                 }
                 return .commit;
             },

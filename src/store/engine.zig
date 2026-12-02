@@ -226,6 +226,14 @@ pub const Engine = union(Kind) {
         }
     }
 
+    /// A restore overwrites a surviving first chunk on MySQL; SQLite's payload write already replaces its row.
+    pub inline fn queueRestoredPayload(e: *Engine, content_id: u64, bytes: []const u8, host: anytype) void {
+        switch (e.*) {
+            .sqlite => |*s| s.queuePayload(content_id, bytes, host),
+            .mysql => |*s| s.queueRestoredPayload(content_id, bytes, host),
+        }
+    }
+
     pub inline fn stepPayload(e: *Engine, content_id: u64, bytes: []const u8) Failure!void {
         return switch (e.*) {
             .sqlite => |*s| s.writePayload(content_id, bytes),
