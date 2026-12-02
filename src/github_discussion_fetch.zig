@@ -102,7 +102,7 @@ const ThreadPages = struct {
     len: usize = 0,
 };
 
-fn inlineConnection(wave: *Wave, poll: *Poll, value: std.json.Value, owner: []const discussion.Segment, thread: discussion.ThreadId, visibility: u64) bool {
+noinline fn inlineConnection(wave: *Wave, poll: *Poll, value: std.json.Value, owner: []const discussion.Segment, thread: discussion.ThreadId, visibility: u64) bool {
     // GraphQL errors address wire indices, which can differ from compacted row indices.
     var path: [root_path.len + 3]discussion.Segment = undefined;
     @memcpy(path[0..owner.len], owner);
@@ -152,7 +152,7 @@ const Chain = struct {
         self.pages += 1;
     }
 
-    fn appendTyped(self: *Chain, comptime tag: Tag, poll: *Poll, value: std.json.Value, path: []const discussion.Segment) void {
+    noinline fn appendTyped(self: *Chain, comptime tag: Tag, poll: *Poll, value: std.json.Value, path: []const discussion.Segment) void {
         const current = poll.scopes[self.sample_index];
         const offset = current.records.len;
         var rows: [50]@FieldType(compare.Record, @tagName(tag)) = undefined;
@@ -192,7 +192,7 @@ const Wave = struct {
         for (self.responses[0..self.response_count]) |*response| response.deinit();
     }
 
-    fn first(self: *Wave, poll: *Poll, scope: compare.Scope, visibility: u64, value: std.json.Value, path: []const discussion.Segment) void {
+    noinline fn first(self: *Wave, poll: *Poll, scope: compare.Scope, visibility: u64, value: std.json.Value, path: []const discussion.Segment) void {
         // With no sample slot, omit the owner. The owner ID is already in the
         // poll slab, so ID exhaustion during a page still leaves a sample.
         if (poll.len == poll.scopes.len) return;
@@ -206,7 +206,7 @@ const Wave = struct {
 
     // Select one pending cursor per owner before consuming any response. Round
     // robin puts unserved owners ahead of the just-advanced aliases next time.
-    fn drain(self: *Wave, poll: *Poll, reader: anytype, limit: *usize, threads: ?*ThreadPages) !bool {
+    noinline fn drain(self: *Wave, poll: *Poll, reader: anytype, limit: *usize, threads: ?*ThreadPages) !bool {
         var start: usize = 0;
         while (limit.* != 0 and self.len != 0) {
             var pages: [requests.max_batch]requests.Continuation = undefined;
@@ -256,7 +256,7 @@ fn reactionParent(record: compare.Record) ?discussion.ReactionTarget {
     };
 }
 
-fn reactions(poll: *Poll, pull: discussion.PullId, visibility: u64, reader: anytype, limit: *usize, cursor: *usize, discussion_reads_available: bool) !void {
+noinline fn reactions(poll: *Poll, pull: discussion.PullId, visibility: u64, reader: anytype, limit: *usize, cursor: *usize, discussion_reads_available: bool) !void {
     const source = poll.records[0..poll.used];
     const start = if (source.len == 0) 0 else cursor.* % source.len;
     var visited: usize = 0;
