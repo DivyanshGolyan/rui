@@ -490,7 +490,9 @@ fn activityPageSteps(storage: *Store, request: protocol.ActivityPage) !i64 {
 }
 
 test "activity judges every candidate Operation's tool outcomes, not only its kept calls" {
-    for ([_]enum { one_operation, many_operations }{ .one_operation, .many_operations }) |shape| {
+    // One Operation has more calls than the page keeps; forty Operations pass `CallRows.max_operations`, so both outcome
+    // reads run. The damaged call is the newest one just before the kept window, or the newest kept.
+    for ([_]enum { one_operation, many_operations }{ .one_operation, .many_operations }) |shape| inline for (.{ "<", ">=" }) |side| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         var storage: Store = undefined;
@@ -501,8 +503,8 @@ test "activity judges every candidate Operation's tool outcomes, not only its ke
         switch (shape) {
             .one_operation => {
                 const binding = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
-                var calls: [4]TestingCall = undefined;
-                var ids: [4][16]u8 = undefined;
+                var calls: [20]TestingCall = undefined;
+                var ids: [20][16]u8 = undefined;
                 for (&calls, &ids, 0..) |*call, *id_buffer, index| {
                     const id = try std.fmt.bufPrint(id_buffer, "outcome-{d}", .{index});
                     call.* = .{
@@ -530,14 +532,14 @@ test "activity judges every candidate Operation's tool outcomes, not only its ke
         const page = try store_core.activityPageForTesting(&storage, request);
         const call_activity = page.aggregates.?.call_activity;
         try std.testing.expectEqual(@min(@as(u64, protocol.CallActivity.max_entries), call_activity.total), @as(u64, call_activity.count));
-        try std.testing.expect(call_activity.total >= 4);
+        try std.testing.expect(call_activity.total > protocol.CallActivity.max_entries);
         if (shape == .many_operations) try std.testing.expect(page.aggregates.?.call_activity.total > 32);
         try store_testing.sqlite_only.exec(&storage, "UPDATE model_output_item SET item_kind=1 WHERE (operation_id,item_ordinal)=" ++
-            "(SELECT operation_id,item_ordinal FROM model_tool_call ORDER BY operation_id DESC,call_ordinal DESC LIMIT 1)", .{});
+            "(SELECT operation_id,item_ordinal FROM model_tool_call WHERE (operation_id,call_ordinal)" ++ side ++ "(?1,?2) ORDER BY operation_id DESC,call_ordinal DESC LIMIT 1)", .{ call_activity.entries[0].operation, call_activity.entries[0].ordinal });
         try std.testing.expectEqual(@as(c_int, 1), c.sqlite3_changes(storage.sqliteDatabase()));
         try std.testing.expectError(error.CorruptStore, store_core.activityPageForTesting(&storage, request));
         try std.testing.expect(storage.isFenced());
-    }
+    };
 }
 
 test "activity carries the newest sixteen calls across many Operations, ascending" {
