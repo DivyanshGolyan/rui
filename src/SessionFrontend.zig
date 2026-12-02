@@ -8013,6 +8013,7 @@ test "App Session footer takes list visibility from Root across desktop and phon
     try fixture.init();
     defer fixture.deinit();
     try fixture.root.openSession(&fixture.ctx, fixture.widget, fixture.self.keyOwner());
+    const height = 30;
     // The feed column's right edge in the absolute frame: 132 at 140 (column 49..132), 99 at 100 (43..99), 91 at 99 (8..91), 45 at 46 (1..45).
     for ([_]struct { width: u16, list: bool, right: u16 }{
         .{ .width = 140, .list = true, .right = 132 },
@@ -8022,18 +8023,18 @@ test "App Session footer takes list visibility from Root across desktop and phon
         .{ .width = 140, .list = true, .right = 132 },
     }) |case| {
         const arena = fixture.arena.allocator();
-        const surface = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = case.width, .height = 30 }, .cell_size = .{} });
+        const surface = try fixture.root.widget().draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = case.width, .height = height }, .cell_size = .{} });
         try std.testing.expectEqual(case.list, fixture.root.listVisible());
-        var screen: vaxis.Screen = try .init(arena, .{ .rows = 30, .cols = case.width, .x_pixel = 0, .y_pixel = 0 });
-        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = case.width, .height = 30, .screen = &screen };
+        var screen: vaxis.Screen = try .init(arena, .{ .rows = height, .cols = case.width, .x_pixel = 0, .y_pixel = 0 });
+        const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = case.width, .height = height, .screen = &screen };
         try surface.render(window, fixture.self.app_input.composer.widget());
         const chat_col: u16 = if (case.list) Root.list_width + 1 else 0;
         var row: std.Io.Writer.Allocating = .init(arena);
-        for (chat_col..case.width) |col| try row.writer.writeAll(screen.readCell(@intCast(col), 28).?.char.grapheme);
+        for (chat_col..case.width) |col| try row.writer.writeAll(screen.readCell(@intCast(col), height - 1).?.char.grapheme);
         try std.testing.expectEqual(@as(usize, if (case.list) 0 else 1), std.mem.count(u8, row.written(), "‹"));
         try std.testing.expectEqual(@as(?usize, null), std.mem.indexOf(u8, row.written(), "k7m2qx"));
-        // The open line box has no left side; its right side closes the typing row at the feed column's right edge.
-        try std.testing.expectEqualStrings("│", screen.readCell(case.right, 27).?.char.grapheme);
+        // The typing row sits immediately above the footer and closes at the feed column's right edge.
+        try std.testing.expectEqualStrings("│", screen.readCell(case.right, height - 2).?.char.grapheme);
         try std.testing.expect(std.mem.trim(u8, row.written(), " ").len != 0);
     }
 }
