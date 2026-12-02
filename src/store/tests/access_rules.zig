@@ -118,6 +118,7 @@ test "Store entry points queue and fence only through canonical access" {
         @embedFile("../sqlite_tests/configuration.zig"),
         @embedFile("../sqlite_tests/constraints.zig"),
         @embedFile("../sqlite_tests/content.zig"),
+        @embedFile("../sqlite_tests/content_unavailable.zig"),
         @embedFile("../sqlite_tests/context_window.zig"),
         @embedFile("../sqlite_tests/context_window_migration.zig"),
         @embedFile("../sqlite_tests/controls.zig"),
