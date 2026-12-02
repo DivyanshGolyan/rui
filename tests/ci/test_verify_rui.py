@@ -1966,6 +1966,21 @@ while True:
                                                  "require_upgrade_fixture_user": lambda: None})
         self.assertEqual(events, ["parent paused", "child entered", "child retired", "child entered", "child retired", "parent restored"])
 
+    def test_single_build_frames_read_the_pinned_commits_recipe(self):
+        source = self.helper["recipe_source"]
+        local = self.helper["HERE"].with_name("frames.json")
+        sha = "b" * 40
+        cases = (
+            ("pinned sha, no scenario", sha, None, ("revision", sha)),
+            ("pinned sha, explicit scenario", sha, "/explicit.json", ("file", Path("/explicit.json"))),
+            ("tree build, no scenario", "tree-" + "c" * 64, None, ("file", local)),
+            ("tree build, explicit scenario", "tree-" + "c" * 64, "/explicit.json", ("file", Path("/explicit.json"))),
+            ("short sha", "b" * 7, None, ("file", local)),
+        )
+        for label, build, scenario, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(source(build, scenario), expected)
+
     def run_frames_scenario(self, scenario, sizes=None, capture_ok=True, only=None, failing_state=None,
                             initial_frames=(COMPOSER,), real_steps=False, hooks=None):
         command = self.helper["cmd_frames"]
