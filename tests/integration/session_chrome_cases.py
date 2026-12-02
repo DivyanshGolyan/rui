@@ -11,7 +11,7 @@ import time
 
 import model_fixture as fixture
 import canonical_fixture
-from host_process import dispose_all, screen_fixture_root, stop_process
+from host_process import WaitTimeout, dispose_all, screen_fixture_root, stop_process
 from human_cli_fixture import (
     admit,
     assert_chat_info_layout,
@@ -291,7 +291,7 @@ def thinking_queue_case():
                 try:
                     queued = chrome.frame(master, b"MIDTURN-HI\r", lambda screen:
                         "MIDTURN-HI" in bubble_texts(master) and composing(screen, ""))
-                    assert send_started.wait(8), "local submission never reached the gate"
+                    fixture.wait_for(send_started.is_set, "local submission reaching the gate", timeout=8)
                     assert "Thinking" in queued, queued
                     assert queued.count("MIDTURN-HI") == 1 and not sent_rows(master, "MIDTURN-HI"), queued
                     def inspect():
@@ -347,7 +347,7 @@ def pending_second_enter_case():
                 before_forward=gate_send)
             local = chrome.frame(master, b"ORIGINAL-HELD\r", lambda screen:
                 "ORIGINAL-HELD" in bubble_texts(master) and composing(screen, ""))
-            assert send_started.wait(8), "original submission never reached the gate"
+            fixture.wait_for(send_started.is_set, "original submission reaching the gate", timeout=8)
             assert local.count("ORIGINAL-HELD") == 1 and not sent_rows(master, "ORIGINAL-HELD"), local
             draft = chrome.frame(master, b"NEXT-ONE\nNEXT-TWO", lambda screen: composing_lines(screen, "NEXT-ONE", "NEXT-TWO"))
             assert composing_lines(draft, "NEXT-ONE", "NEXT-TWO"), draft
@@ -418,7 +418,7 @@ def stopped_local_input_case():
 
             proxy = canonical_fixture.ReplyProxy(chrome.host, "/v1/activity-page", hold_activity)
             try:
-                assert read_started.wait(8), "Activity response was not gated"
+                fixture.wait_for(read_started.is_set, "gated Activity response", timeout=8)
                 chrome.frame(master, b"LOCAL-EXCLUDED-UNIQUE\r", lambda screen:
                     "LOCAL-EXCLUDED-UNIQUE" in bubble_texts(master) and composing(screen, ""))
                 def inspect():
@@ -782,7 +782,11 @@ def configure_refresh_case():
                     # Enter picks what the filter shows, so wait for the typed filter before picking.
                     chrome.frame(master, b"gpt-5.5", lambda frame: re.search(r"│\s+gpt-5\.5\s+│", frame) is not None)
                 os.write(master, b"\x1b[A\r" if field == "effort" else b"\r")
-                if not captured.wait(10):
+                try:
+                    # wait_for drains the terminal: a bare Event wait leaves the TUI's frames unread, and once the PTY
+                    # buffer fills (a few KB on macOS) the TUI blocks writing a frame and never reads the keys.
+                    fixture.wait_for(captured.is_set, "accepted Current request", timeout=10)
+                except WaitTimeout:
                     shown = chrome.frame(master, b"", lambda frame: True, timeout=5)
                     raise AssertionError(("accepted Current was not requested", click, opened, picker, shown))
                 expected_model = "gpt-6.1-terra" if field == "effort" else "gpt-5.5"
