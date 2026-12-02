@@ -260,6 +260,16 @@ def cmd_build(args):
             die(f"upgrade actor build failed; see {build / 'upgrade-build.log'}")
         shutil.copy2(actor_source / "zig-out/bin/rui-upgrade-release-fixture", actor)
         record["upgrade_actor"] = {"binary": str(actor), "sha256": sha256(actor), "sha": sha, "tree": tree}
+    def finish(record):
+        # Every successful pinned exit lands here. The binaries, screen library and upgrade actor now live in the
+        # build directory; the pinned checkout's compile cache and outputs (about 0.8 GB per commit) only fill the
+        # disk. The checkout stays, because recipes are read from it. A current-checkout build is the person's own.
+        if not here:
+            for scratch in (".zig-cache", "zig-out"):
+                shutil.rmtree(source / scratch, ignore_errors=True)
+        manifest.write_text(json.dumps(record, indent=1) + "\n")
+        print(json.dumps(record, indent=1))
+
     if manifest.exists() and not args.force:
         record = json.loads(manifest.read_text())
         if record.get("sha") != sha:
@@ -273,8 +283,7 @@ def cmd_build(args):
                 ensure_upgrade(record)
                 if here:
                     check_source()
-                manifest.write_text(json.dumps(record, indent=1) + "\n")
-            print(json.dumps(record, indent=1))
+            finish(record)
             return
     build.mkdir(parents=True, exist_ok=True)
     manifest.unlink(missing_ok=True)
@@ -311,13 +320,7 @@ def cmd_build(args):
         check_source()
     elif release_tag(source) != tag:
         die("build source changed since the build was identified")
-    else:
-        # The binaries and screen library now live in the build directory; the pinned checkout's compile cache and
-        # outputs (about 0.8 GB per commit) only fill the disk. The checkout stays, because recipes are read from it.
-        for scratch in (".zig-cache", "zig-out"):
-            shutil.rmtree(source / scratch, ignore_errors=True)
-    manifest.write_text(json.dumps(record, indent=1) + "\n")
-    print(json.dumps(record, indent=1))
+    finish(record)
 
 
 def upgrade_actor(build):
