@@ -3516,15 +3516,27 @@ def shots_fixture_env(clock_path):
             "RUI_TEST_MEMORY_BYTES": "33554432"}
 
 
+def recipe_source(sha, scenario):
+    """Where a capture's recipe comes from. A capture pinned to a commit reads the recipe that commit carries, like a
+    comparison does, so a newer or dirty checkout cannot change what a PR's screens show; an explicit scenario or a
+    working-tree build reads the given or local file."""
+    if scenario:
+        return "file", pathlib.Path(scenario)
+    if re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+        return "revision", sha
+    return "file", HERE.with_name("frames.json")
+
+
 def run_frames(args):
     try:
-        scenario = load_scenario(args.scenario or HERE.with_name("frames.json"), args.sizes)
+        kind, where = recipe_source(getattr(args, "sha", None), args.scenario)
+        scenario = revision_scenario(where, args.sizes) if kind == "revision" else load_scenario(where, args.sizes)
         selected = set(args.only.split(",")) if args.only else {s["name"] for s in scenario["states"]}
         unknown = selected - {s["name"] for s in scenario["states"]}
         if unknown:
             raise ValueError("unknown states: " + ", ".join(sorted(unknown)) +
                              "; valid states: " + ", ".join(s["name"] for s in scenario["states"]))
-    except (OSError, ValueError, TypeError) as error:
+    except (OSError, ValueError, TypeError, subprocess.CalledProcessError) as error:
         die(str(error))
     upgrading = any(state.get("upgrade") for state in scenario["states"] if state["name"] in selected)
     if upgrading:

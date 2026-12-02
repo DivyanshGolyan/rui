@@ -35,7 +35,7 @@ pub const Outcome = enum { drained, capped };
 pub const Report = struct {
     outcome: Outcome = .drained,
     failure: ?policy.Cause = null,
-    settings: ?u32 = null,
+    learned: ?policy.Learned = null,
     /// Take no new streams on this connection.
     drain: bool = false,
 };

@@ -23,7 +23,7 @@ facts: Env.Report = .{},
 pub fn start(self: *H1Session, env: *const Env, _: *Wire) Env.Report {
     self.env = env;
     self.inbox = env.allocator.alloc(u8, http1.Parser.max_head_bytes) catch return .{ .failure = .local_failure };
-    return .{ .settings = 1 };
+    return .{ .learned = .http1 };
 }
 
 pub fn submit(self: *H1Session, record: *Record, origin: *const Origin, path: []const u8) ?i32 {
