@@ -43,6 +43,15 @@ pub const Schedule = struct {
 };
 
 const Response = std.json.Parsed(std.json.Value);
+const page_rows = 50;
+const PageRows = struct {
+    bytes: [page_rows * @sizeOf(compare.Record)]u8 align(@alignOf(compare.Record)),
+
+    fn forType(self: *PageRows, comptime Row: type) *[page_rows]Row {
+        return @ptrCast(&self.bytes);
+    }
+};
+const Workspace = struct { roots: Wave, nested: Wave, rows: PageRows };
 
 /// The caller owns the returned poll and releases its three bounded slabs with
 /// deinit. A null root yields no poll. Slab allocation failure aborts collection.
@@ -51,6 +60,8 @@ pub fn collect(allocator: std.mem.Allocator, pull: requests.Pull, visibility: u6
     var root = (try read(reader, &limit, .{ .discussion = pull })) orelse return null;
     defer root.deinit();
     const raw_id = discussion.pullId(root.value, &root_path) orelse return null;
+    const workspace = try allocator.create(Workspace);
+    defer allocator.destroy(workspace);
     const records = try allocator.alloc(compare.Record, max_records);
     errdefer allocator.free(records);
     const scopes = try allocator.alloc(compare.Sample, max_scopes);
@@ -65,7 +76,8 @@ pub fn collect(allocator: std.mem.Allocator, pull: requests.Pull, visibility: u6
     limit -= 1;
     var reads_available = true;
     {
-        var roots: Wave = .{};
+        const roots = &workspace.roots;
+        roots.init(&workspace.rows);
         defer roots.deinit();
         const scopes_to_read = [_]compare.Scope{ .{ .review_request = id }, .{ .review = id }, .{ .conversation = id }, .{ .thread = id } };
         for (0..scopes_to_read.len) |ordinal| {
@@ -78,14 +90,15 @@ pub fn collect(allocator: std.mem.Allocator, pull: requests.Pull, visibility: u6
             if (reading.scope == .thread) break reading.records;
         } else &.{};
         if (threads.len != 0) {
-            var inline_pages: Wave = .{};
+            const inline_pages = &workspace.nested;
+            inline_pages.init(&workspace.rows);
             defer inline_pages.deinit();
             const start = schedule.inline_start % threads.len;
             for (0..threads.len) |ordinal| {
                 const thread = threads[(start + ordinal) % threads.len].thread.id;
-                if (inlineConnection(&inline_pages, &poll, root.value, &root_path, thread, visibility)) continue;
+                if (inlineConnection(inline_pages, &poll, root.value, &root_path, thread, visibility)) continue;
                 for (thread_pages.items[0..thread_pages.len]) |page| {
-                    if (inlineConnection(&inline_pages, &poll, page.value, &.{.{ .field = @tagName(page.alias) }}, thread, visibility)) break;
+                    if (inlineConnection(inline_pages, &poll, page.value, &.{.{ .field = @tagName(page.alias) }}, thread, visibility)) break;
                 }
             }
             if (!try inline_pages.drain(&poll, reader, &limit, null)) reads_available = false;
@@ -93,7 +106,7 @@ pub fn collect(allocator: std.mem.Allocator, pull: requests.Pull, visibility: u6
         }
     }
     limit += 1;
-    try reactions(&poll, id, visibility, reader, &limit, &schedule.reaction_start, reads_available);
+    try reactions(&poll, id, visibility, reader, &limit, &schedule.reaction_start, reads_available, workspace);
     return poll;
 }
 
@@ -144,19 +157,20 @@ const Chain = struct {
         } };
     }
 
-    fn append(self: *Chain, poll: *Poll, value: std.json.Value, path: []const discussion.Segment) void {
+    fn append(self: *Chain, poll: *Poll, scratch: *PageRows, value: std.json.Value, path: []const discussion.Segment) void {
         switch (poll.scopes[self.sample_index].scope) {
             .decision => unreachable,
-            inline else => |_, tag| self.appendTyped(@field(Tag, @tagName(tag)), poll, value, path),
+            inline else => |_, tag| self.appendTyped(@field(Tag, @tagName(tag)), poll, scratch, value, path),
         }
         self.pages += 1;
     }
 
-    noinline fn appendTyped(self: *Chain, comptime tag: Tag, poll: *Poll, value: std.json.Value, path: []const discussion.Segment) void {
+    noinline fn appendTyped(self: *Chain, comptime tag: Tag, poll: *Poll, scratch: *PageRows, value: std.json.Value, path: []const discussion.Segment) void {
         const current = poll.scopes[self.sample_index];
         const offset = current.records.len;
-        var rows: [50]@FieldType(compare.Record, @tagName(tag)) = undefined;
-        const page = discussion.page(@FieldType(compare.Record, @tagName(tag)), value, path, offset, &rows);
+        const Row = @FieldType(compare.Record, @tagName(tag));
+        const rows = scratch.forType(Row);
+        const page = discussion.page(Row, value, path, offset, rows);
         const start = (@intFromPtr(current.records.ptr) - @intFromPtr(poll.records.ptr)) / @sizeOf(compare.Record);
         const end = start + offset;
         const tail = poll.used - end;
@@ -187,6 +201,13 @@ const Wave = struct {
     // One response per spent request, released at the end of this traversal phase.
     responses: [max_requests - 1]Response = undefined,
     response_count: usize = 0,
+    scratch: *PageRows,
+
+    fn init(self: *Wave, scratch: *PageRows) void {
+        self.len = 0;
+        self.response_count = 0;
+        self.scratch = scratch;
+    }
 
     fn deinit(self: *Wave) void {
         for (self.responses[0..self.response_count]) |*response| response.deinit();
@@ -198,7 +219,7 @@ const Wave = struct {
         if (poll.len == poll.scopes.len) return;
         var chain: Chain = .{ .sample_index = poll.len };
         poll.add(.{ .scope = scope, .visibility = visibility, .coverage = .unavailable, .records = poll.records[poll.used..][0..0] });
-        chain.append(poll, value, path);
+        chain.append(poll, self.scratch, value, path);
         if (chain.next(poll.scopes[chain.sample_index].scope) == null) return;
         self.chains[self.len] = chain;
         self.len += 1;
@@ -228,7 +249,7 @@ const Wave = struct {
             for (aliases[0..count], 0..) |chain, index| {
                 const alias = requests.Alias.at(index).?;
                 const prior = poll.scopes[chain.sample_index].records.len;
-                chain.append(poll, response.value, &.{.{ .field = @tagName(alias) }});
+                chain.append(poll, self.scratch, response.value, &.{.{ .field = @tagName(alias) }});
                 if (threads) |saved| {
                     if (poll.scopes[chain.sample_index].scope == .thread and poll.scopes[chain.sample_index].records.len > prior) {
                         saved.items[saved.len] = .{ .value = response.value, .alias = alias };
@@ -256,7 +277,7 @@ fn reactionParent(record: compare.Record) ?discussion.ReactionTarget {
     };
 }
 
-noinline fn reactions(poll: *Poll, pull: discussion.PullId, visibility: u64, reader: anytype, limit: *usize, cursor: *usize, discussion_reads_available: bool) !void {
+noinline fn reactions(poll: *Poll, pull: discussion.PullId, visibility: u64, reader: anytype, limit: *usize, cursor: *usize, discussion_reads_available: bool, workspace: *Workspace) !void {
     const source = poll.records[0..poll.used];
     const start = if (source.len == 0) 0 else cursor.* % source.len;
     var visited: usize = 0;
@@ -288,7 +309,8 @@ noinline fn reactions(poll: *Poll, pull: discussion.PullId, visibility: u64, rea
             break;
         };
         defer response.deinit();
-        var wave: Wave = .{};
+        const wave = &workspace.nested;
+        wave.init(&workspace.rows);
         defer wave.deinit();
         for (targets[0..len], 0..) |target, index| {
             wave.first(poll, .{ .reaction = target }, visibility, response.value, &.{ .{ .field = "nodes" }, .{ .index = index } });
