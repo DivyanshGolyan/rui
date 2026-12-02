@@ -28,6 +28,16 @@ pub const Record = union(enum) {
         };
     }
 
+    fn childScope(self: Record) ?Scope {
+        return switch (self) {
+            .conversation => |row| .{ .reaction = .{ .conversation = row.id } },
+            .review => |row| .{ .reaction = .{ .review = row.id } },
+            .inline_comment => |row| .{ .reaction = .{ .inline_comment = row.id } },
+            .thread => |row| .{ .inline_comment = row.id },
+            else => null,
+        };
+    }
+
     fn matches(self: Record, other: Record) bool {
         return switch (self) {
             .decision => other == .decision,
@@ -81,7 +91,7 @@ pub const Event = struct {
 pub const Sample = struct {
     scope: Scope,
     visibility: u64,
-    coverage: enum { unavailable, partial, complete },
+    coverage: enum { unavailable, deferred, partial, complete },
     records: []const Record = &.{},
 
     pub fn fromDecision(pull: discussion.PullId, visibility: u64, decision: ?discussion.Decision, slot: *Record) Sample {
@@ -95,53 +105,52 @@ pub const Sample = struct {
 // A caller feeds only pages from the same poll, together with their actual request cursor.
 // Keep valid positive observations when the tail cannot certify absence.
 pub const Read = struct {
-    sample: Sample,
-    buffer: []Record,
     total: ?usize = null,
     next_cursor: ?[32]u8 = null,
     stopped: bool = false,
 
-    pub fn init(scope: Scope, visibility: u64, buffer: []Record) Read {
-        return .{ .sample = .{ .scope = scope, .visibility = visibility, .coverage = .unavailable }, .buffer = buffer };
+    pub fn canContinue(self: Read) bool {
+        return !self.stopped;
     }
 
-    pub fn append(self: *Read, comptime tag: std.meta.Tag(Record), page: discussion.Page(@FieldType(Record, @tagName(tag))), offset: usize, cursor: ?[]const u8, rows: []const @FieldType(Record, @tagName(tag)), ids: *discussion.IdBytes) void {
-        if (self.stopped or self.sample.coverage == .complete) {
-            self.sample.coverage = .partial;
+    pub fn append(self: *Read, comptime tag: std.meta.Tag(Record), page: discussion.Page(@FieldType(Record, @tagName(tag))), previous: Sample, buffer: []Record, offset: usize, cursor: ?[]const u8, rows: []const @FieldType(Record, @tagName(tag)), ids: *discussion.IdBytes) Sample {
+        var sample = previous;
+        if (self.stopped or sample.coverage == .complete) {
+            sample.coverage = .partial;
             self.stopped = true;
-            return;
+            return sample;
         }
         const parent = page.parent orelse {
             self.stopped = true;
-            return;
+            return sample;
         };
         const expected_scope = @unionInit(Scope, @tagName(tag), parent);
-        if (!discussion.equal(self.next_cursor, cursorDigest(cursor)) or !discussion.equal(expected_scope, self.sample.scope) or offset != self.sample.records.len or rows.len != page.len) {
+        if (!discussion.equal(self.next_cursor, cursorDigest(cursor)) or !discussion.equal(expected_scope, sample.scope) or offset != sample.records.len or rows.len != page.len) {
             self.stopped = true;
-            return;
+            return sample;
         }
-        self.sample.coverage = .partial;
+        sample.coverage = .partial;
         if (self.total != null and self.total.? != page.total) self.stopped = true;
         self.total = page.total;
         var count = offset;
         for (rows) |row| {
             const record = @unionInit(Record, @tagName(tag), row);
-            if (!discussion.equal(record.scope(), expected_scope) or find(self.buffer[0..count], record) != null or count == self.buffer.len) {
+            if (!discussion.equal(record.scope(), expected_scope) or find(buffer[0..count], record) != null or count == buffer.len) {
                 self.stopped = true;
                 continue;
             }
             const start = ids.used;
-            self.buffer[count] = ids.copy(record) catch {
+            buffer[count] = ids.copy(record) catch {
                 ids.used = start;
                 self.stopped = true;
                 break;
             };
             count += 1;
         }
-        self.sample.records = self.buffer[0..count];
+        sample.records = buffer[0..count];
         switch (page.end) {
             .last => {
-                if (!self.stopped and count == page.total) self.sample.coverage = .complete;
+                if (!self.stopped and count == page.total) sample.coverage = .complete;
                 self.stopped = true;
             },
             .more => {
@@ -151,6 +160,7 @@ pub const Read = struct {
             },
             .partial, .unavailable => self.stopped = true,
         }
+        return sample;
     }
 };
 
@@ -219,6 +229,14 @@ pub const State = struct {
         } else self.len;
         const old = if (index < self.len) self.collections[index] else null;
         const same_visibility = old != null and old.?.visibility == sample.visibility;
+        if (!self.parentAdmitted(sample)) {
+            if (old) |value| self.collections[index].baseline = value.baseline.withoutCoverage();
+            return output[0..0];
+        }
+        if (sample.coverage == .deferred) {
+            if (!same_visibility and old != null) self.collections[index].baseline = old.?.baseline.withoutCoverage();
+            return output[0..0];
+        }
         if (sample.coverage == .unavailable or
             (sample.coverage == .partial and if (old == null) sample.records.len == 0 else !same_visibility))
         {
@@ -243,7 +261,8 @@ pub const State = struct {
             if (find(sample.records, record) == null) count += 1;
         };
         const occupied = self.record_count - if (old) |value| value.records.len else 0;
-        if ((old == null and self.len == self.collections.len) or count > self.record_limit - occupied) {
+        const reclaimed: Space = if (old != null and !retain_missing) self.retiring(old.?.records, sample.records) else .{};
+        if ((old == null and self.len == self.collections.len) or count > self.record_limit - (occupied - reclaimed.records)) {
             if (old) |value| self.collections[index].baseline = value.baseline.withoutCoverage();
             return error.DiscussionCapacity;
         }
@@ -254,7 +273,7 @@ pub const State = struct {
             if (find(sample.records, record) == null) _ = measured.copy(record) catch unreachable;
         };
         const occupied_bytes = self.byte_count - if (old) |value| value.ids.len else 0;
-        if (measured.used > self.byte_limit - occupied_bytes) {
+        if (measured.used > self.byte_limit - (occupied_bytes - reclaimed.bytes)) {
             if (old) |value| self.collections[index].baseline = value.baseline.withoutCoverage();
             return error.DiscussionCapacity;
         }
@@ -328,14 +347,58 @@ pub const State = struct {
         }
     }
 
-    fn retireChildren(self: *State, record: Record) void {
-        switch (record) {
-            .conversation => |row| self.forget(.{ .reaction = .{ .conversation = row.id } }),
-            .review => |row| self.forget(.{ .reaction = .{ .review = row.id } }),
-            .inline_comment => |row| self.forget(.{ .reaction = .{ .inline_comment = row.id } }),
-            .thread => |row| self.forget(.{ .inline_comment = row.id }),
-            else => {},
+    fn parentAdmitted(self: *const State, sample: Sample) bool {
+        const parent_tag: std.meta.Tag(Scope) = switch (sample.scope) {
+            .inline_comment => .thread,
+            .reaction => |target| switch (target) {
+                .pull => return true,
+                .review => .review,
+                .conversation => .conversation,
+                .inline_comment => .inline_comment,
+            },
+            else => return true,
+        };
+        for (self.collections[0..self.len]) |collection| {
+            if (std.meta.activeTag(collection.scope) != parent_tag or collection.visibility != sample.visibility) continue;
+            for (collection.records) |row| {
+                if (discussion.equal(row.childScope(), @as(?Scope, sample.scope))) return true;
+            }
         }
+        return false;
+    }
+
+    const Space = struct { records: usize = 0, bytes: usize = 0 };
+
+    fn retiring(self: *const State, previous: []const Record, next: []const Record) Space {
+        var space: Space = .{};
+        for (self.collections[0..self.len]) |collection| {
+            for (previous) |row| {
+                if (self.descendsFrom(collection.scope, row) and find(next, row) == null) {
+                    space.records += collection.records.len;
+                    space.bytes += collection.ids.len;
+                    break;
+                }
+            }
+        }
+        return space;
+    }
+
+    fn descendsFrom(self: *const State, scope: Scope, parent: Record) bool {
+        const child = parent.childScope() orelse return false;
+        if (discussion.equal(scope, child)) return true;
+        if (child != .inline_comment or scope != .reaction or scope.reaction != .inline_comment) return false;
+        for (self.collections[0..self.len]) |collection| {
+            if (!discussion.equal(collection.scope, child)) continue;
+            for (collection.records) |row| {
+                if (discussion.equal(row.childScope(), @as(?Scope, scope))) return true;
+            }
+            break;
+        }
+        return false;
+    }
+
+    fn retireChildren(self: *State, record: Record) void {
+        if (record.childScope()) |scope| self.forget(scope);
     }
 
     fn forget(self: *State, scope: Scope) void {

@@ -407,11 +407,13 @@ pub const Watch = struct {
             return;
         }
         self.reserveDiscussion() catch {
+            // Keep staged REST events; missing discussion storage cannot establish coverage.
             if (self.discussion_state) |*state| state.omit(&.{});
             return;
         };
         const state = &self.discussion_state.?;
         if (samples[0].scope == .decision) state.bind(samples[0].scope.decision) catch {
+            // Without an owned root identity, this poll cannot compare against the previous PR view.
             state.omit(&.{});
             return;
         };
@@ -1229,10 +1231,15 @@ test "PRW-3 inline deletion retains exact owned references until acknowledgement
         .edited_at = null,
     } };
     var observed = sample(@splat(5), .open, &.{}, .complete);
-    var reading: discussion_compare.Sample = .{ .scope = .{ .inline_comment = thread }, .visibility = 1, .coverage = .complete, .records = &.{row} };
-    observed.observed.observation.discussion_samples = (&reading)[0..1];
+    const pull = try discussion.PullId.parse("pull");
+    const parent: discussion_compare.Record = .{ .thread = .{ .id = thread, .pull = pull, .resolved = false, .outdated = false, .resolved_by = null } };
+    var readings = [_]discussion_compare.Sample{
+        .{ .scope = .{ .thread = pull }, .visibility = 1, .coverage = .complete, .records = &.{parent} },
+        .{ .scope = .{ .inline_comment = thread }, .visibility = 1, .coverage = .complete, .records = &.{row} },
+    };
+    observed.observed.observation.discussion_samples = &readings;
     try std.testing.expect(state.step(observed) == .wait_ms);
-    reading.records = &.{};
+    readings[1].records = &.{};
     const decision = state.step(observed);
     // At this point both the old baseline and the observation bytes are retired.
     @memset(raw, 'x');

@@ -22,6 +22,8 @@ test "a visibility gap disarms removal only for its own scope" {
     const scope: c.Scope = .{ .conversation = pull };
     const thread = try d.ThreadId.parse("thread");
     const nested: c.Scope = .{ .inline_comment = thread };
+    const parent: c.Record = .{ .thread = .{ .id = thread, .pull = pull, .resolved = false, .outdated = false, .resolved_by = null } };
+    _ = try state.observe(sample(.{ .thread = pull }, .complete, &.{parent}), &out, &ids);
     const original = try comment(pull, "original");
     const second = try comment(pull, "second");
     const inline_row: c.Record = .{ .inline_comment = .{ .id = try d.InlineId.parse("inline"), .thread = thread, .review = try d.ReviewId.parse("review"), .reply_to = try d.InlineId.parse("parent"), .author = null, .edited_at = null } };
@@ -55,7 +57,7 @@ test "a visibility gap disarms removal only for its own scope" {
 }
 
 test "equal reaction counts yield one identity addition and removal per parent" {
-    var state = try c.State.init(t.allocator, 4, 4, 4096);
+    var state = try c.State.init(t.allocator, 8, 8, 4096);
     defer state.deinit();
     var out: [2]c.Event = undefined;
     var bytes: [4096]u8 = undefined;
@@ -65,11 +67,22 @@ test "equal reaction counts yield one identity addition and removal per parent" 
         .{ .pull = try d.PullId.parse("PR") },                      .{ .review = try d.ReviewId.parse("review") },
         .{ .conversation = try d.ConversationId.parse("comment") }, .{ .inline_comment = try d.InlineId.parse("inline") },
     };
+    const pull = targets[0].pull;
+    const thread = try d.ThreadId.parse("thread");
+    const parents = [_]c.Record{
+        .{ .review = .{ .id = targets[1].review, .pull = pull, .state = .approved, .submitted_at = null, .edited_at = null, .author = null } },
+        try comment(pull, "comment"),
+        .{ .thread = .{ .id = thread, .pull = pull, .resolved = false, .outdated = false, .resolved_by = null } },
+        .{ .inline_comment = .{ .id = targets[3].inline_comment, .thread = thread, .review = null, .reply_to = null, .author = null, .edited_at = null } },
+    };
+    const scopes = [_]c.Scope{ .{ .review = pull }, .{ .conversation = pull }, .{ .thread = pull }, .{ .inline_comment = thread } };
+    for (parents, scopes) |parent, scope| _ = try state.observe(sample(scope, .complete, &.{parent}), &out, &ids);
     for (targets) |target| {
         const scope: c.Scope = .{ .reaction = target };
         const old: c.Record = .{ .reaction = .{ .id = try Id.parse("old"), .target = target, .actor = null, .emoji = .heart } };
         const new: c.Record = .{ .reaction = .{ .id = try Id.parse("new"), .target = target, .actor = null, .emoji = .heart } };
         try t.expectEqual(0, (try state.observe(sample(scope, .complete, &.{old}), &out, &ids)).len);
+        try t.expectEqual(0, (try state.observe(sample(scope, .deferred, &.{}), &out, &ids)).len);
         try t.expectError(error.PendingOutputFull, state.observe(sample(scope, .complete, &.{new}), out[0..1], &ids));
         const swap = try state.observe(sample(scope, .complete, &.{new}), &out, &ids);
         try expectEvents(&.{ c.Event.project(.added, new), c.Event.project(.removed, old) }, swap);
@@ -129,11 +142,13 @@ test "coverage requires a contiguous cursor chain with one parent and unique IDs
     var bytes: [64]u8 = undefined;
     for (0..7) |case| {
         var ids: d.IdBytes = .{ .buffer = &bytes };
-        var read = c.Read.init(.{ .conversation = pull }, 1, buffer[0..if (case == 6) 1 else 2]);
-        read.append(.conversation, .{ .parent = pull, .len = 1, .total = 2, .end = .more, .next_cursor = "next" }, 0, null, &.{a}, &ids);
-        read.append(.conversation, .{ .parent = if (case == 3) other else pull, .len = 1, .total = if (case == 4) 3 else 2, .end = .last }, if (case == 2) 0 else 1, if (case == 1) "wrong" else "next", &.{if (case == 5) a else b}, &ids);
+        var read: c.Read = .{};
+        const storage = buffer[0..if (case == 6) 1 else 2];
+        const initial = sample(.{ .conversation = pull }, .unavailable, &.{});
+        const first = read.append(.conversation, .{ .parent = pull, .len = 1, .total = 2, .end = .more, .next_cursor = "next" }, initial, storage, 0, null, &.{a}, &ids);
+        const second = read.append(.conversation, .{ .parent = if (case == 3) other else pull, .len = 1, .total = if (case == 4) 3 else 2, .end = .last }, first, storage, if (case == 2) 0 else 1, if (case == 1) "wrong" else "next", &.{if (case == 5) a else b}, &ids);
         const expected: @FieldType(c.Sample, "coverage") = if (case == 0) .complete else .partial;
-        try t.expectEqual(expected, read.sample.coverage);
+        try t.expectEqual(expected, second.coverage);
     }
 }
 
@@ -281,4 +296,32 @@ test "PRW-3 partial baselines report known changes and seed historical identitie
     known.review.state = .dismissed;
     try expectEvents(&.{c.Event.project(.review_dismissed, known)}, try state.observe(sample(scope, .complete, &.{ known, complete_only }), &out, &ids));
     try expectEvents(&.{c.Event.project(.review_submitted, later)}, try state.observe(sample(scope, .partial, &.{later}), &out, &ids));
+}
+
+test "PRW-3 rejected parents cannot seed children and replacement reuses retired capacity" {
+    const pull = try d.PullId.parse("pull");
+    const scope: c.Scope = .{ .conversation = pull };
+    const first = try comment(pull, "first");
+    const next = try comment(pull, "0123456789ABCDEF");
+    const extra = try comment(pull, "extra");
+    const first_target: d.ReactionTarget = .{ .conversation = first.conversation.id };
+    const next_target: d.ReactionTarget = .{ .conversation = next.conversation.id };
+    const first_scope: c.Scope = .{ .reaction = first_target };
+    const next_scope: c.Scope = .{ .reaction = next_target };
+    const ReactionId = @FieldType(d.Reaction, "id");
+    const old_reaction: c.Record = .{ .reaction = .{ .id = try ReactionId.parse("long_old_reaction"), .target = first_target, .emoji = .heart, .actor = null } };
+    const reaction: c.Record = .{ .reaction = .{ .id = try ReactionId.parse("y"), .target = next_target, .emoji = .heart, .actor = null } };
+    var out: [3]c.Event = undefined;
+    var bytes: [256]u8 = undefined;
+    var ids: d.IdBytes = .{ .buffer = &bytes };
+
+    var state = try c.State.init(t.allocator, 2, 2, 52);
+    defer state.deinit();
+    _ = try state.observe(sample(scope, .complete, &.{first}), &out, &ids);
+    _ = try state.observe(sample(first_scope, .complete, &.{old_reaction}), &out, &ids);
+    try t.expectError(error.PendingOutputFull, state.observe(sample(scope, .complete, &.{next}), out[0..1], &ids));
+    try expectEvents(&.{}, try state.observe(sample(next_scope, .complete, &.{reaction}), &out, &ids));
+    try expectEvents(&.{ c.Event.project(.added, next), c.Event.project(.added, extra), c.Event.project(.removed, first) }, try state.observe(sample(scope, .complete, &.{ next, extra }), &out, &ids));
+    try expectEvents(&.{}, try state.observe(sample(next_scope, .complete, &.{}), &out, &ids));
+    try expectEvents(&.{}, try state.observe(sample(first_scope, .complete, &.{old_reaction}), &out, &ids));
 }
