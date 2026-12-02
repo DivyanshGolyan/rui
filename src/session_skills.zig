@@ -70,7 +70,7 @@ pub fn capture(allocator: std.mem.Allocator, scratch_allocator: std.mem.Allocato
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return .{ .failed = .{ .code = .skills_unavailable, .bytes = try std.fmt.allocPrint(allocator, "Rui could not reload skills: {s}. The previous catalog is unchanged.", .{@errorName(err)}) } },
             };
-            const agents_md = try agents_md_chain.changed(allocator, io, store, session) orelse return .{ .failed = .{ .code = .unknown_session, .bytes = "Rui could not use skills: unknown Session." } };
+            const agents_md = try agents_md_chain.changed(allocator, scratch_allocator, io, store, session) orelse return .{ .failed = .{ .code = .unknown_session, .bytes = "Rui could not use skills: unknown Session." } };
             return .{ .reload = .{ .catalog = found, .agents_md = agents_md } };
         },
     }

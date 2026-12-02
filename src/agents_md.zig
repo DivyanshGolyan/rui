@@ -48,21 +48,25 @@ pub fn bashLimits(io: std.Io) Limits {
 /// The Session's captured AGENTS.md files whose text changed since their latest capture, re-read for a reload, in
 /// capture order. A file no longer there becomes a removal notice; an unreadable one keeps its earlier text. Unchanged
 /// files are not charged to the byte limit and the first changed file is always taken, so every reload makes progress;
-/// the rest wait for the next reload. Null when the Session is gone.
-pub fn changed(arena: Allocator, io: std.Io, database: *store.Store, session: []const u8) !?[]const store.AgentsMdCandidate {
+/// the rest wait for the next reload. Each file is read and compared in `scratch_allocator`, reset per file, so only
+/// changed files reach `arena`. Null when the Session is gone.
+pub fn changed(arena: Allocator, scratch_allocator: Allocator, io: std.Io, database: *store.Store, session: []const u8) !?[]const store.AgentsMdCandidate {
     const latest = database.readAgentsMdLatest(arena, session) catch |err| switch (err) {
         error.SessionNotFound => return null,
         else => return err,
     };
     const limits: Limits = .{ .bytes = door_bytes };
+    var scratch: std.heap.ArenaAllocator = .init(scratch_allocator);
+    defer scratch.deinit();
     var found: std.ArrayList(store.AgentsMdCandidate) = .empty;
     var bytes: usize = 0;
     for (latest) |capture| {
         if (found.items.len > 0 and limits.reached(io, bytes)) break;
-        const text = try reread(arena, io, capture.directory) orelse continue;
+        _ = scratch.reset(.retain_capacity);
+        const text = try reread(scratch.allocator(), io, capture.directory) orelse continue;
         if (capture.holds(text)) continue;
         bytes += text.len;
-        try found.append(arena, .{ .directory = capture.directory, .text = text });
+        try found.append(arena, .{ .directory = capture.directory, .text = try arena.dupe(u8, text) });
     }
     return found.items;
 }
@@ -559,15 +563,15 @@ test "agents md changed re-reads captured files: edited ones and removed ones co
     defer database.close() catch unreachable;
     var create = try store.testingCompleteConfiguration("agents-changed", "", root, "model-a");
     const session = (try database.configure(&create, .{})).accepted.session;
-    try std.testing.expectEqual(@as(usize, 0), (try changed(arena, io, &database, session.slice())).?.len);
+    try std.testing.expectEqual(@as(usize, 0), (try changed(arena, std.testing.allocator, io, &database, session.slice())).?.len);
     const found = try candidates(arena, io, &.{ sub, gone }, .{});
     try std.testing.expectEqual(@as(usize, 3), found.len);
     try store.testing.submitTestMessageBound(&database, &tmp, "agents-changed-text", "agents-changed-message", session.slice(), "hello", .{ .agents_md = found });
-    try std.testing.expectEqual(@as(usize, 0), (try changed(arena, io, &database, session.slice())).?.len);
+    try std.testing.expectEqual(@as(usize, 0), (try changed(arena, std.testing.allocator, io, &database, session.slice())).?.len);
 
     try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules, edited");
     try tmp.dir.deleteFile(io, "gone/AGENTS.md");
-    const edits = (try changed(arena, io, &database, session.slice())).?;
+    const edits = (try changed(arena, std.testing.allocator, io, &database, session.slice())).?;
     try std.testing.expectEqual(@as(usize, 2), edits.len);
     try std.testing.expectEqualStrings(sub, edits[0].directory);
     try std.testing.expect(std.mem.indexOf(u8, edits[0].text, "sub rules, edited") != null);
@@ -578,6 +582,44 @@ test "agents md changed re-reads captured files: edited ones and removed ones co
     try reload.key.set("agents-changed-reload");
     const capture: store.CapturedSkill = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = edits } };
     try std.testing.expect(try database.configureWithCapturedSkills(&reload, null, null, &capture, std.testing.allocator, .{}) == .accepted);
-    try std.testing.expectEqual(@as(usize, 0), (try changed(arena, io, &database, session.slice())).?.len);
-    try std.testing.expectEqual(null, try changed(arena, io, &database, "zzzzzz"));
+    try std.testing.expectEqual(@as(usize, 0), (try changed(arena, std.testing.allocator, io, &database, session.slice())).?.len);
+    try std.testing.expectEqual(null, try changed(arena, std.testing.allocator, io, &database, "zzzzzz"));
+}
+
+test "agents md changed holds one file at a time while it skips unchanged ones" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    const size = 48 * 1024;
+    const body = try arena.alloc(u8, size);
+    @memset(body, 'r');
+    var places: [16][]const u8 = undefined;
+    for (&places, 0..) |*place, index| {
+        const name = try std.fmt.allocPrint(arena, "d{d}", .{index});
+        try writeFixture(tmp.dir, try std.fs.path.join(arena, &.{ name, "AGENTS.md" }), body);
+        place.* = try std.fs.path.join(arena, &.{ try skills.fixturePath(arena, tmp.dir), name });
+    }
+    var database: store.Store = undefined;
+    try store.testingStoreWith(&.{ .engine = .sqlite }, &database, &tmp, io, .{});
+    defer database.close() catch unreachable;
+    var create = try store.testingCompleteConfiguration("agents-scratch", "", try skills.fixturePath(arena, tmp.dir), "model-a");
+    const session = (try database.configure(&create, .{})).accepted.session;
+    const found = try candidates(arena, io, &places, .{});
+    try std.testing.expectEqual(places.len, found.len);
+    try store.testing.submitTestMessageBound(&database, &tmp, "agents-scratch-text", "agents-scratch-message", session.slice(), "hello", .{ .agents_md = found });
+
+    var kept: skills.TestHighWaterAllocator = .{ .child = std.testing.allocator };
+    var result: std.heap.ArenaAllocator = .init(kept.allocator());
+    defer result.deinit();
+    var scratch: skills.TestHighWaterAllocator = .{ .child = std.testing.allocator };
+    try std.testing.expectEqual(@as(usize, 0), (try changed(result.allocator(), scratch.allocator(), io, &database, session.slice())).?.len);
+    // Holding every file would take at least `places.len * size`; one at a time takes a few files' worth, and nothing
+    // of an unchanged file reaches the result.
+    try std.testing.expect(scratch.peak < places.len * size / 2);
+    try std.testing.expect(kept.peak < size);
+    try std.testing.expectEqual(@as(usize, 0), scratch.live);
 }
