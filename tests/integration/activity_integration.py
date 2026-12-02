@@ -25,11 +25,6 @@ from one_reply import one_reply
 CALLER = pathlib.Path(sys.argv[2]).resolve()
 SESSION = None
 TEXT = "é中🙂\n\\\"/" * 12000
-# How many of the newest calls awaiting presentation a page carries, read from the client's own CallActivity.
-CALL_ACTIVITY_ENTRIES = int(subprocess.run([str(CALLER), "limits"], capture_output=True, check=True, timeout=10).stdout)
-# Two calls more than a page carries, so the oldest fall outside it; the permission-pending call comes last so it stays inside.
-CALLS = [("unknown", f"rejected-{i}", TEXT if i == 1 else "{}") for i in range(1, CALL_ACTIVITY_ENTRIES + 2)]
-CALLS += [("bash", "exact-call", '{"cmd":"exit 0","timeout_ms":null,"description":"Exit with success"}')]
 
 
 def caller(store, mode, *args, session=None, ok=True, timeout=10):
@@ -82,6 +77,11 @@ def mock_reply(path, store, mode, body, advertised=None, ok=False):
 
 def main():
     global SESSION
+    # How many of the newest calls awaiting presentation a page carries, read from the client's own CallActivity.
+    CALL_ACTIVITY_ENTRIES = int(subprocess.run([str(CALLER), "limits"], capture_output=True, check=True, timeout=10).stdout)
+    # Two calls more than a page carries, so the oldest fall outside it; the permission-pending call comes last so it stays inside.
+    CALLS = [("unknown", f"rejected-{i}", TEXT if i == 1 else "{}") for i in range(1, CALL_ACTIVITY_ENTRIES + 2)]
+    CALLS += [("bash", "exact-call", '{"cmd":"exit 0","timeout_ms":null,"description":"Exit with success"}')]
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def do_POST(self):
