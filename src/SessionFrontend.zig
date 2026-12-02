@@ -230,7 +230,9 @@ fn freeze(self: *Self, phase: ReadPhase) *Job {
         self.reading.feed_read = if (self.reading.opening and phase == .activity) .opening else .scan;
         job.feed_page = FeedPolicy.request(self.reading.feed_read, self.feedState());
     }
-    if (phase == .activity and self.reading.feed_read == .scan) {
+    // A catch-up page reads only up to the end frozen when its sweep began, so it cannot answer
+    // news that came after; the owed read waits for the sweep to finish and starts a fresh one.
+    if (phase == .activity and self.reading.feed_read == .scan and self.live.scan.catchup == null) {
         if (self.lender.take_chat_read) |take| self.answering_read = take(self.lender.context);
     }
     return job;
@@ -3243,17 +3245,17 @@ fn heldFailure(self: *const Self) ?@TypeOf(self.failure.?) {
     return if (failure.state == held.state and std.mem.eql(u8, &failure.key, &held.key)) failure else null;
 }
 
-/// When the next scan is due. A read host_link owes is due at once. While host_link reads this
-/// chat it paces the polls, so only a scan asked for now (`poll_at` 0) or the rest of an
-/// unfinished catch-up goes on the chat's own;
-/// when no Overview links the chat, or the link cannot read (dialing, held, a lost Host), the
-/// chat polls on its own schedule.
+/// When the next scan is due. An unfinished catch-up sweep goes on the chat's own pace. Otherwise
+/// a read host_link owes is due at once, and while host_link reads this chat it paces the polls,
+/// so only a scan asked for now (`poll_at` 0) goes on the chat's own; when no Overview links the
+/// chat, or the link cannot read (dialing, held, a lost Host), the chat polls on its own schedule.
 fn scanDueNs(self: *const Self) i96 {
     const pacing: overview_view.ChatReads = if (self.lender.chat_reads) |paced| paced(self.lender.context) else .own;
+    // A catch-up sweep the last scan left unfinished keeps its own pace, even when a read is owed.
+    if (self.live.scan.catchup != null) return self.poll_at;
     return switch (pacing) {
         .owed => 0,
-        // A catch-up sweep the last scan left unfinished keeps its own pace: host_link has nothing new to say.
-        .linked => if (self.poll_at == 0 or self.live.scan.catchup != null) self.poll_at else std.math.maxInt(i96),
+        .linked => if (self.poll_at == 0) self.poll_at else std.math.maxInt(i96),
         .own => self.poll_at,
     };
 }
@@ -8224,7 +8226,7 @@ const ChatLink = struct {
     }
 };
 
-test "a scan answers the read host_link owes only if it started after host_link asked, and the next scan waits for host_link while it reads" {
+test "a scan answers the read host_link owes only if it started after host_link asked and is no catch-up page, and the next scan waits for host_link while it reads" {
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
     const self = &fixture.held.self;
@@ -8252,13 +8254,23 @@ test "a scan answers the read host_link owes only if it started after host_link 
     try fixture.page(.scan, &.{}, true, true);
     try std.testing.expectEqual(@as(usize, 1), link.count);
     try std.testing.expectEqual(@as(i96, std.math.maxInt(i96)), self.feedState().scan_due_ns);
-    // A scan that left a catch-up unfinished keeps sweeping on the chat's own pace.
+    // A scan that left a catch-up unfinished keeps sweeping on the chat's own pace, owed or not.
     self.live.scan.catchup = .{ .end = 40, .novelty_after = null };
     try std.testing.expectEqual(self.poll_at, self.feedState().scan_due_ns);
     try std.testing.expect(self.poll_at < std.math.maxInt(i96));
-    self.live.scan.catchup = null;
-    // A chat that departs while a scan carries the ticket still answers it, through the same path.
+    // Its pages read only up to the end frozen before the news, so they leave an owed read owed
+    // until the sweep finishes and a fresh scan takes it.
     link.owed = .{ .slot = .target0, .epoch = 3 };
+    try std.testing.expectEqual(self.poll_at, self.feedState().scan_due_ns);
+    try self.launch(self.freeze(.activity), struct {
+        fn complete(_: *anyopaque, _: *Task) !void {}
+    }.complete);
+    try self.settleReader();
+    try std.testing.expectEqual(@as(usize, 1), link.count);
+    try std.testing.expect(link.owed != null);
+    self.live.scan.catchup = null;
+    try std.testing.expectEqual(@as(i96, 0), self.feedState().scan_due_ns);
+    // A chat that departs while a scan carries the ticket still answers it, through the same path.
     try self.launch(self.freeze(.activity), struct {
         fn complete(_: *anyopaque, _: *Task) !void {}
     }.complete);
