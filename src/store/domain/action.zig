@@ -164,10 +164,6 @@ fn offeredCallSelectSql(comptime action: []const u8, comptime operation: []const
         "AND @bytes(tool.name)=@payload(name)";
 }
 
-fn nonBashCallSql(comptime first: u8) []const u8 {
-    return "(" ++ coreCallSql(first) ++ " OR EXISTS(" ++ offeredCallSelectSql("action", "operation", "1") ++ " AND " ++ tool_defs.sql.notDefaultTest("tool.owner", "tool.name") ++ "))";
-}
-
 /// A person's or peer's Message arrived after the approval was asked, which declines it; `index` names the hint the statement reads it by.
 fn messageDeclinesApproval(comptime action: []const u8, comptime index: ?[]const u8) rules.Expr {
     return rules.of("EXISTS(SELECT 1 FROM message_admission m @index({index}) WHERE m.session_ref={action}.session_ref AND {message} AND m.admission_position>{action}.approval_position)", .{
@@ -258,7 +254,7 @@ pub fn eligible(comptime action: []const u8, comptime operation: []const u8, com
 }
 
 fn bashReadySql(comptime first: u8) []const u8 {
-    return "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active")) ++ " AND NOT " ++ nonBashCallSql(first);
+    return "action.authorized=1 AND action.attempt_ordinal=0 AND " ++ rules.render(eligible("action", "operation", "active")) ++ " AND NOT " ++ coreCallSql(first) ++ " AND " ++ builtinCallSql(.bash);
 }
 
 const next_action_attempt = rsql.Read(.{
