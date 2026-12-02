@@ -52,7 +52,7 @@ const Worker = struct {
     cache: pressure.Cache = .{},
     graphql_backoff: fetch.SourceBackoff = .{},
     metadata_sets: watch.MetadataSets = undefined,
-    optional: fetch.OptionalState = .{},
+    optional: fetch.OptionalState = undefined,
     cancel: std.atomic.Value(bool) = .init(false),
     done: std.atomic.Value(bool) = .init(false),
     cancelled: bool = false,
@@ -295,6 +295,7 @@ const Active = struct {
             .origin = setup.origin,
             .budget = .{ .context = setup.budget, .acquire = pressure.Budget.acquireOpaque, .acquireOptional = pressure.Budget.acquireOptionalOpaque },
         };
+        self.worker.optional.init();
         self.worker.watch_state = .init(self.worker.allocator, setup.limits.pacing, self.action());
         switch (self.attempt.launch(.effect, now, self, spawn)) {
             .started => {},

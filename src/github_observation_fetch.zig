@@ -25,6 +25,13 @@ pub const OptionalState = struct {
     actions_rest_backoff: SourceBackoff = .{},
     first: u8 = 0,
 
+    pub fn init(self: *OptionalState) void {
+        self.discussion = .{};
+        self.workflow.init();
+        self.actions_rest_backoff = .{};
+        self.first = 0;
+    }
+
     fn actionsBackoff(self: *OptionalState, request: workflow.Read, graphql_backoff: *SourceBackoff) *SourceBackoff {
         return switch (request) {
             .rest => &self.actions_rest_backoff,
@@ -412,7 +419,8 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
                 transport.readWorkflowForTest(self.allocator, self.io, self.secret, self.pr, request.rest, limit, self.cancel, self.origin)
             else
                 transport.readWorkflow(self.allocator, self.io, self.secret, self.pr, request.rest, limit, self.cancel)) catch |err| switch (err) {
-                error.Cancelled => return err,
+                error.Cancelled, error.OutOfMemory => return err,
+                // A local timeout or transport failure leaves this optional response unavailable.
                 else => return null,
             };
             defer response.deinit(self.allocator);
@@ -424,7 +432,11 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
             };
             if (exhausted(&response)) backoff.limited(&response, now);
             if (self.secret.bytes.len != 0 and std.mem.indexOf(u8, response.body, self.secret.bytes) != null) return null;
-            const value = std.json.parseFromSliceLeaky(std.json.Value, self.scratch, response.body, .{ .allocate = .alloc_always }) catch return null;
+            const value = std.json.parseFromSliceLeaky(std.json.Value, self.scratch, response.body, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                // Malformed Actions JSON cannot confirm an attempt or attribution.
+                else => return null,
+            };
             return .{ .value = value, .link = if (response.link) |link| try self.scratch.dupe(u8, link) else null };
         }
     };
@@ -434,14 +446,16 @@ noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: wat
     defer for (reader.rollups.items) |*parsed| parsed.deinit();
     const result = workflow.sample(arena.allocator(), &reader, pr, head, root, &backend.optional.workflow, backend.tracker) catch |err| switch (err) {
         error.Cancelled => return err,
+        // Scratch and transport allocation failures degrade optional coverage, not the REST observation.
         else => return .{},
     };
+    // The owned sample is all or nothing. A failed copy leaves the Watch baseline intact.
     const current = allocator.dupe(@TypeOf(result.current[0]), result.current) catch return .{};
     const exact = allocator.dupe(@TypeOf(result.exact[0]), result.exact) catch {
         allocator.free(current);
         return .{};
     };
-    return .{ .coverage = result.coverage, .current = current, .exact = exact };
+    return .{ .coverage = result.coverage, .attribution_incomplete = result.attribution_incomplete, .current = current, .exact = exact };
 }
 
 fn optionalQueue(graphql: anytype, pr: watch.PrKey, head: watch.Digest, base: watch.Base) error{Cancelled}!?watch.QueueMembership {

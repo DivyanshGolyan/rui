@@ -135,6 +135,7 @@ pub const Base = struct {
 
 pub const AttemptSample = struct {
     coverage: Coverage = .partial,
+    attribution_incomplete: bool = false,
     current: []const workflow_attempt.Attempt = &.{},
     exact: []const workflow_attempt.Attempt = &.{},
 };
@@ -333,8 +334,7 @@ pub const Watch = struct {
     }
 
     pub fn attemptBaseline(self: *const Watch) *const AttemptTracker {
-        const empty: AttemptTracker = .{};
-        return self.attempt_tracker orelse &empty;
+        return self.attempt_tracker orelse &AttemptTracker.empty;
     }
 
     pub fn step(self: *Watch, event: Event) Decision {
@@ -397,7 +397,7 @@ pub const Watch = struct {
         if (self.metadata_sets == null and (observation.metadata.labels != null or observation.metadata.assignees != null)) {
             self.metadata_sets = try self.allocator.create(MetadataSets);
         }
-        const capacity = observation.checks.len + observation.attempts.current.len + observation.attempts.exact.len + 4 + self.metadata.eventCapacity(&observation.metadata);
+        const capacity = observation.checks.len + 5 + self.metadata.eventCapacity(&observation.metadata);
         if (capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
         const same_head = if (self.pull) |old| std.mem.eql(u8, &old.head, &change.head) else false;
         if (self.pull) |old| {
@@ -420,34 +420,48 @@ pub const Watch = struct {
             self.reviews = reviews;
         }
         self.observeMetadata(change, &observation.metadata);
-        const attempts = observation.attempts;
-        const attempt_capacity = attempts.current.len + attempts.exact.len;
-        self.observeDiscussion(change, observation.discussion_samples, attempt_capacity + 1);
-        if (!terminal) {
-            if (same_head) if (self.workflow_coverage) |previous| {
-                if (previous != attempts.coverage) self.stage(change, .{ .workflow_coverage_changed = attempts.coverage });
-            };
-            self.workflow_coverage = attempts.coverage;
-        }
-        if (attempts.coverage == .complete and self.attempt_tracker == null) {
-            const tracker = try self.allocator.create(AttemptTracker);
-            tracker.* = .{};
-            self.attempt_tracker = tracker;
-        }
-        if (self.attempt_tracker) |tracker| {
-            const events = try self.allocator.alloc(workflow_attempt.Attempt, attempt_capacity);
-            defer self.allocator.free(events);
-            const changes = tracker.observe(change.head, attempts.coverage, attempts.current, attempts.exact, events) catch &.{};
-            for (changes) |attempt| self.stage(change, .{ .workflow_attempt_changed = attempt });
-        }
+        self.observeDiscussion(change, observation.discussion_samples);
+        self.observeAttempts(change, observation.attempts, same_head, terminal);
     }
 
-    fn observeDiscussion(self: *Watch, change: Change, samples: []const discussion_compare.Sample, trailing_capacity: usize) void {
+    fn observeAttempts(self: *Watch, change: Change, sample_: AttemptSample, same_head: bool, terminal: bool) void {
+        if (!same_head) if (self.attempt_tracker) |tracker| tracker.init();
+        const bound = sample_.current.len + sample_.exact.len;
+        var coverage: Coverage = .partial;
+        var changes: []const workflow_attempt.Attempt = &.{};
+        var buffer: []workflow_attempt.Attempt = &.{};
+        defer self.allocator.free(buffer);
+        if (sample_.coverage == .complete) accepted: {
+            // Unavailable optional storage must not discard staged REST or discussion events.
+            const needed = self.staged_len + bound + 1;
+            if (needed > self.staged.len) self.staged = self.allocator.realloc(self.staged, needed) catch break :accepted;
+            buffer = self.allocator.alloc(workflow_attempt.Attempt, bound) catch break :accepted;
+            const tracker = self.attempt_tracker orelse blk: {
+                const allocated = self.allocator.create(AttemptTracker) catch break :accepted;
+                allocated.init();
+                self.attempt_tracker = allocated;
+                break :blk allocated;
+            };
+            if (same_head and self.workflow_coverage == .partial and !tracker.hasHead(change.head)) tracker.seedHead(change.head);
+            // The tracker rejects contradictory or over-capacity observations atomically.
+            changes = tracker.observe(change.head, sample_.coverage, sample_.current, sample_.exact, buffer) catch break :accepted;
+            coverage = if (sample_.attribution_incomplete) .partial else .complete;
+        }
+        if (!terminal) {
+            if (same_head) if (self.workflow_coverage) |previous| {
+                if (previous != coverage) self.stage(change, .{ .workflow_coverage_changed = coverage });
+            };
+            self.workflow_coverage = coverage;
+        }
+        for (changes) |attempt| self.stage(change, .{ .workflow_attempt_changed = attempt });
+    }
+
+    fn observeDiscussion(self: *Watch, change: Change, samples: []const discussion_compare.Sample) void {
         if (samples.len == 0) {
             if (self.discussion_state) |*state| state.omit(samples);
             return;
         }
-        self.reserveDiscussion(trailing_capacity) catch {
+        self.reserveDiscussion() catch {
             // Keep staged REST events; missing discussion storage cannot establish coverage.
             if (self.discussion_state) |*state| state.omit(&.{});
             return;
@@ -471,8 +485,8 @@ pub const Watch = struct {
         state.omit(samples);
     }
 
-    fn reserveDiscussion(self: *Watch, trailing_capacity: usize) !void {
-        const capacity = self.staged_len + max_discussion_events + trailing_capacity;
+    fn reserveDiscussion(self: *Watch) !void {
+        const capacity = self.staged_len + max_discussion_events + 1;
         if (capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
         if (self.discussion_events.len == 0) self.discussion_events = try self.allocator.alloc(discussion_compare.Event, max_discussion_events);
         if (self.discussion_ids.buffer == null) self.discussion_ids.buffer = try self.allocator.alloc(u8, max_discussion_pending_bytes);
@@ -1363,6 +1377,24 @@ test "PRW-ACTIONS coverage changes report once on the same head without changing
     const restored = try expectReport(watcher.step(covered));
     try std.testing.expectEqual(.complete, restored.detail.workflow_coverage_changed);
     try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    const hidden_head: Digest = @splat(9);
+    var recovering = Watch.init(std.testing.allocator, .loopback, 0);
+    defer recovering.deinit();
+    try std.testing.expect(recovering.step(sample(hidden_head, .open, &.{}, .complete)) == .wait_ms);
+    const finished: workflow_attempt.Attempt = .{
+        .key = .{ .run = @fromBackingInt(46859965472), .number = @fromBackingInt(2) },
+        .status = .completed,
+        .conclusion = .success,
+    };
+    var proof_gap = sample(hidden_head, .open, &.{}, .complete);
+    proof_gap.observed.observation.attempts = .{ .coverage = .complete, .attribution_incomplete = true, .current = &.{finished} };
+    const visible = try expectReport(recovering.step(proof_gap));
+    try std.testing.expectEqualDeep(finished, visible.detail.workflow_attempt_changed);
+    try std.testing.expect(recovering.step(.{ .reported = .delivered }) == .wait_ms);
+    proof_gap.observed.observation.attempts.attribution_incomplete = false;
+    try std.testing.expectEqual(.complete, (try expectReport(recovering.step(proof_gap))).detail.workflow_coverage_changed);
+    try std.testing.expect(recovering.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(recovering.step(proof_gap) == .wait_ms);
     const new_head: Digest = @splat(2);
     const changed = try expectReport(watcher.step(sample(new_head, .open, &.{}, .complete)));
     try std.testing.expect(changed.detail == .head_changed);

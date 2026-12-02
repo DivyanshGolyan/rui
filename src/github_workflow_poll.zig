@@ -9,53 +9,44 @@ const max_rows = watch.observation_page_size * watch.observation_page_limit;
 const exact_limit = 3;
 pub const State = struct {
     head: ?watch.Digest = null,
-    confirmed: [max_rows]Identity = undefined,
+    confirmed: [max_rows]workflow.Identity = undefined,
     len: usize = 0,
     rotation: usize = 0,
 
-    pub fn selectHead(self: *State, head: watch.Digest) void {
-        if (self.head == null or !std.mem.eql(u8, &self.head.?, &head)) {
-            self.head = head;
-            self.len = 0;
-            self.rotation = 0;
-        }
+    pub fn init(self: *State) void {
+        self.reset(null);
     }
 
-    fn identity(self: *const State, run: workflow.RunId) ?Identity {
+    pub fn selectHead(self: *State, head: watch.Digest) void {
+        if (self.head == null or !std.mem.eql(u8, &self.head.?, &head)) self.reset(head);
+    }
+
+    fn reset(self: *State, head: ?watch.Digest) void {
+        self.head = head;
+        self.len = 0;
+        self.rotation = 0;
+    }
+
+    fn identity(self: *const State, run: workflow.RunId) ?workflow.Identity {
         for (self.confirmed[0..self.len]) |entry| if (entry.run == run) return entry;
         return null;
     }
 
     fn revoke(self: *State, run: workflow.RunId) void {
         for (self.confirmed[0..self.len]) |*entry| if (entry.run == run) {
-            entry.revoked = true;
+            entry.transition(.contradicted);
             return;
         };
     }
 
-    fn remember(self: *State, entry: Identity) void {
-        if (self.identity(entry.run) != null or self.len == self.confirmed.len) return;
+    fn remember(self: *State, entry: workflow.Identity) void {
+        for (self.confirmed[0..self.len]) |*saved| if (saved.run == entry.run) {
+            saved.* = entry;
+            return;
+        };
+        if (self.len == self.confirmed.len) return;
         self.confirmed[self.len] = entry;
         self.len += 1;
-    }
-};
-
-const Identity = struct {
-    run: workflow.RunId,
-    digest: [32]u8,
-    revoked: bool = false,
-
-    fn of(run: workflow.Run, watched: workflow.Pull) Identity {
-        var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update(std.mem.asBytes(&run.base_repo.?));
-        hash.update(std.mem.asBytes(&run.source_repo.?));
-        hash.update(std.mem.asBytes(&run.created_at));
-        const suite = run.suite orelse @as(workflow.SuiteId, @fromBackingInt(0));
-        hash.update(std.mem.asBytes(&suite));
-        hash.update(&run.head);
-        hash.update(std.mem.asBytes(&watched.key.number));
-        hash.update(run.source_ref.?);
-        return .{ .run = run.attempt.key.run, .digest = hash.finalResult() };
     }
 };
 
@@ -79,7 +70,7 @@ const CandidatePull = struct {
 // Returned rows live in the caller's poll arena.
 pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watch.Digest, root: Value, state: *State, tracker: *const watch.AttemptTracker) !Sample {
     state.selectHead(head);
-    const pull = decode(WirePull, a, root) orelse return partial;
+    const pull = (try decode(WirePull, a, root)) orelse return partial;
     if (pull.number != pr.number) return partial;
     const watched: workflow.Pull = .{ .key = .{ .base_repo = pull.base.repo.id, .number = pull.number }, .source_repo = pull.head.repo.id, .source_ref = pull.head.ref, .head = head };
     var discovered: []workflow.Run = &.{};
@@ -100,8 +91,11 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
         const more = nextPage(reply.link, page) orelse return partial;
         if (more != (count + rows.len < total) or (more and rows.len != watch.observation_page_size)) return partial;
         for (rows) |row| {
-            const run = (workflow.Run.parse(a, row) catch return partial) orelse return partial;
-            if (!std.mem.eql(u8, &run.head, &head)) return partial;
+            const run = (workflow.Run.parse(a, row) catch |err| switch (err) {
+                error.InvalidResponse => return partial,
+                error.OutOfMemory => return err,
+            }) orelse return partial;
+            if (!run.matchesHead(head)) return partial;
             for (discovered[0..count]) |existing| if (existing.attempt.key.run == run.attempt.key.run) return partial;
             discovered[count] = run;
             count += 1;
@@ -112,61 +106,73 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
         }
     }
     if (!list_complete) return partial;
-    var evidence: ?workflow.Evidence = null;
+    var proof: Proof = .{};
+    var attribution_incomplete = false;
     const current = try a.alloc(workflow.Attempt, count);
     var current_len: usize = 0;
     for (discovered[0..count]) |run| {
-        if (run.base_repo != watched.key.base_repo or run.source_repo != watched.source_repo or
-            @backingInt(watched.key.base_repo) == 0 or @backingInt(watched.source_repo) == 0 or
-            run.source_ref == null or !std.mem.eql(u8, run.source_ref.?, watched.source_ref)) continue;
-        const identity = Identity.of(run, watched);
-        const saved = state.identity(identity.run);
-        if (saved) |known| {
-            if (known.revoked) continue;
-            if (!std.meta.eql(known, identity) or (run.associations.len != 0 and run.attribute(watched, .{}) == null)) {
-                state.revoke(identity.run);
-                continue;
-            }
-        }
-        if (saved != null and run.associations.len == 0) {
-            current[current_len] = run.attempt;
-            current_len += 1;
-            continue;
-        }
-        if (run.associations.len == 0 and run.suite != null and evidence == null) {
-            const links = try rollup(a, reader, watched);
-            evidence = .{};
-            if (links) |rows| if (rows.len != 0) {
-                evidence = .{ .rollup = rows, .candidates = if (try candidates(a, reader, watched, pull.head.repo.owner.login)) |items| .{ .complete = items } else .partial };
-            };
-        }
-        if (run.attribute(watched, evidence orelse .{})) |attempt| {
-            state.remember(identity);
-            current[current_len] = attempt;
-            current_len += 1;
+        switch (try proof.attribute(a, reader, run, watched, pull.head.repo.owner.login, state.identity(run.attempt.key.run))) {
+            .attributed => |identity| {
+                state.remember(identity);
+                current[current_len] = run.attempt;
+                current_len += 1;
+            },
+            .unavailable => attribution_incomplete = true,
+            .conflict => state.revoke(run.attempt.key.run),
+            .rejected => {},
         }
     }
-    const plan = tracker.plan(head, .complete, current[0..current_len]) catch return partial;
-    const due = plan.due();
+    // A proof gap withholds only the affected rows. Discovery still supports exact retries.
+    const due_storage = try a.alloc(workflow.Attempt.Key, tracker.dueKeyCapacity(head));
+    const due = tracker.dueKeys(head, .complete, current[0..current_len], due_storage) catch return partial;
     const exact = try a.alloc(workflow.Attempt, @min(due.len, exact_limit));
     var exact_len: usize = 0;
     // Rotate the first retry across polls. A perpetually unavailable attempt cannot monopolize this lane.
     for (0..exact.len) |offset| {
         const key = due[(state.rotation +% offset) % due.len];
         const identity = state.identity(key.run) orelse continue;
-        if (identity.revoked) continue;
+        if (identity.isRevoked()) continue;
         const reply = (try reader.read(.{ .rest = .{ .exact_attempt = key } })) orelse continue;
-        const prior = (workflow.Run.parse(a, reply.value) catch continue) orelse continue;
-        if (!std.meta.eql(prior.attempt.key, key) or prior.attempt.status != .completed or
-            prior.base_repo == null or prior.source_repo == null or prior.source_ref == null or
-            !std.meta.eql(identity, Identity.of(prior, watched))) continue;
-        if (prior.associations.len != 0 and prior.attribute(watched, .{}) == null) continue;
-        exact[exact_len] = prior.attempt;
-        exact_len += 1;
+        // An invalid or mismatched exact response leaves this attempt due for retry.
+        const prior = (workflow.Run.parse(a, reply.value) catch |err| switch (err) {
+            error.InvalidResponse => continue,
+            error.OutOfMemory => return err,
+        }) orelse continue;
+        if (!std.meta.eql(prior.attempt.key, key) or prior.attempt.status != .completed) continue;
+        switch (try proof.attribute(a, reader, prior, watched, pull.head.repo.owner.login, identity)) {
+            .attributed => |confirmed| {
+                state.remember(confirmed);
+                exact[exact_len] = prior.attempt;
+                exact_len += 1;
+            },
+            .unavailable => attribution_incomplete = true,
+            .conflict, .rejected => {},
+        }
     }
     state.rotation +%= exact_limit;
-    return .{ .coverage = .complete, .current = current[0..current_len], .exact = exact[0..exact_len] };
+    return .{ .coverage = .complete, .attribution_incomplete = attribution_incomplete, .current = current[0..current_len], .exact = exact[0..exact_len] };
 }
+
+const Proof = struct {
+    evidence: workflow.Evidence = .{},
+    rollup_read: bool = false,
+    candidates_read: bool = false,
+
+    fn attribute(self: *Proof, a: std.mem.Allocator, reader: anytype, run: workflow.Run, watched: workflow.Pull, owner: []const u8, saved: ?workflow.Identity) !workflow.Attribution {
+        var decision = run.attribute(watched, saved, self.evidence);
+        if (decision == .unavailable and decision.unavailable == .rollup and !self.rollup_read) {
+            self.rollup_read = true;
+            self.evidence.rollup = try rollup(a, reader, watched);
+            decision = run.attribute(watched, saved, self.evidence);
+        }
+        if (decision == .unavailable and decision.unavailable == .candidates and !self.candidates_read) {
+            self.candidates_read = true;
+            if (try candidates(a, reader, watched, owner)) |items| self.evidence.candidates = .{ .complete = items };
+            decision = run.attribute(watched, saved, self.evidence);
+        }
+        return decision;
+    }
+};
 
 fn candidates(a: std.mem.Allocator, reader: anytype, watched: workflow.Pull, owner: []const u8) !?[]const workflow.Candidate {
     var result: []workflow.Candidate = &.{};
@@ -179,7 +185,7 @@ fn candidates(a: std.mem.Allocator, reader: anytype, watched: workflow.Pull, own
         if (more and rows.len != watch.observation_page_size) return null;
         if (page == 1) result = try a.alloc(workflow.Candidate, if (rows.len == watch.observation_page_size) max_rows else rows.len);
         for (rows) |row| {
-            const p = decode(CandidatePull, a, row) orelse return null;
+            const p = (try decode(CandidatePull, a, row)) orelse return null;
             if (p.number == 0 or p.base.repo.id != watched.key.base_repo or @backingInt(p.head.repo.id) == 0 or !std.mem.eql(u8, p.head.ref, watched.source_ref)) return null;
             for (result[0..len]) |existing| if (existing.pull.number == p.number) return null;
             // Current closed_at cannot exclude a competitor that was reopened between observations.
@@ -245,8 +251,12 @@ fn rollup(a: std.mem.Allocator, reader: anytype, watched: workflow.Pull) !?[]con
     return null;
 }
 
-fn decode(comptime T: type, a: std.mem.Allocator, value: Value) ?T {
-    return std.json.parseFromValueLeaky(T, a, value, .{ .ignore_unknown_fields = true }) catch null;
+fn decode(comptime T: type, a: std.mem.Allocator, value: Value) error{OutOfMemory}!?T {
+    // A malformed document invalidates its collection. Allocation failure reaches the poll boundary.
+    return std.json.parseFromValueLeaky(T, a, value, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
 }
 
 fn field(value: Value, key: []const u8) Value {
@@ -314,11 +324,13 @@ const poll_test_candidate =
 const poll_test_competitor =
     \\{"number":2737,"created_at":"2026-11-10T12:00:00Z","base":{"repo":{"id":10}},"head":{"sha":"0000000000000000000000000000000000000000","ref":"feature","repo":{"id":20}}}
 ;
-const poll_test_run =
-    \\{"id":46859965472,"check_suite_id":126726978458,"event":"pull_request","created_at":"2026-11-11T12:00:00Z","repository":{"id":10},"head_repository":{"id":20},"head_branch":"feature","head_sha":"
-++ poll_test_sha ++
-    \\","pull_requests":[],
+const poll_test_run_identity =
+    \\,"check_suite_id":126726978458,"event":"pull_request","created_at":"2026-11-11T12:00:00Z","repository":{"id":10},"head_repository":{"id":20},"head_branch":"feature","head_sha":"
 ;
+const poll_test_run = "{\"id\":46859965472" ++ poll_test_run_identity ++ poll_test_sha ++ "\",\"pull_requests\":[],";
+const poll_test_other = "{\"id\":46859965473" ++ poll_test_run_identity ++ poll_test_sha ++ "\",\"pull_requests\":[],\"run_attempt\":1,\"status\":\"queued\",\"conclusion\":null}";
+const poll_test_explicit = "{\"id\":46859965472" ++ poll_test_run_identity ++ poll_test_sha ++
+    "\",\"pull_requests\":[{\"number\":2736,\"base\":{\"repo\":{\"id\":10}},\"head\":{\"repo\":{\"id\":20},\"ref\":\"feature\",\"sha\":\"" ++ poll_test_sha ++ "\"}}],";
 const poll_test_first = poll_test_run ++ "\"run_attempt\":1,\"status\":\"in_progress\",\"conclusion\":null}";
 const poll_test_second = poll_test_run ++ "\"run_attempt\":2,\"status\":\"completed\",\"conclusion\":\"success\"}";
 const poll_test_exact = poll_test_run ++ "\"run_attempt\":1,\"status\":\"completed\",\"conclusion\":\"failure\"}";
@@ -327,7 +339,9 @@ const poll_test_rollup = "{\"data\":{\"repository\":{\"pullRequest\":{\"number\"
 const PollFixture = struct {
     scratch: std.mem.Allocator,
     runs: []const u8 = poll_test_first,
-    candidate_rows: []const u8 = "[" ++ poll_test_candidate ++ "]",
+    run_count: usize = 1,
+    rollup_response: ?[]const u8 = poll_test_rollup,
+    candidate_rows: ?[]const u8 = "[" ++ poll_test_candidate ++ "]",
     candidate_link: ?[]const u8 = null,
     second_candidate_rows: ?[]const u8 = null,
     exact_response: ?[]const u8 = null,
@@ -338,18 +352,18 @@ const PollFixture = struct {
         const bytes = switch (request) {
             .rollup => blk: {
                 self.calls[1] += 1;
-                break :blk poll_test_rollup;
+                break :blk self.rollup_response orelse return null;
             },
             .rest => |rest| switch (rest) {
                 .runs => blk: {
                     self.calls[0] += 1;
                     try std.testing.expectEqual(@as(u8, 1), rest.runs.page);
-                    break :blk try std.fmt.allocPrint(self.scratch, "{{\"total_count\":1,\"workflow_runs\":[{s}]}}", .{self.runs});
+                    break :blk try std.fmt.allocPrint(self.scratch, "{{\"total_count\":{d},\"workflow_runs\":[{s}]}}", .{ self.run_count, self.runs });
                 },
                 .candidates => blk: {
                     self.calls[2] += 1;
                     try std.testing.expectEqualStrings("fork", rest.candidates.source_owner);
-                    break :blk if (rest.candidates.page == 1) self.candidate_rows else self.second_candidate_rows orelse return null;
+                    break :blk (if (rest.candidates.page == 1) self.candidate_rows else self.second_candidate_rows) orelse return null;
                 },
                 .exact_attempt => |key| blk: {
                     try std.testing.expectEqual(@as(u64, 46859965472), @backingInt(key.run));
@@ -382,6 +396,7 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
         fixture.candidate_link = scenario.link;
         const ambiguous = try sample(a, &fixture, pr, head, pull, &state, &tracker);
         try std.testing.expectEqual(@as(usize, 0), ambiguous.current.len);
+        try std.testing.expectEqual(scenario.link != null, ambiguous.attribution_incomplete);
     }
     var page = std.Io.Writer.Allocating.init(a);
     defer page.deinit();
@@ -412,6 +427,87 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
     const retried = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     const resolved = try tracker.observe(head, retried.coverage, retried.current, retried.exact, events);
     try std.testing.expectEqual(workflow.Attempt.Conclusion.failure, resolved[0].conclusion.?);
+    fixture.calls = @splat(0);
+    _ = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+    try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
+}
+
+test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavailable proof" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pr: watch.PrKey = .{ .owner = "base", .repo = "repo", .number = 2736 };
+    const head = try workflow.sha(poll_test_sha);
+    const pull = try std.json.parseFromSliceLeaky(Value, a, poll_test_pull, .{});
+    const events = try a.create([max_rows]workflow.Attempt);
+    var tracker: watch.AttemptTracker = .{};
+    var state: State = undefined;
+    state.init();
+    var fixture: PollFixture = .{
+        .scratch = a,
+        .runs = poll_test_explicit ++ "\"run_attempt\":1,\"status\":\"in_progress\",\"conclusion\":null}",
+        .rollup_response = null,
+    };
+    const first = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+    try std.testing.expectEqual(@as(usize, 1), first.current.len);
+    try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
+    _ = try tracker.observe(head, first.coverage, first.current, first.exact, events);
+
+    fixture.calls = @splat(0);
+    fixture.runs = poll_test_explicit ++ "\"run_attempt\":2,\"status\":\"completed\",\"conclusion\":\"success\"}";
+    fixture.exact_response = poll_test_exact;
+    const advanced = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+    try std.testing.expectEqual(.complete, advanced.coverage);
+    try std.testing.expect(advanced.attribution_incomplete);
+    try std.testing.expectEqual(@as(usize, 1), advanced.current.len);
+    try std.testing.expectEqual(@as(usize, 0), advanced.exact.len);
+    try std.testing.expectEqual([4]usize{ 1, 1, 0, 1 }, fixture.calls);
+    _ = try tracker.observe(head, advanced.coverage, advanced.current, advanced.exact, events);
+
+    fixture.calls = @splat(0);
+    fixture.runs = poll_test_second ++ "," ++ poll_test_other;
+    fixture.run_count = 2;
+    const unavailable = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+    try std.testing.expectEqual(.complete, unavailable.coverage);
+    try std.testing.expect(unavailable.attribution_incomplete);
+    try std.testing.expectEqual(@as(usize, 0), unavailable.current.len);
+    try std.testing.expectEqual(@as(usize, 0), unavailable.exact.len);
+    try std.testing.expectEqual([4]usize{ 1, 1, 0, 1 }, fixture.calls);
+
+    fixture.exact_response = poll_test_explicit ++ "\"run_attempt\":1,\"status\":\"completed\",\"conclusion\":\"failure\"}";
+    const explicit_exact = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+    try std.testing.expect(explicit_exact.attribution_incomplete);
+    try std.testing.expectEqual(@as(usize, 0), explicit_exact.current.len);
+    try std.testing.expectEqual(@as(usize, 1), explicit_exact.exact.len);
+
+    fixture.calls = @splat(0);
+    fixture.rollup_response = poll_test_rollup;
+    fixture.candidate_rows = null;
+    fixture.exact_response = poll_test_exact;
+    const missing_candidates = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+    try std.testing.expect(missing_candidates.attribution_incomplete);
+    try std.testing.expectEqual(@as(usize, 0), missing_candidates.current.len);
+    try std.testing.expectEqual(@as(usize, 0), missing_candidates.exact.len);
+    try std.testing.expectEqual([4]usize{ 1, 1, 1, 1 }, fixture.calls);
+
+    fixture.calls = @splat(0);
+    fixture.candidate_rows = "[" ++ poll_test_candidate ++ "]";
+    const recovered = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+    try std.testing.expect(!recovered.attribution_incomplete);
+    try std.testing.expectEqual(@as(usize, 1), recovered.current.len);
+    try std.testing.expectEqual(@as(usize, 1), recovered.exact.len);
+    try std.testing.expectEqual([4]usize{ 1, 1, 1, 1 }, fixture.calls);
+
+    fixture.calls = @splat(0);
+    fixture.rollup_response = null;
+    fixture.runs = poll_test_second;
+    fixture.run_count = 1;
+    const cached = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+    try std.testing.expect(!cached.attribution_incomplete);
+    try std.testing.expectEqual(@as(usize, 1), cached.current.len);
+    try std.testing.expectEqual(@as(usize, 1), cached.exact.len);
+    try std.testing.expectEqual([4]usize{ 1, 0, 0, 1 }, fixture.calls);
+    _ = try tracker.observe(head, cached.coverage, cached.current, cached.exact, events);
     fixture.calls = @splat(0);
     _ = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);

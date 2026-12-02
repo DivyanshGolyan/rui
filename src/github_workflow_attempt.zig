@@ -62,11 +62,51 @@ pub const Candidate = struct {
 };
 
 pub const Evidence = struct {
-    rollup: []const RollupLink = &.{},
+    rollup: ?[]const RollupLink = null,
     // Complete means an all-state lookup of this source ref and base repo was
     // exhausted, including rows whose current head has moved. Missing identity
     // or uncertain historical coverage must be represented as partial.
     candidates: union(Coverage) { complete: []const Candidate, partial: void } = .partial,
+};
+
+pub const Identity = struct {
+    const Provenance = enum { explicit, proven, revoked };
+
+    run: RunId,
+    digest: [32]u8,
+    provenance: Provenance = .explicit,
+
+    pub fn isRevoked(self: Identity) bool {
+        return self.provenance == .revoked;
+    }
+
+    pub fn transition(self: *Identity, event: enum { corroborated, contradicted }) void {
+        if (self.isRevoked()) return;
+        self.provenance = switch (event) {
+            .corroborated => .proven,
+            .contradicted => .revoked,
+        };
+    }
+
+    fn of(run: Run, watched: Pull) Identity {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update(std.mem.asBytes(&run.base_repo.?));
+        hash.update(std.mem.asBytes(&run.source_repo.?));
+        hash.update(std.mem.asBytes(&run.created_at));
+        const suite = run.suite orelse @as(SuiteId, @fromBackingInt(0));
+        hash.update(std.mem.asBytes(&suite));
+        hash.update(&run.head);
+        hash.update(std.mem.asBytes(&watched.key.number));
+        hash.update(run.source_ref.?);
+        return .{ .run = run.attempt.key.run, .digest = hash.finalResult() };
+    }
+};
+
+pub const Attribution = union(enum) {
+    attributed: Identity,
+    unavailable: enum { rollup, candidates },
+    rejected,
+    conflict,
 };
 
 const Repo = struct { id: RepoId };
@@ -138,29 +178,41 @@ pub const Run = struct {
         };
     }
 
-    pub fn attribute(self: Run, watched: Pull, evidence: Evidence) ?Attempt {
-        const source_ref = self.source_ref orelse return null;
+    pub fn matchesHead(self: Run, head: Digest) bool {
+        return std.mem.eql(u8, &self.head, &head);
+    }
+
+    pub fn attribute(self: Run, watched: Pull, saved: ?Identity, evidence: Evidence) Attribution {
+        const source_ref = self.source_ref orelse return .rejected;
         if (watched.key.number == 0 or @backingInt(watched.key.base_repo) == 0 or @backingInt(watched.source_repo) == 0 or
             self.base_repo != watched.key.base_repo or self.source_repo != watched.source_repo or
-            !sourceBranch(source_ref) or !sameRef(source_ref, watched.source_ref) or !std.mem.eql(u8, &self.head, &watched.head)) return null;
+            !sourceBranch(source_ref) or !sameRef(source_ref, watched.source_ref) or !self.matchesHead(watched.head)) return .rejected;
+
+        var identity = Identity.of(self, watched);
+        if (saved) |known| {
+            if (known.isRevoked()) return .rejected;
+            if (known.run != identity.run or !std.mem.eql(u8, &known.digest, &identity.digest)) return .conflict;
+            identity = known;
+        }
 
         if (self.associations.len != 0) {
             for (self.associations) |link| {
                 if (!std.meta.eql(link.key, watched.key) or link.source_repo != watched.source_repo or
-                    !sameRef(link.source_ref, source_ref) or !std.mem.eql(u8, &link.head, &watched.head)) return null;
+                    !sameRef(link.source_ref, source_ref) or !std.mem.eql(u8, &link.head, &watched.head)) return .conflict;
             }
-            return self.attempt;
+            return .{ .attributed = identity };
         }
 
-        const suite = self.suite orelse return null;
-        if (@backingInt(suite) == 0) return null;
-        for (evidence.rollup) |link| {
+        const suite = self.suite orelse return .rejected;
+        if (@backingInt(suite) == 0) return .rejected;
+        if (identity.provenance == .proven) return .{ .attributed = identity };
+        for (evidence.rollup orelse return .{ .unavailable = .rollup }) |link| {
             if (std.meta.eql(link.pull, watched.key) and std.mem.eql(u8, &link.head, &watched.head) and
                 link.run == self.attempt.key.run and link.suite == suite) break;
-        } else return null;
+        } else return .rejected;
 
         const candidates = switch (evidence.candidates) {
-            .partial => return null,
+            .partial => return .{ .unavailable = .candidates },
             .complete => |rows| rows,
         };
         const created = @backingInt(self.created_at);
@@ -171,10 +223,12 @@ pub const Run = struct {
             // Equal timestamps have only second precision, so a close in that
             // second still competes for attribution.
             if (row.final_closed_at) |closed| if (@backingInt(closed) < created) continue;
-            if (!std.meta.eql(row.pull, watched.key)) return null;
+            if (!std.meta.eql(row.pull, watched.key)) return .rejected;
             matched = true;
         }
-        return if (matched) self.attempt else null;
+        if (!matched) return .rejected;
+        identity.transition(.corroborated);
+        return .{ .attributed = identity };
     }
 };
 
@@ -302,40 +356,40 @@ test "PRW-ACTIONS attribute only explicit or uniquely corroborated pull requests
         .{ .evidence = .{ .rollup = &.{link}, .candidates = .{ .complete = &.{ candidate, competitor } } }, .matches = false },
         .{ .evidence = .{ .rollup = &.{link}, .candidates = .{ .complete = &.{ candidate, same_second } } }, .matches = false },
         .{ .evidence = .{ .rollup = &.{link}, .candidates = .{ .complete = &.{ candidate, later, earlier, other_ref, other_fork } } }, .matches = true },
-    }) |case| try std.testing.expectEqual(case.matches, run.attribute(watched, case.evidence) != null);
+    }) |case| try std.testing.expectEqual(case.matches, run.attribute(watched, null, case.evidence) == .attributed);
 
     const evidence: Evidence = .{ .rollup = &.{link}, .candidates = .{ .complete = &.{candidate} } };
     const explicit_json = "{\"number\":2736,\"base\":{\"repo\":{\"id\":10}},\"head\":{\"repo\":{\"id\":20},\"ref\":\"source/topic\",\"sha\":\"" ++ incident_sha ++ "\"}}";
     const conflicting_json = "{\"number\":2737,\"base\":{\"repo\":{\"id\":10}},\"head\":{\"repo\":{\"id\":20},\"ref\":\"source/topic\",\"sha\":\"" ++ incident_sha ++ "\"}}";
     const explicit = (try fixtureRun(scratch, .{ .links_json = "[" ++ explicit_json ++ "]" })).?;
-    try std.testing.expectEqualDeep(explicit.attempt, explicit.attribute(watched, .{}).?);
+    try std.testing.expect(explicit.attribute(watched, null, .{}) == .attributed);
     const conflicting = (try fixtureRun(scratch, .{ .links_json = "[" ++ explicit_json ++ "," ++ conflicting_json ++ "]" })).?;
-    try std.testing.expectEqual(null, conflicting.attribute(watched, evidence));
+    try std.testing.expect(conflicting.attribute(watched, null, evidence) != .attributed);
     const rerun = (try fixtureRun(scratch, .{ .number = 2, .conclusion_json = "\"success\"" })).?;
-    try std.testing.expectEqualDeep(rerun.attempt, rerun.attribute(watched, evidence).?);
+    try std.testing.expect(rerun.attribute(watched, null, evidence) == .attributed);
     for ([_][]const u8{ "{\"id\":21}", "null" }) |repo| {
         const wrong_fork = (try fixtureRun(scratch, .{ .source_repo_json = repo })).?;
-        try std.testing.expectEqual(null, wrong_fork.attribute(watched, evidence));
+        try std.testing.expect(wrong_fork.attribute(watched, null, evidence) != .attributed);
     }
     const same_repo = (try fixtureRun(scratch, .{ .source_repo_json = "{\"id\":10}" })).?;
     var same_repo_pull = watched;
     same_repo_pull.source_repo = incident_base;
     var same_repo_candidate = candidate;
     same_repo_candidate.source_repo = incident_base;
-    try std.testing.expectEqualDeep(same_repo.attempt, same_repo.attribute(same_repo_pull, .{
+    try std.testing.expect(same_repo.attribute(same_repo_pull, null, .{
         .rollup = &.{link},
         .candidates = .{ .complete = &.{same_repo_candidate} },
-    }).?);
+    }) == .attributed);
     const wrong_base = (try fixtureRun(scratch, .{ .base_repo_json = "{\"id\":11}" })).?;
-    try std.testing.expectEqual(null, wrong_base.attribute(watched, evidence));
+    try std.testing.expect(wrong_base.attribute(watched, null, evidence) != .attributed);
     for ([_][]const u8{ "Source/topic", "refs/pull/2736/merge", "gh-readonly-queue/main/pr-2736" }) |ref| {
         const wrong_ref = (try fixtureRun(scratch, .{ .source_ref = ref })).?;
-        try std.testing.expectEqual(null, wrong_ref.attribute(watched, evidence));
+        try std.testing.expect(wrong_ref.attribute(watched, null, evidence) != .attributed);
         if (std.mem.eql(u8, ref, "Source/topic")) continue;
         var synthetic_pull = watched;
         synthetic_pull.source_ref = ref;
         var synthetic_candidate = candidate;
         synthetic_candidate.source_ref = ref;
-        try std.testing.expectEqual(null, wrong_ref.attribute(synthetic_pull, .{ .rollup = &.{link}, .candidates = .{ .complete = &.{synthetic_candidate} } }));
+        try std.testing.expect(wrong_ref.attribute(synthetic_pull, null, .{ .rollup = &.{link}, .candidates = .{ .complete = &.{synthetic_candidate} } }) != .attributed);
     }
 }
