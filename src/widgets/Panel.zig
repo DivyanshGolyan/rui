@@ -403,7 +403,7 @@ fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, in
         const tail = try displayText(ctx.arena, field.tail orelse "", self.props.unicode);
         const limit: u16 = @intCast(valueEnd(surface.size.width) -| ctx.stringWidth(tail));
         const end = paintTo(ctx, surface.*, try displayText(ctx.arena, field.value, self.props.unicode), start, row, cell_style, limit);
-        if (tail.len > 0) _ = paintTo(ctx, surface.*, tail, end, row, self.quietOn(cell_style), valueEnd(surface.size.width));
+        if (tail.len > 0) _ = paintTo(ctx, surface.*, tail, end, row, quietOn(self.props.style.quiet, cell_style), valueEnd(surface.size.width));
     }
     if (field.selectable) try targets.append(.{ .row = row, .start = 0, .end = surface.size.width, .index = index });
 }
@@ -474,18 +474,19 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
     return surface;
 }
 
-/// Quiet ink over the row's own background and reverse, so a tail or a mark is never tinted by the row.
-fn quietOn(self: *const Self, cell_style: vaxis.Style) vaxis.Style {
-    var quiet = self.props.style.quiet;
-    quiet.bg = cell_style.bg;
-    quiet.reverse = cell_style.reverse;
-    quiet.ul_style = cell_style.ul_style;
-    return quiet;
+/// Quiet ink over the row's own background, reverse and underline, so a tail or a picker's mark is never tinted apart
+/// from its row. Every picker's mark column paints in it.
+pub fn quietOn(quiet: vaxis.Style, row: vaxis.Style) vaxis.Style {
+    var drawn = quiet;
+    drawn.bg = row.bg;
+    drawn.reverse = row.reverse;
+    drawn.ul_style = row.ul_style;
+    return drawn;
 }
 
 /// The mark column of a picker row: ✓ on the value in force, a space elsewhere (lit.mark), in quiet ink on the row.
 fn drawMark(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, current: bool, col: u16, row: u16, cell_style: vaxis.Style, end: u16) void {
-    _ = paintTo(ctx, surface, lit.mark(.{ .live = .{ .current = current } }, self.props.unicode), col, row, self.quietOn(cell_style), end);
+    _ = paintTo(ctx, surface, lit.mark(.{ .live = .{ .current = current } }, self.props.unicode), col, row, quietOn(self.props.style.quiet, cell_style), end);
 }
 
 /// The style of a row: `selected` says whether it is the row Enter acts on, and null marks a row nothing can choose.

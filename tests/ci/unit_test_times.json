@@ -1736,7 +1736,7 @@
   "model_picker.test.the Host's word decides which models are known; Rui's catalog only orders them": 4.042099999423954e-05,
   "model_picker.test.the default leads, known models follow in catalog order, then the others by name, each once with every sign-in that offers it": 0.00046278499996788014,
   "model_picker.test.the ✓ marks the row of the model new Sessions use, whatever its sign-in": 0.0006661310000026788,
-  "model_picker_view.test.model picker shared ASCII model rows preserve compact mark gap and truncation": 0.016186167999990175,
+  "model_picker_view.test.model picker shared ASCII model rows preserve id start and truncation within the width": 0.016186167999990175,
   "model_picker_view.test.model picker view uses the Host's known flag for the displayed limit": 0.00019277999996347717,
   "model_timing_owner_tests.test.model resolution owner captures timings for success failure interruption stop and archive": 10.872271730999984,
   "models_dev.test.models dev context requires a u32 integer and invalid ids are skipped": 9.129700001153651e-05,
