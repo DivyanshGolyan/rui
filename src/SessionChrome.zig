@@ -249,10 +249,11 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const background_cells: usize = if (background.len == 0) 0 else ctx.stringWidth(background) + ctx.stringWidth(" · ");
     const key_room: usize = edge_room -| background_cells;
     const repair_details = self.repair_details and self.keys.other_actions;
+    // Whole controls drop until the keys fit in what the count leaves; recovery keeps its details longest.
     if (repair_details) {
         self.status.key.label = "";
-        if (primary.width() + self.details.width() + self.status.stop.width() + 9 > ctx.max.width.?) primary.label = "";
-        if (self.details.width() + self.status.stop.width() + 6 > ctx.max.width.?) self.status.stop.label = "";
+        if (keysWidth(ctx, &keys) > key_room) primary.label = "";
+        if (keysWidth(ctx, &keys) > key_room) self.status.stop.label = "";
     } else {
         if (keysWidth(ctx, &keys) > key_room) self.details.label = "";
         if (keysWidth(ctx, &keys) > key_room) self.status.stop.label = "";
@@ -721,6 +722,37 @@ test "SUI-248 SessionChrome footer right side shows the background count, then s
             try clickAt(footer, arena.allocator(), &events, 0, width - 2);
             try std.testing.expectEqual(before_stop + 1, recorder.clicked.get(.stop));
         }
+    };
+}
+
+test "SUI-248 SessionChrome recovery footer drops whole controls to fit beside the background count" {
+    var recorder: Recorder = .{};
+    var self: Self = .init(recorder.actions());
+    var bytes: [16]u8 = undefined;
+    var editor: @import("DraftEditor.zig") = .init(&bytes);
+    var input: @import("InputArea.zig") = .{ .composer = .{ .editor = &editor } };
+    var screen: AppScreen.Session = undefined;
+    screen.input = input.widget();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    for ([_]bool{ true, false }) |unicode| for ([_]bool{ false, true }) |stoppable| for ([_]bool{ false, true }) |list_visible| for ([_]u64{ 0, 3 }) |background| for ([_]u16{ 26, 30, 36, 84 }) |width| {
+        const caps: Caps = .{ .unicode = unicode, .width = .unicode };
+        self.place(&screen, &input, .{ .caps = caps, .width = width, .repair_details = true, .details = true, .notice = chrome.Say.quiet("ctrl+r retries"), .facts = .{ .current = .{ .model = "model", .effort = .high, .background = background } }, .list_visible = list_visible, .stoppable = stoppable });
+        const footer = try input.facts.draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
+        var text: std.Io.Writer.Allocating = .init(arena.allocator());
+        for (footer.buffer) |cell| if (cell.char.width != 0) try text.writer.writeAll(cell.char.grapheme);
+        const shown = text.written();
+        const stop_word = if (unicode) "▪ stop" else "# stop";
+        // The keys fit after the lead and the count: details, then stop, each whole or not at all.
+        const key_room = width - @as(u16, if (list_visible) 2 else 4) - @as(u16, if (background != 0) 6 else 0);
+        const stop_shown = stoppable and session_line.cells("alt+d details · ▪ stop", .unicode) + 2 <= key_room;
+        try std.testing.expect(std.mem.indexOf(u8, shown, "alt+d details") != null);
+        try std.testing.expectEqual(stop_shown, std.mem.indexOf(u8, shown, stop_word) != null);
+        if (!stop_shown) try std.testing.expect(std.mem.indexOf(u8, shown, "stop") == null);
+        try std.testing.expectEqual(background != 0, std.mem.indexOf(u8, shown, "& 3 · alt+d details") != null);
+        try std.testing.expect(std.mem.indexOf(u8, shown, "ctrl+r retries") == null);
+        try std.testing.expect(std.mem.startsWith(u8, shown, if (list_visible) "─ " else "─ ‹ ") or !unicode);
+        try std.testing.expect(session_line.cells(shown, .unicode) <= width);
     };
 }
 
