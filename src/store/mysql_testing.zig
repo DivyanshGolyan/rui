@@ -1,6 +1,6 @@
-const opening = @import("domain/opening.zig");
 const std = @import("std");
 pub const Store = @import("Store.zig").Store;
+const Target = @import("Store.zig").Target;
 const testing = @import("testing.zig");
 const schema = @import("schema.zig");
 const validStoreId = @import("../store_id.zig").valid;
@@ -88,15 +88,8 @@ fn use(storage: *Store) !void {
     try run(try std.fmt.bufPrint(&buffer, "USE {s}", .{database(storage)}));
 }
 
-pub fn open(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: testing.TestingStoreOptions) !void {
-    var path_buffer: [protocol.max_store_bytes]u8 = undefined;
-    const length = try tmp.dir.realPath(io, &path_buffer);
-    const path = path_buffer[0..length];
-    const name = try acquireDatabase(path, io);
-    try openBuilt(storage, io, std.mem.sliceTo(&name, 0), options.identity orelse path, options);
-}
-
-fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
+/// Claim the pooled database for the test directory at `path`, creating or emptying it as needed.
+pub fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     _ = try connection();
@@ -144,8 +137,9 @@ fn acquireDatabase(path: []const u8, io: std.Io) ![40]u8 {
     return fresh_name;
 }
 
-/// Copy a committed, current-schema fixture into an independent pooled database.
-pub fn forkCurrent(source: *Store, selector: []const u8, dest: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {
+/// Copy a committed, current-schema fixture into an independent pooled database
+/// for the test directory `tmp`, and return that database's name.
+pub fn forkCurrent(source: *Store, tmp: *std.testing.TmpDir, io: std.Io) ![40]u8 {
     var path_buffer: [protocol.max_store_bytes]u8 = undefined;
     const length = try tmp.dir.realPath(io, &path_buffer);
     const name_buffer = try acquireDatabase(path_buffer[0..length], io);
@@ -171,7 +165,7 @@ pub fn forkCurrent(source: *Store, selector: []const u8, dest: *Store, tmp: *std
         errdefer run("ROLLBACK;SET foreign_key_checks=1") catch @panic("could not restore the MySQL fixture session");
         try run(text.written());
     }
-    try openBuilt(dest, io, name, selector, .{});
+    return name_buffer;
 }
 
 fn installFixture(name: []const u8) !void {
@@ -203,12 +197,10 @@ pub fn installBuiltFixture(io: std.Io, name: []const u8) !void {
     try installFixture(name);
 }
 
-pub fn openBuilt(storage: *Store, io: std.Io, name: []const u8, selector: []const u8, options: testing.TestingStoreOptions) !void {
+/// The MySQL target that opens the pooled database `name` as the conformance user.
+pub fn target(name: []const u8) !Target {
     const config = (try dialect.rootConfig()).?;
-    try opening.openTarget(storage, io, .{ .mysql = .{ .address = .{ .unix_socket = config.socket }, .user = config.conformance_user, .password = "rui_conformance", .database = name } }, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set });
-    var name_buffer: [40]u8 = @splat(0);
-    @memcpy(name_buffer[0..name.len], name);
-    storage.engine.mysql.state.testing_database = name_buffer;
+    return .{ .mysql = .{ .address = .{ .unix_socket = config.socket }, .user = config.conformance_user, .password = "rui_conformance", .database = name } };
 }
 
 fn empty(name: []const u8) !void {
@@ -562,9 +554,7 @@ test "a refused current-schema fixture copy rolls back its earlier rows and rest
         defer mutex.unlock(io);
         try run(try std.fmt.bufPrint(&sql, "INSERT INTO {s}.store_owner SELECT * FROM {s}.store_owner", .{ name, database(&source) }));
     }
-    var dest: Store = undefined;
-    const selector = path[0..try source_tmp.dir.realPath(io, &path)];
-    try std.testing.expectError(error.MysqlFixtureFailed, forkCurrent(&source, selector, &dest, &tmp, io));
+    try std.testing.expectError(error.MysqlFixtureFailed, forkCurrent(&source, &tmp, io));
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
     try root.query(try std.fmt.bufPrint(&sql, "SELECT @@foreign_key_checks=1 AND (SELECT COUNT(*) FROM {s}.store_meta)=0 AND (SELECT COUNT(*) FROM {s}.store_owner)=1", .{ name, name }));
@@ -850,7 +840,7 @@ test "store.mysql live admission checks the index plan domain without pinning ge
             {
                 defer index(name, table, restoration) catch @panic("cannot restore index plan property");
                 var refused: Store = undefined;
-                const admission = open(&refused, tmp, std.testing.io, .{});
+                const admission = testing.openMysql(&refused, tmp, std.testing.io, .{});
                 if (admission) |_| try refused.close() else |_| {}
                 try std.testing.expectError(error.StoreCatalogMismatch, admission);
                 mutex.lockUncancelable(std.testing.io);
@@ -943,7 +933,7 @@ pub const live_insert = rsql.Write(.{
 
 pub fn openLive(storage: *Store, tmp: *std.testing.TmpDir) !void {
     if (!try available()) return error.SkipZigTest;
-    try open(storage, tmp, std.testing.io, .{});
+    try testing.openMysql(storage, tmp, std.testing.io, .{});
 }
 
 test "store.mysql owned connection permits every legal creator depth" {
@@ -1106,7 +1096,7 @@ test "Store target MySQL tail failure releases the connection and ownership lock
     defer tmp.cleanup();
     const empty_tool_set: @import("../tool_record.zig").HostToolSet = .{ .records = &.{}, .digests = &.{} };
     var refused: Store = undefined;
-    try std.testing.expectError(error.InvalidHostToolSet, open(&refused, &tmp, std.testing.io, .{ .host_tool_set = &empty_tool_set }));
+    try std.testing.expectError(error.InvalidHostToolSet, testing.openMysql(&refused, &tmp, std.testing.io, .{ .host_tool_set = &empty_tool_set }));
     var storage: Store = undefined;
     try openLive(&storage, &tmp);
     defer storage.close() catch unreachable;

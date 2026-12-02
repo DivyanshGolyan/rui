@@ -1,4 +1,4 @@
-const opening = @import("domain/opening.zig");
+const opening = @import("opening.zig");
 const std = @import("std");
 const platform = @import("../store_path.zig");
 const tool_defs = @import("../tools.zig");
@@ -441,10 +441,24 @@ pub const TestingStoreOptions = struct {
     served: protocol.Served = protocol.servedBuiltIns(.endpoint),
 };
 
+/// Open a MySQL test Store on a pooled database claimed for the test directory `tmp`.
+pub fn openMysql(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: TestingStoreOptions) !void {
+    var path_buffer: [protocol.max_store_bytes]u8 = undefined;
+    const length = try tmp.dir.realPath(io, &path_buffer);
+    const path = path_buffer[0..length];
+    const name = try mysql_testing.acquireDatabase(path, io);
+    return openMysqlDatabase(storage, io, std.mem.sliceTo(&name, 0), options.identity orelse path, options);
+}
+
+/// Open a Store on the pooled MySQL database `name`, which mysql_testing has prepared.
+pub fn openMysqlDatabase(storage: *Store, io: std.Io, name: []const u8, selector: []const u8, options: TestingStoreOptions) !void {
+    return opening.openTarget(storage, io, try mysql_testing.target(name), selector, .{ .served = options.served, .host_tool_set = options.host_tool_set });
+}
+
 pub fn testingStoreWith(case: *const Case, storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: TestingStoreOptions) !void {
     switch (case.engine) {
         .mysql => {
-            try mysql_testing.open(storage, tmp, io, options);
+            try openMysql(storage, tmp, io, options);
             storage.engine.mysql.state.testing_drop_armed = case.rerun;
         },
         .sqlite => return openSqlite(storage, tmp, io, options),
@@ -462,7 +476,8 @@ pub const StoreFork = struct {
             .mysql => {
                 var root: [protocol.max_store_bytes]u8 = undefined;
                 const selector = root[0..try source_tmp.dir.realPath(std.testing.io, &root)];
-                try mysql_testing.forkCurrent(source, selector, dest, tmp, std.testing.io);
+                const name = try mysql_testing.forkCurrent(source, tmp, std.testing.io);
+                try openMysqlDatabase(dest, std.testing.io, std.mem.sliceTo(&name, 0), selector, .{});
                 dest.engine.mysql.state.testing_drop_armed = case.rerun;
             },
         }
@@ -502,7 +517,7 @@ pub const StoreFork = struct {
                 try mysql_dialect_check.cloneForTesting(mysql_testing.database(source), name);
                 try mysql_testing.installBuiltFixture(io, name);
                 const selector = root[0..try source_tmp.dir.realPath(io, &root)];
-                try mysql_testing.openBuilt(dest, io, name, selector, .{});
+                try openMysqlDatabase(dest, io, name, selector, .{});
                 dest.engine.mysql.state.testing_drop_armed = case.rerun;
                 return fork;
             },

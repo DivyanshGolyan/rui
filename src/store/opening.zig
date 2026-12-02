@@ -2,10 +2,10 @@
 //! open-time domain transitions after the engine is ready: the queue opens, then the
 //! caller's host tool set is saved (or the built-in set is adopted).
 const std = @import("std");
-const store_core = @import("../Store.zig");
-const tool_record = @import("../../tool_record.zig");
-const tool_set_domain = @import("tool_set.zig");
-const transition = @import("../transition.zig");
+const store_core = @import("Store.zig");
+const tool_record = @import("../tool_record.zig");
+const tool_set_domain = @import("domain/tool_set.zig");
+const transition = @import("transition.zig");
 
 const Store = store_core.Store;
 const Target = store_core.Target;

@@ -49,7 +49,7 @@ const dispatched_points = [_]EntryPoint{ .readArchivedWindow, .readChangedSessio
 test "every function that enters the Store has a round budget" {
     const sources = .{
         @embedFile("../Store.zig"),
-        @embedFile("../domain/opening.zig"),
+        @embedFile("../opening.zig"),
         @embedFile("../access.zig"),
         @embedFile("../archive_tests.zig"),
         @embedFile("../pin_tests.zig"),

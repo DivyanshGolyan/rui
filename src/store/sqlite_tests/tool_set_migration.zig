@@ -1,4 +1,4 @@
-const opening = @import("../domain/opening.zig");
+const opening = @import("../opening.zig");
 const shared_fixtures = @import("../sqlite_tests.zig");
 const std = @import("std");
 const platform = @import("../../store_path.zig");

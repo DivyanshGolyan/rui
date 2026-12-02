@@ -1,4 +1,4 @@
-const opening = @import("domain/opening.zig");
+const opening = @import("opening.zig");
 const std = @import("std");
 const wire_version = @import("../wire_version.zig").wire_version;
 const rsql = @import("rsql.zig");

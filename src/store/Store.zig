@@ -165,7 +165,7 @@ pub const Store = struct {
         try self.engine.sqlite.damageOutputBagForTesting(binding.operation_id);
     }
 
-    /// Opens the engine and loads identities. The caller (domain/opening.zig) runs the
+    /// Opens the engine and loads identities. The caller (opening.zig) runs the
     /// open-time domain transitions after this returns.
     pub noinline fn openEngine(
         self: *Store,
