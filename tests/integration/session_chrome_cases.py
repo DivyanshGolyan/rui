@@ -784,6 +784,12 @@ def configure_refresh_case():
                 os.write(master, b"\x1b[A\r" if field == "effort" else b"\r")
                 if not captured.wait(10):
                     shown = chrome.frame(master, b"", lambda frame: True, timeout=5)
+                    probes = []
+                    for probe in (b"\x1b[B", b"\r", b"\x1b[A", b"\r", b"\x1b"):
+                        os.write(master, probe)
+                        captured.wait(3)
+                        probes.append((probe, captured.is_set(), chrome.frame(master, b"", lambda frame: True, timeout=5)))
+                    print("DIAG probes", repr(probes), flush=True)
                     raise AssertionError(("accepted Current was not requested", click, opened, picker, shown))
                 expected_model = "gpt-6.1-terra" if field == "effort" else "gpt-5.5"
                 expected_effort = "medium" if field == "effort" else "high"
