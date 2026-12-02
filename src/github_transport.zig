@@ -350,6 +350,19 @@ fn readMergeQueueAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Sec
     return send(allocator, io, secret, origin, "/graphql", .{ .graphql = body }, deadline, cancel, proxy);
 }
 
+pub fn readDiscussion(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, body: []const u8, deadline: Deadline, cancel: Cancel) !Response {
+    try check(io, deadline, cancel);
+    return send(allocator, io, secret, github_origin, "/graphql", .{ .graphql = body }, deadline, cancel, http.proxyFromEnvironment());
+}
+
+pub const readDiscussionForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) readDiscussionLoopback else {};
+
+fn readDiscussionLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, body: []const u8, deadline: Deadline, cancel: Cancel, origin: []const u8) !Response {
+    try @import("github_watch_origin.zig").validateLoopback(origin);
+    try check(io, deadline, cancel);
+    return send(allocator, io, secret, origin, "/graphql", .{ .graphql = body }, deadline, cancel, null);
+}
+
 const Request = union(enum) {
     get: ?[]const u8,
     graphql: []const u8,

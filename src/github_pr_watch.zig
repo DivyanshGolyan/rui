@@ -1,3 +1,5 @@
+const discussion = @import("github_discussion.zig");
+const discussion_compare = @import("github_discussion_compare.zig");
 const std = @import("std");
 
 pub const PrKey = struct {
@@ -141,6 +143,7 @@ pub const Observation = struct {
     reviews_coverage: Coverage,
     review_requested: bool,
     metadata: Metadata = .{},
+    discussion_samples: []const discussion_compare.Sample = &.{},
 };
 
 fn newer(time: i64, id: u64, other_time: i64, other_id: u64) bool {
@@ -215,6 +218,7 @@ pub const Change = struct {
         queue_entry_added: QueueEntry,
         queue_entry_state_changed: QueueEntry,
         queue_entry_removed: Identity,
+        discussion: *const discussion_compare.Event,
     },
 };
 
@@ -244,6 +248,9 @@ pub const Watch = struct {
     statuses_seeded: bool = false,
     statuses: std.StringHashMap(Status),
     status_keys: std.heap.ArenaAllocator,
+    discussion_state: ?discussion_compare.State = null,
+    discussion_events: []discussion_compare.Event = &.{},
+    discussion_ids: discussion.IdBytes = .{ .buffer = null },
     staged: []Change = &.{},
     staged_len: usize = 0,
     next: usize = 0,
@@ -252,6 +259,12 @@ pub const Watch = struct {
     poll_hold_ms: u64 = 0,
 
     // At most one sample per minute in production, with bounded pages per sample.
+    const max_discussion_events = 512;
+    const max_discussion_pending_bytes = 96 * 1024;
+    const max_discussion_scopes = 192;
+    const max_discussion_records = 512;
+    const max_discussion_baseline_bytes = 192 * 1024;
+
     const max_source_history = 61 * observation_page_size * observation_page_limit;
 
     const Status = struct { id: u64, created_at: i64, state: CommitState };
@@ -289,6 +302,9 @@ pub const Watch = struct {
 
     pub fn deinit(self: *Watch) void {
         self.allocator.free(self.staged);
+        self.allocator.free(self.discussion_events);
+        if (self.discussion_ids.buffer) |bytes| self.allocator.free(bytes);
+        if (self.discussion_state) |*state| state.deinit();
         if (self.metadata_sets) |sets| self.allocator.destroy(sets);
         self.runs.deinit();
         self.run_keys.deinit();
@@ -308,6 +324,7 @@ pub const Watch = struct {
                     .unavailable => return .{ .end = self.expire() },
                 }
                 self.next += 1;
+                if (self.next == self.staged_len) self.discussion_ids.used = 0;
                 return self.ready();
             },
             .observed => |observed| {
@@ -326,18 +343,21 @@ pub const Watch = struct {
                     .open, .draft => return self.ready(),
                 }
             },
-            .failed => |failed| switch (failed.fault) {
-                .revoked => return self.finish(.{ .outcome = .revoked }),
-                .inaccessible => return self.finish(.{ .outcome = .pr_inaccessible }),
-                .budget_exhausted => return .{ .wait_ms = self.pacing.budget_wait_ms + self.jitter(self.pacing.budget_wait_ms) },
-                .rate_limited, .transient => {
-                    self.failures +|= 1;
-                    const limited = failed.fault == .rate_limited;
-                    const hold_ms = self.backoffMs(failed.retry_at, failed.seen_at);
-                    if (limited and failed.retry_at != null and hold_ms >= failed.remaining_ms) return self.finish(.{ .outcome = .rate_limited, .retry_at = failed.retry_at });
-                    if (self.failures >= max_failures) return self.finish(.{ .outcome = if (limited) .rate_limited else .network_failure, .retry_at = failed.retry_at });
-                    return .{ .wait_ms = hold_ms };
-                },
+            .failed => |failed| {
+                if (self.discussion_state) |*state| state.omit(&.{});
+                switch (failed.fault) {
+                    .revoked => return self.finish(.{ .outcome = .revoked }),
+                    .inaccessible => return self.finish(.{ .outcome = .pr_inaccessible }),
+                    .budget_exhausted => return .{ .wait_ms = self.pacing.budget_wait_ms + self.jitter(self.pacing.budget_wait_ms) },
+                    .rate_limited, .transient => {
+                        self.failures +|= 1;
+                        const limited = failed.fault == .rate_limited;
+                        const hold_ms = self.backoffMs(failed.retry_at, failed.seen_at);
+                        if (limited and failed.retry_at != null and hold_ms >= failed.remaining_ms) return self.finish(.{ .outcome = .rate_limited, .retry_at = failed.retry_at });
+                        if (self.failures >= max_failures) return self.finish(.{ .outcome = if (limited) .rate_limited else .network_failure, .retry_at = failed.retry_at });
+                        return .{ .wait_ms = hold_ms };
+                    },
+                }
             },
         }
     }
@@ -374,6 +394,47 @@ pub const Watch = struct {
             self.reviews = reviews;
         }
         self.observeMetadata(change, &observation.metadata);
+        self.observeDiscussion(change, observation.discussion_samples);
+    }
+
+    fn observeDiscussion(self: *Watch, change: Change, samples: []const discussion_compare.Sample) void {
+        if (samples.len == 0) {
+            if (self.discussion_state) |*state| state.omit(samples);
+            return;
+        }
+        self.reserveDiscussion() catch {
+            if (self.discussion_state) |*state| state.omit(&.{});
+            return;
+        };
+        const state = &self.discussion_state.?;
+        if (samples[0].scope == .decision) state.bind(samples[0].scope.decision) catch {
+            state.omit(&.{});
+            return;
+        };
+        var used: usize = 0;
+        for (samples) |discussion_sample| {
+            const staged = state.observe(discussion_sample, self.discussion_events[used..], &self.discussion_ids) catch {
+                // The entire scope is degraded. Its previous baseline and pending events survive.
+                state.disarm(discussion_sample.scope);
+                continue;
+            };
+            for (staged) |*event| self.stage(change, .{ .discussion = event });
+            used += staged.len;
+        }
+        state.omit(samples);
+    }
+
+    fn reserveDiscussion(self: *Watch) !void {
+        const capacity = self.staged_len + max_discussion_events;
+        if (capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
+        if (self.discussion_events.len == 0) self.discussion_events = try self.allocator.alloc(discussion_compare.Event, max_discussion_events);
+        if (self.discussion_ids.buffer == null) self.discussion_ids.buffer = try self.allocator.alloc(u8, max_discussion_pending_bytes);
+        if (self.discussion_state == null) self.discussion_state = try discussion_compare.State.init(
+            self.allocator,
+            max_discussion_scopes,
+            max_discussion_records,
+            max_discussion_baseline_bytes,
+        );
     }
 
     fn observeMetadata(self: *Watch, change: Change, seen: *const Metadata) void {
@@ -585,6 +646,7 @@ pub fn encodeOutcome(buffer: []u8, ending: Watch.End) error{NoSpaceLeft}![]const
         }) catch return error.NoSpaceLeft;
         switch (value.detail) {
             .head_changed, .title_edited, .description_edited => {},
+            .discussion => |event| writeDiscussion(&out, event) catch return error.NoSpaceLeft,
             .base_retargeted => |base| out.print(",\"repository_id\":{d},\"ref_id\":\"{x}\"", .{ base.repository_id, &base.ref }) catch return error.NoSpaceLeft,
             .conflict_changed => |state| out.print(",\"conflict\":\"{s}\"", .{@tagName(state)}) catch return error.NoSpaceLeft,
             .merge_state_changed => |state| out.print(",\"merge_state\":\"{s}\"", .{@tagName(state)}) catch return error.NoSpaceLeft,
@@ -613,6 +675,51 @@ pub fn encodeOutcome(buffer: []u8, ending: Watch.End) error{NoSpaceLeft}![]const
     }
     out.writeByte('}') catch return error.NoSpaceLeft;
     return out.buffered();
+}
+
+// Explicit projections keep the internal row and private edit inputs off the wire.
+fn writeDiscussion(out: *std.Io.Writer, event: *const discussion_compare.Event) std.Io.Writer.Error!void {
+    try out.print(",\"change\":\"{s}\",\"subject\":\"{s}\",\"details\":", .{ @tagName(event.change), @tagName(event.subject) });
+    switch (event.subject) {
+        .review_request => |row| try writeDiscussionFields(out, .{ .id = row.id.bytes(), .reviewer = wireActor(row.reviewer) }),
+        .review => |row| try writeDiscussionFields(out, .{ .id = row.id.bytes(), .state = row.state }),
+        .thread => |row| try writeDiscussionFields(out, .{ .id = row.id.bytes(), .resolved = row.resolved, .outdated = row.outdated }),
+        .conversation => |id| try writeDiscussionFields(out, .{ .id = id.bytes() }),
+        .inline_comment => |row| try writeDiscussionFields(out, .{
+            .id = row.id.bytes(),
+            .thread_id = row.thread.bytes(),
+            .review_id = if (row.review) |id| id.bytes() else null,
+            .reply_to_id = if (row.reply_to) |id| id.bytes() else null,
+        }),
+        .reaction => |row| try writeDiscussionFields(out, .{
+            .id = row.id.bytes(),
+            .target_kind = std.meta.activeTag(row.target),
+            .target_id = switch (row.target) {
+                inline else => |id| id.bytes(),
+            },
+            .emoji = row.emoji,
+            .actor = wireActor(row.actor),
+        }),
+        .decision => |decision| try writeDiscussionFields(out, .{ .decision = decision }),
+    }
+}
+
+fn wireActor(actor: ?discussion.Actor) ?struct { kind: @FieldType(discussion.Actor, "kind"), id: []const u8 } {
+    const value = actor orelse return null;
+    return .{ .kind = value.kind, .id = value.id.bytes() };
+}
+
+fn writeDiscussionFields(out: *std.Io.Writer, fields: anytype) std.Io.Writer.Error!void {
+    try std.json.Stringify.value(fields, .{}, out);
+}
+
+comptime {
+    std.debug.assert(@sizeOf(Change) <= 1024);
+    std.debug.assert(@sizeOf(Watch) <= 1024);
+    std.debug.assert(@sizeOf(discussion_compare.Event) <= 1024);
+    std.debug.assert(@sizeOf(discussion_compare.Record) <= 1024);
+    // Inline deletion has the largest projection, with four printable IDs.
+    std.debug.assert(4 * 2 * discussion.max_node_id_bytes + 512 <= max_resolution_bytes);
 }
 
 fn writeCheckState(out: *std.Io.Writer, prefix: []const u8, state: CheckState) error{NoSpaceLeft}!void {
@@ -1094,4 +1201,60 @@ test "PRW-210 one bounded observation stages all metadata changes and a queue re
     while (decision == .report) : (count += 1) decision = watcher.step(.{ .reported = .delivered });
     try std.testing.expectEqual(@as(usize, 1 + 8 + 4 * observation_page_size + 2), count);
     try std.testing.expect(decision == .wait_ms);
+}
+
+test "PRW-3 inline deletion retains exact owned references until acknowledgement" {
+    const allocator = std.testing.allocator;
+    var state = Watch.init(allocator, .loopback, 0);
+    defer state.deinit();
+    const size = discussion.max_node_id_bytes;
+    const raw = try allocator.alloc(u8, 4 * size);
+    @memset(raw[0..size], 'i');
+    @memset(raw[size..][0..size], 't');
+    @memset(raw[2 * size ..][0..size], 'v');
+    @memset(raw[3 * size ..][0..size], 'p');
+    raw[0] = '"';
+    raw[size] = '\\';
+    const thread = try discussion.ThreadId.parse(raw[size..][0..size]);
+    const row: discussion_compare.Record = .{ .inline_comment = .{
+        .id = try discussion.InlineId.parse(raw[0..size]),
+        .thread = thread,
+        .review = try discussion.ReviewId.parse(raw[2 * size ..][0..size]),
+        .reply_to = try discussion.InlineId.parse(raw[3 * size ..][0..size]),
+        .author = null,
+        .edited_at = null,
+    } };
+    var observed = sample(@splat(5), .open, &.{}, .complete);
+    var reading: discussion_compare.Sample = .{ .scope = .{ .inline_comment = thread }, .visibility = 1, .coverage = .complete, .records = &.{row} };
+    observed.observed.observation.discussion_samples = (&reading)[0..1];
+    try std.testing.expect(state.step(observed) == .wait_ms);
+    reading.records = &.{};
+    const decision = state.step(observed);
+    // At this point both the old baseline and the observation bytes are retired.
+    @memset(raw, 'x');
+    allocator.free(raw);
+    const removed = try expectReport(decision);
+    const event = removed.detail.discussion;
+    try std.testing.expectEqual(.removed, event.change);
+    try std.testing.expectEqualStrings(&([_]u8{'"'} ++ @as([size - 1]u8, @splat('i'))), event.subject.inline_comment.id.bytes());
+    try std.testing.expectEqualStrings(&([_]u8{'\\'} ++ @as([size - 1]u8, @splat('t'))), event.subject.inline_comment.thread.bytes());
+    try std.testing.expectEqualStrings(&@as([size]u8, @splat('v')), event.subject.inline_comment.review.?.bytes());
+    try std.testing.expectEqualStrings(&@as([size]u8, @splat('p')), event.subject.inline_comment.reply_to.?.bytes());
+    const first_buffer = try allocator.alloc(u8, max_resolution_bytes);
+    defer allocator.free(first_buffer);
+    const retry_buffer = try allocator.alloc(u8, max_resolution_bytes);
+    defer allocator.free(retry_buffer);
+    const first = try encodeOutcome(first_buffer, .{ .outcome = .changed, .change = removed });
+    try std.testing.expect(state.step(.{ .reported = .deferred }) == .retry_ms);
+    const retried = try expectReport(state.step(.retry_report));
+    try std.testing.expectEqualStrings(first, try encodeOutcome(retry_buffer, .{ .outcome = .changed, .change = retried }));
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, first, .{});
+    defer parsed.deinit();
+    const details = parsed.value.object.get("event").?.object.get("details").?.object;
+    try std.testing.expectEqualStrings(event.subject.inline_comment.id.bytes(), details.get("id").?.string);
+    try std.testing.expectEqualStrings(event.subject.inline_comment.thread.bytes(), details.get("thread_id").?.string);
+    try std.testing.expectEqualStrings(event.subject.inline_comment.review.?.bytes(), details.get("review_id").?.string);
+    try std.testing.expectEqualStrings(event.subject.inline_comment.reply_to.?.bytes(), details.get("reply_to_id").?.string);
+    try std.testing.expect(state.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(state.step(.retry_report) == .wait_ms);
 }

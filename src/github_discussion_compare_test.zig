@@ -1,0 +1,214 @@
+const std = @import("std");
+const d = @import("github_discussion.zig");
+const c = @import("github_discussion_compare.zig");
+const request = @import("github_discussion_request.zig");
+const t = std.testing;
+
+fn sample(scope: c.Scope, coverage: @FieldType(c.Sample, "coverage"), records: []const c.Record) c.Sample {
+    return .{ .scope = scope, .visibility = 1, .coverage = coverage, .records = records };
+}
+
+fn comment(pull: d.PullId, id: []const u8) !c.Record {
+    return .{ .conversation = .{ .pull = pull, .id = try d.ConversationId.parse(id), .author = null, .edited_at = null } };
+}
+
+test "a visibility gap disarms removal only for its own scope" {
+    var state = try c.State.init(t.allocator, 4, 8, 4096);
+    defer state.deinit();
+    var out: [8]c.Event = undefined;
+    var bytes: [4096]u8 = undefined;
+    var ids: d.IdBytes = .{ .buffer = &bytes };
+    const pull = try d.PullId.parse("PR");
+    const scope: c.Scope = .{ .conversation = pull };
+    const thread = try d.ThreadId.parse("thread");
+    const nested: c.Scope = .{ .inline_comment = thread };
+    const original = try comment(pull, "original");
+    const second = try comment(pull, "second");
+    const inline_row: c.Record = .{ .inline_comment = .{ .id = try d.InlineId.parse("inline"), .thread = thread, .review = try d.ReviewId.parse("review"), .reply_to = try d.InlineId.parse("parent"), .author = null, .edited_at = null } };
+    try t.expectEqual(0, (try state.observe(sample(nested, .partial, &.{inline_row}), &out, &ids)).len);
+    try t.expectEqual(0, (try state.observe(sample(nested, .complete, &.{inline_row}), &out, &ids)).len);
+    try t.expectEqual(0, (try state.observe(sample(scope, .complete, &.{ original, second }), &out, &ids)).len);
+    var reply = inline_row;
+    reply.inline_comment.id = try d.InlineId.parse("second-inline");
+    const addition = try state.observe(sample(nested, .complete, &.{ inline_row, reply }), &out, &ids);
+    try t.expectEqual(.added, addition[0].change);
+    try t.expect(d.equal(c.Event.project(addition[0].change, reply), addition[0]));
+    for ([_]@FieldType(c.Sample, "coverage"){ .partial, .unavailable }) |gap| {
+        _ = try state.observe(sample(nested, .complete, &.{inline_row}), &out, &ids);
+        try t.expectEqual(0, (try state.observe(sample(nested, gap, &.{}), &out, &ids)).len);
+        var edited = original;
+        edited.conversation.edited_at = .{ .utc = if (gap == .partial) 1 else 2 };
+        const edit = try state.observe(sample(scope, .partial, &.{edited}), &out, &ids);
+        try t.expectEqual(1, edit.len);
+        try t.expectEqual(.edited, edit[0].change);
+        try t.expect(d.equal(c.Event.project(edit[0].change, edited), edit[0]));
+        try t.expectEqual(0, (try state.observe(sample(nested, .complete, &.{}), &out, &ids)).len);
+    }
+    _ = try state.observe(sample(scope, .complete, &.{ original, second }), &out, &ids);
+    const deletion = try state.observe(sample(scope, .complete, &.{original}), &out, &ids);
+    try t.expectEqual(1, deletion.len);
+    try t.expectEqual(.removed, deletion[0].change);
+    try t.expect(d.equal(c.Event.project(deletion[0].change, second), deletion[0]));
+    var changed_visibility = sample(scope, .complete, &.{});
+    changed_visibility.visibility = 2;
+    try t.expectEqual(0, (try state.observe(changed_visibility, &out, &ids)).len);
+}
+
+test "equal reaction counts yield one identity addition and removal per parent" {
+    var state = try c.State.init(t.allocator, 4, 4, 4096);
+    defer state.deinit();
+    var out: [2]c.Event = undefined;
+    var bytes: [4096]u8 = undefined;
+    var ids: d.IdBytes = .{ .buffer = &bytes };
+    const Id = @FieldType(d.Reaction, "id");
+    const targets = [_]d.ReactionTarget{
+        .{ .pull = try d.PullId.parse("PR") },                      .{ .review = try d.ReviewId.parse("review") },
+        .{ .conversation = try d.ConversationId.parse("comment") }, .{ .inline_comment = try d.InlineId.parse("inline") },
+    };
+    for (targets) |target| {
+        const scope: c.Scope = .{ .reaction = target };
+        const old: c.Record = .{ .reaction = .{ .id = try Id.parse("old"), .target = target, .actor = null, .emoji = .heart } };
+        const new: c.Record = .{ .reaction = .{ .id = try Id.parse("new"), .target = target, .actor = null, .emoji = .heart } };
+        try t.expectEqual(0, (try state.observe(sample(scope, .complete, &.{old}), &out, &ids)).len);
+        try t.expectError(error.PendingOutputFull, state.observe(sample(scope, .complete, &.{new}), out[0..1], &ids));
+        const swap = try state.observe(sample(scope, .complete, &.{new}), &out, &ids);
+        try expectEvents(&.{ c.Event.project(.added, new), c.Event.project(.removed, old) }, swap);
+        try t.expectEqual(0, (try state.observe(sample(scope, .complete, &.{new}), &out, &ids)).len);
+    }
+}
+
+test "review request, review decision, review state and thread changes carry their own targets" {
+    var state = try c.State.init(t.allocator, 4, 8, 4096);
+    defer state.deinit();
+    var out: [4]c.Event = undefined;
+    var bytes: [4096]u8 = undefined;
+    var ids: d.IdBytes = .{ .buffer = &bytes };
+    const pull = try d.PullId.parse("PR");
+    const request_scope: c.Scope = .{ .review_request = pull };
+    const review_scope: c.Scope = .{ .review = pull };
+    const thread_scope: c.Scope = .{ .thread = pull };
+    const decision_scope: c.Scope = .{ .decision = pull };
+    const team: d.Actor = .{ .kind = .team, .id = try @FieldType(d.Actor, "id").parse("team") };
+    const user: d.Actor = .{ .kind = .user, .id = try @FieldType(d.Actor, "id").parse("user") };
+    const RequestId = @FieldType(d.ReviewRequest, "id");
+    const requested = [_]c.Record{
+        .{ .review_request = .{ .id = try RequestId.parse("request-team"), .pull = pull, .reviewer = team } },
+        .{ .review_request = .{ .id = try RequestId.parse("request-user"), .pull = pull, .reviewer = user } },
+    };
+    _ = try state.observe(sample(request_scope, .complete, &.{}), &out, &ids);
+    const adds = try state.observe(sample(request_scope, .complete, &requested), &out, &ids);
+    try expectEvents(&.{ c.Event.project(.added, requested[0]), c.Event.project(.added, requested[1]) }, adds);
+    var review: c.Record = .{ .review = .{ .id = try d.ReviewId.parse("review"), .pull = pull, .author = user, .state = .pending, .submitted_at = null, .edited_at = null } };
+    _ = try state.observe(sample(review_scope, .complete, &.{review}), &out, &ids);
+    review.review.state = .approved;
+    try t.expectEqual(.review_submitted, (try state.observe(sample(review_scope, .complete, &.{review}), &out, &ids))[0].change);
+    review.review.state = .dismissed;
+    review.review.edited_at = .{ .utc = 1 };
+    const reviewed = try state.observe(sample(review_scope, .complete, &.{review}), &out, &ids);
+    try expectEvents(&.{ c.Event.project(.review_dismissed, review), c.Event.project(.edited, review) }, reviewed);
+    const removed = try state.observe(sample(request_scope, .complete, &.{}), &out, &ids);
+    try expectEvents(&.{ c.Event.project(.removed, requested[0]), c.Event.project(.removed, requested[1]) }, removed);
+    var thread: c.Record = .{ .thread = .{ .id = try d.ThreadId.parse("thread"), .pull = pull, .resolved = false, .outdated = false, .resolved_by = null } };
+    _ = try state.observe(sample(thread_scope, .complete, &.{thread}), &out, &ids);
+    thread.thread.resolved = true;
+    try t.expectEqual(.thread_resolved, (try state.observe(sample(thread_scope, .complete, &.{thread}), &out, &ids))[0].change);
+    thread.thread.resolved = false;
+    thread.thread.outdated = true;
+    const changed = try state.observe(sample(thread_scope, .complete, &.{thread}), &out, &ids);
+    try expectEvents(&.{ c.Event.project(.thread_reopened, thread), c.Event.project(.thread_outdated, thread) }, changed);
+    _ = try state.observe(sample(decision_scope, .complete, &.{.{ .decision = .{ .pull = pull, .decision = null } }}), &out, &ids);
+    try t.expectEqual(.review_decision, (try state.observe(sample(decision_scope, .complete, &.{.{ .decision = .{ .pull = pull, .decision = .approved } }}), &out, &ids))[0].change);
+}
+
+test "coverage requires a contiguous cursor chain with one parent and unique IDs" {
+    const pull = try d.PullId.parse("PR");
+    const other = try d.PullId.parse("other");
+    const a = (try comment(pull, "a")).conversation;
+    const b = (try comment(pull, "b")).conversation;
+    var buffer: [2]c.Record = undefined;
+    var bytes: [64]u8 = undefined;
+    for (0..7) |case| {
+        var ids: d.IdBytes = .{ .buffer = &bytes };
+        var read = c.Read.init(.{ .conversation = pull }, 1, buffer[0..if (case == 6) 1 else 2]);
+        read.append(.conversation, .{ .parent = pull, .len = 1, .total = 2, .end = .more, .next_cursor = "next" }, 0, null, &.{a}, &ids);
+        read.append(.conversation, .{ .parent = if (case == 3) other else pull, .len = 1, .total = if (case == 4) 3 else 2, .end = .last }, if (case == 2) 0 else 1, if (case == 1) "wrong" else "next", &.{if (case == 5) a else b}, &ids);
+        const expected: @FieldType(c.Sample, "coverage") = if (case == 0) .complete else .partial;
+        try t.expectEqual(expected, read.sample.coverage);
+    }
+}
+
+test "a raw checked ID is usable in a serialized continuation" {
+    const id = try d.ReviewId.parse("review+/=");
+    const payload = try (request.Request{ .continuations = &.{.{ .cursor = "next", .target = .{ .reactions = .{ .review = id.bytes() } } }} }).body(t.allocator);
+    defer t.allocator.free(payload);
+    try t.expect(std.mem.indexOf(u8, payload, id.bytes()) != null);
+}
+
+test "capacity loss disarms removals without resetting other collections" {
+    var state = try c.State.init(t.allocator, 2, 2, 4096);
+    defer state.deinit();
+    var out: [4]c.Event = undefined;
+    var bytes: [4096]u8 = undefined;
+    var ids: d.IdBytes = .{ .buffer = &bytes };
+    const pull = try d.PullId.parse("PR");
+    const scope: c.Scope = .{ .conversation = pull };
+    const other = try d.PullId.parse("other");
+    const other_scope: c.Scope = .{ .conversation = other };
+    const a = try comment(pull, "a");
+    const b = try comment(pull, "b");
+    const independent = try comment(other, "other-comment");
+    _ = try state.observe(sample(scope, .complete, &.{a}), &out, &ids);
+    _ = try state.observe(sample(other_scope, .complete, &.{independent}), &out, &ids);
+    try t.expectError(error.DiscussionCapacity, state.observe(sample(scope, .complete, &.{ a, b }), &out, &ids));
+    try t.expectEqual(0, (try state.observe(sample(scope, .complete, &.{}), &out, &ids)).len);
+    const events = try state.observe(sample(other_scope, .complete, &.{}), &out, &ids);
+    try expectEvents(&.{c.Event.project(.removed, independent)}, events);
+}
+
+fn expectEvents(expected: []const c.Event, actual: []const c.Event) !void {
+    try t.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| try t.expect(d.equal(want, got));
+}
+
+test "PRW-3 a scope batch commits only with both event slots and ID bytes" {
+    const pull = try d.PullId.parse("pull");
+    const scope: c.Scope = .{ .conversation = pull };
+    const previous = try comment(pull, "previous");
+    const next = try comment(pull, "next");
+    for ([_]bool{ true, false }) |exhaust_slots| {
+        var state = try c.State.init(t.allocator, 1, 2, 128);
+        defer state.deinit();
+        var out: [2]c.Event = undefined;
+        var bytes: [32]u8 = undefined;
+        var ids: d.IdBytes = .{ .buffer = &bytes, .used = 1 };
+        _ = try state.observe(sample(scope, .complete, &.{previous}), &out, &ids);
+        if (!exhaust_slots) ids.buffer = bytes[0..6];
+        const expected: anyerror = if (exhaust_slots) error.PendingOutputFull else error.IdBytesFull;
+        try t.expectError(expected, state.observe(sample(scope, .complete, &.{next}), out[0..if (exhaust_slots) 1 else 2], &ids));
+        try t.expectEqual(1, ids.used);
+        ids.buffer = &bytes;
+        try expectEvents(&.{ c.Event.project(.added, next), c.Event.project(.removed, previous) }, try state.observe(sample(scope, .complete, &.{next}), &out, &ids));
+    }
+}
+
+test "PRW-3 omitted scopes disarm removals and an authoritative disappearance retires children" {
+    var state = try c.State.init(t.allocator, 4, 8, 512);
+    defer state.deinit();
+    const pull = try d.PullId.parse("pull");
+    const conversation: c.Scope = .{ .conversation = pull };
+    const parent = try comment(pull, "conversation");
+    const target: d.ReactionTarget = .{ .conversation = parent.conversation.id };
+    const reaction: c.Scope = .{ .reaction = target };
+    const row: c.Record = .{ .reaction = .{ .id = try @FieldType(d.Reaction, "id").parse("reaction"), .target = target, .emoji = .heart, .actor = null } };
+    var out: [2]c.Event = undefined;
+    var bytes: [128]u8 = undefined;
+    var ids: d.IdBytes = .{ .buffer = &bytes };
+    const parent_sample = sample(conversation, .complete, &.{parent});
+    _ = try state.observe(parent_sample, &out, &ids);
+    _ = try state.observe(sample(reaction, .complete, &.{row}), &out, &ids);
+    state.omit(&.{parent_sample});
+    try t.expectEqual(0, (try state.observe(sample(reaction, .complete, &.{}), &out, &ids)).len);
+    _ = try state.observe(sample(reaction, .complete, &.{row}), &out, &ids);
+    try expectEvents(&.{c.Event.project(.removed, parent)}, try state.observe(sample(conversation, .complete, &.{}), &out, &ids));
+    try t.expectEqual(0, (try state.observe(sample(reaction, .complete, &.{}), &out, &ids)).len);
+}

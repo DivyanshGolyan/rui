@@ -76,6 +76,8 @@ const cores = .{
     .{ "feed_reads.zig", @import("feed_reads.zig") },
     .{ "find_tools_words.zig", @import("find_tools_words.zig") },
     .{ "first_line.zig", @import("first_line.zig") },
+    .{ "github_discussion.zig", @import("github_discussion.zig") },
+    .{ "github_discussion_compare.zig", @import("github_discussion_compare.zig") },
     .{ "github_observation.zig", @import("github_observation.zig") },
     .{ "github_pr_watch.zig", @import("github_pr_watch.zig") },
     .{ "github_pr_watch_descriptor.zig", @import("github_pr_watch_descriptor.zig") },
@@ -249,6 +251,8 @@ test {
     _ = @import("testing/app_events.zig");
     _ = @import("AnswerRenderer.zig");
     _ = @import("core_boundary.zig");
+    _ = @import("github_discussion_compare_test.zig");
+    _ = @import("github_discussion_fetch.zig");
     _ = @import("execution.zig");
     _ = @import("execution_turn.zig");
     _ = @import("history_memo.zig");
