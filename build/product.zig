@@ -315,6 +315,7 @@ fn configureTransportWithIdentity(
     const optimize = compile.root_module.optimize.?;
     const url = addUrl(b);
     compile.root_module.addImport("url", url);
+    compile.root_module.addImport("http1", addHttp1(b));
     compile.root_module.addImport("mysql_limits", addMysqlLimits(b));
     const os = useOs(b, compile.root_module);
     const tls_client = addTlsClient(b, target, optimize, maybe_pinned, url, os) orelse return;
@@ -334,6 +335,17 @@ pub fn addTransportEnvironment(b: *std.Build) *std.Build.Module {
 
 pub fn addUrl(b: *std.Build) *std.Build.Module {
     return b.createModule(.{ .root_source_file = b.path("src/url.zig") });
+}
+
+pub fn addHttp1(b: *std.Build) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = b.path("src/http1/http1.zig") });
+}
+
+pub fn addHttp1Root(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const module = addHttp1(b);
+    module.resolved_target = target;
+    module.optimize = .ReleaseSafe;
+    return module;
 }
 
 /// The MySQL credential bounds. A named module because the `mysql_connection` module roots at
