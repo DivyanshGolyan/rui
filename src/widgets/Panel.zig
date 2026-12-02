@@ -189,6 +189,7 @@ fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
 }
 
 pub fn traverse(self: *Self, ctx: *vxfw.EventContext, reverse: bool, comptime nextTarget: anytype) !void {
+    try self.hover.keyboard(ctx);
     const order = try ctx.alloc.alloc(usize, self.targets.len);
     defer ctx.alloc.free(order);
     var count: usize = 0;

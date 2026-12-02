@@ -38,6 +38,12 @@ pub fn contains(self: *const Self, rect: Rect) bool {
     return rect.contains(point.col, point.row);
 }
 
+/// The keyboard took over through a shortcut a parent handled before any key reached this owner: hide the hover as a key
+/// press does.
+pub fn keyboard(self: *Self, ctx: *vxfw.EventContext) !void {
+    try self.handleEvent(ctx, .mouse_leave);
+}
+
 pub fn handleEvent(self: *Self, ctx: *vxfw.EventContext, input: vxfw.Event) !void {
     const previous = self.point;
     const pointing = switch (input) {
