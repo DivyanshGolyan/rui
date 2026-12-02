@@ -62,7 +62,7 @@ The chat footer carries only news about that chat; app news, such as an upgrade,
 Rui means cotton, and the screens should feel like cloth, friendly and warm, not like a hacker's console.
 Grounds are cotton or dyed cotton: the night theme is indigo cloth, the day theme undyed cotton.
 Lines are solid: rules and dividers are solid lines in the thread colour (`─` horizontally, `│` vertically), quieter than any text. ASCII uses `-` and `|`; without colour the line remains uncoloured.
-A dialog is the only thing on screen while it is open: the screen behind is cleared to the page ground, and the dialog sits in the same closed box as the composer and the list card, lit because the keyboard is in it. One box style serves every container.
+A dialog is the only thing on screen while it is open: the screen behind is cleared to the page ground, and the dialog sits in the same closed box as the composer and the list card, lit because the keyboard is in it, with its name and the key that leaves it on its edges. One box style serves every container.
 Accents are dyes: indigo for links and names, turmeric for what needs the person, madder for what failed.
 Nothing glows: no neon, no pure black or pure white grounds, no reverse-video highlight.
 Words are warm too: a person has chats, not Sessions, and the screen speaks to them plainly ("No chats yet.").
