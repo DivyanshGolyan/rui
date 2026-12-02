@@ -510,13 +510,21 @@ pub fn respondHeaders(self: *Peer, stream: *Stream, status: u16, body: []const u
     self.submitResponse(stream, status, body, false, headers);
 }
 
-fn submitResponse(self: *Peer, stream: *Stream, status: u16, body: []const u8, trailers: bool, extra: []const Header) void {
+pub fn respondWithoutStatus(self: *Peer, stream: *Stream) void {
+    self.submitResponse(stream, null, "", false, &.{});
+}
+
+fn submitResponse(self: *Peer, stream: *Stream, status: ?u16, body: []const u8, trailers: bool, extra: []const Header) void {
     var status_text: [3]u8 = undefined;
-    _ = std.fmt.bufPrint(&status_text, "{d}", .{status}) catch unreachable;
     var headers: [8]c.nghttp2_nv = undefined;
-    headers[0] = nv(":status", &status_text);
-    headers[1] = nv("content-type", "text/event-stream");
-    var count: usize = 2;
+    var count: usize = 0;
+    if (status) |code| {
+        const text = std.fmt.bufPrint(&status_text, "{d}", .{code}) catch unreachable;
+        headers[count] = nv(":status", text);
+        count += 1;
+    }
+    headers[count] = nv("content-type", "text/event-stream");
+    count += 1;
     if (self.options.content_encoding) |coding| {
         headers[count] = nv("content-encoding", coding);
         count += 1;

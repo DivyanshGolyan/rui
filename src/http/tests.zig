@@ -619,22 +619,47 @@ test "a peer allowing 100 streams gets a second connection for the 101st" {
     }
 }
 
-test "trailers arrive as their own block" {
-    const Trailed = struct {
-        fn handle(peer: *Peer, stream: *Peer.Stream) void {
-            peer.respondWith(stream, 200, "body", true);
+test "HTTP/2 refuses an invalid response status and preserves the sibling's final status through trailers" {
+    // nghttp2 passes 600 through, rejects 101 while decoding, and rejects a missing status at the end of the head.
+    for ([_]?u16{ 600, 101, null }) |status| {
+        const harness = try Harness.create(.{ .peer = .{ .on_request = hold } });
+        defer harness.destroy();
+        var refused: http.Stream = .idle;
+        defer refused.deinit();
+        var sibling: http.Stream = .idle;
+        defer sibling.deinit();
+        var refused_sink: [8]u8 = undefined;
+        var sibling_sink: [8]u8 = undefined;
+        try harness.launch(&refused, bytesRequest(harness.endpoint, "1", &refused_sink));
+        errdefer harness.client.cancel(&refused);
+        try harness.launch(&sibling, bytesRequest(harness.endpoint, "2", &sibling_sink));
+        errdefer harness.client.cancel(&sibling);
+        try harness.runUntilPeerStreams(2);
+        try std.testing.expectEqual(@as(u32, 1), harness.peer.seen.connections);
+
+        const refused_peer_stream = harness.peer.streams.items[0];
+        if (status) |code| {
+            harness.peer.respond(refused_peer_stream, code, "");
+        } else {
+            harness.peer.respondWithoutStatus(refused_peer_stream);
         }
-    };
-    const harness = try Harness.create(.{ .peer = .{ .on_request = Trailed.handle } });
-    defer harness.destroy();
-    var stream: http.Stream = .idle;
-    var sink: [8]u8 = undefined;
-    try harness.launch(&stream, bytesRequest(harness.endpoint, "x", &sink));
-    try harness.runUntilFinished(1);
-    try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
-    try std.testing.expectEqual(@as(u32, 1), harness.receiver.heads);
-    try std.testing.expectEqual(@as(u32, 1), harness.receiver.trailers);
-    stream.deinit();
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(http.End{ .cause = .protocol_error, .request_sent = true }, try harness.collect(&refused));
+        try std.testing.expectEqual(@as(?u16, null), refused.status());
+        try std.testing.expectEqual(@as(u32, 0), harness.receiver.interims);
+        try std.testing.expectEqual(@as(u32, 0), harness.receiver.heads);
+        try std.testing.expectEqual(@as(u32, 0), harness.receiver.trailers);
+        try std.testing.expectEqual(@as(?*http.Stream, null), harness.client.nextFinished());
+
+        harness.peer.respondWith(harness.peer.streams.items[1], 200, "body", true);
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(http.End{ .cause = .complete, .request_sent = true }, try harness.collect(&sibling));
+        try std.testing.expectEqual(@as(?u16, 200), sibling.status());
+        try std.testing.expectEqualStrings("body", sibling_sink[0..@intCast(sibling.responseLength())]);
+        try std.testing.expectEqual(@as(u32, 1), harness.receiver.heads);
+        try std.testing.expectEqual(@as(u32, 1), harness.receiver.trailers);
+        try std.testing.expectEqual(@as(?*http.Stream, null), harness.client.nextFinished());
+    }
 }
 
 test "local refusals end the stream and reset it" {

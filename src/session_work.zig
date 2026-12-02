@@ -104,6 +104,9 @@ pub const Inputs = struct {
     excluded: ?Excluded = null,
 
     owed_since: ?u64 = null,
+    /// The Session's own background Actions still run. They are not owed work, so they never
+    /// make a settled Session read as working, but a stop would still end them.
+    background: bool = false,
 
     pub const Pending = struct { at: u64, position: u64 };
     pub const Excluded = struct { admission: u64, stop_position: u64, stop_at: u64 };
@@ -211,7 +214,7 @@ pub fn derive(inputs: Inputs) error{CorruptStore}!Work {
         .first_action = inputs.first_action,
     };
     const current = if (inputs.latest) |turn| turn.terminal == null and turn.stopped_at == null else false;
-    work.actions.stop = current or inputs.oldest_pending != null or inputs.owed_since != null or if (inputs.latest) |turn| turn.stop_remaining else false;
+    work.actions.stop = current or inputs.oldest_pending != null or inputs.owed_since != null or inputs.background or if (inputs.latest) |turn| turn.stop_remaining else false;
     if (inputs.latest) |turn| {
         if (current and turn.interruptible and turn.op == .in_flight) work.actions.interrupt = .{ .turn = turn.turn_id, .operation = turn.operation_id };
     }
@@ -710,10 +713,22 @@ test "work loses whether a model operation is current" {
     try std.testing.expect(in_flight.actions.stop and owed.actions.stop);
 }
 
+test "a settled Session whose only work is its own background Actions keeps its state and its stop" {
+    for ([_]?Inputs.Turn{ null, endedTurn(.completed, "completed"), endedTurn(.failed, "failed"), endedTurn(.cancelled, "cancelled") }) |turn| {
+        const quiet = try derive(.{ .now_ms = 0, .created_at = 1, .latest = turn });
+        const background = try derive(.{ .now_ms = 0, .created_at = 1, .latest = turn, .background = true });
+        try std.testing.expectEqualDeep(quiet.state, background.state);
+        try std.testing.expect(standing(background.state, false) != .working);
+        try std.testing.expect(background.actions.stop);
+        try std.testing.expect(background.actions.interrupt == null);
+    }
+}
+
 test "actions derive from work inputs" {
     const pending = Inputs.Pending{ .at = 600, .position = 60 };
-    for (0..64) |mask| {
+    for (0..128) |mask| {
         const queued: ?Inputs.Pending = if (mask & 1 != 0) pending else null;
+        const background = mask & 64 != 0;
         const owed: ?u64 = if (mask & 2 != 0) 600 else null;
         const decision: ?u64 = if (mask & 4 != 0) 41 else null;
         const turns = [_]?Inputs.Turn{
@@ -733,8 +748,8 @@ test "actions derive from work inputs" {
                 t.stop_remaining = mask & 32 != 0;
             }
             if (turn == null and decision != null) continue;
-            const work = try derive(.{ .now_ms = 0, .created_at = 1, .latest = turn, .oldest_pending = queued, .owed_since = owed, .first_action = decision });
-            try std.testing.expectEqual((index >= 1 and index <= 3 and mask & 8 == 0) or queued != null or owed != null or (turn != null and mask & 32 != 0), work.actions.stop);
+            const work = try derive(.{ .now_ms = 0, .created_at = 1, .latest = turn, .oldest_pending = queued, .owed_since = owed, .background = background, .first_action = decision });
+            try std.testing.expectEqual((index >= 1 and index <= 3 and mask & 8 == 0) or queued != null or owed != null or background or (turn != null and mask & 32 != 0), work.actions.stop);
             try std.testing.expectEqual(index == 1 and mask & 8 == 0 and mask & 16 == 0, work.actions.interrupt != null);
             if (work.actions.interrupt) |target| {
                 try std.testing.expectEqual(@as(u64, 7), target.turn);

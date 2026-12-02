@@ -74,7 +74,7 @@ pub fn widget(self: *Self) vxfw.Widget {
 }
 
 pub fn footerWidget(self: *Self) vxfw.Widget {
-    self.footer.style = widget_style.of(if (self.backend) |backend| backend.caps(backend.context) else .{}, .{ .colour = .quiet, .background = .raised });
+    self.footer.style = widget_style.of(if (self.backend) |backend| backend.caps(backend.context) else .{}, .{ .colour = .quiet });
     return self.footer.widget();
 }
 
@@ -698,7 +698,7 @@ test "App settings footer stays quiet on the dialog ground in both themes and wi
     for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| for ([_]u16{ 140, 46 }) |width| {
         fixture.background = background;
         const surface = try page.footerWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
-        const plain = widget_style.of(fixture.backend().caps(&fixture), .{ .colour = .quiet, .background = .raised });
+        const plain = widget_style.of(fixture.backend().caps(&fixture), .{ .colour = .quiet });
         for (surface.buffer, 0..) |cell, col| {
             try std.testing.expectEqual(plain, cell.style);
             const expected = if (col >= 1 and col < 1 + "Settings".len) "Settings"[col - 1] else if (col >= width - 3) "esc"[col - (width - 3)] else ' ';
@@ -736,7 +736,7 @@ test "App settings page text and ground at 99x20 and 46x20" {
         try std.testing.expect(std.ascii.findIgnoreCase(text, "codex") == null);
         try std.testing.expect(std.mem.indexOf(u8, text, "   Version         0.60.0 · up to date") != null);
         try std.testing.expect(std.mem.indexOf(u8, text, "Rui") != null);
-        const ground = widget_style.of(.{}, .{ .background = .raised });
+        const ground = widget_style.of(.{}, .{});
         try std.testing.expectEqual(ground.bg, screen.readCell(0, surface.size.height - 1).?.style.bg);
         try std.testing.expectEqual(widget_style.of(.{}, .{ .background = .selection }).bg, screen.readCell(0, 1).?.style.bg);
     }
