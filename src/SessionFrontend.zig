@@ -1526,7 +1526,7 @@ test "App Session approval keeps typed abc through Esc and Allow once with its c
     }
 }
 
-test "Settings over an approval keeps the faded chat inert to the wheel and clicks around the dialog" {
+test "Settings over an approval hides the chat and keeps it inert to the wheel and clicks around the dialog" {
     for ([_]vxfw.MaxSize{ .{ .width = 46, .height = 30 }, .{ .width = 140, .height = 40 } }) |size| {
         const held = try HeldFrontend.create();
         defer held.destroy();
@@ -1539,10 +1539,10 @@ test "Settings over an approval keeps the faded chat inert to the wheel and clic
         var ctx = held.context();
         try held.root.openSettings(&ctx);
         const frame = try held.root.widget().draw(.{ .arena = held.arena.allocator(), .cell_arena = held.arena.allocator(), .min = .{}, .max = size, .cell_size = .{} });
-        const faded = frame.children[0].surface;
+        const cleared = frame.children[0].surface;
         var text: std.Io.Writer.Allocating = .init(held.arena.allocator());
-        for (faded.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
-        try std.testing.expect(std.mem.indexOf(u8, text.written(), "Allow") != null);
+        for (cleared.buffer) |cell| try text.writer.writeAll(cell.char.grapheme);
+        try std.testing.expect(std.mem.indexOf(u8, text.written(), "Allow") == null);
         const anchor = held.screen.anchor;
         const fills = self.reading.fills;
         const request = self.app_consent.request;
