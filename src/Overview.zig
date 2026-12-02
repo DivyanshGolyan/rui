@@ -3842,7 +3842,7 @@ fn sidebarUpgradeStates() !void {
         .{ .ended = .{ .how = .{ .failed = .download }, .outcome = .unchanged } },
         .{ .ended = .{ .how = .{ .upgraded = .{ .version = version, .restarted = true } }, .outcome = .compatible } },
     };
-    for ([_]u16{ 46, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 30, 40 }) |height| for (runs) |active_run| for ([_]bool{ false, true }) |notice| {
+    for ([_]u16{ 46, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 26, 30, 40 }) |height| for (runs) |active_run| for ([_]bool{ false, true }) |notice| {
         overview.state.upgrade.run = active_run;
         overview.state.upgrade.available = version;
         overview.state.notice = if (notice) .{ .colour = .quiet, .len = "Copied 3 lines".len } else null;
@@ -3850,13 +3850,11 @@ fn sidebarUpgradeStates() !void {
         var shown = try rig.shown(width, height);
         defer shown.deinit();
         try std.testing.expect(overview.root.session == null);
-        const content_height = height - @as(u16, if (height <= 24) 0 else 1);
-        try std.testing.expect(std.mem.startsWith(u8, try shown.line(content_height - 1), "     Settings"));
-        try std.testing.expectEqualStrings("─", shown.screen.readCell(0, content_height - 2).?.char.grapheme);
-        if (height > 24) try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(height - 1), " "));
+        try std.testing.expect(std.mem.startsWith(u8, try shown.line(height - 1), "     Settings"));
+        try std.testing.expectEqualStrings("─", shown.screen.readCell(0, height - 2).?.char.grapheme);
         const at = view.layout(&overview.state);
-        try std.testing.expectEqual(content_height - 2, at.settings.start);
-        try std.testing.expectEqual(content_height, at.settings.end);
+        try std.testing.expectEqual(height - 2, at.settings.start);
+        try std.testing.expectEqual(height, at.settings.end);
         if (notice) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Copied 3 lines") != null);
         if (active_run) |running| if (running.takesEscape() and !notice) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "esc cancels") != null);
     };
@@ -6569,7 +6567,7 @@ fn sidebarLateListing() !void {
             var shown = try rig.shown(size.width, size.height);
             defer shown.deinit();
             try std.testing.expectEqual(size.width == 140, std.mem.indexOf(u8, try shown.text(), "Chats  Archived") != null);
-            try std.testing.expect(std.mem.indexOf(u8, try shown.line(size.height - 2), "alt+i info") == null);
+            try std.testing.expect(std.mem.indexOf(u8, try shown.line(size.height - 1), "alt+i info") == null);
             if (size.width == 140) {
                 try std.testing.expectEqual(if (listed) listed_references.len else 1, overview.app_sessions.shown_at.len);
                 if (listed) {
@@ -6587,12 +6585,11 @@ fn sidebarLateListing() !void {
         overview.caps.unicode = unicode;
         try std.testing.expect(frontend.input.editors[frontend.input.active].set(draft, draft.len) == null);
         frontend.info_open = panel;
-        for ([_]u16{ 46, 99, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 30, 40 }) |height| {
+        for ([_]u16{ 46, 99, 100, 140 }) |width| for ([_]u16{ 10, 24, 25, 26, 30, 40 }) |height| {
             var shown = try rig.shown(width, height);
             defer shown.deinit();
-            const last_content_row = height - @as(u16, if (height <= 24) 1 else 2);
-            if (height > 24) try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(height - 1), " "));
-            // The box's footer rule is the last content row; its top rule sits above the typing rows, lifted by a multi-line draft.
+            const last_row = height - 1;
+            // The box's footer rule is the last terminal row; its top rule sits above the typing rows, lifted by a multi-line draft.
             const box_rows: u16 = if (draft.len == 0) 3 else 5;
             // The box is the feed column of the chat pane, so its top rule starts at that column's left edge. Hand-computed:
             // the chat pane starts 41 columns in at 100 and above (sidebar 40 plus its divider). The feed column is at most
@@ -6606,12 +6603,13 @@ fn sidebarLateListing() !void {
                 else => unreachable,
             };
             // An open info panel grows the box upward past the rule, so its top rule is not seated there.
-            if (!panel) try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(box_left + 1, last_content_row + 1 - box_rows).?.char.grapheme);
+            if (!panel) try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(box_left + 1, last_row + 1 - box_rows).?.char.grapheme);
+            try std.testing.expectEqualStrings(if (unicode) "╰" else "+", shown.screen.readCell(box_left, last_row).?.char.grapheme);
             if (width >= Root.split_at) {
                 // The sidebar divider stays on the row above the typing row, whatever the draft.
-                try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(0, last_content_row - 2).?.char.grapheme);
-                try std.testing.expectEqualStrings(if (unicode) "│" else "|", shown.screen.readCell(Root.list_width, last_content_row - 2).?.char.grapheme);
-                try std.testing.expect(std.mem.startsWith(u8, try shown.line(last_content_row - 1), "     Settings"));
+                try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(0, last_row - 2).?.char.grapheme);
+                try std.testing.expectEqualStrings(if (unicode) "│" else "|", shown.screen.readCell(Root.list_width, last_row - 2).?.char.grapheme);
+                try std.testing.expect(std.mem.startsWith(u8, try shown.line(last_row - 1), "     Settings"));
             }
             try std.testing.expectEqualStrings(draft, frontend.input.composition().bytes);
         };
@@ -6620,9 +6618,7 @@ fn sidebarLateListing() !void {
     var focus_ctx = rig.context();
     defer focus_ctx.cmds.deinit(std.testing.allocator);
     try overview.root.focusChat(&focus_ctx);
-    try std.testing.expect(try rig.click(5, 29, 140, 30) == null);
-    try std.testing.expect(!overview.root.input.listFocused());
-    try std.testing.expect(try rig.click(6, 27, 140, 30) == null);
+    try std.testing.expect(try rig.click(6, 28, 140, 30) == null);
     try std.testing.expect(overview.root.input.layer.settingsOpen());
     try std.testing.expect(try rig.press("\x1b") == null);
     try std.testing.expect(frontend.input.editors[frontend.input.active].set("", 0) == null);
@@ -6639,13 +6635,13 @@ fn sidebarLateListing() !void {
         }
         var shown = try rig.shown(width, 30);
         defer shown.deinit();
-        const row: u16 = if (mode == .unconfirmed or mode == .rejected) 25 else 26;
+        const row: u16 = if (mode == .unconfirmed or mode == .rejected) 26 else 27;
         try std.testing.expectEqual(row, overview.root.bottom.rule.?);
         // An open info panel grows the box upward past the rule, so its top rule is not seated there.
         // Hand-computed as above: the feed column starts at 1 in the 46-wide pane and at 49 in the 140-wide one (41 + 8).
         const box_left: u16 = if (width == 46) 1 else 49;
         if (mode != .info) try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
-        if (mode == .notice) try std.testing.expect(std.mem.indexOf(u8, try shown.line(28), "Copied 3 lines") != null);
+        if (mode == .notice) try std.testing.expect(std.mem.indexOf(u8, try shown.line(29), "Copied 3 lines") != null);
         if (mode == .unconfirmed) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Decision not confirmed") != null);
         if (mode == .rejected) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Rejected") != null);
         if (width >= Root.split_at) {
@@ -6687,10 +6683,11 @@ fn sidebarLateListing() !void {
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Chats") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Fix the flaky test") != null);
-        try std.testing.expect(std.mem.startsWith(u8, try shown.line(28), "     Settings"));
-        try std.testing.expectEqualStrings("─", shown.screen.readCell(0, 27).?.char.grapheme);
-        try std.testing.expectEqualStrings("", std.mem.trim(u8, try shown.line(29), " "));
+        try std.testing.expect(std.mem.startsWith(u8, try shown.line(29), "     Settings"));
+        try std.testing.expectEqualStrings("─", shown.screen.readCell(0, 28).?.char.grapheme);
     }
+    try std.testing.expect(try rig.click(6, 29, 46, 30) == null);
+    try std.testing.expect(overview.root.input.layer.settingsOpen());
 }
 
 fn controlsAboveProvider() !void {

@@ -2582,7 +2582,7 @@ while True:
         self.assertIsNotNone(failure(state, wrong))
         self.assertIsNone(failure(state, wrong.replace("Old completed answer", "Stopped")))
 
-    def test_chat_frames_require_loaded_sidebar_rows_and_a_footer_above_the_inset(self):
+    def test_chat_frames_require_loaded_sidebar_rows_and_a_footer_on_the_last_row(self):
         states = {state["name"]: state for state in self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]}
         for name in ("chat-no-new-session", "chat-sidebar-rows"):
             state = states[name]
@@ -2598,11 +2598,10 @@ while True:
             state = states[name]
             for _, height in state["sizes"]:
                 with self.subTest(state=name, height=height):
-                    footer = "\n" * (height - 2) + "gpt-6.1-sol · high"
-                    self.assertIsNone(failure(state, footer + "\n"))
-                    self.assertIsNotNone(failure(state, "\n" + footer))
-                    self.assertIsNotNone(failure(state, footer + "\n   Settings  │"))
-                    self.assertIsNotNone(failure(state, footer + "\n\n"))
+                    footer = "\n" * (height - 1) + "gpt-6.1-sol · high"
+                    self.assertIsNone(failure(state, footer))
+                    self.assertIsNotNone(failure(state, footer[1:] + "\n   Settings  │"))
+                    self.assertIsNotNone(failure(state, footer[1:] + "\n "))
 
     def test_chat_footer_frames_hide_permanent_info_and_unused_context(self):
         states = self.helper["load_scenario"](SCRIPT.with_name("frames.json"))["states"]
