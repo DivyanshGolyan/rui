@@ -38,7 +38,7 @@ pub const Connected = struct {
         url: [max_url_bytes]u8 = undefined,
         url_len: usize = 0,
         key: secret_value.Key = .{},
-        sign_in: ?SignInKind = null,
+        access: union(enum) { key, sign_in: SignInKind, none } = .key,
         record_path: [max_record_path_bytes]u8 = undefined,
         record_len: usize = 0,
         fixture: bool = false,
@@ -72,9 +72,14 @@ pub const Connected = struct {
     pub fn addSignIn(self: *Connected, name: connection.Name, presentation: Presentation, url: []const u8, kind: SignInKind, record_path: []const u8, fixture: bool) error{ ServedFull, InvalidCredentialPath }!void {
         if (record_path.len > max_record_path_bytes) return error.InvalidCredentialPath;
         const entry = try self.add(name, presentation, url, "", fixture);
-        entry.sign_in = kind;
+        entry.access = .{ .sign_in = kind };
         @memcpy(entry.record_path[0..record_path.len], record_path);
         entry.record_len = record_path.len;
+    }
+
+    pub fn addKeyless(self: *Connected, name: connection.Name, presentation: Presentation, url: []const u8, fixture: bool) error{ServedFull}!void {
+        const entry = try self.add(name, presentation, url, "", fixture);
+        entry.access = .none;
     }
 
     pub fn wipe(self: *Connected) void {
@@ -102,10 +107,14 @@ pub fn fromSettings(settings: *const @import("host_settings.zig").Settings, conn
         }
         result.table.set(entry.name, .{
             .endpoint = entry.url[0..entry.url_len],
-            .credential = if (entry.sign_in) |kind| switch (kind) {
-                .plan => .{ .chatgpt_plan = .{ .path = entry.record_path[0..entry.record_len] } },
-                .device => .{ .chatgpt_device = .{ .path = entry.record_path[0..entry.record_len], .refresh = if (entry.fixture) .synthetic else .issuer } },
-            } else .{ .key_file = .{ .key = entry.key.slice(), .fixture = entry.fixture } },
+            .credential = switch (entry.access) {
+                .sign_in => |kind| switch (kind) {
+                    .plan => .{ .chatgpt_plan = .{ .path = entry.record_path[0..entry.record_len] } },
+                    .device => .{ .chatgpt_device = .{ .path = entry.record_path[0..entry.record_len], .refresh = if (entry.fixture) .synthetic else .issuer } },
+                },
+                .key => .{ .key_file = .{ .key = entry.key.slice(), .fixture = entry.fixture } },
+                .none => .none,
+            },
             .label = entry.label[0..entry.label_len],
             .codec = entry.codec,
             .web_search = entry.web_search,
@@ -760,6 +769,19 @@ test "fromSettings serves each key connection at its own URL with its own key, a
     try std.testing.expectEqual(protocol.Route.key_file, served.served().route("alpha"));
     try std.testing.expect(alpha.live_list and !served.get(connection.Name.parse("beta").?).?.live_list);
     try std.testing.expectEqual(@as(usize, 1), served.liveLists());
+}
+
+test "a keyless connected entry yields the none credential, which sends no header" {
+    var settings: @import("host_settings.zig").Settings = .{};
+    inline for (std.enums.values(Provider)) |named| @field(settings.providers.entries, @tagName(named)) = null;
+    var connected: Connected = .{};
+    defer connected.wipe();
+    try connected.addKeyless(connection.Name.parse("gateway").?, .{ .label = "Gateway", .codec = .@"openai-responses/2", .web_search = false }, "http://localhost:42069/v1/responses", false);
+    const served = fromSettings(&settings, &connected);
+    const gateway = served.get(connection.Name.parse("gateway").?).?;
+    try std.testing.expectEqual(@as(std.meta.Tag(Credential), .none), std.meta.activeTag(gateway.credential));
+    try std.testing.expectEqualStrings("http://localhost:42069/v1/responses", gateway.endpoint);
+    try std.testing.expectEqual(protocol.Route.endpoint, served.served().route("gateway"));
 }
 
 test "two named sign-ins serve their own records and routes, apart from a key connection" {

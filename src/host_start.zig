@@ -234,7 +234,7 @@ fn saveConnectionWithFault(init: std.process.Init, dir: []const u8, endpoint_edi
     const gpa = memory.allocator();
     const endpoint = switch (endpoint_edit) {
         .unchanged => |endpoint| endpoint,
-        .base => |base| try @import("endpoint_value.zig").endpointUnder(gpa, base, "/responses"),
+        .base => |base| try @import("endpoint_value.zig").endpointUnder(gpa, base, "/responses", .refused),
     };
     try @import("endpoint_value.zig").validateEndpoint(endpoint);
     try @import("endpoint_value.zig").validateKeyEndpoint(endpoint, null, false);
@@ -473,6 +473,10 @@ fn servedOpenAi(init: std.process.Init, settings: *const hs.Settings, entry: *hs
         const resolved = served_connection.resolve(served, .{ .id = "", .native_family = .responses }, &url_buffer) catch return error.ConnectionUnserved;
         entry.endpoint = .{};
         try entry.endpoint.?.text.set(resolved.url);
+        if (std.meta.activeTag(served.access()) == .none) {
+            entry.unauthenticated.value = true;
+            return true;
+        }
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
         switch (try connectionKeySource(init, served.name.slice(), served.access(), &path_buffer)) {
             .file => |path| try entry.key.useFile(path),
@@ -525,6 +529,7 @@ pub fn inspectConnections(init: std.process.Init, dir: []const u8, readiness: *p
 fn connectionReadiness(init: std.process.Init, served: *const served_connection.Connection) provider_selection.Readiness {
     const access = served.access();
     switch (access) {
+        .none => return .configured,
         .sign_in => {
             var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
             const path = credential_location.connectionCredentialFile(init.environ_map, served.name.slice(), &path_buffer) catch return .credential_error;
@@ -771,7 +776,7 @@ pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, 
         const name = served.name.slice();
         const access = served.access();
         const field: []const u8 = switch (access) {
-            .sign_in => "credential",
+            .sign_in, .none => "credential",
             .key => "key",
         };
         var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
@@ -788,6 +793,10 @@ pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, 
                 var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
                 const path = credential_location.connectionCredentialFile(init.environ_map, name, &path_buffer) catch |err| return connectionFailure(failure, name, field, err);
                 connected.addSignIn(served.name, presentation, resolved.url, kind, path, fixture) catch |err| return connectionFailure(failure, name, field, err);
+                continue;
+            },
+            .none => {
+                connected.addKeyless(served.name, presentation, resolved.url, fixture) catch |err| return connectionFailure(failure, name, field, err);
                 continue;
             },
             .key => {},
@@ -904,7 +913,7 @@ fn keyBytes(init: std.process.Init, source: KeySource, buffer: []u8) ![]const u8
 pub fn connectionKeySource(init: std.process.Init, name: []const u8, access: served_connection.Connection.Access, path_buffer: []u8) !KeySource {
     const source = switch (access) {
         .key => |source| source,
-        .sign_in => return error.ConnectionUnserved,
+        .sign_in, .none => return error.ConnectionUnserved,
     };
     return switch (source) {
         .saved => .{ .file = try credential_location.connectionKeyFile(init.environ_map, name, path_buffer) },

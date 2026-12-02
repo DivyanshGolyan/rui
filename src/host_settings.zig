@@ -1308,6 +1308,7 @@ fn signInRefusal(settings: *const Settings, served: *const connection.Connection
             if (!std.mem.eql(u8, resolved.url, provider_name.managed_endpoint) and !fixtureEndpoint(settings, resolved.url)) return "base_url";
             if (served.models.list != .catalog) return "models.list";
         },
+        .none => {},
     }
     return null;
 }
