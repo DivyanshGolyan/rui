@@ -26,11 +26,18 @@ DIVIDER_PATTERN = "[" + re.escape("".join(DIVIDER_GLYPHS)) + "]"
 
 PANE_COLUMN = 40
 JUNCTION_GLYPHS = ("┼", "┤", "+")
+# The sidebar is a closed card: every row starts with its left side or corner in column 0 and ends with its right side or
+# corner in the column before PANE_COLUMN, which is page ground between the card and the chat.
+CARD_LEFT_GLYPHS = ("│", "╭", "╰", "|", "+")
+CARD_RIGHT_GLYPHS = ("│", "╮", "╯", "|", "+")
 
 
 def split_pane_row(row, column=None):
     if column is None and row.startswith((" ›", " >")):
         return "", "", row
+    card = _split_card_row(row)
+    if card is not None:
+        return card
     at = PANE_COLUMN if column is None else column
     offset = 0
     for index, char in enumerate(row):
@@ -44,6 +51,24 @@ def split_pane_row(row, column=None):
         if offset > at:
             break
     return "", "", row
+
+
+def _split_card_row(row):
+    """A row beside the sidebar card: (the card's row without its right edge, that edge and the ground after it, the chat
+    pane's row), or None when the row is not a card row."""
+    if not row.startswith(CARD_LEFT_GLYPHS):
+        return None
+    offset = 0
+    for index, char in enumerate(row):
+        if offset == PANE_COLUMN - 1:
+            # The ground after the edge tells the card from a box that merely starts in column 0 and is 40 cells wide.
+            if char in CARD_RIGHT_GLYPHS and row[index + 1:index + 2] == " ":
+                return row[:index], row[index:index + 2], row[index + 2:]
+            return None
+        offset += 0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+        if offset > PANE_COLUMN - 1:
+            return None
+    return None
 
 
 def pane_content(row):

@@ -1,5 +1,5 @@
 from terminal_screen import (BOX_BOTTOM_RIGHT, HORIZONTAL_RULE, PLACEHOLDER, VERTICAL_DIVIDER, chat_footer_row,
-                             cell_width, composer_box, composer_bounds, composer_line, footer_text)
+                             cell_width, composer_box, composer_bounds, composer_line, footer_text, split_pane_row)
 import json
 import os
 import re
@@ -859,7 +859,8 @@ def configure_receipt_case():
 
             def sidebar_click(frame, label):
                 for row, line in enumerate(frame.splitlines(), 1):
-                    left = line.split("│", 1)[0]
+                    # A card row with nothing in the chat pane beside it ends at the card's edge and is all sidebar.
+                    left = split_pane_row(line)[0] or line
                     if label in left:
                         col = left.index(label) + 1
                         return f"\x1b[<0;{col};{row}M\x1b[<0;{col};{row}m".encode()

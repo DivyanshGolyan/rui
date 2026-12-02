@@ -27,9 +27,21 @@ pub const Header = struct {
     }
 };
 
+/// A row drawn as an edge of the sidebar card: its blank ground becomes the box's line, indigo while `lit`.
+pub const Edge = struct { lit: bool };
+
+/// Draws row `row` of a drawn surface tree as a card edge, in every buffer that covers it.
+fn edgeRow(surface: vxfw.Surface, row: i32, caps: Caps, edge: Edge) void {
+    if (row < 0 or row >= surface.size.height) return;
+    if (surface.buffer.len != 0) @import("card_box.zig").edge(surface, @intCast(row), caps, edge.lit);
+    for (surface.children) |child| edgeRow(child.surface, row - child.origin.row, caps, edge);
+}
+
 pub const SessionControls = struct {
     state: *const overview_view.State,
     caps: Caps = .{},
+    /// Set while the tabs are the sidebar card's top edge.
+    edge: ?Edge = null,
     userdata: *anyopaque,
     on_click: *const fn (*anyopaque, *vxfw.EventContext, overview_view.Click) anyerror!void,
     on_pointer: ?@import("GroupedList.zig").Pointer = null,
@@ -37,6 +49,12 @@ pub const SessionControls = struct {
 
     pub fn widget(self: *SessionControls) vxfw.Widget {
         return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
+    }
+
+    /// Sets how the next frame draws the tabs: the terminal's capabilities, and whether they are the list card's top edge.
+    pub fn present(self: *SessionControls, caps: Caps, edge: ?Edge) void {
+        self.caps = caps;
+        self.edge = edge;
     }
 
     fn event(raw: *anyopaque, ctx: *vxfw.EventContext, value: vxfw.Event) !void {
@@ -62,6 +80,7 @@ pub const SessionControls = struct {
         });
         var surface = try self.row.widget().draw(ctx.withConstraints(.{}, .{ .width = ctx.max.width.?, .height = @min(2, ctx.max.height.?) }));
         surface.widget = self.widget();
+        if (self.edge) |edge| edgeRow(surface, 0, self.caps, edge);
         return surface;
     }
 };
@@ -104,6 +123,8 @@ pub const Settings = struct {
         available: ?@import("upgrade_status.zig").Version = null,
         run: ?@import("upgrade_status.zig").Run = null,
         caps: Caps = .{},
+        /// Set while Settings is the sidebar card's bottom edge: one row, the card's line instead of a rule above it.
+        edge: ?Edge = null,
     };
 
     props: Props = .{},
@@ -145,18 +166,20 @@ pub const Settings = struct {
     fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *Settings = @ptrCast(@alignCast(raw));
         const size = ctx.max.size();
-        const height = @min(2, size.height);
+        const word_row: u16 = if (self.props.edge != null) 0 else 1;
+        const height = @min(word_row + 1, size.height);
         self.size = .{ .width = size.width, .height = height };
         self.settings_target = null;
         self.update_target = null;
         self.update_identity = .{ .available = self.props.available, .run = self.props.run };
-        const target: Hover.Rect = .{ .row = 1, .col = @min(5, size.width), .width = @min(13, size.width -| 2) -| @min(5, size.width) };
+        const target: Hover.Rect = .{ .row = word_row, .col = @min(5, size.width), .width = @min(13, size.width -| 2) -| @min(5, size.width) };
         const surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), self.size);
         @memset(surface.buffer, .{ .style = widget_style.of(self.props.caps, .{ .colour = .quiet }) });
         self.hover.targets = &.{};
         if (height == 0 or size.width == 0) return surface;
-        for (0..size.width) |column| surface.writeCell(@intCast(column), 0, widget_style.line(self.props.caps, .horizontal));
-        if (height < 2) return surface;
+        if (word_row == 1) for (0..size.width) |column| surface.writeCell(@intCast(column), 0, widget_style.line(self.props.caps, .horizontal));
+        if (height <= word_row) return surface;
+        const line = surface.buffer[@as(usize, word_row) * size.width ..][0..size.width];
         self.settings_target = target;
         const lit = @import("widgets/lit.zig");
         const ground: overview_view.Background = switch (lit.row(.{ .live = .{ .cursor = if (self.props.selected) .enter else .none, .hovered = self.hover.contains(target) } })) {
@@ -167,12 +190,12 @@ pub const Settings = struct {
         };
         const row_style = widget_style.of(self.props.caps, .{});
         const word_style = widget_style.of(self.props.caps, .{ .background = ground });
-        @memset(surface.buffer[size.width .. 2 * size.width], .{ .style = row_style });
-        try @import("widgets/RowInset.zig").draw(ctx, surface, 1, &.{ .{ .text = "   ", .style = row_style }, .{ .text = "Settings", .style = word_style } }, row_style);
+        @memset(line, .{ .style = row_style });
+        try @import("widgets/RowInset.zig").draw(ctx, surface, word_row, &.{ .{ .text = "   ", .style = row_style }, .{ .text = "Settings", .style = word_style } }, row_style);
         for (0..size.width) |col| {
-            if (!target.contains(@intCast(col), 1)) surface.buffer[size.width + col].style = row_style;
+            if (!target.contains(@intCast(col), word_row)) line[col].style = row_style;
         }
-        for (@as(usize, @intCast(target.col))..@as(usize, @intCast(target.col)) + target.width) |col| surface.buffer[size.width + col].style = word_style;
+        for (@as(usize, @intCast(target.col))..@as(usize, @intCast(target.col)) + target.width) |col| line[col].style = word_style;
         self.hover.targets = try ctx.arena.dupe(Hover.Rect, &.{target});
         const status = @import("upgrade_status.zig");
         var buffer: [status.max_line_bytes]u8 = undefined;
@@ -194,13 +217,14 @@ pub const Settings = struct {
             const stable = try ctx.arena.dupe(u8, text);
             const label: vxfw.RichText = .{ .text = &.{.{ .text = stable, .style = style }}, .softwrap = false, .width_basis = .parent };
             const drawn = try label.draw(ctx.withConstraints(.{}, .{ .width = @intCast(text_width), .height = 1 }));
-            @memcpy(surface.buffer[size.width + start ..][0..text_width], drawn.buffer[0..text_width]);
+            @memcpy(line[start..][0..text_width], drawn.buffer[0..text_width]);
             if (show_update and update.enabled) {
-                const hit: Hover.Rect = .{ .row = 1, .col = start, .width = @intCast(text_width) };
+                const hit: Hover.Rect = .{ .row = word_row, .col = start, .width = @intCast(text_width) };
                 self.update_target = hit;
                 self.hover.targets = try ctx.arena.dupe(Hover.Rect, &.{ target, hit });
             }
         }
+        if (self.props.edge) |edge| @import("card_box.zig").edge(surface, 0, self.props.caps, edge.lit);
         return surface;
     }
 };

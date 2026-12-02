@@ -97,7 +97,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const panel_rows: u16 = if (panel) |drawn_panel| drawn_panel.size.height else 0;
     const text_row = rule + panel_rows + image_rows;
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), .{ .width = width, .height = text.size.height + 2 * rule + panel_rows + image_rows });
-    const last = surface.size.height - 1;
     @memset(surface.buffer, .{ .style = widget_style.of(self.caps, .{}) });
     const command = if (self.known_word) |span| self.editor.text()[span.start..][0..span.len] else null;
     for (0..text.size.height) |row| for (0..text.size.width) |col| {
@@ -110,21 +109,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         }
         surface.writeCell(@intCast(col + side), @intCast(row + text_row), cell);
     };
-    if (boxed) {
-        // The top and bottom rules meet the sides at ╭ ╮ and ╰ ╯; each side is │ on the rows between.
-        for (1..width - 1) |col| {
-            surface.writeCell(@intCast(col), 0, widget_style.frame(self.caps, .horizontal, self.caret));
-            surface.writeCell(@intCast(col), last, widget_style.frame(self.caps, .horizontal, self.caret));
-        }
-        surface.writeCell(0, 0, widget_style.frame(self.caps, .top_left, self.caret));
-        surface.writeCell(width - 1, 0, widget_style.frame(self.caps, .top_right, self.caret));
-        surface.writeCell(0, last, widget_style.frame(self.caps, .bottom_left, self.caret));
-        surface.writeCell(width - 1, last, widget_style.frame(self.caps, .bottom_right, self.caret));
-        for (rule..last) |row| {
-            surface.writeCell(0, @intCast(row), widget_style.frame(self.caps, .vertical, self.caret));
-            surface.writeCell(width - 1, @intCast(row), widget_style.frame(self.caps, .vertical, self.caret));
-        }
-    }
+    // The top and bottom rules meet the sides at ╭ ╮ and ╰ ╯; each side is │ on the rows between.
+    if (boxed) @import("card_box.zig").box(surface, self.caps, self.caret);
     var screen: vaxis.Screen = .{
         .width = surface.size.width,
         .height = surface.size.height,
