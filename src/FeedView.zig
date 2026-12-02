@@ -1367,63 +1367,117 @@ test "FeedView open grouped step row keeps its selection background under the po
     }
 }
 
-test "FeedView a step row too wide for one row is one object: its wrapped rows hang under its text and light together" {
+/// Which slice of a grouped step's list the FeedView shows: all of it, its foot, or its head.
+const StepClip = enum { whole, bottom, top };
+
+/// Screen rows of one grouped step for a clip: its group header (when on screen), its heading rows (the step's one target, per session-ui.md), and the output row of an open step (when on screen). The output row is not part of the target, so the test does not assert about it.
+const StepScreen = struct { header: ?usize, step_start: usize, step_end: usize, output: ?usize };
+
+fn stepScreen(clip: StepClip, open: bool) StepScreen {
+    return switch (clip) {
+        .whole => .{ .header = 1, .step_start = 2, .step_end = 5, .output = if (open) 5 else null },
+        .bottom => .{ .header = 1, .step_start = 2, .step_end = 4, .output = null },
+        .top => .{ .header = null, .step_start = 0, .step_end = 1, .output = if (open) 1 else null },
+    };
+}
+
+/// Draws the list at a clip. A bottom clip draws at its foot first, then scrolls to the head, so the step's last row falls below the frame.
+fn drawStepClip(self: *Self, arena: std.mem.Allocator, width: u16, clip: StepClip, open: bool) !vxfw.Surface {
+    const height: u16 = switch (clip) {
+        .whole => 7 + @as(u16, @intFromBool(open)),
+        .bottom => 4,
+        .top => 3 + @as(u16, @intFromBool(open)),
+    };
+    if (clip == .bottom) {
+        _ = try testFrame(self, arena, width, height);
+        self.scroll(-100);
+    }
+    return testFrame(self, arena, width, height);
+}
+
+test "FeedView a wrapped tool step is one object under the pointer: its visible rows light together, and its header and neighbours never light with it" {
     const Actions = struct {
         fn tool(_: *anyopaque, _: *vxfw.EventContext, _: resident.Point) !void {}
         fn fold(_: *anyopaque, _: *vxfw.EventContext, _: resident.FoldHit) !void {}
     };
     const fold = @import("tool_fold.zig");
     const TerminalText = @import("TerminalText.zig");
-    var place: viewport.Sized(256, true) = .{};
-    try place.append(fold.heading_marker ++ TerminalText.leader_on ++ "✓" ++ TerminalText.leader_off ++ " Place Finicky beyond the whole hidden group\n");
-    try place.prepare();
-    var edit: viewport.Sized(256, true) = .{};
-    try edit.append(fold.heading_marker ++ "Edit b.zig\n");
-    try edit.prepare();
-    const window = try testWindow();
-    defer std.testing.allocator.destroy(window);
-    try window.append(&.{
-        .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
-        .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&place), .tight = true, .at = 110, .step = .ok },
-        .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 125, .step = .ok },
-        .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
-    });
-    try window.toggleGroup(.{ .position = 20 });
-    var anchor: Feed = .{};
-    var unused: u8 = 0;
-    var view: Self = .{
-        .window = window,
-        .anchor = &anchor,
-        .colour = true,
-        .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
-    };
-    view.present(.{ .caps = .{ .width = .unicode, .depth = .direct } });
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
     const hover: vaxis.Color = .{ .rgb = .{ 0x2a, 0x31, 0x4a } };
-    // Width 30 rows: user, the open header, the place step's two rows, the edit step, the answer.
-    const width = 30;
-    const header = 1;
-    const step = [_]u16{ 2, 3 };
-    const initial = try testFrame(&view, arena.allocator(), width, 6);
-    try std.testing.expectEqualStrings("›", testCell(initial, step[0], 2));
-    try std.testing.expectEqualStrings("✓", testCell(initial, step[0], 4));
-    try std.testing.expectEqualStrings("P", testCell(initial, step[0], 6));
-    for (0..6) |col| try std.testing.expectEqualStrings(" ", testCell(initial, step[1], @intCast(col)));
-    try std.testing.expect(!std.mem.eql(u8, " ", testCell(initial, step[1], 6)));
-    try std.testing.expectEqualStrings("E", testCell(initial, step[1] + 1, 4));
-    try view.widget().handleEvent(&ctx, .mouse_enter);
-    for (step) |pointed| {
-        try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(pointed), .col = 8, .button = .none, .mods = .{}, .type = .motion } });
-        const hovered = try testFrame(&view, arena.allocator(), width, 6);
-        for (step) |row| for (0..width) |col| try std.testing.expectEqual(hover, hovered.readCell(@intCast(col), row).style.bg);
-        for ([_]u16{ header, step[1] + 1 }) |row| try std.testing.expect(!std.meta.eql(hover, hovered.readCell(8, row).style.bg));
+    const selection: vaxis.Color = .{ .rgb = .{ 0x30, 0x37, 0x4f } };
+    // At width 23 the heading wraps to "Place Finicky", "beyond the whole" and "hidden group" with or without a leader; the text starts at column 6 under a leader and column 4 without one.
+    const width = 23;
+    const heading_chars = [_][]const u8{ "P", "b", "h" };
+    inline for ([_]bool{ false, true }) |leader| {
+        const heading = (if (leader) TerminalText.leader_on ++ "✓" ++ TerminalText.leader_off ++ " " else "") ++ "Place Finicky beyond the whole hidden group";
+        // An open step's document carries its output rows; a closed one's carries none.
+        const closed_doc = fold.heading_marker ++ heading ++ "\n";
+        const open_doc = closed_doc ++ fold.output_marker ++ "    edited\n";
+        const text_col: u16 = if (leader) 6 else 4;
+        for ([_]bool{ true, false }) |unicode| for ([_]bool{ false, true }) |open| for ([_]StepClip{ .whole, .bottom, .top }) |clip| for ([_]bool{ false, true }) |colour| {
+            const place_doc = if (open) open_doc else closed_doc;
+            const window = try testWindow();
+            defer std.testing.allocator.destroy(window);
+            var place: viewport.Sized(256, true) = .{};
+            try place.append(place_doc);
+            try place.prepare();
+            var edit: viewport.Sized(256, true) = .{};
+            try edit.append(fold.heading_marker ++ "Edit b.zig\n");
+            try edit.prepare();
+            try window.append(&.{
+                .{ .key = .{ .position = 10 }, .text = .{ .bytes = "user\n" }, .tight = true, .at = 100 },
+                .{ .key = .{ .position = 20 }, .text = resident.Text.fromDocument(&place), .tight = true, .at = 110, .step = .ok },
+                .{ .key = .{ .position = 30 }, .text = resident.Text.fromDocument(&edit), .tight = true, .at = 125, .step = .ok },
+                .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 },
+            });
+            try window.toggleGroup(.{ .position = 20 });
+            if (open) window.opened = try window.opened.update(.{ .toggle = .{ .position = 20 } });
+            var anchor: Feed = .{};
+            var unused: u8 = 0;
+            var view: Self = .{
+                .window = window,
+                .anchor = &anchor,
+                .colour = colour,
+                .handler = .{ .userdata = &unused, .on_click = Actions.tool, .on_fold = Actions.fold, .on_notice = RetryClicks.notice, .on_scroll = RetryClicks.scroll },
+            };
+            view.present(.{ .caps = .{ .width = .unicode, .depth = if (colour) .direct else .none, .unicode = unicode } });
+            var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+            defer arena.deinit();
+            var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+            const screen = stepScreen(clip, open);
+
+            const initial = try drawStepClip(&view, arena.allocator(), width, clip, open);
+            if (clip != .top) try std.testing.expectEqualStrings(if (open) (if (unicode) "▾" else "v") else (if (unicode) "›" else ">"), testCell(initial, screen.step_start, 2));
+            for (screen.step_start..screen.step_end) |row| {
+                const heading_row = if (clip == .top) row + 2 else row - 2;
+                if (heading_row < heading_chars.len) try std.testing.expectEqualStrings(heading_chars[heading_row], testCell(initial, row, text_col));
+            }
+            if (colour and open and clip != .top) try std.testing.expectEqual(selection, initial.readCell(0, @intCast(screen.step_start)).style.bg);
+
+            try view.widget().handleEvent(&ctx, .mouse_enter);
+            for (screen.step_start..screen.step_end) |pointed| {
+                try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(pointed), .col = 8, .button = .none, .mods = .{}, .type = .motion } });
+                const hovered = try drawStepClip(&view, arena.allocator(), width, clip, open);
+                for (0..hovered.size.height) |row| for (0..width) |col| {
+                    const before = initial.readCell(@intCast(col), @intCast(row)).style;
+                    const after = hovered.readCell(@intCast(col), @intCast(row)).style;
+                    if (row >= screen.step_start and row < screen.step_end) {
+                        if (!colour) try std.testing.expect(!std.meta.eql(before, after)) else if (open) try std.testing.expectEqual(before.bg, after.bg) else try std.testing.expectEqual(hover, after.bg);
+                    } else if (screen.output == null or row != screen.output.?) try std.testing.expect(std.meta.eql(before, after));
+                };
+            }
+            if (screen.header) |header| {
+                try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = @intCast(header), .col = 8, .button = .none, .mods = .{}, .type = .motion } });
+                const on_header = try drawStepClip(&view, arena.allocator(), width, clip, open);
+                for (0..on_header.size.height) |row| for (0..width) |col| {
+                    const before = initial.readCell(@intCast(col), @intCast(row)).style;
+                    const after = on_header.readCell(@intCast(col), @intCast(row)).style;
+                    if (row == header) {
+                        if (!colour) try std.testing.expect(!std.meta.eql(before, after)) else try std.testing.expectEqual(hover, after.bg);
+                    } else try std.testing.expect(std.meta.eql(before, after));
+                };
+            }
+        };
     }
-    try view.widget().handleEvent(&ctx, .{ .mouse = .{ .row = header, .col = 8, .button = .none, .mods = .{}, .type = .motion } });
-    const on_header = try testFrame(&view, arena.allocator(), width, 6);
-    try std.testing.expectEqual(hover, on_header.readCell(8, header).style.bg);
-    for (step) |row| try std.testing.expect(!std.meta.eql(hover, on_header.readCell(8, row).style.bg));
 }
 
 test "FeedView steps fold: a header click or Ctrl-O opens the group and a step click reports that step" {

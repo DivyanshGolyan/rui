@@ -1235,6 +1235,37 @@ test "SUI-173 only a row's tagged leader hangs and quotes its wrapped lines, wha
     };
 }
 
+test "a copied tool heading's text starts at its copied span, and its wrapped rows hang under that text, with or without a leader, for every marker and width" {
+    inline for (.{ "  › ", "  > ", "  ▾ ", "  v " }) |marker| inline for (.{ false, true }) |leader| {
+        // The heading's text is the leader's glyph and space (when it has one) then the words.
+        const source_heading = if (leader) comptime lead("✓") ++ " alpha bravo charlie delta echo" else "alpha bravo charlie delta echo";
+        const plain = if (leader) "✓ alpha bravo charlie delta echo" else "alpha bravo charlie delta echo";
+        const indent = if (leader) "      " else "    ";
+        const head = if (leader) "✓ " else "";
+        const cases = [_]struct { width: u16, rows: []const []const u8 }{
+            .{ .width = 40, .rows = &.{marker ++ head ++ "alpha bravo charlie delta echo"} },
+            .{ .width = 28, .rows = &.{ marker ++ head ++ "alpha bravo charlie", indent ++ "delta echo" } },
+            .{ .width = 20, .rows = &.{ marker ++ head ++ "alpha bravo", indent ++ "charlie delta", indent ++ "echo" } },
+        };
+        for (cases) |case| {
+            errdefer std.debug.print("marker={s} leader={} width={}\n", .{ marker, leader, case.width });
+            var source: Sized(256, true) = .{};
+            try source.append(tool_fold.heading_marker ++ source_heading ++ "\n");
+            try source.prepare();
+            var copy: Sized(256, true) = .{};
+            const at = copy.copyHeading(&source, 0, marker, &.{});
+            // The copied span starts right after the given marker (behind the source's own marker bytes) and covers exactly the heading's text, then the line's newline.
+            try std.testing.expectEqualStrings(marker, copy.text()[at - marker.len .. at]);
+            try std.testing.expectEqualStrings(plain ++ "\n", copy.text()[at..]);
+            var screen: TestScreen = undefined;
+            const drawn = copy.draw(screen.window(case.width, 6), .{}, true, false, .{}, .{});
+            try std.testing.expectEqual(case.rows.len, drawn.rows);
+            var storage: [128]u8 = undefined;
+            for (case.rows, 0..) |want, row| try std.testing.expectEqualStrings(want, screen.row(@intCast(row), &storage));
+        }
+    };
+}
+
 test "vaxis wraps reading text at words with hanging indentation" {
     var view: Sized(256, true) = .{};
     try view.append(comptime "  The plain rui command isn't on PATH\n0123456789abcdef next\n" ++ lead("›") ++ " a longword\n  supercalifragilistic x\n" ++ lead("◝") ++ " one two three four\n中中中中中中中中Z\n  " ++ lead("│") ++ " alpha beta gamma");
