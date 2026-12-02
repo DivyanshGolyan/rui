@@ -1324,7 +1324,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
         .tail = chrome.activityWidget(),
         .latest_ending = self.live.latest_ending,
         .retry_actionable = self.retryable() != null,
-        .steps_running = self.live.work.state.progress() != null,
     });
     const send = session_chrome.send(original_presentation.status, original_presentation.in_flight);
     var chrome_view: SessionChrome.View = .{
