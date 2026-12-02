@@ -308,8 +308,8 @@ pub fn pump(io: std.Io) void {
 }
 '''
         self.assertEqual(zig_sleep_ordering(ZIG_POLL_HELPER[0], helper), {(ZIG_POLL_HELPER[0], "pump"): 1})
-        self.assertEqual(zig_sleep_ordering("src/h2/tests.zig", helper), {
-            ("src/h2/tests.zig", "waitUntil"): 1, ("src/h2/tests.zig", "pump"): 1})
+        self.assertEqual(zig_sleep_ordering("src/http/tests.zig", helper), {
+            ("src/http/tests.zig", "waitUntil"): 1, ("src/http/tests.zig", "pump"): 1})
 
     def test_python_sleeps_count_everywhere_but_the_poll_helper(self):
         source = '''
@@ -354,9 +354,10 @@ class Handler:
         base = subprocess.run(["git", "-C", str(ROOT), "merge-base", "HEAD", "origin/main"],
                               capture_output=True, text=True, check=True).stdout.strip()
         sources = dict(review_base_sources())
-        self.assertIn("src/h2/tests.zig", sources)
-        self.assertEqual(sources["src/h2/tests.zig"], subprocess.run(
-            ["git", "-C", str(ROOT), "show", f"{base}:src/h2/tests.zig"],
+        self.assertTrue(sources)
+        path = min(sources)
+        self.assertEqual(sources[path], subprocess.run(
+            ["git", "-C", str(ROOT), "show", f"{base}:{path}"],
             capture_output=True, text=True, check=True).stdout)
 
     def test_review_base_ceiling_keeps_the_allowance_of_a_sleep_a_rule_change_moved(self):

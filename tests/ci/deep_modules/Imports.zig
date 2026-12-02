@@ -130,6 +130,6 @@ test "joinPath resolves . and .." {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     try std.testing.expectEqualStrings("src/b.zig", try joinPath(arena.allocator(), "src", "./x/../b.zig"));
-    try std.testing.expectEqualStrings("src/cli.zig", try joinPath(arena.allocator(), "src/h2", "../cli.zig"));
+    try std.testing.expectEqualStrings("src/cli.zig", try joinPath(arena.allocator(), "src/http", "../cli.zig"));
     try std.testing.expectEqualStrings("cli.zig", try joinPath(arena.allocator(), "", "cli.zig"));
 }

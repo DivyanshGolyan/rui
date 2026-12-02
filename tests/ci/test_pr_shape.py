@@ -271,10 +271,12 @@ class ScreenEvidenceTest(unittest.TestCase):
 
     def test_base_archive_preserves_deleted_ui_edges_and_binary_embeds(self):
         archive = io.BytesIO()
-        sources = {"src/Overview.zig": b'const view = @import("removed_screen.zig");\n',
+        sources = {"src/Overview.zig": b'const view = @import("removed_screen.zig");\nconst old = @import("old");\n',
                    "src/removed_screen.zig": b'const image = @embedFile("image.bin");\n',
                    "src/image.bin": b"\xff\x80",
-                   "src/logic_tests.zig": b"const cores = .{\n};\n"}
+                   "src/old/old.zig": b"",
+                   "src/logic_tests.zig": b"const cores = .{\n};\n",
+                   "tests/ci/select_tests.py": b'OLD = "src/old/old.zig"\nMODULES = {"old": OLD}\nPACKAGES = {"std"}\n'}
         with tarfile.open(fileobj=archive, mode="w") as tree:
             for name, data in sources.items():
                 entry = tarfile.TarInfo(name)
@@ -284,6 +286,7 @@ class ScreenEvidenceTest(unittest.TestCase):
             paths = pr_shape.revision_ui_paths.__wrapped__("deleted-ui-base")
         self.assertIn("src/removed_screen.zig", paths)
         self.assertIn("src/image.bin", paths)
+        self.assertIn("src/old/old.zig", paths)
 
 
 class PrShapeMainTest(unittest.TestCase):

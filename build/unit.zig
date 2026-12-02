@@ -13,7 +13,7 @@ pub const UnitRoot = struct {
     filter: ?[]const u8 = null,
     filtered_only: bool = false,
 
-    pub const Id = enum { native, store, filtered, deadline, logic, parser_seed, parser_llvm, h2, pg, mysql, native_pair };
+    pub const Id = enum { native, store, filtered, deadline, logic, parser_seed, parser_llvm, http, pg, mysql, native_pair };
 };
 
 pub const roots = [_]UnitRoot{
@@ -24,7 +24,7 @@ pub const roots = [_]UnitRoot{
     .{ .id = .logic, .name = "test", .source = "src/logic_tests.zig", .target = "test-logic-only" },
     .{ .id = .parser_seed, .name = "parser-fuzz", .source = "src/parser_fuzz_tests.zig", .target = "fuzz-parsers" },
     .{ .id = .parser_llvm, .name = "parser-fuzz-llvm", .source = "src/parser_fuzz_tests.zig", .target = "fuzz-parsers" },
-    .{ .id = .h2, .name = "test", .source = "src/h2/h2.zig", .target = "test-h2" },
+    .{ .id = .http, .name = "test", .source = "src/http/http.zig", .target = "test-http" },
     .{ .id = .pg, .name = "test", .source = "src/store/wire/pg.zig", .target = "test-pg" },
     .{ .id = .mysql, .name = "rui-mysql-wire-test", .source = "tests/integration/mysql_wire_test.zig", .target = "mysql-wire-integration" },
 };
@@ -44,11 +44,11 @@ pub const compositions = [_]Composition{
     .{ .gate = "test-logic", .items = &.{ .logic, .parser_seed }, .parts = &.{.all} },
     .{ .gate = "test-logic-only", .items = &.{.logic}, .parts = &.{.all} },
     .{ .gate = "fuzz-parsers", .items = &.{.parser_llvm}, .parts = &.{.all} },
-    .{ .gate = "test-h2", .items = &.{.h2}, .parts = &.{.all} },
+    .{ .gate = "test-http", .items = &.{.http}, .parts = &.{.all} },
     .{ .gate = "test-pg", .items = &.{.pg}, .parts = &.{.all} },
     .{ .gate = "mysql-wire-integration", .items = &.{.mysql}, .parts = &.{.all} },
-    .{ .gate = "check", .items = &.{ .native_pair, .h2, .pg }, .parts = &.{.all} },
-    .{ .gate = "check-full", .items = &.{ .native_pair, .h2, .pg }, .parts = &.{ .all, .execution } },
+    .{ .gate = "check", .items = &.{ .native_pair, .http, .pg }, .parts = &.{.all} },
+    .{ .gate = "check-full", .items = &.{ .native_pair, .http, .pg }, .parts = &.{ .all, .execution } },
 };
 
 pub fn root(id: UnitRoot.Id) UnitRoot {

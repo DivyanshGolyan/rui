@@ -1,7 +1,7 @@
 const std = @import("std");
 const c = @import("h2_c");
 const openssl = @import("tls_client").c;
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const policy = @import("policy.zig");
 const Record = @import("Stream.zig");
 const Origin = @import("Origin.zig");
@@ -36,8 +36,8 @@ pub fn start(self: *H2Session, env: *const Env, wire: *Wire) Env.Report {
     self.session = session;
     const settings = [_]c.nghttp2_settings_entry{
         .{ .settings_id = c.NGHTTP2_SETTINGS_ENABLE_PUSH, .value = 0 },
-        .{ .settings_id = c.NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = h2.stream_window_bytes },
-        .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, .value = h2.max_field_block_bytes },
+        .{ .settings_id = c.NGHTTP2_SETTINGS_INITIAL_WINDOW_SIZE, .value = http.stream_window_bytes },
+        .{ .settings_id = c.NGHTTP2_SETTINGS_MAX_HEADER_LIST_SIZE, .value = http.max_field_block_bytes },
     };
     if (c.nghttp2_submit_settings(session, c.NGHTTP2_FLAG_NONE, &settings, settings.len) != 0)
         return self.finish(.drained, .local_failure);
@@ -47,7 +47,7 @@ pub fn start(self: *H2Session, env: *const Env, wire: *Wire) Env.Report {
 pub fn receive(self: *H2Session, wire: *Wire) Env.Report {
     const buffer = &self.env.scratch.read_buffer;
     var total: usize = 0;
-    while (total < h2.read_allowance_bytes) {
+    while (total < http.read_allowance_bytes) {
         const bytes = switch (wire.readSome(buffer)) {
             .bytes => |count| buffer[0..count],
             .again => return self.finish(.drained, null),
@@ -150,7 +150,7 @@ pub const Head = struct {
     record: ?*Record = null,
     status: u16 = 0,
     bytes: usize = 0,
-    fields: std.ArrayList(h2.Field) = .empty,
+    fields: std.ArrayList(http.Field) = .empty,
     refs: std.ArrayList(*c.nghttp2_rcbuf) = .empty,
 };
 
@@ -161,12 +161,12 @@ fn violate(self: *H2Session) void {
 
 fn sizeWindow(self: *H2Session) void {
     const carried: u64 = @min(self.peer_max_streams, self.env.stream_capacity);
-    const window: i32 = @intCast(@min(@as(u64, h2.stream_window_bytes) * @max(carried, 1), std.math.maxInt(i32)));
+    const window: i32 = @intCast(@min(@as(u64, http.stream_window_bytes) * @max(carried, 1), std.math.maxInt(i32)));
     self.check(c.nghttp2_session_set_local_window_size(self.session, c.NGHTTP2_FLAG_NONE, 0, window));
 }
 
 pub fn submit(self: *H2Session, record: *Record, origin: *const Origin, path: []const u8) ?i32 {
-    var nva: [h2.max_fields + 6]c.nghttp2_nv = undefined;
+    var nva: [http.max_fields + 6]c.nghttp2_nv = undefined;
     const borrowed: u8 = c.NGHTTP2_NV_FLAG_NO_COPY_NAME | c.NGHTTP2_NV_FLAG_NO_COPY_VALUE;
     nva[0] = nv(":method", if (record.flags.get) "GET" else "POST", borrowed);
     nva[1] = nv(":scheme", switch (origin.scheme) {
@@ -377,7 +377,7 @@ fn onHeader(
     if (name.len > 0 and name[0] == ':') return 0;
     self.head.bytes += name.len + value.len;
     const allocator = self.env.allocator;
-    if (self.head.bytes > h2.max_field_block_bytes) {
+    if (self.head.bytes > http.max_field_block_bytes) {
         self.releaseHead();
         self.endOpen(record, .rejected_headers);
         return 0;

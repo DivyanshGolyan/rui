@@ -321,7 +321,7 @@ fn configureTransportWithIdentity(
     const os = useOs(b, compile.root_module);
     const tls_client = addTlsClient(b, target, optimize, maybe_pinned, url, os) orelse return;
     compile.root_module.addImport("tls_client", tls_client);
-    compile.root_module.addImport("h2", addH2(b, target, optimize, maybe_pinned, test_poll, tls_client, http1));
+    compile.root_module.addImport("http", addHttp(b, target, optimize, maybe_pinned, test_poll, tls_client, http1));
 }
 
 pub fn addTestPoll(b: *std.Build) *std.Build.Module {
@@ -353,6 +353,18 @@ pub fn addHttp1Root(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.
     const module = addHttp1(b);
     module.resolved_target = target;
     module.optimize = .ReleaseSafe;
+    return module;
+}
+
+/// A module rooted at a `src/` file that reaches `host_settings.zig` outside the product build, such as an
+/// integration client. The named imports that file needs are listed here once, so every such module gains a new one
+/// together instead of each hand-listed set breaking separately.
+pub fn addSettingsReader(b: *std.Build, root: []const u8, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = .ReleaseSafe });
+    configurePosix(b, module);
+    module.addImport("url", addUrl(b));
+    module.addImport("mysql_limits", addMysqlLimits(b));
+    module.addImport("http1", addHttp1(b));
     return module;
 }
 
@@ -419,7 +431,7 @@ pub fn addTlsClient(
     return module;
 }
 
-pub fn addH2(
+pub fn addHttp(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
@@ -429,7 +441,7 @@ pub fn addH2(
     http1: *std.Build.Module,
 ) *std.Build.Module {
     const module = b.createModule(.{
-        .root_source_file = b.path("src/h2/h2.zig"),
+        .root_source_file = b.path("src/http/http.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,

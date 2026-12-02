@@ -260,6 +260,26 @@ def cmd_build(args):
             die(f"upgrade actor build failed; see {build / 'upgrade-build.log'}")
         shutil.copy2(actor_source / "zig-out/bin/rui-upgrade-release-fixture", actor)
         record["upgrade_actor"] = {"binary": str(actor), "sha256": sha256(actor), "sha": sha, "tree": tree}
+    def finish(record):
+        # Every successful pinned exit lands here. The binaries, screen library and upgrade actor now live in the
+        # build directory; the pinned checkout's compile cache and outputs (about 0.8 GB per commit) only fill the
+        # disk. The checkout stays, because recipes are read from it. A current-checkout build is the person's own.
+        if not here:
+            # The recorded source is the checkout every compile for this build ran in, the first build and any later
+            # upgrade actor alike, even when this call named another clean checkout of the same commit.
+            compiled_in = pathlib.Path(record["source"])
+            for scratch in (compiled_in / ".zig-cache", compiled_in / "zig-out"):
+                if not scratch.exists():
+                    continue
+                try:
+                    shutil.rmtree(scratch)
+                except OSError as error:
+                    # The copied build is complete and usable; only the disk saving is lost, so say so and go on.
+                    print(f"verify-rui: warning: could not remove build scratch {scratch}: {error}; delete it by hand",
+                          file=sys.stderr)
+        manifest.write_text(json.dumps(record, indent=1) + "\n")
+        print(json.dumps(record, indent=1))
+
     if manifest.exists() and not args.force:
         record = json.loads(manifest.read_text())
         if record.get("sha") != sha:
@@ -273,8 +293,7 @@ def cmd_build(args):
                 ensure_upgrade(record)
                 if here:
                     check_source()
-                manifest.write_text(json.dumps(record, indent=1) + "\n")
-            print(json.dumps(record, indent=1))
+            finish(record)
             return
     build.mkdir(parents=True, exist_ok=True)
     manifest.unlink(missing_ok=True)
@@ -311,8 +330,7 @@ def cmd_build(args):
         check_source()
     elif release_tag(source) != tag:
         die("build source changed since the build was identified")
-    manifest.write_text(json.dumps(record, indent=1) + "\n")
-    print(json.dumps(record, indent=1))
+    finish(record)
 
 
 def upgrade_actor(build):

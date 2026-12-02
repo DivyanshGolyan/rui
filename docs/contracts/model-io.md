@@ -220,7 +220,7 @@ Unconfirmed scratch reclamation keeps custody and blocks unsafe reuse.
 Preparation writes the complete request into charged scratch before transport can consume it, streaming large strings, opaque objects and unknown open fields.
 Source integrity, output completion and scratch sealing must succeed before the atomic transport handoff, and no partial failure exposes an incomplete request.
 
-Model transport is Rui's own HTTP/2 client in `src/h2/` on pinned nghttp2 and OpenSSL, a separate build module that imports nothing from Rui.
+Model transport is Rui's own HTTP/2 client in `src/http/` on pinned nghttp2 and OpenSSL, a separate build module that imports nothing from Rui.
 TLS settings and trust loading shared with the Store's Postgres and MySQL wire live in `src/tls_client/`, so the Store does not depend on HTTP/2.
 Each Attempt owns its stream, sealed request file and capture; a connection, TLS session or stream has no semantic authority, and concurrent Attempts to one origin share a lazily opened pool.
 

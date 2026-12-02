@@ -177,7 +177,7 @@ class BuildWiringTest(unittest.TestCase):
         self.assertIn('if (full_execution != .units and unit_module.includes("check-full", check_part, .native_pair))', gate)
         self.assertEqual(re.findall(r"native_gate\.dependOn\(([^;]+)\);", gate), ["&units.run_renderer_allocation.step", "&units.run_os_tests.step"])
         for row in build_files.unit_roots():
-            if row["name"] in ("unit-native", "unit-store") or row["source"] in ("src/h2/h2.zig", "src/store/wire/pg.zig"):
+            if row["name"] in ("unit-native", "unit-store") or row["source"] in ("src/http/http.zig", "src/store/wire/pg.zig"):
                 self.assertIn(("check-full", "all"), row["owners"])
                 self.assertIn(("check-full", "execution"), row["owners"])
                 self.assertNotIn(("check-full", "callers"), row["owners"])
