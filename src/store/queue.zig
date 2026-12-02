@@ -279,7 +279,6 @@ const Probe = struct {
     io: std.Io,
     log: [32]u8 = undefined,
     len: std.atomic.Value(usize) = .init(0),
-    lost: bool = false,
 
     fn note(self: *Probe, mark: u8) error{ Refused, StoreFenced }!void {
         self.log[self.len.fetchAdd(1, .monotonic)] = mark;
@@ -297,17 +296,10 @@ const Probe = struct {
         }
     }
 
-    fn lose(self: *Probe, queue: *Queue) void {
-        queue.write(note, .{ self, 'e' }) catch |err| switch (err) {
-            error.StoreFenced => self.lost = true,
-            else => unreachable,
-        };
-    }
-
-    fn loseRead(self: *Probe, queue: *Queue) void {
-        queue.run(note, .{ self, 'q' }) catch |err| switch (err) {
-            error.StoreFenced => self.lost = true,
-            else => unreachable,
+    fn attempt(self: *Probe, queue: *Queue, how: enum { read, write }, answer: *error{ Refused, StoreFenced }!void) void {
+        answer.* = switch (how) {
+            .read => queue.run(note, .{ self, 'q' }),
+            .write => queue.write(note, .{ self, 'e' }),
         };
     }
 
@@ -447,11 +439,12 @@ test "writes queued behind the holder share one batch and hear it fail together"
     batches.closes = false;
     batches.fail = true;
     try queue.callHeld(Probe.note, .{ &probe, 'i' });
-    const lost = try std.Thread.spawn(.{}, Probe.lose, .{ &probe, &queue });
+    var write_answer: error{ Refused, StoreFenced }!void = undefined;
+    const lost = try std.Thread.spawn(.{}, Probe.attempt, .{ &probe, &queue, .write, &write_answer });
     waitQueued(&queue, 1);
     queue.release();
     lost.join();
-    try std.testing.expect(probe.lost);
+    try std.testing.expectError(error.StoreFenced, write_answer);
     try std.testing.expectError(error.StoreFenced, queue.write(Probe.note, .{ &probe, 'f' }));
 }
 
@@ -523,15 +516,16 @@ test "commits settle once someone outside the deferring thread hears them, and a
     batches.settlement = .failed;
     try queue.write(Probe.note, .{ &probe, 'd' });
     try std.testing.expectEqual(@as(u32, 3), batches.settles);
-    const lost = try std.Thread.spawn(.{}, Probe.lose, .{ &probe, &queue });
+    var write_answer: error{ Refused, StoreFenced }!void = undefined;
+    const lost = try std.Thread.spawn(.{}, Probe.attempt, .{ &probe, &queue, .write, &write_answer });
     lost.join();
-    try std.testing.expect(probe.lost);
+    try std.testing.expectError(error.StoreFenced, write_answer);
     try std.testing.expectEqualStrings("aroohjde", probe.logged());
 
-    probe.lost = false;
-    const lost_read = try std.Thread.spawn(.{}, Probe.loseRead, .{ &probe, &queue });
+    var read_answer: error{ Refused, StoreFenced }!void = undefined;
+    const lost_read = try std.Thread.spawn(.{}, Probe.attempt, .{ &probe, &queue, .read, &read_answer });
     lost_read.join();
-    try std.testing.expect(probe.lost);
+    try std.testing.expectError(error.StoreFenced, read_answer);
     try std.testing.expectEqualStrings("aroohjde", probe.logged());
 }
 
