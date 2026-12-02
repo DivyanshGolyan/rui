@@ -79,6 +79,56 @@ pub const Review = struct {
     applicable: bool,
 };
 
+pub const Metadata = struct {
+    title: ?Identity = null,
+    body: ?Identity = null,
+    labels: ?[]const u64 = null,
+    assignees: ?[]const u64 = null,
+    milestone: ?Milestone = null,
+    locked: ?bool = null,
+    base: ?Base = null,
+    mergeable: ?bool = null,
+    merge_state: ?MergeState = null,
+    auto_merge: ?AutoMerge = null,
+    queue: ?QueueMembership = null,
+
+    fn eventCapacity(self: *const Metadata, next: *const Metadata) usize {
+        const scalar_events = 8;
+        const queue_replacement_events = 2;
+        return scalar_events + queue_replacement_events +
+            setChangeCapacity(self.labels, next.labels) + setChangeCapacity(self.assignees, next.assignees);
+    }
+
+    fn setChangeCapacity(before: ?[]const u64, after: ?[]const u64) usize {
+        const old = before orelse return 0;
+        const seen = after orelse return 0;
+        return old.len + seen.len;
+    }
+};
+
+pub const MetadataSets = struct {
+    labels: [observation_page_size]u64 = undefined,
+    assignees: [observation_page_size]u64 = undefined,
+};
+
+pub const Milestone = union(enum) { none, id: u64 };
+pub const MergeState = enum { behind, blocked, clean, dirty, draft, has_hooks, unstable };
+pub const AutoMerge = enum { disabled, merge, squash, rebase };
+
+pub const QueueState = enum { awaiting_checks, locked, mergeable, queued, unmergeable };
+pub const QueueEntry = struct { id: Identity, state: QueueState };
+pub const QueueMembership = union(enum) { absent, entry: QueueEntry };
+
+pub const Base = struct {
+    repository_id: u64,
+    ref: Identity,
+    sha: Digest,
+
+    pub fn sameTarget(self: Base, other: Base) bool {
+        return self.repository_id == other.repository_id and std.mem.eql(u8, &self.ref, &other.ref);
+    }
+};
+
 pub const Observation = struct {
     observed_at: i64,
     head_before: Digest,
@@ -90,6 +140,7 @@ pub const Observation = struct {
     reviews: []const Review,
     reviews_coverage: Coverage,
     review_requested: bool,
+    metadata: Metadata = .{},
 };
 
 fn newer(time: i64, id: u64, other_time: i64, other_id: u64) bool {
@@ -141,6 +192,8 @@ pub const Outcome = enum {
     }
 };
 
+const SetChange = struct { id: u64, membership: enum { added, removed } };
+
 pub const Change = struct {
     observed_at: i64,
     head: Digest,
@@ -149,6 +202,19 @@ pub const Change = struct {
         lifecycle_changed: Lifecycle,
         check_changed: struct { check: Check, previous: ?CheckState },
         reviews_changed: Reviews,
+        title_edited: void,
+        description_edited: void,
+        label_changed: SetChange,
+        assignee_changed: SetChange,
+        milestone_changed: Milestone,
+        conversation_lock_changed: bool,
+        base_retargeted: struct { repository_id: u64, ref: Identity },
+        conflict_changed: enum { appeared, cleared },
+        merge_state_changed: MergeState,
+        auto_merge_changed: AutoMerge,
+        queue_entry_added: QueueEntry,
+        queue_entry_state_changed: QueueEntry,
+        queue_entry_removed: Identity,
     },
 };
 
@@ -170,6 +236,8 @@ pub const Watch = struct {
     allocator: std.mem.Allocator,
     pull: ?struct { head: Digest, lifecycle: Lifecycle } = null,
     reviews: ?Reviews = null,
+    metadata: Metadata = .{},
+    metadata_sets: ?*MetadataSets = null,
     runs_seeded: bool = false,
     runs: std.StringHashMap(RunState),
     run_keys: std.heap.ArenaAllocator,
@@ -181,6 +249,7 @@ pub const Watch = struct {
     next: usize = 0,
     ending: ?End = null,
     failures: u8 = 0,
+    poll_hold_ms: u64 = 0,
 
     // At most one sample per minute in production, with bounded pages per sample.
     const max_source_history = 61 * observation_page_size * observation_page_limit;
@@ -194,7 +263,7 @@ pub const Watch = struct {
         expired,
         retry_report,
         reported: Report,
-        observed: struct { observation: Observation, seen_at: i64, remaining_ms: u64 },
+        observed: struct { observation: Observation, seen_at: i64, remaining_ms: u64, retry_at: ?i64 = null },
         failed: struct { fault: Fault, retry_at: ?i64 = null, seen_at: i64, remaining_ms: u64 },
     };
 
@@ -220,6 +289,7 @@ pub const Watch = struct {
 
     pub fn deinit(self: *Watch) void {
         self.allocator.free(self.staged);
+        if (self.metadata_sets) |sets| self.allocator.destroy(sets);
         self.runs.deinit();
         self.run_keys.deinit();
         self.statuses.deinit();
@@ -249,6 +319,7 @@ pub const Watch = struct {
                 } });
                 self.observe(observation) catch return self.finish(.{ .outcome = .resource_exhausted });
                 self.failures = 0;
+                self.poll_hold_ms = if (observed.retry_at != null) self.backoffMs(observed.retry_at, observed.seen_at) else 0;
                 switch (observation.lifecycle) {
                     .closed => return self.finish(.{ .outcome = .closed }),
                     .merged => return self.finish(.{ .outcome = .merged }),
@@ -278,7 +349,10 @@ pub const Watch = struct {
         const change: Change = .{ .observed_at = observation.observed_at, .head = observation.head_after, .detail = undefined };
         const terminal = observation.lifecycle == .closed or observation.lifecycle == .merged;
         if (terminal and self.pull == null) return;
-        const capacity = observation.checks.len + 3;
+        if (self.metadata_sets == null and (observation.metadata.labels != null or observation.metadata.assignees != null)) {
+            self.metadata_sets = try self.allocator.create(MetadataSets);
+        }
+        const capacity = observation.checks.len + 3 + self.metadata.eventCapacity(&observation.metadata);
         if (capacity > self.staged.len) self.staged = try self.allocator.realloc(self.staged, capacity);
         if (self.pull) |old| {
             if (!std.mem.eql(u8, &old.head, &change.head)) {
@@ -298,6 +372,95 @@ pub const Watch = struct {
                 if (old != reviews) self.stage(change, .{ .reviews_changed = reviews });
             }
             self.reviews = reviews;
+        }
+        self.observeMetadata(change, &observation.metadata);
+    }
+
+    fn observeMetadata(self: *Watch, change: Change, seen: *const Metadata) void {
+        if (seen.base) |base| {
+            if (self.metadata.base) |old| if (!old.sameTarget(base))
+                self.stage(change, .{ .base_retargeted = .{ .repository_id = base.repository_id, .ref = base.ref } });
+            self.metadata.base = base;
+        }
+        if (seen.mergeable) |mergeable| {
+            if (self.metadata.mergeable) |old| if (old != mergeable)
+                self.stage(change, .{ .conflict_changed = if (mergeable) .cleared else .appeared });
+            self.metadata.mergeable = mergeable;
+        }
+        if (seen.merge_state) |state| {
+            if (self.metadata.merge_state) |old| if (old != state) self.stage(change, .{ .merge_state_changed = state });
+            self.metadata.merge_state = state;
+        }
+        if (seen.auto_merge) |mode| {
+            if (self.metadata.auto_merge) |old| if (old != mode) self.stage(change, .{ .auto_merge_changed = mode });
+            self.metadata.auto_merge = mode;
+        }
+        if (seen.title) |digest| {
+            if (self.metadata.title) |old| if (!std.mem.eql(u8, &old, &digest)) self.stage(change, .{ .title_edited = {} });
+            self.metadata.title = digest;
+        }
+        if (seen.body) |digest| {
+            if (self.metadata.body) |old| if (!std.mem.eql(u8, &old, &digest)) self.stage(change, .{ .description_edited = {} });
+            self.metadata.body = digest;
+        }
+        if (seen.labels) |ids| {
+            if (self.metadata.labels) |old| self.stageSetChanges(change, .label_changed, old, ids);
+            const retained = self.metadata_sets.?.labels[0..ids.len];
+            @memcpy(retained, ids);
+            self.metadata.labels = retained;
+        }
+        if (seen.assignees) |ids| {
+            if (self.metadata.assignees) |old| self.stageSetChanges(change, .assignee_changed, old, ids);
+            const retained = self.metadata_sets.?.assignees[0..ids.len];
+            @memcpy(retained, ids);
+            self.metadata.assignees = retained;
+        }
+        if (seen.milestone) |milestone| {
+            if (self.metadata.milestone) |old| if (!std.meta.eql(old, milestone)) self.stage(change, .{ .milestone_changed = milestone });
+            self.metadata.milestone = milestone;
+        }
+        if (seen.queue) |membership| self.observeQueue(change, membership);
+        if (seen.locked) |locked| {
+            if (self.metadata.locked) |old| if (old != locked) self.stage(change, .{ .conversation_lock_changed = locked });
+            self.metadata.locked = locked;
+        }
+    }
+
+    fn observeQueue(self: *Watch, change: Change, seen: QueueMembership) void {
+        if (self.metadata.queue) |previous| {
+            const old = if (previous == .entry) previous.entry else null;
+            const next = if (seen == .entry) seen.entry else null;
+            if (old != null and next != null and std.mem.eql(u8, &old.?.id, &next.?.id)) {
+                if (old.?.state != next.?.state) self.stage(change, .{ .queue_entry_state_changed = next.? });
+            } else {
+                if (old) |entry| self.stage(change, .{ .queue_entry_removed = entry.id });
+                if (next) |entry| self.stage(change, .{ .queue_entry_added = entry });
+            }
+        }
+        self.metadata.queue = seen;
+    }
+
+    fn stageSetChanges(self: *Watch, change: Change, kind: enum { label_changed, assignee_changed }, before: []const u64, after: []const u64) void {
+        var i: usize = 0;
+        var j: usize = 0;
+        while (i < before.len or j < after.len) {
+            const item: SetChange = item: {
+                if (j == after.len or (i < before.len and before[i] < after[j])) {
+                    defer i += 1;
+                    break :item .{ .id = before[i], .membership = .removed };
+                }
+                if (i == before.len or after[j] < before[i]) {
+                    defer j += 1;
+                    break :item .{ .id = after[j], .membership = .added };
+                }
+                i += 1;
+                j += 1;
+                continue;
+            };
+            self.stage(change, switch (kind) {
+                .label_changed => .{ .label_changed = item },
+                .assignee_changed => .{ .assignee_changed = item },
+            });
         }
     }
 
@@ -395,7 +558,7 @@ pub const Watch = struct {
     }
 
     fn polled(self: *const Watch) Decision {
-        return .{ .wait_ms = self.pacing.poll_ms + self.jitter(self.pacing.poll_jitter_ms) };
+        return .{ .wait_ms = @max(self.poll_hold_ms, self.pacing.poll_ms + self.jitter(self.pacing.poll_jitter_ms)) };
     }
 
     fn jitter(self: *const Watch, modulus: u64) u64 {
@@ -421,7 +584,19 @@ pub fn encodeOutcome(buffer: []u8, ending: Watch.End) error{NoSpaceLeft}![]const
             @tagName(value.detail), value.observed_at, &value.head,
         }) catch return error.NoSpaceLeft;
         switch (value.detail) {
-            .head_changed => {},
+            .head_changed, .title_edited, .description_edited => {},
+            .base_retargeted => |base| out.print(",\"repository_id\":{d},\"ref_id\":\"{x}\"", .{ base.repository_id, &base.ref }) catch return error.NoSpaceLeft,
+            .conflict_changed => |state| out.print(",\"conflict\":\"{s}\"", .{@tagName(state)}) catch return error.NoSpaceLeft,
+            .merge_state_changed => |state| out.print(",\"merge_state\":\"{s}\"", .{@tagName(state)}) catch return error.NoSpaceLeft,
+            .queue_entry_added, .queue_entry_state_changed => |entry| out.print(",\"entry_id\":\"{x}\",\"state\":\"{s}\"", .{ &entry.id, @tagName(entry.state) }) catch return error.NoSpaceLeft,
+            .queue_entry_removed => |id| out.print(",\"entry_id\":\"{x}\"", .{&id}) catch return error.NoSpaceLeft,
+            .auto_merge_changed => |mode| out.print(",\"auto_merge\":\"{s}\"", .{@tagName(mode)}) catch return error.NoSpaceLeft,
+            .label_changed, .assignee_changed => |item| out.print(",\"id\":{d},\"membership\":\"{s}\"", .{ item.id, @tagName(item.membership) }) catch return error.NoSpaceLeft,
+            .milestone_changed => |milestone| switch (milestone) {
+                .none => out.writeAll(",\"milestone_id\":null") catch return error.NoSpaceLeft,
+                .id => |id| out.print(",\"milestone_id\":{d}", .{id}) catch return error.NoSpaceLeft,
+            },
+            .conversation_lock_changed => |locked| out.writeAll(if (locked) ",\"locked\":true" else ",\"locked\":false") catch return error.NoSpaceLeft,
             .lifecycle_changed => |lifecycle| out.print(",\"lifecycle\":\"{s}\"", .{@tagName(lifecycle)}) catch return error.NoSpaceLeft,
             .reviews_changed => |reviews| out.print(",\"reviews\":\"{s}\"", .{@tagName(reviews)}) catch return error.NoSpaceLeft,
             .check_changed => |transition| {
@@ -726,4 +901,197 @@ test "PRW-62 the largest typed events fit both the watcher and Action value limi
     try std.testing.expect(encoded.len < max_resolution_bytes and encoded.len < action_limit);
     try std.testing.expectEqualStrings("{\"outcome\":\"changed\",\"event\":{\"kind\":\"check_changed\",\"observed_at\":-9223372036854775808,\"head_sha\":\"abababababababababababababababababababab\",\"source\":\"check_run\",\"id\":18446744073709551615,\"status\":\"completed\",\"conclusion\":\"startup_failure\",\"previous_status\":\"completed\",\"previous_conclusion\":\"action_required\"}}", encoded);
     try std.testing.expectError(error.NoSpaceLeft, encodeOutcome(buffer[0 .. encoded.len - 1], .{ .outcome = .changed, .change = change }));
+}
+
+test "PRW-203 the same head reports confirmed conflict, base target and GitHub merge state independently" {
+    var watch = Watch.init(std.testing.allocator, .{}, 0);
+    defer watch.deinit();
+    const head: Digest = @splat(1);
+    var event = sample(head, .open, &.{}, .complete);
+    const metadata = &event.observed.observation.metadata;
+    const base: Base = .{ .repository_id = 7, .ref = @splat(2), .sha = @splat(3) };
+    metadata.* = .{ .base = base, .mergeable = true, .merge_state = .blocked };
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.base.?.sha = @splat(4);
+    metadata.merge_state = .clean;
+    try std.testing.expectEqualDeep(@as(@FieldType(Change, "detail"), .{ .merge_state_changed = .clean }), (try expectReport(watch.step(event))).detail);
+    try std.testing.expect(watch.step(.{ .reported = .delivered }) == .wait_ms);
+    metadata.mergeable = false;
+    try std.testing.expectEqual(.appeared, (try expectReport(watch.step(event))).detail.conflict_changed);
+    try std.testing.expect(watch.step(.{ .reported = .delivered }) == .wait_ms);
+    metadata.* = .{};
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.* = .{ .base = base, .mergeable = true, .merge_state = .clean };
+    metadata.base.?.ref = @splat(5);
+    const retarget = try expectReport(watch.step(event));
+    try std.testing.expectEqual(head, retarget.head);
+    try std.testing.expectEqual(@as(u64, 7), retarget.detail.base_retargeted.repository_id);
+    try std.testing.expectEqual(metadata.base.?.ref, retarget.detail.base_retargeted.ref);
+    try std.testing.expectEqual(.cleared, (try expectReport(watch.step(.{ .reported = .delivered }))).detail.conflict_changed);
+    try std.testing.expect(watch.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.base.?.repository_id = 8;
+    try std.testing.expectEqual(@as(u64, 8), (try expectReport(watch.step(event))).detail.base_retargeted.repository_id);
+}
+
+test "PRW-204 complete metadata sets report individual membership changes through terminal delivery" {
+    var watch = Watch.init(std.testing.allocator, .{}, 0);
+    defer watch.deinit();
+    var event = sample(@splat(1), .open, &.{}, .complete);
+    const metadata = &event.observed.observation.metadata;
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.* = .{ .labels = &.{ 1, 3 }, .assignees = &.{ 9, 10 } };
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.* = .{};
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.* = .{ .labels = &.{ 2, 3 }, .assignees = &.{ 8, 10 } };
+    event.observed.observation.lifecycle = .merged;
+    var decision = watch.step(event);
+    const expected = [_]@FieldType(Change, "detail"){
+        .{ .label_changed = .{ .id = 1, .membership = .removed } },
+        .{ .label_changed = .{ .id = 2, .membership = .added } },
+        .{ .assignee_changed = .{ .id = 8, .membership = .added } },
+        .{ .assignee_changed = .{ .id = 9, .membership = .removed } },
+    };
+    const first = try expectReport(decision);
+    try std.testing.expect(watch.step(.{ .reported = .deferred }) == .retry_ms);
+    try std.testing.expectEqualDeep(first, try expectReport(watch.step(.retry_report)));
+    for (expected) |detail| {
+        try std.testing.expectEqualDeep(detail, (try expectReport(decision)).detail);
+        decision = watch.step(.{ .reported = .delivered });
+    }
+    try std.testing.expectEqual(Outcome.merged, decision.end.outcome);
+}
+
+test "PRW-205 scalar metadata emits typed values and keeps private digests out of the payload" {
+    var watch = Watch.init(std.testing.allocator, .{}, 0);
+    defer watch.deinit();
+    var event = sample(@splat(1), .open, &.{}, .complete);
+    const metadata = &event.observed.observation.metadata;
+    metadata.* = .{ .title = @splat(2), .body = @splat(3), .auto_merge = .disabled, .locked = false, .milestone = .none };
+    try std.testing.expect(watch.step(event) == .wait_ms);
+    metadata.* = .{ .title = @splat(4), .body = @splat(5), .auto_merge = .squash, .locked = true, .milestone = .{ .id = 10 } };
+    var decision = watch.step(event);
+    for ([_][]const u8{
+        "\"auto_merge\":\"squash\"",
+        "\"kind\":\"title_edited\"",
+        "\"kind\":\"description_edited\"",
+        "\"milestone_id\":10",
+        "\"locked\":true",
+    }) |field| {
+        const change = try expectReport(decision);
+        var buffer: [max_resolution_bytes]u8 = undefined;
+        const payload = try encodeOutcome(&buffer, .{ .outcome = .changed, .change = change });
+        try std.testing.expect(std.mem.indexOf(u8, payload, field) != null);
+        const decoded = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, payload, .{});
+        defer decoded.deinit();
+        const fields = decoded.value.object.get("event").?.object.count();
+        try std.testing.expectEqual(@as(usize, switch (change.detail) {
+            .title_edited, .description_edited => 3,
+            else => 4,
+        }), fields);
+        decision = watch.step(.{ .reported = .delivered });
+    }
+    try std.testing.expect(decision == .wait_ms);
+    metadata.* = .{ .auto_merge = .disabled, .locked = false, .milestone = .none };
+    try std.testing.expectEqual(.disabled, (try expectReport(watch.step(event))).detail.auto_merge_changed);
+    try std.testing.expectEqual(Milestone.none, (try expectReport(watch.step(.{ .reported = .delivered }))).detail.milestone_changed);
+    try std.testing.expectEqual(false, (try expectReport(watch.step(.{ .reported = .delivered }))).detail.conversation_lock_changed);
+    try std.testing.expect(watch.step(.{ .reported = .delivered }) == .wait_ms);
+}
+
+test "PRW-207 queue transitions retain the last confirmed entry across unavailable reads" {
+    var watcher = Watch.init(std.testing.allocator, .{}, 0);
+    defer watcher.deinit();
+    var input = sample(@splat(1), .open, &.{}, .complete);
+    const metadata = &input.observed.observation.metadata;
+    const first: QueueEntry = .{ .id = @splat(0x12), .state = .queued };
+    const active: QueueEntry = .{ .id = first.id, .state = .awaiting_checks };
+    const second: QueueEntry = .{ .id = @splat(0x34), .state = .queued };
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    metadata.queue = .absent;
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    metadata.queue = .{ .entry = first };
+    const added = try expectReport(watcher.step(input));
+    try std.testing.expectEqualDeep(first, added.detail.queue_entry_added);
+    var buffer: [max_resolution_bytes]u8 = undefined;
+    const payload = try encodeOutcome(&buffer, .{ .outcome = .changed, .change = added });
+    try std.testing.expect(std.mem.endsWith(u8, payload, "\"entry_id\":\"1212121212121212121212121212121212121212121212121212121212121212\",\"state\":\"queued\"}}"));
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    metadata.queue = null;
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    metadata.queue = .{ .entry = active };
+    try std.testing.expectEqualDeep(active, (try expectReport(watcher.step(input))).detail.queue_entry_state_changed);
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    metadata.queue = .{ .entry = second };
+    const removed = try expectReport(watcher.step(input));
+    try std.testing.expectEqual(first.id, removed.detail.queue_entry_removed);
+    try std.testing.expect(watcher.step(.{ .reported = .deferred }) == .retry_ms);
+    try std.testing.expectEqualDeep(removed, try expectReport(watcher.step(.retry_report)));
+    try std.testing.expectEqualDeep(second, (try expectReport(watcher.step(.{ .reported = .delivered }))).detail.queue_entry_added);
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    metadata.queue = .absent;
+    try std.testing.expectEqual(second.id, (try expectReport(watcher.step(input))).detail.queue_entry_removed);
+    try std.testing.expect(watcher.step(.{ .reported = .delivered }) == .wait_ms);
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+}
+
+test "PRW-208 optional rate limit preserves confirmed events and delays the next poll" {
+    var watcher = Watch.init(std.testing.allocator, .{}, 0);
+    defer watcher.deinit();
+    var input = sample(@splat(1), .open, &.{}, .complete);
+    input.observed.observation.metadata.mergeable = false;
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    input.observed.observation.metadata.mergeable = true;
+    input.observed.retry_at = input.observed.seen_at + 120;
+    try std.testing.expectEqual(.cleared, (try expectReport(watcher.step(input))).detail.conflict_changed);
+    try std.testing.expectEqual(@as(u64, 120_000), watcher.step(.{ .reported = .delivered }).wait_ms);
+    input.observed.retry_at = null;
+    try std.testing.expectEqual(@as(u64, 60_000), watcher.step(input).wait_ms);
+}
+
+test "PRW-210 one bounded observation stages all metadata changes and a queue replacement" {
+    comptime std.debug.assert(@sizeOf(Watch.Event) <= 1024);
+    var watcher = Watch.init(std.testing.allocator, .{}, 0);
+    defer watcher.deinit();
+    var ids: [observation_page_size]u64 = undefined;
+    for (&ids, 1..) |*id, number| id.* = number;
+    var input = sample(@splat(1), .open, &.{}, .complete);
+    input.observed.observation.metadata = .{
+        .base = .{ .repository_id = 1, .ref = @splat(2), .sha = @splat(3) },
+        .mergeable = false,
+        .merge_state = .dirty,
+        .auto_merge = .disabled,
+        .title = @splat(4),
+        .body = @splat(5),
+        .milestone = .none,
+        .locked = false,
+        .queue = .{ .entry = .{ .id = @splat(6), .state = .queued } },
+        .labels = &ids,
+        .assignees = &ids,
+    };
+    try std.testing.expect(watcher.step(input) == .wait_ms);
+    for (&ids) |*id| id.* += observation_page_size;
+    input.observed.observation.metadata = .{
+        .base = .{ .repository_id = 2, .ref = @splat(2), .sha = @splat(3) },
+        .mergeable = true,
+        .merge_state = .clean,
+        .auto_merge = .squash,
+        .title = @splat(7),
+        .body = @splat(8),
+        .milestone = .{ .id = 10 },
+        .locked = true,
+        .queue = .{ .entry = .{ .id = @splat(9), .state = .queued } },
+        .labels = &ids,
+        .assignees = &ids,
+    };
+    input.observed.observation.head_before = @splat(2);
+    input.observed.observation.head_after = @splat(2);
+    var decision = watcher.step(input);
+    try std.testing.expect((try expectReport(decision)).detail == .head_changed);
+    var count: usize = 0;
+    while (decision == .report) : (count += 1) decision = watcher.step(.{ .reported = .delivered });
+    try std.testing.expectEqual(@as(usize, 1 + 8 + 4 * observation_page_size + 2), count);
+    try std.testing.expect(decision == .wait_ms);
 }

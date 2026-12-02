@@ -4,6 +4,8 @@ const parse = @import("github_observation.zig");
 const transport = @import("github_transport.zig");
 const pressure = @import("github_watch_pressure.zig");
 const transport_policy = @import("transport_policy.zig");
+
+const optional_rate_retry_seconds = 60;
 const secrets = @import("secret_value.zig");
 
 pub const Budget = struct { context: *anyopaque, acquire: *const fn (*anyopaque) bool };
@@ -28,30 +30,9 @@ fn json(wiping: *secrets.WipingAllocator, response: anytype) !std.json.Parsed(st
 }
 
 fn responseStatus(response: anytype, now: i64, retry_at: *?i64) !void {
-    const limited = response.status == 429 or (response.status == 403 and (response.retry_after != null or (if (response.rate_remaining) |remaining| std.mem.eql(u8, remaining, "0") else false)));
+    const limited = response.status == 429 or (response.status == 403 and (response.retry_after != null or exhausted(response)));
     if (limited) {
-        var when = now;
-        if (response.retry_after) |header| {
-            if (transport_policy.parseRetryAfter(header, now)) |constraint| {
-                when = switch (constraint) {
-                    .delay_ms => |delay_ms| std.math.add(i64, now, @intCast(delay_ms / 1000)) catch std.math.maxInt(i64),
-                    .deadline_ms => |deadline_ms| @max(when, @divFloor(deadline_ms, 1000)),
-                };
-            } else if (header.len > 0) {
-                var digits_only = true;
-                for (header) |c| if (!std.ascii.isDigit(c)) {
-                    digits_only = false;
-                    break;
-                };
-                if (digits_only) when = std.math.maxInt(i64);
-            }
-        }
-        if (response.rate_reset) |header| {
-            if (std.fmt.parseInt(i64, header, 10)) |reset| {
-                when = @max(when, reset);
-            } else |_| {}
-        }
-        if (when > now) retry_at.* = @min(when, std.math.add(i64, now, watch.max_retry_seconds) catch std.math.maxInt(i64));
+        rateLimitHint(response, now, retry_at);
         return error.RateLimited;
     }
     if (response.status == 401) return error.AuthenticationFailed;
@@ -59,17 +40,52 @@ fn responseStatus(response: anytype, now: i64, retry_at: *?i64) !void {
     if (response.status != 200) return error.HttpFailure;
 }
 
-pub fn fetch(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, cache: *pressure.Cache, budget: *const Budget, retry_at: *?i64) !Result {
+fn rateLimitHint(response: anytype, now: i64, retry_at: *?i64) void {
+    var when = now;
+    if (response.retry_after) |header| {
+        if (transport_policy.parseRetryAfter(header, now)) |constraint| {
+            when = switch (constraint) {
+                .delay_ms => |delay_ms| std.math.add(i64, now, @intCast(delay_ms / 1000)) catch std.math.maxInt(i64),
+                .deadline_ms => |deadline_ms| @max(when, @divFloor(deadline_ms, 1000)),
+            };
+        } else if (header.len > 0) {
+            var digits_only = true;
+            for (header) |c| if (!std.ascii.isDigit(c)) {
+                digits_only = false;
+                break;
+            };
+            if (digits_only) when = std.math.maxInt(i64);
+        }
+    }
+    if (response.rate_reset) |header| {
+        if (std.fmt.parseInt(i64, header, 10)) |reset| {
+            when = @max(when, reset);
+        } else |_| {}
+    }
+    if (when > now) retry_at.* = @min(when, std.math.add(i64, now, watch.max_retry_seconds) catch std.math.maxInt(i64));
+}
+
+fn exhausted(response: anytype) bool {
+    return if (response.rate_remaining) |remaining| std.mem.eql(u8, remaining, "0") else false;
+}
+
+fn optionalRateLimit(response: anytype, now: i64, retry_at: *?i64) void {
+    rateLimitHint(response, now, retry_at);
+    if (retry_at.* == null) retry_at.* = now +| optional_rate_retry_seconds;
+}
+
+/// Metadata set slices in the result borrow `metadata_sets` until the next fetch.
+pub fn fetch(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, retry_at: *?i64) !Result {
     retry_at.* = null;
     var backend: Backend = .{ .cache = cache, .budget = budget, .login = login };
-    return fetchInternal(false, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, "", retry_at);
+    return fetchInternal(false, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, "", metadata_sets, retry_at);
 }
 
 pub const fetchForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) fetchLoopback else {};
-fn fetchLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, cache: *pressure.Cache, budget: *const Budget, retry_at: *?i64) !Result {
+fn fetchLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, retry_at: *?i64) !Result {
     retry_at.* = null;
     var backend: Backend = .{ .cache = cache, .budget = budget, .login = login };
-    return fetchInternal(true, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, origin, retry_at);
+    return fetchInternal(true, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, origin, metadata_sets, retry_at);
 }
 
 const Backend = struct {
@@ -88,7 +104,10 @@ const Backend = struct {
         errdefer response.deinit(allocator);
         if (response.status == 304) {
             const entry = cached orelse return error.InvalidResponse;
-            const copy = try pressure.clone(allocator, entry);
+            var copy = try pressure.clone(allocator, entry);
+            std.mem.swap(?[]u8, &copy.rate_remaining, &response.rate_remaining);
+            std.mem.swap(?[]u8, &copy.rate_reset, &response.rate_reset);
+            std.mem.swap(?[]u8, &copy.retry_after, &response.retry_after);
             response.deinit(allocator);
             return copy;
         }
@@ -104,9 +123,15 @@ const Backend = struct {
         }
         return response;
     }
+
+    fn readQueue(self: *Backend, comptime test_mode: bool, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8) !transport.Response {
+        if (!self.budget.acquire(self.budget.context)) return error.RequestBudgetExhausted;
+        if (comptime test_mode) return transport.readMergeQueueForTest(allocator, io, secret, pr, deadline, cancel, origin);
+        return transport.readMergeQueue(allocator, io, secret, pr, deadline, cancel);
+    }
 };
 
-fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, retry_at: *?i64) !Result {
+fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, metadata_sets: *watch.MetadataSets, retry_at: *?i64) !Result {
     var wiping: secrets.WipingAllocator = .{ .backing = allocator };
     var identity_response = try backend.get(test_mode, allocator, io, secret, .identity, deadline, cancel, origin, null);
     defer identity_response.deinit(allocator);
@@ -139,6 +164,17 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     defer last_json.deinit();
     const last = try parse.pull(last_json.value);
     if (!std.mem.eql(u8, &first.head, &last.head)) return error.HeadChanged;
+    var metadata = parse.metadata(last_json.value, metadata_sets);
+    if (last.lifecycle == .open or last.lifecycle == .draft) {
+        if (metadata.base) |base| {
+            const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+            if (exhausted(&last_response)) {
+                optionalRateLimit(&last_response, now, retry_at);
+            } else {
+                metadata.queue = try optionalQueue(test_mode, backend, allocator, io, secret, pr, last.head, base, deadline, cancel, origin, retry_at);
+            }
+        }
+    }
     return .{ .checks = check_buffer, .reviews = review_buffer, .observation = .{
         .observed_at = observed_at,
         .head_before = first.head,
@@ -150,7 +186,29 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
         .reviews = review_buffer[0..reviews.len],
         .reviews_coverage = if (reviews_complete) .complete else .partial,
         .review_requested = last.review_requested,
+        .metadata = metadata,
     } };
+}
+
+fn optionalQueue(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, head: watch.Digest, base: watch.Base, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, retry_at: *?i64) !?watch.QueueMembership {
+    if (cancel.load(.acquire)) return error.Cancelled;
+    if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return null;
+    var response = backend.readQueue(test_mode, allocator, io, secret, pr, deadline, cancel, origin) catch |err| switch (err) {
+        error.Cancelled => return err,
+        else => return null,
+    };
+    defer response.deinit(allocator);
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    responseStatus(&response, now, retry_at) catch |err| {
+        if (err == error.RateLimited and retry_at.* == null) retry_at.* = now +| optional_rate_retry_seconds;
+        return null;
+    };
+    if (exhausted(&response)) optionalRateLimit(&response, now, retry_at);
+    var wiping: secrets.WipingAllocator = .{ .backing = allocator };
+    var parsed = json(&wiping, &response) catch return null;
+    defer parsed.deinit();
+    if (parse.mergeQueueRateLimited(parsed.value)) optionalRateLimit(&response, now, retry_at);
+    return parse.mergeQueue(parsed.value, head, base) catch null;
 }
 
 const Kind = enum { runs, statuses, reviews };
@@ -329,6 +387,22 @@ const Fixture = struct {
     pr_calls: usize = 0,
     review_calls: usize = 0,
     check_calls: usize = 0,
+    queue_calls: usize = 0,
+    queue_response: ?Response = null,
+    queue_error: ?anyerror = null,
+    terminal: bool = false,
+    rest_exhausted: bool = false,
+    const base_fixture = "\"base\":{\"repo\":{\"id\":7},\"ref\":\"main\",\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"mergeable\":true";
+
+    fn readQueue(self: *Fixture, comptime _: bool, _: std.mem.Allocator, _: std.Io, secret: *const transport.Secret, pr: watch.PrKey, _: transport.Deadline, _: transport.Cancel, _: []const u8) !Response {
+        self.queue_calls += 1;
+        try std.testing.expectEqual(@as(usize, 2), self.pr_calls);
+        try std.testing.expectEqualStrings("bound-watch-credential", secret.bytes);
+        try std.testing.expectEqual(@as(u64, 1), pr.number);
+        if (self.queue_error) |err| return err;
+        return self.queue_response.?;
+    }
+
     fn get(self: *Fixture, comptime _: bool, _: std.mem.Allocator, _: std.Io, _: *const transport.Secret, endpoint: transport.Endpoint, _: transport.Deadline, _: transport.Cancel, _: []const u8, _: ?watch.Digest) anyerror!Response {
         const pr_a = "{\"head\":{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"state\":\"open\",\"draft\":false,\"merged_at\":null,\"requested_reviewers\":[],\"requested_teams\":[]}";
         const pr_b = "{\"head\":{\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"state\":\"open\",\"draft\":false,\"merged_at\":null,\"requested_reviewers\":[],\"requested_teams\":[]}";
@@ -336,6 +410,14 @@ const Fixture = struct {
             .identity => .{ .body = "{\"login\":\"Alice\"}" },
             .pr => blk: {
                 self.pr_calls += 1;
+                if (self.pr_calls == 2 and self.mode != .stale and self.queue_response != null) {
+                    if (self.terminal) break :blk .{ .body = "{\"head\":{\"sha\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"},\"state\":\"closed\",\"merged_at\":\"yes\",\"requested_reviewers\":[],\"requested_teams\":[]," ++ base_fixture ++ "}" };
+                    break :blk .{
+                        .body = pr_a[0 .. pr_a.len - 1] ++ "," ++ base_fixture ++ "}",
+                        .rate_remaining = if (self.rest_exhausted) "0" else null,
+                        .retry_after = if (self.rest_exhausted) "120" else null,
+                    };
+                }
                 break :blk .{ .body = if (self.mode == .stale and self.pr_calls == 2) pr_b else pr_a };
             },
             .check_runs => |request| blk: {
@@ -393,10 +475,11 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
     const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = 1 };
     const deadline = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
     var cancelled: std.atomic.Value(bool) = .init(false);
+    var metadata_sets: watch.MetadataSets = undefined;
     inline for (.{ Fixture.Mode.normal, .partial, .pages, .checks_limit, .oversized_page, .redirected }) |mode| {
         var fixture: Fixture = .{ .mode = mode, .full_page = full.items, .check_pages = &check_pages };
         var retry: ?i64 = null;
-        var result = try fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &retry);
+        var result = try fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &retry);
         defer result.deinit(allocator);
         const runs_coverage: watch.Coverage = if (mode == .checks_limit or mode == .oversized_page) .partial else .complete;
         const statuses_coverage: watch.Coverage = if (mode == .partial) .partial else .complete;
@@ -418,7 +501,7 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
             .unreachable_network => error.RequestFailed,
             else => unreachable,
         };
-        try std.testing.expectError(expected, fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &retry));
+        try std.testing.expectError(expected, fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &retry));
         if (mode == .rate_limited) try std.testing.expect(retry != null);
     }
 }
@@ -452,4 +535,67 @@ test "PRW-22 response parsing wipes decoded temporary data" {
     parsed.deinit();
     try std.testing.expect(observer.frees > 0);
     try std.testing.expect(observer.all_zero);
+}
+
+test "PRW-209 optional post-REST queue fetch preserves the mandatory observation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var token = "bound-watch-credential".*;
+    const secret: transport.Secret = .{ .bytes = &token };
+    const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = 1 };
+    const deadline: transport.Deadline = .fromNow(io, .{ .raw = .fromSeconds(60), .clock = .awake });
+    const expired = std.Io.Timestamp.fromNanoseconds(0).withClock(.awake);
+    var cancelled: std.atomic.Value(bool) = .init(false);
+    var metadata_sets: watch.MetadataSets = undefined;
+    const absent = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"baseRefName\":\"main\",\"mergeQueueEntry\":null}}}}";
+    const wrong_head = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"cccccccccccccccccccccccccccccccccccccccc\",\"baseRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"baseRefName\":\"main\",\"mergeQueueEntry\":null}}}}";
+    const wrong_base = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"baseRefOid\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\",\"baseRefName\":\"other\",\"mergeQueueEntry\":null}}}}";
+    const Case = struct {
+        response: Fixture.Response = .{ .body = absent },
+        err: ?anyerror = null,
+        calls: usize = 1,
+        has_queue: bool = false,
+        has_hint: bool = false,
+        rejected: ?anyerror = null,
+        stale: bool = false,
+        wrong_account: bool = false,
+        terminal: bool = false,
+        rest_exhausted: bool = false,
+        timed_out: bool = false,
+    };
+    for ([_]Case{
+        .{ .has_queue = true },
+        .{ .response = .{ .body = absent, .rate_remaining = "0" }, .has_queue = true, .has_hint = true },
+        .{ .response = .{ .status = 403, .body = "{}" } },
+        .{ .response = .{ .status = 401, .body = "{}" } },
+        .{ .response = .{ .status = 429, .body = "{}", .retry_after = "120" }, .has_hint = true },
+        .{ .response = .{ .body = "{\"errors\":[{\"type\":\"RATE_LIMITED\"}]}" }, .has_hint = true },
+        .{ .response = .{ .body = "{\"errors\":[{\"type\":\"FORBIDDEN\"}]}" } },
+        .{ .response = .{ .body = "not json" } },
+        .{ .response = .{ .body = wrong_head } },
+        .{ .response = .{ .body = wrong_base } },
+        .{ .err = error.Timeout },
+        .{ .err = error.RequestBudgetExhausted },
+        .{ .err = error.Cancelled, .rejected = error.Cancelled },
+        .{ .calls = 0, .stale = true, .rejected = error.HeadChanged },
+        .{ .calls = 0, .wrong_account = true, .rejected = error.IdentityMismatch },
+        .{ .calls = 0, .terminal = true },
+        .{ .calls = 0, .timed_out = true },
+        .{ .calls = 0, .rest_exhausted = true, .has_hint = true },
+    }) |case| {
+        var fixture: Fixture = .{ .mode = if (case.stale) .stale else .normal, .full_page = "", .queue_response = case.response, .queue_error = case.err, .terminal = case.terminal, .rest_exhausted = case.rest_exhausted };
+        var retry: ?i64 = null;
+        const result = fetchInternal(false, &fixture, allocator, io, &secret, if (case.wrong_account) "bob" else "alice", pr, 1, if (case.timed_out) expired else deadline, &cancelled, "", &metadata_sets, &retry);
+        if (case.rejected) |err| {
+            try std.testing.expectError(err, result);
+        } else {
+            var observed = try result;
+            defer observed.deinit(allocator);
+            try std.testing.expectEqual(@as(?bool, true), observed.observation.metadata.mergeable);
+            try std.testing.expectEqual(if (case.terminal) watch.Lifecycle.merged else .open, observed.observation.lifecycle);
+            try std.testing.expectEqual(if (case.has_queue) @as(?watch.QueueMembership, .absent) else null, observed.observation.metadata.queue);
+        }
+        try std.testing.expectEqual(case.calls, fixture.queue_calls);
+        try std.testing.expectEqual(case.has_hint, retry != null);
+    }
 }

@@ -1,3 +1,4 @@
+import hashlib
 import http.server
 import ipaddress
 import json
@@ -13,6 +14,8 @@ from host_process import HostDiagnostics, TestHTTPServer, dispose_all
 
 TOKEN = "rui-fixture-credential-should-never-be-persisted"
 FIRST_HEAD = "1" * 40
+BASE_SHA = "2" * 40
+QUEUE_ID = "fixture-private-queue-id"
 URL = "https://github.com/org/repo/pull/42"
 AMBIENT = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")
 
@@ -52,10 +55,12 @@ def gh_calls(directory):
 
 
 class GitHub(TestHTTPServer):
-    def __init__(self):
+    def __init__(self, *, queue=False):
         super().__init__(("127.0.0.1", 0), Handler)
         self.rerun_succeeded = False
         self.merged = False
+        self.queue = queue
+        self.queue_state = None
         self.requests = []
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self.serve_forever, daemon=True)
@@ -72,6 +77,14 @@ class GitHub(TestHTTPServer):
         with self.lock:
             self.merged = True
 
+    def set_queue_state(self, state):
+        with self.lock:
+            self.queue_state = state
+
+    def queue_requests(self, state):
+        with self.lock:
+            return sum(request.get("queue_state", False) == state for request in self.requests)
+
     def request_count(self):
         with self.lock:
             return len(self.requests)
@@ -86,6 +99,23 @@ class GitHub(TestHTTPServer):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def do_POST(self):
+        authorized = self.headers.get("Authorization") == f"Bearer {TOKEN}"
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        with self.server.lock:
+            state = self.server.queue_state
+            self.server.requests.append({"path": self.path, "authorized": authorized, "queue_state": state})
+        if not authorized:
+            return self.reply(401, {})
+        if self.path != "/graphql" or request.get("variables") != {"owner": "org", "repo": "repo", "number": 42}:
+            return self.reply(400, {})
+        if state == "forbidden":
+            return self.reply(200, {"errors": [{"type": "FORBIDDEN"}]})
+        entry = None if state is None else {"id": QUEUE_ID, "state": state}
+        self.reply(200, {"data": {"repository": {"pullRequest": {
+            "headRefOid": FIRST_HEAD, "baseRefOid": BASE_SHA, "baseRefName": "main", "mergeQueueEntry": entry,
+        }}}})
 
     def do_GET(self):
         with self.server.lock:
@@ -102,6 +132,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status, body = 200, {"state": "closed" if merged else "open", "draft": False,
                                  "merged_at": "2026-11-30T00:00:00Z" if merged else None, "head": {"sha": head},
                                  "requested_reviewers": [], "requested_teams": []}
+            if self.server.queue:
+                body["base"] = {"repo": {"id": 7}, "sha": BASE_SHA, "ref": "main"}
         elif path == "/repos/org/repo/pulls/42/reviews":
             status, body = 200, []
         elif path == f"/repos/org/repo/commits/{head}/check-runs":
@@ -113,6 +145,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status, body = 200, {"sha": head, "state": "pending", "total_count": 0, "statuses": []}
         else:
             status, body = 404, {}
+        self.reply(status, body)
+
+    def reply(self, status, body):
         encoded = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
@@ -146,12 +181,14 @@ def prove_watch(state, mode):
     home.mkdir()
     gh = install_gh(case / "bin", ["alice", "bob"])
     store = case / "store"
-    github = GitHub()
+    github = GitHub(queue=mode == "queue")
     arguments = json.dumps({"url": URL, "account": "alice"})
     provider = fixture.SuccessEndpoint([
         fixture.sse_tool_calls("watch-call", [("watch_github_pr", "watch", arguments)]),
         fixture.sse_answer("continued", "continued-r", "continued-m", "watch started")[0],
-        *([fixture.sse_answer("change", "change-r", "change-m", "rerun received")[0]] if mode != "stop" else []),
+        *([fixture.sse_answer(f"queue-{i}", f"queue-r-{i}", f"queue-m-{i}", "queue change received")[0]
+           for i in range(3)] if mode == "queue" else
+          [fixture.sse_answer("change", "change-r", "change-m", "rerun received")[0]] if mode != "stop" else []),
         *([] if mode == "stop" else [fixture.sse_answer("woken", "woken-r", "woken-m", "watch result received")[0]]),
         fixture.sse_answer("barrier", "barrier-r", "barrier-m", "barrier complete")[0],
     ])
@@ -178,7 +215,15 @@ def prove_watch(state, mode):
         action = wait(lambda: action_for(store, session), "watch awaiting approval")["action"]
         assert fixture.read_action(store, session, action, "arguments") == arguments.encode()
         allow(case, store, "allow", session, action)
-        wait(lambda: github.request_count() >= 6, "baseline observation")
+        if mode == "queue":
+            wait(lambda: github.queue_requests(None) >= 2, "two complete queue baseline polls")
+            with github.lock:
+                first_poll = [request["path"].split("?")[0] for request in github.requests[:7]]
+            assert first_poll == ["/user", "/repos/org/repo/pulls/42", f"/repos/org/repo/commits/{FIRST_HEAD}/check-runs",
+                                  f"/repos/org/repo/commits/{FIRST_HEAD}/status", "/repos/org/repo/pulls/42/reviews",
+                                  "/repos/org/repo/pulls/42", "/graphql"], first_poll
+        else:
+            wait(lambda: github.request_count() >= 6, "baseline observation")
         fixture.command("action", "background", "--store", store, "--session", session, "--action", action,
                         "--key", "promote", "--record", case / "promote.json")
         wait(lambda: fixture.completed_observation(store, "message"), "promotion continuation")
@@ -190,7 +235,27 @@ def prove_watch(state, mode):
         assert all(request["authorized"] for request in github.requests), github.requests
         final_key = f"rui.core/action-final/{action}"
 
-        if mode != "stop":
+        if mode == "queue":
+            identity = hashlib.sha256(b"merge-queue-entry\0" + QUEUE_ID.encode()).hexdigest()
+            for i, (state, kind) in enumerate((("QUEUED", "queue_entry_added"),
+                                                ("AWAITING_CHECKS", "queue_entry_state_changed"),
+                                                (None, "queue_entry_removed")), 1):
+                github.set_queue_state(state)
+                key = f"rui.core/action-value/{action}/{i}"
+                wait(lambda: fixture.completed_observation(store, key), kind)
+                assert fixture.read_result(store, key) == b"queue change received"
+                woken = json.loads(provider.requests[-1])
+                message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
+                value = json.loads(message[1]["text"])
+                expected = {"kind": kind, "head_sha": FIRST_HEAD, "observed_at": value["event"]["observed_at"], "entry_id": identity}
+                if state is not None:
+                    expected["state"] = state.lower()
+                assert value == {"outcome": "changed", "event": expected}, value
+                if i == 1:
+                    github.set_queue_state("forbidden")
+                    wait(lambda: github.queue_requests("forbidden") >= 2, "unavailable queue response")
+                    assert len(provider.requests) == 3, provider.requests
+        elif mode != "stop":
             github.complete_rerun()
             value_key = f"rui.core/action-value/{action}/1"
             wait(lambda: fixture.completed_observation(store, value_key), "passing rerun wakes the model")
@@ -206,7 +271,7 @@ def prove_watch(state, mode):
             assert event == {"kind": "check_changed", "head_sha": FIRST_HEAD, "observed_at": event["observed_at"],
                              "source": "check_run", "id": 3, "status": "completed", "conclusion": "success"}, change
 
-        if mode == "change":
+        if mode in ("change", "queue"):
             github.merge()
             wait(lambda: fixture.completed_observation(store, final_key), "merge ends the watch")
             assert fixture.read_result(store, final_key) == b"watch result received"
@@ -216,7 +281,7 @@ def prove_watch(state, mode):
             message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
             assert message[0]["text"] == f"[Rui: background Action {action} reached its final Resolution. The result follows.]\n", message
             assert json.loads(message[1]["text"]) == {"outcome": "merged"}, message
-            assert len(provider.requests) == 4, provider.requests
+            assert len(provider.requests) == (6 if mode == "queue" else 4), provider.requests
         elif mode == "stop":
             stopped = fixture.command("action", "stop", "--store", store, "--session", session, "--action", action,
                                       "--key", "stop", "--record", case / "stop.json")
@@ -253,6 +318,9 @@ def prove_watch(state, mode):
         assert github.request_count() == settled and len(gh_calls(gh)) == calls_after
         visible = b"\n".join(provider.requests) + json.dumps(final).encode()
         assert TOKEN.encode() not in visible and b"rui-fixture-ambient-token" not in visible
+        assert QUEUE_ID.encode() not in visible
+        with github.lock:
+            assert all(request["authorized"] for request in github.requests), github.requests
         for path in store.rglob("*"):
             if path.is_file():
                 assert TOKEN.encode() not in path.read_bytes(), path
@@ -264,8 +332,20 @@ def prove_watch(state, mode):
             lambda: dispose_owner_case(host, provider, thread),
             github.close,
         )
-    return {"mode": mode, "action": action}
+    receipt = {"mode": mode, "action": action}
+    if mode == "queue":
+        polls = []
+        for request in github.requests:
+            if request["path"] == "/user":
+                polls.append([])
+            polls[-1].append(request["path"].split("?")[0])
+        assert len(polls) >= 8, polls
+        assert all(poll == first_poll for poll in polls[:-1]), polls
+        assert polls[-1] == first_poll[:-1], polls[-1]
+        receipt.update(open_polls=len(polls) - 1, open_requests_per_poll=len(first_poll),
+                       terminal_requests=len(polls[-1]), total_requests=sum(map(len, polls)))
+    return receipt
 
 
 def prove_watches(state):
-    return [prove_watch(state, mode) for mode in ("change", "stop", "restart")]
+    return [prove_watch(state, mode) for mode in ("change", "stop", "restart", "queue")]
