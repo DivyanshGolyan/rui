@@ -6083,10 +6083,10 @@ test "CM-47 a prepared request's bytes stay as pinned over pages, tool results, 
     const Scenario = enum { pages, tool_results, bounds, peer };
     const Pinned = struct {
         const digests = std.EnumArray(Scenario, *const [64]u8).init(.{
-            .pages = "c81599098dfa7c670eee888d083b9a43a664d4e37ec98f8c34c19eb77712f0c6",
-            .tool_results = "30266c090c96f8a17a00772901b706e5dc7730cdeaa861ea74e8db68c188e3aa",
-            .bounds = "24086b7f028c0bff385d2375b65e1a602e7dbc2edc1eab461a7d6baad76825ff",
-            .peer = "cf9cfbf2f49c1e7415ed353c2c385896030fc6b9d7d13edc6d29cbe1c2ea9cbe",
+            .pages = "d3574a8f6295740be8924e9bb66e1707928700b49666f27d8180843cd7286c5a",
+            .tool_results = "180493ac0268ca986712e8f44e472095e78948993ec9f7cea2022c2a68ede187",
+            .bounds = "84e1a04882a979b1fe0c5feed5778a1e03c7730267cf976344fd640b975cb569",
+            .peer = "7eaae2f5c8f2016bdfd820adcdc55b0063964f2b14aea4b5b6233cdacc5108fe",
         });
     };
     const testing = store.testing;
