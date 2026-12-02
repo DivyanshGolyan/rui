@@ -311,6 +311,11 @@ def cmd_build(args):
         check_source()
     elif release_tag(source) != tag:
         die("build source changed since the build was identified")
+    else:
+        # The binaries and screen library now live in the build directory; the pinned checkout's compile cache and
+        # outputs (about 0.8 GB per commit) only fill the disk. The checkout stays, because recipes are read from it.
+        for scratch in (".zig-cache", "zig-out"):
+            shutil.rmtree(source / scratch, ignore_errors=True)
     manifest.write_text(json.dumps(record, indent=1) + "\n")
     print(json.dumps(record, indent=1))
 

@@ -1887,7 +1887,7 @@ while True:
                 build(types.SimpleNamespace())
             self.assertIn("RUI_BUILD_JOBS must be a positive integer", err.getvalue())
 
-    def test_no_screen_build_skips_emulator_and_records_null(self):
+    def test_pinned_build_without_screen_records_null_and_drops_checkout_caches(self):
         build = self.helper["cmd_build"]
         sha = "a" * 40
         calls = []
@@ -1896,6 +1896,7 @@ while True:
             source = root / "source"
             (source / "zig-out/bin").mkdir(parents=True)
             (source / "zig-out/bin/rui").write_bytes(b"pinned binary")
+            (source / ".zig-cache/o").mkdir(parents=True)
 
             def command(argv, **_kwargs):
                 calls.append(argv)
@@ -1915,6 +1916,9 @@ while True:
             self.assertEqual([c for c in calls if c[:2] == ["zig", "build"]],
                              [["zig", "build", "-Doptimize=ReleaseSafe", "-j2", "--summary", "all"]])
             self.assertTrue(Path(manifest["binary"]).exists())
+            self.assertFalse((source / ".zig-cache").exists())
+            self.assertFalse((source / "zig-out").exists())
+            self.assertTrue(source.exists())
 
     def test_screen_dependent_commands_refuse_before_opening_terminal(self):
         for name, args in (("cmd_term", types.SimpleNamespace(run="unused", no_tap=False)),
