@@ -38,11 +38,12 @@ def ui_paths(graph):
 
 @cache
 def revision_ui_paths(revision):
-    from select_tests import Graph
+    from select_tests import SELECTOR, Graph
 
-    archive = subprocess.check_output(["git", "archive", revision, "src", "tests/integration"])
+    archive = subprocess.check_output(["git", "archive", revision, "src", "tests"])
     with tarfile.open(fileobj=io.BytesIO(archive)) as tree:
-        sources = {entry.name: tree.extractfile(entry).read() for entry in tree if entry.isfile()}
+        sources = {entry.name: tree.extractfile(entry).read() for entry in tree if entry.isfile()
+                   and entry.name.startswith(("src/", "tests/integration/", SELECTOR))}
     return ui_paths(Graph(sources, lambda name: sources[name].decode()))
 
 

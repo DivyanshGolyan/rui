@@ -1,5 +1,5 @@
 const std = @import("std");
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const policy = @import("policy.zig");
 
 const Record = @This();
@@ -68,7 +68,7 @@ pub const FieldBlock = struct {
     pub const borrowed: u8 = 2;
     const address_bytes = @sizeOf(usize);
 
-    pub const Entry = h2.Field;
+    pub const Entry = http.Field;
 
     pub const Iterator = struct {
         bytes: []const u8,
@@ -148,7 +148,7 @@ pub const Prepared = struct {
     sink: Sink,
 };
 
-pub const HeadKind = @FieldType(h2.Head, "kind");
+pub const HeadKind = @FieldType(http.Head, "kind");
 
 pub const Event = union(enum) {
     prepare: Prepared,

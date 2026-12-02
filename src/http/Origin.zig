@@ -1,5 +1,5 @@
 const std = @import("std");
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const policy = @import("policy.zig");
 const proxy = @import("proxy.zig");
 const Resolver = @import("Resolver.zig");
@@ -16,7 +16,7 @@ pub const Route = struct {
     no_proxy: []const u8,
     credentials: ?[]u8,
 
-    pub fn init(allocator: std.mem.Allocator, settings: h2.Proxy) h2.InitError!Route {
+    pub fn init(allocator: std.mem.Allocator, settings: http.Proxy) http.InitError!Route {
         const text = try allocator.alloc(u8, settings.url.len + settings.no_proxy.len);
         errdefer {
             std.crypto.secureZero(u8, text);
@@ -25,7 +25,7 @@ pub const Route = struct {
         @memcpy(text[0..settings.url.len], settings.url);
         @memcpy(text[settings.url.len..], settings.no_proxy);
         const url = try proxy.splitUrl(text[0..settings.url.len]);
-        const host, const port = h2.parseHostPort(url.authority, 80) catch return error.HttpsProxyInvalid;
+        const host, const port = http.parseHostPort(url.authority, 80) catch return error.HttpsProxyInvalid;
         return .{
             .settings_copy = text,
             .host = host,
@@ -45,7 +45,7 @@ pub const Route = struct {
         allocator.free(self.settings_copy);
     }
 
-    pub fn tunnels(self: *const Route, scheme: h2.Scheme, server_name: []const u8) bool {
+    pub fn tunnels(self: *const Route, scheme: http.Scheme, server_name: []const u8) bool {
         return scheme == .https and !proxy.isLoopback(server_name) and !proxy.bypasses(self.no_proxy, server_name);
     }
 };
@@ -82,7 +82,7 @@ pub const SharedLookup = struct {
     }
 };
 
-scheme: h2.Scheme,
+scheme: http.Scheme,
 host: []const u8,
 server_name: []const u8,
 authority: []const u8,
@@ -93,7 +93,7 @@ via: ?*const Route,
 target: Target,
 lookup: SharedLookup = .{},
 
-pub fn init(url: h2.Url, via: ?*const Route) Origin {
+pub fn init(url: http.Url, via: ?*const Route) Origin {
     const literal = Resolver.Address.literal(url.host, url.port);
     var tunnel: ?*const Route = null;
     if (via) |route| {
@@ -151,7 +151,7 @@ fn sameAddress(a: Resolver.Address, b: Resolver.Address) bool {
 }
 
 test "localhost connects to the loopback pair, never through a lookup" {
-    const origin = Origin.init(try h2.parseUrl("http://localhost:9/v1"), null);
+    const origin = Origin.init(try http.parseUrl("http://localhost:9/v1"), null);
     try std.testing.expect(origin.lookup.job == null);
     try std.testing.expect(sameAddress(origin.address(0).?, Resolver.Address.literal("127.0.0.1", 9).?));
     try std.testing.expect(sameAddress(origin.address(1).?, Resolver.Address.literal("::1", 9).?));

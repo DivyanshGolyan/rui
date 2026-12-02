@@ -111,13 +111,13 @@ def queued_in_active():
                 assert "Queued" not in frame, frame
                 working = row(frame, "First peer task")
                 queued = row(frame, "Second peer task")
-                # Nesting is indent only: the mark keeps the list's mark column and the name moves in two cells.
-                assert re.fullmatch(r"   [◜◝◞◟]   First peer task *", working), working
-                assert re.fullmatch(r"   ◌   Second peer task +now", queued), queued
+                # Nesting is indent only: the mark moves in two cells with its name.
+                assert re.fullmatch(r"     [◜◝◞◟] First peer task *", working), working
+                assert re.fullmatch(r"     ◌ Second peer task +now", queued), queued
                 assert lines.index(row(frame, "Dispatcher")) < min(lines.index(working), lines.index(queued)), frame
                 assert not any(glyph in line for line in (working, queued) for glyph in "│╰"), frame
-                queued_mark = cells(screen, "Second peer task")[3]
-                working_mark = cells(screen, "First peer task")[3]
+                queued_mark = cells(screen, "Second peer task")[5]
+                working_mark = cells(screen, "First peer task")[5]
                 assert queued_mark.data == "◌", queued_mark
                 assert queued_mark.fg != working_mark.fg, frame
         finally:
