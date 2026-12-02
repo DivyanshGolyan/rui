@@ -5,9 +5,11 @@ const requests = @import("github_workflow_requests.zig");
 
 pub const Read = requests.Read;
 const Value = std.json.Value;
+const max_rows = watch.observation_page_size * watch.observation_page_limit;
+const exact_limit = 3;
 pub const State = struct {
     head: ?watch.Digest = null,
-    confirmed: [watch.observation_page_size * watch.observation_page_limit]Identity = undefined,
+    confirmed: [max_rows]Identity = undefined,
     len: usize = 0,
     rotation: usize = 0,
 
@@ -74,13 +76,13 @@ const CandidatePull = struct {
     head: struct { ref: []const u8, repo: struct { id: workflow.RepoId } },
 };
 
+// Returned rows live in the caller's poll arena.
 pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watch.Digest, root: Value, state: *State, tracker: *const watch.AttemptTracker) !Sample {
     state.selectHead(head);
     const pull = decode(WirePull, a, root) orelse return partial;
     if (pull.number != pr.number) return partial;
     const watched: workflow.Pull = .{ .key = .{ .base_repo = pull.base.repo.id, .number = pull.number }, .source_repo = pull.head.repo.id, .source_ref = pull.head.ref, .head = head };
-    var discovered: std.ArrayList(workflow.Run) = .empty;
-    var seen: std.AutoHashMapUnmanaged(workflow.RunId, void) = .empty;
+    var discovered: []workflow.Run = &.{};
     var list_complete = false;
     var expected: ?usize = null;
     var count: usize = 0;
@@ -88,19 +90,22 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
         const reply = (try reader.read(.{ .rest = .{ .runs = .{ .head = head, .page = @intCast(page) } } })) orelse return partial;
         const total = integer(field(reply.value, "total_count")) orelse return partial;
         const rows = array(field(reply.value, "workflow_runs")) orelse return partial;
-        if (total >= 1000 or rows.len > watch.observation_page_size) return partial;
-        if (expected) |prior| if (prior != total) return partial;
-        expected = total;
-        count += rows.len;
-        if (count > total) return partial;
-        for (rows) |row| {
-            const run = (workflow.Run.parse(a, row) catch return partial) orelse return partial;
-            const entry = try seen.getOrPut(a, run.attempt.key.run);
-            if (entry.found_existing or !std.mem.eql(u8, &run.head, &head)) return partial;
-            try discovered.append(a, run);
+        if (total > max_rows or rows.len > watch.observation_page_size or count + rows.len > total) return partial;
+        if (expected) |prior| {
+            if (prior != total) return partial;
+        } else {
+            discovered = try a.alloc(workflow.Run, @intCast(total));
+            expected = total;
         }
         const more = nextPage(reply.link, page) orelse return partial;
-        if (more != (count < total) or (more and rows.len != watch.observation_page_size)) return partial;
+        if (more != (count + rows.len < total) or (more and rows.len != watch.observation_page_size)) return partial;
+        for (rows) |row| {
+            const run = (workflow.Run.parse(a, row) catch return partial) orelse return partial;
+            if (!std.mem.eql(u8, &run.head, &head)) return partial;
+            for (discovered[0..count]) |existing| if (existing.attempt.key.run == run.attempt.key.run) return partial;
+            discovered[count] = run;
+            count += 1;
+        }
         if (!more) {
             list_complete = true;
             break;
@@ -108,8 +113,9 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
     }
     if (!list_complete) return partial;
     var evidence: ?workflow.Evidence = null;
-    var current: std.ArrayList(workflow.Attempt) = .empty;
-    for (discovered.items) |run| {
+    const current = try a.alloc(workflow.Attempt, count);
+    var current_len: usize = 0;
+    for (discovered[0..count]) |run| {
         if (run.base_repo != watched.key.base_repo or run.source_repo != watched.source_repo or
             @backingInt(watched.key.base_repo) == 0 or @backingInt(watched.source_repo) == 0 or
             run.source_ref == null or !std.mem.eql(u8, run.source_ref.?, watched.source_ref)) continue;
@@ -123,7 +129,8 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
             }
         }
         if (saved != null and run.associations.len == 0) {
-            try current.append(a, run.attempt);
+            current[current_len] = run.attempt;
+            current_len += 1;
             continue;
         }
         if (run.associations.len == 0 and run.suite != null and evidence == null) {
@@ -135,14 +142,16 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
         }
         if (run.attribute(watched, evidence orelse .{})) |attempt| {
             state.remember(identity);
-            try current.append(a, attempt);
+            current[current_len] = attempt;
+            current_len += 1;
         }
     }
-    const plan = tracker.plan(head, .complete, current.items) catch return partial;
+    const plan = tracker.plan(head, .complete, current[0..current_len]) catch return partial;
     const due = plan.due();
-    var exact: std.ArrayList(workflow.Attempt) = .empty;
+    const exact = try a.alloc(workflow.Attempt, @min(due.len, exact_limit));
+    var exact_len: usize = 0;
     // Rotate the first retry across polls. A perpetually unavailable attempt cannot monopolize this lane.
-    for (0..@min(due.len, 3)) |offset| {
+    for (0..exact.len) |offset| {
         const key = due[(state.rotation +% offset) % due.len];
         const identity = state.identity(key.run) orelse continue;
         if (identity.revoked) continue;
@@ -152,38 +161,41 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
             prior.base_repo == null or prior.source_repo == null or prior.source_ref == null or
             !std.meta.eql(identity, Identity.of(prior, watched))) continue;
         if (prior.associations.len != 0 and prior.attribute(watched, .{}) == null) continue;
-        try exact.append(a, prior.attempt);
+        exact[exact_len] = prior.attempt;
+        exact_len += 1;
     }
-    state.rotation +%= 3;
-    return .{ .coverage = .complete, .current = current.items, .exact = exact.items };
+    state.rotation +%= exact_limit;
+    return .{ .coverage = .complete, .current = current[0..current_len], .exact = exact[0..exact_len] };
 }
 
 fn candidates(a: std.mem.Allocator, reader: anytype, watched: workflow.Pull, owner: []const u8) !?[]const workflow.Candidate {
-    var result: std.ArrayList(workflow.Candidate) = .empty;
-    var seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+    var result: []workflow.Candidate = &.{};
+    var len: usize = 0;
     for (1..watch.observation_page_limit + 1) |page| {
         const reply = (try reader.read(.{ .rest = .{ .candidates = .{ .source_owner = owner, .source_ref = watched.source_ref, .page = @intCast(page) } } })) orelse return null;
         const rows = array(reply.value) orelse return null;
         if (rows.len > watch.observation_page_size) return null;
+        const more = nextPage(reply.link, page) orelse return null;
+        if (more and rows.len != watch.observation_page_size) return null;
+        if (page == 1) result = try a.alloc(workflow.Candidate, if (rows.len == watch.observation_page_size) max_rows else rows.len);
         for (rows) |row| {
             const p = decode(CandidatePull, a, row) orelse return null;
             if (p.number == 0 or p.base.repo.id != watched.key.base_repo or @backingInt(p.head.repo.id) == 0 or !std.mem.eql(u8, p.head.ref, watched.source_ref)) return null;
-            const entry = try seen.getOrPut(a, p.number);
-            if (entry.found_existing) return null;
+            for (result[0..len]) |existing| if (existing.pull.number == p.number) return null;
             // Current closed_at cannot exclude a competitor that was reopened between observations.
-            try result.append(a, .{ .pull = .{ .base_repo = p.base.repo.id, .number = p.number }, .source_repo = p.head.repo.id, .source_ref = watched.source_ref, .created_at = workflow.Timestamp.parse(p.created_at) catch return null, .final_closed_at = null });
+            result[len] = .{ .pull = .{ .base_repo = p.base.repo.id, .number = p.number }, .source_repo = p.head.repo.id, .source_ref = watched.source_ref, .created_at = workflow.Timestamp.parse(p.created_at) catch return null, .final_closed_at = null };
+            len += 1;
         }
-        const more = nextPage(reply.link, page) orelse return null;
-        if (!more and rows.len < watch.observation_page_size) return result.items;
-        if (more and rows.len != watch.observation_page_size) return null;
+        if (!more and rows.len < watch.observation_page_size) return result[0..len];
         // Probe one more page after a full page even when Link was omitted.
     }
     return null;
 }
 
 fn rollup(a: std.mem.Allocator, reader: anytype, watched: workflow.Pull) !?[]const workflow.RollupLink {
-    var result: std.ArrayList(workflow.RollupLink) = .empty;
-    var cursors: std.StringHashMapUnmanaged(void) = .empty;
+    var result: []workflow.RollupLink = &.{};
+    var len: usize = 0;
+    var cursors: [watch.observation_page_limit][]const u8 = undefined;
     var after: ?[]const u8 = null;
     var expected: ?u64 = null;
     var count: usize = 0;
@@ -196,10 +208,14 @@ fn rollup(a: std.mem.Allocator, reader: anytype, watched: workflow.Pull) !?[]con
         if (!matchesHead(field(field(status, "commit"), "oid"), watched.head)) return null;
         const contexts = field(status, "contexts");
         const total = integer(field(contexts, "totalCount")) orelse return null;
-        if (expected) |prior| if (prior != total) return null;
-        expected = total;
         const rows = array(field(contexts, "nodes")) orelse return null;
-        if (rows.len > watch.observation_page_size) return null;
+        if (total > max_rows or rows.len > watch.observation_page_size or count + rows.len > total) return null;
+        if (expected) |prior| {
+            if (prior != total) return null;
+        } else {
+            result = try a.alloc(workflow.RollupLink, @intCast(total));
+            expected = total;
+        }
         count += rows.len;
         for (rows) |row| {
             const name = field(row, "__typename");
@@ -213,16 +229,17 @@ fn rollup(a: std.mem.Allocator, reader: anytype, watched: workflow.Pull) !?[]con
             const suite_id = integer(field(suite, "databaseId")) orelse return null;
             const run_id = integer(field(run, "databaseId")) orelse return null;
             if (suite_id == 0 or run_id == 0) return null;
-            try result.append(a, .{ .pull = watched.key, .head = watched.head, .run = @fromBackingInt(run_id), .suite = @fromBackingInt(suite_id) });
+            result[len] = .{ .pull = watched.key, .head = watched.head, .run = @fromBackingInt(run_id), .suite = @fromBackingInt(suite_id) };
+            len += 1;
         }
         const info = field(contexts, "pageInfo");
         const more = field(info, "hasNextPage");
-        if (more != .bool or count > total or more.bool != (count < total)) return null;
-        if (!more.bool) return result.items;
+        if (more != .bool or more.bool != (count < total)) return null;
+        if (!more.bool) return result[0..len];
         const cursor = field(info, "endCursor");
         if (rows.len == 0 or cursor != .string or cursor.string.len == 0) return null;
-        const entry = try cursors.getOrPut(a, cursor.string);
-        if (entry.found_existing) return null;
+        for (cursors[0 .. page - 1]) |prior| if (std.mem.eql(u8, prior, cursor.string)) return null;
+        cursors[page - 1] = cursor.string;
         after = cursor.string;
     }
     return null;
@@ -356,7 +373,7 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
     var tracker: watch.AttemptTracker = .{};
     var state: State = .{};
     var fixture: PollFixture = .{ .scratch = a };
-    const events = try a.create([watch.observation_page_size * watch.observation_page_limit]workflow.Attempt);
+    const events = try a.create([max_rows]workflow.Attempt);
     for ([_]struct { rows: []const u8, link: ?[]const u8 }{
         .{ .rows = "[" ++ poll_test_candidate ++ "," ++ poll_test_competitor ++ "]", .link = null },
         .{ .rows = "[" ++ poll_test_candidate ++ "]", .link = "<https://api.github.com/repositories/10/pulls?page=2>; rel=\"next\"" },
@@ -366,13 +383,14 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
         const ambiguous = try sample(a, &fixture, pr, head, pull, &state, &tracker);
         try std.testing.expectEqual(@as(usize, 0), ambiguous.current.len);
     }
-    var page: std.ArrayList(u8) = .empty;
-    try page.appendSlice(a, "[" ++ poll_test_candidate);
+    var page = std.Io.Writer.Allocating.init(a);
+    defer page.deinit();
+    try page.writer.writeAll("[" ++ poll_test_candidate);
     for (1..watch.observation_page_size) |index| {
-        try page.appendSlice(a, try std.fmt.allocPrint(a, ",{{\"number\":{d},\"created_at\":\"2026-11-12T12:00:00Z\",\"base\":{{\"repo\":{{\"id\":10}}}},\"head\":{{\"ref\":\"feature\",\"repo\":{{\"id\":20}}}}}}", .{index}));
+        try page.writer.print(",{{\"number\":{d},\"created_at\":\"2026-11-12T12:00:00Z\",\"base\":{{\"repo\":{{\"id\":10}}}},\"head\":{{\"ref\":\"feature\",\"repo\":{{\"id\":20}}}}}}", .{index});
     }
-    try page.append(a, ']');
-    fixture.candidate_rows = page.items;
+    try page.writer.writeByte(']');
+    fixture.candidate_rows = page.written();
     fixture.candidate_link = "<https://api.github.com/repositories/10/pulls?page=2>; rel=\"next\"";
     fixture.second_candidate_rows = "[" ++ poll_test_competitor ++ "]";
     const late_competitor = try sample(a, &fixture, pr, head, pull, &state, &tracker);
