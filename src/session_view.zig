@@ -1334,10 +1334,8 @@ const Ending = struct {
     words: []const u8,
     place: ?[]const u8 = null,
     agent: ?[]const u8 = null,
-    /// Why the cause happened, drawn after the words: the connection that failed, then the report's message.
-    detail: ?Detail = null,
-
-    const Detail = struct { connection: ?[]const u8, text: []const u8 };
+    /// Why the cause happened, drawn after the words: the report stored with the turn, which names its own connection.
+    detail: ?[]const u8 = null,
 };
 
 fn ending(sink: anytype, end: Ending, colour: bool) !void {
@@ -1355,11 +1353,7 @@ fn ending(sink: anytype, end: Ending, colour: bool) !void {
         try sink.feed(Style.quiet.code(colour));
         try sink.feed(" · ");
         var text: Escaped(@TypeOf(sink)) = .{ .sink = sink, .text = .{ .mode = .label } };
-        if (detail.connection) |name| {
-            try text.feed(name);
-            try text.feed(": ");
-        }
-        try text.feed(detail.text);
+        try text.feed(detail);
         try text.finish();
         try sink.feed(Style.normal.code(colour));
     }
@@ -1414,7 +1408,7 @@ test "SUI-187 a change of connection draws one quiet line naming it and no other
 
 fn workEnded(sink: anytype, ended: protocol.TurnEnding, code: []const u8, provider: ?@import("connection.zig").Name, report: []const u8, colour: bool) !void {
     const cause = marks.cause(code, provider);
-    const detail: ?Ending.Detail = if (cause.detail and report.len != 0) .{ .connection = if (provider) |*name| name.slice() else null, .text = report } else null;
+    const detail: ?[]const u8 = if (cause.detail and report.len != 0) report else null;
     try ending(sink, .{ .mark = if (ended.sign() == .stopped) .stopped else .failed, .words = ended.words() orelse cause.words, .place = cause.place, .detail = detail }, colour);
 }
 
@@ -1498,7 +1492,7 @@ test "turn and agent ending marks use their table tones" {
         "\x1b[39m▪\x1b[39m Agent 9f8e7d stopped\n", row_text.visible(out.buffered()));
 }
 
-test "an unreachable or retried-out ending names its connection and the report's cause, escaped" {
+test "an unreachable or retried-out ending shows the report stored with its turn, escaped" {
     const Sink = struct {
         out: *std.Io.Writer,
         pub fn feed(self: *@This(), bytes: []const u8) !void {
@@ -1509,16 +1503,16 @@ test "an unreachable or retried-out ending names its connection and the report's
     var out = std.Io.Writer.fixed(&buffer);
     var sink: Sink = .{ .out = &out };
     const openai = @import("connection.zig").Name.parse("openai");
-    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, "connection refused", false);
+    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, "codex: connection refused", false);
     try workEnded(&sink, .failed, "provider_transport_permanent", null, "certificate not trusted", false);
     try workEnded(&sink, .failed, "provider_transport_permanent", openai, "", false);
     try workEnded(&sink, .failed, "provider_quota", openai, "ignored words", false);
     try workEnded(&sink, .failed, "provider_transport_permanent", openai, "bad\x1b[2Jtext", false);
-    try std.testing.expectEqualStrings("× Retries ran out · openai: connection refused\n" ++
+    try std.testing.expectEqualStrings("× Retries ran out · codex: connection refused\n" ++
         "× Provider unreachable · certificate not trusted\n" ++
         "× Provider unreachable\n" ++
         "× Out of quota · Settings\n" ++
-        "× Provider unreachable · openai: bad\\x1b[2Jtext\n", row_text.visible(out.buffered()));
+        "× Provider unreachable · bad\\x1b[2Jtext\n", row_text.visible(out.buffered()));
 }
 
 test "an ending's place is quiet and joined after its words" {
