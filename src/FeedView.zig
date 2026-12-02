@@ -26,7 +26,6 @@ pub const Props = struct {
     tail: ?vxfw.Widget = null,
     latest_ending: ?resident.LatestEnding = null,
     retry_actionable: bool = false,
-    steps_running: bool = false,
 };
 
 const Look = struct {
@@ -134,7 +133,7 @@ pub fn present(self: *Self, props: Props) void {
 }
 
 pub fn presentation(self: *const Self) resident.Presentation {
-    return .{ .latest_ending = self.props.latest_ending, .retry_actionable = self.props.retry_actionable, .message_note = self.props.message_note, .unicode = self.props.caps.unicode, .steps_running = self.props.steps_running };
+    return .{ .latest_ending = self.props.latest_ending, .retry_actionable = self.props.retry_actionable, .message_note = self.props.message_note, .unicode = self.props.caps.unicode };
 }
 
 fn layout(self: *const Self) viewport.Layout {
@@ -1002,7 +1001,7 @@ test "FeedView retry tail is frame-local, latest-key-only and gated by cause and
                 try expected.append(if (expected_hint) "× Provider unreachable · ctrl+r retries\n" else words);
                 try expected.prepare();
                 const rows = expected.lineRows(.{ .width = @intCast(width), .method = .unicode }, 0);
-                try std.testing.expectEqual(@as(u32, rows) + window.gapAfter(index, view.presentation()), window.dimensions[index].lines[0]);
+                try std.testing.expectEqual(@as(u32, rows) + window.gapAfter(index), window.dimensions[index].lines[0]);
                 var top: u32 = anchor.visible(window.dimensions[0..window.count], 180).pad;
                 for (window.dimensions[0..index]) |before| for (before.lines) |height| {
                     top += height;
