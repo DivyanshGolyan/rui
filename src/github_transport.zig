@@ -226,9 +226,7 @@ fn path(allocator: std.mem.Allocator, endpoint: Endpoint) ![]u8 {
         .check_runs => |v| v.pr,
         .status => |v| v.pr,
     };
-    const canonical = try std.fmt.allocPrint(allocator, "https://github.com/{s}/{s}/pull/{d}", .{ pr.owner, pr.repo, pr.number });
-    defer allocator.free(canonical);
-    _ = watch.parseUrl(canonical) catch return error.InvalidTarget;
+    try validatePr(allocator, pr);
     return switch (endpoint) {
         .identity => unreachable,
         .pr => std.fmt.allocPrint(allocator, "/repos/{s}/{s}/pulls/{d}", .{ pr.owner, pr.repo, pr.number }),
@@ -236,6 +234,34 @@ fn path(allocator: std.mem.Allocator, endpoint: Endpoint) ![]u8 {
         .check_runs => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/commits/{s}/check-runs?per_page={d}&page={d}&filter=all", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
         .status => |v| if (v.page == 0 or v.page > watch.observation_page_limit) error.InvalidPage else std.fmt.allocPrint(allocator, "/repos/{s}/{s}/commits/{s}/status?per_page={d}&page={d}", .{ pr.owner, pr.repo, std.fmt.bytesToHex(v.head, .lower), watch.observation_page_size, v.page }),
     };
+}
+
+fn validatePr(allocator: std.mem.Allocator, pr: watch.PrKey) !void {
+    const canonical = try std.fmt.allocPrint(allocator, "https://github.com/{s}/{s}/pull/{d}", .{ pr.owner, pr.repo, pr.number });
+    defer allocator.free(canonical);
+    _ = watch.parseUrl(canonical) catch return error.InvalidTarget;
+}
+
+const merge_queue_query =
+    \\query PullRequestMergeQueue($owner: String!, $repo: String!, $number: Int!) {
+    \\  repository(owner: $owner, name: $repo) {
+    \\    pullRequest(number: $number) {
+    \\      headRefOid
+    \\      baseRefOid
+    \\      baseRefName
+    \\      mergeQueueEntry { id state }
+    \\    }
+    \\  }
+    \\}
+;
+
+fn mergeQueueBody(allocator: std.mem.Allocator, pr: watch.PrKey) ![]u8 {
+    const number = std.math.cast(i32, pr.number) orelse return error.InvalidTarget;
+    try validatePr(allocator, pr);
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .query = merge_queue_query,
+        .variables = .{ .owner = pr.owner, .repo = pr.repo, .number = number },
+    }, .{});
 }
 
 pub const Response = struct {
@@ -286,8 +312,10 @@ const Receiver = struct {
     }
 };
 
+const github_origin = "https://api.github.com";
+
 pub fn get(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoint: Endpoint, etag: ?[]const u8, deadline: Deadline, cancel: Cancel) !Response {
-    return getAt(allocator, io, secret, endpoint, etag, deadline, cancel, "https://api.github.com", http.proxyFromEnvironment());
+    return getAt(allocator, io, secret, endpoint, etag, deadline, cancel, github_origin, http.proxyFromEnvironment());
 }
 
 pub const getForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) getLoopback else {};
@@ -301,6 +329,33 @@ fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoi
     try check(io, deadline, cancel);
     const suffix = try path(allocator, endpoint);
     defer allocator.free(suffix);
+    return send(allocator, io, secret, origin, suffix, .{ .get = etag }, deadline, cancel, proxy);
+}
+
+pub fn readMergeQueue(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, pr: watch.PrKey, deadline: Deadline, cancel: Cancel) !Response {
+    return readMergeQueueAt(allocator, io, secret, pr, deadline, cancel, github_origin, http.proxyFromEnvironment());
+}
+
+pub const readMergeQueueForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) readMergeQueueLoopback else {};
+
+fn readMergeQueueLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, pr: watch.PrKey, deadline: Deadline, cancel: Cancel, origin: []const u8) !Response {
+    try @import("github_watch_origin.zig").validateLoopback(origin);
+    return readMergeQueueAt(allocator, io, secret, pr, deadline, cancel, origin, null);
+}
+
+fn readMergeQueueAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, pr: watch.PrKey, deadline: Deadline, cancel: Cancel, origin: []const u8, proxy: ?http.Proxy) !Response {
+    try check(io, deadline, cancel);
+    const body = try mergeQueueBody(allocator, pr);
+    defer allocator.free(body);
+    return send(allocator, io, secret, origin, "/graphql", .{ .graphql = body }, deadline, cancel, proxy);
+}
+
+const Request = union(enum) {
+    get: ?[]const u8,
+    graphql: []const u8,
+};
+
+fn send(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, origin: []const u8, suffix: []const u8, request: Request, deadline: Deadline, cancel: Cancel, proxy: ?http.Proxy) !Response {
     const url = try std.fmt.allocPrint(allocator, "{s}{s}", .{ origin, suffix });
     defer allocator.free(url);
     const auth = try std.fmt.allocPrint(allocator, "Bearer {s}", .{secret.bytes});
@@ -319,14 +374,32 @@ fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoi
     fields[2] = .{ .name = "user-agent", .value = "rui-pr-watcher" };
     fields[3] = .{ .name = "x-github-api-version", .value = "2022-11-28" };
     var count: usize = 4;
-    if (etag) |value| {
-        if (value.len > 8192) return error.InvalidValidator;
-        for (value) |c| if (c < 32 or c == 127) return error.InvalidValidator;
-        fields[count] = .{ .name = "if-none-match", .value = value };
-        count += 1;
+    switch (request) {
+        .get => |etag| if (etag) |value| {
+            if (value.len > 8192) return error.InvalidValidator;
+            for (value) |c| if (c < 32 or c == 127) return error.InvalidValidator;
+            fields[count] = .{ .name = "if-none-match", .value = value };
+            count += 1;
+        },
+        .graphql => {
+            fields[count] = .{ .name = "content-type", .value = "application/json" };
+            count += 1;
+        },
     }
     var stream: http.Stream = .idle;
-    try client.prepare(&stream, .{ .endpoint = target, .method = .get, .fields = fields[0..count], .body = .{ .bytes = "" }, .sink = .{ .buffer = response.body } });
+    try client.prepare(&stream, .{
+        .endpoint = target,
+        .method = switch (request) {
+            .get => .get,
+            .graphql => .post,
+        },
+        .fields = fields[0..count],
+        .body = .{ .bytes = switch (request) {
+            .get => "",
+            .graphql => |body| body,
+        } },
+        .sink = .{ .buffer = response.body },
+    });
     defer {
         client.cancel(&stream);
         stream.deinit();
@@ -364,6 +437,82 @@ test "PRW-9 paths are fixed and reject unvalidated targets" {
     const checks_path = try path(a, .{ .check_runs = .{ .pr = pr, .head = @splat(0xab), .page = 2 } });
     defer a.free(checks_path);
     try std.testing.expectEqualStrings("/repos/org/repo/commits/abababababababababababababababababababab/check-runs?per_page=100&page=2&filter=all", checks_path);
+}
+
+test "PRW-211 merge queue read posts a fixed query with validated PR variables" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Peer = http.testing.Peer;
+    const Fixture = struct {
+        const reply = "{\"data\":{\"repository\":{\"pullRequest\":{\"headRefOid\":\"abcd\",\"baseRefOid\":\"ef01\",\"baseRefName\":\"main\",\"mergeQueueEntry\":null}}}}";
+
+        fn respond(peer: *Peer, stream: *Peer.Stream) void {
+            peer.respond(stream, 200, reply);
+        }
+
+        fn read(credential: *const Secret, pr: watch.PrKey, deadline: Deadline, cancel: Cancel, origin: []const u8, done: *std.atomic.Value(bool)) anyerror!Response {
+            defer done.store(true, .release);
+            return readMergeQueueForTest(std.testing.allocator, std.testing.io, credential, pr, deadline, cancel, origin);
+        }
+
+        const Pump = struct {
+            peer: *Peer,
+            done: *const std.atomic.Value(bool),
+
+            fn step(self: @This()) !bool {
+                try self.peer.pump();
+                return self.done.load(.acquire);
+            }
+        };
+    };
+    const peer = try Peer.start(a, .{ .on_request = Fixture.respond });
+    defer peer.stop();
+    const origin = peer.url()[0 .. peer.url().len - "/v1/responses".len];
+    const secret: Secret = .{ .bytes = @constCast("synthetic") };
+    var stopped: std.atomic.Value(bool) = .init(false);
+    const deadline: Deadline = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    for ([_]watch.PrKey{
+        .{ .owner = "org/other", .repo = "repo", .number = 1 },
+        .{ .owner = "org", .repo = "..", .number = 1 },
+        .{ .owner = "org", .repo = "repo", .number = 0 },
+        .{ .owner = "org", .repo = "repo", .number = @as(u64, std.math.maxInt(i32)) + 1 },
+    }) |pr| try std.testing.expectError(error.InvalidTarget, readMergeQueueForTest(a, io, &secret, pr, deadline, &stopped, origin));
+    const pr: watch.PrKey = .{ .owner = "org", .repo = "repo", .number = std.math.maxInt(i32) };
+    stopped.store(true, .release);
+    try std.testing.expectError(error.Cancelled, readMergeQueueForTest(a, io, &secret, pr, deadline, &stopped, origin));
+    stopped.store(false, .release);
+    var done: std.atomic.Value(bool) = .init(false);
+    var pending = try std.Io.concurrent(io, Fixture.read, .{ &secret, pr, deadline, &stopped, origin, &done });
+    var joined = false;
+    defer if (!joined) {
+        stopped.store(true, .release);
+        if (pending.cancel(io)) |result| {
+            var response = result;
+            response.deinit(a);
+        } else |_| {}
+    };
+    try test_poll.waitUntil(io, deadline, Fixture.Pump{ .peer = peer, .done = &done }, Fixture.Pump.step);
+    const result = pending.await(io);
+    joined = true;
+    var response = try result;
+    defer response.deinit(a);
+    try std.testing.expectEqual(@as(u16, 200), response.status);
+    try std.testing.expectEqualStrings(Fixture.reply, response.body);
+    try std.testing.expectEqual(@as(usize, 1), peer.streams.items.len);
+    const observed = peer.streams.items[0];
+    try std.testing.expectEqualStrings("POST", observed.method.items);
+    try std.testing.expectEqualStrings("/graphql", observed.path.items);
+    try std.testing.expectEqualStrings("Bearer synthetic", observed.authorization.items);
+    const Payload = struct {
+        query: []const u8,
+        variables: struct { owner: []const u8, repo: []const u8, number: i32 },
+    };
+    const parsed = try std.json.parseFromSlice(Payload, a, observed.body.items, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(merge_queue_query, parsed.value.query);
+    try std.testing.expectEqualStrings("org", parsed.value.variables.owner);
+    try std.testing.expectEqualStrings("repo", parsed.value.variables.repo);
+    try std.testing.expectEqual(std.math.maxInt(i32), parsed.value.variables.number);
 }
 
 test "PRW-8 gh discovery and exact account token use a scrubbed noninteractive environment" {
