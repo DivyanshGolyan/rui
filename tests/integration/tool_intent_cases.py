@@ -12,7 +12,8 @@ from urllib.parse import quote
 import live_engines
 import model_fixture as fixture
 from host_process import dispose_all, stop_process, wait_for
-from human_cli_fixture import admit, composer_ready, terminal_exit
+from human_cli_fixture import admit, terminal_exit
+from terminal_screen import composer_ready
 from overview_fixture import Screen, world
 from settings_fixture import mcp_server
 from terminal_process import close_pty, open_pty, register_capture, spawn

@@ -1,13 +1,15 @@
 const std = @import("std");
 const Waker = @import("os").Waker;
 
+const State = @import("job_state.zig").State;
+
 pub fn Job(comptime Work: type) type {
     return struct {
         const Self = @This();
 
         mutex: std.c.pthread_mutex_t,
         references: u8,
-        state: enum(u8) { running, done, abandoned },
+        state: State,
         waker: *Waker,
         work: Work,
 
@@ -43,7 +45,7 @@ pub fn Job(comptime Work: type) type {
 
         pub fn release(self: *Self) void {
             self.lock();
-            if (self.state == .running) self.state = .abandoned;
+            _ = self.settle(.released);
             self.references -= 1;
             const last = self.references == 0;
             self.unlock();
@@ -54,15 +56,19 @@ pub fn Job(comptime Work: type) type {
             const self: *Self = @ptrCast(@alignCast(argument.?));
             self.work.run();
             self.lock();
-            if (self.state == .running) {
-                self.state = .done;
-                self.waker.wake();
-            }
+            if (self.settle(.work_finished)) self.waker.wake();
             self.references -= 1;
             const last = self.references == 0;
             self.unlock();
             if (last) self.free();
             return null;
+        }
+
+        /// Applies `event` under the lock and reports whether the job left `running`.
+        fn settle(self: *Self, event: State.Event) bool {
+            const before = self.state;
+            self.state = self.state.next(event);
+            return before == .running and self.state != .running;
         }
 
         fn free(self: *Self) void {

@@ -24,15 +24,9 @@ pub const user_message_off = "\x1b[203m";
 pub const full_width_on = "\x1b[204m";
 pub const full_width_off = "\x1b[205m";
 
-pub const decoration_on = "\x1b[206m";
-pub const decoration_off = "\x1b[207m";
-
 pub const leader_on = "\x1b[208m";
 pub const quoted_leader_on = "\x1b[210m";
 pub const leader_off = "\x1b[209m";
-
-pub const user_leader = leader_on ++ "›" ++ leader_off ++ " ";
-pub const user_marker = decoration_on ++ user_leader ++ decoration_off;
 
 pub const body_on = "\x1b[200m";
 pub const body_off = "\x1b[201m";

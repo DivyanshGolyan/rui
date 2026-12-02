@@ -1829,3 +1829,48 @@ test "creation image defaults and parent authority match receipts on replay" {
         }
     }.run);
 }
+
+test "fresh Messages enforce connection model policy while committed answers replay" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const session = try configureTestSession(&storage, "policy-session");
+            var message: wire_request.MessageCommand = .{};
+            try message.key.set("policy-accepted");
+            try message.session.set(session.slice());
+            message.text = try testingBytesContent(&tmp, "policy-input", "hello");
+            defer message.removeTemporaryContent(std.testing.io) catch unreachable;
+            try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
+
+            var policy: @import("../../connection.zig").Connection = undefined;
+            policy.models = .{ .list = .catalog, .allow = &.{"other-*"} };
+            for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.policy = &policy;
+            try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}).accepted.replayed);
+            try message.key.set("policy-refused");
+            const refused = storage.submitMessageWithModel(&message, null, .{});
+            try std.testing.expectEqual(protocol.MessageRejection.model_not_allowed, refused.rejected.code);
+            try std.testing.expect(!refused.rejected.replayed);
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            const settings = try completeConfiguration("policy-create-settings", "", workspace, "blocked-model");
+            var creating: wire_request.MessageCommand = .{ .configuration = settings.configuration };
+            try creating.key.set("policy-create-refused");
+            creating.text = try testingBytesContent(&tmp, "policy-create-input", "start");
+            defer creating.removeTemporaryContent(std.testing.io) catch unreachable;
+            const creation = storage.submitMessageWithModel(&creating, null, .{});
+            try std.testing.expectEqual(protocol.MessageRejection.model_not_allowed, creation.rejected.code);
+            try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+            policy.models.allow = null;
+            try std.testing.expect(storage.submitMessageWithModel(&creating, null, .{}).rejected.replayed);
+            const replay = storage.submitMessageWithModel(&message, null, .{});
+            try std.testing.expectEqual(protocol.MessageRejection.model_not_allowed, replay.rejected.code);
+            try std.testing.expect(replay.rejected.replayed);
+            try message.key.set("policy-allowed");
+            try std.testing.expect(storage.submitMessageWithModel(&message, null, .{}) == .accepted);
+        }
+    }.run);
+}

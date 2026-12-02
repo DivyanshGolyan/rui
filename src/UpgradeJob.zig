@@ -36,7 +36,7 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8) !void {
     if (self.cancelling) return self.finish();
     self.task.start(init.io, self, work) catch |err| {
         self.failure = err;
-        self.finished = true;
+        self.finish();
         return err;
     };
 }
@@ -44,8 +44,8 @@ pub fn begin(self: *Self, init: std.process.Init, store: []const u8) !void {
 fn work(raw: *anyopaque, task: *ClientTask) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     switch (self.operation) {
-        .check => self.checked = try upgrade.check(self.init, self.allocator, self.store, &task.cancellation, &self.download),
-        .install => self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, &task.cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download),
+        .check => self.checked = try upgrade.check(self.init, self.allocator, self.store, task.readContext().cancellation, &self.download),
+        .install => self.result = try upgrade.install(self.init, self.allocator, &self.checked.?, task.readContext().cancellation, .{ .context = self, .report = progress }, &self.cleanup, &self.download),
     }
 }
 
@@ -54,7 +54,7 @@ fn progress(raw: *anyopaque, phase: upgrade.Phase) void {
     std.debug.assert(!self.finished);
     if (phase == .publishing) {
         if (self.gate.cmpxchgStrong(.open, .committed, .acq_rel, .acquire) != null) {
-            self.task.cancellation.requestStop();
+            self.task.cancel();
             return;
         }
     }
@@ -76,7 +76,7 @@ fn advanceWith(self: *Self, worker: ClientTask.Run) !bool {
             self.phase.store(.preparing, .release);
             self.task.start(self.init.io, self, worker) catch |err| {
                 self.failure = err;
-                self.finished = true;
+                self.finish();
                 return true;
             };
             return false;
@@ -127,17 +127,15 @@ pub fn deinit(self: *Self) void {
 }
 
 fn resumed(checked: *const upgrade.Check) upgrade_run.Facts {
-    var value = checked.facts(.install);
-    value.resumed = true;
-    return value;
+    return checked.facts(.install, true);
 }
 
 fn facts(self: *const Self) upgrade_run.Facts {
-    var value: upgrade_run.Facts = .{ .mode = .install };
+    const is_install = self.operation == .install;
+    var value: upgrade_run.Facts = .{ .mode = .install, .resumed = is_install };
     if (self.operation == .install or self.task.thread == null) {
-        if (self.checked) |*check| value = check.facts(.install);
+        if (self.checked) |*check| value = check.facts(.install, is_install);
     }
-    value.resumed = self.operation == .install;
     if (self.task.thread == null) {
         if (self.result) |*result| {
             if (self.checked) |*check| {
@@ -362,6 +360,19 @@ test "a successful receipt keeps the check's PATH advice: a shadowed or missing 
         const advice = std.mem.indexOf(u8, out, "/usr/bin/rui") != null;
         try std.testing.expectEqual(state != .selected, advice);
     }
+}
+
+test "a job cancelled before its worker starts is marked finished at begin" {
+    var init: std.process.Init = undefined;
+    init.io = std.testing.io;
+    init.gpa = std.testing.allocator;
+    var job: Self = .{};
+    job.cancel();
+    try job.begin(init, "/store");
+    try std.testing.expect(job.finished);
+    try std.testing.expect(job.task.thread == null);
+    try std.testing.expect(try job.advance());
+    job.deinit();
 }
 
 test "failed check finishes without installation" {

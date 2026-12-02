@@ -56,7 +56,7 @@ function report(work: CurrentReport["work"], parent: string | null = null): Curr
 		pending_messages: "9007199254740993", work,
 		peers: { from_person_at: null }, first_message: null, selected_message: null,
 		recent_messages: [], actions: { count: "0", unresolved: [], resolved: [] },
-		rejected_calls: { count: "0", items: [] }, actionable_permissions: [],
+		rejected_calls: { count: "0", items: [] }, actionable_permissions: [], background_actions: [],
 		execution: { status: "partial", dispatch_fenced: false, custody_occupied: "0", scratch_used_bytes: "0", unavailable: ["structured_output"] },
 	};
 }

@@ -65,19 +65,8 @@ pub fn clock(second: u64, buffer: *[5]u8) ?[]const u8 {
     return std.fmt.bufPrint(buffer, "{d:0>2}:{d:0>2}", .{ @as(u8, @intCast(local.hour)), @as(u8, @intCast(local.min)) }) catch unreachable;
 }
 
-pub fn userMarker(sink: anytype, colour: bool) !void {
-    try sink.feed(Text.decoration_on);
-    try sink.feed(Text.leader_on);
-    try sink.feed(Style.quiet.code(colour));
-    try sink.feed("›");
-    try sink.feed(Text.leader_off);
-    try sink.feed(Style.normal.code(colour));
-    try sink.feed(" ");
-    try sink.feed(Text.decoration_off);
-}
-
-pub fn userPrefix(sink: anytype, colour: bool, admitted_at: u64) !void {
-    try userMarker(sink, colour);
+/// A sent message's time, sent behind the concealed sidenote mark so no line draws it; the feed shows it only on a reveal. The bubble marks the message, so its text starts the line with no mark.
+pub fn userPrefix(sink: anytype, admitted_at: u64) !void {
     var buffer: [5]u8 = undefined;
     const time = clock(admitted_at, &buffer) orelse return;
     try sink.feed(Mark.sidenote);
@@ -85,7 +74,7 @@ pub fn userPrefix(sink: anytype, colour: bool, admitted_at: u64) !void {
     try sink.feed(Mark.reset);
 }
 
-test "peer Messages render as one dim line each, named, with time in the margin and never their text" {
+test "peer Messages render as one dim line each, named, with time concealed and never their text" {
     const Sink = struct {
         bytes: [1024]u8 = undefined,
         length: usize = 0,
@@ -189,8 +178,9 @@ fn blank(byte: u8) bool {
 pub fn UserBody(comptime Sink: type) type {
     return struct {
         const Self = @This();
-        out: Indented(Sink),
-        escaped: Escaped(*Indented(Sink)),
+        const Target = if (@typeInfo(Sink) == .pointer) Sink else *Sink;
+        out: Sink,
+        escaped: Escaped(Target),
         length: u64,
         whole: bool,
         received: u64 = 0,
@@ -202,9 +192,13 @@ pub fn UserBody(comptime Sink: type) type {
         nonblank: u64 = 0,
 
         pub fn init(self: *Self, sink: Sink, length: u64, whole: bool) !void {
-            self.* = .{ .out = .{ .sink = sink }, .escaped = undefined, .length = length, .whole = whole };
-            self.escaped = .{ .sink = &self.out, .text = .{ .mode = .multiline }, .authored = true };
-            try self.out.feed(Mark.body);
+            self.* = .{ .out = sink, .escaped = undefined, .length = length, .whole = whole };
+            self.escaped = .{ .sink = self.output(), .text = .{ .mode = .multiline }, .authored = true };
+            try self.output().feed(Mark.body);
+        }
+
+        fn output(self: *Self) Target {
+            return if (@typeInfo(Sink) == .pointer) self.out else &self.out;
         }
 
         pub fn feed(self: *Self, bytes: []const u8) anyerror!void {
@@ -237,7 +231,7 @@ pub fn UserBody(comptime Sink: type) type {
             } else {
                 if (self.length <= collapse_bytes) try self.scan(self.small[0..self.length]);
                 try self.endLine();
-                if (self.shown != 0) try self.out.body("\n");
+                if (self.shown != 0) try Text.writeBody(self.output(), "\n");
                 var count: [96]u8 = undefined;
                 const hidden = self.nonblank - self.shown;
                 var number: [32]u8 = undefined;
@@ -247,13 +241,12 @@ pub fn UserBody(comptime Sink: type) type {
                     else => try std.fmt.bufPrint(&number, " {d} more lines", .{hidden}),
                 }});
                 if (target) |value| {
-                    try writeCollapsed(&self.out, value, summary);
-                    try self.out.feed(Mark.reset);
-                } else try self.out.feed(summary);
+                    try writeCollapsed(self.output(), value, summary);
+                    try self.output().feed(Mark.reset);
+                } else try self.output().feed(summary);
                 collapsed = true;
             }
-            if (!collapsed) try self.out.feed(Mark.reset);
-            try self.out.finish();
+            if (!collapsed) try self.output().feed(Mark.reset);
             return collapsed;
         }
 
@@ -277,13 +270,13 @@ pub fn UserBody(comptime Sink: type) type {
             if (self.line_blank) return;
             self.nonblank += 1;
             if (self.shown == preview_lines) return;
-            if (self.shown != 0) try self.out.body("\n");
+            if (self.shown != 0) try Text.writeBody(self.output(), "\n");
             self.shown += 1;
             const kept = self.line[0..@intCast(@min(self.line_bytes, self.line.len))];
             const cut = if (self.line_bytes <= preview_bytes) kept.len else graphemeCut(kept, preview_bytes);
             try self.escaped.feed(kept[0..cut]);
             try self.escaped.finish();
-            if (cut != kept.len) try self.out.feed(Mark.reset ++ Mark.summary ++ "…" ++ Mark.reset ++ Mark.body);
+            if (cut != kept.len) try self.output().feed(Mark.reset ++ Mark.summary ++ "…" ++ Mark.reset ++ Mark.body);
         }
     };
 }
@@ -389,20 +382,20 @@ test "a long user Message shows two non-blank lines and what it hides" {
     const five = comptime repeat("\n", 5);
     const six = comptime repeat("\n", 6);
     const twenty = comptime repeat("\n", 20);
-    const more = comptime repeat("\n  line", 29);
+    const more = comptime repeat("\nline", 29);
     const Case = struct { input: []const u8, whole: bool = false, output: []const u8 };
     for ([_]Case{
-        .{ .input = a ++ "\n" ++ a ++ "\n" ++ a ++ "\n" ++ a ++ "a", .output = B ++ a ++ "\n  " ++ a ++ "\n  " ++ a ++ "\n  " ++ a ++ "a" ++ R },
-        .{ .input = "1\n2\n3\n4\n5", .output = B ++ "1\n  2\n  " ++ S ++ "┄ 3 more lines" ++ R },
-        .{ .input = "a" ++ six ++ "b" ++ five ++ "c", .output = B ++ "a" ++ six ++ "  b" ++ five ++ "  c" ++ R },
-        .{ .input = "a" ++ six ++ "b" ++ six ++ "c", .output = B ++ "a\n  b\n  " ++ S ++ "┄ 1 more line" ++ R },
-        .{ .input = twenty ++ "a\n \t\r\n", .output = B ++ twenty ++ "  a" ++ R },
+        .{ .input = a ++ "\n" ++ a ++ "\n" ++ a ++ "\n" ++ a ++ "a", .output = B ++ a ++ "\n" ++ a ++ "\n" ++ a ++ "\n" ++ a ++ "a" ++ R },
+        .{ .input = "1\n2\n3\n4\n5", .output = B ++ "1\n2\n" ++ S ++ "┄ 3 more lines" ++ R },
+        .{ .input = "a" ++ six ++ "b" ++ five ++ "c", .output = B ++ "a" ++ six ++ "b" ++ five ++ "c" ++ R },
+        .{ .input = "a" ++ six ++ "b" ++ six ++ "c", .output = B ++ "a\nb\n" ++ S ++ "┄ 1 more line" ++ R },
+        .{ .input = twenty ++ "a\n \t\r\n", .output = B ++ twenty ++ "a" ++ R },
         .{ .input = "a\r\n", .output = B ++ "a\\x0d" ++ R },
-        .{ .input = x[0..1025], .output = B ++ x[0..200] ++ cut ++ "\n  " ++ S ++ "┄" ++ R },
-        .{ .input = "\x01" ++ a[0..197] ++ "😀" ++ x[0..900], .output = B ++ "\\x01" ++ a[0..197] ++ cut ++ "\n  " ++ S ++ "┄" ++ R },
-        .{ .input = a[0..199] ++ "e\u{301}" ++ x[0..900], .output = B ++ a[0..199] ++ cut ++ "\n  " ++ S ++ "┄" ++ R },
-        .{ .input = a[0..200] ++ "\n" ++ x[0..900], .output = B ++ a[0..200] ++ "\n  " ++ x[0..200] ++ cut ++ "\n  " ++ S ++ "┄" ++ R },
-        .{ .input = "\n \nfirst\n\nsecond\nthird\n" ++ x ++ "\n\n", .output = B ++ "first\n  second\n  " ++ S ++ "┄ 2 more lines" ++ R },
+        .{ .input = x[0..1025], .output = B ++ x[0..200] ++ cut ++ "\n" ++ S ++ "┄" ++ R },
+        .{ .input = "\x01" ++ a[0..197] ++ "😀" ++ x[0..900], .output = B ++ "\\x01" ++ a[0..197] ++ cut ++ "\n" ++ S ++ "┄" ++ R },
+        .{ .input = a[0..199] ++ "e\u{301}" ++ x[0..900], .output = B ++ a[0..199] ++ cut ++ "\n" ++ S ++ "┄" ++ R },
+        .{ .input = a[0..200] ++ "\n" ++ x[0..900], .output = B ++ a[0..200] ++ "\n" ++ x[0..200] ++ cut ++ "\n" ++ S ++ "┄" ++ R },
+        .{ .input = "\n \nfirst\n\nsecond\nthird\n" ++ x ++ "\n\n", .output = B ++ "first\nsecond\n" ++ S ++ "┄ 2 more lines" ++ R },
         .{ .input = lines, .whole = true, .output = B ++ "line" ++ more ++ R },
     }) |case| {
         for ([_]usize{ 0, 1, case.input.len / 2, case.input.len }) |split| {
@@ -475,8 +468,7 @@ test "list rows share chat heading marks except unmarked finished Sessions" {
         var state: overview.State = undefined;
         try state.init(std.testing.allocator, .{ .cwd = "/work", .home = "/home" });
         defer state.deinit();
-        _ = try overview.step(&state, .{ .host = .{ .instance = @splat(7), .started_at = 1, .slots = 1, .slots_in_use = 0 } });
-        _ = try overview.step(&state, .{ .tick = 100_000 });
+        try overview.testPolling(&state, 100_000, .{ .instance = @splat(7), .started_at = 1, .slots = 1, .slots_in_use = 0 });
         _ = try overview.step(&state, .{ .list = .{ .page = .{
             .rows = &.{.{ .reference = "k7m2qx".*, .read_version = .{ .instance = @splat(7), .generation = 1 }, .state_change_at = 1, .subtree_state_change_at = 1, .descendant_count = 0, .descendant_needs_you_count = 0, .workspace = "/work", .provider = @import("connection.zig").Name.parse("codex").?, .label = "Work", .state = case.state, .first = .{ .position = 1, .admission = 1, .sender = null, .content = .{ .text = .{ .length = 4, .digest = @splat(1) } } } }},
             .answer = .{ .delta = .full, .since = .{ .instance = @splat(7), .generation = 1 } },
@@ -551,7 +543,7 @@ fn writeLine(sink: anytype, line: ?protocol.ToolLine, resume_style: []const u8) 
 
 pub const Live = struct {
     pub const Entry = protocol.CallActivity.Entry;
-    entries: [3]Entry = undefined,
+    entries: [protocol.CallActivity.max_entries]Entry = undefined,
     count: usize = 0,
     total: u64 = 0,
 
@@ -625,11 +617,6 @@ pub fn Indented(comptime Sink: type) type {
                 try out.writeByte(byte);
             }
             if (out.end != 0) try self.emit(out.buffered(), authored);
-        }
-        pub fn collapsedSummary(self: *@This(), value: Collapsed, bytes: []const u8) !void {
-            if (self.line_start) try self.sink.feed(self.prefix);
-            try writeCollapsed(self.sink, value, bytes);
-            self.line_start = false;
         }
         pub fn finish(self: *@This()) !void {
             if (self.sgr) return error.IncompleteRenderedText;
@@ -1231,7 +1218,7 @@ fn messageWith(reads: client.SessionReads, scratch: std.Io.File, item: protocol.
     }
     if (comptime std.meta.hasMethod(@TypeOf(sink), "userMessage")) try sink.userMessage(true);
     const block: Collapsed = .{ .position = item.position, .ordinal = item.ordinal, .content = value.content, .row = item.value == .user };
-    try userPrefix(sink, colour, value.admitted_at);
+    try userPrefix(sink, value.admitted_at);
     const display = try open(reads, scratch, item, value.content);
     var body: UserBody(@TypeOf(sink)) = undefined;
     try body.init(sink, display.length, false);
@@ -1518,7 +1505,7 @@ pub fn tight(value: protocol.ActivityItem.Value) bool {
         .tool_result => |result| result.presentation.code.packs(),
         .hosted_call => |hosted| hosted.presentation.code.packs(),
         .admission, .received, .user => |message_| message_.origin == .peer,
-        .assistant, .call, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call, .instruction, .skill => false,
+        .assistant, .call, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call, .instruction, .skill, .agents_md => false,
     };
 }
 
@@ -1589,7 +1576,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             }
         },
         .session_changed => |change| try switched(sink, change, colour),
-        inline .call, .approval_requested, .compacted, .model_call, .instruction, .skill => |_, kind| comptime std.debug.assert(activity_read.roleOf(kind) == .detail),
+        inline .call, .approval_requested, .compacted, .model_call, .instruction, .skill, .agents_md => |_, kind| comptime std.debug.assert(activity_read.roleOf(kind) == .detail),
     }
     return false;
 }
@@ -1904,20 +1891,4 @@ test "SUI-176 every row that starts with a glyph tags it, and only a row that as
         try sink.feed(mark ++ words);
         try Check.wraps(&document, true, "command text");
     }
-    var document: Document = .{ .quotes = true };
-    var sink: Sink = .{ .document = &document };
-    try userMarker(&sink, false);
-    try sink.feed(words);
-    try Check.wraps(&document, false, "user");
-    var raw: std.Io.Writer.Allocating = .init(std.testing.allocator);
-    defer raw.deinit();
-    const Raw = struct {
-        writer: *std.Io.Writer,
-        pub fn feed(self: *@This(), bytes: []const u8) !void {
-            try self.writer.writeAll(bytes);
-        }
-    };
-    var recorder: Raw = .{ .writer = &raw.writer };
-    try userMarker(&recorder, false);
-    try std.testing.expectEqualStrings(Text.user_marker, raw.written());
 }

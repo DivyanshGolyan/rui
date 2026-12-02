@@ -6,6 +6,7 @@ pub const Rejection = enum {
     unknown_connection,
     connection_unserved,
     invalid_model,
+    model_not_allowed,
     model_capability_unavailable,
     invalid_output_schema,
     invalid_compaction_trigger,

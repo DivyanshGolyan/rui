@@ -102,6 +102,35 @@ def goal_present(body):
     return False
 
 
+# GitHub closes a PR or issue on merge when a closing keyword, an optional colon and whitespace precede a reference.
+CLOSING = re.compile(
+    r"(?<!\w)(?P<keyword>close[sd]?|fix(?:e[sd])?|resolve[sd]?)(?P<colon>:?)\s+"
+    r"(?P<ref>[\w.-]+/[\w.-]+#[0-9]+|#[0-9]+|https?://github\.com/[^/\s]+/[^/\s]+/(?:issues|pull)/[0-9]+)(?![\w/])",
+    re.IGNORECASE)
+
+
+def closing_reference(body) -> str | None:
+    """The first closing reference in the visible body that is not the goal line's leading `Fixes #N`."""
+    text = "\n".join(visible_lines(body or ""))
+    for match in CLOSING.finditer(text):
+        line_start = text.rfind("\n", 0, match.start()) + 1
+        leads_goal = (match.start() == line_start and match["keyword"] == "Fixes" and not match["colon"]
+                      and GOAL_LINE.match(text[line_start:]))
+        if not leads_goal:
+            return match[0]
+    return None
+
+
+def closing_refusal(body) -> str | None:
+    if (found := closing_reference(body)) is None:
+        return None
+    return (f"'{' '.join(found.split())}' is a closing reference: GitHub would close that issue or PR on merge. "
+            "Reword it without the closing word (for example \"#2723's job failed before this change\"), "
+            "or move the issue into a 'Fixes #N <how this change finishes the issue>' goal line. "
+            "Body edits do not re-trigger the check; re-run the failed jobs of this run after editing the body; "
+            "no push needed.")
+
+
 def refusal(changed_paths, body, *, base=None) -> str | None:
     if not goal_present(body):
         return ("Add a visible line 'Fixes #123 <how this change finishes the issue>' or "
@@ -109,6 +138,8 @@ def refusal(changed_paths, body, *, base=None) -> str | None:
                 "with at least three explanation words, "
                 "or 'No issue: <reason>' to the PR body. Body edits do not re-trigger the check; "
                 "re-run the failed jobs of this run after editing the body; no push needed.")
+    if reason := closing_refusal(body):
+        return reason
     if any(path.startswith("src/") for path in changed_paths) and not summary_sketch(body):
         return ("PRs changing src/ need a nonempty fenced sketch in ## Summary "
                 "(CODING_STANDARDS.md#shape-before-code). Add a fenced sketch under ## Summary in the PR body, "
@@ -116,9 +147,12 @@ def refusal(changed_paths, body, *, base=None) -> str | None:
     return None
 
 
+FRAMES = ".claude/skills/verify-rui/scripts/frames.json"
+
+
 def screens_required(changed_paths, *, base=None, graph=None) -> bool:
     paths = set(changed_paths)
-    if ".claude/skills/verify-rui/scripts/frames.json" in paths:
+    if FRAMES in paths:
         return True
     if not any(path.startswith("src/") for path in paths):
         return False
@@ -133,7 +167,7 @@ def screens_required(changed_paths, *, base=None, graph=None) -> bool:
 def screen_refusal(body) -> str | None:
     if not screen_evidence(body):
         return ("UI PRs need a visible user-attachments image/video line or a line 'No screen change: <reason>'. "
-                "Run verify-rui frames HEAD --before BASE, then verify-rui publish DIR --pr PR (gh 2.104.0+ and a classic PAT or gh OAuth token with push access). Editing the PR body reruns a failed screen preflight in plan, or admission when plan passed.")
+                "Run verify-rui frames HEAD, then verify-rui publish DIR --pr PR --all (gh 2.104.0+ and a classic PAT or gh OAuth token with push access). Editing the PR body reruns a failed screen preflight in plan, or admission when plan passed.")
     return None
 
 
@@ -172,6 +206,19 @@ def live_body(env_body) -> str:
     return body
 
 
+def screens_unchanged(compare) -> bool:
+    """Screens captured at an earlier head still show the PR head when GitHub's `compare` of the two says the PR head
+    only adds commits that touch no source file: a push that changes tests or docs keeps its screens."""
+    files = compare.get("files")
+    # Compare lists at most 300 files; a longer or non-linear history is judged changed.
+    if compare.get("status") != "ahead" or not isinstance(files, list) or len(files) >= 300:
+        return False
+    paths = {name for entry in files for name in (entry.get("filename"), entry.get("previous_filename")) if name}
+    # Any source file counts: admission's sparse checkout has no source tree to tell UI files from the rest, and both
+    # stages must judge alike, so this rule reads only the paths.
+    return not any(path.startswith("src/") or path == FRAMES for path in paths)
+
+
 def sticky_screen_evidence(repo=None, number=None) -> bool:
     repo, number = repo or os.environ.get("GITHUB_REPOSITORY"), number or os.environ.get("PR_NUMBER")
     if not repo or not number:
@@ -184,9 +231,11 @@ def sticky_screen_evidence(repo=None, number=None) -> bool:
             body = comment.get("body")
             if (comment.get("user", {}).get("login") == "github-actions[bot]"
                     and isinstance(body, str) and MARKER in body
-                    and re.search(r"^Head: `" + re.escape(head) + r"`[ \t]*$", body, re.M)
+                    and (shown := re.search(r"^Head: `([0-9a-f]{40})`[ \t]*$", body, re.M))
                     and any(re.search(r"!\[[^\]\n]*\]\(https?://[^\s)]+\)", line)
-                            for line in visible_lines(body))):
+                            for line in visible_lines(body))
+                    and (shown[1] == head
+                         or screens_unchanged(github("GET", f"repos/{repo}/compare/{shown[1]}...{head}")))):
                 return True
     except (OSError, subprocess.CalledProcessError, KeyError, TypeError, ValueError, AttributeError) as error:
         print(f"Could not read screen comments from GitHub ({error}).")

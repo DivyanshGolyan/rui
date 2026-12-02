@@ -469,7 +469,7 @@ pub fn close(self: *Self) void {
 
 fn submit(raw: *anyopaque, task: *Task) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (task.cancellation.stopped.load(.acquire)) return error.Cancelled;
+    try task.requests().check();
     self.publication = original_state.capturing(self.publication);
     self.captured = switch (self.intent.?) {
         .message, .message_then_deny => try self.captureDraft(task.io, self.intent.?.ticket().?),
@@ -782,7 +782,7 @@ test "submission recovery validates reopened originals and pins the saved reader
 
 fn resend(raw: *anyopaque, task: *Task) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
-    if (task.cancellation.stopped.load(.acquire)) return error.Cancelled;
+    try task.requests().check();
     if (self.captured == null) {
         self.captured = client.openCaptured(task.io, .{ .generated = .{ .directory = self.directory, .handle = &self.key } }) catch |err| switch (err) {
             error.FileNotFound => return submit(raw, task),
@@ -797,7 +797,7 @@ fn resend(raw: *anyopaque, task: *Task) !void {
             .decision => |decision| .{ .permission_decision = .{ .action = decision.action, .decision = decision.decision } },
         };
         const expected: client.Binding = .{ .store = self.store, .session = self.session, .key = &self.key, .target = original };
-        if (!expected.matches(&self.captured.?.saved, self.captured.?.target)) return error.OriginalBindingMismatch;
+        if (!self.captured.?.matchesBinding(expected)) return error.OriginalBindingMismatch;
         self.publication = .published;
     }
     self.reply = try task.requests().sendCaptured(&self.captured.?, self.environment, &self.reply_buffer).get();

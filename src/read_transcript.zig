@@ -71,7 +71,7 @@ fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, 
             }
         }
         if (facts.next) |next| {
-            try continuation(out, session, arguments, next.position, next.ordinal);
+            try arguments.writeContinuation(out, session, next.position, next.ordinal);
         } else try out.writeAll("Start of the Session.\n");
     } else if (arguments.full) |address| {
         const item = try findEntry(store, page, request, address);
@@ -88,30 +88,10 @@ fn render(store: *storage.Store, arena: std.mem.Allocator, session: []const u8, 
         }
         if (page.more) {
             const last = &page.items[page.count - 1];
-            try continuation(out, session, arguments, last.position, last.ordinal);
+            try arguments.writeContinuation(out, session, last.position, last.ordinal);
         } else try out.writeAll("Start of the Session.\n");
     }
     return output.written();
-}
-
-fn continuation(out: *std.Io.Writer, session: []const u8, arguments: *const core.ReadTranscript, position: u64, ordinal: u64) !void {
-    try out.print("More: call read_transcript with {{\"id\":\"{s}\"", .{session});
-    if (arguments.query) |query| {
-        try out.writeAll(",\"query\":");
-        try std.json.Stringify.value(query.slice(), .{}, out);
-    }
-    if (!arguments.kinds.eql(.full)) {
-        try out.writeAll(",\"kinds\":[");
-        var kinds = arguments.kinds.iterator();
-        var first = true;
-        while (kinds.next()) |kind| {
-            try out.print("{s}\"{s}\"", .{ if (first) "" else ",", @tagName(kind) });
-            first = false;
-        }
-        try out.writeAll("]");
-    }
-    if (arguments.limit != protocol.ActivityPage.items) try out.print(",\"limit\":{d}", .{arguments.limit});
-    try out.print(",\"before\":\"{d}.{d}\"}}.\n", .{ position, ordinal });
 }
 
 fn findEntry(store: *storage.Store, page: *protocol.ActivityFacts, request: *protocol.ActivityPage, address: core.TranscriptAddress) !*const protocol.ActivityItem {
@@ -302,7 +282,7 @@ noinline fn outlineHeader(store: *storage.Store, arena: std.mem.Allocator, sessi
         .hosted_call => |*hosted| if (hosted.presentation.line) |*line| {
             note = try arena.dupe(u8, (line.description() orelse return error.CorruptStore).slice());
         },
-        .assistant, .instruction, .skill, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call => {},
+        .assistant, .instruction, .skill, .agents_md, .turn_ended, .stop, .approval_requested, .session_changed, .compacted, .model_call => {},
     }
     return note;
 }
@@ -918,7 +898,7 @@ test "read_transcript lists skill rows with their facts, size and first line" {
             const arena = memory.allocator();
             const session = try storage.testing.configureTestSession(&database, "skill-transcript");
             const text = "# Release notes\nSecond line.";
-            try storage.testing.submitTestMessageWithSkills(&database, &tmp, "skill-transcript-input", "skill-transcript-input", session.slice(), "use the skill", &.{.{ .name = "release-notes", .bytes = text }});
+            try storage.testing.submitTestMessageBound(&database, &tmp, "skill-transcript-input", "skill-transcript-input", session.slice(), "use the skill", .{ .skills = &.{.{ .name = "release-notes", .bytes = text }} });
             _ = (try database.admitNextModelAttempt(.{})).?;
             const page = try arena.create(protocol.ActivityFacts);
             try database.activityPage(&.{ .session = session, .kinds = .initOne(.skill) }, page);

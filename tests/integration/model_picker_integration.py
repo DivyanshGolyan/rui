@@ -104,7 +104,7 @@ def main():
         master, slave = open_pty(columns=80, rows=24)
         caller = spawn([str(fixture.RUI), "session", "resume", "--store", str(store), session],
                        cwd=state, env=env, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
-        read_terminal(master, "› ")
+        read_terminal(master)
         session_model = chat_info_open(master)
         assert "gpt-5.5" in session_model and "Folder" in session_model, session_model
         assert_chat_info_layout(session_model, context=False)

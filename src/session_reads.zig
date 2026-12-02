@@ -44,7 +44,24 @@ pub const RenderedRow = struct {
     message_key: ?[36]u8 = null,
     excluded_key: ?[36]u8 = null,
     queue_terminal: bool = false,
+    at: u64 = 0,
+    step: ?tool_fold.Outcome = null,
 };
+
+/// The outcome a settled tool step contributes to a run of steps; needs_you and active rows are not steps.
+fn stepOutcome(value: anytype) ?tool_fold.Outcome {
+    const sign = switch (value) {
+        .tool_result => |result| result.presentation.sign,
+        .hosted_call => |hosted| hosted.presentation.sign,
+        else => return null,
+    };
+    return switch (sign) {
+        .finished, .sent => .ok,
+        .failed => .failed,
+        .stopped => .other,
+        .needs_you, .active => null,
+    };
+}
 
 pub const ConfigureAttempt = union(enum) { edit: ChatInfo.Edit, slash: []u8 };
 pub const Configure = *const fn (std.process.Init, client.ReadContext, []const u8, []const u8, ConfigureAttempt) anyerror!@import("configure_outcome.zig").Outcome;
@@ -560,6 +577,8 @@ fn scanAt(job: *Job, task: *Task, reads: client.SessionReads, plan: FeedPolicy.P
             .length = 0,
             .tight = false,
             .provisional = pending,
+            .at = item.at,
+            .step = stepOutcome(item.value),
             .queue_terminal = switch (item.value) {
                 .user => |message| message.origin == .person and message.state == .applied,
                 .stop => true,
@@ -650,7 +669,7 @@ const DisplayCapture = struct {
     offset: u64 = 0,
 
     pub fn feed(self: *@This(), bytes: []const u8) !void {
-        if (self.task.cancellation.stopped.load(.acquire)) return error.Cancelled;
+        try self.task.requests().check();
         try self.file.writePositionalAll(self.task.io, bytes, self.offset);
         self.offset += bytes.len;
     }
@@ -684,7 +703,7 @@ const RowCapture = struct {
     }
 
     fn write(self: *@This(), raw: []const u8) !void {
-        if (self.task.cancellation.stopped.load(.acquire)) return error.Cancelled;
+        try self.task.requests().check();
         if (raw.len == 0 or self.cut) return;
         const bytes = raw;
         const fit = bytes[0..@intCast(@min(bytes.len, feed_window.row_capacity - notice_capacity - self.length))];
@@ -748,7 +767,7 @@ const RowCapture = struct {
     }
 
     fn retainSummary(self: *@This(), value: View.Collapsed, bytes: []const u8, limit: u64) !bool {
-        if (self.task.cancellation.stopped.load(.acquire)) return error.Cancelled;
+        try self.task.requests().check();
         if (self.row.collapsed_count == self.row.collapsed_targets.len or bytes.len > limit - self.length) return false;
         try self.file.writePositionalAll(self.task.io, bytes, self.start + self.length);
         self.length += bytes.len;
@@ -1088,9 +1107,8 @@ test "SUI-137 a retargeted Store cannot reconcile another Store's same key" {
 pub fn inspectPage(raw: *anyopaque, task: *Task) !void {
     const job: *Job = @ptrCast(@alignCast(raw));
     try job.files.inspection.setLength(task.io, 0);
-    try task.io.vtable.fileSeekTo(task.io.userdata, job.files.inspection, 0);
     var buffer: [4096]u8 = undefined;
-    var output = job.files.inspection.writerStreaming(task.io, &buffer);
+    var output = job.files.inspection.writer(task.io, &buffer);
     std.debug.assert(job.inspection_kind == .requests);
     const paths = if (job.configure_count != 0) try client.resolveClientPaths(task.io, job.store) else null;
     const store = if (paths) |*selected| selected.selector() else job.store;
@@ -1181,7 +1199,7 @@ test "session_reads the Session line takes archive and other facts from Current 
     }) |case| {
         for ([_]protocol.SessionArchiveState{ .active, .archiving, .archived }) |archive| {
             var bytes: [4096]u8 = undefined;
-            const report = try std.fmt.bufPrint(&bytes, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt\\u0001x\",\"revision\":\"3\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"{s}\",\"instructions\":" ++ reference_format ++ ",\"output_schema\":null,\"reasoning_effort\":{s},\"reasoning_effort_override\":null,\"compaction_trigger\":{s},\"context_estimate\":{s},\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":{s},\"created_at\":\"1\"}},\"archive_state\":\"{s}\",\"pending_messages\":\"0\",\"work\":{{\"state\":{{\"kind\":\"idle\",\"since\":\"1\"}},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{{\"stop\":false,\"interrupt\":null,\"decide\":null}},\"latest_outcome\":null}},\"peers\":{{\"from_person_at\":null}},\"first_message\":{s},\"selected_message\":null,\"recent_messages\":[],\"actions\":{{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]}},\"rejected_calls\":{{\"count\":\"0\",\"items\":[]}},\"actionable_permissions\":[],\"execution\":{{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}}}", .{ case.mode, case.effort, case.trigger, case.estimate, case.label, @tagName(archive), case.first });
+            const report = try std.fmt.bufPrint(&bytes, "{{\"version\":\"" ++ protocol.wire_version ++ "\",\"type\":\"session_report\",\"delta\":\"full\",\"since\":null,\"profile\":\"current\",\"session\":{{\"reference\":\"k7m2qx\",\"parent\":null,\"workspace\":\"/w\",\"connection\":\"codex\",\"model\":\"gpt\\u0001x\",\"revision\":\"3\",\"tools\":[],\"loaded_tools\":[],\"app_tools\":[],\"permission_mode\":\"{s}\",\"instructions\":" ++ reference_format ++ ",\"output_schema\":null,\"reasoning_effort\":{s},\"reasoning_effort_override\":null,\"compaction_trigger\":{s},\"context_estimate\":{s},\"output_reservation\":\"0\",\"compaction_trigger_override\":null,\"output_reservation_override\":null,\"label\":{s},\"created_at\":\"1\"}},\"archive_state\":\"{s}\",\"pending_messages\":\"0\",\"work\":{{\"state\":{{\"kind\":\"idle\",\"since\":\"1\"}},\"turn\":null,\"operation\":null,\"first_action\":null,\"actions\":{{\"stop\":false,\"interrupt\":null,\"decide\":null}},\"latest_outcome\":null}},\"peers\":{{\"from_person_at\":null}},\"first_message\":{s},\"selected_message\":null,\"recent_messages\":[],\"actions\":{{\"count\":\"0\",\"unresolved\":[],\"resolved\":[]}},\"rejected_calls\":{{\"count\":\"0\",\"items\":[]}},\"actionable_permissions\":[],\"background_actions\":[],\"execution\":{{\"status\":\"partial\",\"dispatch_fenced\":false,\"custody_occupied\":\"0\",\"scratch_used_bytes\":\"0\",\"unavailable\":[\"structured_output\"]}}}}", .{ case.mode, case.effort, case.trigger, case.estimate, case.label, @tagName(archive), case.first });
             try file.setLength(io, 0);
             try file.writePositionalAll(io, report, 0);
             const reply = protocol_reply.CurrentReply.decode(io, file, "k7m2qx", .{ .report = .{ .bytes = report.len } }) catch |err| {
@@ -1468,7 +1486,7 @@ test "SUI-164 one observation read settles an accepted Message on the Store that
 
 test "SUI-49 Message placement preserves provenance across pages" {
     const Domain = struct {
-        const user = TerminalText.user_marker ++ View.Mark.body ++ "please wait\n  for the build" ++ View.Mark.reset ++ "\n";
+        const user = View.Mark.body ++ "please wait\nfor the build" ++ View.Mark.reset ++ "\n";
         const link = TerminalText.link_open ++ TerminalText.session_link ++ "9f8e7d" ++ TerminalText.link_end ++ "\x1b[4mPeer" ++ TerminalText.link_close ++ View.Mark.reset ++ View.Mark.summary;
         const received = View.Mark.summary ++ "← Received message from " ++ link ++ View.Mark.reset ++ "\n";
         const Sink = struct {
@@ -1550,7 +1568,7 @@ test "SUI-49 Message placement preserves provenance across pages" {
             var clock_buffer: [5]u8 = undefined;
             const time = View.clock(1, &clock_buffer).?;
             var prefix_buffer: [64]u8 = undefined;
-            const prefix = try std.fmt.bufPrint(&prefix_buffer, TerminalText.user_marker ++ View.Mark.sidenote ++ "{s}" ++ View.Mark.reset ++ View.Mark.body, .{time});
+            const prefix = try std.fmt.bufPrint(&prefix_buffer, View.Mark.sidenote ++ "{s}" ++ View.Mark.reset ++ View.Mark.body, .{time});
             for ([_]usize{ 0, 1, protocol.ActivityPage.items * 2 + 1 }) |excluded| {
                 for ([_]bool{ false, true }) |applied_boundary| {
                     const stop_at = excluded + 5;
@@ -1653,7 +1671,7 @@ test "CLI-35 an Activity read keeps its resolved Store across alias retarget" {
 
 test "CLI-36 one Session scan and permission retain their resolved Store route" {
     const current = "{\"version\":\"" ++ protocol.wire_version ++ "\"," ++
-        \\"type":"session_report","delta":"full","since":null,"profile":"current","session":{"reference":"k7m2qx","parent":null,"workspace":"/w","connection":"codex","model":"model-a","compaction_trigger":"115200","context_estimate":"56","output_reservation":"0","compaction_trigger_override":"115200","output_reservation_override":null,"reasoning_effort":"low","reasoning_effort_override":"low","revision":"1","tools":["bash","web_search"],"loaded_tools":["bash","web_search"],"app_tools":[],"permission_mode":"ask","instructions":{"type":"text","bytes":"0","sha256":"11fba2ec1cfcbd2a4453bc49eb07258f9742a754a795c7c3dba4fd05416f4528"},"output_schema":null,"label":null,"created_at":"1"},"archive_state":"active","pending_messages":"0","work":{"state":{"kind":"approval","since":"1"},"turn":"2","operation":"2","first_action":"2","actions":{"stop":true,"interrupt":null,"decide":"2"},"latest_outcome":null},"peers":{"from_person_at":"1"},"first_message":{"position":"1","admission":"1","admitted_at":"1","sender":null,"content":{"type":"text","bytes":"5","sha256":"295e577a7a0c2608c470cb327496d5b7f60b8f53b5ebf48f6878d2cdd614e333"}},"selected_message":"golden-mixed-key","recent_messages":[{"turn":"1","message":"golden-answer-key","outcome":"completed"}],"actions":{"count":"2","unresolved":[{"action":"2","parent_operation":"2","call_ordinal":"1","tool":"bash","permission_revision":"1","authorization":"pending","call_id":{"type":"text","bytes":"3","sha256":"8e86e6644aa2b109430eaa8ca07939190490ac61a33862f788b398d49d2e35a5"},"arguments":{"type":"text","bytes":"52","sha256":"7ef3f0e0b68ea2d333b93093dbe1261a18c901ad73ef684361bf94d12056045c"},"presentation":{"line":{"before":"Run","peer":null,"after":null},"code":"pending_permission","sign":"needs_you","publication_position":null}}],"resolved":[{"action":"1","parent_operation":"2","call_ordinal":"0","code":"denied","acceptance_position":"13","result":{"type":"text","bytes":"18","sha256":"a251e0c566a1f73bb2338367bf1cd6e75d2ebc1e0b6d0657a7debe776a3bd881"},"presentation":{"line":{"before":"Run","peer":null,"after":null},"code":"denied","sign":"stopped","publication_position":null}}]},"rejected_calls":{"count":"1","items":[{"parent_operation":"2","call_ordinal":"2","code":"unknown_tool","acceptance_position":"12","result":{"type":"text","bytes":"20","sha256":"e64dbe3bb67e66a800ef3ea2b21801b5f5d5025f4ba2d7a088788e6b4e0d23a7"},"name":{"type":"text","bytes":"5","sha256":"f23807757d15c3493a5f622898047eee4f2949fc3ae4d5d05afa1185dcbd240b"},"call_id":{"type":"text","bytes":"5","sha256":"3decf9438cc4009dec87c0e881fc714a1ad6abdd7fb6f231e1b5996e7aa26932"},"arguments":{"type":"text","bytes":"2","sha256":"de16d1a68a8e3c9eea4e69185cb547810c9ac3a2999dec7e76dbf073dac34663"},"presentation":{"line":null,"code":"unknown_tool","sign":"failed","publication_position":null}}]},"actionable_permissions":[{"action":"2","permission_revision":"1"}],"execution":{"status":"partial","dispatch_fenced":false,"custody_occupied":"0","scratch_used_bytes":"0","unavailable":["structured_output"]}}
+        \\"type":"session_report","delta":"full","since":null,"profile":"current","session":{"reference":"k7m2qx","parent":null,"workspace":"/w","connection":"codex","model":"model-a","compaction_trigger":"115200","context_estimate":"56","output_reservation":"0","compaction_trigger_override":"115200","output_reservation_override":null,"reasoning_effort":"low","reasoning_effort_override":"low","revision":"1","tools":["bash","web_search"],"loaded_tools":["bash","web_search"],"app_tools":[],"permission_mode":"ask","instructions":{"type":"text","bytes":"0","sha256":"11fba2ec1cfcbd2a4453bc49eb07258f9742a754a795c7c3dba4fd05416f4528"},"output_schema":null,"label":null,"created_at":"1"},"archive_state":"active","pending_messages":"0","work":{"state":{"kind":"approval","since":"1"},"turn":"2","operation":"2","first_action":"2","actions":{"stop":true,"interrupt":null,"decide":"2"},"latest_outcome":null},"peers":{"from_person_at":"1"},"first_message":{"position":"1","admission":"1","admitted_at":"1","sender":null,"content":{"type":"text","bytes":"5","sha256":"295e577a7a0c2608c470cb327496d5b7f60b8f53b5ebf48f6878d2cdd614e333"}},"selected_message":"golden-mixed-key","recent_messages":[{"turn":"1","message":"golden-answer-key","outcome":"completed"}],"actions":{"count":"2","unresolved":[{"action":"2","parent_operation":"2","call_ordinal":"1","tool":"bash","permission_revision":"1","authorization":"pending","call_id":{"type":"text","bytes":"3","sha256":"8e86e6644aa2b109430eaa8ca07939190490ac61a33862f788b398d49d2e35a5"},"arguments":{"type":"text","bytes":"52","sha256":"7ef3f0e0b68ea2d333b93093dbe1261a18c901ad73ef684361bf94d12056045c"},"presentation":{"line":{"before":"Run","peer":null,"after":null},"code":"pending_permission","sign":"needs_you","publication_position":null}}],"resolved":[{"action":"1","parent_operation":"2","call_ordinal":"0","code":"denied","acceptance_position":"13","result":{"type":"text","bytes":"18","sha256":"a251e0c566a1f73bb2338367bf1cd6e75d2ebc1e0b6d0657a7debe776a3bd881"},"presentation":{"line":{"before":"Run","peer":null,"after":null},"code":"denied","sign":"stopped","publication_position":null}}]},"rejected_calls":{"count":"1","items":[{"parent_operation":"2","call_ordinal":"2","code":"unknown_tool","acceptance_position":"12","result":{"type":"text","bytes":"20","sha256":"e64dbe3bb67e66a800ef3ea2b21801b5f5d5025f4ba2d7a088788e6b4e0d23a7"},"name":{"type":"text","bytes":"5","sha256":"f23807757d15c3493a5f622898047eee4f2949fc3ae4d5d05afa1185dcbd240b"},"call_id":{"type":"text","bytes":"5","sha256":"3decf9438cc4009dec87c0e881fc714a1ad6abdd7fb6f231e1b5996e7aa26932"},"arguments":{"type":"text","bytes":"2","sha256":"de16d1a68a8e3c9eea4e69185cb547810c9ac3a2999dec7e76dbf073dac34663"},"presentation":{"line":null,"code":"unknown_tool","sign":"failed","publication_position":null}}]},"actionable_permissions":[{"action":"2","permission_revision":"1"}],"background_actions":[],"execution":{"status":"partial","dispatch_fenced":false,"custody_occupied":"0","scratch_used_bytes":"0","unavailable":["structured_output"]}}
     ;
     const Mode = enum { queued, stop, permission };
     const Host = struct {
@@ -2023,7 +2041,7 @@ test "session_reads rendered row kinds keep their own text and feed_window draws
             for (entries) |entry| try testing.expectEqualStrings(entry.text.bytes, window.text(entry.key).bytes);
             _ = window.heights(.{ .width = 40, .method = .unicode });
             @memset(&cells, .{});
-            window.draw(.{ .first = 0 }, pane, true, .{}, .{});
+            window.draw(.{ .first = 0 }, pane, true, .{}, .{}, null);
             var row: u16 = 0;
             for (order, 0..) |kind, at| {
                 if (at != 0 and !((kinds[order[at - 1]].packed_ and kinds[kind].packed_) or
@@ -2754,7 +2772,7 @@ test "SUI-56 selection extraction includes shown Messages and excludes undisplay
         const selected = result.text.bytes;
         errdefer std.debug.print("selected={s}\n", .{selected});
         try std.testing.expect(std.mem.indexOf(u8, selected, "Finished\nunknown lookalike body") != null);
-        for ([_][]const u8{ "雪e\u{301}", "body\n\n  last", "not sent" }) |visible| {
+        for ([_][]const u8{ "雪e\u{301}", "body\n\nlast", "not sent" }) |visible| {
             try std.testing.expectEqual(case == .stopped, std.mem.indexOf(u8, selected, visible) != null);
         }
         if (case != .person) try std.testing.expect(std.mem.indexOf(u8, selected, "Other Session") != null);

@@ -26,7 +26,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = try child.draw(ctx.withConstraints(.{}, ctx.max)) };
         return .{ .widget = self.widget(), .size = size, .buffer = &.{}, .children = children };
     }
-    const default = @import("Stitch.zig").cell(true, .vertical, .{});
+    const default = @import("Rule.zig").cell(true, .vertical, .{});
     const divider_style = self.divider orelse Divider{ .grapheme = default.char.grapheme, .style = default.style };
     std.debug.assert(ctx.stringWidth(divider_style.grapheme) == 1);
     const left_width = @min(self.left_width, size.width - 1);
@@ -76,12 +76,12 @@ test "Split divides cells and selects only the named narrow pane" {
     };
 }
 
-test "Split default remains stitched at every row" {
+test "Split default is a solid vertical rule at every row" {
     const pane: vxfw.Text = .{ .text = "pane" };
     const split: Self = .{ .left = pane.widget(), .right = pane.widget(), .left_width = 3, .min_width = 8, .narrow = .right };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
     const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 8, .height = 4 }, .cell_size = .{} };
     const shown = try split.widget().draw(ctx);
-    for (shown.children[1].surface.buffer) |cell| try std.testing.expectEqualStrings("┆", cell.char.grapheme);
+    for (shown.children[1].surface.buffer) |cell| try std.testing.expectEqualStrings("│", cell.char.grapheme);
 }

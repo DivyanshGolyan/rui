@@ -61,7 +61,7 @@ def main():
         caller = spawn([str(fixture.RUI), "--store", str(store)], cwd=state,
                        env=env, stdin=slave, stdout=slave, stderr=subprocess.PIPE)
         launch = read_terminal(master, "What shall we work on?", composer=True)
-        assert "+ New chat" in launch and any(split_pane_row(row)[1] for row in launch.splitlines()), launch
+        assert "Chats  Archived" in launch and any(split_pane_row(row)[1] for row in launch.splitlines()), launch
         initial = host_process.wait_for(
             lambda: json.loads(cli("session", "list", "--store", store, "--all"))["sessions"],
             "wide launch Session")

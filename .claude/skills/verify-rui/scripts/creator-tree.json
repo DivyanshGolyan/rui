@@ -147,7 +147,11 @@
         "Deep worker 6"
       ],
       "expect_regex": [
-        "(?m)^.*[│╰].*Attached worker"
+        "(?m)^   . {3}Attached worker"
+      ],
+      "absent": [
+        "│",
+        "╰"
       ],
       "comparison": {
         "before": {
@@ -156,7 +160,8 @@
             "Attached worker",
             "Detached lead"
           ],
-          "expect_regex": []
+          "expect_regex": [],
+          "absent": []
         }
       },
       "note": "Real attached, detached and deep creator births; overview at both sizes"
@@ -179,6 +184,9 @@
         "Tree root",
         "Attached worker",
         "Deep worker 6"
+      ],
+      "expect_regex": [
+        "(?m)^   . {3}Attached worker"
       ],
       "absent": [
         "│",
@@ -379,7 +387,7 @@
         },
         {
           "mouse": {
-            "at": "+ New chat",
+            "at": "Chats  Archived",
             "do": "move"
           },
           "repaint": false
@@ -466,7 +474,7 @@
             "Detached lead"
           ],
           "expect_regex": [
-            "(?m)^.*[│╰].*Attached worker"
+            "(?m)^ *\\S {3}Attached worker"
           ]
         },
         "46x30": {
@@ -526,6 +534,9 @@
           "expect": [
             "Tree root",
             "Attached worker"
+          ],
+          "expect_regex": [
+            "(?m)^ *\\S {3}Attached worker"
           ],
           "absent": [
             "│",

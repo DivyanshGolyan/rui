@@ -886,6 +886,11 @@ pub const Transfer = struct {
         return self.headers.observed.get(.request_id);
     }
 
+    // The connection and epoch this attempt was routed under; null when the attempt carried no routing.
+    pub fn routedTurn(self: *const Transfer) ?TurnStateKey {
+        return self.headers.turn_state;
+    }
+
     pub fn protocolObservation(self: *const Transfer) ProtocolObservation {
         return .{
             .new_connections = @intFromBool(self.stream.openedConnection()),

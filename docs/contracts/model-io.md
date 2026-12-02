@@ -170,6 +170,7 @@ A Message M admitted while C runs stays pending; accepting C's result makes its 
 
 Preparation lowers Message and Action Resolution parts in recorded order: Text becomes input text and PNG/JPEG bytes stream unchanged through the encoder, after any recorded peer sender facts.
 The frozen cutoff and history floor select whole Messages and their skills, and floors weigh a compound value by its parts.
+An `agents_md` entry renders as user input text, like a skill, and floors keep it like a System Instruction ([AGENTS.md](conversation.md#agentsmd)).
 Pressure counts uncovered Text bytes and, where sourced, exact-model image estimates separately; usage already covering an image is not counted again.
 Only OpenAI `gpt-6-astra` and `gpt-4.1` have sourced auto-detail estimates; other routes and ambiguous sizing stay unknown, and unknown images alone never trigger compaction.
 
@@ -223,8 +224,9 @@ Model transport is Rui's own HTTP/2 client in `src/h2/` on pinned nghttp2 and Op
 TLS settings and trust loading shared with the Store's Postgres and MySQL wire live in `src/tls_client/`, so the Store does not depend on HTTP/2.
 Each Attempt owns its stream, sealed request file and capture; a connection, TLS session or stream has no semantic authority, and concurrent Attempts to one origin share a lazily opened pool.
 
-- HTTPS requires ALPN `h2`, checked after the peer is trusted, so an untrusted peer reports `untrusted_peer` first and a missing `h2` reports `provider_http2_required` before any request byte.
-  Loopback `http://` uses h2c by prior knowledge; there is no HTTP/1.1 route, so local fixtures serve h2c.
+- HTTPS offers ALPN `h2` and `http/1.1`, and the protocol is chosen only after the peer is trusted, so an untrusted peer reports `untrusted_peer` first; a peer that selects `http/1.1` or nothing is spoken to in HTTP/1.1, one exchange per connection at a time.
+  Loopback `http://` starts with h2c by prior knowledge; a peer that answers the preface with an HTTP/1 status line is remembered as HTTP/1.1 for its origin, and the streams that waited for that connection, none of them sent, go out over HTTP/1.1.
+- A sent HTTP/1.1 request is never resent, and an HTTP/1.1 connection is reused only when the response was framed by length or chunks, did not ask to close, followed the whole request, and left no byte behind; a cancelled exchange closes its connection.
 - The one automatic resend is a stream the server proved unprocessed (REFUSED_STREAM, or above a GOAWAY's last stream id); any other failure goes to the Attempt transport-failure owner.
 - Requests send `accept-encoding: identity` because nothing decodes content codings; a final head naming another coding ends the stream `encoded_response`.
 - Request bodies are read from the sealed file and response bytes go straight to the capture file, charged to shared scratch, with the stream window reopened only after the write returns, so Rui holds no pending capture queue.

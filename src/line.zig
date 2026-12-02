@@ -1,6 +1,7 @@
 const std = @import("std");
 const session_id = @import("session_id.zig");
 const line_wire = @import("line_wire.zig");
+const change_ring = @import("change_ring.zig");
 
 const Id = line_wire.Id;
 const max_watched = line_wire.max_watched;
@@ -95,15 +96,27 @@ pub const Line = struct {
         self.dirty.set(index);
     }
 
-    pub fn wrap(self: *Line, newest: u64) void {
+    fn wrap(self: *Line, newest: u64) void {
         self.seen = newest;
         self.resync_owed = true;
         self.dirty.unsetAll();
         self.dirty_any_len = 0;
     }
 
-    pub fn advance(self: *Line, newest: u64) void {
+    fn advance(self: *Line, newest: u64) void {
         self.seen = newest;
+    }
+
+    /// Bring the line up to the ring's newest generation: a cursor the ring forgot owes a resync,
+    /// otherwise every watched Session the ring recorded after the cursor is marked dirty.
+    pub fn catchUp(self: *Line, view: *const change_ring.Ring.View) void {
+        if (!view.covers(self.seen)) {
+            self.wrap(view.newest);
+            return;
+        }
+        var walk = view.newer(self.seen);
+        while (walk.next()) |entry| self.absorb(entry.session);
+        self.advance(view.newest);
     }
 
     pub fn pump(self: *Line, now_ms: u64) void {
@@ -361,6 +374,36 @@ test "a ring wrap owes resync and drops the dirty state it supersedes" {
     line.absorb("k7m2qx".*);
     line.pump(0);
     try expectFrames(&line, &.{"{\"type\":\"changed\",\"session\":\"k7m2qx\"}"});
+}
+
+test "a catch-up absorbs the watched sessions recorded after the cursor, then owes resync once the ring forgot them" {
+    var ring: change_ring.Ring = .{};
+    var touched: change_ring.Touched = .{};
+    touched.add(.{ .session = "k7m2qx".*, .workspace = 1 });
+    ring.record(2, &touched);
+    touched = .{};
+    touched.add(.{ .session = "a00000".*, .workspace = 1 });
+    ring.record(3, &touched);
+    const view = try std.testing.allocator.create(change_ring.Ring.View);
+    defer std.testing.allocator.destroy(view);
+    view.capture(&ring);
+    var line: Line = undefined;
+    line.init(1, 1, 0);
+    line.begin(@splat(0), 0);
+    line.consumed(line.pending().len);
+    try watchSessions(&line, &.{ "a00000", "k7m2qx" }, 0);
+    line.pump(0);
+    line.consumed(line.pending().len);
+    line.catchUp(view);
+    try std.testing.expectEqual(@as(u64, 3), line.seen);
+    line.pump(0);
+    try expectFrames(&line, &.{ "{\"type\":\"changed\",\"session\":\"a00000\"}", "{\"type\":\"changed\",\"session\":\"k7m2qx\"}" });
+    ring.forget(9);
+    view.capture(&ring);
+    line.catchUp(view);
+    try std.testing.expectEqual(@as(u64, 9), line.seen);
+    line.pump(0);
+    try expectFrames(&line, &.{"{\"type\":\"resync\"}"});
 }
 
 test "watch all overflow past its dirty list becomes one resync" {

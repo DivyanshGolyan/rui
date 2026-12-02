@@ -370,6 +370,149 @@ test "a Session moves to another account of its wire format, records the change,
     }.run);
 }
 
+test "connection switch refreshes only default-derived compaction trigger" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            const choices = [_]?[]const u8{ null, "244800", "12345", null };
+            for (choices, 0..) |choice, index| {
+                var tmp = std.testing.tmpDir(.{});
+                defer tmp.cleanup();
+                var routes = protocol.servedBuiltIns(.endpoint);
+                try routes.put(.{ .name = connection.Name.parse("work").?, .label = .{}, .route = .key_file, .codec = .@"openai-responses/3", .web_search = true });
+                var storage: Store = undefined;
+                try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
+                var opened = true;
+                defer if (opened) storage.close() catch unreachable;
+                var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+                const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+                var initial = try completeConfiguration("default-initial", "", workspace, "gpt-6.2-astra");
+                try initial.configuration.provider.value.set("chatgpt");
+                if (choice) |value| {
+                    try initial.configuration.compaction_trigger.value.set(value);
+                } else initial.configuration.compaction_trigger.state = .omitted;
+                const session = (try storage.configure(&initial, .{})).accepted.session;
+                const before: ?u64 = if (index == 2) 12345 else 244800;
+                try std.testing.expectEqual(before, (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
+                if (index == 3) {
+                    var equal: wire_request.ConfigureCommand = .{};
+                    try equal.key.set("equal-edit");
+                    try equal.session.set(session.slice());
+                    equal.configuration.compaction_trigger.state = .value;
+                    try equal.configuration.compaction_trigger.value.set("244800");
+                    try std.testing.expect(try storage.configure(&equal, .{}) == .accepted);
+                }
+                opened = false;
+                try storage.close();
+                try store_testing.testingStoreWith(case, &storage, &tmp, std.testing.io, .{ .served = routes });
+                opened = true;
+                var move: wire_request.ConfigureCommand = .{};
+                try move.key.set("default-move");
+                try move.session.set(session.slice());
+                move.configuration.provider.state = .value;
+                try move.configuration.provider.value.set("work");
+                const moved = try storage.configure(&move, .{});
+                try std.testing.expect(moved == .accepted);
+                const expected: ?u64 = if (index == 0) 945000 else before;
+                try std.testing.expectEqual(expected, (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
+                const replay = try storage.configure(&move, .{});
+                try std.testing.expect(replay == .accepted and replay.accepted.replayed);
+                var reset: wire_request.ConfigureCommand = .{};
+                try reset.key.set("default-reset");
+                try reset.session.set(session.slice());
+                reset.configuration.compaction_trigger.state = .explicit_null;
+                try std.testing.expect(try storage.configure(&reset, .{}) == .accepted);
+                try std.testing.expectEqual(@as(?u64, 945000), (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
+                const original_move = move;
+                try move.key.set("default-return");
+                try move.configuration.provider.value.set("chatgpt");
+                try std.testing.expect(try storage.configure(&move, .{}) == .accepted);
+                const returned = try storage.inspectSessionForTesting(session.slice());
+                try std.testing.expectEqual(@as(?u64, 244800), returned.compaction_trigger);
+                const later_replay = try storage.configure(&original_move, .{});
+                try std.testing.expect(later_replay == .accepted and later_replay.accepted.replayed);
+                try std.testing.expectEqual(moved.accepted.revision, later_replay.accepted.revision);
+                const after_replay = try storage.inspectSessionForTesting(session.slice());
+                try std.testing.expectEqual(returned.revision, after_replay.revision);
+                try std.testing.expectEqualStrings("chatgpt", after_replay.provider.?.slice());
+                try std.testing.expectEqual(returned.compaction_trigger, after_replay.compaction_trigger);
+            }
+        }
+    }.run);
+}
+
+test "model-only changes retain a default-derived compaction trigger" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var initial = try completeConfiguration("model-only-initial", "", workspace, "gpt-6.1-sol");
+            try initial.configuration.provider.value.set("openai");
+            initial.configuration.compaction_trigger.state = .omitted;
+            const session = (try storage.configure(&initial, .{})).accepted.session;
+            const before = (try storage.inspectSessionForTesting(session.slice())).compaction_trigger;
+            var change: wire_request.ConfigureCommand = .{};
+            try change.key.set("model-only-change");
+            try change.session.set(session.slice());
+            change.configuration.model.state = .value;
+            try change.configuration.model.value.set("gpt-6.2-astra");
+            try std.testing.expect(try storage.configure(&change, .{}) == .accepted);
+            try std.testing.expectEqual(before, (try storage.inspectSessionForTesting(session.slice())).compaction_trigger);
+            try std.testing.expectEqual(@as(?u64, 244800), before);
+        }
+    }.run);
+}
+
+test "format 104 compaction values remain unchanged until reset" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            @setEvalBranchQuota(100_000);
+            const history = @import("../history.zig");
+            const start: history.Start = .{ .format = 104, .sql = history.FormatSql.neutral(
+                "UPDATE session SET model='gpt-6.2-astra',reasoning_effort='low',compaction_trigger=244800 WHERE session_ref='d8mv7p';" ++
+                    "UPDATE session_revision SET model='gpt-6.2-astra',codec='openai-responses/2',compaction_trigger=244800 WHERE session_ref='d8mv7p';" ++
+                    "UPDATE session SET model='gpt-6.2-astra',reasoning_effort='low',compaction_trigger=12345 WHERE session_ref='brhkcj';" ++
+                    "UPDATE session_revision SET model='gpt-6.2-astra',codec='openai-responses/2',compaction_trigger=12345 WHERE session_ref='brhkcj'",
+            ) };
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try history.openAt(case, &storage, &tmp, std.testing.io, &start);
+            defer storage.close() catch unreachable;
+            const rows = [_]struct { session: []const u8, expected: u64, key: []const u8 }{
+                .{ .session = "d8mv7p", .expected = 244800, .key = "legacy-equal" },
+                .{ .session = "brhkcj", .expected = 12345, .key = "legacy-other" },
+            };
+            for (rows) |row| {
+                var move: wire_request.ConfigureCommand = .{};
+                try move.key.set(row.key);
+                try move.session.set(row.session);
+                move.configuration.provider.state = .value;
+                try move.configuration.provider.value.set("openai");
+                try std.testing.expect(try storage.configure(&move, .{}) == .accepted);
+                try std.testing.expectEqual(@as(?u64, row.expected), (try storage.inspectSessionForTesting(row.session)).compaction_trigger);
+            }
+            var reset: wire_request.ConfigureCommand = .{};
+            try reset.key.set("legacy-reset");
+            try reset.session.set("d8mv7p");
+            reset.configuration.compaction_trigger.state = .explicit_null;
+            try std.testing.expect(try storage.configure(&reset, .{}) == .accepted);
+            try std.testing.expectEqual(@as(?u64, 945000), (try storage.inspectSessionForTesting("d8mv7p")).compaction_trigger);
+            var move_back: wire_request.ConfigureCommand = .{};
+            try move_back.key.set("legacy-reset-move");
+            try move_back.session.set("d8mv7p");
+            move_back.configuration.provider.state = .value;
+            try move_back.configuration.provider.value.set("codex");
+            try std.testing.expect(try storage.configure(&move_back, .{}) == .accepted);
+            try std.testing.expectEqual(@as(?u64, 244800), (try storage.inspectSessionForTesting("d8mv7p")).compaction_trigger);
+        }
+    }.run);
+}
+
 test "INS-20 a Session's switch of connection is an Activity row naming the connection it switched to, and no other change names one" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {
@@ -771,7 +914,7 @@ test "loaded tools select saved records even after the Host tool set changes or 
             const loaded_record = try store_testing.queryU64(&storage, "SELECT t.tool_record_id FROM session s JOIN tool_set_member m ON m.tool_set_id=s.loaded_tool_set_id " ++
                 "JOIN tool_record t ON t.tool_record_id=m.tool_record_id WHERE s.session_ref=?1 AND t.name='fetch_page'", .{first.slice()});
             try std.testing.expectEqual(saved_record, loaded_record);
-            const expected_loaded = tool_set_domain.Selection.of(&original, &update.configuration.loaded_tools, 0).?;
+            const expected_loaded = tool_set_domain.Selection.of(&original, &update.configuration.loaded_tools).?;
             try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session s JOIN tool_set saved ON saved.tool_set_id=s.loaded_tool_set_id WHERE s.session_ref=?1 AND saved.digest=?2", .{ first.slice(), store_testing.Blob{ .bytes = &expected_loaded.digest } }));
 
             var removed_records: [records.len - 1]tool_defs.Record = undefined;
@@ -1530,6 +1673,50 @@ test "standalone creation always requires Workspace and replays saved refusal ac
                 }
                 try std.testing.expectEqual(@as(u64, 1), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
             };
+        }
+    }.run);
+}
+
+test "configuration enforces selected connection model policy and replays its answer" {
+    try store_testing.forEachEngine(struct {
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            var policy: connection.Connection = undefined;
+            policy.models = .{ .list = .catalog, .allow = &.{"allowed-*"} };
+            for (storage.servedSet().entries[0..storage.servedSet().len]) |*entry| entry.policy = &policy;
+            var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
+            const workspace = try canonicalCwd(std.testing.io, &workspace_buffer);
+            var refused = try completeConfiguration("policy-config-refused", "", workspace, "blocked-model");
+            const first = try storage.configure(&refused, .{});
+            try std.testing.expectEqual(protocol.ConfigurationRejection.model_not_allowed, first.rejected.code);
+            try std.testing.expectEqual(@as(u64, 0), try store_testing.queryU64(&storage, "SELECT count(*) FROM session", .{}));
+            var single: protocol.Served = .{};
+            var codex = @import("../../provider_route.zig").builtIn(.codex, .endpoint);
+            codex.policy = &policy;
+            try single.put(codex);
+            storage.servedSet().* = single;
+            var defaulted = try completeConfiguration("policy-config-default", "", workspace, "blocked-model");
+            defaulted.configuration.provider.state = .omitted;
+            const default_reply = try storage.configure(&defaulted, .{});
+            try std.testing.expectEqual(protocol.ConfigurationRejection.model_not_allowed, default_reply.rejected.code);
+            policy.models.allow = null;
+            const replay = try storage.configure(&refused, .{});
+            try std.testing.expect(replay.rejected.replayed);
+            try std.testing.expectEqual(protocol.ConfigurationRejection.model_not_allowed, replay.rejected.code);
+            var allowed = try completeConfiguration("policy-config-allowed", "", workspace, "blocked-model");
+            const parent = (try storage.configure(&allowed, .{})).accepted.session;
+            policy.models.allow = &.{"allowed-*"};
+            var child = try completeConfiguration("policy-config-child", "", workspace, "blocked-model");
+            child.configuration.workspace.state = .omitted;
+            child.configuration.provider.state = .omitted;
+            child.configuration.parent.state = .value;
+            try child.configuration.parent.value.set(parent.slice());
+            const child_reply = try storage.configure(&child, .{});
+            try std.testing.expectEqual(protocol.ConfigurationRejection.model_not_allowed, child_reply.rejected.code);
         }
     }.run);
 }

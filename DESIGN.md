@@ -27,7 +27,7 @@ Typed `/` commands stay available for every chat action, even when the action is
 A terminal has few cells, and each word competes with the work.
 No label for the obvious: a number that is plainly memory needs no "rui" in front of it.
 No value at its normal level: context left appears only once half of it is used, and a finished row carries no mark.
-No fact twice on one screen: the chat footer never carries the chat's name, which the Session list and the terminal title already hold.
+No fact twice on one screen: the input box carries the chat's name on its top rule only while the Session list is hidden, the one place the list cannot hold it.
 A bare code is not a word; "exit 127" says what a lone "127" does not.
 
 ## 4. Nothing moves unless something happened
@@ -39,17 +39,17 @@ A clock that ticks every second is motion with no news, so times read "now" for 
 ## 5. Tint is what you said, lines are where you act
 
 A tinted message band means a message the person sent. List selection and hover use tint to show where the person can act.
-The two lines at the bottom of a chat hold the live area: the input, and any panel opened from it (the command list, chat info, Settings).
-Panels opened from the input appear between those two lines, on the plain background, with no box and no tint.
+The open input box at the bottom of a chat holds the live area on the page ground: its top and bottom rules are the lines, its text sits between them with a `│` at the right, and the rules turn indigo while the keyboard is on the input.
+Panels opened from the input appear between those two rules, with no box of their own and no tint.
 So a glance answers two questions: what did I say (tint), and where do I type or choose (between the lines).
 
-Tint never touches text: leave at least two columns before it and at least one, preferably two, after it. Sent-message bands keep one blank tinted row above and below. List rows keep only the sideways inset so neighbours stay together. Plain rows keep the same inset, so selection and hover never move text.
+Tint never touches text: leave at least two columns before it and at least one, preferably two, after it. Sent messages are bubbles on the column's right edge: tint only under the bubble, which hugs its text up to 56 columns, with two tinted columns either side and one blank tinted row above and below. List rows keep only the sideways inset so neighbours stay together. Plain rows keep the same inset, so selection and hover never move text.
 
 ## 6. One edge, one grammar
 
 Rows share one left edge: marks sit in one column and every word starts on the next.
 The same kind of thing looks and reads the same on every screen: a mark means the same state in the list and in a chat, a tool row reads the same whether it ran a second ago or yesterday, and every panel footer has the same shape.
-Consecutive rows of the same kind sit together, without blank rows between them; space separates different kinds of thing.
+Consecutive rows of the same kind sit together, without blank rows between them; space separates different kinds of thing. Consecutive finished tool steps fold into one group row rather than a run of rows.
 
 ## 7. Rare things live one step away
 
@@ -61,8 +61,8 @@ The chat footer carries only news about that chat; app news, such as an upgrade,
 
 Rui means cotton, and the screens should feel like cloth, friendly and warm, not like a hacker's console.
 Grounds are cotton or dyed cotton: the night theme is indigo cloth, the day theme undyed cotton.
-Lines are stitches: rules and dividers use a dashed running stitch (`┄` horizontally, `┆` vertically) in the thread colour, quieter than any text. ASCII uses `-` and `|`; without colour the stitch remains uncoloured.
-A dialog above the screen is a card laid on the cloth: the screen behind fades in place onto a darker ground, the card is a lighter one, and the card's edge is the same stitch.
+Lines are solid: rules and dividers are solid lines in the thread colour (`─` horizontally, `│` vertically), quieter than any text. ASCII uses `-` and `|`; without colour the line remains uncoloured.
+A dialog above the screen is a card laid on the cloth: the screen behind fades in place onto a darker ground, the card is a lighter one, and the card's edge is drawn on the cell boundary, with eighth blocks in the cells outside the card's fill, so the line and the fill meet.
 Accents are dyes: indigo for links and names, turmeric for what needs the person, madder for what failed.
 Nothing glows: no neon, no pure black or pure white grounds, no reverse-video highlight.
 Words are warm too: a person has chats, not Sessions, and the screen speaks to them plainly ("No chats yet.").

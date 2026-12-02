@@ -1,11 +1,11 @@
 # Working, queued, stopped and Host stopped
 
-A working chat shows **Thinking** or the running tool and offers **ctrl+x stop**. A follow-up can wait as a queued message. A settled stop shows **■ Stopped**. If the Host goes away, Overview and the open chat show **Host stopped**.
+A working chat shows **Thinking** or the running tool and offers **▪ stop** on the composer's bottom edge. A follow-up can wait as a queued message. A settled stop shows **■ Stopped**. If the Host goes away, Overview and the open chat show **Host stopped**.
 
 ## Sub-features
 
-- Ctrl-X stops work in the open chat or on the selected list row. Clicking the chat's **ctrl+x stop** hint uses the same action.
-- A queued follow-up shows **◌** and its text. Parallel tools have their own working marks.
+- Ctrl-X stops work in the open chat or on the selected list row. Clicking the chat's **▪ stop** on the bottom edge uses the same action.
+- A queued follow-up shows as a faded bubble of its text, last in the feed above the composer; once the model reads it, the same text is a normal sent band. Parallel tools have their own working marks.
 - The first settled stop frame and its list row agree; the old answer preview must not survive as the stop result.
 - An unreadable reply shows **× The model's reply didn't come through · ctrl+r retries**. Ctrl-R retries through the existing request handling.
 - A stopped Host offers a start or retry when available. Use the shown control; `r` is the start key in chat. A ready Host removes the stopped notice.
@@ -16,9 +16,9 @@ Send a request, then send a follow-up while it is working to see the queue. Pres
 
 ## Driving it with verify-rui
 
-Run `$V frames FULLSHA --only chat-working,chat-queued,tools-running,stop,stop-narrow,stopped,chat-failed,host-stopped,host-stopped-chat,host-back`.
+Run `$V frames FULLSHA --only chat-working,chat-queued,tools-running,tools-group,stop,stop-narrow,stopped,chat-failed,host-stopped,host-stopped-chat,host-back`.
 
-Frame states: `chat-working`, `chat-queued`, `tools-running`, `stop`, `stop-narrow`, `stopped`, `chat-failed`, `host-stopped`, `host-stopped-chat`, `host-back`, `provider-unserved-night`, `send-host-stopped`
+Frame states: `chat-working`, `chat-queued`, `tools-running`, `tools-group`, `stop`, `stop-narrow`, `stopped`, `chat-failed`, `host-stopped`, `host-stopped-chat`, `host-back`, `provider-unserved-night`, `send-host-stopped`
 
 Run `$V frames FULLSHA --only provider-unserved-night --sizes 140x40,46x30` for a chat whose Session provider the running Host no longer serves: the Host restarts serving only `openai` through the `restart` host step. The state is a generic witness of that step; it expects the cast message and footer model on the restarted chat.
 

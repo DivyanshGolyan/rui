@@ -41,6 +41,9 @@ class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
         self.match_record = match_record
         self.exchanges = []
         self.mutations = []
+        # Live lines spliced through the proxy; a client keeps its line open, so closing the proxy cuts them.
+        self.lines = set()
+        self.lines_lock = threading.Lock()
         staging = self.path.with_name("~" + self.path.name[1:])
         os.link(self.path, self.backend)
         bound = False
@@ -68,9 +71,18 @@ class ReplyProxy(socketserver.ThreadingMixIn, os_semantics.UnixStreamServer):
             if after_restore is not None:
                 after_restore()
         finally:
-            host_process.dispose_all(self.shutdown, self.server_close,
+            host_process.dispose_all(self.shutdown, self.cut_lines, self.server_close,
                                      lambda: self.thread.join(timeout=5), self.backend.unlink)
             assert not self.thread.is_alive(), "reply proxy did not join"
+
+    def cut_lines(self):
+        with self.lines_lock:
+            lines = list(self.lines)
+        for side in lines:
+            try:
+                side.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
 
 
 class Exchange(socketserver.BaseRequestHandler):
@@ -93,10 +105,16 @@ class Exchange(socketserver.BaseRequestHandler):
                     except OSError:
                         pass
 
-            back = threading.Thread(target=pump, args=(backend, self.request))
-            back.start()
-            pump(self.request, backend)
-            back.join(timeout=5)
+            with self.server.lines_lock:
+                self.server.lines.update((self.request, backend))
+            try:
+                back = threading.Thread(target=pump, args=(backend, self.request))
+                back.start()
+                pump(self.request, backend)
+                back.join(timeout=5)
+            finally:
+                with self.server.lines_lock:
+                    self.server.lines.difference_update((self.request, backend))
 
     def handle(self):
         self.request.settimeout(15)

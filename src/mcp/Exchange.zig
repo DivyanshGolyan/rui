@@ -1,6 +1,7 @@
 const std = @import("std");
-const Parser = @import("Parser.zig");
-const request = @import("request.zig");
+const http1 = @import("http1");
+const Parser = http1.Parser;
+const request = http1.request;
 const socket_os = @import("os").socket;
 
 const Exchange = @This();

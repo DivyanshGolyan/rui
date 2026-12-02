@@ -13,7 +13,7 @@ A report may lag and has no global cross-Session revision.
 The one exception is Session listing's `since` token: an opaque, in-memory, Host-opening hint of which Sessions may have changed.
 It is not a revision any read can be asked to be "as of", is never stored and is void after a Host restart.
 
-Reports have exactly two closed profiles. **Current**, the default, is the Session's effective settings, current execution state and work, latest relevant outcome, pending-message count, every unresolved Action and actionable permission, accepted call outcomes still in the active Turn, the selected work's original Message key, and the ten most recent applied Messages from terminal Turns.
+Reports have exactly two closed profiles. **Current**, the default, is the Session's effective settings, current execution state and work, latest relevant outcome, pending-message count, every unresolved Action and actionable permission, every unresolved background Action whatever Turn proposed it (with its attempt and background times, its published value count and its latest value's ordinal, time and content reference), accepted call outcomes still in the active Turn, the selected work's original Message key, and the ten most recent applied Messages from terminal Turns.
 **Full** is Current plus a closed inventory: every Session Context Revision; admitted Message with its binding, application or exclusion and outcome; canonical Conversation entry; Turn; model or Action Operation with its public Resolution; Tool Call and ordered Tool Result, including bounded call rejection; Permission Request, Decision and Authorization; and committed Session stop or Model Interruption with its outcome.
 Adding a public historical collection requires changing this inventory.
 Physical Attempts, private provider continuation, credentials and storage rows are never report collections.
@@ -89,18 +89,20 @@ Proposal metadata grants no authorization: an approval binds the freshly inspect
 
 ### Public Session activity
 
-Session activity is a separate projection, not Conversation repurposed as an inventory, with one row kind per `Kind` in `src/activity_read.zig`: `admission` (a person's or script's Message), `received` (a sourced input), `user`, `assistant`, `call`, `tool_result`, `hosted_call`, `turn_ended`, `stop`, `approval_requested`, `session_changed`, `compacted`, `model_call`, `instruction` and `skill`.
+Session activity is a separate projection, not Conversation repurposed as an inventory, with one row kind per `Kind` in `src/activity_read.zig`: `admission` (a person's or script's Message), `received` (a sourced input), `user`, `assistant`, `call`, `tool_result`, `hosted_call`, `turn_ended`, `stop`, `approval_requested`, `session_changed`, `compacted`, `model_call`, `instruction`, `skill` and `agents_md`.
 `received` split from `admission` on 2026-11-03 so a page can list a person's Messages alone.
 A model re-reading the Session through `read_transcript` must see everything it was sent, so every kind of entry a request is built from (`HistoricalEntryKind`) has a row at its position; a test over a Session exercising each fails when one has none.
 
 An `instruction` row is the text a Turn was given as its System Instruction entry, at the entry's own position and `recorded_at`; `turn` and `revision` are null exactly for the Skill catalog's instruction.
 The `session_changed` row for `instructions` stays beside it: configuring the text and giving it to a Turn are two facts at two positions.
 A `skill` row is the complete raw `SKILL.md` a Message bound for its Turn (public, at most 1 MiB), positioned after its Message's `user` row.
-Instruction and skill text are public; a private or inconsistent entry fences like assistant text; search does not read either, and a screen draws nothing for them.
+An `agents_md` row is the text a Turn was given as one AGENTS.md entry (Codex's wrapper around the file, or a notice for a file Rui did not load), at the entry's own position, with its `turn`.
+Instruction, skill and AGENTS.md text are public; a private or inconsistent entry fences like assistant text; search does not read them, and a screen draws nothing for them.
 
 Every Message row carries one `origin`, built once from the saved source kind so a Message cannot name a Session and an Action at once: `{"person":{}}`, `{"peer":{session,label}}`, `{"action":"ID"}` or `{"server_event":{}}` (input the Host would admit itself; nothing writes one yet).
 A `received` row's origin is never a person's and an `admission` row's always is.
 A background Action's final or published value is a sourced input: Activity lists it as `received` (and as a `user` row once applied) with that Action as origin; values add no public Conversation rows.
+`action read` pages an Action's published values by ordinal, each with its key, the Host second it was saved (`published_at`) and its text; the background list reads only live Actions through partial indexes, so its cost follows what is running, not the Session's history.
 What a screen draws is decided in the view, never by what Activity holds.
 
 Admission, stop and every terminal outcome claim the existing Session sequence in their owning transaction; there is no copied log or second frontier.
@@ -123,7 +125,7 @@ A hosted web search stays a model output item, not a Tool Call, and the Store sa
 Lightweight Current, Activity, Conversation and idle-classification reads validate linkage and public field metadata against the admission certificate without reopening command or private provider payloads, trusting immutable admitted metadata; later corruption confined to undisplayed payload bytes need not be detected by polling.
 Full inspection, Action arguments, execution input and model replay verify every byte they read against its digest. Descriptions grant neither execution nor permission authority.
 
-An Activity page that asks for every kind also carries `aggregates`, read under the same Store lock: `call_activity` (an exact total and the oldest three call identities awaiting presentation) and `queued` (senderless Messages admitted and neither applied nor excluded) at `as_of`, the page's boundary.
+An Activity page that asks for every kind also carries `aggregates`, read under the same Store lock: `call_activity` (an exact total and the newest `CallActivity.max_entries` call identities awaiting presentation (`src/activity_facts.zig`), in ascending order) and `queued` (senderless Messages admitted and neither applied nor excluded) at `as_of`, the page's boundary.
 A page whose `kinds` are not every kind has `aggregates` `null`: not read, never an empty count that reads as none waiting.
 Unpublished groups keep all calls including settled siblings, and Turn completion retires nothing; the fixed page end limits history rows, not current call activity, so newer calls stay visible during frozen catch-up. The frontend commits the snapshot and its cursor together only after successful joined presentation.
 
@@ -164,6 +166,10 @@ A status with no row for an asked server, or `last` of `never` once landed, is i
 
 `POST /v1/model-list` returns each served connection's `source` and `models` with `known`; an unlisted model runs with default limits.
 A connection's `models.allow`, when set, filters each source; `known` describes catalog facts and does not establish credential access.
+Each model also carries `refused`: the names of the connections that refused it, in connection order.
+A turn that fails with `provider_model_unavailable` on a (connection, model) pair records a refusal, held in Host memory only (no timer, no Store change) and forgotten on Host restart.
+A refusal holds only while that connection's epoch equals the epoch the refused turn ran at; a later successful turn of the same pair clears it. Catalog and live lists never record or clear a refusal.
+The epoch is the one `ConnectionUsage` last began for the connection, which advances lazily at that connection's next turn: a sign-in change therefore ends a refusal only at that connection's next turn, not when the credential changes (an eager bump belongs with the credential-change work).
 The ChatGPT device sign-in has no list, and a key connection that does not declare `models.list` as `openai` has none either; both answer `catalog` with the catalog's OpenAI IDs.
 The execution owner's HTTP/2 Client fetches provider lists (`GET BASE/models`, a ChatGPT plan's `GET https://api.openai.com/v1/models`) and the unauthenticated `https://models.dev/api.json` at Host start and on every model-list request, unless already in flight; each has its own stream beyond Active Capacity and reserves no model slot.
 The plan's GET borrows a lease from the Host's one sign-in worker only when no model slot waits for it, never waits for a refresh and forces none on a 401; without a usable sign-in the lease fails.

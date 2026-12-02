@@ -6,6 +6,8 @@ const dial_policy = @import("dial_policy.zig");
 const liveness = @import("liveness.zig");
 const Record = @import("Stream.zig");
 const Connection = @import("Connection.zig");
+const H2Session = @import("H2Session.zig");
+const Env = @import("Env.zig");
 const Clock = @import("Clock.zig");
 const Origin = @import("Origin.zig");
 const Waker = @import("os").Waker;
@@ -28,14 +30,14 @@ pollfds: []std.c.pollfd,
 timers: Record.List,
 finished: Record.List,
 finished_count: usize,
-scratch: *Connection.Scratch,
+scratch: *Env.Scratch,
 receiver: ?Receiver,
 clock: Clock,
 connection_serial: u64,
 waker: Waker,
 tls_context: ?tls.Context,
 proxy_route: ?Origin.Route,
-env: Connection.Env,
+env: Env,
 
 pub const size = @sizeOf(Engine);
 pub const alignment = @alignOf(Engine);
@@ -58,7 +60,7 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2
     var callbacks: ?*c.nghttp2_session_callbacks = null;
     if (c.nghttp2_session_callbacks_new(&callbacks) != 0) return error.OutOfMemory;
     errdefer c.nghttp2_session_callbacks_del(callbacks);
-    Connection.setCallbacks(callbacks.?);
+    H2Session.setCallbacks(callbacks.?);
     var session_options: ?*c.nghttp2_option = null;
     if (c.nghttp2_option_new(&session_options) != 0) return error.OutOfMemory;
     errdefer c.nghttp2_option_del(session_options);
@@ -71,8 +73,8 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2
     errdefer freeUnwritten(allocator, policy.ConnectionView, views);
     const pollfds = try allocUnwritten(allocator, std.c.pollfd, dial_policy.max_attempts * capacity + 1);
     errdefer freeUnwritten(allocator, std.c.pollfd, pollfds);
-    const scratch = &(try allocUnwritten(allocator, Connection.Scratch, 1))[0];
-    errdefer freeUnwritten(allocator, Connection.Scratch, scratch[0..1]);
+    const scratch = &(try allocUnwritten(allocator, Env.Scratch, 1))[0];
+    errdefer freeUnwritten(allocator, Env.Scratch, scratch[0..1]);
     scratch.chunk_count = 0;
     var waker = try Waker.init();
     errdefer waker.deinit();
@@ -125,9 +127,17 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2
     };
 }
 
-fn streamsHead(context: *anyopaque, record: *Record, head: h2.Head) h2.Verdict {
+/// One owner for whether a head may reach the receiver: no content coding is
+/// decoded here, so a final head carrying one ends the stream first.
+fn streamsHead(context: *anyopaque, record: *Record, head: h2.Head) ?policy.Cause {
     const self: *Engine = @ptrCast(@alignCast(context));
-    return self.observe(record, .{ .head = head });
+    if (head.kind == .final) for (head.fields) |field| {
+        if (std.mem.eql(u8, field.name, "content-encoding") and !policy.identityOnly(field.value)) return .encoded_response;
+    };
+    return switch (self.observe(record, .{ .head = head })) {
+        .accept => null,
+        .refuse => .rejected_headers,
+    };
 }
 
 fn streamsDeliver(context: *anyopaque, record: *Record, iovecs: []std.posix.iovec_const, total: usize) ?policy.Cause {
@@ -194,7 +204,7 @@ pub fn deinit(self: *Engine) void {
     for (self.endpoints[0..self.endpoint_count]) |endpoint| self.allocator.free(endpoint.url);
     if (self.tls_context) |*context| context.deinit();
     if (self.proxy_route) |*via| via.deinit(self.allocator);
-    freeUnwritten(self.allocator, Connection.Scratch, self.scratch[0..1]);
+    freeUnwritten(self.allocator, Env.Scratch, self.scratch[0..1]);
     freeUnwritten(self.allocator, std.c.pollfd, self.pollfds);
     freeUnwritten(self.allocator, policy.ConnectionView, self.views);
     freeUnwritten(self.allocator, Connection, self.connections);
@@ -403,19 +413,7 @@ fn fillPollfds(self: *Engine) usize {
 
 fn advanceSetups(self: *Engine) void {
     const time = self.clock.now();
-    for (self.active()) |*connection| {
-        if (!connection.settingUp()) continue;
-        switch (connection.state) {
-            .resolving => self.settleFailure(connection, connection.finishLookup()),
-            .connecting => self.settleFailure(connection, connection.advanceConnect(time)),
-            .tunneling => if (connection.revents != 0) self.settleFailure(connection, connection.continueTunnel()),
-            .handshaking => if (connection.revents != 0) self.settleFailure(connection, connection.continueHandshake()),
-            .verifying => self.settleFailure(connection, connection.finishVerification()),
-            else => {},
-        }
-        if (connection.settingUp() and time >= connection.setup_deadline_ns)
-            self.setupFailed(connection, .connect_timeout);
-    }
+    for (self.active()) |*connection| self.settleFailure(connection, connection.advanceSetup(time));
 }
 
 fn settleFailure(self: *Engine, connection: *Connection, failure: ?Connection.Failure) void {
@@ -423,6 +421,8 @@ fn settleFailure(self: *Engine, connection: *Connection, failure: ?Connection.Fa
     switch (applied) {
         .setup => |cause| self.setupFailed(connection, cause),
         .lost => |lost| self.lose(connection, lost),
+        // Nothing was sent on this connection, so no stream settles; the next drive opens HTTP/1.1 connections.
+        .redial => connection.close(.abrupt),
     }
 }
 
@@ -472,7 +472,7 @@ fn submitPending(self: *Engine) void {
         for (self.active()) |*connection| {
             if (connection.origin == origin_index and connection.settingUp()) setting_up += 1;
         }
-        var opening = policy.connectionsToOpen(pending.len, setting_up, origin.learned_max_streams);
+        var opening = policy.connectionsToOpen(pending.len, setting_up, origin.maxStreams());
         while (opening > 0 and pending.len > 0) : (opening -= 1) {
             const connection = self.freeConnection() orelse break;
             self.connection_serial += 1;
@@ -500,7 +500,7 @@ fn freeConnection(self: *Engine) ?*Connection {
         return connection;
     }
     for (self.active()) |*connection| {
-        if ((connection.state == .ready or connection.state == .draining) and connection.streams == 0) {
+        if ((connection.state == .ready or connection.state == .draining) and connection.inFlight() == 0) {
             connection.close(.goaway);
             return connection;
         }
@@ -534,7 +534,7 @@ fn checkLiveness(self: *Engine) void {
     const time = self.clock.now();
     for (self.active()) |*connection| {
         if (connection.state != .ready and connection.state != .draining) continue;
-        if (connection.state == .draining and connection.streams == 0) {
+        if (connection.state == .draining and connection.inFlight() == 0) {
             connection.close(.abrupt);
             continue;
         }
@@ -550,15 +550,16 @@ fn checkLiveness(self: *Engine) void {
 fn livenessFacts(self: *Engine, connection: *const Connection, time: u64) liveness.Facts {
     var only_idle = true;
     for (self.connections[0..connection.index]) |*other| {
-        if (other.origin == connection.origin and other.state == .ready and other.streams == 0) only_idle = false;
+        if (other.origin == connection.origin and other.state == .ready and other.inFlight() == 0) only_idle = false;
     }
     return .{
         .now_ns = time,
         .last_inbound_ns = connection.last_inbound_ns,
         .ping_sent_ns = connection.ping_sent_ns,
-        .streams = connection.streams,
+        .streams = connection.inFlight(),
         .idle_since_ns = connection.idle_since_ns,
         .is_only_idle = only_idle,
+        .pings = connection.pings(),
     };
 }
 

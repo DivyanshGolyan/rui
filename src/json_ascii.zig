@@ -7,8 +7,11 @@ pub const Escaping = struct {
     pending_len: u3 = 0,
     invalid: bool = false,
 
-    pub fn init(out: *std.Io.Writer, buffer: []u8) Escaping {
-        return .{ .out = out, .writer = .{ .buffer = buffer, .vtable = &.{ .drain = drain, .flush = flush } } };
+    /// Set this Escaping up in place and return the writer that feeds it. The returned writer finds this Escaping
+    /// by address, so self must not move while the writer is used.
+    pub fn initInto(self: *Escaping, out: *std.Io.Writer, buffer: []u8) *std.Io.Writer {
+        self.* = .{ .out = out, .writer = .{ .buffer = buffer, .vtable = &.{ .drain = drain, .flush = flush } } };
+        return &self.writer;
     }
 
     pub fn finish(self: *Escaping) !void {
@@ -93,8 +96,9 @@ fn writeCodepoint(out: *std.Io.Writer, codepoint: u21) !void {
 fn escaped(input: []const []const u8, output: []u8) ![]const u8 {
     var out = std.Io.Writer.fixed(output);
     var buffer: [3]u8 = undefined;
-    var escaping = Escaping.init(&out, &buffer);
-    for (input) |piece| escaping.writer.writeAll(piece) catch |err| if (!escaping.invalid) return err;
+    var escaping: Escaping = undefined;
+    const writer = escaping.initInto(&out, &buffer);
+    for (input) |piece| writer.writeAll(piece) catch |err| if (!escaping.invalid) return err;
     try escaping.finish();
     return out.buffered();
 }

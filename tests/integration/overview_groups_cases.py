@@ -7,7 +7,7 @@ import time
 import model_fixture as fixture
 from host_process import wait_for
 from overview_fixture import world
-from terminal_screen import chat_footer_shown, names_chat
+from terminal_screen import chat_footer_shown, names_chat, overview_selected
 
 PEER_PREFIX = (pathlib.Path(__file__).resolve().parents[2] / "src" / "peer_message.txt").read_text().split("{}", 1)[0]
 
@@ -76,7 +76,9 @@ def needs_you():
             ordinary = cells(screen, "Answered already")[5]
             assert mark.data == "●" and cells(screen, "Answered already")[3].data == " ", (mark, ordinary)
             assert mark.fg is not None and mark.fg != ordinary.fg, (mark, ordinary)
-            assert screen.style("Asks before running").bold, frame
+            # The selection is the row's tint alone: never bold.
+            assert overview_selected(screen.capture, "Asks before running"), frame
+            assert not screen.style("Asks before running").bold, frame
             screen.keys(b"\r")
             opened = screen.wait(lambda frame: names_chat(screen.title, "Asks before running") and chat_footer_shown(frame)
                                  and "gpt-6-luna" in frame, "the Session that asks opens, the terminal title naming it")
@@ -109,13 +111,13 @@ def queued_in_active():
                 assert "Queued" not in frame, frame
                 working = row(frame, "First peer task")
                 queued = row(frame, "Second peer task")
-                assert re.fullmatch(r"   [│╰] [◜◝◞◟] First peer task *", working), working
-                assert re.fullmatch(r"   [│╰] ◌ Second peer task +now", queued), queued
+                # Nesting is indent only: the mark keeps the list's mark column and the name moves in two cells.
+                assert re.fullmatch(r"   [◜◝◞◟]   First peer task *", working), working
+                assert re.fullmatch(r"   ◌   Second peer task +now", queued), queued
                 assert lines.index(row(frame, "Dispatcher")) < min(lines.index(working), lines.index(queued)), frame
-                guides = [line[3] for line in lines if line in (working, queued)]
-                assert guides == ["│", "╰"], frame
-                queued_mark = cells(screen, "Second peer task")[5]
-                working_mark = cells(screen, "First peer task")[5]
+                assert not any(glyph in line for line in (working, queued) for glyph in "│╰"), frame
+                queued_mark = cells(screen, "Second peer task")[3]
+                working_mark = cells(screen, "First peer task")[3]
                 assert queued_mark.data == "◌", queued_mark
                 assert queued_mark.fg != working_mark.fg, frame
         finally:

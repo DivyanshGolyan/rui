@@ -37,32 +37,27 @@ pub fn Watched(comptime Visitor: type) type {
         visitor: Visitor,
         failed: bool = false,
 
-        pub fn head(w: *@This()) !void {
-            w.visitor.head() catch |err| {
+        fn observe(w: *@This(), result: anytype) @TypeOf(result) {
+            return result catch |err| {
                 w.failed = true;
                 return err;
             };
+        }
+
+        pub fn head(w: *@This()) !void {
+            return w.observe(w.visitor.head());
         }
 
         pub fn row(w: *@This(), values: *const session_list.Row) !void {
-            w.visitor.row(values) catch |err| {
-                w.failed = true;
-                return err;
-            };
+            return w.observe(w.visitor.row(values));
         }
 
         pub fn archivedRow(w: *@This(), values: *const session_list.ArchivedRow) !void {
-            w.visitor.archivedRow(values) catch |err| {
-                w.failed = true;
-                return err;
-            };
+            return w.observe(w.visitor.archivedRow(values));
         }
 
         pub fn tail(w: *@This(), values: session_list.Tail) !void {
-            w.visitor.tail(values) catch |err| {
-                w.failed = true;
-                return err;
-            };
+            return w.observe(w.visitor.tail(values));
         }
     };
 }
@@ -191,11 +186,8 @@ fn mergeLive(live: *const LivePages, page: *ListPage) !void {
         const index = chosen orelse break;
         const seq = lists[index].seqs[cursor[index]];
         if (!(page.count > 0 and seq == page.last)) {
-            if (page.count == session_list.session_list_page_size) {
-                page.more = true;
-                break;
-            }
-            page.refs[page.count] = lists[index].refs[cursor[index]];
+            const slot = page.nextSlot() orelse break;
+            slot.* = lists[index].refs[cursor[index]];
             page.last = seq;
             page.count += 1;
         }
@@ -212,17 +204,21 @@ const ListPage = struct {
     more: bool = false,
     failure: ?error{CorruptStore} = null,
 
+    // A candidate that finds the page full means another page follows.
+    fn nextSlot(page: *ListPage) ?*change_ring.Id {
+        if (page.count < page.refs.len) return &page.refs[page.count];
+        page.more = true;
+        return null;
+    }
+
     pub fn visit(page: *ListPage, row: *const Row) bool {
-        if (page.count == page.refs.len) {
-            page.more = true;
-            return false;
-        }
+        const slot = page.nextSlot() orelse return false;
         const ref = row.session_ref.slice();
         if (ref.len != change_ring.id_bytes) {
             page.failure = error.CorruptStore;
             return false;
         }
-        page.refs[page.count] = ref[0..change_ring.id_bytes].*;
+        slot.* = ref[0..change_ring.id_bytes].*;
         page.last = row.created_seq.get();
         page.count += 1;
         return true;
@@ -264,6 +260,12 @@ pub const RetryCrossings = struct {
         if (self.touched.needsEntry(ref)) self.touched.add(.{ .session = ref[0..change_ring.id_bytes].*, .workspace = row.workspace_key.get() });
         return !self.touched.everything;
     }
+
+    /// The Sessions whose retry deadline crossed, as the commit that publishes them; null when none did.
+    pub fn touchedSessions(self: *const RetryCrossings) ?change_ring.Touched {
+        if (self.touched.count == 0 and !self.touched.everything) return null;
+        return self.touched;
+    }
 };
 
 pub fn retryCrossings(a: *ReadAccess, from: u64, now: u64, crossings: *RetryCrossings) !?u64 {
@@ -273,6 +275,19 @@ pub fn retryCrossings(a: *ReadAccess, from: u64, now: u64, crossings: *RetryCros
     try store_access.runAs(a, error.SessionReadFailed);
     if (crossings.corrupt) return error.CorruptStore;
     return if (next) |row| row.retry_due_at_ms else null;
+}
+
+test "retry crossings publish a commit only when a Session crossed its deadline" {
+    var none: RetryCrossings = .{};
+    try std.testing.expect(none.touchedSessions() == null);
+    var one: RetryCrossings = .{};
+    one.touched.add(.{ .session = "000001".*, .workspace = 7 });
+    const touched = one.touchedSessions().?;
+    try std.testing.expectEqual(@as(u8, 1), touched.count);
+    try std.testing.expectEqualStrings("000001", &touched.entries[0].session);
+    var many: RetryCrossings = .{};
+    _ = many.touched.needsEntry("not-a-session-id");
+    try std.testing.expect(many.touchedSessions().?.everything);
 }
 
 const archived_page_capacity = session_list.max_window_rows + 1;

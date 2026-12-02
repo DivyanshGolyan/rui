@@ -172,6 +172,11 @@ def attached_creation(binary, directory, root, env, *, scalar=None):
                     replay = value("request", "recover", "--store", directory, "--record", record,
                                    "--kind", "message" if door == "start" else "configure")
                     assert replay["answer"]["replayed"] is True and replay["context"]["session"] == child, replay
+                    switched = value("session", "configure", "--store", directory, "--session", child,
+                                     "--connection", "openai", "--model", "gpt-6.2-astra")
+                    assert switched["answer"]["status"] == "accepted", switched
+                    expected_switch = "2000" if explicit else str(compaction_trigger("openai", "gpt-6.2-astra"))
+                    assert inspect(child)["session"]["compaction_trigger"] == expected_switch
         invoke("defaults", "configure", "--connection", "openai", "--model", "gpt-6.1-sol")
         assert configuration(parent) == saved_parent
         print("attached CLI: OpenAI/Codex saved bindings preserve inherited compaction and explicit overrides", flush=True)

@@ -105,7 +105,7 @@ pub const Requests = struct {
         return err;
     }
 
-    fn check(self: Requests) error{Cancelled}!void {
+    pub fn check(self: Requests) error{Cancelled}!void {
         if (self.cancellation) |token| if (token.stopped.load(.acquire)) return error.Cancelled;
     }
 
@@ -913,6 +913,11 @@ pub const HostControlObservation = struct {
     pub fn directory(self: *const HostControlObservation) []const u8 {
         return if (self.host_directory.len != 0) self.host_directory.slice() else self.facts.store.slice();
     }
+
+    /// Same Host by process, instance and store; the wire and the directory route do not identify it.
+    pub fn isSameHost(self: HostControlObservation, other: HostControlObservation) bool {
+        return self.pid == other.pid and std.mem.eql(u8, &self.facts.instance, &other.facts.instance) and std.mem.eql(u8, self.facts.store.slice(), other.facts.store.slice());
+    }
 };
 
 pub const StatusFacts = struct {
@@ -1340,6 +1345,28 @@ fn uploadHostInfoRequest(requests: Requests, fd: std.posix.fd_t, store: []const 
     const header = try std.fmt.bufPrint(&header_buffer, "POST /v1/host-info HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nX-Rui-Wire-Version: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{ protocol.wire_version, body.len });
     try writeAllRequest(requests, fd, header, until);
     try writeAllRequest(requests, fd, body.slice(), until);
+}
+
+test "upgrade lifecycle control equates a Host by process, instance and store, not by wire" {
+    var original: HostControlObservation = .{
+        .foreign = false,
+        .pid = 123,
+        .facts = .{ .store = .{ .len = 0 }, .instance = @splat(1), .active_capacity = 2 },
+    };
+    try original.facts.store.set("/fixture/store");
+    try std.testing.expect(original.isSameHost(original));
+    var replacement = original;
+    replacement.foreign = true;
+    try std.testing.expect(original.isSameHost(replacement));
+    replacement = original;
+    replacement.facts.instance = @splat(2);
+    try std.testing.expect(!original.isSameHost(replacement));
+    replacement = original;
+    replacement.pid += 1;
+    try std.testing.expect(!original.isSameHost(replacement));
+    replacement = original;
+    try replacement.facts.store.set("/fixture/other");
+    try std.testing.expect(!original.isSameHost(replacement));
 }
 
 test "upgrade Host observation validates exact foreign rejection envelopes" {
@@ -2123,6 +2150,11 @@ pub const CapturedRecord = struct {
 
     pub fn identity(self: *const CapturedRecord) *const protocol_reply.MutationIdentity {
         return &self.saved;
+    }
+
+    /// Whether the saved identity and target satisfy every field `expected` names.
+    pub fn matchesBinding(self: *const CapturedRecord, expected: Binding) bool {
+        return expected.matches(&self.saved, self.target);
     }
 
     pub fn close(self: *CapturedRecord, io: std.Io) void {
@@ -5693,7 +5725,7 @@ test "runtime catalog model list client accepts a reply larger than its shipped 
         const digits = try std.fmt.bufPrint(&digits_buffer, "{d}", .{index});
         try body.writer.print("{s}{{\"id\":\"", .{if (index == 0) "" else ","});
         try body.writer.splatByteAll('0', protocol.max_model_bytes - digits.len);
-        try body.writer.print("{s}\",\"known\":true}}", .{digits});
+        try body.writer.print("{s}\",\"known\":true,\"refused\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
     try body.writer.writeAll(protocol.model_list_reply.tail);
@@ -5746,7 +5778,7 @@ test "runtime catalog refresh completion accepts a reply larger than its shipped
         const digits = try std.fmt.bufPrint(&digits_buffer, "{d}", .{index});
         try body.writer.print("{s}{{\"id\":\"", .{if (index == 0) "" else ","});
         try body.writer.splatByteAll('0', protocol.max_model_bytes - digits.len);
-        try body.writer.print("{s}\",\"known\":true}}", .{digits});
+        try body.writer.print("{s}\",\"known\":true,\"refused\":[]}}", .{digits});
     }
     try body.writer.writeAll("]}]");
     try body.writer.writeAll(",\"instance\":\"00000000000000000000000000000000\",\"generation\":\"1\",\"status\":\"succeeded\"}");
@@ -5980,6 +6012,20 @@ test "result body publishes nothing unless EOF follows the advertised bytes" {
         try std.testing.expectError(error.InvalidResponse, readResultResponse(std.testing.io, descriptors[0], destination, &buffer));
         try std.testing.expectEqual(@as(u64, 0), try destination.length(std.testing.io));
     }
+}
+
+test "CapturedRecord matches a binding only where every named field agrees" {
+    var captured: CapturedRecord = .{ .file = .{ .handle = -1, .flags = .{ .nonblocking = false } }, .length = 0, .saved = .{ .kind = .configure }, .target = .configure, .replay = .generated, .routing = .{} };
+    try captured.saved.store.set("/store");
+    try captured.saved.session.set("s1");
+    try captured.saved.key.set("k1");
+    try std.testing.expect(captured.matchesBinding(.{}));
+    try std.testing.expect(captured.matchesBinding(.{ .store = "/store", .session = "s1", .key = "k1", .kind = .configure, .target = .configure }));
+    try std.testing.expect(!captured.matchesBinding(.{ .store = "/other" }));
+    try std.testing.expect(!captured.matchesBinding(.{ .session = "s2" }));
+    try std.testing.expect(!captured.matchesBinding(.{ .key = "k2" }));
+    try std.testing.expect(!captured.matchesBinding(.{ .kind = .message }));
+    try std.testing.expect(!captured.matchesBinding(.{ .target = .session_stop }));
 }
 
 test "transport cancellation preserves caller capture and rejects before path access" {

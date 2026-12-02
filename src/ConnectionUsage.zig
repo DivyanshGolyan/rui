@@ -1,6 +1,7 @@
 const std = @import("std");
 const connection = @import("connection.zig");
 const connection_names = @import("connection_names.zig");
+const model_refusals = @import("model_refusals.zig");
 const protocol = @import("protocol.zig");
 const provider = @import("provider.zig");
 const Self = @This();
@@ -15,6 +16,8 @@ fn any(reading: Reading) bool {
 io: std.Io,
 mutex: std.Io.Mutex = .init,
 latest: connection_names.NameArray(Kept) = .{},
+// Refusals share this mutex because a refusal is read against the epoch `latest` holds.
+refusals: model_refusals = .{},
 
 const Kept = struct { reading: ?Reading = null, seen: i64 = 0, epoch: u64 };
 
@@ -64,6 +67,33 @@ pub fn get(self: *Self, name: connection.Name) ?Reading {
     self.mutex.lockUncancelable(self.io);
     defer self.mutex.unlock(self.io);
     return (self.latest.get(name) orelse return null).reading;
+}
+
+// Keyed on the epoch the failed attempt was routed under. Only a refusal from the connection's current epoch is admitted,
+// so a late reply from an older owner cannot overwrite a current refusal or inherit into a newer owner.
+pub fn refuseModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const kept = self.latest.find(name) orelse return;
+    if (kept.epoch != epoch) return;
+    self.refusals.observe(name, model, epoch);
+}
+
+// Admitted like refuseModel: a success from an epoch the connection has moved past cannot clear a current refusal.
+pub fn succeedModel(self: *Self, name: connection.Name, model: []const u8, epoch: u64) void {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const kept = self.latest.find(name) orelse return;
+    if (kept.epoch != epoch) return;
+    self.refusals.succeed(name, model, epoch);
+}
+
+// The one read: a refusal holds only at the epoch the connection's latest turn began under.
+pub fn modelRefused(self: *Self, name: connection.Name, model: []const u8) bool {
+    self.mutex.lockUncancelable(self.io);
+    defer self.mutex.unlock(self.io);
+    const kept = self.latest.get(name) orelse return false;
+    return self.refusals.refused(name, model, kept.epoch);
 }
 
 fn observed(name: []const u8, at: i64, seen: i64, primary: provider.AllowanceWindow, secondary: provider.AllowanceWindow) provider.AllowanceObservation {
@@ -123,4 +153,49 @@ test "CM-71 a connection's reading belongs to its owner epoch: a new epoch drops
     usage.record(first);
     try std.testing.expectEqual(@as(?Reading, null), usage.get(work));
     try std.testing.expectEqual(@as(?Reading, null), usage.get(connection.Name.parse("home").?));
+}
+
+test "MRF-7 a refused model is read at the connection's latest begun epoch: a newer epoch ends it, a stale attempt cannot refuse under it, and a success clears it" {
+    var usage: Self = .init(std.testing.io);
+    const work = connection.Name.parse("work").?;
+    const home = connection.Name.parse("home").?;
+    try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
+    usage.begin(work, 1);
+    usage.begin(home, 1);
+    usage.refuseModel(work, "gpt-a", 1);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    try std.testing.expect(!usage.modelRefused(home, "gpt-a"));
+    try std.testing.expect(!usage.modelRefused(work, "gpt-b"));
+    usage.begin(work, 2);
+    try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
+    usage.refuseModel(work, "gpt-a", 1);
+    try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
+    usage.refuseModel(work, "gpt-a", 2);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    // A stale refusal after a current one must not overwrite it, nor refuse another model.
+    usage.refuseModel(work, "gpt-a", 1);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    usage.refuseModel(work, "gpt-b", 1);
+    try std.testing.expect(!usage.modelRefused(work, "gpt-b"));
+    usage.refuseModel(work, "gpt-b", 2);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    try std.testing.expect(usage.modelRefused(work, "gpt-b"));
+    // A stale success from epoch 1 cannot clear the refusal observed at the current epoch 2.
+    usage.succeedModel(work, "gpt-a", 1);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    usage.succeedModel(work, "gpt-a", 2);
+    try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
+    try std.testing.expect(usage.modelRefused(work, "gpt-b"));
+    usage.refuseModel(work, "gpt-a", 2);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    usage.begin(work, 3);
+    try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
+    try std.testing.expect(!usage.modelRefused(work, "gpt-b"));
+    usage.refuseModel(work, "gpt-a", 2);
+    try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
+    usage.refuseModel(work, "gpt-a", 3);
+    try std.testing.expect(usage.modelRefused(work, "gpt-a"));
+    usage.succeedModel(work, "gpt-a", 3);
+    try std.testing.expect(!usage.modelRefused(work, "gpt-a"));
+    try std.testing.expect(!usage.modelRefused(connection.Name.parse("codex").?, "gpt-a"));
 }

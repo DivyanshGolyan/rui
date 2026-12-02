@@ -234,7 +234,7 @@ fn saveConnectionWithFault(init: std.process.Init, dir: []const u8, endpoint_edi
     const gpa = memory.allocator();
     const endpoint = switch (endpoint_edit) {
         .unchanged => |endpoint| endpoint,
-        .base => |base| try @import("endpoint_value.zig").endpointUnder(gpa, base, "/responses"),
+        .base => |base| try @import("endpoint_value.zig").endpointUnder(gpa, base, "/responses", .refused),
     };
     try @import("endpoint_value.zig").validateEndpoint(endpoint);
     try @import("endpoint_value.zig").validateKeyEndpoint(endpoint, null, false);
@@ -473,8 +473,12 @@ fn servedOpenAi(init: std.process.Init, settings: *const hs.Settings, entry: *hs
         const resolved = served_connection.resolve(served, .{ .id = "", .native_family = .responses }, &url_buffer) catch return error.ConnectionUnserved;
         entry.endpoint = .{};
         try entry.endpoint.?.text.set(resolved.url);
+        if (std.meta.activeTag(served.access()) == .none) {
+            entry.unauthenticated.value = true;
+            return true;
+        }
         var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        switch (try connectionKeySource(init, served.name.slice(), &served.credential, &path_buffer)) {
+        switch (try connectionKeySource(init, served.name.slice(), served.access(), &path_buffer)) {
             .file => |path| try entry.key.useFile(path),
             .env => |name| {
                 entry.key.source = .{ .env = .{} };
@@ -523,21 +527,39 @@ pub fn inspectConnections(init: std.process.Init, dir: []const u8, readiness: *p
 }
 
 fn connectionReadiness(init: std.process.Init, served: *const served_connection.Connection) provider_selection.Readiness {
-    if (signInKind(&served.credential) != null) {
-        var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const path = credential_location.connectionCredentialFile(init.environ_map, served.name.slice(), &path_buffer) catch return .credential_error;
-        const status = codex_auth.localStatus(path, codex_auth.nowSeconds(init.io)) catch return .credential_error;
-        return switch (status) {
-            .missing => .missing,
-            .configured => .configured,
-            .renewal_due => .renewal_due,
-            .refresh_required => .refresh_required,
-        };
+    const access = served.access();
+    switch (access) {
+        .none => return .configured,
+        .sign_in => {
+            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const path = credential_location.connectionCredentialFile(init.environ_map, served.name.slice(), &path_buffer) catch return .credential_error;
+            const status = codex_auth.localStatus(path, codex_auth.nowSeconds(init.io)) catch return .credential_error;
+            return switch (status) {
+                .missing => .missing,
+                .configured => .configured,
+                .renewal_due => .renewal_due,
+                .refresh_required => .refresh_required,
+            };
+        },
+        .key => {},
     }
     var key_buffer: [api_key.max_key_bytes + 2]u8 = undefined;
     defer std.crypto.secureZero(u8, &key_buffer);
-    _ = loadConnectionKey(init, served.name.slice(), &served.credential, &key_buffer) catch |err| return if (err == error.ApiKeyMissing) .missing else .credential_error;
+    _ = loadConnectionKey(init, served.name.slice(), access, &key_buffer) catch |err| return if (err == error.ApiKeyMissing) .missing else .credential_error;
     return .configured;
+}
+
+/// The connection a sign-in form starts from: the one at `dir` when there is a Host and a target, else the default OpenAI one.
+pub fn formStart(init: ?std.process.Init, dir: []const u8) !ConnectionInfo {
+    const host = init orelse return defaultConnection();
+    if (dir.len == 0) return defaultConnection();
+    return inspectConnection(host, dir);
+}
+
+fn defaultConnection() !ConnectionInfo {
+    var info: ConnectionInfo = .{};
+    try info.endpoint.set(openai_endpoint);
+    return info;
 }
 
 pub fn inspectConnection(init: std.process.Init, dir: []const u8) !ConnectionInfo {
@@ -752,7 +774,11 @@ pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, 
     for (settings.connections.entries) |*entry| {
         const served = &entry.value;
         const name = served.name.slice();
-        const field: []const u8 = if (signInKind(&served.credential) != null) "credential" else "key";
+        const access = served.access();
+        const field: []const u8 = switch (access) {
+            .sign_in, .none => "credential",
+            .key => "key",
+        };
         var url_buffer: [providers.Connected.max_url_bytes]u8 = undefined;
         const resolved = served_connection.resolve(served, .{ .id = "", .native_family = .responses }, &url_buffer) catch |err| return connectionFailure(failure, name, field, err);
         const fixture = hs.fixtureEndpoint(settings, resolved.url);
@@ -760,27 +786,30 @@ pub fn resolveConnections(init: std.process.Init, settings: *const hs.Settings, 
             .label = served.label,
             .codec = resolved.codec,
             .web_search = if (served.endpointFor(.responses)) |endpoint| endpoint.web_search else false,
-            .live_list = served.models.list == .openai or served.models.list == .chatgpt_plan,
+            .list = switch (served.models.list) {
+                .openai => .openai,
+                .chatgpt_plan => .chatgpt_plan,
+                .catalog, .anthropic => null,
+            },
         };
-        if (signInKind(&served.credential)) |kind| {
-            var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const path = credential_location.connectionCredentialFile(init.environ_map, name, &path_buffer) catch |err| return connectionFailure(failure, name, field, err);
-            connected.addSignIn(served.name, presentation, resolved.url, kind, path, fixture) catch |err| return connectionFailure(failure, name, field, err);
-            continue;
+        switch (access) {
+            .sign_in => |kind| {
+                var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
+                const path = credential_location.connectionCredentialFile(init.environ_map, name, &path_buffer) catch |err| return connectionFailure(failure, name, field, err);
+                connected.addSignIn(served.name, presentation, resolved.url, kind, path, fixture) catch |err| return connectionFailure(failure, name, field, err);
+                continue;
+            },
+            .none => {
+                connected.addKeyless(served.name, presentation, resolved.url, fixture) catch |err| return connectionFailure(failure, name, field, err);
+                continue;
+            },
+            .key => {},
         }
         var key_buffer: [api_key.max_key_bytes + 2]u8 = undefined;
         defer std.crypto.secureZero(u8, &key_buffer);
-        const bytes = loadConnectionKey(init, name, &served.credential, &key_buffer) catch |err| return connectionFailure(failure, name, field, err);
+        const bytes = loadConnectionKey(init, name, access, &key_buffer) catch |err| return connectionFailure(failure, name, field, err);
         _ = connected.add(served.name, presentation, resolved.url, bytes, fixture) catch |err| return connectionFailure(failure, name, field, err);
     }
-}
-
-fn signInKind(credential: *const served_connection.Credential) ?providers.Connected.SignInKind {
-    return switch (credential.*) {
-        .oauth => .plan,
-        .@"openai-device" => .device,
-        .key => null,
-    };
 }
 
 fn connectionFailure(failure: *start_report.Failure, name: []const u8, field: []const u8, err: anyerror) anyerror {
@@ -885,12 +914,12 @@ fn keyBytes(init: std.process.Init, source: KeySource, buffer: []u8) ![]const u8
     };
 }
 
-pub fn connectionKeySource(init: std.process.Init, name: []const u8, credential: *const served_connection.Credential, path_buffer: []u8) !KeySource {
-    const key = switch (credential.*) {
-        .key => |key| key,
-        else => return error.ConnectionUnserved,
+pub fn connectionKeySource(init: std.process.Init, name: []const u8, access: served_connection.Connection.Access, path_buffer: []u8) !KeySource {
+    const source = switch (access) {
+        .key => |source| source,
+        .sign_in, .none => return error.ConnectionUnserved,
     };
-    return switch (key.source) {
+    return switch (source) {
         .saved => .{ .file = try credential_location.connectionKeyFile(init.environ_map, name, path_buffer) },
         .file => |path| .{ .file = path },
         .env => |variable| .{ .env = variable },
@@ -898,9 +927,9 @@ pub fn connectionKeySource(init: std.process.Init, name: []const u8, credential:
     };
 }
 
-pub fn loadConnectionKey(init: std.process.Init, name: []const u8, credential: *const served_connection.Credential, buffer: []u8) ![]const u8 {
+pub fn loadConnectionKey(init: std.process.Init, name: []const u8, access: served_connection.Connection.Access, buffer: []u8) ![]const u8 {
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const bytes = try keyBytes(init, try connectionKeySource(init, name, credential, &path_buffer), buffer);
+    const bytes = try keyBytes(init, try connectionKeySource(init, name, access, &path_buffer), buffer);
     if (!api_key.valid(bytes)) return error.InvalidApiKey;
     return bytes;
 }
@@ -2606,6 +2635,21 @@ fn connectionOpenAi(settings: *const hs.Settings) *const served_connection.Conne
     unreachable;
 }
 
+test "formStart starts at the default OpenAI connection without a Host or a target" {
+    var environment: std.process.Environ.Map = .init(std.testing.allocator);
+    defer environment.deinit();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const init = initForTest(&arena, &environment);
+
+    const no_host = try formStart(null, "/unused/connection");
+    try std.testing.expectEqualStrings("https://api.openai.com/v1/responses", no_host.endpoint.slice());
+    try std.testing.expectEqual(@import("provider_selection.zig").Readiness.missing, no_host.readiness);
+    const no_target = try formStart(init, "");
+    try std.testing.expectEqualStrings("https://api.openai.com/v1/responses", no_target.endpoint.slice());
+    try std.testing.expect(no_target.key_source == null);
+}
+
 test "inspectConnection reports the key source the Host will use" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -3336,20 +3380,20 @@ test "SH-155 connection key sources load a valid key and refuse missing, invalid
             .env => try environment.put("SH155_KEY", bytes),
             else => try credentials.publishPrivate(location, try std.fmt.allocPrint(a, "{s}\n", .{bytes})),
         };
-        const credential: served_connection.Credential = .{ .key = .{ .source = switch (source_kind) {
+        const access: served_connection.Connection.Access = .{ .key = switch (source_kind) {
             .saved => .saved,
             .file => .{ .file = key_file },
             .env => .{ .env = "SH155_KEY" },
-        }, .placement = .bearer } };
+        } };
         const init = initForTest(&arena, &environment);
 
         var source_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const source = try connectionKeySource(init, "alpha", &credential, &source_buffer);
+        const source = try connectionKeySource(init, "alpha", access, &source_buffer);
         const expected_tag: std.meta.Tag(KeySource) = if (source_kind == .env) .env else .file;
         try std.testing.expectEqual(expected_tag, std.meta.activeTag(source));
 
         var key_buffer: [api_key.max_key_bytes + 2]u8 = undefined;
-        const loaded = loadConnectionKey(init, "alpha", &credential, &key_buffer);
+        const loaded = loadConnectionKey(init, "alpha", access, &key_buffer);
         switch (state) {
             .valid => try std.testing.expectEqualStrings(key_text.?, try loaded),
             .missing => try std.testing.expectError(error.ApiKeyMissing, loaded),
@@ -3364,10 +3408,10 @@ test "SH-155 connection key sources load a valid key and refuse missing, invalid
     const init = initForTest(&arena, &environment);
     var key_buffer: [api_key.max_key_bytes + 2]u8 = undefined;
     var path_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const command: served_connection.Credential = .{ .key = .{ .source = .{ .command = "printf sk-sh155-command-key" }, .placement = .bearer } };
-    try std.testing.expectError(error.ConnectionUnserved, loadConnectionKey(init, "alpha", &command, &key_buffer));
-    try std.testing.expectError(error.ConnectionUnserved, connectionKeySource(init, "alpha", &command, &path_buffer));
-    const device: served_connection.Credential = .{ .@"openai-device" = .{ .client_id = "app_sh155", .audience = "https://gateway.example/v1" } };
-    try std.testing.expectError(error.ConnectionUnserved, loadConnectionKey(init, "alpha", &device, &key_buffer));
-    try std.testing.expectError(error.ConnectionUnserved, connectionKeySource(init, "alpha", &device, &path_buffer));
+    const command: served_connection.Connection.Access = .{ .key = .{ .command = "printf sk-sh155-command-key" } };
+    try std.testing.expectError(error.ConnectionUnserved, loadConnectionKey(init, "alpha", command, &key_buffer));
+    try std.testing.expectError(error.ConnectionUnserved, connectionKeySource(init, "alpha", command, &path_buffer));
+    const device: served_connection.Connection.Access = .{ .sign_in = .device };
+    try std.testing.expectError(error.ConnectionUnserved, loadConnectionKey(init, "alpha", device, &key_buffer));
+    try std.testing.expectError(error.ConnectionUnserved, connectionKeySource(init, "alpha", device, &path_buffer));
 }

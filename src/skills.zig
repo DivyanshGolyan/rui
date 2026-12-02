@@ -2,6 +2,7 @@ const std = @import("std");
 const yaml = @import("yaml");
 const json_scalar = @import("json_scalar.zig");
 const skill_reference = @import("skill_reference.zig");
+const repository = @import("repository.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_skill_bytes = skill_reference.max_skill_bytes;
@@ -55,9 +56,9 @@ pub fn discoverWithScratch(allocator: Allocator, scratch_allocator: Allocator, i
     var arena = std.heap.ArenaAllocator.init(scratch_allocator);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const canonical_workspace = try canonicalPath(scratch, io, workspace);
-    const repository = try repositoryRoot(scratch, io, canonical_workspace);
-    const project_root = try std.fs.path.join(scratch, &.{ repository, ".agents", "skills" });
+    const canonical_workspace = try repository.canonical(scratch, io, workspace);
+    const repository_root = try repository.root(scratch, io, canonical_workspace);
+    const project_root = try std.fs.path.join(scratch, &.{ repository_root, ".agents", "skills" });
     var winners: std.ArrayList(Entry) = .empty;
     try scanRoot(scratch_allocator, scratch, io, project_root, &winners);
     if (home) |directory| {
@@ -66,29 +67,6 @@ pub fn discoverWithScratch(allocator: Allocator, scratch_allocator: Allocator, i
     }
     std.sort.heap(Entry, winners.items, {}, entryLessThan);
     return .{ .entries = try copyEntries(allocator, winners.items) };
-}
-
-fn canonicalPath(allocator: Allocator, io: std.Io, path: []const u8) ![]const u8 {
-    const buffer = try allocator.alloc(u8, std.fs.max_path_bytes);
-    defer allocator.free(buffer);
-    const length = try std.Io.Dir.cwd().realPathFile(io, path, buffer);
-    if (!std.unicode.utf8ValidateSlice(buffer[0..length])) return error.InvalidUtf8;
-    return allocator.dupe(u8, buffer[0..length]);
-}
-
-fn repositoryRoot(allocator: Allocator, io: std.Io, workspace: []const u8) ![]const u8 {
-    var directory = workspace;
-    while (true) {
-        const marker = try std.fs.path.join(allocator, &.{ directory, ".git" });
-        defer allocator.free(marker);
-        const stat = std.Io.Dir.cwd().statFile(io, marker, .{}) catch |err| switch (err) {
-            error.FileNotFound => null,
-            else => return err,
-        };
-        if (stat) |value| if (value.kind == .directory or value.kind == .file) return directory;
-        directory = std.fs.path.dirname(directory) orelse break;
-    }
-    return workspace;
 }
 
 fn scanRoot(allocator: Allocator, catalog_allocator: Allocator, io: std.Io, root: []const u8, winners: *std.ArrayList(Entry)) !void {
@@ -130,7 +108,7 @@ fn scanRoot(allocator: Allocator, catalog_allocator: Allocator, io: std.Io, root
         if (file_stat.kind != .file) continue;
         const candidate = try std.fs.path.join(temporary, &.{ root, relative });
         defer temporary.free(candidate);
-        const path = canonicalPath(temporary, io, candidate) catch |err| switch (err) {
+        const path = repository.canonical(temporary, io, candidate) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
@@ -278,7 +256,7 @@ fn readSkillPrefixed(allocator: Allocator, io: std.Io, entry: Entry, prefixed: b
     return readSkillBytes(allocator, io, file, @intCast(stat.size), if (prefixed) entry.path else null);
 }
 
-fn readSkillBytes(allocator: Allocator, io: std.Io, file: std.Io.File, size: usize, prefix_path: ?[]const u8) ![]const u8 {
+pub fn readSkillBytes(allocator: Allocator, io: std.Io, file: std.Io.File, size: usize, prefix_path: ?[]const u8) ![]const u8 {
     var count: std.Io.Writer.Discarding = .init(&.{});
     if (prefix_path) |path| try invocationPrefix(&count.writer, path);
     const prefix_length = std.math.cast(usize, count.fullCount()) orelse return error.OutOfMemory;
@@ -1059,7 +1037,7 @@ test "skills non-git fallback uses exact workspace not ancestor or descendant ro
     try fixtureSkill(dir, "workspace/deep/.agents/skills/descendant", "descendant", "not workspace");
     const workspace = try std.fs.path.join(allocator, &.{ root, "workspace" });
     defer allocator.free(workspace);
-    if (!std.mem.eql(u8, workspace, try repositoryRoot(allocator, io, workspace))) return error.SkipZigTest;
+    if (!std.mem.eql(u8, workspace, try repository.root(allocator, io, workspace))) return error.SkipZigTest;
     const catalog = try discover(allocator, io, workspace, null);
     defer catalog.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 1), catalog.entries.len);

@@ -90,7 +90,7 @@ def run(*, observed=False, intake=100):
         diagnostics = HostDiagnostics(host)
         configuration = fixture.command(
             "session", "configure", "--store", store, "--record", root / "config.json", "--key", "config",
-            "--workspace", fixture.ROOT, "--connection", "codex",
+            "--workspace", fixture.fixture_workspace(), "--connection", "codex",
             "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configuration["answer"]["status"] == "accepted"
@@ -242,7 +242,7 @@ def openai_base_url_run(*, catalog_available=False):
         assert len(held_gets) == 1, held_gets
         configuration = fixture.command(
             "session", "configure", "--store", store, "--record", root / "config.json", "--key", "config",
-            "--workspace", fixture.ROOT, "--connection", "openai", "--model", "gpt-6-sol", "--tools", "none",
+            "--workspace", fixture.fixture_workspace(), "--connection", "openai", "--model", "gpt-6-sol", "--tools", "none",
         )
         assert configuration["answer"]["status"] == "accepted", configuration
         session = configuration["answer"]["session"]
@@ -264,7 +264,7 @@ def openai_base_url_run(*, catalog_available=False):
             lambda: (value if (value := model_list())[0]["source"] != "pending" else None),
             "the OpenAI model list", timeout=20)
         assert listed == [{"connection": "openai", "source": "live", "models": [
-            {"id": "gpt-6-sol", "known": True}, {"id": "custom-model", "known": False}]}], listed
+            {"id": "gpt-6-sol", "known": True, "refused": []}, {"id": "custom-model", "known": False, "refused": []}]}], listed
         def provider_headers():
             return [headers for headers in endpoint.request_headers if headers[b":path"] != b"/api.json"]
         fixture.wait_for(
@@ -304,7 +304,7 @@ def openai_base_url_run(*, catalog_available=False):
         assert fallback[0]["models"] and all(model["known"] for model in fallback[0]["models"]), fallback
         if catalog_available:
             assert fallback == [{"connection": "openai", "source": "catalog_fallback", "models": [
-                {"id": "catalog-only", "known": True}, {"id": "gpt-6-sol", "known": True}]}], fallback
+                {"id": "catalog-only", "known": True, "refused": []}, {"id": "gpt-6-sol", "known": True, "refused": []}]}], fallback
         print("openai catalog fallback passed: failed live list exposes catalog_fallback with known catalog models")
         complete = True
     finally:
@@ -371,7 +371,7 @@ def named_sign_in_connections_run():
         def configure(name, connection_name):
             configuration = fixture.command(
                 "session", "configure", "--store", store, "--record", root / f"{name}-config.json", "--key", f"{name}-config",
-                "--workspace", fixture.ROOT, "--connection", connection_name, "--model", "gpt-6-sol", "--tools", "none",
+                "--workspace", fixture.fixture_workspace(), "--connection", connection_name, "--model", "gpt-6-sol", "--tools", "none",
             )
             assert configuration["answer"]["status"] == "accepted", configuration
             return configuration["answer"]["session"]
@@ -459,7 +459,7 @@ def named_key_connections_run():
         def configure(name, connection_name, model):
             configuration = fixture.command(
                 "session", "configure", "--store", store, "--record", root / f"{name}-config.json", "--key", f"{name}-config",
-                "--workspace", fixture.ROOT, "--connection", connection_name, "--model", model, "--tools", "none",
+                "--workspace", fixture.fixture_workspace(), "--connection", connection_name, "--model", model, "--tools", "none",
             )
             assert configuration["answer"]["status"] == "accepted", configuration
             return configuration["answer"]["session"]
@@ -470,9 +470,30 @@ def named_key_connections_run():
             assert observation["result"]["status"] == "completed", observation
             assert answer == f"answer-{name}".encode(), answer
 
+        invalid = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="beta-invalid-before-policy", session="",
+            configuration={"workspace": str(root / "missing-workspace"), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+        )
+        assert invalid["answer"]["status"] == "rejected" and invalid["answer"]["code"] == "invalid_workspace", invalid
+        refused = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="beta-disallowed", session="",
+            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+        )
+        assert refused["answer"]["status"] == "rejected" and refused["answer"]["code"] == "model_not_allowed", refused
+        replay = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="beta-disallowed", session="",
+            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+        )
+        assert replay["answer"]["replayed"] and replay["answer"]["code"] == "model_not_allowed", replay
+        creating = h2_fixture.closed_host_request(
+            ready["socket"], store, "message", key="beta-message-disallowed", session="",
+            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+            text={"state": "value", "value": "hello"},
+        )
+        assert creating["answer"]["status"] == "rejected" and creating["answer"]["code"] == "model_not_allowed", creating
         alpha_session = configure("alpha", "alpha", "custom-model")
         answer_for("named-alpha", alpha_session)
-        beta_session = configure("beta", "beta", "custom-model")
+        beta_session = configure("beta", "beta", "listed-only-model")
         answer_for("named-beta", beta_session)
 
         def provider_requests():
@@ -490,20 +511,68 @@ def named_key_connections_run():
             lists = {entry["connection"]: entry for entry in h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]}
             return lists if lists["alpha"]["source"] == "live" and lists["beta"]["source"] == "live" else None
         lists = fixture.wait_for(lists_published, "the alpha and beta model lists", timeout=20)
-        assert lists["alpha"]["models"] == [{"id": "custom-model", "known": False}], lists
-        assert lists["beta"]["models"] == [{"id": "listed-only-model", "known": False}], lists
+        assert lists["alpha"]["models"] == [{"id": "custom-model", "known": False, "refused": []}], lists
+        assert lists["beta"]["models"] == [{"id": "listed-only-model", "known": False, "refused": []}], lists
         ticket = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="refresh", connection="alpha")
         def observed():
             result = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="observe", connection="alpha", instance=ticket["instance"], generation=ticket["generation"])
             return result if result["status"] == "succeeded" else None
         completion = fixture.wait_for(observed, "filtered alpha refresh", timeout=20)
         refreshed = {entry["connection"]: entry for entry in completion["connections"]}
-        assert refreshed["alpha"]["models"] == [{"id": "custom-model", "known": False}], completion
-        assert refreshed["beta"]["models"] == [{"id": "listed-only-model", "known": False}], completion
+        assert refreshed["alpha"]["models"] == [{"id": "custom-model", "known": False, "refused": []}], completion
+        assert refreshed["beta"]["models"] == [{"id": "listed-only-model", "known": False, "refused": []}], completion
         gets = {headers[b":path"]: headers for headers in provider_requests() if headers[b":method"] == b"GET"}
         assert set(gets) == {b"/alpha/v1/models", b"/beta/v1/models"}, sorted(gets)
         assert gets[b"/alpha/v1/models"][b"authorization"] == ("Bearer " + codex.OPENAI_KEY).encode(), gets[b"/alpha/v1/models"]
         assert gets[b"/beta/v1/models"][b"authorization"] == ("Bearer " + beta_value).encode(), gets[b"/beta/v1/models"]
+        message_fields = {"key": "alpha-policy-replay", "session": alpha_session,
+                          "text": {"state": "value", "value": "policy replay"}}
+        creation_fields = {"key": "alpha-creation-replay", "session": "",
+                           "configuration": {"workspace": str(fixture.ROOT), "connection": "alpha", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+                           "text": {"state": "value", "value": "create for replay"}}
+        created = h2_fixture.closed_host_request(ready["socket"], store, "message", **creation_fields)
+        assert created["answer"]["status"] == "accepted" and not created["answer"]["replayed"], created
+        accepted = h2_fixture.closed_host_request(ready["socket"], store, "message", **message_fields)
+        assert accepted["answer"]["status"] == "accepted", accepted
+        fixture.stop_host(host)
+        host = None
+        alpha_changed = connection("alpha", "Alpha", "alpha", {"kind": "file", "path": str(alpha_key)})
+        beta_changed = connection("beta", "Beta", "beta", {"kind": "env", "name": "RUI_NAMED_BETA_KEY"})
+        alpha_changed["models"]["allow"] = ["listed-*"]
+        beta_changed["models"]["allow"] = ["custom-*"]
+        settings_file.write_text(json.dumps({"connections": [alpha_changed, beta_changed]}))
+        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file), "--set", "execution.activeCapacity=1", "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
+            **os.environ, "RUI_NAMED_BETA_KEY": beta_value, **os_semantics.system_trust(root / "cert.pem"),
+        })
+        replayed_creation = h2_fixture.closed_host_request(ready["socket"], store, "message", **creation_fields)
+        assert replayed_creation["answer"]["status"] == "accepted" and replayed_creation["answer"]["replayed"], replayed_creation
+        assert replayed_creation["answer"]["session"] == created["answer"]["session"], replayed_creation
+        replayed_message = h2_fixture.closed_host_request(ready["socket"], store, "message", **message_fields)
+        assert replayed_message["answer"]["status"] == "accepted" and replayed_message["answer"]["replayed"], replayed_message
+        fresh_message = h2_fixture.closed_host_request(ready["socket"], store, "message", **{**message_fields, "key": "alpha-policy-refused"})
+        assert fresh_message["answer"]["code"] == "model_not_allowed", fresh_message
+        replayed_refusal = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="beta-disallowed", session="",
+            configuration={"workspace": str(fixture.ROOT), "connection": "beta", "model": "custom-model", "tools": [], "permissionMode": "bypass"},
+        )
+        assert replayed_refusal["answer"]["replayed"] and replayed_refusal["answer"]["code"] == "model_not_allowed", replayed_refusal
+        fixture.stop_host(host)
+        host = None
+        settings_file.write_text(json.dumps({"connections": [alpha_changed], "presets": {"restricted": {"model": "custom-model"}}}))
+        host, ready = start_ready_process([fixture.RUI, "host", "serve", "--store", store, "--settings", str(settings_file), "--set", "providers={}", "--set", "execution.activeCapacity=1", "--set", "models.catalogUrl=https://127.0.0.1:1/api.json"], env={
+            **os.environ, **os_semantics.system_trust(root / "cert.pem"),
+        })
+        missing = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="default-model-missing", session="",
+            configuration={"workspace": str(fixture.ROOT)},
+        )
+        assert missing["answer"]["status"] == "rejected" and missing["answer"]["code"] == "missing_settings", missing
+        assert missing["answer"]["missing"] == ["model"], missing
+        preset = h2_fixture.closed_host_request(
+            ready["socket"], store, "configure", key="default-preset-disallowed", session="", preset="restricted",
+            configuration={"workspace": str(fixture.ROOT)},
+        )
+        assert preset["answer"]["status"] == "rejected" and preset["answer"]["code"] == "model_not_allowed", preset
         print("named key connections passed: alpha and beta each answer a session and list their models on their own endpoint with their own key")
         complete = True
     finally:
@@ -575,7 +644,7 @@ def saved_catalog_run():
 
     def expected(source, ids, known=None):
         return [{"connection": "openai", "source": source,
-                 "models": [{"id": model, "known": True if known is None else model in known} for model in ids]}]
+                 "models": [{"id": model, "known": True if known is None else model in known, "refused": []} for model in ids]}]
 
     def await_list(wanted, description):
         value = fixture.wait_for(lambda: (value if (value := listed()) == wanted else None), description, timeout=30)
@@ -622,7 +691,7 @@ def saved_catalog_run():
 
         configured = fixture.command(
             "session", "configure", "--store", store, "--record", root / "changed.json", "--key", "changed",
-            "--workspace", fixture.ROOT, "--connection", "openai", "--model", shipped, "--tools", "none",
+            "--workspace", fixture.fixture_workspace(), "--connection", "openai", "--model", shipped, "--tools", "none",
             "--reasoning-effort", changed_effort, "--compaction-trigger", str(window),
         )
         assert configured["answer"]["status"] == "accepted", configured
@@ -708,7 +777,7 @@ def saved_catalog_run():
         host, ready = start_ready_process(codex_arguments, env={**env, "RUI_CODEX_CREDENTIAL_FILE": str(credential)})
         codex_list = h2_fixture.closed_host_request(ready["socket"], store, "model_list")["connections"]
         assert codex_list == [{"connection": "codex", "source": "catalog",
-                               "models": [{"id": model, "known": True} for model in large_ids]}], codex_list
+                               "models": [{"id": model, "known": True, "refused": []} for model in large_ids]}], codex_list
         ticket = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="refresh", connection="codex")
         assert ticket["status"] == "accepted", ticket
         completion = h2_fixture.closed_host_request(ready["socket"], store, "model_list", mode="observe", connection="codex", instance=ticket["instance"], generation=ticket["generation"])

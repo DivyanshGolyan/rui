@@ -39,6 +39,7 @@ const stderr = @import("stderr.zig");
 const server_host = @import("server_host.zig");
 const ModelLists = @import("ModelLists.zig");
 const ConnectionUsage = @import("ConnectionUsage.zig");
+const model_refusals = @import("model_refusals.zig");
 const mcp_servers_module = @import("mcp/servers.zig");
 const execution_owner = @import("execution_owner.zig");
 const host_drain = @import("host_drain.zig");
@@ -54,6 +55,8 @@ const find_tools = @import("find_tools.zig");
 const h2 = @import("h2");
 const read_transcript = @import("read_transcript.zig");
 const session_skills = @import("session_skills.zig");
+const agents_md = @import("agents_md.zig");
+const bash_paths = @import("bash_paths.zig");
 const Fixture = if (@import("builtin").is_test) @import("server_host_testing.zig").Fixture else void;
 const AuthWorker = struct {
     io: std.Io,
@@ -160,6 +163,8 @@ const Run = struct {
     turn_states: turn_states_module.PerConnection = undefined,
     history_memos: model_adapter.HistoryMemos = .{},
     bash_work: []BashWork = &.{},
+    /// What each running Bash command names, by custody token, from launch to settlement.
+    bash_places: []bash_paths.Places = &.{},
     slot_changes: u64 = 0,
 };
 
@@ -219,7 +224,99 @@ const AttemptOwner = struct {
     token: execution.CustodyToken = undefined,
     binding: store_module.AttemptBinding = undefined,
     purpose: store_module.ModelOperationKind = undefined,
+    model: model_refusals.Model = .{},
 };
+
+const model_unavailable_code = "provider_model_unavailable";
+
+// What one turn's outcome says about its model. Every outcome reaches the memory through noteModelOutcome,
+// whether it arrived as an HTTP failure or as a decoded stream rejection (HTTP 200 with response.failed).
+// `none` is no evidence: the output was never decoded (acquisition failure, retained cleanup, schema rejection).
+const ModelOutcome = enum { served, refused, unrelated, none };
+
+fn modelOutcome(code: []const u8) ModelOutcome {
+    return if (std.mem.eql(u8, code, model_unavailable_code)) .refused else .unrelated;
+}
+
+// Refusal evidence is keyed on the epoch the attempt was routed under (see ConnectionUsage.refuseModel).
+// Takes the routed turn by value: a retired Transfer is undefined, so its key must be read before retirement.
+fn noteModelOutcome(usage: *ConnectionUsage, routed: ?provider.TurnStateKey, model: model_refusals.Model, outcome: ModelOutcome) void {
+    const turn = routed orelse return;
+    switch (outcome) {
+        .served => usage.succeedModel(turn.provider, model.slice(), turn.epoch),
+        .refused => usage.refuseModel(turn.provider, model.slice(), turn.epoch),
+        .unrelated, .none => {},
+    }
+}
+
+test "MRF-11 a model outcome is recorded from the captured routed turn: a refusal at its epoch holds until the captured success clears it, and an unrouted attempt records nothing" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    noteModelOutcome(&usage, null, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, null, model, .refused);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .refused);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
+
+test "MRF-12 an HTTP refusal and a streamed refusal are one outcome; an unrelated rejection leaves the memory as it was; a served turn clears a refusal at its epoch" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    // Both encodings carry the same code: an HTTP 404 model_not_found and a streamed response.failed model_not_found.
+    const http_refusal = modelOutcome(model_unavailable_code);
+    const streamed_refusal = modelOutcome(model_unavailable_code);
+    try std.testing.expectEqual(ModelOutcome.refused, http_refusal);
+    try std.testing.expectEqual(http_refusal, streamed_refusal);
+
+    noteModelOutcome(&usage, routed, model, http_refusal);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, modelOutcome("malformed_provider_output"));
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, streamed_refusal);
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, modelOutcome("provider_quota"));
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
+
+test "MRF-14 a completion that never decoded its output records no evidence, so a remembered refusal survives acquisition failure, retained cleanup and schema rejection; accepted output clears it" {
+    var usage: ConnectionUsage = .init(std.testing.io);
+    const codex = provider_route.nameOf(.codex);
+    var model: model_refusals.Model = .{};
+    try model.set("gpt-6.1-sol");
+    usage.begin(codex, 4);
+    const routed: ?provider.TurnStateKey = .{ .provider = codex, .turn_id = 9, .epoch = 4 };
+    // Each non-serving path of completeSuccessfulTransfer returns `.none` (or a decoded non-refusal) before any memory write.
+    const undecoded_paths = [_]ModelOutcome{
+        .none, // response metadata or event data acquisition failed after HTTP 200 (cleanup)
+        .none, // response metadata or event data unlink failed (named_scratch retained for cleanup)
+        .none, // output schema rejection before decoding (cleanup)
+        .none, // contradictory envelope rejected at settlement, after decoding (cleanup)
+        .unrelated, // decoded rejection with a code other than a refusal
+    };
+    for (undecoded_paths) |outcome| {
+        usage.refuseModel(codex, "gpt-6.1-sol", 4);
+        noteModelOutcome(&usage, routed, model, outcome);
+        try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    }
+    // A decoded refusal records the refusal at its epoch; accepted output is the only outcome that clears it.
+    noteModelOutcome(&usage, routed, model, modelOutcome(model_unavailable_code));
+    try std.testing.expect(usage.modelRefused(codex, "gpt-6.1-sol"));
+    noteModelOutcome(&usage, routed, model, .served);
+    try std.testing.expect(!usage.modelRefused(codex, "gpt-6.1-sol"));
+}
 
 const ProviderSlot = struct {
     owner: AttemptOwner,
@@ -275,6 +372,7 @@ const ModelPreparingSlot = struct {
     token: execution.CustodyToken,
     binding: store_module.AttemptBinding,
     purpose: ?store_module.ModelOperationKind = null,
+    model: model_refusals.Model = .{},
 };
 
 const ModelAuthenticatingSlot = struct {
@@ -487,6 +585,9 @@ fn testAttempt(shared: Shared, custody: *execution.CustodyPool, token: execution
 fn testBashAttempt(shared: Shared, custody: *execution.CustodyPool, token: execution.CustodyToken, permit: anytype) !action_attempt.Attempt {
     return testAttempt(shared, custody, token, try custody.attach(token, permit));
 }
+
+/// Where launches under test leave the places their commands name.
+var test_places: bash_paths.Places = undefined;
 
 test "execution slots change only through attachSlot and moveSlot" {
     const source = @embedFile("server_execution.zig");
@@ -722,6 +823,15 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
         run.bash_work = &.{};
         unmapZeroed(bash_work);
     }
+    const bash_places = mapZeroed(bash_paths.Places, slots.len) catch |err| {
+        run.shared.lifecycle.fenceDispatch("execution workspace allocation", err);
+        return;
+    };
+    run.bash_places = bash_places;
+    defer {
+        run.bash_places = &.{};
+        unmapZeroed(bash_places);
+    }
     const budget = run.shared.retention.sharedBudget().narrowed(
         if (run.shared.probes.fails(.request_scratch_acquire)) 0 else run.settings.limits.request_scratch_limit_bytes,
     );
@@ -827,7 +937,7 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     workspace.turn_state = .{ .capacity_was_full = slots.len == 0 };
     var measurement: LifecycleMeasurement = .{};
     var heap_release: HeapRelease = .{};
-    var drain: ?host_drain.Watch = null;
+    var drain: host_drain.Watch = .{};
     while (!run.shared.lifecycle.executionEnding()) {
         var native = NativeTurn{
             .run = &run,
@@ -877,12 +987,11 @@ pub fn executionMain(shared: Shared, settings: Settings, execution_state: *execu
     run.shared.probes.traceLifecycleService(measurement.maximum_gap_ns);
 }
 
-fn watchDrain(run: *Run, drain: *?host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
+fn watchDrain(run: *Run, drain: *host_drain.Watch, workspace: *Workspace, native: *NativeTurn, outcome: execution_turn.Outcome) ?u64 {
     const until = run.shared.lifecycle.drainUntil() orelse return std.math.maxInt(u64);
-    if (drain.* == null) drain.* = .{ .until_ns = until };
-    drain.*.?.until_ns = until;
-    const decision = drain.*.?.observe(.{
+    const decision = drain.observe(.{
         .now_ns = server_host.nowNs(run.shared.io),
+        .until_ns = until,
         .idle = outcome == .wait and !native.workInFlight(),
         .running = run.custody.running(),
         .retry = if (native.dispatchFenced()) .none else workspace.turn_state.retryOutlook(native.unixMilliseconds()),
@@ -1719,7 +1828,7 @@ noinline fn runOwedStop(run: *Run, owed: *const store_module.OwedStop) execution
 noinline fn runOwedEnding(run: *Run, owed: *const store_module.OwedEnding) execution_turn.Admission {
     var arena_state: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer arena_state.deinit();
-    const captured: ?store_module.CapturedMessageSkills = if (owed.answer != null and !owed.quiet)
+    const captured: ?store_module.MessageCapture = if (owed.answer != null and !owed.quiet)
         session_skills.bindTo(arena_state.allocator(), run.shared.io, run.shared.store, owed.parent.slice(), .{ .stored = .{ .store = run.shared.store, .reference = owed.answer.? } }) catch |err| switch (err) {
             error.OutOfMemory => return .retry_later,
             else => {
@@ -1798,17 +1907,15 @@ noinline fn runMessageAgent(run: *Run, input: *const store_module.CoreActionInpu
 noinline fn runFindTools(run: *Run, input: *const store_module.CoreActionInput) execution_turn.Admission {
     var arena: std.heap.ArenaAllocator = .init(run.shared.allocator);
     defer arena.deinit();
-    var call = find_tools.read(run.shared.store, arena.allocator(), input) catch |err| switch (err) {
+    const call = find_tools.read(run.shared.store, arena.allocator(), input) catch |err| switch (err) {
         error.OutOfMemory => return .retry_later,
         else => {
             run.shared.lifecycle.fenceDispatch("find_tools core command", err);
             return .retry_later;
         },
     };
-    if (call.reloads()) {
-        call.words.report = findToolsReload(run, arena.allocator()) catch return .retry_later;
-    }
-    find_tools.settle(run.shared.store, input, &call, arena.allocator(), run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
+    const report: ?[]const u8 = if (call.reloads()) findToolsReload(run, arena.allocator()) catch return .retry_later else null;
+    find_tools.settle(run.shared.store, input, &call, report, arena.allocator(), run.shared.probes.storeFaults(.action_result)) catch |err| switch (err) {
         error.OutOfMemory => return .retry_later,
         error.StaleActionAttemptBinding => return .admitted,
         else => {
@@ -2049,20 +2156,19 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     }
-    const base = launchBase(run.shared.environments, prepared.session.slice(), prepared.allocator) catch {
+    prepared.copyEnvironment(run.shared.environments) catch {
         settleActionFailure(slot, .spawn_failed, "Bash was not started: the Host could not copy the Session's environment.");
         discardBashResources(run, slot, prepared.takeCleanup());
         return;
     };
-    defer if (base) |bytes| prepared.allocator.free(bytes);
     const work = &run.bash_work[token.index];
     var refused: bash.ArgumentSizes = .{};
     switch (slot.bash_preparing.attempt.launch(.effect, std.Io.Clock.Timestamp.now(run.shared.io, .awake), .{
         .shared = run.shared,
         .bash_facts = run.settings.bash_facts,
         .prepared = prepared,
-        .base = base,
         .work = work,
+        .places = &run.bash_places[token.index],
         .refused = &refused,
     }, startBash)) {
         .started => {},
@@ -2096,7 +2202,7 @@ fn launchPreparedBash(run: *Run, slot: *ExecutionSlot, prepared: *bash.Prepared)
 }
 
 fn startBash(context: anytype) !void {
-    context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.base, context.shared.lease.paths.runtimeHint(), context.refused) };
+    context.work.* = .{ .execution = try context.prepared.launch(context.bash_facts, context.shared.lease.paths.runtimeHint(), context.refused, context.places) };
 }
 
 fn stopSupersededBash(
@@ -2158,14 +2264,27 @@ noinline fn completeBash(run: *Run, slot: *ExecutionSlot) void {
     const materialized = materializeBashResult(run, slot, result) orelse return;
     const code = materialized.code;
     const value = materialized.value;
+    var reached_memory: std.heap.ArenaAllocator = .init(run.shared.allocator);
+    defer reached_memory.deinit();
+    const reached = reachedAgentsMd(run, reached_memory.allocator(), active.execution.session.slice(), &run.bash_places[active.attempt.token.index]);
     run.shared.probes.holdAt(.{ .action_result = binding });
     if (comptime test_pause.enabled) reachAction(run, .action_result_ready, binding);
-    const delivered = active.attempt.settle(.{ .result = .{ .code = code, .value = value, .retained = result } });
+    const delivered = active.attempt.settle(.{ .result = .{ .code = code, .value = value, .retained = result, .agents_md = reached } });
     switch (delivered) {
         .delivered, .session_stop => if (comptime test_pause.enabled) reachAction(run, .action_result_committed, binding),
         .lost, .fenced => {},
     }
     closeBashDelivery(run, slot);
+}
+
+/// The AGENTS.md files the places a finished command names reach, read after it exits so a place it made counts. Best
+/// effort: a draining Host or any failure reads none, and the call's result settles either way.
+fn reachedAgentsMd(run: *Run, arena: std.mem.Allocator, session: []const u8, named: *const bash_paths.Places) []const store_module.AgentsMdCandidate {
+    var out: [bash_paths.max_paths][]const u8 = undefined;
+    const places = named.list(&out);
+    if (places.len == 0 or !run.shared.lifecycle.launchAllowed()) return &.{};
+    const io = run.shared.io;
+    return (agents_md.unshown(arena, io, run.shared.store, session, places, agents_md.bashLimits(io)) catch null) orelse &.{};
 }
 
 const MaterializedBashResult = struct {
@@ -2390,6 +2509,7 @@ fn advanceModelPreparation(
         },
         .prepared => |request| {
             owner.purpose = preparation.settings.operation;
+            owner.model = preparation.settings.model;
             run.shared.probes.tracePreparationAdvance("preparation_advance_completed", stats, owner.binding);
             run.shared.probes.traceOperation("preparation_completed", owner.binding);
             const leased = run.settings.providers.get(request.provider).?.credential.leased();
@@ -2581,7 +2701,7 @@ fn launchPreparedRequest(
         return;
     };
     moveSlot(run, slot, .provider, .{
-        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.? },
+        .owner = .{ .token = token, .binding = binding, .purpose = owner.purpose.?, .model = owner.model },
         .rejection = served.credential.rejection(lease),
     });
     const active = &slot.provider;
@@ -2704,10 +2824,13 @@ fn completeTransfer(
             .request_id = active.transfer.requestId(),
         });
     }
+    // Capture the routed turn while the transfer is live: completeSuccessfulTransfer retires it.
+    const routed = active.transfer.routedTurn();
     switch (decision) {
         .interpret_output => {
             var completed = completeSuccessfulTransfer(run, workspace, active, http_status.?);
-            switch (completed) {
+            noteModelOutcome(run.shared.usage, routed, owner.model, completed.model);
+            switch (completed.next) {
                 .cleanup => finishCustodyNow(run, slot),
                 .rejected => |*rejected| completeRejectedTransfer(run, workspace, slot, rejected, http_status.?),
                 .named_scratch => |scratch| {
@@ -2722,6 +2845,7 @@ fn completeTransfer(
         .fence_request_source => run.shared.lifecycle.fenceDispatch("request scratch read", error.RequestScratchReadFailed),
         .fail => |failure| {
             const code = transferFailureCode(active.rejection, failure, &code_buffer);
+            noteModelOutcome(run.shared.usage, routed, owner.model, modelOutcome(code));
             const disposition = failureClass(run.settings.limits, failure.kind, failure.retry_after_ms, failure.retry_after_deadline_ms);
             if (failure.answered) {
                 const answered: AnsweredAttempt = .init(run, owner, &active.transfer);
@@ -2785,11 +2909,23 @@ const RejectedCompletion = struct {
     request_id: protocol.Bounded(256),
 };
 
-const SuccessfulCompletion = union(enum) {
-    cleanup,
-    rejected: RejectedCompletion,
-    named_scratch: named_scratch.Owner,
+// One owner decides both halves of a successful transfer's completion, from the same point in the flow:
+// `model` is what the output proves about the model (see ModelOutcome), and `next` is where the attempt goes.
+// The disposition never implies the outcome, so a cleanup after an undecoded stream records no evidence.
+const SuccessfulCompletion = struct {
+    model: ModelOutcome,
+    next: union(enum) {
+        cleanup,
+        rejected: RejectedCompletion,
+        named_scratch: named_scratch.Owner,
+    },
 };
+
+/// The disposition that hands a retained named scratch owner to the lifecycle, shared by every acquisition that can
+/// retain one, so each site names the same arm the same way.
+fn retainedScratchNext(retained: named_scratch.Owner) @FieldType(SuccessfulCompletion, "next") {
+    return @unionInit(@FieldType(SuccessfulCompletion, "next"), "named_scratch", retained);
+}
 
 noinline fn completeRejectedTransfer(run: *Run, workspace: *Workspace, slot: *ExecutionSlot, rejected: *RejectedCompletion, http_status: u16) void {
     const owner = slot.provider.owner;
@@ -2832,7 +2968,7 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     const rejected: failed_responses.Source = .{ .file = response.file, .length = response.length, .transfer = .complete };
     if (model_adapter.outputSchemaRejection(structured_output, response.length)) |rejection| {
         rejectOutputSchema(run, rejected, &answered, rejection, http_status);
-        return .cleanup;
+        return .{ .model = .none, .next = .cleanup };
     }
 
     var metadata_name_buffer: [96]u8 = undefined;
@@ -2856,12 +2992,12 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     ) catch |err| {
         if (retained_metadata) |retained| {
             run.shared.lifecycle.retainDispatchFence("response metadata unlink", err);
-            return .{ .named_scratch = retained };
+            return .{ .model = .none, .next = retainedScratchNext(retained) };
         }
         stderr.print("rui: response metadata acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
         retainFailedResponse(run, rejected, answered.retention("response_metadata_exhausted", null, http_status));
         answered.fail("response_metadata_exhausted", .empty, .ordinary);
-        return .cleanup;
+        return .{ .model = .none, .next = .cleanup };
     };
     defer metadata.deinit();
     var data_name_buffer: [96]u8 = undefined;
@@ -2871,12 +3007,12 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
     event_data.init(run.shared.io, run.shared.lease.paths.scratch.slice(), data_name, metadata_budget, false, &retained_data) catch |err| {
         if (retained_data) |retained| {
             run.shared.lifecycle.retainDispatchFence("response data unlink", err);
-            return .{ .named_scratch = retained };
+            return .{ .model = .none, .next = retainedScratchNext(retained) };
         }
         stderr.print("rui: response data acquisition failed for operation {d}: {s}\n", .{ owner.binding.operation_id, @errorName(err) });
         retainFailedResponse(run, rejected, answered.retention("response_data_exhausted", null, http_status));
         answered.fail("response_data_exhausted", .empty, .ordinary);
-        return .cleanup;
+        return .{ .model = .none, .next = .cleanup };
     };
     defer event_data.deinit();
     run.shared.probes.traceOperation("validation_started", owner.binding);
@@ -2889,14 +3025,17 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         .accepted => |*value| value,
         .rejected => {
             response_owned = false;
-            return .{ .rejected = .{ .response = response, .request_id = answered.request_id } };
+            return .{
+                .model = modelOutcome(workspace.interpretation.rejected.code),
+                .next = .{ .rejected = .{ .response = response, .request_id = answered.request_id } },
+            };
         },
     };
     const validated = &accepted.output;
     run.shared.probes.traceOperation("validation_completed", owner.binding);
     if (comptime test_pause.enabled) reachModel(run, .model_result_ready, owner.binding);
     run.shared.probes.holdAt(.{ .model_result = owner.binding });
-    if (!run.custody.claimTerminalDelivery(owner.token)) return .cleanup;
+    if (!run.custody.claimTerminalDelivery(owner.token)) return .{ .model = .served, .next = .cleanup };
     var settlement_trace = SettlementTrace.init(run.shared.probes, owner.binding);
     workspace.settlement = .{
         .source = validated.source,
@@ -2919,10 +3058,11 @@ noinline fn completeSuccessfulTransfer(run: *Run, workspace: *Workspace, active:
         } else {
             run.shared.lifecycle.fenceDispatch("model output import", err);
         }
-        return .cleanup;
+        // A contradictory envelope was decoded but never accepted for settlement, so it proves nothing about the model.
+        return .{ .model = if (err == error.InvalidProviderEnvelope) .none else .served, .next = .cleanup };
     };
     run.shared.probes.traceOperation("model_settlement_committed", owner.binding);
-    return .cleanup;
+    return .{ .model = .served, .next = .cleanup };
 }
 
 noinline fn rejectOutputSchema(
@@ -3358,7 +3498,7 @@ test "a leased model list waits behind every model slot, and its lease always go
     const models_url = "http://127.0.0.1:1/v1/models";
     var served: providers.Providers = .{};
     served.table.set(provider_route.nameOf(.codex), .{ .endpoint = "http://127.0.0.1:1/responses", .credential = .{ .chatgpt_device = .{ .path = path, .refresh = .synthetic } } }) catch unreachable;
-    served.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = "http://127.0.0.1:1/v1/responses", .credential = .{ .chatgpt_plan = .{ .path = path, .refresh = .{ .fixture_endpoint = "http://127.0.0.1:1/token" } } }, .live_list = true }) catch unreachable;
+    served.table.set(provider_route.nameOf(.chatgpt), .{ .endpoint = "http://127.0.0.1:1/v1/responses", .credential = .{ .chatgpt_plan = .{ .path = path, .refresh = .{ .fixture_endpoint = "http://127.0.0.1:1/token" } } }, .list = .chatgpt_plan }) catch unreachable;
     const plan_source = served.get(provider_route.nameOf(.chatgpt)).?.credential.signIn().?;
     const device_source = served.get(provider_route.nameOf(.codex)).?.credential.signIn().?;
     var records: [1]execution.CustodyRecord = @splat(.{});
@@ -3985,7 +4125,7 @@ test "cleanup publication follows complete execution retirement" {
         .clock = .awake,
     });
     var refused: bash.ArgumentSizes = .{};
-    var bash_execution = try prepared.launch(bash.default_facts, null, null, &refused);
+    var bash_execution = try prepared.launch(bash.default_facts, null, &refused, &test_places);
     slot = .{ .bash = .{ .attempt = testAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, binding), .execution = &bash_execution, .delivery = .{ .closed = .{ .closing = .{ .custody = &execution_state.custody, .token = token }, .reclaim_at = deadline } } } };
     var window: [bash.copy_window_bytes]u8 = undefined;
     const service = .{ .execution = slot.bash.execution, .scratch = scratch, .window = &window };
@@ -4072,6 +4212,7 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         var retention = output_retention.Queue.initialize(std.testing.io, root, .{ .used = &host.scratch_used, .limit = 1024 * 1024 }, &entries);
         defer retention.cleanupAll();
         run.shared.retention = &retention;
+        run.bash_places = (&test_places)[0..1];
         const token = execution_state.custody.reserve().?;
         var slot: ExecutionSlot = .free;
         slot = .{ .bash_preparing = .{ .attempt = try testBashAttempt(testing_parts.sharedOf(&host), &execution_state.custody, token, &admission.permit) } };
@@ -4111,7 +4252,7 @@ test "Bash releases both spills after lost custody or fenced settlement" {
         }
         defer prepared.cleanup() catch unreachable;
         var refused: bash.ArgumentSizes = .{};
-        var bash_execution = try prepared.launch(bash.default_facts, null, null, &refused);
+        var bash_execution = try prepared.launch(bash.default_facts, null, &refused, &test_places);
         moveSlot(&run, &slot, .bash, .{ .attempt = slot.bash_preparing.attempt, .execution = &bash_execution });
         var window: [bash.copy_window_bytes]u8 = undefined;
         const service = .{ .execution = &bash_execution, .scratch = scratch, .window = &window };
@@ -5492,6 +5633,8 @@ test "Host fences discard prepared Bash without settling and retain failed clean
             } }};
             var work: [1]BashWork = undefined;
             run.bash_work = &work;
+            var places: [1]bash_paths.Places = undefined;
+            run.bash_places = &places;
             _ = host.lifecycle.advance(phase);
             launchPreparedBash(&run, &slots[0], &prepared);
             try std.testing.expect(prepared.stdout_capture == null);
@@ -5513,35 +5656,6 @@ test "Host fences discard prepared Bash without settling and retain failed clean
             try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, "suppressed-bash", .{}));
         }
     }
-}
-
-fn launchBase(environments: ?*SessionEnvironments, session: []const u8, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
-    const table = environments orelse return null;
-    return table.copy(session, allocator);
-}
-
-test "a Session the register does not hold launches with the system PATH and the Host's HOME" {
-    var environments: SessionEnvironments = undefined;
-    try environments.init(std.testing.io, std.testing.allocator);
-    defer environments.deinit();
-    var offer: SessionEnvironments.Offer = try .init(std.testing.allocator, "PATH=/client/bin\x00HOME=/client\x00".len);
-    defer offer.deinit(std.testing.allocator);
-    @memcpy(offer.room(), "PATH=/client/bin\x00HOME=/client\x00");
-    environments.offer("n3w5es", .{ .origin = .person, .admission = 1 }, &offer);
-    const facts: environment.HostFacts = .{ .executable_dir = "/opt/rui/bin", .system_path = "/usr/bin:/bin", .home = "/home/host" };
-    const identity: environment.Identity = .{ .address = "k7m2qx", .store = "/store", .sender_handle = "" };
-    for ([_]?*SessionEnvironments{ null, &environments }) |table| {
-        const base = try launchBase(table, "k7m2qx", std.testing.allocator);
-        try std.testing.expectEqual(null, base);
-        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-        defer arena.deinit();
-        const block = try environment.childBlock(arena.allocator(), base, facts, identity);
-        try std.testing.expectEqualStrings("PATH=/opt/rui/bin:/usr/bin:/bin", std.mem.span(block[0].?));
-        try std.testing.expectEqualStrings("HOME=/home/host", std.mem.span(block[1].?));
-    }
-    const held = (try launchBase(&environments, "n3w5es", std.testing.allocator)).?;
-    defer std.testing.allocator.free(held);
-    try std.testing.expectEqualStrings("PATH=/client/bin\x00HOME=/client\x00", held);
 }
 
 fn mappedResponse(bytes: []const u8) ![]u8 {

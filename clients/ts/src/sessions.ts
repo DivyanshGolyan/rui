@@ -166,6 +166,8 @@ export interface ModelSummary {
 	connection: string;
 	id: string;
 	known: boolean;
+	/** Connections that refused this model at their current epoch (docs/contracts/inspection.md). */
+	refused: string[];
 }
 
 function appToolRecord(tool: AppToolSpec): NonNullable<Schemas["Configuration"]["appTools"]>[number] {
@@ -547,7 +549,7 @@ export async function models(link: Link): Promise<ModelSummary[]> {
 			store,
 		} satisfies Schemas["ModelListRequest"])),
 	);
-	return reply.connections.flatMap((entry) => entry.models.map((model) => ({ connection: entry.connection, id: model.id, known: model.known })));
+	return reply.connections.flatMap((entry) => entry.models.map((model) => ({ connection: entry.connection, id: model.id, known: model.known, refused: model.refused })));
 }
 
 export async function setPaused(link: Link, paused: boolean): Promise<void> {

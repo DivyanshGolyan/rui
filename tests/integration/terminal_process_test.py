@@ -55,67 +55,138 @@ class TerminalProcessTest(unittest.TestCase):
 
     def test_chat_info_footer_does_not_confuse_folder_suffix_with_escape(self):
         from human_cli_fixture import assert_chat_info_layout
+        from terminal_screen import composer_drawing
 
-        rule = "┄" * 40
-        screen = "\n".join((rule, "   Effort          low", "   Folder          /home/user/rui-esc",
-                            "", "   Rename     Archive     Copy last answer", "", " ›", rule,
-                            " Chat                                esc"))
+        screen = "\n".join(composer_drawing(46, ["   Effort          low", "   Folder          /home/user/rui-esc",
+                                                 "", "   Rename     Archive     Copy last answer", "", ""], "Chat", "esc"))
         assert_chat_info_layout(screen)
         with self.assertRaisesRegex(AssertionError, "one plain panel footer"):
             assert_chat_info_layout(screen + "\n Duplicate esc")
 
-    def test_composer_oracles_follow_the_caret_pane(self):
-        from human_cli_fixture import composer_empty, composer_ready
+    def test_composer_oracles_follow_the_box_in_either_pane(self):
+        from terminal_screen import BOX_TEXT_INSET, composer_drawing, composer_empty, composer_ready
 
-        for prefix in (" ", *(left + divider + " " for left in ("list text".ljust(40), "中" + " " * 38)
-                                    for divider in ("┆", "│", "|"))):
-            for text, caret in (("café", 6), ("x │ y", 7)):
+        for prefix in ("", *(left + divider + " " for left in ("list text".ljust(40), "中" + " " * 38)
+                                   for divider in ("┆", "│", "|"))):
+            for text, caret in (("café", 4), ("x │ y", 5)):
                 with self.subTest(prefix=prefix, text=text):
-                    capture = ScreenCapture(columns=80, rows=4)
-                    self.assertFalse(capture.draft("", 2))
-                    capture.feed(("\x1b[?2026h\x1b[2J\x1b[H › " + text + "\r\n" +
-                                  prefix + "› " + text + "\x1b[?2026l").encode())
+                    column = len(prefix) + (1 if prefix.startswith("中") else 0)
+
+                    def paint(draft):
+                        rows = [prefix + row for row in composer_drawing(30, [draft])]
+                        return ("\x1b[?2026h\x1b[2J\x1b[H" + "\r\n".join([text, *rows])
+                                + f"\x1b[3;{column + BOX_TEXT_INSET + len(draft) + 1}H\x1b[?2026l").encode()
+
+                    capture = ScreenCapture(columns=80, rows=5)
+                    self.assertFalse(capture.draft("", 0))
+                    capture.feed(paint(text))
                     cursor = capture.screen.cursor
                     self.assertTrue(capture.draft(text, caret))
                     self.assertFalse(capture.draft(text, caret - 1))
                     self.assertFalse(capture.draft("wrong", caret))
                     self.assertTrue(composer_ready(capture.completed, cursor.x, cursor.y))
+                    self.assertFalse(composer_ready(capture.completed, cursor.x, cursor.y - 1))
                     self.assertFalse(composer_empty(capture.completed, cursor.y))
-                    capture.feed(("\x1b[?2026h\r\x1b[2K" + prefix + "› \x1b[?2026l").encode())
-                    self.assertTrue(capture.draft("", 2))
+                    capture.feed(paint(""))
+                    self.assertTrue(capture.draft("", 0))
                     self.assertTrue(composer_empty(capture.completed, capture.screen.cursor.y))
-                    capture.feed(b"\x1b[D")
-                    self.assertFalse(capture.draft("", 2))
+                    capture.feed(b"\x1b[C")
+                    self.assertFalse(capture.draft("", 0))
 
 
-    def test_composer_rules_follow_rendered_junctions(self):
-        from human_cli_fixture import composer_bounds, composer_line, chat_footer_row, footer_click, pane_content
+    def test_composer_box_follows_rendered_edges(self):
+        from human_cli_fixture import footer_click
+        from terminal_screen import (BOX_BOTTOM_LEFT, BOX_BOTTOM_RIGHT, BOX_TOP_LEFT, BOX_TOP_RIGHT, HORIZONTAL_RULE,
+                                     VERTICAL_DIVIDER, chat_footer_row, composer_box, composer_bounds, composer_line,
+                                     footer_text, pane_content)
 
-        for horizontal, vertical, crossing, ending, prompt in (("┄", "┆", "┼", "┤", "›"), ("─", "│", "┼", "┤", "›"),
-                                                                  ("-", "|", "+", "+", ">")):
-            with self.subTest(horizontal=horizontal):
-                left = " " * 40
-                screen = "\n".join((horizontal * 40 + ending + " " * 20,
-                                    left + vertical + horizontal * 30,
-                                    left + vertical + " " + prompt + " literal │ and +",
-                                    horizontal * 40 + crossing + horizontal * 30,
-                                    left + vertical + " model · low"))
-                self.assertEqual(composer_bounds(screen), (1, 3))
-                self.assertEqual(composer_line(screen, 2), " " + prompt + " literal │ and +")
-                self.assertEqual(chat_footer_row(screen), 4)
-                self.assertEqual(footer_click(screen, marker="model"), b"\x1b[<0;43;5M\x1b[<0;43;5m")
-                self.assertEqual(footer_click(screen, column=70), b"\x1b[<0;71;5M\x1b[<0;71;5m")
-                with self.assertRaises(AssertionError):
-                    footer_click(screen, column=71)
-                self.assertEqual(pane_content(horizontal * 40 + ending + " " * 20), " " * 20)
-                self.assertIsNone(composer_bounds("\n".join((horizontal * 40 + ending + " " * 20,
-                                                              left + vertical + horizontal * 30))))
-                narrow = "\n".join((horizontal * 46, " " + prompt + " literal │ and +",
-                                     horizontal * 46, " model · low"))
-                self.assertEqual(composer_bounds(narrow), (0, 2))
-                self.assertEqual(composer_line(narrow, 1), " " + prompt + " literal │ and +")
-                self.assertEqual(chat_footer_row(narrow), 3)
-                self.assertIsNone(composer_bounds(horizontal * 20 + "x\n" + horizontal * 20))
+        # The closed line box sits right of the list divider: a top rule from ╭ to ╮, a text row with │ on both edges
+        # (the text two cells in), and a bottom rule from ╰ to ╯ that carries the footer inline (left facts, right stop
+        # chip, ─ gaps).
+        left = " " * 40
+
+        def line(pane):
+            return left + VERTICAL_DIVIDER + pane.ljust(32)
+
+        def bottom(width, facts, chip):
+            lead = "─ " + facts + " "
+            tail = " " + chip + " " + HORIZONTAL_RULE
+            return (BOX_BOTTOM_LEFT + lead + HORIZONTAL_RULE * (width - 2 - len(lead) - len(tail)) + tail
+                    + BOX_BOTTOM_RIGHT)
+
+        top = BOX_TOP_LEFT + HORIZONTAL_RULE * 30 + BOX_TOP_RIGHT
+        text = VERTICAL_DIVIDER + " " + "literal │ and +".ljust(28) + " " + VERTICAL_DIVIDER
+        screen = "\n".join((line(" feed text"), line(top), line(text), line(bottom(32, "model · low", "▪ stop"))))
+        self.assertEqual(composer_bounds(screen), (1, 3))
+        self.assertEqual(composer_line(screen, 2).rstrip(), text)
+        self.assertEqual(composer_box(screen), (1, 3, 43, ("literal │ and +",), True))
+        self.assertEqual(chat_footer_row(screen), 3)
+        # The 7-cell gap reads as spaces: one from the lead's trailing space, seven from the gap, one from the chip's lead.
+        self.assertEqual(footer_text(screen), "model · low" + " " * 9 + "▪ stop")
+        self.assertEqual(footer_click(screen, marker="model"), b"\x1b[<0;45;4M\x1b[<0;45;4m")
+        self.assertEqual(footer_click(screen, column=70), b"\x1b[<0;71;4M\x1b[<0;71;4m")
+        with self.assertRaises(AssertionError):
+            footer_click(screen, column=73)
+        self.assertEqual(pane_content(top), top)
+        self.assertIsNone(composer_bounds("\n".join((line(top), line("draft")))))
+        narrow_row = VERTICAL_DIVIDER + " " + "literal │ and +".ljust(16) + " " + VERTICAL_DIVIDER
+        narrow = "\n".join((
+            BOX_TOP_LEFT + HORIZONTAL_RULE * 18 + BOX_TOP_RIGHT,
+            narrow_row,
+            bottom(20, "low", "▪ stop"),
+        ))
+        self.assertEqual(composer_bounds(narrow), (0, 2))
+        self.assertEqual(composer_line(narrow, 1), narrow_row)
+        self.assertEqual(composer_box(narrow), (0, 2, 2, ("literal │ and +",), True))
+        self.assertEqual(chat_footer_row(narrow), 2)
+        self.assertEqual(footer_text(narrow), "low" + " " * 5 + "▪ stop")
+        self.assertIsNone(composer_bounds(HORIZONTAL_RULE * 20 + "x\n" + HORIZONTAL_RULE * 20))
+
+    def test_composer_box_reads_each_drawing_from_its_left_edge(self):
+        from terminal_screen import composer_box, composer_drawing, composer_text
+
+        ascii_box = str.maketrans("─╭╮│╰╯", "-++|++")
+        sidebar = "   Settings".ljust(40) + "│"
+        for name, lines, expected in (
+                # Narrow: the box spans the screen; its text reads two cells in, title and footer on the rules.
+                ("narrow", composer_drawing(30, ["first", "  indented second"], "low"),
+                 (0, 3, 2, ("first", "  indented second"), True)),
+                ("title", [("╭" + "─" * 16 + " Fix retry ─╮"), *composer_drawing(30, ["draft"], "low")[1:]],
+                 (0, 2, 2, ("draft",), True)),
+                # Too narrow for the lead: the padded name starts the top rule and the bottom rule marks the edge.
+                ("name over the lead", ["╭ emp…─╮", "│      │", "╰─ ‹ ──╯"], (0, 2, 2, ("",), True)),
+                ("ascii", [line.translate(ascii_box) for line in composer_drawing(30, ["a | b"], "gpt-6-sol . low")],
+                 (0, 2, 2, ("a | b",), True)),
+                # Wide: the box sits on the chat column, inset from the divider; the sidebar rule may join its top.
+                ("wide", ["─" * 40 + "│" + "       " + composer_drawing(30)[0],
+                          *(sidebar + "       " + line for line in composer_drawing(30, ["中 draft"], "low")[1:])],
+                 (0, 2, 50, ("中 draft",), True)),
+                # The lowest box is the composer; a box-like block in the feed above it is not.
+                ("lowest", [*composer_drawing(30, ["quoted"]), *composer_drawing(30, ["draft"], "low")],
+                 (3, 5, 2, ("draft",), True)),
+                # Before the box closed: open on the left, text from the edge, in Unicode, ASCII and beside the list.
+                ("open left", ["─" * 29 + "╮", "draft".ljust(29) + "│", "── low " + "─" * 22 + "╯"],
+                 (0, 2, 0, ("draft",), True)),
+                ("open left ascii", ["-" * 29 + "+", "a | b".ljust(29) + "|", "-- low " + "-" * 22 + "+"],
+                 (0, 2, 0, ("a | b",), True)),
+                ("open left wide", [sidebar + "  " + "─" * 29 + "╮", sidebar + "  " + "中 draft".ljust(28) + "│",
+                                    sidebar + "  " + "── low " + "─" * 22 + "╯"],
+                 (0, 2, 43, ("中 draft",), True)),
+                # Before the box: plain rules, the footer below, and a › prompt before the draft.
+                ("legacy", ["feed", " " + "─" * 29, " › draft", "   more", " " + "─" * 29, " model · low"],
+                 (1, 4, 0, ("draft", "more"), False))):
+            with self.subTest(name=name):
+                screen = "\n".join(lines)
+                self.assertEqual(composer_box(screen), expected)
+                self.assertEqual(composer_text(screen), "\n".join(expected[3]))
+        broken = composer_drawing(30, ["draft"], "low")
+        for name, lines in (("ragged side", [broken[0], "│ draft".ljust(28) + "│", broken[2]]),
+                            ("no side", [broken[0], "draft", broken[2]]),
+                            ("no top", broken[1:]),
+                            # The row's left side sits at column 2, while the rules' ╭ and ╰ sit at column 0.
+                            ("text before the edge", [broken[0], "x " + broken[1], broken[2]])):
+            with self.subTest(name=name):
+                self.assertIsNone(composer_box("\n".join(lines)))
 
     def test_split_pane_row_handles_rendered_dividers_and_unsplit_text(self):
         from human_cli_fixture import split_pane_row
@@ -144,7 +215,7 @@ class TerminalProcessTest(unittest.TestCase):
         from human_cli_fixture import conversation_text
 
         sidebar = "list".ljust(40)
-        self.assertEqual(conversation_text(f"{sidebar}┆  › line1    01:23\n{sidebar}┆    line2\n{' ' * 40}┆  edited 2"),
+        self.assertEqual(conversation_text(f"{sidebar}│  › line1    01:23\n{sidebar}│    line2\n{' ' * 40}│  edited 2"),
                          "› line1    01:23\n  line2\nedited 2")
         self.assertEqual(conversation_text(" › narrow\n   continued"), "› narrow\n  continued")
 
@@ -155,67 +226,75 @@ class TerminalProcessTest(unittest.TestCase):
     def test_draft_oracle_matches_empty_placeholder_without_losing_text_or_caret(self):
         from types import SimpleNamespace
         import unicodedata
-        from terminal_screen import Cell
+        from terminal_screen import BOX_TEXT_INSET, PLACEHOLDER, Cell, composer_drawing
 
         def capture(prefix, text, caret, *, quiet=False, colour=8, faint=False):
+            # `prefix` is the cells left of the box: none when narrow, else the list, its divider and the ground.
+            # Typing starts BOX_TEXT_INSET cells in from the box's left edge, after the │ and one cell of ground.
+            top, row, bottom = composer_drawing(30, [text])
+            lead = "".join(prefix)
+            typed = len(prefix) + BOX_TEXT_INSET
             current = ScreenCapture.__new__(ScreenCapture)
             current.synchronized, current.generation = False, 1
-            current.completed = " › earlier message\n" + "".join(prefix) + text
-            cells = [Cell(value, 7, False) for value in [*prefix, *text]]
+            current.completed = "\n".join([" › earlier message", lead + top, lead + row, lead + bottom])
+            cells = [Cell(value, 7, False) for value in [*prefix, *row]]
             if quiet:
-                for index in range(len(prefix) + 2, len(cells)):
+                for index in range(typed, typed + len(text)):
                     cells[index] = cells[index]._replace(fg=colour, faint=faint)
-            current.completed_cells = [[], cells]
-            current.view = SimpleNamespace(cursor=SimpleNamespace(x=len(prefix) + caret, y=1))
+            current.completed_cells = [[], [], cells, []]
+            current.view = SimpleNamespace(cursor=SimpleNamespace(x=typed + caret, y=2))
             return current
 
-        for prefix in ([" "], *(left + [divider, " "] for left in (["l"] + [" "] * 39, ["中", ""] + [" "] * 38)
-                                for divider in ("┆", "│", "|"))):
-            for prompt in ("› ", "> "):
-                for text in ("", "kept", "café", "é", "What shall we work on?"):
-                    normalized = unicodedata.normalize("NFC", text)
-                    caret = 2 + len(normalized)
-                    for drawn in ((prompt.rstrip(), prompt + "What shall we work on?") if not text else (prompt + normalized,)):
-                        with self.subTest(prefix=prefix, prompt=prompt, text=text, drawn=drawn):
-                            current = capture(prefix, drawn, caret, quiet=not text and drawn.endswith("What shall we work on?"))
-                            self.assertTrue(current.draft(text, caret, prompt=prompt))
-                            self.assertFalse(current.draft(text, caret - 1, prompt=prompt))
-                            self.assertFalse(current.draft("wrong", caret, prompt=prompt))
-                            if text:
-                                self.assertFalse(current.draft("", 2, prompt=prompt))
-        literal = capture([" "], "› What shall we work on?", 2)
-        self.assertTrue(literal.draft("What shall we work on?", 2))
-        self.assertFalse(literal.draft("", 2), "literal text at Home is not an empty editor")
-        self.assertFalse(capture([" "], "› What shall we work on?", 2, quiet=True, colour=7).draft("", 2))
-        self.assertTrue(capture([" "], "› What shall we work on?", 2, quiet=True, colour=7, faint=True).draft("", 2))
-        self.assertFalse(capture([" "], "› What shall we work on?", 3, quiet=True).draft("", 3))
-        current = capture([" "], "› What shall we work on?", 2, quiet=True)
+        for prefix in ([], *(left + [divider, " "] for left in (["l"] + [" "] * 39, ["中", ""] + [" "] * 38)
+                             for divider in ("┆", "│", "|"))):
+            for text in ("", "kept", "café", "é", PLACEHOLDER):
+                normalized = unicodedata.normalize("NFC", text)
+                caret = len(normalized)
+                for drawn in (("", PLACEHOLDER) if not text else (normalized,)):
+                    with self.subTest(prefix=prefix, text=text, drawn=drawn):
+                        current = capture(prefix, drawn, caret, quiet=not text and drawn == PLACEHOLDER)
+                        self.assertTrue(current.draft(text, caret))
+                        self.assertFalse(current.draft(text, caret - 1))
+                        self.assertFalse(current.draft("wrong", caret))
+                        if text:
+                            self.assertFalse(current.draft("", 0))
+        literal = capture([], PLACEHOLDER, 0)
+        self.assertTrue(literal.draft(PLACEHOLDER, 0))
+        self.assertFalse(literal.draft("", 0), "typed text that reads like the placeholder is not an empty editor")
+        self.assertFalse(capture([], PLACEHOLDER, 0, quiet=True, colour=7).draft("", 0))
+        self.assertTrue(capture([], PLACEHOLDER, 0, quiet=True, colour=7, faint=True).draft("", 0))
+        self.assertFalse(capture([], PLACEHOLDER, 1, quiet=True).draft("", 1))
+        current = capture([], PLACEHOLDER, 0, quiet=True)
         current.synchronized = True
-        self.assertFalse(current.draft("", 2))
+        self.assertFalse(current.draft("", 0))
         current.synchronized, current.generation = False, 0
-        self.assertFalse(current.draft("", 2))
+        self.assertFalse(current.draft("", 0))
         current.generation, current.completed = 1, current.completed + "\nOpening…"
-        self.assertFalse(current.draft("", 2))
-        self.assertFalse(capture([" "], "Password: What shall we work on?", 10).draft("", 10, prompt="Password: "))
+        self.assertFalse(current.draft("", 0))
+        outside = capture([], "kept", 4)
+        outside.view.cursor.y = 3
+        self.assertFalse(outside.draft("kept", 4), "the cursor on the bottom rule is not in the composer")
 
     def test_empty_composer_accepts_placeholder_in_the_focused_pane(self):
-        from human_cli_fixture import composer_empty
+        from terminal_screen import composer_drawing, composer_empty
 
-        for prefix in (" ", "list text".ljust(40) + "┆ ", "中" + " " * 38 + "┆ "):
-            for mark in ("›", ">"):
-                for text in ("", " What shall we work on?", " /copy", " draft", " What shall we work on? extra", " x │ y"):
-                    with self.subTest(prefix=prefix, mark=mark, text=text):
-                        screen = " › earlier message\n" + prefix + mark + text
-                        self.assertEqual(composer_empty(screen, 1), text in ("", " What shall we work on?"))
+        for prefix in ("", "list text".ljust(40) + "│ ", "中" + " " * 38 + "│ "):
+            for text in ("", "What shall we work on?", "/copy", "draft", "What shall we work on? extra", "x │ y"):
+                with self.subTest(prefix=prefix, text=text):
+                    screen = "\n".join([" › earlier message", *(prefix + row for row in composer_drawing(40, [text]))])
+                    self.assertEqual(composer_empty(screen, 2), text in ("", "What shall we work on?"))
+                    self.assertFalse(composer_empty(screen, 1))
         self.assertFalse(composer_empty("   + New chat\n     Settings", 0))
 
     def test_command_frame_waits_past_placeholder_for_typed_command_and_reply(self):
         from human_cli_fixture import command_frame
         from types import SimpleNamespace
 
-        initial = " › What shall we work on?\n ‹ gpt-6-sol · low"
-        typed = " › /copy\n ‹ gpt-6-sol · low"
-        reply = " › What shall we work on?\n ‹ gpt-6-sol · low    No answer to copy"
+        from terminal_screen import BOX_TEXT_INSET, composer_drawing
+
+        initial = "\n".join(composer_drawing(60, ["What shall we work on?"], "‹ gpt-6-sol · low"))
+        typed = "\n".join(composer_drawing(60, ["/copy"], "‹ gpt-6-sol · low"))
+        reply = "\n".join(composer_drawing(60, ["What shall we work on?"], "‹ gpt-6-sol · low", "No answer to copy"))
         frames = iter((initial, typed, reply))
         events = []
         capture = SimpleNamespace(completed=initial, listener=None)
@@ -223,7 +302,7 @@ class TerminalProcessTest(unittest.TestCase):
         def feed(_chunk):
             capture.completed = next(frames)
             events.append(capture.completed)
-            capture.listener(capture.completed, 3, 0)
+            capture.listener(capture.completed, BOX_TEXT_INSET, 1)
 
         capture.feed = feed
         with patch("human_cli_fixture.terminal_capture", return_value=capture), \
@@ -236,27 +315,30 @@ class TerminalProcessTest(unittest.TestCase):
 
     def test_overview_oracle_requires_list_footer_without_editor(self):
         from human_cli_fixture import overview_frame
+        from terminal_screen import composer_drawing
 
         with patch("human_cli_fixture.keyed_frame") as keyed:
             overview_frame(17, lambda screen: "Settings" in screen)
         predicate = keyed.call_args.args[2]
-        listed = "   + New chat\n     Settings"
+        listed = "     Chats  Archived\n     Settings"
         self.assertTrue(predicate(listed, 0, 0))
         self.assertFalse(predicate(listed.replace("Settings", ""), 0, 0))
-        self.assertFalse(predicate(listed + "\n › What shall we work on?", 3, 3))
-        self.assertFalse(predicate(listed + "\n" + " " * 40 + "| > What shall we work on?", 43, 2))
-        self.assertFalse(predicate(" › What shall we work on?\ngpt-6-luna", 3, 0))
+        box = composer_drawing(30, ["draft"], "low")
+        self.assertFalse(predicate(listed + "\n" + "\n".join(box), 0, 3))
+        self.assertFalse(predicate(listed + "\n" + "\n".join(" " * 40 + "| " + row.translate(str.maketrans("─╭╮│╰╯", "-++|++"))
+                                                              for row in box), 42, 3))
+        self.assertFalse(predicate("\n".join(box) + "\ngpt-6-luna", 0, 1))
 
     def test_overview_title_refuses_a_frame_whose_settings_dialog_is_still_open(self):
         from human_cli_fixture import overview_title
 
-        closed = "\n   + New chat\n     Chats  Archived\n   No chats yet.\n     Settings            26 MB"
+        closed = "\n     Chats  Archived\n   No chats yet.\n     Settings            26 MB"
         self.assertTrue(overview_title(closed))
         for gap_width in (5, 90):
             with self.subTest(gap_width=gap_width):
                 gap = " " * gap_width
-                dialog = ("\n   + New chat" + " " * 30 + "┆  Rui" + gap + "┆"
-                          + "\n" + " " * 20 + "┆  Settings" + gap + "esc ┆"
+                dialog = ("\n     Chats  Archived" + " " * 30 + "▕  Rui" + gap + "▏"
+                          + "\n" + " " * 20 + "▕  Settings" + gap + "esc ▏"
                           + "\n     Settings            26 MB")
                 self.assertFalse(overview_title(dialog))
         for text in ("   Settings esc regression", " Settings esc extra", " Model esc"):
@@ -272,7 +354,7 @@ class TerminalProcessTest(unittest.TestCase):
         self.assertEqual(overview.call_args.args[2], b"\x1b[F")
         self.assertEqual(panel.call_args.args[2], b"\r")
         accept = panel.call_args.args[1]
-        for width, sidebar in ((50, ""), (161, " Memory 2 GB".ljust(40) + "┆")):
+        for width, sidebar in ((50, ""), (161, " Memory 2 GB".ljust(40) + "│")):
             with self.subTest(width=width):
                 pane_width = width - len(sidebar)
                 def frame(footer):
@@ -280,10 +362,11 @@ class TerminalProcessTest(unittest.TestCase):
                 self.assertTrue(accept(frame(" Settings     esc")))
                 for footer in (" Settings", " esc", " Settings esc extra", " Model esc", ""):
                     self.assertFalse(accept(frame(footer)))
-        self.assertFalse(accept("body\n" + " Settings esc".ljust(40) + "┆ Other esc"))
+        self.assertFalse(accept("body\n" + " Settings esc".ljust(40) + "│ Other esc"))
 
     def test_overview_retained_notice_requires_explicit_relaxation_and_complete_list(self):
         from human_cli_fixture import overview_frame
+        from terminal_screen import composer_drawing
 
         for notice in ("Sign-in saved; couldn't save default", "Not created: NotDir"):
             with self.subTest(notice=notice):
@@ -294,12 +377,15 @@ class TerminalProcessTest(unittest.TestCase):
                 with patch("human_cli_fixture.keyed_frame") as keyed:
                     overview_frame(17, accept, ready=False)
                 relaxed = keyed.call_args.args[2]
-                frame = "   + New chat\n     Settings\n" + notice
+                frame = "     Chats  Archived\n     Settings\n" + notice
                 self.assertTrue(strict(frame, 0, 0))
                 self.assertTrue(relaxed(frame, 0, 0))
-                for marker in ("+ New chat", "Settings", notice):
+                for marker in ("Chats  Archived", "Settings", notice):
                     self.assertFalse(relaxed(frame.replace(marker, "missing"), 0, 0))
-                for editor in ("What shall we work on?", " › draft", " > draft", "sidebar".ljust(40) + "┆ › draft"):
+                box = composer_drawing(30, ["draft"], "low")
+                for editor in ("What shall we work on?", "\n".join(box),
+                               "\n".join(row.translate(str.maketrans("─╭╮│╰╯", "-++|++")) for row in box),
+                               "\n".join("sidebar".ljust(40) + "│ " + row for row in box)):
                     self.assertFalse(relaxed(frame + "\n" + editor, 3, 3))
 
     def test_screen_theme_queries_keep_defaults_and_report_light_terminal(self):
@@ -648,7 +734,10 @@ class TerminalProcessTest(unittest.TestCase):
         self.assertIn("already visible", human.read_terminal(master, "already visible", timeout=.1))
         with self.assertRaises(AssertionError):
             human.read_terminal(master, "already visible", timeout=.05, fresh=True)
-        os.write(slave, "\x1b[?2026h\x1b[H\x1b[2Janswer\r\n › \x1b[?2026l".encode())
+        from terminal_screen import BOX_TEXT_INSET, composer_drawing
+        box = "\r\n".join(composer_drawing(20))
+        # The cursor sits where the box's typing row starts, inside its │ and one cell of ground.
+        os.write(slave, f"\x1b[?2026h\x1b[H\x1b[2Janswer\r\n{box}\x1b[3;{BOX_TEXT_INSET + 1}H\x1b[?2026l".encode())
         wait_for(lambda: "answer" in human.current_screen(master), "drained composer")
         self.assertIn("answer", human.read_terminal(master, "answer", timeout=.1, composer=True))
 
@@ -664,8 +753,8 @@ class TerminalProcessTest(unittest.TestCase):
                               "\r\n● Needs approval\x1b[?2026l").encode())
                 generation = capture.generation
                 capture.feed(("\x1b[?2026h\x1b[H\x1b[2J  " + title +
-                              "\r\n    $ true\r\n┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄\r\n"
-                              " › " + human.CHOICE + "\r\n┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄").encode())
+                              "\r\n    $ true\r\n────────────────────────\r\n"
+                              " › " + human.CHOICE + "\r\n────────────────────────").encode())
                 self.assertEqual(capture.generation, generation)
                 self.assertNotIn(human.CHOICE, capture.completed)
                 os.write(slave, b"\x1b[?2026l")

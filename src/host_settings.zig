@@ -8,7 +8,7 @@ const start_report = @import("start_report.zig");
 const hex_value = @import("hex_value.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const defaults = @import("product_defaults.zig");
-const http = @import("http1/request.zig");
+const http = @import("http1").request;
 const endpoint_value = @import("endpoint_value.zig");
 const mysql_value = @import("mysql_url_value.zig");
 const MysqlValue = mysql_value.ValueWith(max_path_bytes);
@@ -1294,30 +1294,33 @@ pub fn fixtureEndpoint(settings: *const Settings, endpoint: []const u8) bool {
     return endpoint_value.fixtureEndpoint(endpoint, if (settings.network.ca_file) |*ca| ca.slice() else null);
 }
 
-fn signInRefusal(settings: *const Settings, served: *const connection.Connection) ?[]const u8 {
+const SignInRefusal = struct { field: []const u8, why: []const u8 };
+
+fn signInRefusal(settings: *const Settings, served: *const connection.Connection) ?SignInRefusal {
     var url_buffer: [2048]u8 = undefined;
-    const resolved = connection.resolve(served, .{ .id = "", .native_family = .responses }, &url_buffer) catch return "base_url";
+    const resolved = connection.resolve(served, .{ .id = "", .native_family = .responses }, &url_buffer) catch return .{ .field = "base_url", .why = "does not name a usable endpoint" };
     switch (served.credential) {
-        .key => return if (served.models.list == .chatgpt_plan) "models.list" else null,
+        .key => return if (served.models.list == .chatgpt_plan) .{ .field = "models.list", .why = "chatgpt_plan lists the models of a ChatGPT sign-in, not of a key" } else null,
         .oauth => |oauth| {
-            if (!std.mem.eql(u8, resolved.url, provider_name.api_endpoint)) return "base_url";
-            if (!std.mem.startsWith(u8, oauth.token_url, issuer_url)) return "credential";
-            if (served.models.list != .chatgpt_plan) return "models.list";
+            if (!std.mem.eql(u8, resolved.url, provider_name.api_endpoint)) return .{ .field = "base_url", .why = "an oauth sign-in is served only at the endpoint Rui's own sign-in uses" };
+            if (!std.mem.startsWith(u8, oauth.token_url, issuer_url)) return .{ .field = "credential", .why = "an oauth sign-in is served only with the token_url of Rui's own sign-in" };
+            if (served.models.list != .chatgpt_plan) return .{ .field = "models.list", .why = "an oauth sign-in lists its models with chatgpt_plan" };
         },
         .@"openai-device" => {
-            if (!std.mem.eql(u8, resolved.url, provider_name.managed_endpoint) and !fixtureEndpoint(settings, resolved.url)) return "base_url";
-            if (served.models.list != .catalog) return "models.list";
+            if (!std.mem.eql(u8, resolved.url, provider_name.managed_endpoint) and !fixtureEndpoint(settings, resolved.url)) return .{ .field = "base_url", .why = "an openai-device sign-in is served only at the endpoint Rui's own device sign-in uses" };
+            if (served.models.list != .catalog) return .{ .field = "models.list", .why = "an openai-device sign-in lists its models with catalog" };
         },
+        .none => {},
     }
     return null;
 }
 
 const issuer_url = endpoint_value.sign_in_issuer;
 
-fn unservedConnection(failure: *start_report.Failure, name: []const u8, field: []const u8) error{SettingsInvalid} {
+fn unservedConnection(failure: *start_report.Failure, name: []const u8, field: []const u8, why: []const u8) error{SettingsInvalid} {
     var buffer: [start_report.max_refusal_message_bytes / 2]u8 = undefined;
     const at = std.fmt.bufPrint(&buffer, "connections.{s}.{s}", .{ name, field }) catch unreachable;
-    return refuse(failure, at, "not served by this Rui version");
+    return refuse(failure, at, why);
 }
 
 pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{SettingsInvalid}!Prepared {
@@ -1356,9 +1359,9 @@ pub fn seal(settings: *const Settings, failure: *start_report.Failure) error{Set
             }
         }
     }
-    if (settings.connections.unserved()) |found| return unservedConnection(failure, found.name, found.field);
+    if (settings.connections.unserved()) |found| return unservedConnection(failure, found.name, found.field, found.why);
     for (settings.connections.entries) |*entry| {
-        if (signInRefusal(settings, &entry.value)) |field| return unservedConnection(failure, entry.value.name.slice(), field);
+        if (signInRefusal(settings, &entry.value)) |found| return unservedConnection(failure, entry.value.name.slice(), found.field, found.why);
     }
     for (settings.tools.mcp.names[0..settings.tools.mcp.len], settings.tools.mcp.slice()) |*name, *server| {
         var buffer: [start_report.max_refusal_message_bytes / 2]u8 = undefined;

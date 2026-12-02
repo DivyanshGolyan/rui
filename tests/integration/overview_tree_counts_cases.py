@@ -3,6 +3,7 @@ import json
 import model_fixture as fixture
 from host_process import wait_for
 from overview_fixture import world
+from terminal_screen import overview_selected
 from overview_groups_cases import Replies, answer, send, wait_state
 from overview_keyboard_cases import ALT_LEFT, ALT_RIGHT, FIRST_ROW
 from product_defaults import compaction_trigger, start_effort
@@ -57,7 +58,7 @@ def cases():
         with w.overview(columns=46, rows=30) as screen:
             screen.wait(lambda frame: all(row(frame, name) for name in (middle_task, leaf_task, sibling_task)), "entire tree is expanded")
             screen.keys(FIRST_ROW)
-            screen.wait(lambda _: screen.style("Rollup parent").bold, "parent selected")
+            screen.wait(lambda _: overview_selected(screen.capture, "Rollup parent"), "parent selected")
             screen.keys(ALT_LEFT)
             screen.wait(lambda frame: "▸ 3" in row(frame, "Rollup parent"), "three active descendants")
             before = listing()["since"]

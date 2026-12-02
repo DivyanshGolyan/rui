@@ -16,7 +16,6 @@ from host_process import is_peer_disconnect, start_ready_process, TestHTTPServer
 RUI = pathlib.Path(sys.argv[1]).resolve()
 
 
-ROOT = pathlib.Path.cwd()
 
 
 class StreamingEndpoint(TestHTTPServer):
@@ -159,7 +158,7 @@ def configure(state, store, key, session=None):
         "--key",
         key,
         "--workspace",
-        ROOT,
+        host_process.fixture_workspace(),
         "--connection",
         "codex",
         "--model",

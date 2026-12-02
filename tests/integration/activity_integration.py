@@ -25,8 +25,6 @@ from one_reply import one_reply
 CALLER = pathlib.Path(sys.argv[2]).resolve()
 SESSION = None
 TEXT = "é中🙂\n\\\"/" * 12000
-CALLS = [("bash", "exact-call", '{"cmd":"exit 0","timeout_ms":null,"description":"Exit with success"}')]
-CALLS += [("unknown", f"rejected-{i}", TEXT if i == 1 else "{}") for i in range(1, 18)]
 
 
 def caller(store, mode, *args, session=None, ok=True, timeout=10):
@@ -79,6 +77,11 @@ def mock_reply(path, store, mode, body, advertised=None, ok=False):
 
 def main():
     global SESSION
+    # How many of the newest calls awaiting presentation a page carries, read from the client's own CallActivity.
+    CALL_ACTIVITY_ENTRIES = int(subprocess.run([str(CALLER), "limits"], capture_output=True, check=True, timeout=10).stdout)
+    # Two calls more than a page carries, so the oldest fall outside it; the permission-pending call comes last so it stays inside.
+    CALLS = [("unknown", f"rejected-{i}", TEXT if i == 1 else "{}") for i in range(1, CALL_ACTIVITY_ENTRIES + 2)]
+    CALLS += [("bash", "exact-call", '{"cmd":"exit 0","timeout_ms":null,"description":"Exit with success"}')]
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         def do_POST(self):
@@ -118,7 +121,7 @@ def main():
         try:
             process, fields = start_host(store, provider)
             configured = command("session", "configure", "--store", store, "--record", state / "config", "--key", "config",
-                "--workspace", pathlib.Path.cwd(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash", "--permission-mode", "ask")
+                "--workspace", host_process.fixture_workspace(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash", "--permission-mode", "ask")
             assert configured["answer"]["status"] == "accepted", configured
             SESSION = configured["answer"]["session"]
             foreign = configure(state, store, "foreign-config")
@@ -131,39 +134,39 @@ def main():
                     wait_for(lambda: idle_resources(process.pid, fields["socket"]) is None, "held peer excluded from idle census")
                 baseline = wait_for(lambda: idle_resources(process.pid, fields["socket"]), "idle reader baseline")
             message(state, store, "first", SESSION, TEXT)
-            pending_end, pending = wait_for(lambda: (h := history(store)) and (h if len([r for r in h[1] if kind(r) == "call"]) == 18 else None), "complete pending proposals")
+            pending_end, pending = wait_for(lambda: (h := history(store)) and (h if len([r for r in h[1] if kind(r) == "call"]) == len(CALLS) else None), "complete pending proposals")
             assert [kind(r) for r in pending[:2]] == ["admission", "user"]
             stamps = {r["value"][kind(r)]["admitted_at"] for r in pending[:2]}
             assert len(stamps) == 1 and int(next(iter(stamps))) > 0, pending[:2]
             assert not any(kind(r) == "tool_result" for r in pending), "partial group became visible"
             calls = [r for r in pending if kind(r) == "call"]
-            assert calls[0]["value"]["call"]["action"] is not None
-            assert all(r["value"]["call"]["rejection"] == "unknown_tool" for r in calls[1:])
+            assert calls[-1]["value"]["call"]["action"] is not None
+            assert all(r["value"]["call"]["rejection"] == "unknown_tool" for r in calls[:-1])
             approvals = [(i, r) for i, r in enumerate(pending) if kind(r) == "approval_requested"]
             assert len(approvals) == 1, approvals
             index, approval = approvals[0]
-            assert pending[index - 1] is calls[0] and approval["position"] == calls[0]["position"] and approval["ordinal"] == "1", approval
-            assert approval["value"]["approval_requested"]["action"] == calls[0]["value"]["call"]["action"]
+            assert pending[index - 1] is calls[-1] and approval["position"] == calls[-1]["position"] and approval["ordinal"] == "1", approval
+            assert approval["value"]["approval_requested"]["action"] == calls[-1]["value"]["call"]["action"]
             live = page(store)["page"]["aggregates"]["call_activity"]
-            assert live["total"] == "18" and [int(e["ordinal"]) for e in live["entries"]] == [0, 1, 2], live
-            assert live["entries"][0]["presentation"]["code"] == "pending_permission", live
-            assert live["entries"][0]["presentation"]["line"] == {"before": "Exit with success", "peer": None, "after": None}, live
+            assert live["total"] == str(len(CALLS)) and [int(e["ordinal"]) for e in live["entries"]] == list(range(len(CALLS) - CALL_ACTIVITY_ENTRIES, len(CALLS))), live
+            assert live["entries"][-1]["presentation"]["code"] == "pending_permission", live
+            assert live["entries"][-1]["presentation"]["line"] == {"before": "Exit with success", "peer": None, "after": None}, live
             assert history(store, calls[1]["position"])[1][-1] == calls[1], "interior end changed immutable rejection classification"
             for i, row in enumerate(calls):
                 for field, reference, expected in zip(("name", "call_id", "arguments"), row["value"]["call"]["fields"], CALLS[i]):
                     data = expected.encode()
                     assert reference == {"type": "text", "bytes": str(len(data)), "sha256": digest(data).hex()}
-            for row in (calls[0], approval):
+            for row in (calls[-1], approval):
                 detail = row["value"][kind(row)]
                 assert (detail["description"], detail["tool"], detail["server"]) == ("Exit with success", "bash", None), detail
-                assert caller(store, "content", row["position"], row["ordinal"]) == CALLS[0][2].encode()
-            for row in calls[1:]:
+                assert caller(store, "content", row["position"], row["ordinal"]) == CALLS[-1][2].encode()
+            for row in calls[:-1]:
                 detail = row["value"]["call"]
                 assert (detail["description"], detail["tool"], detail["server"]) == (None, "unknown", None), detail
             caller(store, "content", pending[0]["position"], 0, session=foreign, ok=False)
             for row in pending[:2]: assert caller(store, "content", row["position"], 0) == TEXT.encode()
             assert caller(store, "prefix", pending[0]["position"]) == TEXT.split("\n")[0].encode()
-            assert caller(store, "prefix", calls[0]["position"]) == CALLS[0][2].encode()
+            assert caller(store, "prefix", calls[-1]["position"]) == CALLS[-1][2].encode()
             message(state, store, "second", SESSION, TEXT)
             assert endpoint.second_arrived.wait(10), "second model request did not arrive"
             queued_end, queued = history(store)
@@ -173,9 +176,9 @@ def main():
             queued_end = queued[-1]["position"]
             queued = history(store, queued_end)[1]
             endpoint.second_release.set()
-            action = calls[0]["value"]["call"]["action"]
+            action = calls[-1]["value"]["call"]["action"]
             exact = subprocess.run([str(sys.argv[1]), "action", "read-arguments", "--store", str(store), "--session", SESSION, "--action", action], capture_output=True, timeout=10)
-            assert exact.returncode == 0 and exact.stdout == CALLS[0][2].encode()
+            assert exact.returncode == 0 and exact.stdout == CALLS[-1][2].encode()
             wait_for(lambda: observe(store, "first").get("result", {}).get("status") == "completed", "complete Turn")
             complete_end, complete = history(store)
             pending_again = history(store, pending_end)[1]
@@ -183,10 +186,10 @@ def main():
             assert pending_again == pending, ("pending snapshot", pending, pending_again)
             assert queued_again == queued, ("queued snapshot", queued, queued_again)
             results = [r for r in complete if kind(r) == "tool_result"]
-            assert len(results) == 18 and len({r["position"] for r in results}) == 1
-            assert [int(r["ordinal"]) for r in results] == list(range(1, 19))
+            assert len(results) == len(CALLS) and len({r["position"] for r in results}) == 1
+            assert [int(r["ordinal"]) for r in results] == list(range(1, len(CALLS) + 1))
             projected = page(store)
-            assert projected["page"]["aggregates"]["call_activity"]["total"] == "18", projected
+            assert projected["page"]["aggregates"]["call_activity"]["total"] == str(len(CALLS)), projected
             while True:
                 facts = projected["page"]
                 boundary = (int(facts["items"][-1]["position"]), int(facts["items"][-1]["ordinal"])) if facts["more"] else (int(facts["end"]), 2**63-1)
@@ -194,12 +197,12 @@ def main():
                 assert int(facts["aggregates"]["as_of"]) == boundary[0], (boundary, facts["aggregates"]["as_of"])
                 live = facts["aggregates"]["call_activity"]
                 assert int(live["total"]) == len(remaining), (boundary, live)
-                assert [int(e["ordinal"]) for e in live["entries"]] == [int(r["ordinal"])-1 for r in remaining[:3]], live
+                assert [int(e["ordinal"]) for e in live["entries"]] == [int(r["ordinal"])-1 for r in remaining[-CALL_ACTIVITY_ENTRIES:]], live
                 if projected["next"] is None: break
                 cursor = projected["next"]
                 projected = page(store, cursor["end"], cursor["position"], cursor["ordinal"], cursor["direction"])
             assert page(store, direction="backward")["page"]["aggregates"]["call_activity"]["total"] == "0"
-            assert caller(store, "content", results[0]["position"], results[0]["ordinal"]) == b"declined: a new message arrived; ask again if still needed"
+            assert caller(store, "content", results[-1]["position"], results[-1]["ordinal"]) == b"declined: a new message arrived; ask again if still needed"
             assert history(store, complete_end, direction="backward")[1] == list(reversed(complete))
             assert history(store, position=queued_end)[1] == [r for r in complete if int(r["position"]) > int(queued_end)], "catch-up replayed old group ties"
             for row in complete:
@@ -430,7 +433,7 @@ def performance_case(item_bytes):
         worker.start()
         process, fields = start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
         configured = command("session", "configure", "--store", store, "--record", state / "config", "--key", "config",
-            "--workspace", pathlib.Path.cwd(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash", "--permission-mode", "ask")
+            "--workspace", host_process.fixture_workspace(), "--connection", "codex", "--model", "gpt-6-sol", "--tools", "bash", "--permission-mode", "ask")
         assert configured["answer"]["status"] == "accepted", configured
         SESSION = configured["answer"]["session"]
         independent = configure(state, store, "second-config")

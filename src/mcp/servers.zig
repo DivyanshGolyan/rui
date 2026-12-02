@@ -2,7 +2,7 @@ const std = @import("std");
 const hs = @import("../host_settings.zig");
 const secret_value = @import("../secret_value.zig");
 const Connection = @import("../server_mcp_settings.zig").Server;
-const http = @import("../http1/request.zig");
+const http = @import("http1").request;
 
 pub const default_timeout_ms = hs.default_mcp_call_timeout_ms;
 pub const Server = struct {

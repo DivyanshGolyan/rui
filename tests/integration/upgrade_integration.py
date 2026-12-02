@@ -24,7 +24,7 @@ from urllib.parse import quote
 
 import live_engines
 import settings_fixture
-from terminal_screen import split_pane_row
+from terminal_screen import composer_shown, composer_text, split_pane_row
 
 import host_process
 import os_semantics
@@ -737,8 +737,8 @@ class TerminalScreen:
 
     def launch_overview(self):
         frame = wait_for(self.observe, "wide launch chat beside the overview", timeout=15,
-                         ready=lambda screen: "+ New chat" in screen and any(split_pane_row(row)[1] for row in screen.splitlines())
-                         and "What shall we work on?" in screen and self.capture.draft("", 2))
+                         ready=lambda screen: "Chats  Archived" in screen and any(split_pane_row(row)[1] for row in screen.splitlines())
+                         and "What shall we work on?" in screen and self.capture.draft("", 0))
         assert "Settings" in frame, frame
         self.send("\x1b")
         return self.overview()
@@ -746,12 +746,12 @@ class TerminalScreen:
     def overview(self, *, ready=True):
         frame = wait_for(self.observe, "terminal overview list and footer", timeout=15,
                          ready=lambda screen: all(shown(marker, screen) for marker in
-                                                  ("+ New chat", "Settings"))
+                                                  ("Chats  Archived", "Settings"))
                          and "Notifications" not in screen
                          and "What shall we work on?" not in screen
-                         and not any(re.match(r"\s*[›>](?: |$)", split_pane_row(row)[2]) for row in screen.splitlines()))
+                         and not composer_shown(screen))
         assert "What shall we work on?" not in frame, ("overview has an editor", frame)
-        assert not any(re.match(r"\s*[›>](?: |$)", split_pane_row(row)[2]) for row in frame.splitlines()), ("overview has a composer", frame)
+        assert not composer_shown(frame), ("overview has a composer", frame)
         return frame
 
     def empty_session(self, case, session):
@@ -799,7 +799,7 @@ class TerminalScreen:
         self.until(lambda: "Copy last answer" not in self.capture.completed,
                    "chat info closed before clearing the proven unsent draft")
         self.send("\x05\x15")
-        self.draft("", 2)
+        self.draft("", 0)
         self.send("\x1b")
         return self.empty_overview(case, session)
 
@@ -1469,21 +1469,22 @@ def conversation_case(root, binary, releases, artifacts):
             frame = screen.contains("Updating…")
             assert "Publishing; cancelling" not in frame, frame
             screen.send("\x01\x0bconversation β draft\x01\x1b[C\x1b[C\x1b[C")
-            screen.draft("conversation β draft", 5)
+            screen.draft("conversation β draft", 3)
             published.unlink()
             proof_relaunched(c, screen, process)
             screen.empty_chat(c, session)
-            screen.draft("conversation β draft", 5)
+            screen.draft("conversation β draft", 3)
             screen.save(artifacts, "conversation-installed")
             proof_ready(c, previous, old_host)
             screen.send("X")
-            screen.draft("conXversation β draft", 6)
+            screen.draft("conXversation β draft", 4)
             screen.send("\x1bi")
             screen.until(lambda: "unavailable" not in screen.capture.completed
                          and all(value in screen.capture.completed for value in
                                  ("Copy last answer", "Model", "Folder", "gpt-6-luna")),
                          "ready chat info reads the relaunched Host")
-            screen.contains("› conXversation β draft")
+            screen.until(lambda: "conXversation β draft" in (composer_text(screen.capture.completed) or "").split("\n"),
+                         "chat info keeps the draft in the composer")
             screen.save(artifacts, "conversation-returned")
             screen.leave_empty_chat(c, session)
             screen.save(artifacts, "conversation-left-empty-hidden")
@@ -1582,7 +1583,7 @@ def startup_cases(root, binary, releases, artifacts):
                     if screen_kind == "resume":
                         assert "Publishing; cancelling" not in frame, frame
                         screen.send("\x01\x0bstartup α draft\x01\x1b[C\x1b[C\x1b[C")
-                        screen.draft("startup α draft", 5)
+                        screen.draft("startup α draft", 3)
                     else:
                         screen.ignored_overview_input("/xstartup α ignored\x1b[200~startup β paste\x1b[201~",
                                                       "startup α ignored", "startup β paste")
@@ -1597,9 +1598,9 @@ def startup_cases(root, binary, releases, artifacts):
                     proof_ready(c, previous, old_host)
                     if screen_kind == "resume":
                         screen.empty_chat(c, session)
-                        screen.draft("startup α draft", 5)
+                        screen.draft("startup α draft", 3)
                         screen.send("X")
-                        screen.draft("staXrtup α draft", 6)
+                        screen.draft("staXrtup α draft", 4)
                     else:
                         screen.empty_overview(c, session)
                         screen.ignored_overview_input("/xreturned γ ignored\x1b[200~returned δ paste\x1b[201~",
