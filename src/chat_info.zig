@@ -248,7 +248,6 @@ fn bind(self: *Self) void {
         .hover = widget_style.of(caps, .{ .background = .hover }),
         .title = widget_style.of(caps, .{ .colour = .strong, .bold = true }),
         .quiet = widget_style.of(caps, .{ .colour = .quiet }),
-        .rule = widget_style.line(caps, .horizontal),
     };
     self.model_choice.present(.{
         .unicode = caps.unicode,
