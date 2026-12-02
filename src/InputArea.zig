@@ -256,7 +256,8 @@ test "InputArea approval has one document title above a choice between composer 
         try std.testing.expectEqualStrings("$", screen.readCell(2, 1).?.char.grapheme);
         try std.testing.expectEqualStrings("›", screen.readCell(1, choice).?.char.grapheme);
         try std.testing.expectEqualStrings("A", screen.readCell(3, choice).?.char.grapheme);
-        try std.testing.expect(screen.readCell(3, choice).?.style.reverse);
+        try std.testing.expect(!screen.readCell(3, choice).?.style.reverse);
+        try std.testing.expectEqual(vaxis.Style.Underline.single, screen.readCell(3, choice).?.style.ul_style);
         for (0..width) |col| for ([_]u16{ choice - 1, choice + 1 }) |row| {
             try std.testing.expectEqualStrings("─", screen.readCell(@intCast(col), row).?.char.grapheme);
         };

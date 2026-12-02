@@ -464,7 +464,7 @@ class FramesTest(unittest.TestCase):
             rows = ["   Chats  Archived", " Root"]
             def cell(data, row):
                 tinted = row == 1 and selected
-                return types.SimpleNamespace(data=data, bold=row == 1 and bold, bg=(1, 2, 3) if tinted else None, reverse=False)
+                return types.SimpleNamespace(data=data, bold=row == 1 and bold, bg=(1, 2, 3) if tinted else None, reverse=False, underline=0)
             cells = [[cell(data, row) for data in text] for row, text in enumerate(rows)]
             return types.SimpleNamespace(completed="\n".join(rows), completed_cells=cells,
                                          style=lambda text: cells[1][1] if text == "Root" else None)

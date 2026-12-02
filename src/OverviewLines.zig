@@ -51,7 +51,7 @@ pub const SessionControls = struct {
         const width = @import("widgets/RowInset.zig").contentWidth(ctx.max.width.?);
         const line = try overview_view.controls(ctx.arena, self.state, width, self.caps);
         const regions = try ctx.arena.alloc(GroupedList.Region, line.regions.len);
-        for (line.regions, regions) |region, *target| target.* = .{ .start = region.start, .end = region.end, .target = region.target, .selected = region.selected };
+        for (line.regions, regions) |region, *target| target.* = .{ .start = region.start, .end = region.end, .target = region.target };
         const rows = try ctx.arena.create([]const GroupedList.Row);
         rows.* = try ctx.arena.dupe(GroupedList.Row, &.{ .{ .segments = line.segments, .regions = regions }, .{ .segments = &.{} } });
         self.row.present(.{
@@ -396,15 +396,17 @@ fn sui45TabsTint() !void {
             const chat = column >= 5 and column < 10;
             const archived = column >= 12 and column < 20;
             const new = column == new_col;
-            const selected = switch (focus) {
+            const cursor = switch (focus) {
                 .sessions => chat,
                 .archived => archived,
                 .new_session => new,
                 else => false,
             };
             const hovered = (chat and pointer >= 5 and pointer < 10) or (archived and pointer >= 12 and pointer < 20) or (new and pointer == new_col);
-            const ground: overview_view.Background = if (selected) .selection else if (hovered) .hover else .ground;
-            try std.testing.expectEqual(widget_style.of(.{}, .{ .background = ground }).bg, screen.readCell(@intCast(column), 0).?.style.bg);
+            const ground: overview_view.Background = if (hovered) .hover else .ground;
+            const cell = screen.readCell(@intCast(column), 0).?.style;
+            try std.testing.expectEqual(widget_style.of(.{}, .{ .background = ground }).bg, cell.bg);
+            try std.testing.expectEqual(if (cursor) vaxis.Style.Underline.single else .off, cell.ul_style);
         }
         try std.testing.expectEqual(filter == .active, screen.readCell(5, 0).?.style.bold);
         try std.testing.expectEqual(filter == .archived, screen.readCell(15, 0).?.style.bold);

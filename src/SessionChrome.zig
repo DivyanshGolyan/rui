@@ -78,7 +78,6 @@ facts: struct {
     model: Chip,
     effort: Chip,
     focus: ?chrome.FooterFocus = null,
-    selected: vaxis.Style = .{ .reverse = true },
 },
 activity: ActivityBlock = .{},
 marker: Chip,
@@ -128,7 +127,6 @@ pub fn place(self: *Self, screen: *AppScreen.Session, input: *@import("InputArea
     self.facts.method = caps.width;
     self.facts.style = quiet;
     self.facts.fill = widget_style.frame(caps, .horizontal, view.keyboard);
-    self.facts.selected = widget_style.of(caps, .{ .colour = .normal, .background = .selection });
     self.facts.focus = view.footer_focus;
     self.marker.method = caps.width;
     self.activity.present(view.activity);
@@ -300,13 +298,15 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     for (spans.spans[0..spans.len]) |span| {
         const width = ctx.stringWidth(span.text);
         if (span.field) |field| {
-            const chip, const selected = switch (field) {
+            const chip, const focused = switch (field) {
                 .model => .{ &self.facts.model, self.facts.focus == .model },
                 .effort => .{ &self.facts.effort, self.facts.focus == .effort },
             };
             chip.label = span.text;
+            // The keyboard on Model or Effort is a control's cursor: Chip underlines it (lit.control SUI-247).
+            chip.focused = focused;
             if (identity_col + width <= right_col) {
-                children[count] = try footerChip(chip, if (selected) self.facts.selected else self.facts.style, self.facts.method, ctx, @intCast(identity_col), @intCast(width));
+                children[count] = try footerChip(chip, self.facts.style, self.facts.method, ctx, @intCast(identity_col), @intCast(width));
                 count += 1;
             }
         }
@@ -499,27 +499,25 @@ test "SUI-237 the chrome draws its status, facts and marker in its caps' styles 
         const frame = try screen.widget().draw(draw);
 
         const quiet = widget_style.of(caps, .{ .colour = .quiet });
-        const selected = widget_style.of(caps, .{ .colour = .normal, .background = .selection });
-        var lit = quiet;
-        lit.reverse = true;
+        var underlined = quiet;
+        underlined.ul_style = .single;
         try std.testing.expectEqual(focused == .back, self.facts.back.focused);
         try std.testing.expectEqual(focused == .info, self.info.focused);
         try std.testing.expectEqual(focused == .latest, self.marker.focused);
         try std.testing.expectEqual(focused == .details, self.details.focused);
         try std.testing.expectEqual(focused == .needs, self.status.key.focused);
         try std.testing.expectEqual(focused == .stop, self.status.stop.focused);
-        try std.testing.expect(!self.facts.model.focused and !self.facts.effort.focused);
 
-        try std.testing.expectEqualDeep(if (focused == .back) lit else quiet, Found.find(frame, self.facts.back.widget()).?.readCell(0, 0).style);
-        try std.testing.expectEqualDeep(if (focused == .details) lit else quiet, Found.find(frame, self.details.widget()).?.readCell(0, 0).style);
-        try std.testing.expectEqualDeep(if (focused == .needs) lit else quiet, Found.find(frame, self.status.key.widget()).?.readCell(0, 0).style);
-        try std.testing.expectEqualDeep(if (focused == .stop) lit else quiet, Found.find(frame, self.status.stop.widget()).?.readCell(0, 0).style);
-        try std.testing.expectEqualDeep(if (footer == .model) selected else quiet, Found.find(frame, self.facts.model.widget()).?.readCell(0, 0).style);
-        try std.testing.expectEqualDeep(if (footer == .effort) selected else quiet, Found.find(frame, self.facts.effort.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .back) underlined else quiet, Found.find(frame, self.facts.back.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .details) underlined else quiet, Found.find(frame, self.details.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .needs) underlined else quiet, Found.find(frame, self.status.key.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .stop) underlined else quiet, Found.find(frame, self.status.stop.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (footer == .model) underlined else quiet, Found.find(frame, self.facts.model.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (footer == .effort) underlined else quiet, Found.find(frame, self.facts.effort.widget()).?.readCell(0, 0).style);
         try std.testing.expectEqual(browsing, Found.find(frame, self.marker.widget()) != null);
-        // The marker draws reversed whether or not it holds focus, and the info chip is a click target with no cells of its own,
+        // The marker draws reversed whether or not it holds focus (its focus is an underline), and the info chip is a click target with no cells of its own,
         // so their focus is visible only through the chip state the focus ring reads.
-        if (browsing) try std.testing.expectEqualDeep(vaxis.Style{ .reverse = true }, Found.find(frame, self.marker.widget()).?.readCell(0, 0).style);
+        if (browsing) try std.testing.expectEqualDeep(vaxis.Style{ .reverse = true, .ul_style = if (focused == .latest) .single else .off }, Found.find(frame, self.marker.widget()).?.readCell(0, 0).style);
         try std.testing.expect(Found.find(frame, self.info.widget()) == null);
     };
 }
@@ -1042,7 +1040,6 @@ test "SessionChrome drawn field identity survives a newer model and nonbutton wo
 test "SessionChrome footer text and button styling cover both widths and applied efforts" {
     const caps: Caps = .{ .width = .unicode };
     const quiet = widget_style.of(caps, .{ .colour = .quiet });
-    const selected = widget_style.of(caps, .{ .colour = .normal, .background = .selection });
     for ([_]u16{ 140, 46 }) |width| for ([_]chrome.FooterFocus{ .input, .model, .effort }) |focus| for ([_]bool{ false, true }) |explicit| {
         var recorder: Recorder = .{};
         var self: Self = .init(recorder.actions());
@@ -1062,8 +1059,10 @@ test "SessionChrome footer text and button styling cover both widths and applied
             const effort = child.surface.widget.eql(self.facts.effort.widget());
             if (!model and !effort) continue;
             buttons += 1;
-            const lit = if (model) focus == .model else focus == .effort;
-            try std.testing.expectEqualDeep(if (lit) selected else quiet, child.surface.readCell(0, 0).style);
+            const cursor = if (model) focus == .model else focus == .effort;
+            var underlined = quiet;
+            underlined.ul_style = .single;
+            try std.testing.expectEqualDeep(if (cursor) underlined else quiet, child.surface.readCell(0, 0).style);
             var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
             try child.surface.widget.handleEvent(&ctx, .mouse_enter);
             const hovered = try child.surface.widget.draw(draw);

@@ -83,7 +83,7 @@ test "GroupedList press domain preserves every target and region boundary across
         const second = targets[(index + 3) % targets.len];
         var regions = [_]GroupedList.Region{
             .{ .start = 4, .end = 9, .target = first },
-            .{ .start = 12, .end = 17, .target = second, .selected = true },
+            .{ .start = 12, .end = 17, .target = second },
         };
         var rows = [_]GroupedList.Row{.{ .segments = &.{.{ .text = "click targets", .style = .{} }}, .target = primary, .alternate_target = alternate, .regions = &regions }};
         const source: []const GroupedList.Row = &rows;
@@ -95,7 +95,7 @@ test "GroupedList press domain preserves every target and region boundary across
         const line = surface.children[0].surface;
         try std.testing.expectEqualStrings("c", line.readCell(RowInset.left, 0).char.grapheme);
         for (0..24) |column| {
-            const expected = widget_style.of(list.props.caps, .{ .background = if (selected or (column >= 14 and column < 19)) .selection else .ground });
+            const expected = widget_style.of(list.props.caps, .{ .background = if (selected) .selection else .ground });
             const actual = line.readCell(@intCast(column), 0).style;
             try std.testing.expectEqual(expected.bg, actual.bg);
             try std.testing.expectEqual(expected.reverse, actual.reverse);

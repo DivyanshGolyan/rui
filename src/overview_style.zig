@@ -18,6 +18,7 @@ pub const Style = struct {
     dim: bool = false,
     bold: bool = false,
     reverse: bool = false,
+    underline: bool = false,
 };
 
 pub const Segment = struct {

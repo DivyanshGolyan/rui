@@ -7,6 +7,7 @@ const Consent = @import("ActionConsent.zig");
 const Policy = @import("session_consent.zig");
 const input_choice = @import("choice_row.zig");
 const Hover = @import("widgets/Hover.zig");
+const lit = @import("widgets/lit.zig");
 const Self = @This();
 
 consent: *Consent,
@@ -95,10 +96,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return self.drawInput(ctx, null);
 }
 
-fn choiceLook(self: *const Self, highlighted: bool, target: Hover.Rect) input_choice.Look {
-    return if (highlighted) .selected else if (self.hover.contains(target)) .hovered else .plain;
-}
-
 pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
     self.choice_row = null;
@@ -137,11 +134,11 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
             target.* = .{ .row = self.choice_row.?, .col = col, .width = @min(span.width, end - col) };
         }
         self.hover.targets = targets;
-        const looks: [2]input_choice.Look = .{
-            self.choiceLook(self.consent.highlight == .allow_once, targets[0]),
-            self.choiceLook(self.consent.highlight == .deny, targets[1]),
+        const controls: [2]lit.Control = .{
+            .{ .cursor = self.consent.highlight == .allow_once, .hovered = self.hover.contains(targets[0]) },
+            .{ .cursor = self.consent.highlight == .deny, .hovered = self.hover.contains(targets[1]) },
         };
-        const choices = input_choice.segments(labels, looks, self.look.style, self.look.hover_style, self.choice_column != 0);
+        const choices = input_choice.segments(labels, controls, self.look.style, self.look.hover_style, self.choice_column != 0);
         _ = window.child(.{ .width = size.width - self.choice_column, .y_off = self.choice_row.?, .height = 1 }).print(&choices, .{ .wrap = .none });
         if (self.consent.draw()) self.ready_pending = true;
     }
@@ -192,8 +189,10 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
     const shown = try card.widget().draw(ctx);
     try std.testing.expectEqualStrings("─", shown.readCell(0, 2).char.grapheme);
     try std.testing.expectEqualStrings("─", shown.readCell(39, 4).char.grapheme);
-    try std.testing.expect(shown.readCell(3, 3).style.reverse);
+    try std.testing.expect(!shown.readCell(3, 3).style.reverse);
+    try std.testing.expectEqual(vaxis.Style.Underline.single, shown.readCell(3, 3).style.ul_style);
     try std.testing.expect(!shown.readCell(17, 3).style.reverse);
+    try std.testing.expectEqual(vaxis.Style.Underline.off, shown.readCell(17, 3).style.ul_style);
     const click: vaxis.Mouse = .{ .col = 0, .row = 3, .button = .left, .type = .press, .mods = .{} };
     try card.widget().handleEvent(&events, .{ .mouse = click });
     try std.testing.expectEqual(null, owner.decision);
@@ -278,14 +277,17 @@ test "PermissionCard hover is quieter than the choice selection and changes neit
         try std.testing.expect(!hovered.readCell(col, 3).style.reverse);
         try std.testing.expectEqual(vaxis.Style.Underline.single, hovered.readCell(col, 3).style.ul_style);
         try std.testing.expectEqual(card.look.style.fg, hovered.readCell(col, 3).style.fg);
-        try std.testing.expect(hovered.readCell(if (choice == .deny) 3 else 17, 3).style.reverse);
+        try std.testing.expect(!hovered.readCell(if (choice == .deny) 3 else 17, 3).style.reverse);
+        try std.testing.expectEqual(vaxis.Style.Underline.single, hovered.readCell(if (choice == .deny) 3 else 17, 3).style.ul_style);
         card.present(.{ .depth = .direct });
         const coloured = try card.widget().draw(ctx);
         try std.testing.expect(card.look.hover_style.bg != .default);
         try std.testing.expectEqual(card.look.hover_style.bg, coloured.readCell(col, 3).style.bg);
         consent.highlight = if (choice == .deny) .deny else .allow_once;
         const both = try card.widget().draw(ctx);
-        try std.testing.expect(both.readCell(col, 3).style.reverse);
+        try std.testing.expect(!both.readCell(col, 3).style.reverse);
+        try std.testing.expectEqual(vaxis.Style.Underline.single, both.readCell(col, 3).style.ul_style);
+        try std.testing.expectEqual(card.look.hover_style.bg, both.readCell(col, 3).style.bg);
         consent.highlight = before;
         try std.testing.expect(card.hover.pointing);
         try std.testing.expectEqual(before, consent.highlight);
@@ -363,7 +365,8 @@ test "SUI-236 a permission card draws with its caps' styles and signals readines
         try std.testing.expectEqualStrings(glyph, shown.readCell(0, 2).char.grapheme);
         try expectSui235Colour(depth, shown.readCell(0, 2).style.fg, .{ 75, 83, 117 });
         if (depth == .none) {
-            try std.testing.expect(shown.readCell(3, 3).style.reverse);
+            try std.testing.expect(!shown.readCell(3, 3).style.reverse);
+            try std.testing.expectEqual(vaxis.Style.Underline.single, shown.readCell(3, 3).style.ul_style);
         } else {
             try expectSui235Colour(depth, shown.readCell(3, 3).style.bg, .{ 27, 33, 54 });
         }

@@ -36,7 +36,7 @@ def highlighted(capture):
         if CHOICE_ROW.match(row):
             cells = capture.completed_cells[index]
             marked = [label for label in ("Allow once", "Deny")
-                      if label in row and cells[row.index(label)].reverse]
+                      if label in row and cells[row.index(label)].underline != 0]
             assert len(marked) <= 1, (row, marked)
             return marked[0] if marked else None
     return None

@@ -354,7 +354,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const displayed = try displayText(ctx.arena, action, self.props.unicode);
             const end = paint(ctx, surface, displayed, col, row, self.props.style.ground);
             const rect: Hover.Rect = .{ .row = row, .col = start, .width = end - start };
-            col = paint(ctx, surface, displayed, start, row, self.look(if (self.props.custom_choice == null) selected else null, rect));
+            col = paint(ctx, surface, displayed, start, row, if (self.props.custom_choice == null) self.controlLook(selected, rect) else self.props.style.ground);
             if (col > start) try targets.append(.{ .row = row, .start = start, .end = col, .index = self.props.fields.len + at });
             col = @intCast(@min(@as(u32, col) + 5, size.width));
         }
@@ -462,6 +462,14 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
 fn look(self: *const Self, selected: ?bool, rect: Hover.Rect) vaxis.Style {
     const facts: lit.Row = if (selected) |cursor| .{ .live = .{ .cursor = if (cursor) .enter else .none, .hovered = self.hover.contains(rect) } } else .inert;
     return self.props.style.of(lit.row(facts));
+}
+
+/// An action is a control, so its keyboard cursor is an underline and never the selection; only the pointer tints it (lit.control SUI-247).
+fn controlLook(self: *const Self, cursor: bool, rect: Hover.Rect) vaxis.Style {
+    const control = lit.control(.{ .cursor = cursor, .hovered = self.hover.contains(rect) });
+    var drawn = if (control.tint == .hover) self.props.style.hover else self.props.style.ground;
+    if (control.underline) drawn.ul_style = .single;
+    return drawn;
 }
 
 fn visible(self: *const Self, logical: usize) ?u16 {
@@ -1187,6 +1195,43 @@ test "Panel hover highlights fields choices and actions without changing keyboar
     try panel.widget().handleEvent(&events, .mouse_leave);
     _ = try panel.widget().draw(ctx);
     try std.testing.expect(!panel.hover.pointing);
+}
+
+test "SUI-247 a Panel action is underlined under the keyboard, never reversed, and only the pointer tints it" {
+    var fixture: Fixture = .{};
+    var panel: Self = .{ .props = .{ .title = "Settings", .fields = &.{ .{ .label = "One", .value = "1" }, .{ .label = "Two", .value = "2" } }, .actions = &.{ "Rename", "Archive" }, .userdata = &fixture, .on_activate = Fixture.activateRow, .on_pick = Fixture.pickRow, .style = .{ .ground = .{ .bg = .{ .index = 1 } }, .selection = .{ .bg = .{ .index = 2 } }, .hover = .{ .bg = .{ .index = 5 } } } } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 10 }, .cell_size = .{} };
+    panel.selected = panel.props.fields.len;
+    var surface = try panel.widget().draw(ctx);
+    // "R" is the first letter of Rename and appears nowhere else in this panel.
+    var at: ?[2]u16 = null;
+    for (0..surface.size.height) |row| for (0..surface.size.width) |col| {
+        if (at == null and std.mem.eql(u8, surface.readCell(@intCast(col), @intCast(row)).char.grapheme, "R")) at = .{ @intCast(col), @intCast(row) };
+    };
+    try std.testing.expect(at != null);
+    const cell = at.?;
+    const cursor = surface.readCell(cell[0], cell[1]).style;
+    try std.testing.expect(!cursor.reverse);
+    try std.testing.expectEqual(vaxis.Style.Underline.single, cursor.ul_style);
+    try std.testing.expectEqual(panel.style().ground.bg, cursor.bg);
+
+    panel.selected = 0;
+    surface = try panel.widget().draw(ctx);
+    const plain = surface.readCell(cell[0], cell[1]).style;
+    try std.testing.expect(!plain.reverse);
+    try std.testing.expectEqual(vaxis.Style.Underline.off, plain.ul_style);
+    try std.testing.expectEqual(panel.style().ground.bg, plain.bg);
+
+    var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    try panel.widget().handleEvent(&events, .mouse_enter);
+    try panel.widget().handleEvent(&events, .{ .mouse = .{ .col = @intCast(cell[0]), .row = @intCast(cell[1]), .button = .none, .type = .motion, .mods = .{} } });
+    surface = try panel.widget().draw(ctx);
+    const pointed = surface.readCell(cell[0], cell[1]).style;
+    try std.testing.expect(!pointed.reverse);
+    try std.testing.expectEqual(panel.style().hover.bg, pointed.bg);
+    try std.testing.expectEqual(@as(usize, 0), panel.selected);
 }
 
 test "Panel choice-only renders title checked rows and bounded natural content without page chrome" {
