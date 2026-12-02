@@ -1,6 +1,6 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
-const h2 = @import("h2");
+const http = @import("http");
 const api_key = @import("api_key.zig");
 const codex_auth = @import("codex_auth.zig");
 const codex_credentials = @import("codex_credentials.zig");
@@ -291,7 +291,7 @@ fn validateAuthenticationEndpoint(target: []const u8, ca_file: ?[]const u8, auth
 const validateKeyEndpoint = @import("endpoint_value.zig").validateKeyEndpoint;
 
 pub const Headers = struct {
-    entries: [4]h2.Field = undefined,
+    entries: [4]http.Field = undefined,
     length: usize = 0,
     credentials: *provider_transport.Credentials = undefined,
     credential: ?*provider_transport.SharedCredential = null,
@@ -357,7 +357,7 @@ pub const Headers = struct {
         self.length = 2;
     }
 
-    pub fn fields(self: *const Headers) []const h2.Field {
+    pub fn fields(self: *const Headers) []const http.Field {
         return self.entries[0..self.length];
     }
 
@@ -398,8 +398,8 @@ pub const Providers = struct {
 
     pub fn proxyRefusal(self: *const Providers, allocator: std.mem.Allocator) error{ OutOfMemory, SystemResources }!?[]const u8 {
         if (!self.any()) return null;
-        const proxy = h2.proxyFromEnvironment() orelse return null;
-        h2.checkProxy(allocator, proxy) catch |err| return switch (err) {
+        const proxy = http.proxyFromEnvironment() orelse return null;
+        http.checkProxy(allocator, proxy) catch |err| return switch (err) {
             error.HttpsProxySchemeUnsupported => "names a scheme other than http://",
             error.HttpsProxyInvalid => "is not a usable proxy URL",
             error.OutOfMemory, error.SystemResources => |other| other,

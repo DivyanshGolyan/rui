@@ -20,7 +20,7 @@ The helper is `scripts/verify-rui`. Set `V=.claude/skills/verify-rui/scripts/ver
 
    If packages are missing, run `src/fetch_dependencies.sh` for the shared package directory and run each pinned worktree’s `src/fetch_screen_dependencies.sh` before building it. Keep its `screen-emulator/zig-pkg` local to that worktree: symlinking it elsewhere breaks relative generator paths in Zig.
 
-   The build refuses a dirty or mismatched checkout. Set `RUI_BUILD_JOBS` to a positive integer to control parallelism for both builds (default: available CPUs; use `1` on constrained containers). It runs `zig build -Doptimize=ReleaseSafe` and copies `zig-out/bin` to `~/.cache/verify-rui/builds/SHA/bin`. It then runs `zig build screen-emulator`, which installs the libghostty-vt that decodes committed frames into `~/.cache/verify-rui/builds/SHA/screen`. It also writes `manifest.json` with the SHA, tree and binary and library sha256 values. A cold build takes about 5 minutes on an M-series Mac, plus about 5 for libghostty-vt. A line saying `failed command: sh ./src/build_transport.sh` in the log is normal when rc=0. Use `build FULLSHA --no-screen` to skip libghostty-vt: the manifest records `screen_library: null`. The tap, tapped `term`, `wait` and `frames` refuse such builds with one line; direct untapped tmux terminals still work. A cached build without the library is rebuilt when a screen-enabled build is requested.
+   The build refuses a dirty or mismatched checkout. Set `RUI_BUILD_JOBS` to a positive integer to control parallelism for both builds (default: available CPUs; use `1` on constrained containers). It runs `zig build -Doptimize=ReleaseSafe` and copies `zig-out/bin` to `~/.cache/verify-rui/builds/SHA/bin`. A pinned build then deletes its checkout's `.zig-cache` and `zig-out` (about 0.8 GB), so many builds fit on one box; the checkout stays for recipes. It then runs `zig build screen-emulator`, which installs the libghostty-vt that decodes committed frames into `~/.cache/verify-rui/builds/SHA/screen`. It also writes `manifest.json` with the SHA, tree and binary and library sha256 values. A cold build takes about 5 minutes on an M-series Mac, plus about 5 for libghostty-vt. A line saying `failed command: sh ./src/build_transport.sh` in the log is normal when rc=0. Use `build FULLSHA --no-screen` to skip libghostty-vt: the manifest records `screen_library: null`. The tap, tapped `term`, `wait` and `frames` refuse such builds with one line; direct untapped tmux terminals still work. A cached build without the library is rebuilt when a screen-enabled build is requested.
 
 2. **New run, one per experiment.**
 
@@ -95,27 +95,26 @@ Prints `RUN/evidence/frames/` (or `--out`), with ordered `index.html`, `frames.j
 
 ## Prove a UI PR
 
-Set `HEAD` and `BASE` to full commit SHAs and select the changed screens' states from the [feature map](features/README.md).
-Build both revisions, then capture the same states at both sizes:
+Set `HEAD` to the PR head's full commit SHA and select the changed screens' states from the [feature map](features/README.md).
+A PR's screens show its head only: build that one revision and capture the states at both sizes (Divyansh, 2026-12-02: a before build doubled every capture and the reviewer reads the after screens).
 
 ```sh
 V=.claude/skills/verify-rui/scripts/verify-rui
 $V build "$HEAD" --pkg-dir "${ZIG_LOCAL_PKG_DIR:-$PWD/zig-pkg}"
-$V build "$BASE" --pkg-dir "${ZIG_LOCAL_PKG_DIR:-$PWD/zig-pkg}"
-$V frames "$HEAD" --before "$BASE" --only <states for the changed screens> --sizes 140x40,46x30 [--record]
-$V publish DIR --pr N
+$V frames "$HEAD" --only <states for the changed screens> --sizes 140x40,46x30 [--record]
+$V publish DIR --pr N --all
 ```
 
 Replace the angle-bracket placeholder with comma-separated state names, omit the brackets around optional `--record`, and use the printed frames directory for `DIR`.
 In this container, prefix builds with `zb` and set `RUI_BUILD_JOBS=2`; fetch dependencies as described in Launch and `.agents/setup` if needed.
-Comparison captures live in `before/` and `after/`; `index.html` and `pairs.json` list changed pairs first and mark identical committed cells `same`.
-Both comparison recipes come from their pinned revisions through one reader (`git show SHA:.claude/skills/verify-rui/scripts/frames.json`), including HEAD. Historical HEAD captures ignore the checkout’s newer or uncommitted recipe, and states added after HEAD are unknown. Explicit `--scenario FILE` uses that recipe on both builds. A selected state absent from BASE is `new` with only an after capture. A failure under BASE’s own recipe still fails the comparison.
+`--before BASE` remains for diagnosing a regression against an already-built revision; PRs do not need it. Comparison captures live in `before/` and `after/`; `index.html` and `pairs.json` list changed pairs first and mark identical committed cells `same`.
+A pinned capture's recipe, and both comparison recipes, come from their pinned revisions through one reader (`git show SHA:.claude/skills/verify-rui/scripts/frames.json`), including HEAD. Historical HEAD captures ignore the checkout’s newer or uncommitted recipe, and states added after HEAD are unknown. Explicit `--scenario FILE` uses that recipe on both builds. A selected state absent from BASE is `new` with only an after capture. A failure under BASE’s own recipe still fails the comparison.
 Both builds must already exist; ordinary `frames` without `--before` keeps its single-build flow.
-The publisher selects changed/new pairs by default (`--all` includes same pairs and `--states a,b` filters states).
+The publisher selects changed/new pairs by default, so an after-only capture needs `--all` to publish every state (`--states a,b` filters states).
 `publish DIR --pr N` checks that the captured head matches the PR head, pushes the selected media and manifests to `pr-screens`, and dispatches a workflow that posts the screens in a sticky comment. Captures for closed PRs are swept on close and on every publish. Selected media must total at most 20 MB. The command needs repository push access and permission to dispatch the workflow.
 Open the PR to obtain `N`, then publish the frames before marking it ready. See the [landing procedure](../../../docs/agents/landing.md#publish-and-merge) for screenshot preflight and recovery after late attachment.
-Show the before/after PNGs to the person who requested the work in your own conversation when possible.
-Admission accepts the GitHub Actions sticky screens comment when it contains an image and its head is the PR head, or an earlier head the PR head only extends with commits touching no file under `src/`; a push that changes only tests or docs keeps its screens. It also accepts a body media line when, after leading whitespace, it starts with `![`, `<img` or `<video` and contains a `https://github.com/user-attachments/` URL outside fenced code and HTML comments. Inline-code examples, reference images, other image hosts, bare URLs and repository page links do not pass.
+Show the PNGs to the person who requested the work in your own conversation when possible.
+Admission accepts the GitHub Actions sticky screens comment when it contains an image and its head is the PR head, or an earlier head the PR head only extends with commits touching no file under `src/`; a push that changes only docs or files outside `src/` keeps its screens, but a test edited inside a `src/` file does not, so capture after the last Codex fix. It also accepts a body media line when, after leading whitespace, it starts with `![`, `<img` or `<video` and contains a `https://github.com/user-attachments/` URL outside fenced code and HTML comments. Inline-code examples, reference images, other image hosts, bare URLs and repository page links do not pass.
 A UI-path change that provably draws nothing different may instead carry a line `No screen change: <nonempty reason>`.
 Humans with browsers may also upload `github.com/user-attachments` images or videos.
 

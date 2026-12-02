@@ -6,6 +6,7 @@ const Hover = @import("Hover.zig");
 const key_list_step = @import("key_list_step.zig");
 const cell_line = @import("cell_line.zig");
 const RowInset = @import("RowInset.zig");
+const lit = @import("lit.zig");
 
 pub const value_column: u16 = 19;
 
@@ -35,6 +36,15 @@ pub const Style = struct {
     title: vaxis.Style = .{ .bold = true },
     quiet: vaxis.Style = .{},
     rule: ?vaxis.Cell = null,
+
+    /// Panel never keeps a cursor while the keyboard is elsewhere, so a kept row reads as plain.
+    fn of(self: Style, which: lit.Look) vaxis.Style {
+        return switch (which) {
+            .plain, .kept => self.ground,
+            .cursor => self.selection,
+            .hover => self.hover,
+        };
+    }
 };
 
 pub const Props = struct {
@@ -311,8 +321,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     for (self.props.fields, 0..) |field, index| {
         if (!field.visible) continue;
         if (self.visible(self.rowOf(index))) |row| {
-            const selected = self.choice == null and self.props.custom_choice == null and self.selected == index and field.selectable;
-            const cell_style = if (self.props.custom_choice == null and field.selectable) self.look(selected, .{ .row = row, .width = size.width }) else self.props.style.ground;
+            const live = self.props.custom_choice == null and field.selectable;
+            const cell_style = if (live) self.look(self.choice == null and self.selected == index, .{ .row = row, .width = size.width }) else self.look(null, .{ .row = row, .width = size.width });
             fillRow(surface, row, cell_style);
             _ = paintTo(ctx, surface, try displayText(ctx.arena, field.label, self.props.unicode), 3, row, cell_style, @min(value_column, RowInset.bounds(size.width).end));
             try self.drawFieldValue(ctx, &surface, index, row, value_column, cell_style, &children, &targets);
@@ -342,10 +352,9 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
             const start = col;
             const selected = self.choice == null and self.props.custom_choice == null and self.selected == self.props.fields.len + at;
             const displayed = try displayText(ctx.arena, action, self.props.unicode);
-            col = paint(ctx, surface, displayed, col, row, if (selected) self.props.style.selection else self.props.style.ground);
-            if (!selected and self.props.custom_choice == null and self.hover.contains(.{ .row = row, .col = start, .width = col - start })) {
-                _ = paint(ctx, surface, displayed, start, row, self.props.style.hover);
-            }
+            const end = paint(ctx, surface, displayed, col, row, self.props.style.ground);
+            const rect: Hover.Rect = .{ .row = row, .col = start, .width = end - start };
+            col = paint(ctx, surface, displayed, start, row, self.look(if (self.props.custom_choice == null) selected else null, rect));
             if (col > start) try targets.append(.{ .row = row, .start = start, .end = col, .index = self.props.fields.len + at });
             col = @intCast(@min(@as(u32, col) + 5, size.width));
         }
@@ -440,7 +449,7 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
             try targets.append(.{ .row = row, .start = 0, .end = size.width, .index = at, .choice = true });
         }
     } else if (size.height > 1) {
-        const cell_style = if (field.selectable) self.look(false, .{ .row = 1, .width = size.width }) else self.props.style.ground;
+        const cell_style = self.look(if (field.selectable) false else null, .{ .row = 1, .width = size.width });
         fillRow(surface, 1, cell_style);
         try self.drawFieldValue(ctx, &surface, index, 1, 3, cell_style, &children, &targets);
     }
@@ -449,9 +458,10 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
     return surface;
 }
 
-fn look(self: *const Self, selected: bool, rect: Hover.Rect) vaxis.Style {
-    if (selected) return self.props.style.selection;
-    return if (self.hover.contains(rect)) self.props.style.hover else self.props.style.ground;
+/// The style of a row: `selected` says whether it is the row Enter acts on, and null marks a row nothing can choose.
+fn look(self: *const Self, selected: ?bool, rect: Hover.Rect) vaxis.Style {
+    const facts: lit.Row = if (selected) |cursor| .{ .live = .{ .cursor = if (cursor) .enter else .none, .hovered = self.hover.contains(rect) } } else .inert;
+    return self.props.style.of(lit.row(facts));
 }
 
 fn visible(self: *const Self, logical: usize) ?u16 {
@@ -964,8 +974,10 @@ pub const KeyList = struct {
     fn tintAt(self: *const KeyList, index: usize, targets: []const Hover.Rect) ?vaxis.Style {
         for (self.blocks, 0..) |block, at| {
             if (index < block.first or index >= block.end) continue;
-            if (at == self.selected) return self.style.selection;
-            return if (self.hover.contains(targets[at])) self.style.hover else null;
+            return switch (lit.row(.{ .live = .{ .cursor = if (at == self.selected) .enter else .none, .hovered = self.hover.contains(targets[at]) } })) {
+                .plain, .kept => null,
+                else => |which| self.style.of(which),
+            };
         }
         return null;
     }

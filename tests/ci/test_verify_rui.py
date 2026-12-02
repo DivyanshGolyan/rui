@@ -1888,34 +1888,77 @@ while True:
                 build(types.SimpleNamespace())
             self.assertIn("RUI_BUILD_JOBS must be a positive integer", err.getvalue())
 
-    def test_no_screen_build_skips_emulator_and_records_null(self):
+    def test_pinned_build_without_screen_records_null_and_drops_checkout_caches(self):
         build = self.helper["cmd_build"]
-        sha = "a" * 40
         calls = []
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "source"
-            (source / "zig-out/bin").mkdir(parents=True)
-            (source / "zig-out/bin/rui").write_bytes(b"pinned binary")
+            source.mkdir()
+            git = ["git", "-C", str(source), "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
+            subprocess.check_call(["git", "init", "-q", str(source)])
+            subprocess.check_call(git + ["commit", "-q", "--allow-empty", "-m", "pinned"])
+            sha = subprocess.check_output(["git", "-C", str(source), "rev-parse", "HEAD"], text=True).strip()
+
+            def scratch(*outputs):
+                (source / ".zig-cache/o").mkdir(parents=True, exist_ok=True)
+                for name in outputs:
+                    (source / "zig-out/bin").mkdir(parents=True, exist_ok=True)
+                    (source / "zig-out/bin" / name).write_bytes(name.encode())
 
             def command(argv, **_kwargs):
                 calls.append(argv)
                 if argv[0] == "git":
                     text = "" if "status" in argv else "tree\n" if "HEAD^{tree}" in argv else sha + "\n"
                 else:
+                    if argv[:3] == ["zig", "build", "-Doptimize=ReleaseSafe"]:
+                        scratch("rui")
+                    if argv[:3] == ["zig", "build", "upgrade-fixture"]:
+                        scratch("rui-upgrade-release-fixture")
                     text = "0.17.1\n" if argv[-1] == "version" else ""
                 return types.SimpleNamespace(returncode=0, stdout=text)
 
+            def leftovers():
+                return [name for name in (".zig-cache", "zig-out") if (source / name).exists()]
+
             args = types.SimpleNamespace(sha=sha, source=str(source), repo=None, force=False, pkg_dir=None, no_screen=True)
+            manifest_path = root / "cache/builds" / sha / "manifest.json"
             with patch.dict(os.environ, {"RUI_BUILD_JOBS": "2"}), patch.dict(build.__globals__, {"CACHE": root / "cache"}), patch("subprocess.run", command), \
                     contextlib.redirect_stdout(io.StringIO()):
                 build(args)
-            manifest = json.loads((root / "cache/builds" / sha / "manifest.json").read_text())
-            self.assertIsNone(manifest["screen_library"])
-            self.assertIsNone(manifest["screen_library_sha256"])
-            self.assertEqual([c for c in calls if c[:2] == ["zig", "build"]],
-                             [["zig", "build", "-Doptimize=ReleaseSafe", "-j2", "--summary", "all"]])
-            self.assertTrue(Path(manifest["binary"]).exists())
+                manifest = json.loads(manifest_path.read_text())
+                self.assertIsNone(manifest["screen_library"])
+                self.assertIsNone(manifest["screen_library_sha256"])
+                self.assertEqual([c for c in calls if c[:2] == ["zig", "build"]],
+                                 [["zig", "build", "-Doptimize=ReleaseSafe", "-j2", "--summary", "all"]])
+                self.assertTrue(Path(manifest["binary"]).exists())
+                self.assertEqual(leftovers(), [], "a fresh pinned build drops its scratch")
+                self.assertTrue(source.exists())
+
+                # A later --upgrade request on the cached build compiles its actor in the recorded checkout, even when
+                # it names another clean checkout of the same commit, and that recorded checkout is the one cleaned.
+                other = root / "other"
+                subprocess.check_call(["git", "clone", "-q", str(source), str(other)])
+                args.upgrade = True
+                args.source = str(other)
+                build(args)
+                manifest = json.loads(manifest_path.read_text())
+                self.assertEqual(manifest["source"], str(source))
+                self.assertTrue(Path(manifest["upgrade_actor"]["binary"]).exists())
+                self.assertEqual(leftovers(), [], "a cached --upgrade build drops the scratch its actor compile made")
+
+                # A cached request with nothing to drop is quiet; scratch that cannot be removed is reported and the
+                # usable build still succeeds.
+                args.upgrade = False
+                with contextlib.redirect_stderr(io.StringIO()) as quiet:
+                    build(args)
+                self.assertEqual(quiet.getvalue(), "")
+                (source / ".zig-cache").write_bytes(b"not a directory")
+                with contextlib.redirect_stderr(io.StringIO()) as noisy:
+                    build(args)
+                self.assertIn(f"could not remove build scratch {source / '.zig-cache'}", noisy.getvalue())
+                self.assertTrue(manifest_path.exists())
+                self.assertTrue(Path(manifest["binary"]).exists())
 
     def test_screen_dependent_commands_refuse_before_opening_terminal(self):
         for name, args in (("cmd_term", types.SimpleNamespace(run="unused", no_tap=False)),
@@ -1966,6 +2009,21 @@ while True:
                                                  "launch_host": restore, "upgrade_actor": lambda _build: None,
                                                  "require_upgrade_fixture_user": lambda: None})
         self.assertEqual(events, ["parent paused", "child entered", "child retired", "child entered", "child retired", "parent restored"])
+
+    def test_single_build_frames_read_the_pinned_commits_recipe(self):
+        source = self.helper["recipe_source"]
+        local = self.helper["HERE"].with_name("frames.json")
+        sha = "b" * 40
+        cases = (
+            ("pinned sha, no scenario", sha, None, ("revision", sha)),
+            ("pinned sha, explicit scenario", sha, "/explicit.json", ("file", Path("/explicit.json"))),
+            ("tree build, no scenario", "tree-" + "c" * 64, None, ("file", local)),
+            ("tree build, explicit scenario", "tree-" + "c" * 64, "/explicit.json", ("file", Path("/explicit.json"))),
+            ("short sha", "b" * 7, None, ("file", local)),
+        )
+        for label, build, scenario, expected in cases:
+            with self.subTest(label):
+                self.assertEqual(source(build, scenario), expected)
 
     def run_frames_scenario(self, scenario, sizes=None, capture_ok=True, only=None, failing_state=None,
                             initial_frames=(COMPOSER,), real_steps=False, hooks=None):

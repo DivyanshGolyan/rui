@@ -1,6 +1,6 @@
 const std = @import("std");
 const c = @import("h2_c");
-const h2 = @import("h2.zig");
+const http = @import("http.zig");
 const policy = @import("policy.zig");
 const dial_policy = @import("dial_policy.zig");
 const liveness = @import("liveness.zig");
@@ -15,13 +15,13 @@ const tls = @import("tls.zig");
 const Engine = @This();
 
 allocator: std.mem.Allocator,
-options: h2.Options,
+options: http.Options,
 callbacks: *c.nghttp2_session_callbacks,
 session_options: *c.nghttp2_option,
-origins: [h2.max_endpoints]Origin = undefined,
-pending: [h2.max_endpoints]Record.Queue = undefined,
+origins: [http.max_endpoints]Origin = undefined,
+pending: [http.max_endpoints]Record.Queue = undefined,
 origin_count: u8,
-endpoints: [h2.max_endpoints]Endpoint = undefined,
+endpoints: [http.max_endpoints]Endpoint = undefined,
 endpoint_count: u8,
 connections: []Connection,
 connections_len: u32,
@@ -44,7 +44,7 @@ pub const alignment = @alignOf(Engine);
 
 pub const Receiver = struct {
     context: *anyopaque,
-    observe: *const fn (*anyopaque, *Record, h2.Event) h2.Verdict,
+    observe: *const fn (*anyopaque, *Record, http.Event) http.Verdict,
 };
 
 pub const Endpoint = struct {
@@ -53,7 +53,7 @@ pub const Endpoint = struct {
     path: []const u8,
 };
 
-pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2.Options) h2.InitError!void {
+pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: http.Options) http.InitError!void {
     std.debug.assert(options.stream_capacity > 0 and options.inactivity_ns > 0 and options.connect_timeout_ns > 0);
     var proxy_route: ?Origin.Route = if (options.proxy) |settings| try Origin.Route.init(allocator, settings) else null;
     errdefer if (proxy_route) |*value| value.deinit(allocator);
@@ -129,7 +129,7 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2
 
 /// One owner for whether a head may reach the receiver: no content coding is
 /// decoded here, so a final head carrying one ends the stream first.
-fn streamsHead(context: *anyopaque, record: *Record, head: h2.Head) ?policy.Cause {
+fn streamsHead(context: *anyopaque, record: *Record, head: http.Head) ?policy.Cause {
     const self: *Engine = @ptrCast(@alignCast(context));
     if (head.kind == .final) for (head.fields) |field| {
         if (std.mem.eql(u8, field.name, "content-encoding") and !policy.identityOnly(field.value)) return .encoded_response;
@@ -214,13 +214,13 @@ pub fn deinit(self: *Engine) void {
     self.* = undefined;
 }
 
-pub fn addEndpoint(self: *Engine, url: []const u8) h2.EndpointError!h2.Endpoint {
+pub fn addEndpoint(self: *Engine, url: []const u8) http.EndpointError!http.Endpoint {
     std.debug.assert(self.receiver == null);
-    _ = try h2.parseUrl(url);
-    if (self.endpoint_count == h2.max_endpoints) return error.TooManyEndpoints;
+    _ = try http.parseUrl(url);
+    if (self.endpoint_count == http.max_endpoints) return error.TooManyEndpoints;
     const owned = try self.allocator.dupe(u8, url);
     errdefer self.allocator.free(owned);
-    const parsed = h2.parseUrl(owned) catch unreachable;
+    const parsed = http.parseUrl(owned) catch unreachable;
     if (parsed.scheme == .https and self.tls_context == null) self.tls_context = try tls.Context.init(self.options.trust);
     const origin_index: u8 = for (self.origins[0..self.origin_count], 0..) |origin, index| {
         if (origin.scheme == parsed.scheme and origin.port == parsed.port and std.mem.eql(u8, origin.host, parsed.host))
@@ -236,11 +236,11 @@ pub fn addEndpoint(self: *Engine, url: []const u8) h2.EndpointError!h2.Endpoint 
     return @fromBackingInt(@intCast(self.endpoint_count - 1));
 }
 
-pub fn prepare(self: *Engine, record: *Record, request: h2.Request) h2.PrepareError!void {
+pub fn prepare(self: *Engine, record: *Record, request: http.Request) http.PrepareError!void {
     std.debug.assert(self.receiver == null);
     std.debug.assert(record.state == .idle);
     if (@backingInt(request.endpoint) >= self.endpoint_count) return error.InvalidRequest;
-    if (request.fields.len > h2.max_fields) return error.InvalidRequest;
+    if (request.fields.len > http.max_fields) return error.InvalidRequest;
     if (request.method == .get and switch (request.body) {
         .file => |file| file.length != 0,
         .bytes => |bytes| bytes.len != 0,
@@ -253,7 +253,7 @@ pub fn prepare(self: *Engine, record: *Record, request: h2.Request) h2.PrepareEr
         copied_len += Record.FieldBlock.entryBytes(.{ .name = field.name, .value = field.value });
         block_len += Record.FieldBlock.entryBytes(field);
     }
-    if (copied_len > h2.max_field_block_bytes) return error.InvalidRequest;
+    if (copied_len > http.max_field_block_bytes) return error.InvalidRequest;
     const block = try self.allocator.alloc(u8, block_len);
     var written: usize = 0;
     for (request.fields) |field| {
@@ -285,7 +285,7 @@ fn validFieldName(name: []const u8) bool {
         'a'...'z', '0'...'9', '!', '#', '$', '%', '&', '\'', '*', '+', '-', '.', '^', '_', '`', '|', '~' => {},
         else => return false,
     };
-    for (h2.owned_fields) |owned| {
+    for (http.owned_fields) |owned| {
         if (std.mem.eql(u8, name, owned)) return false;
     }
     return true;
@@ -354,7 +354,7 @@ fn retireBody(self: *Engine, record: *Record) void {
     _ = self.observe(record, .body_retired);
 }
 
-fn observe(self: *Engine, record: *Record, event: h2.Event) h2.Verdict {
+fn observe(self: *Engine, record: *Record, event: http.Event) http.Verdict {
     const receiver = self.receiver.?;
     return receiver.observe(receiver.context, record, event);
 }
@@ -379,7 +379,7 @@ pub fn hasConnections(self: *const Engine) bool {
     return self.connections_len > 0;
 }
 
-pub fn drive(self: *Engine, receiver: Receiver) h2.DriveError!void {
+pub fn drive(self: *Engine, receiver: Receiver) http.DriveError!void {
     std.debug.assert(self.receiver == null);
     self.receiver = receiver;
     defer self.receiver = null;
@@ -394,7 +394,7 @@ pub fn drive(self: *Engine, receiver: Receiver) h2.DriveError!void {
     self.trimTable();
 }
 
-fn pollReadiness(self: *Engine) h2.DriveError!void {
+fn pollReadiness(self: *Engine) http.DriveError!void {
     const count = self.fillPollfds();
     if (count == 0) return;
     while (true) {
@@ -508,7 +508,7 @@ fn freeConnection(self: *Engine) ?*Connection {
     return null;
 }
 
-pub fn retireConnections(self: *Engine, endpoint: h2.Endpoint) void {
+pub fn retireConnections(self: *Engine, endpoint: http.Endpoint) void {
     std.debug.assert(self.receiver == null);
     const origin = self.endpoints[@backingInt(endpoint)].origin;
     for (self.active()) |*connection| {
@@ -615,7 +615,7 @@ fn writeSink(self: *Engine, record: *Record, iovecs: []std.posix.iovec_const, to
     return true;
 }
 
-pub fn wait(self: *Engine, timeout_ms: u32) h2.DriveError!void {
+pub fn wait(self: *Engine, timeout_ms: u32) http.DriveError!void {
     return self.armWait(timeout_ms).block();
 }
 
@@ -624,7 +624,7 @@ pub const Armed = struct {
     timeout_ms: u32,
     waker: *Waker,
 
-    pub fn block(self: Armed) h2.DriveError!void {
+    pub fn block(self: Armed) http.DriveError!void {
         const result = std.c.poll(self.pollfds.ptr, @intCast(self.pollfds.len), @intCast(@min(self.timeout_ms, std.math.maxInt(c_int))));
         if (result < 0 and std.posix.errno(result) != .INTR) return error.PollFailed;
         if (result > 0 and self.pollfds[0].revents != 0) self.waker.drain();
