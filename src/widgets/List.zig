@@ -1323,6 +1323,25 @@ test "Hover leave never reads targets from a frame that may be freed" {
     }
 }
 
+test "Hover hides after a key press until the pointer moves again, at the same spot too" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const rect: Hover.Rect = .{ .row = 2, .width = 4 };
+    var first: Hover = .{ .targets = &.{rect} };
+    var second: Hover = .{ .targets = &.{rect} };
+    const motion: vxfw.Event = .{ .mouse = .{ .col = 1, .row = 2, .button = .none, .mods = .{}, .type = .motion } };
+    try first.handleEvent(&ctx, motion);
+    try second.handleEvent(&ctx, motion);
+    try std.testing.expect(first.contains(rect) and second.contains(rect));
+    Hover.keyPressed();
+    try std.testing.expect(!first.contains(rect) and !second.contains(rect));
+    ctx.redraw = false;
+    try first.handleEvent(&ctx, motion);
+    try std.testing.expect(ctx.redraw);
+    try std.testing.expect(first.contains(rect) and !second.contains(rect));
+}
+
 test "List markers never acquire whole-row hover or press targets" {
     const rows: []const TestRow = &.{ Testing.mixed[1], Testing.mixed[1], Testing.mixed[1], Testing.mixed[1], Testing.mixed[1], Testing.mixed[1] };
     var pressed: Testing.Pressed = .{};

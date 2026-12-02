@@ -264,6 +264,7 @@ pub fn addPinnedTransport(b: *std.Build, target: std.Build.ResolvedTarget) Pinne
     const nghttp2 = b.dependency("nghttp2", .{});
     const build_transport = b.addSystemCommand(&.{"sh"});
     build_transport.addFileArg(b.path("src/build_transport.sh"));
+    build_transport.addFileInput(b.path("src/build_transport_common.sh"));
     build_transport.addDirectoryArg2(openssl.path("."), .{ .make_absolute = true });
     build_transport.addDirectoryArg2(nghttp2.path("."), .{ .make_absolute = true });
     const target_name = b.fmt("{s}-{s}", .{
@@ -491,6 +492,7 @@ pub fn addPg(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
 fn addTransportHeaders(b: *std.Build, target: std.Build.ResolvedTarget) std.Build.LazyPath {
     const generate = b.addSystemCommand(&.{"sh"});
     generate.addFileArg(b.path("src/build_transport_headers.sh"));
+    generate.addFileInput(b.path("src/build_transport_common.sh"));
     generate.addDirectoryArg2(b.dependency("openssl", .{}).path("."), .{ .make_absolute = true });
     generate.addDirectoryArg2(b.dependency("nghttp2", .{}).path("."), .{ .make_absolute = true });
     const target_name = b.fmt("{s}-{s}", .{ @tagName(target.result.cpu.arch), @tagName(target.result.os.tag) });

@@ -2880,7 +2880,7 @@ fn completeTransfer(
                     .transfer = if (completion.outcome == .response_capture_failed) .capture_failed else .interrupted,
                 }, .{ .binding = owner.binding, .code = code, .request_id = active.transfer.requestId() });
                 const unanswered: store_module.ModelFailure = if (transport_policy.unansweredWords(completion.outcome)) |words|
-                    .{ .unanswered = .{ .code = code, .report = .ofMessage(words) } }
+                    .{ .unanswered = .{ .code = code, .report = unansweredReport(if (routed) |key| key.provider.slice() else null, words) } }
                 else
                     .{ .uncorrelated = code };
                 settleFailure(run, owner.token, owner.binding, unanswered, disposition);
@@ -2890,6 +2890,18 @@ fn completeTransfer(
     active.transfer.deinit();
     retireAnsweredResponse(&answered_response);
     finishCustodyNow(run, slot);
+}
+
+/// The turn's report names the connection that failed, so a later change of the chat's connection cannot rename it.
+fn unansweredReport(connection_name: ?[]const u8, words: []const u8) failure_report.Report {
+    var line: [@import("connection.zig").max_name_bytes + 2 + 64]u8 = undefined;
+    const text = if (connection_name) |name| std.fmt.bufPrint(&line, "{s}: {s}", .{ name, words }) catch words else words;
+    return .ofMessage(text);
+}
+
+test "an unanswered failure's report names the connection that failed" {
+    try std.testing.expectEqualStrings("openai: connection refused", unansweredReport("openai", "connection refused").message.text.slice());
+    try std.testing.expectEqualStrings("connection refused", unansweredReport(null, "connection refused").message.text.slice());
 }
 
 fn failureClass(
