@@ -174,3 +174,42 @@ test "a Turn ending under a gone parent queues no forward" {
     try std.testing.expectEqual(@as(?action_domain.CoreWork, null), try nextWork(&storage));
     try std.testing.expectEqual(false, storage.isFenced());
 }
+
+fn obligationOf(storage: *Store, session: []const u8) !u64 {
+    return store_testing.sqlite_only.queryU64(storage, "SELECT coalesce(obligation_since,0) FROM session WHERE session_ref=?1", .{session});
+}
+
+test "PROBE a forward from a gone child no longer holds its target's obligation" {
+    for (std.enums.values(ForwardKind)) |kind| {
+        errdefer std.debug.print("kind={s}\n", .{@tagName(kind)});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const pair = try forwardPair(&storage, &tmp, kind, "link-absent-owed");
+        try tests.refreshFrontierForTesting(&storage, pair.parent.slice());
+        std.debug.print("before kind={s} parent={d}\n", .{ @tagName(kind), try obligationOf(&storage, pair.parent.slice()) });
+        try deleteSessionRow(&storage, pair.child.slice());
+        try tests.refreshFrontierForTesting(&storage, pair.parent.slice());
+        std.debug.print("after kind={s} parent={d}\n", .{ @tagName(kind), try obligationOf(&storage, pair.parent.slice()) });
+    }
+}
+
+test "PROBE a delivered forward from a gone child still reads in its target's feed" {
+    for (std.enums.values(ForwardKind)) |kind| {
+        errdefer std.debug.print("kind={s}\n", .{@tagName(kind)});
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var storage: Store = undefined;
+        try testingStore(&storage, &tmp, std.testing.io);
+        defer storage.close() catch unreachable;
+        const pair = try forwardPair(&storage, &tmp, kind, "link-absent-feed");
+        try deliverEndings(&storage);
+        try expectOnlyForwardsThenIdle(&storage);
+        try deleteSessionRow(&storage, pair.child.slice());
+        const page = try store_core.activityPageForTesting(&storage, .{ .session = pair.parent });
+        std.debug.print("feed kind={s} count={d} state={s}\n", .{ @tagName(kind), page.count, @tagName(page.work.work.state) });
+        try std.testing.expectEqual(false, storage.isFenced());
+    }
+}
