@@ -6,6 +6,7 @@ const dial_policy = @import("dial_policy.zig");
 const liveness = @import("liveness.zig");
 const Record = @import("Stream.zig");
 const Connection = @import("Connection.zig");
+const H2Session = @import("H2Session.zig");
 const Env = @import("Env.zig");
 const Clock = @import("Clock.zig");
 const Origin = @import("Origin.zig");
@@ -59,7 +60,7 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2
     var callbacks: ?*c.nghttp2_session_callbacks = null;
     if (c.nghttp2_session_callbacks_new(&callbacks) != 0) return error.OutOfMemory;
     errdefer c.nghttp2_session_callbacks_del(callbacks);
-    Connection.setCallbacks(callbacks.?);
+    H2Session.setCallbacks(callbacks.?);
     var session_options: ?*c.nghttp2_option = null;
     if (c.nghttp2_option_new(&session_options) != 0) return error.OutOfMemory;
     errdefer c.nghttp2_option_del(session_options);
@@ -404,19 +405,7 @@ fn fillPollfds(self: *Engine) usize {
 
 fn advanceSetups(self: *Engine) void {
     const time = self.clock.now();
-    for (self.active()) |*connection| {
-        if (!connection.settingUp()) continue;
-        switch (connection.state) {
-            .resolving => self.settleFailure(connection, connection.finishLookup()),
-            .connecting => self.settleFailure(connection, connection.advanceConnect(time)),
-            .tunneling => if (connection.revents != 0) self.settleFailure(connection, connection.continueTunnel()),
-            .handshaking => if (connection.revents != 0) self.settleFailure(connection, connection.continueHandshake()),
-            .verifying => self.settleFailure(connection, connection.finishVerification()),
-            else => {},
-        }
-        if (connection.settingUp() and time >= connection.setup_deadline_ns)
-            self.setupFailed(connection, .connect_timeout);
-    }
+    for (self.active()) |*connection| self.settleFailure(connection, connection.advanceSetup(time));
 }
 
 fn settleFailure(self: *Engine, connection: *Connection, failure: ?Connection.Failure) void {
@@ -501,7 +490,7 @@ fn freeConnection(self: *Engine) ?*Connection {
         return connection;
     }
     for (self.active()) |*connection| {
-        if ((connection.state == .ready or connection.state == .draining) and connection.streams == 0) {
+        if ((connection.state == .ready or connection.state == .draining) and connection.inFlight() == 0) {
             connection.close(.goaway);
             return connection;
         }
@@ -535,7 +524,7 @@ fn checkLiveness(self: *Engine) void {
     const time = self.clock.now();
     for (self.active()) |*connection| {
         if (connection.state != .ready and connection.state != .draining) continue;
-        if (connection.state == .draining and connection.streams == 0) {
+        if (connection.state == .draining and connection.inFlight() == 0) {
             connection.close(.abrupt);
             continue;
         }
@@ -551,13 +540,13 @@ fn checkLiveness(self: *Engine) void {
 fn livenessFacts(self: *Engine, connection: *const Connection, time: u64) liveness.Facts {
     var only_idle = true;
     for (self.connections[0..connection.index]) |*other| {
-        if (other.origin == connection.origin and other.state == .ready and other.streams == 0) only_idle = false;
+        if (other.origin == connection.origin and other.state == .ready and other.inFlight() == 0) only_idle = false;
     }
     return .{
         .now_ns = time,
         .last_inbound_ns = connection.last_inbound_ns,
         .ping_sent_ns = connection.ping_sent_ns,
-        .streams = connection.streams,
+        .streams = connection.inFlight(),
         .idle_since_ns = connection.idle_since_ns,
         .is_only_idle = only_idle,
     };
