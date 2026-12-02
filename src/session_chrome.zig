@@ -179,6 +179,23 @@ pub fn stopChip(unicode: bool) []const u8 {
     return if (unicode) stop_mark_unicode ++ " stop" else stop_mark_ascii ++ " stop";
 }
 
+pub const background_bytes = "& ".len + std.fmt.count("{d}", .{std.math.maxInt(u64)});
+
+/// The bottom edge's count of running background Actions, `& N` in every charset, or null when none run.
+pub fn backgroundWords(buffer: *[background_bytes]u8, facts: ?session_line.Facts) ?[]const u8 {
+    const count = (facts orelse return null).background;
+    if (count == 0) return null;
+    return std.fmt.bufPrint(buffer, "& {d}", .{count}) catch unreachable;
+}
+
+test "SUI-248 the bottom edge counts running background Actions as & N and shows nothing when none run" {
+    var buffer: [background_bytes]u8 = undefined;
+    try std.testing.expectEqual(@as(?[]const u8, null), backgroundWords(&buffer, null));
+    try std.testing.expectEqual(@as(?[]const u8, null), backgroundWords(&buffer, .{ .model = "m" }));
+    try std.testing.expectEqualStrings("& 1", backgroundWords(&buffer, .{ .model = "m", .background = 1 }).?);
+    try std.testing.expectEqualStrings("& 18446744073709551615", backgroundWords(&buffer, .{ .model = "m", .background = std.math.maxInt(u64) }).?);
+}
+
 /// The right side of the bottom edge when no key or notice claims it: the context words when they are shown, else the short folder path.
 pub fn factsRight(buffer: *[facts_right_bytes]u8, facts: ?session_line.Facts) ?[]const u8 {
     const value = facts orelse return null;

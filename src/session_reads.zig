@@ -100,6 +100,7 @@ pub const Line = struct {
     effort: ?protocol.ReasoningEffort = null,
     context: ?session_line.Context = null,
     archive_state: protocol.SessionArchiveState = .active,
+    background: u64 = 0,
 
     pub const First = struct { position: u64, content: content_value.Value };
 
@@ -123,6 +124,7 @@ pub const Line = struct {
             .effort = if (settings.reasoning_effort) |effort| effort.value else null,
             .context = session_line.Context.of(if (estimate) |tokens| tokens.value else null, if (trigger) |limit| limit.value else null),
             .archive_state = current.archive_state,
+            .background = current.background_count,
         };
     }
 
@@ -144,6 +146,7 @@ pub const Line = struct {
             .home = home,
             .effort = self.effort,
             .context = self.context,
+            .background = self.background,
         };
     }
 };
