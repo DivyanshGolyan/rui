@@ -481,10 +481,10 @@ test "seeded faults: a stream the peer reads after queueing GOAWAY above its las
     client.launch(&requests[0].stream);
 
     var steps: u32 = 0;
-    while (h2.test_access.engineOf(&client).connections_len == 0 or h2.test_access.engineOf(&client).connections[0].streams == 0) : (steps += 1) {
+    while (h2.test_access.engineOf(&client).connections_len == 0 or h2.test_access.engineOf(&client).connections[0].inFlight() == 0) : (steps += 1) {
         if (steps > 2000) return error.Timeout;
         try client.drive(&run);
-        if (h2.test_access.engineOf(&client).connections_len > 0 and h2.test_access.engineOf(&client).connections[0].streams > 0) break;
+        if (h2.test_access.engineOf(&client).connections_len > 0 and h2.test_access.engineOf(&client).connections[0].inFlight() > 0) break;
         try peer.pump();
         try client.wait(1);
     }
