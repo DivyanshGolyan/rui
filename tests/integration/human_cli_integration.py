@@ -866,13 +866,17 @@ def sign_in_focus(master, keys, previous, target):
     selected = style(previous)
     assert selected is not None, (previous, capture.completed)
     selection = selected.bg, selected.reverse
+
+    # The keyboard cursor lights a row with the selection tint and a control (a button) with an underline.
+    def lit(cell):
+        return cell is not None and ((cell.bg, cell.reverse) == selection or cell.underline != 0)
+
+    assert lit(selected), (previous, capture.completed)
     before = style(target)
-    assert before is not None and (before.bg, before.reverse) != selection, (
-        "focus must move", previous, target, capture.completed)
+    assert before is not None and not lit(before), ("focus must move", previous, target, capture.completed)
 
     def focused(_screen, _x, _y):
-        cell = style(target)
-        return cell is not None and (cell.bg, cell.reverse) == selection
+        return lit(style(target))
 
     return keyed_frame(master, keys, focused)
 
