@@ -26,6 +26,12 @@ pub const Styles = struct {
 /// Where the tail has no room for that, the bubble is its one tinted line.
 const bubble_rows = 4;
 
+/// A click on the tail call's row names its operation; the owner decides with `toggled` whether that group is open.
+pub const Handler = struct {
+    userdata: *anyopaque,
+    on_group: *const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void,
+};
+
 pub const View = struct {
     live: session_view.Live = .{},
     work: ?work_line.Line = null,
@@ -34,10 +40,22 @@ pub const View = struct {
     queued_note: ?Say = null,
     method: vaxis.gwidth.Method = .unicode,
     styles: Styles = .{},
+    /// The operation whose batch group is open. The tail shows the group only while this names the tail call's operation.
+    open_group: ?u64 = null,
+    on_group: ?Handler = null,
 };
+
+/// The open batch group after a click on `clicked`: a click on the open group closes it, any other click opens its group.
+pub fn toggled(open: ?u64, clicked: u64) ?u64 {
+    return if (open == clicked) null else clicked;
+}
+
+/// The call rows the last draw showed at the top of the block, and the operation a click on them names.
+const CallHit = struct { rows: usize, operation: u64 };
 
 view: View = .{},
 note_drawn: bool = false,
+call_hit: ?CallHit = null,
 
 pub fn present(self: *Self, view: View) void {
     self.view = view;
@@ -49,7 +67,21 @@ pub fn noteVisible(self: *const Self) bool {
 }
 
 pub fn widget(self: *Self) vxfw.Widget {
-    return .{ .userdata = self, .drawFn = draw };
+    return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
+}
+
+fn event(raw: *anyopaque, ctx: *vxfw.EventContext, input: vxfw.Event) anyerror!void {
+    const self: *Self = @ptrCast(@alignCast(raw));
+    const mouse = switch (input) {
+        .mouse => |value| value,
+        else => return,
+    };
+    if (mouse.type != .press or mouse.button != .left) return;
+    const hit = self.call_hit orelse return;
+    const handler = self.view.on_group orelse return;
+    if (mouse.row >= hit.rows) return;
+    ctx.consumeAndRedraw();
+    try handler.on_group(handler.userdata, ctx, hit.operation);
 }
 
 fn clockCall(self: *const Self) ?usize {
@@ -81,9 +113,14 @@ fn newestRunning(self: *const Self) ?usize {
     return null;
 }
 
+/// The rows the tail call's batch group shows at the top of the block: the members from rank `from` (ascending by ordinal,
+/// ranked among the group's members shown) for `rows` rows. The tail call's rank is always inside that window.
+const Group = struct { from: usize = 0, rows: usize = 0 };
+
 const Plan = struct {
-    /// The tail's one row when it is a call (`tailCall`); otherwise the work line is the row.
+    /// The tail's call when it is a call (`tailCall`); otherwise the work line is the row.
     call: ?usize,
+    group: Group = .{},
     work_row: bool,
     queued: bool,
     local_queued: bool,
@@ -91,7 +128,7 @@ const Plan = struct {
     bubble_height: usize = bubble_rows,
 
     fn rows(self: Plan) usize {
-        return @as(usize, @intFromBool(self.call != null)) + @intFromBool(self.work_row) + bubbles(self) + self.queued_note_rows;
+        return self.group.rows + @intFromBool(self.work_row) + bubbles(self) + self.queued_note_rows;
     }
 
     fn bubbles(self: Plan) usize {
@@ -133,15 +170,33 @@ fn noteRows(self: *const Self, width: usize) ?usize {
     return count;
 }
 
+/// The tail call's group at `call`, given `room` rows above the bubbles. Closed, the group is the call alone. Open, it is
+/// every shown call of the same operation, the newest `room` of them; when the tail call is older than that window the
+/// window starts at the tail call instead, so the tail's row always shows.
+fn callGroup(self: *const Self, call: usize, room: usize) Group {
+    const operation = self.view.live.entries[call].operation;
+    var members: usize = 0;
+    var position: usize = 0;
+    for (self.view.live.entries[0..self.view.live.count], 0..) |shown, index| {
+        if (shown.operation != operation) continue;
+        if (index == call) position = members;
+        members += 1;
+    }
+    const open = self.view.open_group == operation;
+    const shown = if (open) @max(1, @min(members, room)) else 1;
+    return .{ .from = @min(members - shown, position), .rows = shown };
+}
+
 fn plan(self: *const Self, height: usize, width: usize) Plan {
     const call = self.tailCall();
     var result: Plan = .{ .call = call, .work_row = self.view.work != null and call == null, .queued = self.view.queued != null, .local_queued = self.view.local_queued != null, .queued_note_rows = 0 };
     const note_rows = if (result.queued or result.local_queued) self.noteRows(width) orelse 0 else 0;
-    // The tail row (a call or the work line) and the bubbles come first; the recovery note gets only what is left.
+    // The tail row (a call's group or the work line) and the bubbles come first; the open group takes what is left of the
+    // height above the bubbles, and the recovery note gets only what the group leaves.
     const tail = @as(usize, @intFromBool(call != null or result.work_row));
     if (tail + result.bubbles() + note_rows > height) result.bubble_height = 1;
-    const priority = tail + result.bubbles();
-    result.queued_note_rows = if (note_rows <= height -| priority) note_rows else 0;
+    if (call) |index| result.group = self.callGroup(index, height -| result.bubbles());
+    result.queued_note_rows = if (note_rows <= height -| result.rows()) note_rows else 0;
     return result;
 }
 
@@ -151,6 +206,7 @@ pub fn rows(self: *const Self) u16 {
 
 fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
+    self.call_hit = null;
     const max = ctx.max.size();
     const kept = self.plan(max.height, max.width);
     self.note_drawn = kept.queued_note_rows != 0;
@@ -166,15 +222,23 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const clock = try ctx.arena.create([work_line.max_clock_bytes]u8);
 
     if (kept.call) |call| {
-        defer index += 1;
-        if (index >= skip) {
+        // The group's members in ascending order from the top of the block; the tail call carries the work line's clock.
+        const operation = self.view.live.entries[call].operation;
+        var rank: usize = 0;
+        for (0..self.view.live.count) |at| {
+            if (self.view.live.entries[at].operation != operation) continue;
+            defer rank += 1;
+            if (rank < kept.group.from or rank >= kept.group.from + kept.group.rows) continue;
+            defer index += 1;
+            if (index < skip) continue;
             const row = index - skip;
             const buffer = try ctx.arena.create([session_view.Live.line_bytes]u8);
-            const words = self.view.live.line(call, buffer, "") catch unreachable;
-            const running = if (self.view.work) |work| work_line.clockText(clock, work.clock, .conversation, .unicode) else "";
-            const look = self.style(self.view.live.style(call));
+            const words = self.view.live.line(at, buffer, "") catch unreachable;
+            const running = if (at == call) if (self.view.work) |work| work_line.clockText(clock, work.clock, .conversation, .unicode) else "" else "";
+            const look = self.style(self.view.live.style(at));
             self.printFitted(surface, row, 0, fitWords(words, running, width, self.view.method), look, width);
         }
+        self.call_hit = .{ .rows = kept.group.rows -| @as(usize, skip), .operation = operation };
     }
     if (self.view.work) |line| if (work_row) {
         defer index += 1;
@@ -573,7 +637,74 @@ fn tailPriorityDomain() !void {
     };
 }
 
+fn toggledDomain() !void {
+    try std.testing.expectEqual(@as(?u64, 7), toggled(null, 7));
+    try std.testing.expectEqual(@as(?u64, 8), toggled(7, 8));
+    try std.testing.expectEqual(@as(?u64, null), toggled(7, 7));
+    try std.testing.expectEqual(@as(?u64, 7), toggled(null, 7));
+}
+
+/// The tail call's batch group, for every open state, group size, running member and height, with and without a bubble and
+/// the recovery note. Closed, the tail call alone shows. Open, the group shows the newest members that fit above the bubbles,
+/// ascending, and the tail call's row is among them; the note appears only when the whole plan fits; the tail's row carries
+/// the work line's clock and is the only call row that does.
+fn groupDomain() !void {
+    const names = [_][]const u8{ "Read call one", "Read call two", "Read call three", "Read call four", "Read call five" };
+    const waiting: queued_line.Waiting = .{ .line = "and then summarize", .count = 1 };
+    for ([_]bool{ false, true }) |open| for (1..names.len + 1) |members| for (0..members + 1) |running| for (0..9) |height| for ([_]bool{ false, true }) |queued| for ([_]bool{ false, true }) |noted| {
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        var block: Self = .{ .view = .{ .open_group = if (open) 7 else null } };
+        // One call of another operation leads, so the group is picked by operation and not by position.
+        block.view.live.entries[0] = entry(9, 1, "Grep other", .succeeded);
+        for (0..members) |member| {
+            const code: @import("protocol.zig").ToolPresentation.Code = if (member == running) .unresolved else .succeeded;
+            block.view.live.entries[member + 1] = entry(7, @intCast(member + 2), names[member], code);
+        }
+        block.view.live.count = members + 1;
+        block.view.live.total = members + 1;
+        block.view.queued = if (queued) waiting else null;
+        block.view.queued_note = if (noted) .quiet("Rejected · /discard") else null;
+        // The tail is the running member; with none running it is the newest call.
+        const tail_member = if (running < members) running else members - 1;
+        const tail_index = tail_member + 1;
+        const kept = block.plan(height, 46);
+        try std.testing.expectEqual(@as(?usize, tail_index), kept.call);
+        const position = tail_member;
+        const group = kept.group;
+        try std.testing.expect(group.rows >= 1 and group.rows <= members);
+        try std.testing.expect(group.from <= position and position < group.from + group.rows);
+        if (!open) {
+            try std.testing.expectEqual(@as(usize, 1), group.rows);
+            try std.testing.expectEqual(position, group.from);
+        } else {
+            const room = height -| kept.bubbles();
+            try std.testing.expectEqual(@max(1, @min(members, room)), group.rows);
+            try std.testing.expectEqual(@min(members - group.rows, position), group.from);
+        }
+        if (height >= 1 + kept.bubbles()) try std.testing.expect(kept.rows() <= height);
+        if (kept.queued_note_rows != 0) try std.testing.expect(kept.rows() <= height);
+        // The draw shows the window's members, ascending, from the top, with the tail's clock and the hit over them.
+        if (height >= 1 + kept.bubbles()) {
+            const drawn = try block.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 46, .height = @intCast(height) }, .cell_size = .{} });
+            try std.testing.expectEqual(@as(u16, @intCast(@min(kept.rows(), height))), drawn.size.height);
+            for (0..group.rows) |row| {
+                const member = group.from + row;
+                const mark: []const u8 = if (member == running) "◝" else "✓";
+                var want: [64]u8 = undefined;
+                const line = try std.fmt.bufPrint(&want, "{s} {s}", .{ mark, names[member] });
+                try std.testing.expectEqualStrings(line, try rowText(drawn, @intCast(row)));
+            }
+            const hit = block.call_hit orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqual(group.rows, hit.rows);
+            try std.testing.expectEqual(@as(u64, 7), hit.operation);
+        }
+    };
+}
+
 pub fn testActivityDomain() !void {
+    try toggledDomain();
+    try groupDomain();
     try tailPriorityDomain();
     try wideClusterDomain();
     try runningCallDomain();
