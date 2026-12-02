@@ -1,3 +1,4 @@
+const rest_link = @import("github_rest_link.zig");
 const std = @import("std");
 const watch = @import("github_pr_watch.zig");
 const parse = @import("github_observation.zig");
@@ -525,19 +526,16 @@ fn pages(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocato
 }
 
 fn validLinks(link: ?[]const u8, pr: watch.PrKey, head: watch.Digest, kind: Kind) bool {
-    const text = link orelse return true;
+    if (link == null) return true;
     var buffer: [512]u8 = undefined;
     const prefix = switch (kind) {
-        .reviews => std.fmt.bufPrint(&buffer, "https://api.github.com/repos/{s}/{s}/pulls/{d}/reviews?", .{ pr.owner, pr.repo, pr.number }),
-        .runs => std.fmt.bufPrint(&buffer, "https://api.github.com/repos/{s}/{s}/commits/{s}/check-runs?", .{ pr.owner, pr.repo, std.fmt.bytesToHex(head, .lower) }),
-        .statuses => std.fmt.bufPrint(&buffer, "https://api.github.com/repos/{s}/{s}/commits/{s}/status?", .{ pr.owner, pr.repo, std.fmt.bytesToHex(head, .lower) }),
+        .reviews => std.fmt.bufPrint(&buffer, "/repos/{s}/{s}/pulls/{d}/reviews?", .{ pr.owner, pr.repo, pr.number }),
+        .runs => std.fmt.bufPrint(&buffer, "/repos/{s}/{s}/commits/{s}/check-runs?", .{ pr.owner, pr.repo, std.fmt.bytesToHex(head, .lower) }),
+        .statuses => std.fmt.bufPrint(&buffer, "/repos/{s}/{s}/commits/{s}/status?", .{ pr.owner, pr.repo, std.fmt.bytesToHex(head, .lower) }),
     } catch return false;
-    var entries = std.mem.splitScalar(u8, text, ',');
-    while (entries.next()) |entry_raw| {
-        const entry = std.mem.trim(u8, entry_raw, " ");
-        if (entry.len < 4 or entry[0] != '<') return false;
-        const end = std.mem.indexOfScalar(u8, entry, '>') orelse return false;
-        const url = entry[1..end];
+    var entries: rest_link.Iterator = .{ .remaining = link };
+    while (entries.next() catch return false) |entry| {
+        const url = entry.target;
         if (!std.mem.startsWith(u8, url, prefix)) return false;
         const query = url[prefix.len..];
         var parts = std.mem.splitScalar(u8, query, '&');
@@ -548,19 +546,13 @@ fn validLinks(link: ?[]const u8, pr: watch.PrKey, head: watch.Digest, kind: Kind
             if (std.mem.eql(u8, part, std.fmt.comptimePrint("per_page={d}", .{watch.observation_page_size})) and !per_page) {
                 per_page = true;
             } else if (std.mem.startsWith(u8, part, "page=") and !page_number) {
-                const number = part[5..];
-                if (number.len == 0) return false;
-                for (number) |c| if (!std.ascii.isDigit(c)) return false;
-                const n = std.fmt.parseInt(u16, number, 10) catch return false;
-                if (n == 0) return false;
+                _ = rest_link.pageNumber(u16, part[5..]) orelse return false;
                 page_number = true;
             } else if (kind == .runs and std.mem.eql(u8, part, "filter=all") and !all_runs) {
                 all_runs = true;
             } else return false;
         }
         if (!per_page or !page_number or (kind == .runs and !all_runs)) return false;
-        const rel = std.mem.trim(u8, entry[end + 1 ..], " ");
-        if (!std.mem.eql(u8, rel, "; rel=\"next\"") and !std.mem.eql(u8, rel, "; rel=\"last\"") and !std.mem.eql(u8, rel, "; rel=\"prev\"") and !std.mem.eql(u8, rel, "; rel=\"first\"")) return false;
     }
     return true;
 }

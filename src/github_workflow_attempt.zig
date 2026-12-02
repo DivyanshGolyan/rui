@@ -191,7 +191,8 @@ pub const Run = struct {
         var identity = Identity.of(self, watched);
         if (saved) |known| {
             if (known.isRevoked()) return .rejected;
-            if (known.run != identity.run or !std.mem.eql(u8, &known.digest, &identity.digest)) return .conflict;
+            // A reply for another immutable identity is not evidence about this run.
+            if (known.run != identity.run or !std.mem.eql(u8, &known.digest, &identity.digest)) return .rejected;
             identity = known;
         }
 

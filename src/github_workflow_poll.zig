@@ -1,6 +1,7 @@
 const std = @import("std");
 const watch = @import("github_pr_watch.zig");
 const workflow = @import("github_workflow_attempt.zig");
+const rest_link = @import("github_rest_link.zig");
 const requests = @import("github_workflow_requests.zig");
 
 pub const Read = requests.Read;
@@ -48,6 +49,33 @@ pub const State = struct {
         self.confirmed[self.len] = entry;
         self.len += 1;
     }
+
+    fn admit(self: *State, run: workflow.Run, attribution: workflow.Attribution, incomplete: *bool) ?workflow.Attempt {
+        switch (attribution) {
+            .attributed => |confirmed| {
+                self.remember(confirmed);
+                return run.attempt;
+            },
+            .unavailable => incomplete.* = true,
+            .conflict => self.revoke(run.attempt.key.run),
+            .rejected => {},
+        }
+        return null;
+    }
+
+    fn isRevoked(self: *const State, run: workflow.RunId) bool {
+        return if (self.identity(run)) |saved| saved.isRevoked() else false;
+    }
+
+    fn retainAttributed(self: *const State, rows: []workflow.Attempt) usize {
+        var kept: usize = 0;
+        for (rows) |attempt| {
+            if (self.isRevoked(attempt.key.run)) continue;
+            rows[kept] = attempt;
+            kept += 1;
+        }
+        return kept;
+    }
 };
 
 const partial: Sample = .{};
@@ -78,7 +106,8 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
     var expected: ?usize = null;
     var count: usize = 0;
     for (1..watch.observation_page_limit + 1) |page| {
-        const reply = (try reader.read(.{ .rest = .{ .runs = .{ .head = head, .page = @intCast(page) } } })) orelse return partial;
+        const request: requests.Rest = .{ .runs = .{ .head = head, .page = @intCast(page) } };
+        const reply = (try reader.read(.{ .rest = request })) orelse return partial;
         const total = integer(field(reply.value, "total_count")) orelse return partial;
         const rows = array(field(reply.value, "workflow_runs")) orelse return partial;
         if (total > max_rows or rows.len > watch.observation_page_size or count + rows.len > total) return partial;
@@ -88,7 +117,7 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
             discovered = try a.alloc(workflow.Run, @intCast(total));
             expected = total;
         }
-        const more = nextPage(reply.link, page) orelse return partial;
+        const more = (try nextPage(a, reply.link, request, pr, watched.key.base_repo, page)) orelse return partial;
         if (more != (count + rows.len < total) or (more and rows.len != watch.observation_page_size)) return partial;
         for (rows) |row| {
             const run = (workflow.Run.parse(a, row) catch |err| switch (err) {
@@ -106,20 +135,15 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
         }
     }
     if (!list_complete) return partial;
-    var proof: Proof = .{};
+    var proof: Proof = .{ .pr = pr };
     var attribution_incomplete = false;
     const current = try a.alloc(workflow.Attempt, count);
     var current_len: usize = 0;
     for (discovered[0..count]) |run| {
-        switch (try proof.attribute(a, reader, run, watched, pull.head.repo.owner.login, state.identity(run.attempt.key.run))) {
-            .attributed => |identity| {
-                state.remember(identity);
-                current[current_len] = run.attempt;
-                current_len += 1;
-            },
-            .unavailable => attribution_incomplete = true,
-            .conflict => state.revoke(run.attempt.key.run),
-            .rejected => {},
+        const attribution = try proof.attribute(a, reader, run, watched, pull.head.repo.owner.login, state.identity(run.attempt.key.run));
+        if (state.admit(run, attribution, &attribution_incomplete)) |attempt| {
+            current[current_len] = attempt;
+            current_len += 1;
         }
     }
     // A proof gap withholds only the affected rows. Discovery still supports exact retries.
@@ -139,21 +163,21 @@ pub fn sample(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, head: watc
             error.OutOfMemory => return err,
         }) orelse continue;
         if (!std.meta.eql(prior.attempt.key, key) or prior.attempt.status != .completed) continue;
-        switch (try proof.attribute(a, reader, prior, watched, pull.head.repo.owner.login, identity)) {
-            .attributed => |confirmed| {
-                state.remember(confirmed);
-                exact[exact_len] = prior.attempt;
-                exact_len += 1;
-            },
-            .unavailable => attribution_incomplete = true,
-            .conflict, .rejected => {},
+        const attribution = try proof.attribute(a, reader, prior, watched, pull.head.repo.owner.login, identity);
+        if (state.admit(prior, attribution, &attribution_incomplete)) |attempt| {
+            exact[exact_len] = attempt;
+            exact_len += 1;
         }
     }
+    // An exact reply can contradict an attribution tentatively accepted above.
+    current_len = state.retainAttributed(current[0..current_len]);
+    exact_len = state.retainAttributed(exact[0..exact_len]);
     state.rotation +%= exact_limit;
     return .{ .coverage = .complete, .attribution_incomplete = attribution_incomplete, .current = current[0..current_len], .exact = exact[0..exact_len] };
 }
 
 const Proof = struct {
+    pr: watch.PrKey,
     evidence: workflow.Evidence = .{},
     rollup_read: bool = false,
     candidates_read: bool = false,
@@ -167,21 +191,22 @@ const Proof = struct {
         }
         if (decision == .unavailable and decision.unavailable == .candidates and !self.candidates_read) {
             self.candidates_read = true;
-            if (try candidates(a, reader, watched, owner)) |items| self.evidence.candidates = .{ .complete = items };
+            if (try candidates(a, reader, self.pr, watched, owner)) |items| self.evidence.candidates = .{ .complete = items };
             decision = run.attribute(watched, saved, self.evidence);
         }
         return decision;
     }
 };
 
-fn candidates(a: std.mem.Allocator, reader: anytype, watched: workflow.Pull, owner: []const u8) !?[]const workflow.Candidate {
+fn candidates(a: std.mem.Allocator, reader: anytype, pr: watch.PrKey, watched: workflow.Pull, owner: []const u8) !?[]const workflow.Candidate {
     var result: []workflow.Candidate = &.{};
     var len: usize = 0;
     for (1..watch.observation_page_limit + 1) |page| {
-        const reply = (try reader.read(.{ .rest = .{ .candidates = .{ .source_owner = owner, .source_ref = watched.source_ref, .page = @intCast(page) } } })) orelse return null;
+        const request: requests.Rest = .{ .candidates = .{ .source_owner = owner, .source_ref = watched.source_ref, .page = @intCast(page) } };
+        const reply = (try reader.read(.{ .rest = request })) orelse return null;
         const rows = array(reply.value) orelse return null;
         if (rows.len > watch.observation_page_size) return null;
-        const more = nextPage(reply.link, page) orelse return null;
+        const more = (try nextPage(a, reply.link, request, pr, watched.key.base_repo, page)) orelse return null;
         if (more and rows.len != watch.observation_page_size) return null;
         if (page == 1) result = try a.alloc(workflow.Candidate, if (rows.len == watch.observation_page_size) max_rows else rows.len);
         for (rows) |row| {
@@ -278,40 +303,97 @@ fn matchesHead(value: Value, digest: watch.Digest) bool {
 }
 
 // Link supplies continuation evidence only. All requests are independently serialized.
-fn nextPage(header: ?[]const u8, current: usize) ?bool {
-    var entries = std.mem.splitScalar(u8, header orelse return false, ',');
+fn nextPage(a: std.mem.Allocator, header: ?[]const u8, request: requests.Rest, pr: watch.PrKey, base_repo: workflow.RepoId, current: usize) !?bool {
+    if (header == null) return false;
+    const path = request.path(a, pr) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer a.free(path);
+    const query_start = std.mem.indexOfScalar(u8, path, '?') orelse return null;
+    const named = path[0..query_start];
+    const repo_end = "/repos/".len + pr.owner.len + 1 + pr.repo.len;
+    var canonical_buffer: ["/repositories/".len + 20]u8 = undefined;
+    const canonical = std.fmt.bufPrint(&canonical_buffer, "/repositories/{d}", .{@backingInt(base_repo)}) catch unreachable;
+    const operation = named[repo_end..];
+    var entries: rest_link.Iterator = .{ .remaining = header };
     var next = false;
     var later_last = false;
-    while (entries.next()) |raw| {
-        const entry = std.mem.trim(u8, raw, " ");
-        const end = std.mem.indexOfScalar(u8, entry, '>') orelse return null;
-        if (!std.mem.startsWith(u8, entry, "<https://api.github.com/") or end <= "<https://api.github.com/".len) return null;
-        const rel = entry[end + 1 ..];
-        const is_next = std.mem.eql(u8, rel, "; rel=\"next\"");
-        const is_last = std.mem.eql(u8, rel, "; rel=\"last\"");
-        if (!is_next and !is_last) {
-            if (!std.mem.eql(u8, rel, "; rel=\"prev\"") and !std.mem.eql(u8, rel, "; rel=\"first\"")) return null;
-            continue;
-        }
-        const query = std.mem.indexOfScalar(u8, entry[0..end], '?') orelse return null;
-        var parts = std.mem.splitScalar(u8, entry[query + 1 .. end], '&');
-        var page: ?usize = null;
-        while (parts.next()) |part| {
-            if (!std.mem.startsWith(u8, part, "page=")) continue;
-            if (page != null) return null;
-            page = std.fmt.parseUnsigned(usize, part[5..], 10) catch return null;
-        }
-        const number = page orelse return null;
-        if (is_next) {
-            if (next or number != current + 1) return null;
-            next = true;
-        } else {
-            if (number < current) return null;
-            later_last = later_last or number > current;
+    while (entries.next() catch return null) |entry| {
+        const query = std.mem.indexOfScalar(u8, entry.target, '?') orelse return null;
+        const endpoint = entry.target[0..query];
+        const repo = std.mem.cutSuffix(u8, endpoint, operation) orelse return null;
+        const named_repo = std.mem.cutPrefix(u8, repo, "/repos/");
+        const same_repo = if (named_repo) |name|
+            std.ascii.eqlIgnoreCase(name, named["/repos/".len..repo_end])
+        else
+            @backingInt(base_repo) != 0 and std.mem.eql(u8, repo, canonical);
+        if (!same_repo) return null;
+        const number = matchingPage(entry.target[query + 1 ..], path[query_start + 1 ..]) orelse return null;
+        switch (entry.relation) {
+            .next => {
+                if (next or number != current + 1) return null;
+                next = true;
+            },
+            .last => {
+                if (number < current) return null;
+                later_last = later_last or number > current;
+            },
+            .prev, .first => {},
         }
     }
     if (later_last and !next) return null;
     return next;
+}
+
+fn matchingPage(query: []const u8, expected: []const u8) ?usize {
+    var parts = std.mem.splitScalar(u8, query, '&');
+    var page: ?usize = null;
+    var seen: u8 = 0;
+    while (parts.next()) |part| {
+        if (std.mem.startsWith(u8, part, "page=")) {
+            if (page != null) return null;
+            page = rest_link.pageNumber(usize, part[5..]) orelse return null;
+            continue;
+        }
+        var filters = std.mem.splitScalar(u8, expected, '&');
+        var mask: u8 = 1;
+        while (filters.next()) |filter| : (mask <<= 1) {
+            if (std.mem.startsWith(u8, filter, "page=")) continue;
+            if (!matchingFilter(part, filter)) continue;
+            if (seen & mask != 0) return null;
+            seen |= mask;
+            break;
+        } else return null;
+    }
+    // With page excluded, every remaining expected parameter has an ampersand.
+    return if (@popCount(seen) == std.mem.count(u8, expected, "&")) page else null;
+}
+
+fn matchingFilter(actual: []const u8, expected: []const u8) bool {
+    const head = "head=";
+    if (!std.mem.startsWith(u8, expected, head)) return std.mem.eql(u8, actual, expected);
+    if (!std.mem.startsWith(u8, actual, head)) return false;
+    // GitHub can re-encode the head owner/ref value when it generates a Link.
+    var actual_value = actual[head.len..];
+    var expected_value = expected[head.len..];
+    while (actual_value.len != 0 and expected_value.len != 0) {
+        const actual_byte = queryByte(&actual_value) orelse return false;
+        const expected_byte = queryByte(&expected_value) orelse return false;
+        if (actual_byte != expected_byte) return false;
+    }
+    return actual_value.len == 0 and expected_value.len == 0;
+}
+
+fn queryByte(value: *[]const u8) ?u8 {
+    const first = value.*[0];
+    value.* = value.*[1..];
+    if (first != '%') return if (first == '+') ' ' else first;
+    if (value.*.len < 2) return null;
+    const high = std.fmt.charToDigit(value.*[0], 16) catch return null;
+    const low = std.fmt.charToDigit(value.*[1], 16) catch return null;
+    value.* = value.*[2..];
+    return high * 16 + low;
 }
 
 const poll_test_sha = "0123456789abcdef0123456789abcdef01234567";
@@ -329,8 +411,11 @@ const poll_test_run_identity =
 ;
 const poll_test_run = "{\"id\":46859965472" ++ poll_test_run_identity ++ poll_test_sha ++ "\",\"pull_requests\":[],";
 const poll_test_other = "{\"id\":46859965473" ++ poll_test_run_identity ++ poll_test_sha ++ "\",\"pull_requests\":[],\"run_attempt\":1,\"status\":\"queued\",\"conclusion\":null}";
-const poll_test_explicit = "{\"id\":46859965472" ++ poll_test_run_identity ++ poll_test_sha ++
-    "\",\"pull_requests\":[{\"number\":2736,\"base\":{\"repo\":{\"id\":10}},\"head\":{\"repo\":{\"id\":20},\"ref\":\"feature\",\"sha\":\"" ++ poll_test_sha ++ "\"}}],";
+fn pollTestAssociation(comptime number: []const u8) []const u8 {
+    return "{\"id\":46859965472" ++ poll_test_run_identity ++ poll_test_sha ++
+        "\",\"pull_requests\":[{\"number\":" ++ number ++ ",\"base\":{\"repo\":{\"id\":10}},\"head\":{\"repo\":{\"id\":20},\"ref\":\"feature\",\"sha\":\"" ++ poll_test_sha ++ "\"}}],";
+}
+const poll_test_explicit = pollTestAssociation("2736");
 const poll_test_first = poll_test_run ++ "\"run_attempt\":1,\"status\":\"in_progress\",\"conclusion\":null}";
 const poll_test_second = poll_test_run ++ "\"run_attempt\":2,\"status\":\"completed\",\"conclusion\":\"success\"}";
 const poll_test_exact = poll_test_run ++ "\"run_attempt\":1,\"status\":\"completed\",\"conclusion\":\"failure\"}";
@@ -340,6 +425,7 @@ const PollFixture = struct {
     scratch: std.mem.Allocator,
     runs: []const u8 = poll_test_first,
     run_count: usize = 1,
+    run_link: ?[]const u8 = null,
     rollup_response: ?[]const u8 = poll_test_rollup,
     candidate_rows: ?[]const u8 = "[" ++ poll_test_candidate ++ "]",
     candidate_link: ?[]const u8 = null,
@@ -373,9 +459,52 @@ const PollFixture = struct {
                 },
             },
         };
-        return .{ .value = try std.json.parseFromSliceLeaky(Value, self.scratch, bytes, .{}), .link = if (request == .rest and request.rest == .candidates and request.rest.candidates.page == 1) self.candidate_link else null };
+        const link = switch (request) {
+            .rollup => null,
+            .rest => |rest| switch (rest) {
+                .runs => self.run_link,
+                .candidates => |page| if (page.page == 1) self.candidate_link else null,
+                .exact_attempt => null,
+            },
+        };
+        return .{ .value = try std.json.parseFromSliceLeaky(Value, self.scratch, bytes, .{}), .link = link };
     }
 };
+
+test "PRW-ACTIONS run discovery requires links scoped to its REST request" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const pr: watch.PrKey = .{ .owner = "base", .repo = "repo", .number = 2736 };
+    const head = try workflow.sha(poll_test_sha);
+    const pull = try std.json.parseFromSliceLeaky(Value, a, poll_test_pull, .{});
+    const tracker: watch.AttemptTracker = .{};
+    const filters = "?event=pull_request&head_sha=" ++ poll_test_sha ++ "&per_page=100&page=1";
+    const canonical = "<https://api.github.com/repositories/10/actions/runs" ++ filters ++ ">; rel=\"last\"";
+    for ([_][]const u8{
+        "<https://api.github.com/repositories/20/actions/runs" ++ filters ++ ">; rel=\"last\"",
+        "<https://api.github.com/repos/base/other/actions/runs" ++ filters ++ ">; rel=\"last\"",
+        "<https://api.github.com/repositories/10/pulls" ++ filters ++ ">; rel=\"last\"",
+        "<https://api.github.com/repositories/10/actions/runs" ++ filters ++ "&page=2>; rel=\"last\"",
+        "<https://api.github.com/repositories/10/actions/runs?event=pull_request&head_sha=" ++ poll_test_sha ++ "&per_page=30&page=1>; rel=\"last\"",
+        "<https://api.github.com/repositories/10/actions/runs?event=push&head_sha=" ++ poll_test_sha ++ "&per_page=100&page=1>; rel=\"last\"",
+        "<https://api.github.com/repositories/10/actions/runs?event=pull_request&head_sha=0000000000000000000000000000000000000000&per_page=100&page=1>; rel=\"last\"",
+        canonical ++ ", <https://api.github.com/repositories/20/actions/runs" ++ filters ++ ">; rel=\"first\"",
+    }) |link| {
+        var state: State = .{};
+        var fixture: PollFixture = .{ .scratch = a, .run_link = link };
+        const result = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+        try std.testing.expectEqual(.partial, result.coverage);
+        try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
+    }
+    for ([_][]const u8{ canonical, "<https://api.github.com/repos/Base/Repo/actions/runs" ++ filters ++ ">; rel=\"last\"" }) |link| {
+        var state: State = .{};
+        var fixture: PollFixture = .{ .scratch = a, .run_link = link };
+        const result = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+        try std.testing.expectEqual(.complete, result.coverage);
+        try std.testing.expectEqual(@as(usize, 1), result.current.len);
+    }
+}
 
 test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves only owed exact attempts" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -390,7 +519,7 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
     const events = try a.create([max_rows]workflow.Attempt);
     for ([_]struct { rows: []const u8, link: ?[]const u8 }{
         .{ .rows = "[" ++ poll_test_candidate ++ "," ++ poll_test_competitor ++ "]", .link = null },
-        .{ .rows = "[" ++ poll_test_candidate ++ "]", .link = "<https://api.github.com/repositories/10/pulls?page=2>; rel=\"next\"" },
+        .{ .rows = "[" ++ poll_test_candidate ++ "]", .link = "<https://api.github.com/repositories/10/pulls?head=fork%3Afeature&state=all&per_page=100&page=2>; rel=\"next\"" },
     }) |scenario| {
         fixture.candidate_rows = scenario.rows;
         fixture.candidate_link = scenario.link;
@@ -406,7 +535,20 @@ test "PRW-ACTIONS fetch shares proof, refuses ambiguous histories and resolves o
     }
     try page.writer.writeByte(']');
     fixture.candidate_rows = page.written();
-    fixture.candidate_link = "<https://api.github.com/repositories/10/pulls?page=2>; rel=\"next\"";
+    fixture.second_candidate_rows = "[]";
+    for ([_][]const u8{
+        "<https://api.github.com/repositories/20/pulls?head=fork%3Afeature&state=all&per_page=100&page=2>; rel=\"next\"",
+        "<https://api.github.com/repositories/10/pulls?head=fork%3AFeature&state=all&per_page=100&page=2>; rel=\"next\"",
+        "<https://api.github.com/repositories/10/pulls?head=fork%3Afeature&state=open&per_page=100&page=2>; rel=\"next\"",
+    }) |link| {
+        fixture.calls = @splat(0);
+        fixture.candidate_link = link;
+        const result = try sample(a, &fixture, pr, head, pull, &state, &tracker);
+        try std.testing.expectEqual(@as(usize, 0), result.current.len);
+        try std.testing.expect(result.attribution_incomplete);
+        try std.testing.expectEqual(@as(usize, 1), fixture.calls[2]);
+    }
+    fixture.candidate_link = "<https://api.github.com/repositories/10/pulls?head=fork%3afeature&state=all&per_page=100&page=2>; rel=\"next\"";
     fixture.second_candidate_rows = "[" ++ poll_test_competitor ++ "]";
     const late_competitor = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual(@as(usize, 0), late_competitor.current.len);
@@ -511,4 +653,41 @@ test "PRW-ACTIONS fetch keeps validated rows when empty associations need unavai
     fixture.calls = @splat(0);
     _ = try sample(a, &fixture, pr, head, pull, &state, &tracker);
     try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
+}
+
+test "PRW-ACTIONS contradictory matching list or exact replies revoke prior corroboration" {
+    const watched: watch.PrKey = .{ .owner = "base", .repo = "repo", .number = 2736 };
+    const head = try workflow.sha(poll_test_sha);
+    for ([_]bool{ false, true }) |from_exact| {
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const pull = try std.json.parseFromSliceLeaky(Value, a, poll_test_pull, .{});
+        const tracker = try a.create(watch.AttemptTracker);
+        tracker.init();
+        const state = try a.create(State);
+        state.init();
+        var fixture: PollFixture = .{ .scratch = a };
+        const first = try sample(a, &fixture, watched, head, pull, state, tracker);
+        try std.testing.expectEqual(@as(usize, 1), first.current.len);
+        var events: [2]workflow.Attempt = undefined;
+        _ = try tracker.observe(head, first.coverage, first.current, first.exact, &events);
+
+        fixture.calls = @splat(0);
+        const wrong_link = comptime pollTestAssociation("2737");
+        fixture.runs = if (from_exact) poll_test_second else wrong_link ++ "\"run_attempt\":2,\"status\":\"completed\",\"conclusion\":\"success\"}";
+        fixture.exact_response = if (from_exact) wrong_link ++ "\"run_attempt\":1,\"status\":\"completed\",\"conclusion\":\"failure\"}" else null;
+        const contradicted = try sample(a, &fixture, watched, head, pull, state, tracker);
+        try std.testing.expectEqual(@as(usize, if (from_exact) 1 else 0), fixture.calls[3]);
+        try std.testing.expectEqual(@as(usize, 0), contradicted.current.len);
+        try std.testing.expectEqual(@as(usize, 0), contradicted.exact.len);
+
+        fixture.calls = @splat(0);
+        fixture.runs = poll_test_second;
+        fixture.exact_response = poll_test_exact;
+        const withheld = try sample(a, &fixture, watched, head, pull, state, tracker);
+        try std.testing.expectEqual(@as(usize, 0), withheld.current.len);
+        try std.testing.expectEqual(@as(usize, 0), withheld.exact.len);
+        try std.testing.expectEqual([4]usize{ 1, 0, 0, 0 }, fixture.calls);
+    }
 }
