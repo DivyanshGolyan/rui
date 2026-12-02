@@ -330,6 +330,7 @@ class TerminalProcessTest(unittest.TestCase):
         predicate = keyed.call_args.args[2]
         listed = "     Chats  Archived\n     Settings"
         self.assertTrue(predicate(listed, 0, 0))
+        self.assertTrue(predicate("╭──── Chats  Archived ── + ─╮\n╰──── Settings ──── 14 MB ─╯", 0, 0))
         self.assertFalse(predicate(listed.replace("Settings", ""), 0, 0))
         box = composer_drawing(30, ["draft"], "low")
         self.assertFalse(predicate(listed + "\n" + "\n".join(box), 0, 3))

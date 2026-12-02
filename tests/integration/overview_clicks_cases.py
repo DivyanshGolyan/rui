@@ -7,7 +7,7 @@ import threading
 import model_fixture as fixture
 from host_process import wait_for
 from overview_fixture import world
-from terminal_screen import chat_footer_shown, names_chat
+from terminal_screen import card_inside, chat_footer_shown, names_chat
 
 MODEL = "gpt-6-luna"
 WIDTH = 99
@@ -50,7 +50,8 @@ def finished(report):
 
 
 def row_of(frame, label):
-    found = [n + 1 for n, line in enumerate(frame.split("\n")) if re.match(rf"   . (?:  )*{re.escape(label)}( |$)", line)]
+    found = [n + 1 for n, line in enumerate(frame.split("\n"))
+             if re.match(rf"   . (?:  )*{re.escape(label)}( |$)", card_inside(line))]
     assert len(found) == 1, (label, found, frame)
     return found[0]
 
@@ -132,10 +133,11 @@ def opening_and_views():
             assert all(stale not in panel for stale in ("/help", "Commands", "Marks", "Esc returns", "Ctrl-X twice")), panel
             under = panel.split("\n")[alpha_row - 1]
             edges = [col for col, char in enumerate(under) if char in "\u2595\u258f\u2506|"]
-            assert len(edges) == 2 and "alpha" in under[:edges[0]], (under, panel)
+            # The panel covers the name's last letter now that the card's side takes column 0.
+            assert len(edges) == 2 and "alph" in under[:edges[0]], (under, panel)
             inside = under[edges[0] + 1:edges[1]]
             assert inside.strip(), (under, panel)
-            screen.click(under.index("alpha") + 1, alpha_row)
+            screen.click(under.index("alph") + 1, alpha_row)
             screen.click(edges[0] + 1 + len(inside) - len(inside.lstrip()) + 1, alpha_row)
             screen.keys(b"\x1b")
             settings = screen.wait(lambda frame: "Notifications" in frame and "Version" in frame, "Esc closes only Keys after inert clicks")
@@ -160,14 +162,14 @@ def flat_list():
         with w.overview(columns=WIDTH, rows=30) as screen:
             listed = screen.wait(lambda frame: all(f"   {label}" in frame for label in peers_by_label),
                                  "every finished peer without folding")
-            lines = listed.split("\n")
+            lines = [card_inside(line) for line in listed.split("\n")]
             assert any(re.fullmatch(r"     (?:lead|peer-[0-6]) +(?:now|\d+[mhd])", line) for line in lines), listed
             assert not any(re.fullmatch(r"   \S.* · \d+", line) for line in lines), listed
             assert " more" not in listed, listed
             click_new_chat(screen, listed)
             screen.wait(lambda frame: "What shall we work on?" in frame and not is_overview(frame), "New Session opens chat")
             listed = back_to_overview(screen, *peers_by_label)
-            lines = listed.split("\n")
+            lines = [card_inside(line) for line in listed.split("\n")]
             # Nesting is indent only: no guide glyph, and the mark moves in two cells with its name.
             assert all(re.match(r"     [^│╰] peer-[0-6] ", lines[row_of(listed, peer) - 1]) for peer in peers_by_label), listed
             label = max(peers_by_label, key=lambda peer: row_of(listed, peer))

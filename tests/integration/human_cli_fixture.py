@@ -208,9 +208,15 @@ def settings_dialog_open(frame):
     return any(dialog_content(row).split() == ["Settings", "esc"] for row in frame.split("\n"))
 
 
+def _list_edge(row):
+    """A list row without the list card's corners, sides and edge line, so the tabs and Settings read alike either way."""
+    return row.strip().strip("╭╮╰╯│|+").strip("─- ")
+
+
 def overview_title(frame):
-    return ("     Chats  Archived" in frame and "     Settings" in frame and "What shall we work on?" not in frame
-            and not settings_dialog_open(frame))
+    rows = [_list_edge(row) for row in frame.split("\n")]
+    return (any(row.startswith("Chats  Archived") for row in rows) and any(row.startswith("Settings") for row in rows)
+            and "What shall we work on?" not in frame and not settings_dialog_open(frame))
 
 
 def overview_frame(master, accept, keys=b"", timeout=15, *, ready=True):
