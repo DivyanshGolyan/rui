@@ -268,8 +268,15 @@ def cmd_build(args):
             # The recorded source is the checkout every compile for this build ran in, the first build and any later
             # upgrade actor alike, even when this call named another clean checkout of the same commit.
             compiled_in = pathlib.Path(record["source"])
-            for scratch in (".zig-cache", "zig-out"):
-                shutil.rmtree(compiled_in / scratch, ignore_errors=True)
+            for scratch in (compiled_in / ".zig-cache", compiled_in / "zig-out"):
+                if not scratch.exists():
+                    continue
+                try:
+                    shutil.rmtree(scratch)
+                except OSError as error:
+                    # The copied build is complete and usable; only the disk saving is lost, so say so and go on.
+                    print(f"verify-rui: warning: could not remove build scratch {scratch}: {error}; delete it by hand",
+                          file=sys.stderr)
         manifest.write_text(json.dumps(record, indent=1) + "\n")
         print(json.dumps(record, indent=1))
 

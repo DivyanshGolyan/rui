@@ -1946,6 +1946,19 @@ while True:
                 self.assertTrue(Path(manifest["upgrade_actor"]["binary"]).exists())
                 self.assertEqual(leftovers(), [], "a cached --upgrade build drops the scratch its actor compile made")
 
+                # A cached request with nothing to drop is quiet; scratch that cannot be removed is reported and the
+                # usable build still succeeds.
+                args.upgrade = False
+                with contextlib.redirect_stderr(io.StringIO()) as quiet:
+                    build(args)
+                self.assertEqual(quiet.getvalue(), "")
+                (source / ".zig-cache").write_bytes(b"not a directory")
+                with contextlib.redirect_stderr(io.StringIO()) as noisy:
+                    build(args)
+                self.assertIn(f"could not remove build scratch {source / '.zig-cache'}", noisy.getvalue())
+                self.assertTrue(manifest_path.exists())
+                self.assertTrue(Path(manifest["binary"]).exists())
+
     def test_screen_dependent_commands_refuse_before_opening_terminal(self):
         for name, args in (("cmd_term", types.SimpleNamespace(run="unused", no_tap=False)),
                            ("cmd_wait", types.SimpleNamespace(run="unused"))):
