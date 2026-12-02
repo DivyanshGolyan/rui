@@ -500,8 +500,8 @@ test "SUI-237 the chrome draws its status, facts and marker in its caps' styles 
 
         const quiet = widget_style.of(caps, .{ .colour = .quiet });
         const selected = widget_style.of(caps, .{ .colour = .normal, .background = .selection });
-        var lit = quiet;
-        lit.reverse = true;
+        var underlined = quiet;
+        underlined.ul_style = .single;
         try std.testing.expectEqual(focused == .back, self.facts.back.focused);
         try std.testing.expectEqual(focused == .info, self.info.focused);
         try std.testing.expectEqual(focused == .latest, self.marker.focused);
@@ -510,16 +510,16 @@ test "SUI-237 the chrome draws its status, facts and marker in its caps' styles 
         try std.testing.expectEqual(focused == .stop, self.status.stop.focused);
         try std.testing.expect(!self.facts.model.focused and !self.facts.effort.focused);
 
-        try std.testing.expectEqualDeep(if (focused == .back) lit else quiet, Found.find(frame, self.facts.back.widget()).?.readCell(0, 0).style);
-        try std.testing.expectEqualDeep(if (focused == .details) lit else quiet, Found.find(frame, self.details.widget()).?.readCell(0, 0).style);
-        try std.testing.expectEqualDeep(if (focused == .needs) lit else quiet, Found.find(frame, self.status.key.widget()).?.readCell(0, 0).style);
-        try std.testing.expectEqualDeep(if (focused == .stop) lit else quiet, Found.find(frame, self.status.stop.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .back) underlined else quiet, Found.find(frame, self.facts.back.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .details) underlined else quiet, Found.find(frame, self.details.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .needs) underlined else quiet, Found.find(frame, self.status.key.widget()).?.readCell(0, 0).style);
+        try std.testing.expectEqualDeep(if (focused == .stop) underlined else quiet, Found.find(frame, self.status.stop.widget()).?.readCell(0, 0).style);
         try std.testing.expectEqualDeep(if (footer == .model) selected else quiet, Found.find(frame, self.facts.model.widget()).?.readCell(0, 0).style);
         try std.testing.expectEqualDeep(if (footer == .effort) selected else quiet, Found.find(frame, self.facts.effort.widget()).?.readCell(0, 0).style);
         try std.testing.expectEqual(browsing, Found.find(frame, self.marker.widget()) != null);
-        // The marker draws reversed whether or not it holds focus, and the info chip is a click target with no cells of its own,
+        // The marker draws reversed whether or not it holds focus (its focus is an underline), and the info chip is a click target with no cells of its own,
         // so their focus is visible only through the chip state the focus ring reads.
-        if (browsing) try std.testing.expectEqualDeep(vaxis.Style{ .reverse = true }, Found.find(frame, self.marker.widget()).?.readCell(0, 0).style);
+        if (browsing) try std.testing.expectEqualDeep(vaxis.Style{ .reverse = true, .ul_style = if (focused == .latest) .single else .off }, Found.find(frame, self.marker.widget()).?.readCell(0, 0).style);
         try std.testing.expect(Found.find(frame, self.info.widget()) == null);
     };
 }
