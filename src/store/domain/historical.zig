@@ -1015,7 +1015,7 @@ noinline fn answerQuestion(self: *Store, page: *RequestPage, question: RequestPa
             try @call(.never_inline, Store.recordPrefixSeal, .{ self, page.binding, seal });
             break :answer .record_seal;
         },
-        .content => |content| .{ .content = try @call(.never_inline, content_domain.readPrepared, .{ self, &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
+        .content => |content| .{ .content = try @call(.never_inline, content_domain.readContent, .{ self, &content.reader.window, content.start, content.destination, content.reader.textWitness() }) },
         .corrupt => return store_core.fence(self, error.CorruptStore),
     };
 }

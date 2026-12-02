@@ -160,7 +160,9 @@ pub const ContentReader = struct {
 
     pub fn read(self: *ContentReader, start: u64, destination: []u8) !usize {
         std.debug.assert(self.active);
-        return readContent(self.store, &self.window, start, destination);
+        const wanted = try self.window.fills(start, destination);
+        self.window.prepareRead(start, wanted);
+        return readContent(self.store, &self.window, start, destination[0..wanted], null);
     }
 
     pub fn readWithAccess(self: *ContentReader, a: anytype, start: u64, destination: []u8) !usize {
@@ -339,13 +341,7 @@ pub const DigestWitness = struct {
     }
 };
 
-fn readContent(self: *Store, window: *ContentWindow, start: u64, destination: []u8) !usize {
-    const wanted = try window.fills(start, destination);
-    window.prepareRead(start, wanted);
-    return readPrepared(self, window, start, destination[0..wanted], null);
-}
-
-pub fn readPrepared(self: *Store, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !usize {
+pub fn readContent(self: *Store, window: *ContentWindow, start: u64, destination: []u8, witness: ?DigestWitness) !usize {
     try self.queue().run(readOwnedContentHeld, .{ self, window, start, destination, witness });
     if (@import("builtin").is_test) _ = self.testing_content_work.read.fetchAdd(destination.len, .monotonic);
     return destination.len;
@@ -356,12 +352,8 @@ fn readOwnedContentHeld(self: *Store, window: *ContentWindow, start: u64, destin
     defer entry.release();
     var a: Access(.read, error{}) = .open(&entry);
     defer a.deinit();
-    try entry.finish(Ordinary.none, readWithWitness(window, &a, start, destination, witness));
-}
-
-fn readWithWitness(window: *ContentWindow, access: *Access(.read, error{}), start: u64, destination: []u8, witness: ?DigestWitness) !void {
-    try window.readHeld(access, start, destination);
-    if (witness) |check| try check.verify(start, destination);
+    try entry.finish(Ordinary.none, window.readHeld(&a, start, destination));
+    if (witness) |check| try entry.finish(Ordinary.none, check.verify(start, destination));
 }
 
 fn readWindow(a: anytype, window: *ContentWindow, start: u64, destination: []u8) !void {
