@@ -7,6 +7,7 @@ const Consent = @import("ActionConsent.zig");
 const Policy = @import("session_consent.zig");
 const input_choice = @import("choice_row.zig");
 const Hover = @import("widgets/Hover.zig");
+const lit = @import("widgets/lit.zig");
 const Self = @This();
 
 consent: *Consent,
@@ -95,10 +96,6 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     return self.drawInput(ctx, null);
 }
 
-fn choiceLook(self: *const Self, highlighted: bool, target: Hover.Rect) input_choice.Look {
-    return if (highlighted) .selected else if (self.hover.contains(target)) .hovered else .plain;
-}
-
 pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std.mem.Allocator.Error!vxfw.Surface {
     const size = ctx.max.size();
     self.choice_row = null;
@@ -137,11 +134,11 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
             target.* = .{ .row = self.choice_row.?, .col = col, .width = @min(span.width, end - col) };
         }
         self.hover.targets = targets;
-        const looks: [2]input_choice.Look = .{
-            self.choiceLook(self.consent.highlight == .allow_once, targets[0]),
-            self.choiceLook(self.consent.highlight == .deny, targets[1]),
+        const controls: [2]lit.Control = .{
+            .{ .cursor = self.consent.highlight == .allow_once, .hovered = self.hover.contains(targets[0]) },
+            .{ .cursor = self.consent.highlight == .deny, .hovered = self.hover.contains(targets[1]) },
         };
-        const choices = input_choice.segments(labels, looks, self.look.style, self.look.hover_style, self.choice_column != 0);
+        const choices = input_choice.segments(labels, controls, self.look.style, self.look.hover_style, self.choice_column != 0);
         _ = window.child(.{ .width = size.width - self.choice_column, .y_off = self.choice_row.?, .height = 1 }).print(&choices, .{ .wrap = .none });
         if (self.consent.draw()) self.ready_pending = true;
     }
@@ -290,6 +287,7 @@ test "PermissionCard hover is quieter than the choice selection and changes neit
         const both = try card.widget().draw(ctx);
         try std.testing.expect(!both.readCell(col, 3).style.reverse);
         try std.testing.expectEqual(vaxis.Style.Underline.single, both.readCell(col, 3).style.ul_style);
+        try std.testing.expectEqual(card.look.hover_style.bg, both.readCell(col, 3).style.bg);
         consent.highlight = before;
         try std.testing.expect(card.hover.pointing);
         try std.testing.expectEqual(before, consent.highlight);
