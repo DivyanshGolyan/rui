@@ -8,7 +8,7 @@ const start_report = @import("start_report.zig");
 const hex_value = @import("hex_value.zig");
 const utf8_validation = @import("utf8_validation.zig");
 const defaults = @import("product_defaults.zig");
-const http = @import("http1/request.zig");
+const http = @import("http1").request;
 const endpoint_value = @import("endpoint_value.zig");
 const mysql_value = @import("mysql_url_value.zig");
 const MysqlValue = mysql_value.ValueWith(max_path_bytes);
@@ -1308,6 +1308,7 @@ fn signInRefusal(settings: *const Settings, served: *const connection.Connection
             if (!std.mem.eql(u8, resolved.url, provider_name.managed_endpoint) and !fixtureEndpoint(settings, resolved.url)) return "base_url";
             if (served.models.list != .catalog) return "models.list";
         },
+        .none => {},
     }
     return null;
 }

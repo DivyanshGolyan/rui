@@ -43,7 +43,7 @@ LINK_TABLE = "build/link_table.json"
 DEPENDENCY_MANIFEST = "build.zig.zon"
 
 MODULES = {
-    "url": "src/url.zig", "mysql_limits": "src/mysql_limits.zig", "os": "src/os/os.zig",
+    "url": "src/url.zig", "http1": "src/http1/http1.zig", "mysql_limits": "src/mysql_limits.zig", "os": "src/os/os.zig",
     "test_poll": "src/testing/poll.zig", "h2": "src/h2/h2.zig", "tls_client": "src/tls_client/tls_client.zig", "rui_client": CALLER, "client": CALLER,
     "mysql_connection": "src/store/wire/mysql_connection.zig", "preferences": "src/preferences.zig",
     "codex_credentials": "src/codex_credentials.zig", "AnswerRenderer": "src/AnswerRenderer.zig",

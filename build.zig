@@ -82,6 +82,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     openapi_emitter.root_module.addImport("url", product.addUrl(b));
+    openapi_emitter.root_module.addImport("http1", product.addHttp1(b));
     openapi_emitter.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
     openapi_emitter.root_module.addImport("transport_environment", product.addTransportEnvironment(b));
     _ = product.useOs(b, openapi_emitter.root_module);

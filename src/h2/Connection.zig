@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const c = @import("h2_c");
 const openssl = @import("tls_client").c;
 const h2 = @import("h2.zig");
@@ -12,46 +11,12 @@ const tls = @import("tls.zig");
 const proxy = @import("proxy.zig");
 const sec_trust = @import("sec_trust.zig");
 const socket_os = @import("os").socket;
-const Clock = @import("Clock.zig");
-const Faults = @import("testing/Faults.zig");
-const Waker = @import("os").Waker;
+const Env = @import("Env.zig");
+const Wire = @import("Wire.zig");
 const Connection = @This();
 
 const lifecycle = @import("connection_state.zig");
 pub const State = lifecycle.State;
-
-pub const Scratch = struct {
-    pub const max_chunks = 256;
-    read_buffer: [h2.read_buffer_bytes]u8,
-    chunks: [max_chunks]Chunk,
-    chunk_count: u16,
-    iovecs: [max_chunks]std.posix.iovec_const,
-
-    pub const Chunk = struct { record: ?*Record, bytes: []const u8 };
-};
-
-pub const Streams = struct {
-    context: *anyopaque,
-    head: *const fn (context: *anyopaque, record: *Record, head: h2.Head) h2.Verdict,
-    deliver: *const fn (context: *anyopaque, record: *Record, iovecs: []std.posix.iovec_const, total: usize) ?policy.Cause,
-    retireBody: *const fn (context: *anyopaque, record: *Record) void,
-    settle: *const fn (context: *anyopaque, record: *Record, settle: policy.Settle) void,
-};
-
-pub const Env = struct {
-    allocator: std.mem.Allocator,
-    clock: *const Clock,
-    waker: *Waker,
-    callbacks: *c.nghttp2_session_callbacks,
-    session_options: *c.nghttp2_option,
-    scratch: *Scratch,
-    tls: *?tls.Context,
-    connect_timeout_ns: u64,
-    stream_capacity: u32,
-    streams: Streams,
-    origins: *[h2.max_endpoints]Origin,
-    faults: if (builtin.is_test) ?*Faults else void = if (builtin.is_test) null else {},
-};
 
 env: *const Env,
 index: u32,
@@ -64,20 +29,17 @@ protocol_failure: bool,
 local_failure: bool,
 poll_slot: u32,
 revents: i16,
-socket: std.posix.fd_t,
+wire: Wire,
 earlier: std.posix.fd_t,
 earlier_revents: i16,
 next_attempt_ns: u64,
 tunnel_sent: u16,
 tunnel_request_len: u16,
 tunnel_answer: proxy.Answer,
-ssl: ?*openssl.SSL,
 uses_lookup: bool,
 address_index: u8,
-tls_wants_write: bool,
 verification: if (sec_trust.enabled) ?*sec_trust.Job else void,
 session: ?*c.nghttp2_session,
-serial: u64,
 streams: u32,
 peer_max_streams: u32,
 goaway_last_stream_id: ?u32,
@@ -118,20 +80,17 @@ pub fn vacant(env: *const Env, index: u32) Connection {
         .local_failure = false,
         .poll_slot = 0,
         .revents = 0,
-        .socket = -1,
+        .wire = Wire.closed_wire,
         .earlier = -1,
         .earlier_revents = 0,
         .next_attempt_ns = 0,
         .tunnel_sent = 0,
         .tunnel_request_len = 0,
         .tunnel_answer = .{},
-        .ssl = null,
         .uses_lookup = false,
         .address_index = 0,
-        .tls_wants_write = false,
         .verification = if (sec_trust.enabled) null else {},
         .session = null,
-        .serial = 0,
         .streams = 0,
         .peer_max_streams = 0,
         .goaway_last_stream_id = null,
@@ -159,8 +118,7 @@ pub fn settingUp(self: *const Connection) bool {
 /// OpenSSL holds decrypted bytes not yet read, which poll cannot see. A
 /// partial record does not count: it waits for the socket like any read.
 pub fn tlsPending(self: *const Connection) bool {
-    const ssl = self.ssl orelse return false;
-    return self.session != null and openssl.SSL_pending(ssl) > 0;
+    return self.session != null and self.wire.pending();
 }
 
 pub fn hasRoom(self: *const Connection) bool {
@@ -183,7 +141,7 @@ pub fn register(self: *Connection, pollfds: []std.c.pollfd, used: usize) usize {
     var count = used;
     const events = self.pollEvents() orelse return count;
     count += 1;
-    pollfds[count] = .{ .fd = self.socket, .events = events, .revents = 0 };
+    pollfds[count] = .{ .fd = self.wire.socket, .events = events, .revents = 0 };
     self.poll_slot = @intCast(count);
     const earlier = self.earlierAttempt() orelse return count;
     count += 1;
@@ -202,9 +160,9 @@ fn pollEvents(self: *const Connection) ?i16 {
         .free, .resolving, .verifying => null,
         .connecting => std.c.POLL.OUT,
         .tunneling => if (self.tunnel_sent < self.tunnel_request_len) std.c.POLL.OUT else std.c.POLL.IN,
-        .handshaking => if (self.tls_wants_write) std.c.POLL.OUT else std.c.POLL.IN,
+        .handshaking => if (self.wire.wants_write) std.c.POLL.OUT else std.c.POLL.IN,
         .awaiting_settings, .ready, .draining => blk: {
-            const write = self.tls_wants_write or self.unsent.len > 0 or c.nghttp2_session_want_write(self.session) != 0;
+            const write = self.wire.wants_write or self.unsent.len > 0 or c.nghttp2_session_want_write(self.session) != 0;
             break :blk if (write) std.c.POLL.IN | std.c.POLL.OUT else std.c.POLL.IN;
         },
     };
@@ -217,10 +175,11 @@ fn originOf(self: *const Connection) *Origin {
 pub fn open(self: *Connection, origin_index: u8, serial: u64) ?Failure {
     std.debug.assert(self.state == .free);
     self.origin = origin_index;
-    self.serial = serial;
+    self.wire.serial = serial;
+    self.wire.faults = self.env.faults;
     self.setup_deadline_ns = self.env.clock.now() +| self.env.connect_timeout_ns;
     const origin = self.originOf();
-    if (origin.target.literal != null) return self.advanceAttempts(false, self.env.clock.now());
+    if (origin.target.pinned.len != 0) return self.advanceAttempts(false, self.env.clock.now());
     self.advance(.resolve);
     if (!origin.lookup.acquire(self.env.waker, origin.target)) return .{ .setup = .local_failure };
     self.uses_lookup = true;
@@ -243,14 +202,14 @@ pub fn advanceConnect(self: *Connection, time: u64) ?Failure {
     var failed = false;
     if (self.earlier >= 0 and self.earlier_revents != 0) {
         if (connectSucceeded(self.earlier)) {
-            std.mem.swap(std.posix.fd_t, &self.socket, &self.earlier);
+            std.mem.swap(std.posix.fd_t, &self.wire.socket, &self.earlier);
             return self.connected();
         }
         self.dropEarlier();
         failed = true;
     }
     if (self.revents != 0) {
-        if (connectSucceeded(self.socket)) return self.connected();
+        if (connectSucceeded(self.wire.socket)) return self.connected();
         self.dropNewest();
         failed = true;
     }
@@ -275,7 +234,7 @@ fn advanceAttempts(self: *Connection, failed: bool, time: u64) ?Failure {
     var refused = failed;
     while (true) {
         switch (dial_policy.nextAttempt(.{
-            .in_flight = @as(u8, @intFromBool(self.socket >= 0)) + @intFromBool(self.earlier >= 0),
+            .in_flight = @as(u8, @intFromBool(self.wire.socket >= 0)) + @intFromBool(self.earlier >= 0),
             .more_addresses = self.originOf().address(self.address_index) != null,
             .failed = refused,
             .delay_passed = self.next_attempt_ns != 0 and time >= self.next_attempt_ns,
@@ -301,8 +260,8 @@ fn attempt(self: *Connection, time: u64) enum { connected, in_flight, refused, l
     self.next_attempt_ns = if (self.originOf().address(self.address_index) != null) time +| dial_policy.attempt_delay_ns else 0;
     const fd = std.c.socket(address.family, std.c.SOCK.STREAM, 0);
     if (fd < 0) return .local_failure;
-    self.earlier = self.socket;
-    self.socket = fd;
+    self.earlier = self.wire.socket;
+    self.wire.socket = fd;
     if (!socket_os.configure(fd, true)) return .local_failure;
     while (true) {
         switch (std.posix.errno(std.c.connect(fd, @ptrCast(&address.storage), address.length))) {
@@ -323,8 +282,8 @@ fn dropEarlier(self: *Connection) void {
 }
 
 fn dropNewest(self: *Connection) void {
-    closeSocket(self.socket);
-    self.socket = self.earlier;
+    closeSocket(self.wire.socket);
+    self.wire.socket = self.earlier;
     self.earlier = -1;
 }
 
@@ -367,7 +326,7 @@ pub fn continueTunnel(self: *Connection) ?Failure {
     if (self.tunnel_sent < self.tunnel_request_len) {
         var request: [proxy.max_request_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &request);
-        switch (self.writeSome(self.tunnelRequest(&request)[self.tunnel_sent..])) {
+        switch (self.wire.writeSome(self.tunnelRequest(&request)[self.tunnel_sent..])) {
             .bytes => |count| self.tunnel_sent += @intCast(count),
             .again => return null,
             .closed => return .{ .setup = .proxy_failed },
@@ -376,7 +335,7 @@ pub fn continueTunnel(self: *Connection) ?Failure {
     }
     var buffer: [512]u8 = undefined;
     while (true) {
-        const count = switch (self.readSome(&buffer)) {
+        const count = switch (self.wire.readSome(&buffer)) {
             .bytes => |count| count,
             .again => return null,
             .closed => return .{ .setup = .proxy_failed },
@@ -396,15 +355,15 @@ pub fn continueTunnel(self: *Connection) ?Failure {
 fn startTls(self: *Connection) ?Failure {
     const origin = self.originOf();
     const context = &self.env.tls.*.?;
-    self.ssl = context.newSession(self.socket, origin.server_name, if (origin.literal != null) .ip_literal else .dns_name) orelse
+    self.wire.ssl = context.newSession(self.wire.socket, origin.server_name, if (origin.literal != null) .ip_literal else .dns_name) orelse
         return .{ .setup = .local_failure };
     self.advance(.handshake);
     return self.continueHandshake();
 }
 
 pub fn continueHandshake(self: *Connection) ?Failure {
-    const progress = tls.handshake(self.ssl.?);
-    self.noteTls(progress);
+    const progress = tls.handshake(self.wire.ssl.?);
+    self.wire.noteTls(progress);
     switch (progress) {
         .done => {
             if (sec_trust.enabled and self.env.tls.*.?.deferred) return self.startVerification();
@@ -416,11 +375,6 @@ pub fn continueHandshake(self: *Connection) ?Failure {
     return null;
 }
 
-/// The last TLS step decides whether the socket is polled for write.
-fn noteTls(self: *Connection, status: anytype) void {
-    self.tls_wants_write = std.meta.activeTag(status) == .want_write;
-}
-
 /// Latches that the peer broke the protocol, so a later loss reports protocol_error.
 fn violate(self: *Connection) void {
     self.protocol_failure = true;
@@ -429,7 +383,7 @@ fn violate(self: *Connection) void {
 fn startVerification(self: *Connection) ?Failure {
     std.debug.assert(self.verification == null);
     const server_name = self.originOf().server_name;
-    self.verification = sec_trust.Verification.start(self.env.waker, self.ssl.?, server_name) orelse
+    self.verification = sec_trust.Verification.start(self.env.waker, self.wire.ssl.?, server_name) orelse
         return .{ .setup = .local_failure };
     self.advance(.verify);
     return null;
@@ -448,7 +402,7 @@ pub fn finishVerification(self: *Connection) ?Failure {
 }
 
 fn startTrustedSession(self: *Connection) ?Failure {
-    if (!tls.choseH2(self.ssl.?)) return .{ .setup = .h2_refused };
+    if (!tls.choseH2(self.wire.ssl.?)) return .{ .setup = .h2_refused };
     return self.startSession();
 }
 
@@ -599,7 +553,7 @@ fn flush(self: *Connection, only: ?*Record) void {
 
 fn gather(self: *Connection, record: *Record, bytes: []const u8) void {
     const scratch = self.env.scratch;
-    if (scratch.chunk_count == Scratch.max_chunks) self.flush(null);
+    if (scratch.chunk_count == Env.Scratch.max_chunks) self.flush(null);
     scratch.chunks[scratch.chunk_count] = .{ .record = record, .bytes = bytes };
     scratch.chunk_count += 1;
 }
@@ -631,14 +585,14 @@ fn receive(self: *Connection) ReadOutcome {
     const buffer = &self.env.scratch.read_buffer;
     var total: usize = 0;
     while (total < h2.read_allowance_bytes) {
-        const bytes = switch (self.readSome(buffer)) {
+        const bytes = switch (self.wire.readSome(buffer)) {
             .bytes => |count| buffer[0..count],
             .again => return .drained,
             .closed => return self.closedBy(.connection_lost),
         };
         self.last_inbound_ns = self.env.clock.now();
         self.ping_sent_ns = null;
-        if (!self.received_any and self.state == .awaiting_settings and self.ssl == null) {
+        if (!self.received_any and self.state == .awaiting_settings and self.wire.ssl == null) {
             self.received_any = true;
             // An HTTP/1 server answers the preface with a status line; an
             // HTTP/2 one starts with a SETTINGS frame, whose first byte is 0.
@@ -671,7 +625,7 @@ pub fn send(self: *Connection) ?Failure {
             if (packed_len == 0) break;
             self.unsent = data[0..@intCast(packed_len)];
         }
-        switch (self.writeSome(self.unsent)) {
+        switch (self.wire.writeSome(self.unsent)) {
             .bytes => |count| self.unsent = self.unsent[count..],
             .again => return null,
             .closed => return self.failure(.connection_lost),
@@ -680,69 +634,6 @@ pub fn send(self: *Connection) ?Failure {
     if (c.nghttp2_session_want_read(self.session) == 0 and c.nghttp2_session_want_write(self.session) == 0)
         return self.failure(if (self.protocol_failure) .protocol_error else .connection_lost);
     return null;
-}
-
-const Transfer = union(enum) { bytes: usize, again, closed };
-
-fn readSome(self: *Connection, buffer: []u8) Transfer {
-    if (!builtin.is_test) return self.readSocket(buffer);
-    return self.withFaults(.read, buffer, readSocket);
-}
-
-fn writeSome(self: *Connection, bytes: []const u8) Transfer {
-    if (!builtin.is_test) return self.writeSocket(bytes);
-    return self.withFaults(.write, bytes, writeSocket);
-}
-
-fn withFaults(self: *Connection, comptime direction: Faults.Direction, bytes: anytype, transfer: fn (*Connection, @TypeOf(bytes)) Transfer) Transfer {
-    const faults = self.env.faults orelse return transfer(self, bytes);
-    const allowed = switch (faults.admit(self.serial, direction, bytes.len, self.ssl != null)) {
-        .pass => |count| count,
-        .again => return .again,
-        .closed => return .closed,
-    };
-    const result = transfer(self, bytes[0..allowed]);
-    if (result == .bytes) faults.moved(self.serial, direction, result.bytes);
-    return result;
-}
-
-fn readSocket(self: *Connection, buffer: []u8) Transfer {
-    if (self.ssl) |ssl| {
-        const status = tls.read(ssl, buffer);
-        self.noteTls(status);
-        return switch (status) {
-            .bytes => |count| .{ .bytes = count },
-            .want_read, .want_write => .again,
-            .closed => .closed,
-        };
-    }
-    while (true) {
-        const read = std.c.recv(self.socket, buffer.ptr, buffer.len, 0);
-        if (read > 0) return .{ .bytes = @intCast(read) };
-        if (read == 0) return .closed;
-        switch (std.posix.errno(read)) {
-            .AGAIN => return .again,
-            .INTR => continue,
-            else => return .closed,
-        }
-    }
-}
-
-fn writeSocket(self: *Connection, bytes: []const u8) Transfer {
-    if (self.ssl) |ssl| return switch (tls.write(ssl, bytes)) {
-        .bytes => |count| .{ .bytes = count },
-        .want_read, .want_write => .again,
-        .closed => .closed,
-    };
-    while (true) {
-        const sent = std.c.send(self.socket, bytes.ptr, bytes.len, socket_os.send_flags);
-        if (sent >= 0) return .{ .bytes = @intCast(sent) };
-        switch (std.posix.errno(sent)) {
-            .AGAIN => return .again,
-            .INTR => continue,
-            else => return .closed,
-        }
-    }
 }
 
 fn failure(self: *const Connection, cause: policy.Cause) ?Failure {
@@ -771,20 +662,20 @@ pub fn close(self: *Connection, mode: enum { goaway, abrupt }) void {
             if (self.unsent.len == 0 and c.nghttp2_session_terminate_session(session, c.NGHTTP2_NO_ERROR) == 0) {
                 var data: [*c]const u8 = undefined;
                 const packed_len = c.nghttp2_session_mem_send2(session, &data);
-                const goaway_sent = packed_len > 0 and switch (self.writeSome(data[0..@intCast(packed_len)])) {
+                const goaway_sent = packed_len > 0 and switch (self.wire.writeSome(data[0..@intCast(packed_len)])) {
                     .bytes => |count| count == packed_len,
                     .again, .closed => false,
                 };
-                if (goaway_sent) if (self.ssl) |ssl| {
+                if (goaway_sent) if (self.wire.ssl) |ssl| {
                     _ = openssl.SSL_shutdown(ssl);
                 };
             }
         }
         c.nghttp2_session_del(session);
     }
-    if (self.ssl) |ssl| openssl.SSL_free(ssl);
+    if (self.wire.ssl) |ssl| openssl.SSL_free(ssl);
     self.stopUsingLookup();
-    if (self.socket >= 0) closeSocket(self.socket);
+    if (self.wire.socket >= 0) closeSocket(self.wire.socket);
     self.dropEarlier();
     self.releaseHead();
     self.head.fields.deinit(self.env.allocator);

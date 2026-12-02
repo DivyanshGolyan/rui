@@ -2,7 +2,7 @@ const std = @import("std");
 const hs = @import("host_settings.zig");
 const protocol = @import("protocol.zig");
 const api_key = @import("api_key.zig");
-const http = @import("http1/request.zig");
+const http = @import("http1").request;
 
 pub const Server = struct {
     name: protocol.Bounded(hs.max_mcp_name_bytes) = .{},

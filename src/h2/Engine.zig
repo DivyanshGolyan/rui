@@ -6,6 +6,7 @@ const dial_policy = @import("dial_policy.zig");
 const liveness = @import("liveness.zig");
 const Record = @import("Stream.zig");
 const Connection = @import("Connection.zig");
+const Env = @import("Env.zig");
 const Clock = @import("Clock.zig");
 const Origin = @import("Origin.zig");
 const Waker = @import("os").Waker;
@@ -28,14 +29,14 @@ pollfds: []std.c.pollfd,
 timers: Record.List,
 finished: Record.List,
 finished_count: usize,
-scratch: *Connection.Scratch,
+scratch: *Env.Scratch,
 receiver: ?Receiver,
 clock: Clock,
 connection_serial: u64,
 waker: Waker,
 tls_context: ?tls.Context,
 proxy_route: ?Origin.Route,
-env: Connection.Env,
+env: Env,
 
 pub const size = @sizeOf(Engine);
 pub const alignment = @alignOf(Engine);
@@ -71,8 +72,8 @@ pub fn init(self: *Engine, allocator: std.mem.Allocator, io: std.Io, options: h2
     errdefer freeUnwritten(allocator, policy.ConnectionView, views);
     const pollfds = try allocUnwritten(allocator, std.c.pollfd, dial_policy.max_attempts * capacity + 1);
     errdefer freeUnwritten(allocator, std.c.pollfd, pollfds);
-    const scratch = &(try allocUnwritten(allocator, Connection.Scratch, 1))[0];
-    errdefer freeUnwritten(allocator, Connection.Scratch, scratch[0..1]);
+    const scratch = &(try allocUnwritten(allocator, Env.Scratch, 1))[0];
+    errdefer freeUnwritten(allocator, Env.Scratch, scratch[0..1]);
     scratch.chunk_count = 0;
     var waker = try Waker.init();
     errdefer waker.deinit();
@@ -194,7 +195,7 @@ pub fn deinit(self: *Engine) void {
     for (self.endpoints[0..self.endpoint_count]) |endpoint| self.allocator.free(endpoint.url);
     if (self.tls_context) |*context| context.deinit();
     if (self.proxy_route) |*via| via.deinit(self.allocator);
-    freeUnwritten(self.allocator, Connection.Scratch, self.scratch[0..1]);
+    freeUnwritten(self.allocator, Env.Scratch, self.scratch[0..1]);
     freeUnwritten(self.allocator, std.c.pollfd, self.pollfds);
     freeUnwritten(self.allocator, policy.ConnectionView, self.views);
     freeUnwritten(self.allocator, Connection, self.connections);

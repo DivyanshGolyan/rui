@@ -73,7 +73,7 @@ pub fn advance(self: *Call) Error!Outcome {
 }
 
 const Script = @import("test_server.zig");
-const http1 = @import("../http1/request.zig");
+const http1 = @import("http1").request;
 
 const caller: post.Caller = .{ .session_id = "s1", .parent_session_id = null, .root_session_id = "s1", .turn_id = "t1" };
 const saved_schema = "{\"properties\":{\"q\":{},\"rui_call_description\":{}}}";
