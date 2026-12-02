@@ -907,6 +907,16 @@ test "CM-83 a Bash descriptor gives the same arguments, output bytes and rejecti
         .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":\"\xff\"}", .expect = .{ .rejected = .stdin_invalid } },
         .{ .descriptor = "{\"cmd\":\"c\",\"stdin\":\"\xe2\x82\"}", .expect = .{ .rejected = .stdin_invalid } },
         .{ .descriptor = "{\"cmd\":\"c\",\"description\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}", .expect = .{ .accepted = .{ .command = "c", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" } } },
+        .{ .descriptor = " \n{\"description\":\"Read \\u20ac\\ud83d\\ude00\",\"timeout_ms\":123,\"cmd\":\"a\\n\\u20ac\\ud83d\\ude00\\\\z\"}\t", .expect = .{ .accepted = .{ .command = "a\n€😀\\z", .stdin = "", .stdin_present = false, .timeout_ms = 123, .description = "Read €😀" } } },
+        .{ .descriptor = "{\"description\":\"Run command\",\"cmd\":\"\\ud83dX\",\"timeout_ms\":null}", .expect = .{ .rejected = .cmd_invalid } },
+        .{ .descriptor = "{\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":9223372036854775808}", .expect = .{ .rejected = .timeout_invalid } },
+        .{ .descriptor = "{\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":null,\"cmd\":\"again\"}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = "{\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":null,\"stdin\":null,\"stdin\":\"again\"}", .expect = .{ .rejected = .duplicate_field } },
+        .{ .descriptor = "{\"description\":\"Run command\",\"cmd\":\"ok\",\"timeout_ms\":null,\"stdin\":42}", .expect = .{ .rejected = .stdin_invalid } },
+        .{ .descriptor = "{\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "Read input" } } },
+        .{ .descriptor = "{\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":null}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = false, .timeout_ms = null, .description = "Read input" } } },
+        .{ .descriptor = "{\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":\"\"}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "", .stdin_present = true, .timeout_ms = null, .description = "Read input" } } },
+        .{ .descriptor = "{\"description\":\"Read input\",\"cmd\":\"cat\",\"timeout_ms\":null,\"stdin\":\"`x` $(y) 'z' \\\"q\\\"\\n\\u0000\\u20ac\\ud83d\\ude00\"}", .expect = .{ .accepted = .{ .command = "cat", .stdin = "`x` $(y) 'z' \"q\"\n\x00€😀", .stdin_present = true, .timeout_ms = null, .description = "Read input" } } },
     };
     const Feed = struct {
         bytes: []const u8,
