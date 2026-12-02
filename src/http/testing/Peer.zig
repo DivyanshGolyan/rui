@@ -500,15 +500,30 @@ pub fn respond(self: *Peer, stream: *Stream, status: u16, body: []const u8) void
     self.respondWith(stream, status, body, false);
 }
 
+pub const Header = struct { name: []const u8, value: []const u8 };
+
 pub fn respondWith(self: *Peer, stream: *Stream, status: u16, body: []const u8, trailers: bool) void {
+    self.submitResponse(stream, status, body, trailers, &.{});
+}
+
+pub fn respondHeaders(self: *Peer, stream: *Stream, status: u16, body: []const u8, headers: []const Header) void {
+    self.submitResponse(stream, status, body, false, headers);
+}
+
+fn submitResponse(self: *Peer, stream: *Stream, status: u16, body: []const u8, trailers: bool, extra: []const Header) void {
     var status_text: [3]u8 = undefined;
     _ = std.fmt.bufPrint(&status_text, "{d}", .{status}) catch unreachable;
-    var headers: [3]c.nghttp2_nv = undefined;
+    var headers: [8]c.nghttp2_nv = undefined;
     headers[0] = nv(":status", &status_text);
     headers[1] = nv("content-type", "text/event-stream");
     var count: usize = 2;
     if (self.options.content_encoding) |coding| {
         headers[count] = nv("content-encoding", coding);
+        count += 1;
+    }
+    std.debug.assert(extra.len <= headers.len - count);
+    for (extra) |header| {
+        headers[count] = nv(header.name, header.value);
         count += 1;
     }
     stream.response = body;
