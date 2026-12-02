@@ -1,6 +1,7 @@
 const std = @import("std");
 const provider_name = @import("provider_name.zig");
 const endpoint_value = @import("endpoint_value.zig");
+const url = @import("url");
 
 pub const max_document_bytes = 16 * 1024;
 pub const max_name_bytes = 16;
@@ -81,12 +82,14 @@ pub const Credential = union(enum) {
     oauth: OAuth,
     @"openai-device": Device,
     key: Key,
+    /// The gateway at a loopback base URL adds its own credentials; Rui sends none.
+    none,
 
     pub fn audience(self: Credential) ?[]const u8 {
         return switch (self) {
             .oauth => |oauth| oauth.audience,
             .@"openai-device" => |device| device.audience,
-            .key => null,
+            .key, .none => null,
         };
     }
 };
@@ -187,6 +190,7 @@ pub const Connection = struct {
     pub const Access = union(enum) {
         sign_in: SignIn,
         key: Key.Source,
+        none,
     };
 
     pub fn endpointFor(self: *const Connection, family: Family) ?Endpoint {
@@ -201,6 +205,15 @@ pub const Connection = struct {
             .oauth => .{ .sign_in = .plan },
             .@"openai-device" => .{ .sign_in = .device },
             .key => |key| .{ .key = key.source },
+            .none => .none,
+        };
+    }
+
+    /// Cleartext `http://` is allowed only for a keyless connection, and only to a loopback host.
+    fn cleartext(self: *const Connection) endpoint_value.Cleartext {
+        return switch (self.credential) {
+            .none => .loopback,
+            .oauth, .@"openai-device", .key => .refused,
         };
     }
 };
@@ -236,24 +249,29 @@ pub const Refusal = struct {
         duplicate_header,
         claim_without_sign_in,
         scope_not_granted,
+        keyless_not_loopback,
     };
 };
 
 pub const HostField = *const fn (name: []const u8) bool;
 
 pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
-    if (!validUrl(c.base_url)) return refusal(.invalid_url, "base_url");
+    if (!validUrl(c.base_url, c.cleartext())) return refusal(.invalid_url, "base_url");
+    if (std.meta.activeTag(c.credential) == .none) {
+        const parsed = url.parseUrl(c.base_url) catch return refusal(.invalid_url, "base_url");
+        if (!url.isLoopbackHost(parsed.host)) return refusal(.keyless_not_loopback, "credential");
+    }
     const base = std.mem.trimEnd(u8, c.base_url, "/");
     switch (c.credential) {
         .oauth => |oauth| {
-            if (!validUrl(oauth.authorize_url)) return refusal(.invalid_url, "authorize_url");
-            if (!validUrl(oauth.token_url)) return refusal(.invalid_url, "token_url");
+            if (!validUrl(oauth.authorize_url, .refused)) return refusal(.invalid_url, "authorize_url");
+            if (!validUrl(oauth.token_url, .refused)) return refusal(.invalid_url, "token_url");
         },
-        .@"openai-device", .key => {},
+        .@"openai-device", .key, .none => {},
     }
     switch (c.credential) {
         .oauth => |oauth| if (!scopeListed(oauth.scopes, oauth.required_scope)) return refusal(.scope_not_granted, "required_scope"),
-        .@"openai-device", .key => {},
+        .@"openai-device", .key, .none => {},
     }
     if (c.credential.audience()) |audience| {
         if (!std.mem.eql(u8, std.mem.trimEnd(u8, audience, "/"), base)) return refusal(.token_audience_mismatch, "audience");
@@ -270,7 +288,7 @@ pub fn validate(c: *const Connection, host_field: HostField) ?Refusal {
             return refusal(.doubled_path_segment, "path");
         }
         var joined: [endpoint_value.max_endpoint_bytes]u8 = undefined;
-        _ = joinUnder(&joined, c.base_url, path) catch return refusal(.invalid_url, "base_url");
+        _ = joinUnder(&joined, c.base_url, path, c.cleartext()) catch return refusal(.invalid_url, "base_url");
     }
     for (c.assign) |assignment| {
         if (c.endpointFor(assignment.family) == null) return refusal(.assignment_without_format, "assign");
@@ -301,7 +319,7 @@ fn credentialHeader(credential: Credential) ?[]const u8 {
             .bearer => "authorization",
             .@"x-api-key" => "x-api-key",
         },
-        .oauth, .@"openai-device" => null,
+        .oauth, .@"openai-device", .none => null,
     };
 }
 
@@ -309,9 +327,12 @@ fn refusal(reason: Refusal.Reason, field: []const u8) Refusal {
     return .{ .reason = reason, .field = field };
 }
 
-fn validUrl(text: []const u8) bool {
+fn validUrl(text: []const u8, cleartext: endpoint_value.Cleartext) bool {
     if (std.mem.indexOfScalar(u8, text, '?') != null) return false;
-    endpoint_value.validateEndpointUrl(text) catch return false;
+    switch (cleartext) {
+        .refused => endpoint_value.validateEndpointUrl(text) catch return false,
+        .loopback => endpoint_value.validateEndpoint(text) catch return false,
+    }
     return true;
 }
 
@@ -339,7 +360,7 @@ pub fn resolve(c: *const Connection, model: ModelFacts, buffer: []u8) error{ Amb
     return .{
         .family = endpoint.family,
         .codec = endpoint.dialect,
-        .url = try joinUnder(buffer, c.base_url, endpoint.path orelse endpoint.family.defaultPath()),
+        .url = try joinUnder(buffer, c.base_url, endpoint.path orelse endpoint.family.defaultPath(), c.cleartext()),
     };
 }
 
@@ -364,9 +385,9 @@ fn covers(models: Match, model: ModelFacts, family: Family) bool {
     };
 }
 
-fn joinUnder(buffer: []u8, base: []const u8, path: []const u8) error{ NoSpaceLeft, InvalidBaseUrl }![]const u8 {
+fn joinUnder(buffer: []u8, base: []const u8, path: []const u8, cleartext: endpoint_value.Cleartext) error{ NoSpaceLeft, InvalidBaseUrl }![]const u8 {
     var fixed: std.heap.FixedBufferAllocator = .init(buffer);
-    return endpoint_value.endpointUnder(fixed.allocator(), base, path) catch |err| switch (err) {
+    return endpoint_value.endpointUnder(fixed.allocator(), base, path, cleartext) catch |err| switch (err) {
         error.OutOfMemory => error.NoSpaceLeft,
         error.InvalidBaseUrl => error.InvalidBaseUrl,
     };
@@ -570,6 +591,10 @@ const Parser = struct {
                     .placement = placement,
                 } };
             },
+            .none => {
+                try self.only(map, &.{"kind"});
+                return .none;
+            },
         }
     }
 
@@ -705,7 +730,7 @@ const Parser = struct {
     }
 };
 
-const CredentialKind = enum { oauth, @"openai-device", key };
+const CredentialKind = enum { oauth, @"openai-device", key, none };
 
 fn noHostFields(name: []const u8) bool {
     _ = name;
@@ -812,7 +837,7 @@ test "parse refuses each malformed field with its reason and field" {
         .{ .from = "\"models\": {\"list\": \"openai\"}", .to = "\"models\": {", .reason = .malformed_json, .field = "" },
         .{ .from = "\"placement\": \"bearer\"", .to = "\"placement\": \"bearer\", \"client_id\": \"x\"", .reason = .unknown_field, .field = "client_id" },
         .{ .from = "\"source\": {\"kind\": \"saved\"}", .to = "\"source\": {\"kind\": \"saved\", \"path\": \"/x\"}", .reason = .unknown_field, .field = "path" },
-        .{ .from = "\"kind\": \"key\"", .to = "\"kind\": \"none\"", .reason = .unknown_value, .field = "kind" },
+        .{ .from = "\"kind\": \"key\"", .to = "\"kind\": \"keyless\"", .reason = .unknown_value, .field = "kind" },
         .{ .from = "\"placement\": \"bearer\"", .to = "\"placement\": \"basic\"", .reason = .unknown_value, .field = "placement" },
         .{ .from = "\"family\": \"responses\"", .to = "\"family\": \"chat\"", .reason = .unknown_value, .field = "family" },
         .{ .from = "\"openai-responses/3\"", .to = "\"openai-responses/9\"", .reason = .unknown_value, .field = "dialect" },
@@ -877,6 +902,31 @@ test "parse keeps a credential's fields to its own kind" {
         \\"credential": {"kind": "openai-device", "client_id": "app_x", "audience": "https://gateway.example/v1", "source": {"kind": "saved"}}
     );
     try std.testing.expectEqual(Refusal.Reason.unknown_field, refusedBy(try parse(allocator, device, noHostFields)).?.reason);
+}
+
+test "parse accepts a keyless credential that names no other field" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    const loopback = try std.mem.replaceOwned(u8, allocator, base_document,
+        \\"base_url": "https://gateway.example/v1"
+    ,
+        \\"base_url": "http://localhost:42069/v1"
+    );
+    const keyless = try std.mem.replaceOwned(u8, allocator, loopback,
+        \\"credential": {"kind": "key", "source": {"kind": "saved"}, "placement": "bearer"}
+    ,
+        \\"credential": {"kind": "none"}
+    );
+    const connection = try testOk(allocator, keyless);
+    try std.testing.expectEqual(.none, std.meta.activeTag(connection.credential));
+    try std.testing.expectEqual(.none, std.meta.activeTag(connection.access()));
+    const extra = try std.mem.replaceOwned(u8, allocator, loopback,
+        \\"credential": {"kind": "key", "source": {"kind": "saved"}, "placement": "bearer"}
+    ,
+        \\"credential": {"kind": "none", "placement": "bearer"}
+    );
+    try std.testing.expectEqual(Refusal.Reason.unknown_field, refusedBy(try parse(allocator, extra, noHostFields)).?.reason);
 }
 
 test "access names the sign-in each sign-in credential needs, and the source a key reads" {
@@ -946,6 +996,33 @@ test "validate allows a credential only over https, never plain HTTP to loopback
     try std.testing.expectEqual(Refusal.Reason.invalid_url, validate(&connection, noHostFields).?.reason);
     connection.base_url = "https://gateway.example/v1?x=1";
     try std.testing.expectEqual(Refusal.Reason.invalid_url, validate(&connection, noHostFields).?.reason);
+}
+
+test "a keyless connection is served only at a loopback base URL" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var connection = try testOk(arena.allocator(), base_document);
+    connection.credential = .none;
+    for ([_][]const u8{ "http://localhost:42069/v1", "http://127.0.0.1:9/v1", "http://[::1]:9/v1", "https://localhost/v1" }) |base| {
+        connection.base_url = base;
+        try std.testing.expect(validate(&connection, noHostFields) == null);
+    }
+    connection.base_url = "https://gateway.example/v1";
+    const remote = validate(&connection, noHostFields) orelse return error.TestExpectedRefusal;
+    try std.testing.expectEqual(Refusal.Reason.keyless_not_loopback, remote.reason);
+    try std.testing.expectEqualStrings("credential", remote.field);
+    connection.base_url = "http://gateway.example/v1";
+    try std.testing.expectEqual(Refusal.Reason.invalid_url, validate(&connection, noHostFields).?.reason);
+
+    connection.base_url = "http://localhost:9/v1";
+    connection.credential = .{ .key = .{ .source = .saved, .placement = .bearer } };
+    try std.testing.expectEqual(Refusal.Reason.invalid_url, validate(&connection, noHostFields).?.reason);
+
+    connection.credential = .none;
+    connection.base_url = "http://localhost:42069/v1";
+    var buffer: [256]u8 = undefined;
+    const resolved = try resolve(&connection, .{ .id = "gpt-5.1", .native_family = .responses }, &buffer);
+    try std.testing.expectEqualStrings("http://localhost:42069/v1/responses", resolved.url);
 }
 
 test "validate holds the sign-in URLs to the base URL's rule: https, no query, never plain HTTP" {
@@ -1305,6 +1382,7 @@ pub const Connections = struct {
                 },
                 .oauth => if (entry.value.formats[0].dialect != .@"openai-responses/3") return .{ .name = name, .field = "credential" },
                 .@"openai-device" => if (entry.value.formats[0].dialect != .@"openai-responses/2") return .{ .name = name, .field = "credential" },
+                .none => {},
             }
         }
         return null;
