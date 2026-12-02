@@ -161,7 +161,7 @@ def conversation_text(frame):
                      for _, divider, content in rows)
 
 
-DIALOG_EDGES = "\u2595\u258f\u2506|"
+DIALOG_EDGES = "\u2502\u2595\u258f\u2506|"
 
 
 def dialog_content(row):
@@ -170,7 +170,8 @@ def dialog_content(row):
     edges = [index for index, char in enumerate(row) if char in DIALOG_EDGES]
     if len(edges) < 2:
         return pane_content(row)
-    # The card's side sits in its outer ring, one cell further from the content than the previous release's stitch.
+    # The box's side (│, or the previous release's ▕▏ edge) sits in its outer ring, three cells from the content; the
+    # release before that drew a ┆ stitch one cell nearer.
     inset = 2 if row[edges[0]] == "\u2506" else 3
     return row[edges[0] + inset:edges[-1]].rstrip()
 
@@ -309,8 +310,8 @@ def app_settings_open(master):
 
 def model_choice_details(screen):
     # The chat-info panel draws inside the composer box: read its rows from the box's edge, without the side. Settings
-    # draws as a dialog card instead, whose plain top and bottom rules (ASCII) are not a box to read from.
-    box = composer_box(screen)
+    # is a dialog in the same box, but its content sits at the dialog's inset, so read it as dialog content.
+    box = None if settings_dialog_open(screen) else composer_box(screen)
     box = box if box is not None and box.boxed else None
     rows = [dialog_content(row) if box is None or box.row(y) is None else box.row(y)
             for y, row in enumerate(screen.split("\n"))]
