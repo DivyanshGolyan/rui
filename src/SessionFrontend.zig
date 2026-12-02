@@ -1905,9 +1905,9 @@ pub fn stop(self: *Self) void {
 fn settle(self: *Self, restored: anyerror!void) Settled {
     var skills_error = self.dropSkills();
     const reader = self.joinReader();
-    self.answerChatRead(reader) catch |err| {
-        if (skills_error == null) skills_error = err;
-    };
+    // The departing chat leaves host_link's interest, which drops its read; answering it here
+    // would step the Overview, and start its jobs, while the chat is going away.
+    self.answering_read = null;
     if (self.info_effect == .configure) {
         if (reader != .absent and self.reading.phase == .inspection and self.configureJob()) {
             self.settleConfigure() catch |err| {
@@ -8226,7 +8226,7 @@ const ChatLink = struct {
     }
 };
 
-test "a scan answers the read host_link owes only if it started after host_link asked and is no catch-up page, and the next scan waits for host_link while it reads" {
+test "a scan answers the read host_link owes only if it started after host_link asked and is no catch-up page, a departing chat drops it, and the next scan waits for host_link while it reads" {
     const fixture = try FeedFixture.create();
     defer fixture.destroy();
     const self = &fixture.held.self;
@@ -8270,13 +8270,15 @@ test "a scan answers the read host_link owes only if it started after host_link 
     try std.testing.expect(link.owed != null);
     self.live.scan.catchup = null;
     try std.testing.expectEqual(@as(i96, 0), self.feedState().scan_due_ns);
-    // A chat that departs while a scan carries the ticket still answers it, through the same path.
+    // A chat that departs while a scan carries the ticket drops it: leaving host_link's interest
+    // drops the read, and the Overview is not stepped while the chat goes away.
     try self.launch(self.freeze(.activity), struct {
         fn complete(_: *anyopaque, _: *Task) !void {}
     }.complete);
+    try std.testing.expect(link.owed == null);
     _ = self.settle({});
-    try std.testing.expectEqual(@as(usize, 2), link.count);
-    try std.testing.expectEqual(@as(u64, 3), link.last.ticket.epoch);
+    try std.testing.expectEqual(@as(usize, 1), link.count);
+    try std.testing.expect(self.answering_read == null);
     // When host_link stops reading (dialing, held, a lost Host), the chat's own poll is due again.
     link.reads = false;
     try std.testing.expect(self.feedState().scan_due_ns < std.math.maxInt(i96));
