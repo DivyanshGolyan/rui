@@ -17,9 +17,9 @@ Send a request, then send a follow-up while it is working to see the queue. Pres
 
 ## Driving it with verify-rui
 
-Run `$V frames FULLSHA --only chat-working,chat-queued,tools-running,tools-group,tools-steps-running,stop,stop-narrow,stopped,chat-failed,host-stopped,host-stopped-chat,host-back`.
+Run `$V frames FULLSHA --only chat-working,chat-queued,tools-running,tools-group,tools-steps-running,background-count,stop,stop-narrow,stopped,chat-failed,host-stopped,host-stopped-chat,host-back`.
 
-Frame states: `chat-working`, `chat-queued`, `tools-running`, `tools-group`, `tools-steps-running`, `stop`, `stop-narrow`, `stopped`, `chat-failed`, `chat-unreachable`, `host-stopped`, `host-stopped-chat`, `host-back`, `provider-unserved-night`, `send-host-stopped`
+Frame states: `chat-working`, `chat-queued`, `tools-running`, `tools-group`, `tools-steps-running`, `background-count`, `stop`, `stop-narrow`, `stopped`, `chat-failed`, `chat-unreachable`, `host-stopped`, `host-stopped-chat`, `host-back`, `provider-unserved-night`, `send-host-stopped`
 
 Run `$V frames FULLSHA --only provider-unserved-night --sizes 140x40,46x30` for a chat whose Session provider the running Host no longer serves: the Host restarts serving only `openai` through the `restart` host step. The state is a generic witness of that step; it expects the cast message and footer model on the restarted chat.
 

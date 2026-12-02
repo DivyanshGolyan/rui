@@ -535,6 +535,11 @@ def fixture_main(args):
                 kind = "long-tool-output"
                 command = "printf 'output line %02d\\n' " + " ".join(str(n) for n in range(1, 33))
                 payload = fixture.sse_tool_calls(f"r{n}", [bash(f"c{n}", command, "Print thirty-two lines")])
+            elif user_text and "background watchers" in user_text:
+                kind = "background-watchers"
+                payload = fixture.sse_tool_calls(f"r{n}", [
+                    bash(f"c{n}a", "sleep 900; echo watched", "Watch PR #2761"),
+                    bash(f"c{n}b", "sleep 900; echo tailed", "Tail the host log")])
             elif user_text and "two rounds" in user_text:
                 kind = "first-round"
                 payload = fixture.sse_tool_calls(f"r{n}", [
