@@ -13,6 +13,7 @@ pub const Liveness = struct {
             const since = facts.idle_since_ns orelse return .none;
             return if (facts.now_ns -| since >= config.idle_close_ns) .close else .none;
         }
+        if (!facts.pings) return .none;
         if (pingOutstanding(facts)) |sent| {
             return if (facts.now_ns -| sent >= config.ping_timeout_ns) .dead else .none;
         }
@@ -25,6 +26,7 @@ pub const Liveness = struct {
             const since = facts.idle_since_ns orelse return null;
             return since +| config.idle_close_ns;
         }
+        if (!facts.pings) return null;
         if (pingOutstanding(facts)) |sent| return sent +| config.ping_timeout_ns;
         return facts.last_inbound_ns +| config.ping_after_quiet_ns;
     }
@@ -37,6 +39,8 @@ pub const Facts = struct {
     streams: u32,
     idle_since_ns: ?u64,
     is_only_idle: bool,
+    /// False when the origin speaks a protocol with no PING (HTTP/1.1).
+    pings: bool,
 };
 
 pub const Action = enum { none, ping, dead, close };
@@ -62,6 +66,7 @@ test "one PING per quiet connection, a missed PING is fatal, idle connections cl
         .streams = 3,
         .idle_since_ns = null,
         .is_only_idle = true,
+        .pings = true,
     };
     const Row = struct { facts: Facts, action: Action, deadline: ?u64 };
     const rows = [_]Row{
@@ -76,6 +81,12 @@ test "one PING per quiet connection, a missed PING is fatal, idle connections cl
         .{ .facts = with(with(busy, "streams", 0), "idle_since_ns", 100 * s), .action = .none, .deadline = 218 * s },
         .{ .facts = with(with(with(busy, "streams", 0), "idle_since_ns", 0), "now_ns", 118 * s), .action = .close, .deadline = 118 * s },
         .{ .facts = with(with(with(busy, "streams", 0), "idle_since_ns", 99 * s), "is_only_idle", false), .action = .close, .deadline = 100 * s },
+        .{ .facts = with(busy, "pings", false), .action = .none, .deadline = null },
+        .{ .facts = with(with(busy, "pings", false), "last_inbound_ns", 55 * s), .action = .none, .deadline = null },
+        .{ .facts = with(with(with(busy, "pings", false), "last_inbound_ns", 50 * s), "ping_sent_ns", 85 * s), .action = .none, .deadline = null },
+        .{ .facts = with(with(busy, "pings", false), "streams", 0), .action = .none, .deadline = null },
+        .{ .facts = with(with(with(busy, "pings", false), "streams", 0), "idle_since_ns", 0), .action = .none, .deadline = 118 * s },
+        .{ .facts = with(with(with(with(busy, "pings", false), "streams", 0), "idle_since_ns", 0), "now_ns", 118 * s), .action = .close, .deadline = 118 * s },
     };
     for (rows) |row| {
         try std.testing.expectEqual(row.action, config.action(row.facts));
