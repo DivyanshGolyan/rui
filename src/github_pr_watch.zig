@@ -1037,7 +1037,7 @@ test "PRW-207 queue transitions retain the last confirmed entry across unavailab
     try std.testing.expect(watcher.step(input) == .wait_ms);
 }
 
-test "PRW-208 optional rate limit preserves confirmed events and delays the next poll" {
+test "PRW-208 a REST rate hint preserves confirmed events and delays the next poll" {
     var watcher = Watch.init(std.testing.allocator, .{}, 0);
     defer watcher.deinit();
     var input = sample(@splat(1), .open, &.{}, .complete);

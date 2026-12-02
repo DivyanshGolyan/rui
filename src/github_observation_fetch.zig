@@ -10,6 +10,20 @@ const secrets = @import("secret_value.zig");
 
 pub const Budget = struct { context: *anyopaque, acquire: *const fn (*anyopaque) bool };
 
+pub const QueueBackoff = struct {
+    retry_at: ?i64 = null,
+
+    fn canRead(self: QueueBackoff, now: i64) bool {
+        return now >= (self.retry_at orelse return true);
+    }
+
+    fn limited(self: *QueueBackoff, response: anytype, now: i64) void {
+        var hint: ?i64 = null;
+        optionalRateLimit(response, now, &hint);
+        self.retry_at = hint;
+    }
+};
+
 pub const Result = struct {
     observation: watch.Observation,
     checks: []watch.ObservedCheck,
@@ -75,23 +89,24 @@ fn optionalRateLimit(response: anytype, now: i64, retry_at: *?i64) void {
 }
 
 /// Metadata set slices in the result borrow `metadata_sets` until the next fetch.
-pub fn fetch(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, retry_at: *?i64) !Result {
+pub fn fetch(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, queue_backoff: *QueueBackoff, retry_at: *?i64) !Result {
     retry_at.* = null;
     var backend: Backend = .{ .cache = cache, .budget = budget, .login = login };
-    return fetchInternal(false, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, "", metadata_sets, retry_at);
+    return fetchInternal(false, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, "", metadata_sets, queue_backoff, retry_at);
 }
 
 pub const fetchForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) fetchLoopback else {};
-fn fetchLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, retry_at: *?i64) !Result {
+fn fetchLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, queue_backoff: *QueueBackoff, retry_at: *?i64) !Result {
     retry_at.* = null;
     var backend: Backend = .{ .cache = cache, .budget = budget, .login = login };
-    return fetchInternal(true, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, origin, metadata_sets, retry_at);
+    return fetchInternal(true, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, origin, metadata_sets, queue_backoff, retry_at);
 }
 
 const Backend = struct {
     cache: *pressure.Cache,
     budget: *const Budget,
     login: []const u8,
+
     fn get(self: *Backend, comptime test_mode: bool, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, endpoint: transport.Endpoint, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, scope: ?watch.Digest) !transport.Response {
         if (cancel.load(.acquire)) return error.Cancelled;
         if (!self.budget.acquire(self.budget.context)) return error.RequestBudgetExhausted;
@@ -131,7 +146,7 @@ const Backend = struct {
     }
 };
 
-fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, metadata_sets: *watch.MetadataSets, retry_at: *?i64) !Result {
+fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, metadata_sets: *watch.MetadataSets, queue_backoff: *QueueBackoff, retry_at: *?i64) !Result {
     var wiping: secrets.WipingAllocator = .{ .backing = allocator };
     var identity_response = try backend.get(test_mode, allocator, io, secret, .identity, deadline, cancel, origin, null);
     defer identity_response.deinit(allocator);
@@ -170,8 +185,8 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
             const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
             if (exhausted(&last_response)) {
                 optionalRateLimit(&last_response, now, retry_at);
-            } else {
-                metadata.queue = try optionalQueue(test_mode, backend, allocator, io, secret, pr, last.head, base, deadline, cancel, origin, retry_at);
+            } else if (queue_backoff.canRead(now)) {
+                metadata.queue = try optionalQueue(test_mode, backend, allocator, io, secret, pr, last.head, base, deadline, cancel, origin, queue_backoff);
             }
         }
     }
@@ -190,24 +205,31 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     } };
 }
 
-fn optionalQueue(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, head: watch.Digest, base: watch.Base, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, retry_at: *?i64) !?watch.QueueMembership {
+fn optionalQueue(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, pr: watch.PrKey, head: watch.Digest, base: watch.Base, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, backoff: *QueueBackoff) !?watch.QueueMembership {
     if (cancel.load(.acquire)) return error.Cancelled;
     if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return null;
     var response = backend.readQueue(test_mode, allocator, io, secret, pr, deadline, cancel, origin) catch |err| switch (err) {
         error.Cancelled => return err,
+        // Local exhaustion in the optional request must not erase the completed REST observation.
+        error.OutOfMemory => return null,
         else => return null,
     };
     defer response.deinit(allocator);
     const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
-    responseStatus(&response, now, retry_at) catch |err| {
-        if (err == error.RateLimited and retry_at.* == null) retry_at.* = now +| optional_rate_retry_seconds;
+    var hint: ?i64 = null;
+    responseStatus(&response, now, &hint) catch |err| {
+        if (err == error.RateLimited) backoff.limited(&response, now);
         return null;
     };
-    if (exhausted(&response)) optionalRateLimit(&response, now, retry_at);
+    if (exhausted(&response)) backoff.limited(&response, now);
     var wiping: secrets.WipingAllocator = .{ .backing = allocator };
-    var parsed = json(&wiping, &response) catch return null;
+    var parsed = json(&wiping, &response) catch |err| switch (err) {
+        // Like request allocation failure, losing queue data does not invalidate REST.
+        error.OutOfMemory => return null,
+        else => return null,
+    };
     defer parsed.deinit();
-    if (parse.mergeQueueRateLimited(parsed.value)) optionalRateLimit(&response, now, retry_at);
+    if (parse.mergeQueueRateLimited(parsed.value)) backoff.limited(&response, now);
     return parse.mergeQueue(parsed.value, head, base) catch null;
 }
 
@@ -459,7 +481,8 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
     inline for (.{ Fixture.Mode.normal, .partial, .pages, .checks_limit, .oversized_page, .redirected }) |mode| {
         var fixture: Fixture = .{ .mode = mode, .full_page = full.items, .check_pages = &check_pages };
         var retry: ?i64 = null;
-        var result = try fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &retry);
+        var queue_backoff: QueueBackoff = .{};
+        var result = try fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &queue_backoff, &retry);
         defer result.deinit(allocator);
         const runs_coverage: watch.Coverage = if (mode == .checks_limit or mode == .oversized_page) .partial else .complete;
         const statuses_coverage: watch.Coverage = if (mode == .partial) .partial else .complete;
@@ -481,7 +504,8 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
             .unreachable_network => error.RequestFailed,
             else => unreachable,
         };
-        try std.testing.expectError(expected, fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &retry));
+        var queue_backoff: QueueBackoff = .{};
+        try std.testing.expectError(expected, fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &queue_backoff, &retry));
         if (mode == .rate_limited) try std.testing.expect(retry != null);
     }
 }
@@ -533,6 +557,7 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         grants: usize = ordered.len,
         queue_absent: bool = false,
         rate_hint: bool = false,
+        deferred_queue: bool = false,
         terminal: bool = false,
     };
     const Loopback = struct {
@@ -574,14 +599,14 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
             peer.respond(stream, 200, body);
         }
 
-        fn read(self: *@This(), origin: []const u8, deadline: transport.Deadline, cancelled: *std.atomic.Value(bool), metadata: *watch.MetadataSets, retry: *?i64) anyerror!Result {
+        fn read(self: *@This(), origin: []const u8, deadline: transport.Deadline, cancelled: *std.atomic.Value(bool), metadata: *watch.MetadataSets, backoff: *QueueBackoff, retry: *?i64) anyerror!Result {
             defer self.done.store(true, .release);
             var cache: pressure.Cache = .{};
             defer cache.deinit(allocator);
             var token = "bound-watch-credential".*;
             const secret: transport.Secret = .{ .bytes = &token };
             const budget: Budget = .{ .context = self, .acquire = allow };
-            return fetchForTest(allocator, io, &secret, "alice", .{ .owner = "org", .repo = "repo", .number = 1 }, 1, deadline, cancelled, origin, &cache, &budget, metadata, retry);
+            return fetchForTest(allocator, io, &secret, "alice", .{ .owner = "org", .repo = "repo", .number = 1 }, 1, deadline, cancelled, origin, &cache, &budget, metadata, backoff, retry);
         }
 
         const Pump = struct {
@@ -602,7 +627,8 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         .{ .queue_json = "{\"errors\":[{\"type\":\"FORBIDDEN\"}]}" },
         .{ .queue_json = "not json" },
         .{ .requests = 6, .grants = 6 },
-        .{ .requests = 6, .terminal = true },
+        .{ .requests = 6, .deferred_queue = true },
+        .{ .requests = 6, .terminal = true, .deferred_queue = true },
     }) |case| {
         var fixture: Loopback = .{ .case = case };
         const peer = try Peer.start(allocator, .{ .context = &fixture, .on_request = Loopback.respond });
@@ -613,7 +639,8 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         const metadata = try allocator.create(watch.MetadataSets);
         defer allocator.destroy(metadata);
         var retry: ?i64 = null;
-        var pending = try std.Io.concurrent(io, Loopback.read, .{ &fixture, origin, deadline, &cancelled, metadata, &retry });
+        var backoff: QueueBackoff = .{ .retry_at = if (case.deferred_queue) std.math.maxInt(i64) else null };
+        var pending = try std.Io.concurrent(io, Loopback.read, .{ &fixture, origin, deadline, &cancelled, metadata, &backoff, &retry });
         var joined = false;
         defer if (!joined) {
             cancelled.store(true, .release);
@@ -629,10 +656,11 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         defer observed.deinit(allocator);
         try std.testing.expect(fixture.agrees);
         try std.testing.expectEqual(case.requests, fixture.seen);
-        try std.testing.expectEqual(if (case.terminal) @as(usize, 6) else ordered.len, fixture.acquires);
+        try std.testing.expectEqual(if (case.terminal or case.deferred_queue) @as(usize, 6) else ordered.len, fixture.acquires);
         try std.testing.expectEqual(@as(?bool, true), observed.observation.metadata.mergeable);
         try std.testing.expectEqual(if (case.terminal) watch.Lifecycle.merged else .open, observed.observation.lifecycle);
         try std.testing.expectEqual(if (case.queue_absent) @as(?watch.QueueMembership, .absent) else null, observed.observation.metadata.queue);
-        try std.testing.expectEqual(case.rate_hint, retry != null);
+        try std.testing.expectEqual(@as(?i64, null), retry);
+        try std.testing.expectEqual(case.rate_hint or case.deferred_queue, backoff.retry_at != null);
     }
 }

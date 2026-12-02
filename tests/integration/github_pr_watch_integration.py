@@ -85,6 +85,10 @@ class GitHub(TestHTTPServer):
         with self.lock:
             return sum(request.get("queue_state", False) == state for request in self.requests)
 
+    def poll_start_count(self):
+        with self.lock:
+            return sum(request["path"] == "/user" for request in self.requests)
+
     def request_count(self):
         with self.lock:
             return len(self.requests)
@@ -110,6 +114,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.reply(401, {})
         if self.path != "/graphql" or request.get("variables") != {"owner": "org", "repo": "repo", "number": 42}:
             return self.reply(400, {})
+        if state == "rate_limited":
+            return self.reply(429, {}, retry_after="120")
         if state == "forbidden":
             return self.reply(200, {"errors": [{"type": "FORBIDDEN"}]})
         entry = None if state is None else {"id": QUEUE_ID, "state": state}
@@ -147,10 +153,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             status, body = 404, {}
         self.reply(status, body)
 
-    def reply(self, status, body):
+    def reply(self, status, body, *, retry_after=None):
         encoded = json.dumps(body).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if retry_after is not None:
+            self.send_header("Retry-After", retry_after)
         self.send_header("Content-Length", str(len(encoded)))
         self.end_headers()
         self.wfile.write(encoded)
@@ -272,6 +280,12 @@ def prove_watch(state, mode):
                              "source": "check_run", "id": 3, "status": "completed", "conclusion": "success"}, change
 
         if mode in ("change", "queue"):
+            if mode == "queue":
+                github.set_queue_state("rate_limited")
+                wait(lambda: github.queue_requests("rate_limited") == 1, "optional rate limit")
+                # Observe a whole later REST poll before merging, without waiting for Retry-After.
+                after_limit = github.poll_start_count()
+                wait(lambda: github.poll_start_count() >= after_limit + 2, "mandatory REST poll during queue cooldown")
             github.merge()
             wait(lambda: fixture.completed_observation(store, final_key), "merge ends the watch")
             assert fixture.read_result(store, final_key) == b"watch result received"
@@ -335,14 +349,19 @@ def prove_watch(state, mode):
     receipt = {"mode": mode, "action": action}
     if mode == "queue":
         polls = []
+        limited = None
         for request in github.requests:
             if request["path"] == "/user":
                 polls.append([])
             polls[-1].append(request["path"].split("?")[0])
-        assert len(polls) >= 8, polls
-        assert all(poll == first_poll for poll in polls[:-1]), polls
-        assert polls[-1] == first_poll[:-1], polls[-1]
+            if request.get("queue_state") == "rate_limited":
+                assert limited is None, polls
+                limited = len(polls)
+        assert limited is not None and len(polls) >= limited + 2, polls
+        assert all(poll == first_poll for poll in polls[:limited]), polls
+        assert all(poll == first_poll[:-1] for poll in polls[limited:]), polls
         receipt.update(open_polls=len(polls) - 1, open_requests_per_poll=len(first_poll),
+                       cooldown_open_polls=len(polls) - 1 - limited,
                        terminal_requests=len(polls[-1]), total_requests=sum(map(len, polls)))
     return receipt
 
