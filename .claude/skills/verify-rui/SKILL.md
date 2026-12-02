@@ -95,27 +95,26 @@ Prints `RUN/evidence/frames/` (or `--out`), with ordered `index.html`, `frames.j
 
 ## Prove a UI PR
 
-Set `HEAD` and `BASE` to full commit SHAs and select the changed screens' states from the [feature map](features/README.md).
-Build both revisions, then capture the same states at both sizes:
+Set `HEAD` to the PR head's full commit SHA and select the changed screens' states from the [feature map](features/README.md).
+A PR's screens show its head only: build that one revision and capture the states at both sizes (Divyansh, 2026-12-02: a before build doubled every capture and the reviewer reads the after screens).
 
 ```sh
 V=.claude/skills/verify-rui/scripts/verify-rui
 $V build "$HEAD" --pkg-dir "${ZIG_LOCAL_PKG_DIR:-$PWD/zig-pkg}"
-$V build "$BASE" --pkg-dir "${ZIG_LOCAL_PKG_DIR:-$PWD/zig-pkg}"
-$V frames "$HEAD" --before "$BASE" --only <states for the changed screens> --sizes 140x40,46x30 [--record]
-$V publish DIR --pr N
+$V frames "$HEAD" --only <states for the changed screens> --sizes 140x40,46x30 [--record]
+$V publish DIR --pr N --all
 ```
 
 Replace the angle-bracket placeholder with comma-separated state names, omit the brackets around optional `--record`, and use the printed frames directory for `DIR`.
 In this container, prefix builds with `zb` and set `RUI_BUILD_JOBS=2`; fetch dependencies as described in Launch and `.agents/setup` if needed.
-Comparison captures live in `before/` and `after/`; `index.html` and `pairs.json` list changed pairs first and mark identical committed cells `same`.
+`--before BASE` remains for diagnosing a regression against an already-built revision; PRs do not need it. Comparison captures live in `before/` and `after/`; `index.html` and `pairs.json` list changed pairs first and mark identical committed cells `same`.
 Both comparison recipes come from their pinned revisions through one reader (`git show SHA:.claude/skills/verify-rui/scripts/frames.json`), including HEAD. Historical HEAD captures ignore the checkout’s newer or uncommitted recipe, and states added after HEAD are unknown. Explicit `--scenario FILE` uses that recipe on both builds. A selected state absent from BASE is `new` with only an after capture. A failure under BASE’s own recipe still fails the comparison.
 Both builds must already exist; ordinary `frames` without `--before` keeps its single-build flow.
-The publisher selects changed/new pairs by default (`--all` includes same pairs and `--states a,b` filters states).
+The publisher selects changed/new pairs by default, so an after-only capture needs `--all` to publish every state (`--states a,b` filters states).
 `publish DIR --pr N` checks that the captured head matches the PR head, pushes the selected media and manifests to `pr-screens`, and dispatches a workflow that posts the screens in a sticky comment. Captures for closed PRs are swept on close and on every publish. Selected media must total at most 20 MB. The command needs repository push access and permission to dispatch the workflow.
 Open the PR to obtain `N`, then publish the frames before marking it ready. See the [landing procedure](../../../docs/agents/landing.md#publish-and-merge) for screenshot preflight and recovery after late attachment.
-Show the before/after PNGs to the person who requested the work in your own conversation when possible.
-Admission accepts the GitHub Actions sticky screens comment when it contains an image and its head is the PR head, or an earlier head the PR head only extends with commits touching no file under `src/`; a push that changes only tests or docs keeps its screens. It also accepts a body media line when, after leading whitespace, it starts with `![`, `<img` or `<video` and contains a `https://github.com/user-attachments/` URL outside fenced code and HTML comments. Inline-code examples, reference images, other image hosts, bare URLs and repository page links do not pass.
+Show the PNGs to the person who requested the work in your own conversation when possible.
+Admission accepts the GitHub Actions sticky screens comment when it contains an image and its head is the PR head, or an earlier head the PR head only extends with commits touching no file under `src/`; a push that changes only docs or files outside `src/` keeps its screens, but a test edited inside a `src/` file does not, so capture after the last Codex fix. It also accepts a body media line when, after leading whitespace, it starts with `![`, `<img` or `<video` and contains a `https://github.com/user-attachments/` URL outside fenced code and HTML comments. Inline-code examples, reference images, other image hosts, bare URLs and repository page links do not pass.
 A UI-path change that provably draws nothing different may instead carry a line `No screen change: <nonempty reason>`.
 Humans with browsers may also upload `github.com/user-attachments` images or videos.
 
