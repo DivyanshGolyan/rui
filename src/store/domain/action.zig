@@ -834,7 +834,7 @@ const settle_facts = rsql.Read(.{
         "JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.parent_operation_id=?2 AND action." ++ action_attempted_sql ++ " AND action.resolution_code IS NULL",
     .Args = struct { action_id: u64, parent_operation_id: u64 },
-    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: tool_defs.Runner, stopped: bool, direct_stop: bool },
+    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool },
     .cardinality = .optional,
 });
 
@@ -875,11 +875,11 @@ pub const SettleAttempt = struct {
         switch (at) {
             .facts => {
                 if (found.turn_id.get() != binding.turn_id) return error.StaleActionAttemptBinding;
-                const stopped = found.direct_stop or (found.stopped and found.runner != .mcp);
+                const stopped = found.direct_stop or (found.stopped and found.runner != tool_defs.Runner.mcp);
                 t.code = if (stopped) .cancelled else t.input.code;
                 if (stopped) {
                     t.kept = false;
-                    const text = if (found.direct_stop) "Action was stopped." else found.runner.stoppedText(t.input.code, t.input.result);
+                    const text = if (found.runner) |runner| (if (found.direct_stop) "Action was stopped." else runner.stoppedText(t.input.code, t.input.result)) else "Action was stopped.";
                     t.input.saving.* = try .init(.{ .text = .{ .slice = text } });
                 }
                 if (try t.input.saving.step(r, t.input.io, r.faults()) != .round) return error.ContentChanged;
@@ -921,7 +921,7 @@ pub const SettleAttempt = struct {
 const uncertain_actions = rsql.Read(.{
     .sql = "SELECT action.action_id FROM action_operation action @index(action_operation_unresolved_attempt) " ++
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id " ++
-        "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++ " AND (" ++ attemptRunnerSql() ++ ")<>'" ++ @tagName(tool_defs.Runner.app) ++ "' ORDER BY action.action_id",
+        "WHERE action.resolution_code IS NULL AND action." ++ action_attempted_sql ++ " AND NOT " ++ builtinCallSql(.app) ++ " ORDER BY action.action_id",
     .Args = struct {},
     .Row = struct { action_id: rsql.Positive },
     .cardinality = .each,
@@ -932,7 +932,7 @@ const uncertain_facts = rsql.Read(.{
         "JOIN model_operation operation ON operation.operation_id=action.parent_operation_id JOIN session s ON s.session_ref=action.session_ref " ++
         "WHERE action.action_id=?1 AND action.resolution_code IS NULL AND action." ++ action_attempted_sql,
     .Args = struct { action_id: u64 },
-    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: tool_defs.Runner, stopped: bool, direct_stop: bool },
+    .Row = struct { session: rsql.SessionHead, turn_id: rsql.Positive, background: bool, runner: ?tool_defs.Runner, stopped: bool, direct_stop: bool },
     .cardinality = .optional,
 });
 
@@ -943,7 +943,11 @@ const resolve_uncertain = rsql.Write(.{
     .expect = .{ .exact = .{ .rows = 1, .otherwise = error.ActionSelectionChanged } },
 });
 
-fn recoveryContent(runner: tool_defs.Runner) error{CorruptStore}!content_domain.Import {
+fn recoveryContent(known: ?tool_defs.Runner) error{CorruptStore}!content_domain.Import {
+    const runner = known orelse return comptime blk: {
+        @setEvalBranchQuota(1_000_000);
+        break :blk .ofBytes("The Host stopped while this Action was running, and its tool is no longer known. It was not automatically repeated.", false);
+    };
     return switch (runner) {
         inline .bash, .mcp, .read_image, .github_pr_watch => |kind| comptime blk: {
             @setEvalBranchQuota(1_000_000);
@@ -954,8 +958,9 @@ fn recoveryContent(runner: tool_defs.Runner) error{CorruptStore}!content_domain.
     };
 }
 
+/// NULL when no offered tool carries the call's name, as when its name content was deleted.
 fn attemptRunnerSql() []const u8 {
-    return "COALESCE((" ++ offeredCallSelectSql("action", "operation", tool_defs.sql.runnerOf("tool.owner", "tool.name")) ++ "),'" ++ @tagName(tool_defs.default_runner) ++ "')";
+    return "(" ++ offeredCallSelectSql("action", "operation", tool_defs.sql.runnerOf("tool.owner", "tool.name")) ++ ")";
 }
 
 const UncertainChoice = struct {
