@@ -857,6 +857,54 @@ def http1_https(root):
         thread.join(timeout=5)
 
 
+def http1_gateway(root):
+    endpoint = dispatch.SuccessEndpoint([
+        dispatch.sse_answer("gateway-first", "gateway-first-r", "gateway-first-m", "first")[0],
+        dispatch.sse_answer("gateway-second", "gateway-second-r", "gateway-second-m", "second")[0],
+        dispatch.ResponseSpec(b"forbidden", {}, status=403),
+        dispatch.ResponseSpec(dispatch.sse_answer("gateway-streamed", "gateway-streamed-r", "gateway-streamed-m", "chunked over http/1.1")[0], {}, chunked=True),
+    ])
+    endpoint.h2c = False
+    thread = threading.Thread(target=endpoint.serve_forever, daemon=True)
+    thread.start()
+    store = root / "http1-gateway-store"
+    host = dispatch.start_host(store, f"http://127.0.0.1:{endpoint.server_port}/responses")
+    diagnostics = HostDiagnostics(host)
+    try:
+        session = dispatch.configure(root, store, "gateway-config", None, "gpt-6-sol")
+
+        def settle(key, text):
+            dispatch.message(root, store, key, session, text)
+            deadline = time.monotonic() + 20
+            return dispatch.wait_for(
+                lambda: dispatch.observe(store, key, deadline=deadline).get("result"),
+                f"{key} result", deadline=deadline,
+            )
+
+        first = settle("gateway-first-message", "first")
+        second = settle("gateway-second-message", "second")
+        assert first["status"] == "completed" and second["status"] == "completed", (first, second)
+        assert len(endpoint.requests) == 2, endpoint.requests
+        refused = settle("gateway-refused-message", "refused")
+        assert (refused["status"], refused.get("code")) == ("failed", "provider_http_403"), refused
+        assert len(endpoint.requests) == 3, endpoint.requests
+        streamed = settle("gateway-streamed-message", "streamed")
+        assert streamed["status"] == "completed", streamed
+        assert len(endpoint.requests) == 4, endpoint.requests
+        completed = sum(result["status"] == "completed" for result in (first, second, streamed))
+        dispatch.stop_host(host)
+        print(json.dumps({"case": "http1_gateway", "completed": completed, "failed": 1,
+                          "refused_code": refused["code"], "posts": len(endpoint.requests)}), flush=True)
+    except BaseException:
+        print(diagnostics.tail().decode(errors="replace"), file=sys.stderr, flush=True)
+        raise
+    finally:
+        dispatch.stop_host(host)
+        endpoint.shutdown()
+        endpoint.server_close()
+        thread.join(timeout=5)
+
+
 def negotiated_h2_early_error(root, endpoint):
     store = root / "early-h2-error-store"
     host = dispatch.start_host(
@@ -1052,3 +1100,4 @@ def main():
             endpoint.server_close()
             thread.join(timeout=5)
         http1_https(root)
+        http1_gateway(root)
