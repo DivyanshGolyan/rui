@@ -5,13 +5,13 @@ const Resolver = @import("Resolver.zig");
 const Waker = @import("os").Waker;
 const Origin = @This();
 
-pub const Target = struct { host: []const u8, port: u16, literal: ?Resolver.Address };
+pub const Target = struct { host: []const u8, port: u16, pinned: Resolver.Pinned };
 
 pub const Route = struct {
     settings_copy: []u8,
     host: []const u8,
     port: u16,
-    literal: ?Resolver.Address,
+    pinned: Resolver.Pinned,
     no_proxy: []const u8,
     credentials: ?[]u8,
 
@@ -29,7 +29,7 @@ pub const Route = struct {
             .settings_copy = text,
             .host = host,
             .port = port,
-            .literal = Resolver.Address.literal(host, port),
+            .pinned = Resolver.Pinned.of(host, port),
             .no_proxy = text[settings.url.len..],
             .credentials = if (url.user_info) |user_info| try proxy.basicCredentials(allocator, user_info) else null,
         };
@@ -108,14 +108,14 @@ pub fn init(url: h2.Url, via: ?*const Route) Origin {
         .learned_max_streams = null,
         .via = tunnel,
         .target = if (tunnel) |route|
-            .{ .host = route.host, .port = route.port, .literal = route.literal }
+            .{ .host = route.host, .port = route.port, .pinned = route.pinned }
         else
-            .{ .host = url.host, .port = url.port, .literal = literal },
+            .{ .host = url.host, .port = url.port, .pinned = Resolver.Pinned.of(url.host, url.port) },
     };
 }
 
 pub fn address(self: *const Origin, index: u8) ?Resolver.Address {
-    if (self.target.literal) |literal| return if (index == 0) literal else null;
+    if (self.target.pinned.len != 0) return self.target.pinned.get(index);
     const addresses = self.lookup.result().?.found();
     return if (index < addresses.len) addresses[index] else null;
 }
@@ -127,4 +127,19 @@ fn awaitFinished(waker: *Waker, job: *Resolver.Job) !void {
         if (rounds == 10_000) return error.TimedOut;
         _ = std.c.poll(&poll, 1, 5);
     }
+}
+
+fn sameAddress(a: Resolver.Address, b: Resolver.Address) bool {
+    return a.family == b.family and a.length == b.length and
+        std.mem.eql(u8, std.mem.asBytes(&a.storage)[0..a.length], std.mem.asBytes(&b.storage)[0..b.length]);
+}
+
+test "localhost connects to the loopback pair, never through a lookup" {
+    const origin = Origin.init(try h2.parseUrl("http://localhost:9/v1"), null);
+    try std.testing.expect(origin.lookup.job == null);
+    try std.testing.expect(sameAddress(origin.address(0).?, Resolver.Address.literal("127.0.0.1", 9).?));
+    try std.testing.expect(sameAddress(origin.address(1).?, Resolver.Address.literal("::1", 9).?));
+    try std.testing.expect(origin.address(2) == null);
+    try std.testing.expect(origin.lookup.job == null);
+    try std.testing.expect(origin.literal == null);
 }

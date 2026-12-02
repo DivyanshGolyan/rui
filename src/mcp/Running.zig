@@ -191,7 +191,7 @@ test "EXR-118 a start that failed before sending is dropped unpolled without lea
 }
 
 const Script = @import("test_server.zig");
-const http1 = @import("../http1/request.zig");
+const http1 = @import("http1").request;
 const test_poll = @import("test_poll");
 
 fn testInput(port: u16) Input {

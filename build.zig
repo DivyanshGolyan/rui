@@ -82,6 +82,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     openapi_emitter.root_module.addImport("url", product.addUrl(b));
+    openapi_emitter.root_module.addImport("http1", product.addHttp1(b));
     openapi_emitter.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
     openapi_emitter.root_module.addImport("transport_environment", product.addTransportEnvironment(b));
     _ = product.useOs(b, openapi_emitter.root_module);
@@ -248,6 +249,7 @@ pub fn build(b: *std.Build) void {
     product.configurePosix(b, read_client);
     read_client.addImport("url", product.addUrl(b));
     read_client.addImport("mysql_limits", product.addMysqlLimits(b));
+    read_client.addImport("http1", product.addHttp1(b));
     session_list_client.root_module.addImport("rui_client", read_client);
     const session_list_integration = b.addSystemCommand(&.{"python3"});
     session_list_integration.addFileArg(b.path("tests/integration/session_list_integration.py"));

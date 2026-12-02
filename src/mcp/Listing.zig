@@ -1,5 +1,5 @@
 const std = @import("std");
-const http1 = @import("../http1/request.zig");
+const http1 = @import("http1").request;
 const Request = @import("Request.zig");
 const post = @import("post.zig");
 const reply = @import("reply.zig");

@@ -48,6 +48,7 @@ pub const Scheme = url_value.Scheme;
 pub const Url = url_value.Url;
 pub const parseUrl = url_value.parseUrl;
 pub const parseHostPort = url_value.parseHostPort;
+pub const isLoopbackHost = url_value.isLoopbackHost;
 
 pub const Endpoint = enum(u8) { _ };
 
@@ -381,6 +382,7 @@ test {
     _ = Record;
     _ = Engine;
     _ = @import("Resolver.zig");
+    _ = @import("Origin.zig");
     _ = @import("job_state.zig");
     _ = @import("proxy.zig");
     _ = @import("tls.zig");

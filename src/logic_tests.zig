@@ -92,8 +92,6 @@ const cores = .{
     .{ "host_settings_handoff.zig", @import("host_settings_handoff.zig") },
     .{ "hosted_action.zig", @import("hosted_action.zig") },
     .{ "HostStartupWait.zig", @import("HostStartupWait.zig") },
-    .{ "http1/Parser.zig", @import("http1/Parser.zig") },
-    .{ "http1/request.zig", @import("http1/request.zig") },
     .{ "idempotency_key.zig", @import("idempotency_key.zig") },
     .{ "input_media.zig", @import("input_media.zig") },
     .{ "input_parts.zig", @import("input_parts.zig") },
@@ -320,6 +318,20 @@ fn importNames(comptime importer: []const u8) [cores.len][]const u8 {
     else
         up ++ core[0];
     return names;
+}
+
+test "the HTTP/1.1 parser stays within the core boundary" {
+    if (core_boundary.check(@embedFile("http1/Parser.zig"), &.{})) |violation| {
+        std.debug.print("http1/Parser.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+        return error.CoreBoundaryViolation;
+    }
+}
+
+test "the HTTP/1.1 request writer stays within the core boundary" {
+    if (core_boundary.check(@embedFile("http1/request.zig"), &.{"Parser.zig"})) |violation| {
+        std.debug.print("http1/request.zig:{d}: `{s}` is outside the core boundary; see src/core_boundary.zig\n", .{ violation.line, violation.text });
+        return error.CoreBoundaryViolation;
+    }
 }
 
 test "the HTTP/2 client's proxy logic stays within the core boundary" {

@@ -20,7 +20,7 @@ import build_files
 ROOT = Path(__file__).resolve().parents[2]
 TEST_ONLY_ROOTS = ("src/tests.zig", "src/store_tests.zig", "src/logic_tests.zig", "src/parser_fuzz_tests.zig",
                    "tests/integration/mysql_wire_test.zig", "tests/ci/deep_modules/tests.zig")
-MODULE_TEST_ROOTS = ("src/h2/h2.zig", "src/store/wire/pg.zig", "src/url.zig", "src/os/os.zig")
+MODULE_TEST_ROOTS = ("src/h2/h2.zig", "src/store/wire/pg.zig", "src/url.zig", "src/http1/http1.zig", "src/os/os.zig")
 STORE_DIRECTORY = "src/store/"
 STORE_FACADE = "src/store.zig"
 STORE_WIRE = "src/store/wire/"
