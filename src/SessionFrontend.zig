@@ -10537,7 +10537,8 @@ test "SessionFrontend huge person source keeps the following short answer bottom
         while (rows.next()) |line| : (row += 1) {
             if (std.mem.eql(u8, std.mem.trimEnd(u8, line, " "), " " ++ answer)) answer_line = row;
         }
-        try std.testing.expectEqual(@as(?usize, held.screen.height - 1), answer_line);
+        // The feed's one blank row under the answer follows it, so the answer sits one row above the bottom-anchored end.
+        try std.testing.expectEqual(@as(?usize, held.screen.height - 2), answer_line);
         // The open composer box is drawn below the answer: its top rule closes at ╮ and its footer row at ╯.
         try std.testing.expect(std.mem.indexOf(u8, frame, "─╮") != null);
         try std.testing.expect(std.mem.indexOf(u8, frame, "─╯") != null);

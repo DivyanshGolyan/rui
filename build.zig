@@ -114,7 +114,7 @@ pub fn build(b: *std.Build) void {
     const h2_test_step = b.step(h2_root.target, "Run the HTTP/2 client's own tests");
     const pg_test_step = b.step(pg_root.target, "Run the Postgres wire client's tests (live ones against RUI_TEST_PG_PORT)");
     if (product.addTlsClient(b, target, .ReleaseSafe, pinned_transport, product.addUrl(b), product.addOs(b))) |tls_client| {
-        const h2 = product.addH2(b, target, .ReleaseSafe, pinned_transport, product.addTestPoll(b), tls_client);
+        const h2 = product.addH2(b, target, .ReleaseSafe, pinned_transport, product.addTestPoll(b), tls_client, product.addHttp1(b));
         h2.root_source_file = b.path(h2_root.source);
         const h2_tests = b.addTest(.{ .name = h2_root.name, .root_module = h2, .filters = test_filters });
         const run_h2_tests = ci.run(h2_tests);

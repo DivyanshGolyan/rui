@@ -1162,8 +1162,86 @@ test "https live: system trust refuses broken certificates and unnamed IPs" {
     try std.testing.expectEqual(h2.Cause.complete, (try liveEnd("https://1.1.1.1/")).cause);
 }
 
-test "https: a peer that does not choose h2 is refused" {
-    try expectSetupFailure(.{ .peer = .{ .tls = .no_alpn } }, .h2_refused);
+test "EXR-120 an https peer is spoken to in the protocol it selects by ALPN" {
+    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+    const peers = [_]Peer.Options{
+        .{ .tls = .h2 },
+        .{ .tls = .http1, .http1_reply = reply },
+        .{ .tls = .no_alpn, .http1_reply = reply },
+    };
+    for (peers) |options| {
+        const harness = try Harness.create(.{ .peer = options });
+        defer harness.destroy();
+        var stream: h2.Stream = .idle;
+        var sink: [8]u8 = undefined;
+        try harness.launch(&stream, bytesRequest(harness.endpoint, "1", &sink));
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&stream));
+        try std.testing.expectEqual(@as(?u16, 200), stream.status());
+        try std.testing.expectEqualStrings("ok", sink[0..@intCast(stream.responseLength())]);
+        stream.deinit();
+    }
+}
+
+test "EXR-121 an HTTP/1.1 response reaches the receiver under every framing, and the connection is reused only when the exchange allows it" {
+    const Row = struct { reply: []const u8, status: u16, body: []const u8, reusable: bool };
+    const rows = [_]Row{
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok", .status = 200, .body = "ok", .reusable = true },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok", .status = 200, .body = "ok", .reusable = false },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX-Trailer: t\r\n\r\n", .status = 200, .body = "ok", .reusable = true },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n2\r\nok\r\n0\r\nX-Trailer: t\r\n\r\n", .status = 200, .body = "ok", .reusable = false },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\n\r\nok", .status = 200, .body = "ok", .reusable = false },
+        .{ .reply = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\nok", .status = 200, .body = "ok", .reusable = false },
+        .{ .reply = "HTTP/1.1 204 No Content\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\n\r\n", .status = 204, .body = "", .reusable = true },
+        .{ .reply = "HTTP/1.1 204 No Content\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n", .status = 204, .body = "", .reusable = false },
+    };
+    for (rows) |row| {
+        const harness = try Harness.create(.{ .peer = .{ .tls = .no_alpn, .http1_reply = row.reply } });
+        defer harness.destroy();
+        var streams: [2]h2.Stream = .{ .idle, .idle };
+        var sinks: [2][8]u8 = undefined;
+        for (&streams, &sinks) |*stream, *sink| {
+            try harness.launch(stream, bytesRequest(harness.endpoint, "1", sink));
+            try harness.runUntilFinished(1);
+            try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(stream));
+            try std.testing.expectEqual(@as(?u16, row.status), stream.status());
+            try std.testing.expectEqualStrings(row.body, sink[0..@intCast(stream.responseLength())]);
+        }
+        try std.testing.expect(harness.receiver.content_type_seen);
+        try std.testing.expectEqual(@as(u32, 2), harness.peer.seen.requests);
+        try std.testing.expectEqual(@as(u32, if (row.reusable) 1 else 2), harness.peer.seen.connections);
+        for (&streams) |*stream| stream.deinit();
+    }
+}
+
+test "EXR-122 a cancelled HTTP/1.1 exchange closes its connection" {
+    const partial_replies = [_][]const u8{
+        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf",
+        "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\nhalf\r\n",
+    };
+    for (partial_replies) |partial| {
+        const harness = try Harness.create(.{ .peer = .{ .tls = .no_alpn, .http1_reply = partial } });
+        defer harness.destroy();
+        var first: h2.Stream = .idle;
+        var first_sink: [16]u8 = undefined;
+        try harness.launch(&first, bytesRequest(harness.endpoint, "1", &first_sink));
+        try harness.runUntil({}, struct {
+            fn done(h: *Harness, _: void) bool {
+                return h.receiver.bodies >= 1;
+            }
+        }.done);
+        harness.client.cancel(&first);
+        harness.peer.options.http1_reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        var second: h2.Stream = .idle;
+        var second_sink: [16]u8 = undefined;
+        try harness.launch(&second, bytesRequest(harness.endpoint, "2", &second_sink));
+        try harness.runUntilFinished(1);
+        try std.testing.expectEqual(h2.End{ .cause = .complete, .request_sent = true }, try harness.collect(&second));
+        try std.testing.expectEqualStrings("ok", second_sink[0..@intCast(second.responseLength())]);
+        try std.testing.expectEqual(@as(u32, 2), harness.peer.seen.connections);
+        first.deinit();
+        second.deinit();
+    }
 }
 
 test "https: a name that does not resolve fails the setup" {

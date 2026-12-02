@@ -2,10 +2,11 @@ const std = @import("std");
 const tls_client = @import("tls_client");
 const c = tls_client.c;
 const h2 = @import("h2.zig");
+const policy = @import("policy.zig");
 const sec_trust = @import("sec_trust.zig");
 const socket_os = @import("os").socket;
 
-const alpn_h2 = "\x02h2";
+const alpn_offer = "\x02h2\x08http/1.1";
 
 pub const HostKind = tls_client.HostKind;
 
@@ -17,7 +18,7 @@ pub const Context = struct {
     pub fn init(trust: h2.Trust) h2.EndpointError!Context {
         const ctx = tls_client.newContext() orelse return error.OutOfMemory;
         errdefer c.SSL_CTX_free(ctx);
-        if (c.SSL_CTX_set_alpn_protos(ctx, alpn_h2, alpn_h2.len) != 0) return error.OutOfMemory;
+        if (c.SSL_CTX_set_alpn_protos(ctx, alpn_offer, alpn_offer.len) != 0) return error.OutOfMemory;
         const bio_method = newBioMethod() orelse return error.OutOfMemory;
         errdefer c.BIO_meth_free(bio_method);
         const deferred = sec_trust.enabled and trust == .system;
@@ -68,11 +69,13 @@ pub fn handshake(ssl: *c.SSL) Progress {
     };
 }
 
-pub fn choseH2(ssl: *c.SSL) bool {
+/// No selection is HTTP/1.1, the protocol every https origin speaks without ALPN.
+pub fn negotiated(ssl: *c.SSL) policy.Protocol {
     var selected: [*c]const u8 = null;
     var selected_len: c_uint = 0;
     c.SSL_get0_alpn_selected(ssl, &selected, &selected_len);
-    return selected_len == 2 and std.mem.eql(u8, selected[0..2], "h2");
+    if (selected_len == 2 and std.mem.eql(u8, selected[0..2], "h2")) return .h2;
+    return .http1;
 }
 
 pub const Transfer = union(enum) {

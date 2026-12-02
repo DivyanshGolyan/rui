@@ -315,12 +315,13 @@ fn configureTransportWithIdentity(
     const optimize = compile.root_module.optimize.?;
     const url = addUrl(b);
     compile.root_module.addImport("url", url);
-    compile.root_module.addImport("http1", addHttp1(b));
+    const http1 = addHttp1(b);
+    compile.root_module.addImport("http1", http1);
     compile.root_module.addImport("mysql_limits", addMysqlLimits(b));
     const os = useOs(b, compile.root_module);
     const tls_client = addTlsClient(b, target, optimize, maybe_pinned, url, os) orelse return;
     compile.root_module.addImport("tls_client", tls_client);
-    compile.root_module.addImport("h2", addH2(b, target, optimize, maybe_pinned, test_poll, tls_client));
+    compile.root_module.addImport("h2", addH2(b, target, optimize, maybe_pinned, test_poll, tls_client, http1));
 }
 
 pub fn addTestPoll(b: *std.Build) *std.Build.Module {
@@ -425,6 +426,7 @@ pub fn addH2(
     maybe_pinned: ?PinnedTransport,
     test_poll: *std.Build.Module,
     tls_client: *std.Build.Module,
+    http1: *std.Build.Module,
 ) *std.Build.Module {
     const module = b.createModule(.{
         .root_source_file = b.path("src/h2/h2.zig"),
@@ -433,6 +435,7 @@ pub fn addH2(
         .link_libc = true,
     });
     module.addImport("url", tls_client.import_table.get("url").?);
+    module.addImport("http1", http1);
     module.addImport("os", tls_client.import_table.get("os").?);
     module.addImport("test_poll", test_poll);
     module.addImport("tls_client", tls_client);
