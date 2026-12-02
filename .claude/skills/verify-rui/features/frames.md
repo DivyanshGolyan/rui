@@ -61,7 +61,7 @@ Overview and chat states use a pattern for nameless `○ ID` rows followed only 
 
 ## Before / after and publication
 
-`$V frames HEADSHA --before BASESHA --only NAME,... --sizes 140x40,46x30 --record` runs the existing capture flow twice on already-built pinned revisions.
+PR screens are after-only (`$V frames HEADSHA --only ...`). For diagnosing a regression, `$V frames HEADSHA --before BASESHA --only NAME,... --sizes 140x40,46x30 --record` runs the existing capture flow twice on already-built pinned revisions.
 It writes `before/`, `after/`, `pairs.json` and a side-by-side `index.html` in one output directory, changed pairs first.
 A pair is `same` only when committed cell contents, styles, dimensions and terminal foreground/background are identical; cursor position and timing are not cell differences.
 Both HEAD and BASE load their own pinned `frames.json` through one revision reader, independent of newer or dirty working-tree recipes. A state introduced after HEAD is unknown. An explicit `--scenario FILE` intentionally supplies one recipe for both builds. Both use the selected HEAD state names and viewports.
