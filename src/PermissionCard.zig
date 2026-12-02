@@ -27,10 +27,13 @@ const Look = struct {
     style: vaxis.Style = .{},
     hover_style: vaxis.Style = .{ .ul_style = .single },
     method: vaxis.gwidth.Method = .unicode,
+    /// The keyboard is on the card, so its box line is indigo like the composer's.
+    lit: bool = false,
 
-    fn of(caps: Caps) Look {
+    fn of(caps: Caps, lit_: bool) Look {
         return .{
             .caps = caps,
+            .lit = lit_,
             .style = widget_style.of(caps, .{}),
             .hover_style = widget_style.of(caps, .{ .background = .hover }),
             .method = caps.width,
@@ -42,9 +45,9 @@ pub fn widget(self: *Self) vxfw.Widget {
     return .{ .userdata = self, .eventHandler = event, .drawFn = draw };
 }
 
-/// Takes this frame's caps; the card's styles and width method derive from them.
-pub fn present(self: *Self, caps: Caps) void {
-    self.look = .of(caps);
+/// Takes this frame's caps and whether the keyboard is on the input; the card's styles, width method and box line derive from them.
+pub fn present(self: *Self, caps: Caps, keyboard: bool) void {
+    self.look = .of(caps, keyboard);
 }
 
 /// Withdraws the request and forgets its readiness signal, so a withdrawn card never signals.
@@ -103,9 +106,13 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
     if (size.width == 0 or size.height == 0) return .empty(self.widget());
     const draft = if (composer) |widget_| try widget_.draw(ctx.withConstraints(.{}, .{ .width = size.width, .height = @min(size.height, @import("draft_layout.zig").cap(size.height) + 2) })) else null;
     const input_height: u16 = if (draft) |drawn| drawn.size.height else @min(@import("draft_layout.zig").min_rule_height, size.height);
-    const rule: u16 = if (input_height >= @import("draft_layout.zig").min_rule_height) 1 else 0;
+    // The choices close the composer's box under the same rule the composer follows, so the footer's edge matches, and
+    // the body and choices start where the composer's text does: past the side line and one cell of ground.
+    const Composer = @import("Composer.zig");
+    const boxed = Composer.edged(size.width, @min(@import("draft_layout.zig").min_rule_height, size.height));
+    const rule: u16 = @intFromBool(draft == null and boxed);
     const body_height = size.height - input_height;
-    self.choice_column = if (size.width >= 6 and size.height >= 4) input_choice.prompt_cells else 0;
+    self.choice_column = if (boxed) Composer.box_side else 0;
     self.choice_width = size.width - 2 * self.choice_column;
     var surface = try vxfw.Surface.init(ctx.cell_arena, self.widget(), size);
     @memset(surface.buffer, .{ .style = self.look.style });
@@ -120,16 +127,18 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
     if (draft) |drawn| {
         children[count] = .{ .origin = .{ .col = 0, .row = body_height }, .surface = drawn };
     } else {
-        if (rule != 0) for (0..size.width) |col| {
-            const cell = widget_style.line(self.look.caps, .horizontal);
-            surface.writeCell(@intCast(col), body_height, cell);
-            surface.writeCell(@intCast(col), size.height - 1, cell);
-        };
+        // The choices sit in the composer's closed box, which spans the card's full rows below the body.
+        if (rule != 0) @import("card_box.zig").box(.{
+            .widget = self.widget(),
+            .size = .{ .width = size.width, .height = input_height },
+            .buffer = surface.buffer[@as(usize, body_height) * size.width ..][0 .. @as(usize, input_height) * size.width],
+            .children = &.{},
+        }, self.look.caps, self.look.lit);
         self.choice_row = size.height - 1 - rule;
         const labels: [2][]const u8 = .{ "Allow once", "Deny" };
         const targets = try ctx.arena.alloc(Hover.Rect, 2);
         const end = self.choice_column + self.choice_width;
-        for (targets, input_choice.spans(labels, self.choice_column != 0)) |*target, span| {
+        for (targets, input_choice.spans(labels, self.choice_column)) |*target, span| {
             const col = @min(span.col, end);
             target.* = .{ .row = self.choice_row.?, .col = col, .width = @min(span.width, end - col) };
         }
@@ -138,8 +147,8 @@ pub fn drawInput(self: *Self, ctx: vxfw.DrawContext, composer: ?vxfw.Widget) std
             .{ .cursor = self.consent.highlight == .allow_once, .hovered = self.hover.contains(targets[0]) },
             .{ .cursor = self.consent.highlight == .deny, .hovered = self.hover.contains(targets[1]) },
         };
-        const choices = input_choice.segments(labels, controls, self.look.style, self.look.hover_style, self.choice_column != 0);
-        _ = window.child(.{ .width = size.width - self.choice_column, .y_off = self.choice_row.?, .height = 1 }).print(&choices, .{ .wrap = .none });
+        const choices = input_choice.segments(labels, controls, self.look.style, self.look.hover_style);
+        _ = window.child(.{ .x_off = self.choice_column, .width = self.choice_width, .y_off = self.choice_row.?, .height = 1 }).print(&choices, .{ .wrap = .none });
         if (self.consent.draw()) self.ready_pending = true;
     }
     surface.children = children;
@@ -187,8 +196,9 @@ test "PermissionCard decides the drawn request at tiny sizes and ignores pasted 
     owner.decision = null;
     consent.adopt(63);
     const shown = try card.widget().draw(ctx);
-    try std.testing.expectEqualStrings("─", shown.readCell(0, 2).char.grapheme);
-    try std.testing.expectEqualStrings("─", shown.readCell(39, 4).char.grapheme);
+    try std.testing.expectEqualStrings("╭", shown.readCell(0, 2).char.grapheme);
+    try std.testing.expectEqualStrings("│", shown.readCell(0, 3).char.grapheme);
+    try std.testing.expectEqualStrings("╯", shown.readCell(39, 4).char.grapheme);
     try std.testing.expect(!shown.readCell(3, 3).style.reverse);
     try std.testing.expectEqual(vaxis.Style.Underline.single, shown.readCell(3, 3).style.ul_style);
     try std.testing.expect(!shown.readCell(17, 3).style.reverse);
@@ -267,7 +277,7 @@ test "PermissionCard hover is quieter than the choice selection and changes neit
     consent.adopt(41);
     _ = try card.widget().draw(ctx);
     for ([_]Policy.Choice{ .deny, .allow_once }) |choice| {
-        card.present(.{ .depth = .none });
+        card.present(.{ .depth = .none }, true);
         consent.highlight = if (choice == .deny) .allow_once else .deny;
         const before = consent.highlight;
         const col: u16 = if (choice == .deny) 17 else 3;
@@ -279,7 +289,7 @@ test "PermissionCard hover is quieter than the choice selection and changes neit
         try std.testing.expectEqual(card.look.style.fg, hovered.readCell(col, 3).style.fg);
         try std.testing.expect(!hovered.readCell(if (choice == .deny) 3 else 17, 3).style.reverse);
         try std.testing.expectEqual(vaxis.Style.Underline.single, hovered.readCell(if (choice == .deny) 3 else 17, 3).style.ul_style);
-        card.present(.{ .depth = .direct });
+        card.present(.{ .depth = .direct }, true);
         const coloured = try card.widget().draw(ctx);
         try std.testing.expect(card.look.hover_style.bg != .default);
         try std.testing.expectEqual(card.look.hover_style.bg, coloured.readCell(col, 3).style.bg);
@@ -319,6 +329,19 @@ fn expectSui235Colour(depth: Caps.Depth, actual: vaxis.Color, night_rgb: [3]u8) 
 }
 
 /// Drains the ready pipe without blocking; returns how many signals it held.
+/// The card's box: rows 2 to 4 of a 40-by-5 card, as `card_box.box` draws it.
+fn expectBox(surface: vxfw.Surface, caps: Caps, keyboard: bool) !void {
+    const frame = widget_style.frame;
+    try std.testing.expectEqualDeep(frame(caps, .top_left, keyboard), surface.readCell(0, 2));
+    try std.testing.expectEqualDeep(frame(caps, .horizontal, keyboard), surface.readCell(20, 2));
+    try std.testing.expectEqualDeep(frame(caps, .top_right, keyboard), surface.readCell(39, 2));
+    try std.testing.expectEqualDeep(frame(caps, .vertical, keyboard), surface.readCell(0, 3));
+    try std.testing.expectEqualDeep(frame(caps, .vertical, keyboard), surface.readCell(39, 3));
+    try std.testing.expectEqualDeep(frame(caps, .bottom_left, keyboard), surface.readCell(0, 4));
+    try std.testing.expectEqualDeep(frame(caps, .horizontal, keyboard), surface.readCell(20, 4));
+    try std.testing.expectEqualDeep(frame(caps, .bottom_right, keyboard), surface.readCell(39, 4));
+}
+
 fn readySignals(fd: std.posix.fd_t) !usize {
     var poll_fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
     if ((try std.posix.poll(&poll_fds, 0)) == 0) return 0;
@@ -328,7 +351,7 @@ fn readySignals(fd: std.posix.fd_t) !usize {
     return count;
 }
 
-test "SUI-236 a permission card draws with its caps' styles and signals readiness once per shown choice, never after it is withdrawn" {
+test "SUI-236 a permission card draws its box with its caps' styles and signals readiness once per shown choice, never after it is withdrawn" {
     const RuntimeHint = struct {
         extern "c" fn setenv(name: [*:0]const u8, value: [*:0]const u8, overwrite: c_int) c_int;
         extern "c" fn unsetenv(name: [*:0]const u8) c_int;
@@ -347,23 +370,23 @@ test "SUI-236 a permission card draws with its caps' styles and signals readines
     defer _ = RuntimeHint.unsetenv("RUI_TEST_ACTION_READY_FD");
 
     var owner: u8 = 0;
-    for ([_]Caps.Depth{ .none, .indexed, .direct }) |depth| for ([_]bool{ true, false }) |unicode| {
+    for ([_]Caps.Depth{ .none, .indexed, .direct }) |depth| for ([_]bool{ true, false }) |unicode| for ([_]bool{ false, true }) |keyboard| {
         const caps: Caps = .{ .unicode = unicode, .width = .unicode, .depth = depth };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         var consent: Consent = .{};
         const body: vxfw.Text = .{ .text = "$ zig build test" };
         var card: Self = .{ .consent = &consent, .body = body.widget(), .userdata = &owner, .on_decision = Owner.decide };
-        card.present(caps);
+        card.present(caps, keyboard);
         var events: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty, .redraw = false };
         const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 5 }, .cell_size = .{} };
-        const glyph: []const u8 = if (unicode) "─" else "-";
 
         // A shown choice draws in its caps' styles and signals readiness once, however often it ticks.
         consent.adopt(41);
         const shown = try card.widget().draw(ctx);
-        try std.testing.expectEqualStrings(glyph, shown.readCell(0, 2).char.grapheme);
-        try expectSui235Colour(depth, shown.readCell(0, 2).style.fg, .{ 75, 83, 117 });
+        // The choices sit in the composer's closed box: rounded corners and both sides, indigo while the keyboard is on it.
+        try expectBox(shown, caps, keyboard);
+        if (!keyboard) try expectSui235Colour(depth, shown.readCell(0, 2).style.fg, .{ 75, 83, 117 });
         if (depth == .none) {
             try std.testing.expect(!shown.readCell(3, 3).style.reverse);
             try std.testing.expectEqual(vaxis.Style.Underline.single, shown.readCell(3, 3).style.ul_style);
@@ -382,7 +405,7 @@ test "SUI-236 a permission card draws with its caps' styles and signals readines
         card.withdraw();
         try std.testing.expectEqual(@as(?u64, null), consent.request);
         const withdrawn = try card.widget().draw(ctx);
-        try std.testing.expectEqualStrings(glyph, withdrawn.readCell(0, 2).char.grapheme);
+        try expectBox(withdrawn, caps, keyboard);
         try card.widget().handleEvent(&events, .tick);
         try std.testing.expectEqual(@as(usize, 0), try readySignals(fds[0]));
     };

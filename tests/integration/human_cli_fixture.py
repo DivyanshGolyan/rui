@@ -27,13 +27,14 @@ CHOICE = "Allow once    Deny"
 ALLOW = b"\r"
 
 
-CHOICE_ROW = re.compile(r"^(?: [›>])? Allow", re.M)
+# The choice row: inside the composer's box (│  Allow once), or before the box (› Allow once) on earlier builds.
+CHOICE_ROW = re.compile(r"(?:^(?: [›>])?|[│|] ) Allow once")
 
 
 def highlighted(capture):
     rows = capture.completed.split("\n")
     for index, row in enumerate(rows):
-        if CHOICE_ROW.match(row):
+        if CHOICE_ROW.search(row):
             cells = capture.completed_cells[index]
             marked = [label for label in ("Allow once", "Deny")
                       if label in row and cells[row.index(label)].underline != 0]

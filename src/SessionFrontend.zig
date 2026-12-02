@@ -1285,7 +1285,6 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const attention = style.of(caps, .{ .colour = .attention });
     const failure = style.of(caps, .{ .colour = .failure });
     self.app_screen.style = normal;
-    self.app_card.present(caps);
     const pages = screen.frame();
     self.app_preview.present(.{ .caps = caps, .document = pages.preview });
     const original_presentation = session_notice.presentation(self.reading.opening, self.app_consent.request != null, self.heldOriginal());
@@ -1304,6 +1303,7 @@ fn appDraw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.
     const menu_frame = self.menu.frame(self.menuSource());
     const list_visible = self.app_hooks.root.listVisible();
     const keyboard = self.app_hooks.root.input.layer == .main and self.app_hooks.root.input.mainFocused() and !self.info_open and !self.app_info.standaloneOpen() and self.app_hooks.root.input.field == .input;
+    self.app_card.present(caps, keyboard);
     var name_buffer: [session_chrome.name_bytes]u8 = undefined;
     self.app_input.composer.present(.{
         .caps = caps,
@@ -3994,7 +3994,8 @@ test "App Session request overflow opens in place with Ctrl-O or a continuation 
                 const before = try held.shown();
                 if (typing) try std.testing.expect(std.mem.indexOf(u8, before, "kept draft") != null);
                 try std.testing.expect(std.mem.indexOf(u8, before, "shift+") == null);
-                const expected = if (size.height.? == 30) "… 15 more lines" else "… 5 more lines";
+                // The footer sits on the box's bottom edge, so the request keeps that row: 14 lines hidden at 30 rows, 4 at 40.
+                const expected = if (size.height.? == 30) "… 14 more lines" else "… 4 more lines";
                 try std.testing.expect(std.mem.indexOf(u8, before, expected) != null);
                 try std.testing.expect(std.mem.indexOf(u8, before, "row 039") == null);
                 try std.testing.expectEqual(.action, held.screen.view);
