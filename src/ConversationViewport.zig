@@ -1048,12 +1048,11 @@ pub fn Sized(comptime limit: usize, comptime styled: bool) type {
             self.seal(source.width_method);
         }
 
-        /// Copies the tool heading at `offset` as one line with plain `head` and `tail` pieces around its text. The copy
+        /// Copies the tool heading at `offset` behind `marker` (spaces, a glyph and a space), then `tail`. The marker's glyph
+        /// joins the heading's own leader, so a heading too wide for one row hangs its wrapped rows under its text. The copy
         /// keeps the heading's marker and, under an open heading, its output's marker on a second line, so lineKind reads
         /// it as the same kind of line: an open heading draws its selection band and answers toolIsOpen.
         /// Returns where the heading's text starts in the copy.
-        /// Copies the heading at `offset` behind `marker` (spaces, a glyph and a space), then `tail`. The marker's glyph joins
-        /// the heading's own leader, so a heading too wide for one row hangs its wrapped rows under its text.
         pub fn copyHeading(self: *Self, source: anytype, offset: usize, marker: []const u8, tail: []const []const u8) usize {
             const mark = source.lineMarker(offset).?;
             std.debug.assert(mark.marker == .heading);
