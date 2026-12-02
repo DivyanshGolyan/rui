@@ -1232,7 +1232,8 @@ class SelectionTest(unittest.TestCase):
         self.assertNotIn("login-signal-integration", result["native_targets"])
 
     def test_transport_inputs_keep_both_native_h2_owners(self):
-        for path in ("src/build_transport.sh", "build.zig.zon", "src/os/socket.zig",
+        for path in ("src/build_transport.sh", "src/build_transport_headers.sh",
+                     "src/build_transport_common.sh", "build.zig.zon", "src/os/socket.zig",
                      "tests/integration/h2_fixture.py", "tests/integration/codex_h2_cases.py"):
             result = select([path], "review", AVAILABLE)
             for family in ("targets", "native_targets"):
