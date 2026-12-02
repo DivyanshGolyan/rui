@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+script_dir=$(dirname -- "$0")
+. "$script_dir/build_transport_common.sh"
+
 openssl_source=$1
 nghttp2_source=$2
 prefix=$3
@@ -47,15 +50,7 @@ openssl_build="$build_root/openssl"
 nghttp2_build="$build_root/nghttp2"
 log="$build_root/build.log"
 
-cleanup() {
-    status=$?
-    rm -rf "$build_root" || {
-        cleanup_status=$?
-        if [ "$status" -eq 0 ]; then exit "$cleanup_status"; fi
-    }
-    exit "$status"
-}
-trap cleanup EXIT
+trap 'transport_cleanup "$?" "$build_root"' EXIT
 trap 'exit 1' HUP INT TERM
 
 mkdir -p "$openssl_build" "$nghttp2_build" "$prefix"
@@ -125,11 +120,7 @@ fi
         --prefix="$prefix" --openssldir="$openssl_dir" --libdir=lib || exit "$?"
     make -j4 build_sw || exit "$?"
     make install_sw || exit "$?"
-) >>"$log" 2>&1 || {
-    status=$?
-    tail -100 "$log" >&2 || :
-    exit "$status"
-}
+) >>"$log" 2>&1 || transport_report_failure "$?" "$log"
 
 (
     cd "$nghttp2_build" || exit "$?"
@@ -140,11 +131,7 @@ fi
     # can reorder mtimes and spuriously request a local aclocal/automake.
     make -j4 ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true || exit "$?"
     make install ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true || exit "$?"
-) >>"$log" 2>&1 || {
-    status=$?
-    tail -100 "$log" >&2 || :
-    exit "$status"
-}
+) >>"$log" 2>&1 || transport_report_failure "$?" "$log"
 
 grep '^# *define OPENSSL_VERSION_STR "3.6.5"' "$prefix/include/openssl/opensslv.h" >/dev/null
 grep '^#define NGHTTP2_VERSION "1.71.0"' "$prefix/include/nghttp2/nghttp2ver.h" >/dev/null

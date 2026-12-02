@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 
+script_dir=$(dirname -- "$0")
+. "$script_dir/build_transport_common.sh"
+
 openssl_source=$1
 nghttp2_source=$2
 prefix=$3
@@ -17,15 +20,7 @@ esac
 
 build_root=$(mktemp -d "${TMPDIR:-/tmp}/rui-transport-headers.XXXXXX")
 log="$build_root/build.log"
-cleanup() {
-    status=$?
-    rm -rf "$build_root" || {
-        cleanup_status=$?
-        if [ "$status" -eq 0 ]; then exit "$cleanup_status"; fi
-    }
-    exit "$status"
-}
-trap cleanup EXIT
+trap 'transport_cleanup "$?" "$build_root"' EXIT
 trap 'exit 1' HUP INT TERM
 
 generated=$(cd "$openssl_source" && for template in include/openssl/*.h.in; do
@@ -36,11 +31,7 @@ done)
     perl "$openssl_source/Configure" "$openssl_target" \
         no-shared no-tests no-apps no-docs || exit "$?"
     make $generated || exit "$?"
-) >>"$log" 2>&1 || {
-    status=$?
-    tail -100 "$log" >&2 || :
-    exit "$status"
-}
+) >>"$log" 2>&1 || transport_report_failure "$?" "$log"
 
 mkdir -p "$prefix/include/openssl" "$prefix/include/nghttp2"
 cp "$openssl_source"/include/openssl/*.h "$prefix/include/openssl/"

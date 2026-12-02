@@ -17,7 +17,7 @@ stage() {
 
 
 class BuildTransportTest(unittest.TestCase):
-    def test_first_failed_stage_returns_its_status_and_prevents_later_stages(self):
+    def test_first_failed_stage_stops_the_recipe_and_takes_precedence_over_log_and_cleanup(self):
         recipes = {
             'build_transport.sh': ('openssl-configure', 'openssl-compile', 'openssl-install',
                                    'nghttp2-configure', 'nghttp2-compile', 'nghttp2-install'),
@@ -25,15 +25,15 @@ class BuildTransportTest(unittest.TestCase):
         }
         with tempfile.TemporaryDirectory(prefix='rui transport ') as directory:
             root = Path(directory)
-            tools, openssl, nghttp2, scratch = (root / name for name in ('tools', 'open ssl', 'nghttp2', 'scratch'))
+            tools, openssl, nghttp2 = (root / name for name in ('tools', 'open ssl', 'nghttp2'))
             (openssl / 'include/openssl').mkdir(parents=True)
             (nghttp2 / 'lib/includes/nghttp2').mkdir(parents=True)
             (openssl / 'include/openssl/generated.h.in').touch()
             (openssl / 'include/openssl/opensslv.h').write_text('# define OPENSSL_VERSION_STR "3.6.5"\n')
             (nghttp2 / 'lib/includes/nghttp2/nghttp2ver.h').write_text('#define NGHTTP2_VERSION "1.71.0"\n')
             tools.mkdir()
-            scratch.mkdir()
-            for command in ('cat', 'chmod', 'cp', 'grep', 'ln', 'mkdir', 'mktemp', 'rm', 'sh', 'tail'):
+            real_tail, real_rm = shutil.which('tail'), shutil.which('rm')
+            for command in ('cat', 'chmod', 'cp', 'dirname', 'grep', 'ln', 'mkdir', 'mktemp', 'sh'):
                 (tools / command).symlink_to(shutil.which(command))
 
             def write_script(path, body):
@@ -42,6 +42,16 @@ class BuildTransportTest(unittest.TestCase):
 
             write_script(tools / 'perl', 'stage openssl-configure\n')
             write_script(nghttp2 / 'configure', 'stage nghttp2-configure\n')
+            write_script(tools / 'tail', '''
+printf '%s\\n' log >> "$WITNESS"
+if [ "$LOG_STATUS" -ne 0 ]; then exit "$LOG_STATUS"; fi
+exec "$REAL_TAIL" "$@"
+''')
+            write_script(tools / 'rm', '''
+printf '%s\\n' cleanup >> "$WITNESS"
+if [ "$CLEANUP_STATUS" -ne 0 ]; then exit "$CLEANUP_STATUS"; fi
+exec "$REAL_RM" "$@"
+''')
             write_script(tools / 'make', '''
 case "$1 $*" in
     'install_sw '*)
@@ -64,23 +74,30 @@ case "$1 $*" in
     *) exit 91 ;;
 esac
 ''')
-            witness = root / 'stages'
             for script, stages in recipes.items():
-                for index, failed in enumerate((*stages, '')):
-                    with self.subTest(script=script, failed=failed):
-                        prefix = root / f'{script} {index}'
-                        witness.unlink(missing_ok=True)
-                        environment = dict(os.environ, PATH=str(tools), TMPDIR=str(scratch), WITNESS=str(witness),
-                                           PREFIX=str(prefix), OPENSSL=str(openssl), NGHTTP2=str(nghttp2), FAIL_STAGE=failed)
-                        target = 'x86_64-linux' if script == 'build_transport.sh' else 'aarch64-macos'
+                cases = [(stage, log_status, cleanup_status) for stage in stages
+                         for log_status in (0, 64) for cleanup_status in (0, 65)]
+                cases.extend([('', 0, 0), ('', 0, 65)])
+                target = 'x86_64-linux' if script == 'build_transport.sh' else 'aarch64-macos'
+                for index, (failed, log_status, cleanup_status) in enumerate(cases):
+                    with self.subTest(script=script, failed=failed, log=log_status, cleanup=cleanup_status):
+                        case = root / f'{script} {index}'
+                        prefix, scratch, witness = (case / name for name in ('prefix', 'scratch', 'events'))
+                        scratch.mkdir(parents=True)
+                        environment = dict(
+                            os.environ, PATH=str(tools), TMPDIR=str(scratch), WITNESS=str(witness),
+                            PREFIX=str(prefix), OPENSSL=str(openssl), NGHTTP2=str(nghttp2), FAIL_STAGE=failed,
+                            LOG_STATUS=str(log_status), CLEANUP_STATUS=str(cleanup_status),
+                            REAL_TAIL=real_tail, REAL_RM=real_rm,
+                        )
                         command = ['/bin/sh', str(ROOT / 'src' / script), str(openssl), str(nghttp2), str(prefix), target, 'zig']
                         result = subprocess.run(command, env=environment, capture_output=True, text=True, timeout=20)
-                        self.assertEqual(result.returncode, 63 if failed else 0, result.stderr)
-                        self.assertEqual(witness.read_text().splitlines(), list(stages[:index + 1]))
-                        self.assertEqual(list(scratch.iterdir()), [])
-                        if failed:
+                        self.assertEqual(result.returncode, 63 if failed else cleanup_status, result.stderr)
+                        expected = [*stages[:stages.index(failed) + 1], 'log'] if failed else list(stages)
+                        self.assertEqual(witness.read_text().splitlines(), [*expected, 'cleanup'])
+                        self.assertEqual(len(list(scratch.iterdir())), int(cleanup_status != 0))
+                        if failed and not log_status:
                             self.assertEqual(result.stderr.count(f'transport stage: {failed}\n'), 1)
-                            self.assertFalse((prefix / 'include/nghttp2/nghttp2ver.h').exists())
                         else:
                             self.assertEqual(result.stderr, '')
-                            self.assertTrue((prefix / 'include/nghttp2/nghttp2ver.h').is_file())
+                        self.assertEqual((prefix / 'include/nghttp2/nghttp2ver.h').is_file(), not failed)
