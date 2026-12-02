@@ -54,7 +54,7 @@ On MySQL the plain form keeps an index for each strict foreign key (the one MySQ
 A database team may delete any row of the v1 Store directly, since the plain form has no FOREIGN KEY and Rui ships no deletion command.
 A gone reference target has a typed outcome and is never `CorruptStore`; `src/store/gone.zig` owns the outcome per reference, and references without one (`gone.undecided`) still read as corruption.
 A gone Session already reads as not found where the Host follows it: a gone lane root offers no app tools, a gone ancestor ends the MCP root walk at the last reference followed, and an Attempt whose Session is gone is stale.
-A forward or owed-stop link whose endpoint Session is gone is absent (`src/store/domain/session_link.zig`): it is never picked or delivered, and the Host queues no forward to a gone parent; an owed stop whose cause alone is gone still stops its child, which already reads as stopped through the owed row.
+A forward or owed-stop link whose endpoint Session is gone is absent (`src/store/domain/session_link.zig`): it is never picked or delivered and owes its target no work, a forward already delivered stays in the target's feed, and the Host queues no forward to a gone parent; an owed stop whose cause alone is gone still stops its child, which already reads as stopped through the owed row.
 Wiring the remaining outcomes follows in #2371.
 
 Migration choices a reader of the step text cannot recover:
