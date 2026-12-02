@@ -2503,7 +2503,8 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
             "host_allocator_test.py release", "settings_integration.py release",
         }
         outputs = {}
-        for part in ("all", "execution", "parallel-execution", "callers", "parallel"):
+        for part in ("all", "execution", "parallel-execution", "parallel-execution-batch",
+                     "parallel-execution-exclusive", "callers", "parallel"):
             result, lines = self.run_part(part)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(len(lines), len(set(lines)), lines)
@@ -2519,6 +2520,9 @@ case " $FAIL_FIXTURE " in *" $fixture "*|*" $base_fixture "*) exit 42 ;; esac
         }
         self.assertEqual(outputs["parallel"], parallel_expected | {"native "})
         self.assertEqual(outputs["parallel-execution"], outputs["execution"])
+        exclusive = {"admission_integration.sh release", "peer_integration.py release"}
+        self.assertEqual(outputs["parallel-execution-exclusive"], exclusive)
+        self.assertEqual(outputs["parallel-execution-batch"], outputs["execution"] - exclusive)
         self.assertEqual(outputs["execution"] & outputs["callers"], set())
         self.assertEqual(outputs["execution"] | outputs["callers"], parallel_expected)
         self.assertIn("dispatch_integration.py release", outputs["execution"])

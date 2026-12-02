@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import subprocess
 import tokenize
+from typing import NamedTuple
 
 import build_files
 from import_architecture import scoped_imports
@@ -706,6 +707,27 @@ def setup_requirements(targets, *, compile_only=False):
     return {"go": bool(({"measurement-check"} | set(RESOURCES)).intersection(targets)), "node": bool({"ts-client", "settings-integration", "check", "check-full"}.intersection(targets)), "python": bool(targets), "screen": screen, "tmux": "upgrade-integration" in targets}
 
 
+ISOLATED_EXECUTION_TARGETS = {"check", "check-full", "admission-debug-integration", "test-full",
+                              "host-launch-integration", "server-delivery-integration",
+                              "transport-h2-integration", "codex-h2-integration", "upgrade-integration"}
+
+
+class ExecutionBatch(NamedTuple):
+    args: list[str]
+    process_phase: str | None = None
+
+
+def execution_groups(batches, *, overlap_darwin_execution=False):
+    if not overlap_darwin_execution or len(batches) < 2 or batches[1][0] in ISOLATED_EXECUTION_TARGETS:
+        return [(ExecutionBatch(batch),) for batch in batches]
+    processes, shared, *remaining = batches
+    # Keep the exclusive process fixtures in the same acceptance group so they
+    # still run and diagnose failures when an overlapping peer fails.
+    initial = (ExecutionBatch([processes[0], *shared, *processes[1:]], "batch"),
+               ExecutionBatch(processes, "exclusive"))
+    return [initial, *((ExecutionBatch(batch),) for batch in remaining)]
+
+
 def execution_batches(targets, check_part="all", *, parallel_clock_witnesses=False, execution_processes_only=False):
     if check_part != "all" and "check-full" not in targets:
         raise ValueError("A full-check part requires check-full in the selection")
@@ -726,13 +748,10 @@ def execution_batches(targets, check_part="all", *, parallel_clock_witnesses=Fal
                                    parallel_clock_witnesses=parallel_clock_witnesses)]
     if check_part not in {"all", "callers"}:
         raise ValueError(f"Unknown full-check part: {check_part}")
-    isolated = {"check", "check-full", "admission-debug-integration", "test-full",
-                "host-launch-integration", "server-delivery-integration",
-                "transport-h2-integration", "codex-h2-integration", "upgrade-integration"}
-    shared = [target for target in targets if target not in isolated]
+    shared = [target for target in targets if target not in ISOLATED_EXECUTION_TARGETS]
     batches = ([shared] if shared else []) + [
         [target, "-Dcheck-part=callers"] if target == "check-full" and check_part == "callers" else [target]
-        for target in targets if target in isolated
+        for target in targets if target in ISOLATED_EXECUTION_TARGETS
     ]
     if parallel_clock_witnesses:
         clocks = (["server-delivery-integration"], ["test-full"])

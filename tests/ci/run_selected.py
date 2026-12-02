@@ -8,7 +8,7 @@ import subprocess
 import sys
 import time
 
-from select_tests import execution_batches
+from select_tests import execution_batches, execution_groups
 from build_artifact import RELEASE_EXECUTABLE, compile_options, pr_ci, refuse_stale_table
 import quarantine
 from report_issue import fixtures
@@ -31,6 +31,8 @@ def main():
                         help="Run the two independent real-clock witnesses together when both are selected")
     parser.add_argument("--execution-processes-only", action="store_true",
                         help="Run the process portion of full execution with the other selected targets")
+    parser.add_argument("--overlap-darwin-execution", action="store_true",
+                        help="Overlap independent macOS process fixtures with the shared batch")
     parser.add_argument("--retry", action="store_true",
                         help="Rerun a failed batch once; the selector allows it only without strict paths")
     parser.add_argument("--quarantine", choices=("off", "admission", "promotion"), default="off",
@@ -42,6 +44,10 @@ def main():
         parser.error("Concurrent clock witnesses require verified compiled inputs")
     if args.execution_processes_only and args.check_part not in {"execution", "both"}:
         parser.error("The process portion requires the full execution part")
+    if args.overlap_darwin_execution and (
+            args.check_part != "both" or not args.execution_processes_only
+            or not args.ci_artifacts or not (Path(args.ci_artifacts) / RELEASE_EXECUTABLE).is_file()):
+        parser.error("Overlapping macOS execution requires both partitions and verified release inputs")
     if args.screen_observer and (not args.rui_under_test or len(targets) != 1 or args.check_part != "all"):
         parser.error("A prebuilt screen observer requires one native target and a release executable")
     batches = execution_batches(targets, args.check_part, parallel_clock_witnesses=args.parallel_clock_witnesses,
@@ -55,40 +61,51 @@ def main():
         build_options.append(f"-Drui-under-test={args.rui_under_test}")
     if args.screen_observer:
         build_options.extend((f"-Dci-targets={targets[0]}", f"-Dci-screen-observer={args.screen_observer}"))
-    for index, batch in enumerate(batches):
-        returncode, output = execute(batch, args.ci_artifacts, in_place=args.in_place, build_options=build_options)
-        if returncode and args.quarantine != "off" and (flakes := listed(output)):
-            note = (f"{' '.join(batch)} failed only on listed flakes ({issues(flakes)}); "
-                    "rerunning it once. A listed flake still needs its fix.")
-            print(f"::warning::{note}", flush=True)
-            summarize(note)
-            returncode, output = execute(batch, args.ci_artifacts, in_place=args.in_place, build_options=build_options)
-            if not returncode:
-                summarize(f"{' '.join(batch)} passed on its rerun after failing on listed flakes.")
-            elif args.quarantine == "admission" and (again := listed(output)):
-                note = (f"{' '.join(batch)} failed again only on listed flakes ({issues(again)}). Not blocking PR "
-                        "admission; promotion blocks on two consecutive failures.")
-                print(f"::warning::{note}", flush=True)
-                summarize(note)
-                returncode = 0
-        elif returncode and args.retry:
-            note = (f"{' '.join(batch)} failed (exit {returncode}); {RETRIED}. "
-                    "A pass after this retry is a flake to fix, not a clean pass.")
-            print(f"::warning::{note}", flush=True)
-            summarize(note)
-            returncode, _ = execute(batch, args.ci_artifacts, in_place=args.in_place, build_options=build_options)
-            if not returncode:
-                summarize(f"{' '.join(batch)} passed on its automatic retry after failing.")
-        if returncode:
-            record_failure(' '.join(batch), command(batch, in_place=args.in_place), output)
-            summarize(f"Executed {' '.join(batch)}: failed (exit {returncode}). "
-                      "Inspect the failed step. Retained artifacts are diagnostics, not acceptance.")
-            if skipped := [target for later in batches[index + 1:] for target in later if not target.startswith("-")]:
+    groups = execution_groups(batches, overlap_darwin_execution=args.overlap_darwin_execution)
+    for index, group in enumerate(groups):
+        results = [run_batch(invocation, args, build_options) for invocation in group]
+        if failure := next((code for code in results if code), 0):
+            if skipped := [target for later in groups[index + 1:] for batch in later
+                           for target in batch.args if not target.startswith("-")]:
                 note = f"Not run after that failure: {', '.join(skipped)}."
                 print(note, flush=True)
                 summarize(note)
-            raise SystemExit(returncode)
+            raise SystemExit(failure)
     summarize(f"Executed {', '.join(targets)} (partition {args.check_part}): passed. Fresh execution.")
+
+
+def run_batch(invocation, args, build_options):
+    batch, phase = invocation
+    name = " ".join(batch)
+    options = dict(in_place=args.in_place, build_options=build_options, process_phase=phase)
+    returncode, output = execute(batch, args.ci_artifacts, **options)
+    if returncode and args.quarantine != "off" and (flakes := listed(output)):
+        note = (f"{name} failed only on listed flakes ({issues(flakes)}); "
+                "rerunning it once. A listed flake still needs its fix.")
+        print(f"::warning::{note}", flush=True)
+        summarize(note)
+        returncode, output = execute(batch, args.ci_artifacts, **options)
+        if not returncode:
+            summarize(f"{name} passed on its rerun after failing on listed flakes.")
+        elif args.quarantine == "admission" and (again := listed(output)):
+            note = (f"{name} failed again only on listed flakes ({issues(again)}). Not blocking PR "
+                    "admission; promotion blocks on two consecutive failures.")
+            print(f"::warning::{note}", flush=True)
+            summarize(note)
+            returncode = 0
+    elif returncode and args.retry:
+        note = (f"{name} failed (exit {returncode}); {RETRIED}. "
+                "A pass after this retry is a flake to fix, not a clean pass.")
+        print(f"::warning::{note}", flush=True)
+        summarize(note)
+        returncode, _ = execute(batch, args.ci_artifacts, **options)
+        if not returncode:
+            summarize(f"{name} passed on its automatic retry after failing.")
+    if returncode:
+        record_failure(name, command(batch, in_place=args.in_place, process_phase=phase), output)
+        summarize(f"Executed {name}: failed (exit {returncode}). "
+                  "Inspect the failed step. Retained artifacts are diagnostics, not acceptance.")
+    return returncode
 
 
 def listed(output):
@@ -105,7 +122,7 @@ def summarize(line):
             print(line, file=summary)
 
 
-def command(batch, ci_artifacts=None, *, in_place=False, build_options=()):
+def command(batch, ci_artifacts=None, *, in_place=False, build_options=(), process_phase=None):
     artifacts = ["-Dci-artifacts=" + ci_artifacts] if ci_artifacts else []
     if ci_artifacts:
         executable = Path(ci_artifacts) / RELEASE_EXECUTABLE
@@ -115,14 +132,15 @@ def command(batch, ci_artifacts=None, *, in_place=False, build_options=()):
         mode = [*compile_options(batch, pr_mode=True), "-Dci-fresh-tests=true"]
     else:
         mode = ["-Dpr-ci=true"] if pr_ci() else []
-    return ["zig", "build", *batch, *mode, *artifacts, *build_options, "--summary", "all", "--test-timeout", TEST_TIMEOUT]
+    phase = ["env", f"RUI_DARWIN_EXECUTION_PHASE={process_phase}"] if process_phase else []
+    return [*phase, "zig", "build", *batch, *mode, *artifacts, *build_options, "--summary", "all", "--test-timeout", TEST_TIMEOUT]
 
 
-def execute(batch, ci_artifacts, *, in_place=False, build_options=()):
+def execute(batch, ci_artifacts, *, in_place=False, build_options=(), process_phase=None):
     print("Executing: " + " ".join(batch), flush=True)
     start = time.monotonic()
     output = []
-    argv = command(batch, ci_artifacts, in_place=in_place, build_options=build_options)
+    argv = command(batch, ci_artifacts, in_place=in_place, build_options=build_options, process_phase=process_phase)
     with subprocess.Popen(argv, env=dict(os.environ, RUI_UNIT_TEST_TIMEOUT=TEST_TIMEOUT),
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           text=True, errors="replace") as process:
