@@ -1,0 +1,58 @@
+name: PR watcher Actions statement table collection
+on:
+  push:
+    branches: [scratch/rui-pr-watch-actions-table]
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    env:
+      SOURCE_SHA: f60c1ddea5cb529acb20f5b34f9b2d9c19f5be60
+      SOURCE_TREE: 671f3f02804c7d7d6a9232f51740d823ae59e4b2
+      STATEMENT_INPUTS: 8b4405db333feba62f47a3cae311235c
+      ZON_SHA256: 92b60ec6b51dbe613bbec903be1bba0080f92e80ea487823866a4acdf770dfc0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify source and dependency input identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -s)/$(uname -m)" = Linux/x86_64
+          test "$(git rev-parse HEAD^)" = "$SOURCE_SHA"
+          test "$(git diff --name-only "$SOURCE_SHA" HEAD)" = .github/workflows/watcher-events-generate.yml
+          git switch --detach "$SOURCE_SHA"
+          test "$(git rev-parse HEAD^{tree})" = "$SOURCE_TREE"
+          printf '%s  %s\n' "$ZON_SHA256" build.zig.zon | sha256sum --check
+          actual=$(PYTHONPATH=tests/ci python3 -B -c 'from pathlib import Path; from rsql_table import fingerprint; print(fingerprint(Path.cwd()))')
+          test "$actual" = "$STATEMENT_INPUTS"
+      - uses: ./.github/actions/setup
+        with:
+          targets: '["test-native","test-store","session-list-integration"]'
+          check-part: compiled
+          publish-caches: 'false'
+      - name: Collect and package the Store statement table
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(zig version)" = 0.17.1
+          python3 -B tests/ci/rsql_table.py generate --zig "$(command -v zig)"
+          python3 -B tests/ci/rsql_table.py fingerprint
+          test "$(git diff --name-only)" = src/store/rsql_table.zig
+          out="$RUNNER_TEMP/statement-table"
+          mkdir -p "$out"
+          cp src/store/rsql_table.zig "$out/"
+          printf 'source=%s\ntree=%s\nstatement_inputs=%s\nzon_sha256=%s\nworkflow_sha=%s\nrun_id=%s\nrun_attempt=%s\nzig_sha256=%s\n' \
+            "$SOURCE_SHA" "$SOURCE_TREE" "$STATEMENT_INPUTS" "$ZON_SHA256" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" \
+            "$(sha256sum "$(command -v zig)" | cut -d' ' -f1)" > "$out/provenance.txt"
+          (cd "$out" && sha256sum rsql_table.zig provenance.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: statement-table-watcher-events-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/statement-table
+          if-no-files-found: error
+          retention-days: 3
