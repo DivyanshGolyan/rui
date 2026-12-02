@@ -5,6 +5,7 @@ const transport = @import("github_transport.zig");
 const discussion = @import("github_discussion_fetch.zig");
 const discussion_parse = @import("github_discussion.zig");
 const discussion_request = @import("github_discussion_request.zig");
+const workflow = @import("github_workflow_poll.zig");
 const pressure = @import("github_watch_pressure.zig");
 const transport_policy = @import("transport_policy.zig");
 
@@ -16,16 +17,30 @@ pub const DiscussionWindow = enum { open_only, include_terminal };
 
 const terminal_discussion_ms = 1300;
 
-pub const Budget = struct { context: *anyopaque, acquire: *const fn (*anyopaque) bool };
+pub const Budget = struct { context: *anyopaque, acquire: *const fn (*anyopaque) bool, acquireOptional: *const fn (*anyopaque) bool };
 
-pub const GraphqlBackoff = struct {
+pub const OptionalState = struct {
+    discussion: DiscussionSchedule = .{},
+    workflow: workflow.State = .{},
+    actions_rest_backoff: SourceBackoff = .{},
+    first: u8 = 0,
+
+    fn actionsBackoff(self: *OptionalState, request: workflow.Read, graphql_backoff: *SourceBackoff) *SourceBackoff {
+        return switch (request) {
+            .rest => &self.actions_rest_backoff,
+            .rollup => graphql_backoff,
+        };
+    }
+};
+
+pub const SourceBackoff = struct {
     retry_at: ?i64 = null,
 
-    fn canRead(self: GraphqlBackoff, now: i64) bool {
+    fn canRead(self: SourceBackoff, now: i64) bool {
         return now >= (self.retry_at orelse return true);
     }
 
-    fn limited(self: *GraphqlBackoff, response: anytype, now: i64) void {
+    fn limited(self: *SourceBackoff, response: anytype, now: i64) void {
         var hint: ?i64 = null;
         optionalRateLimit(response, now, &hint);
         self.retry_at = hint;
@@ -37,10 +52,13 @@ pub const Result = struct {
     checks: []watch.ObservedCheck,
     reviews: []watch.Review,
     discussion_poll: ?discussion.Poll = null,
+    attempts: workflow.Sample = .{},
     pub fn deinit(self: *Result, allocator: std.mem.Allocator) void {
         allocator.free(self.checks);
         allocator.free(self.reviews);
         if (self.discussion_poll) |poll| poll.deinit(allocator);
+        allocator.free(self.attempts.current);
+        allocator.free(self.attempts.exact);
         self.* = undefined;
     }
 };
@@ -99,16 +117,16 @@ fn optionalRateLimit(response: anytype, now: i64, retry_at: *?i64) void {
 }
 
 /// Metadata set slices in the result borrow `metadata_sets` until the next fetch.
-pub fn fetch(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, schedule: *DiscussionSchedule, discussion_window: DiscussionWindow, graphql_backoff: *GraphqlBackoff, retry_at: *?i64) !Result {
+pub fn fetch(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, optional: *OptionalState, discussion_window: DiscussionWindow, tracker: *const watch.AttemptTracker, graphql_backoff: *SourceBackoff, retry_at: *?i64) !Result {
     retry_at.* = null;
-    var backend: Backend = .{ .cache = cache, .budget = budget, .login = login, .schedule = schedule, .discussion_window = discussion_window };
+    var backend: Backend = .{ .cache = cache, .budget = budget, .login = login, .optional = optional, .discussion_window = discussion_window, .tracker = tracker };
     return fetchInternal(false, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, "", metadata_sets, graphql_backoff, retry_at);
 }
 
 pub const fetchForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) fetchLoopback else {};
-fn fetchLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, schedule: *DiscussionSchedule, discussion_window: DiscussionWindow, graphql_backoff: *GraphqlBackoff, retry_at: *?i64) !Result {
+fn fetchLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, cache: *pressure.Cache, budget: *const Budget, metadata_sets: *watch.MetadataSets, optional: *OptionalState, discussion_window: DiscussionWindow, tracker: *const watch.AttemptTracker, graphql_backoff: *SourceBackoff, retry_at: *?i64) !Result {
     retry_at.* = null;
-    var backend: Backend = .{ .cache = cache, .budget = budget, .login = login, .schedule = schedule, .discussion_window = discussion_window };
+    var backend: Backend = .{ .cache = cache, .budget = budget, .login = login, .optional = optional, .discussion_window = discussion_window, .tracker = tracker };
     return fetchInternal(true, &backend, allocator, io, secret, login, pr, observed_at, deadline, cancel, origin, metadata_sets, graphql_backoff, retry_at);
 }
 
@@ -116,16 +134,17 @@ const Backend = struct {
     cache: *pressure.Cache,
     budget: *const Budget,
     login: []const u8,
-    schedule: *DiscussionSchedule,
+    optional: *OptionalState,
+    tracker: *const watch.AttemptTracker,
     discussion_window: DiscussionWindow,
 
-    fn acquire(self: *Backend) bool {
-        return self.budget.acquire(self.budget.context);
+    fn acquireOptional(self: *Backend) bool {
+        return self.budget.acquireOptional(self.budget.context);
     }
 
     fn get(self: *Backend, comptime test_mode: bool, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, endpoint: transport.Endpoint, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, scope: ?watch.Digest) !transport.Response {
         if (cancel.load(.acquire)) return error.Cancelled;
-        if (!self.acquire()) return error.RequestBudgetExhausted;
+        if (!self.budget.acquire(self.budget.context)) return error.RequestBudgetExhausted;
         const cached = if (endpoint == .identity) null else self.cache.get(self.login, endpoint, scope);
         const validator: ?[]const u8 = if (cached) |entry| entry.etag else null;
         var response = if (comptime test_mode)
@@ -170,9 +189,10 @@ fn OptionalGraphql(comptime test_mode: bool, comptime BackendType: type) type {
         cancel: transport.Cancel,
         origin: []const u8,
         backend: BackendType,
-        backoff: *GraphqlBackoff,
+        backoff: *SourceBackoff,
         wiping: *secrets.WipingAllocator,
         stopped: bool = false,
+        requests: usize = 0,
 
         fn read(self: *@This(), request: transport.GraphqlRequest) error{Cancelled}!?std.json.Parsed(std.json.Value) {
             transport.check(self.io, self.deadline, self.cancel) catch |err| switch (err) {
@@ -181,10 +201,12 @@ fn OptionalGraphql(comptime test_mode: bool, comptime BackendType: type) type {
             };
             const started: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
             if (self.stopped or !self.backoff.canRead(started)) return null;
-            if (!self.backend.acquire()) {
+            if (!self.backend.acquireOptional()) {
                 self.stopped = true;
                 return null;
             }
+
+            self.requests += 1;
 
             // Request construction, transport and decoding can lose optional data,
             // including on allocation failure. The finished REST observation remains
@@ -202,6 +224,7 @@ fn OptionalGraphql(comptime test_mode: bool, comptime BackendType: type) type {
                 return null;
             };
             if (exhausted(&response)) self.backoff.limited(&response, now);
+            if (request == .workflow_rollup and self.secret.bytes.len != 0 and std.mem.indexOf(u8, response.body, self.secret.bytes) != null) return null;
             const parsed = json(self.wiping, &response) catch return null;
             if (parse.graphqlRateLimited(parsed.value)) self.backoff.limited(&response, now);
             return parsed;
@@ -226,7 +249,7 @@ fn DiscussionReader(comptime Graphql: type) type {
     };
 }
 
-fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, metadata_sets: *watch.MetadataSets, graphql_backoff: *GraphqlBackoff, retry_at: *?i64) !Result {
+fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.Allocator, io: std.Io, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, observed_at: i64, deadline: transport.Deadline, cancel: transport.Cancel, origin: []const u8, metadata_sets: *watch.MetadataSets, graphql_backoff: *SourceBackoff, retry_at: *?i64) !Result {
     var wiping: secrets.WipingAllocator = .{ .backing = allocator };
     var identity_response = try backend.get(test_mode, allocator, io, secret, .identity, deadline, cancel, origin, null);
     defer identity_response.deinit(allocator);
@@ -265,33 +288,49 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     if (open and rest_exhausted) optionalRateLimit(&last_response, now, retry_at);
     var metadata = parse.metadata(last_json.value, metadata_sets);
     var discussion_poll: ?discussion.Poll = null;
-    const read_discussion = if (comptime @hasField(@TypeOf(backend.*), "schedule"))
-        open or backend.discussion_window == .include_terminal
-    else
-        false;
-    if ((open or read_discussion) and !rest_exhausted and graphql_backoff.canRead(now)) {
-        const optional_deadline = if (open) deadline else boundedTerminalDeadline(io, deadline);
-        var graphql: OptionalGraphql(test_mode, @TypeOf(backend)) = .{
-            .allocator = allocator,
-            .io = io,
-            .secret = secret,
-            .deadline = optional_deadline,
-            .cancel = cancel,
-            .origin = origin,
-            .backend = backend,
-            .backoff = graphql_backoff,
-            .wiping = &wiping,
-        };
-        if (open) if (metadata.base) |base| {
-            metadata.queue = try optionalQueue(&graphql, pr, last.head, base);
-        };
-        if (comptime @hasField(@TypeOf(backend.*), "schedule")) {
-            if (read_discussion and graphql_backoff.canRead(now)) {
-                discussion_poll = try collectDiscussion(&graphql, pr, last.head, login, backend.schedule);
+    errdefer if (discussion_poll) |*poll| poll.deinit(allocator);
+    var attempts: workflow.Sample = .{};
+    var graphql: OptionalGraphql(test_mode, @TypeOf(backend)) = .{
+        .allocator = allocator,
+        .io = io,
+        .secret = secret,
+        .deadline = deadline,
+        .cancel = cancel,
+        .origin = origin,
+        .backend = backend,
+        .backoff = graphql_backoff,
+        .wiping = &wiping,
+    };
+    if (@TypeOf(backend.*) == Backend) {
+        backend.optional.workflow.selectHead(last.head);
+        if (!rest_exhausted) {
+            if (open) {
+                const first_source = backend.optional.first;
+                backend.optional.first = (first_source + 1) % 3;
+                for (0..3) |index| switch ((first_source + index) % 3) {
+                    0 => if (metadata.base) |base| {
+                        graphql.deadline = optionalDeadline(io, deadline, 1300);
+                        metadata.queue = try optionalQueue(&graphql, pr, last.head, base);
+                    },
+                    1 => {
+                        graphql.deadline = optionalDeadline(io, deadline, 2500);
+                        discussion_poll = try collectDiscussion(&graphql, pr, last.head, login, &backend.optional.discussion);
+                    },
+                    2 => attempts = try optionalAttempts(test_mode, &graphql, pr, last.head, last_json.value, deadline),
+                    else => unreachable,
+                };
+            } else {
+                if (backend.discussion_window == .include_terminal) {
+                    graphql.deadline = optionalDeadline(io, deadline, terminal_discussion_ms);
+                    discussion_poll = try collectDiscussion(&graphql, pr, last.head, login, &backend.optional.discussion);
+                }
+                attempts = try optionalAttempts(test_mode, &graphql, pr, last.head, last_json.value, deadline);
             }
         }
+    } else if (open and !rest_exhausted) {
+        if (metadata.base) |base| metadata.queue = try optionalQueue(&graphql, pr, last.head, base);
     }
-    return .{ .checks = check_buffer, .reviews = review_buffer, .discussion_poll = discussion_poll, .observation = .{
+    return .{ .checks = check_buffer, .reviews = review_buffer, .discussion_poll = discussion_poll, .attempts = attempts, .observation = .{
         .observed_at = observed_at,
         .head_before = first.head,
         .head_after = last.head,
@@ -303,13 +342,9 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
         .reviews_coverage = if (reviews_complete) .complete else .partial,
         .review_requested = last.review_requested,
         .metadata = metadata,
+        .attempts = attempts,
         .discussion_samples = if (discussion_poll) |poll| poll.samples() else &.{},
     } };
-}
-
-fn boundedTerminalDeadline(io: std.Io, deadline: transport.Deadline) transport.Deadline {
-    const limit = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(terminal_discussion_ms), .clock = .awake });
-    return if (limit.raw.nanoseconds < deadline.raw.nanoseconds) limit else deadline;
 }
 
 noinline fn collectDiscussion(graphql: anytype, pr: watch.PrKey, head: watch.Digest, login: []const u8, schedule: *DiscussionSchedule) error{Cancelled}!?discussion.Poll {
@@ -321,6 +356,92 @@ noinline fn collectDiscussion(graphql: anytype, pr: watch.PrKey, head: watch.Dig
         error.Cancelled => error.Cancelled,
         else => null,
     };
+}
+
+fn optionalDeadline(io: std.Io, deadline: transport.Deadline, milliseconds: i64) transport.Deadline {
+    const local = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(milliseconds), .clock = .awake });
+    return if (deadline.raw.nanoseconds < local.raw.nanoseconds) deadline else local;
+}
+
+noinline fn optionalAttempts(comptime test_mode: bool, graphql: anytype, pr: watch.PrKey, head: watch.Digest, root: std.json.Value, deadline: transport.Deadline) !workflow.Sample {
+    const allocator = graphql.allocator;
+    const io = graphql.io;
+    const backend = graphql.backend;
+    var wiping: secrets.WipingAllocator = .{ .backing = allocator };
+    var arena = std.heap.ArenaAllocator.init(wiping.allocator());
+    defer arena.deinit();
+    const Reader = struct {
+        budget: *const Budget,
+        scratch: std.mem.Allocator,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        secret: *const transport.Secret,
+        pr: watch.PrKey,
+        deadline: transport.Deadline,
+        cancel: transport.Cancel,
+        origin: []const u8,
+        graphql: @TypeOf(graphql),
+        optional: *OptionalState,
+        proof_reads: u8 = 0,
+        rollups: std.ArrayList(std.json.Parsed(std.json.Value)) = .empty,
+        proof_deadline: transport.Deadline,
+
+        const Reply = struct { value: std.json.Value, link: ?[]const u8 };
+        pub fn read(self: *@This(), request: workflow.Read) !?Reply {
+            if (self.cancel.load(.acquire)) return error.Cancelled;
+            if (self.deadline.durationFromNow(self.io).raw.nanoseconds <= 0) return null;
+
+            const is_proof = request == .rollup or request.rest == .candidates;
+            if (is_proof and (self.proof_reads == 6 or self.proof_deadline.durationFromNow(self.io).raw.nanoseconds <= 0)) return null;
+            const limit = if (is_proof and self.proof_deadline.raw.nanoseconds < self.deadline.raw.nanoseconds) self.proof_deadline else self.deadline;
+            if (request == .rollup) {
+                self.graphql.deadline = limit;
+                const before = self.graphql.requests;
+                const parsed = try self.graphql.read(.{ .workflow_rollup = .{ .pr = self.pr, .rollup = request.rollup } });
+                self.proof_reads += @intCast(self.graphql.requests - before);
+                var reply = parsed orelse return null;
+                errdefer reply.deinit();
+                try self.rollups.append(self.scratch, reply);
+                return .{ .value = reply.value, .link = null };
+            }
+            const backoff = self.optional.actionsBackoff(request, self.graphql.backoff);
+            const started: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
+            if (!backoff.canRead(started) or !self.budget.acquireOptional(self.budget.context)) return null;
+            if (is_proof) self.proof_reads += 1;
+            var response = (if (comptime test_mode)
+                transport.readWorkflowForTest(self.allocator, self.io, self.secret, self.pr, request.rest, limit, self.cancel, self.origin)
+            else
+                transport.readWorkflow(self.allocator, self.io, self.secret, self.pr, request.rest, limit, self.cancel)) catch |err| switch (err) {
+                error.Cancelled => return err,
+                else => return null,
+            };
+            defer response.deinit(self.allocator);
+            const now: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
+            var hint: ?i64 = null;
+            responseStatus(&response, now, &hint) catch |err| {
+                if (err == error.RateLimited) backoff.limited(&response, now);
+                return null;
+            };
+            if (exhausted(&response)) backoff.limited(&response, now);
+            if (self.secret.bytes.len != 0 and std.mem.indexOf(u8, response.body, self.secret.bytes) != null) return null;
+            const value = std.json.parseFromSliceLeaky(std.json.Value, self.scratch, response.body, .{ .allocate = .alloc_always }) catch return null;
+            return .{ .value = value, .link = if (response.link) |link| try self.scratch.dupe(u8, link) else null };
+        }
+    };
+    const start = std.Io.Clock.Timestamp.now(io, .awake);
+    const local_deadline = start.addDuration(.{ .raw = .fromMilliseconds(2500), .clock = .awake });
+    var reader: Reader = .{ .budget = backend.budget, .scratch = arena.allocator(), .allocator = allocator, .proof_deadline = start.addDuration(.{ .raw = .fromMilliseconds(1300), .clock = .awake }), .io = io, .secret = graphql.secret, .pr = pr, .deadline = if (deadline.raw.nanoseconds < local_deadline.raw.nanoseconds) deadline else local_deadline, .cancel = graphql.cancel, .origin = graphql.origin, .graphql = graphql, .optional = backend.optional };
+    defer for (reader.rollups.items) |*parsed| parsed.deinit();
+    const result = workflow.sample(arena.allocator(), &reader, pr, head, root, &backend.optional.workflow, backend.tracker) catch |err| switch (err) {
+        error.Cancelled => return err,
+        else => return .{},
+    };
+    const current = allocator.dupe(@TypeOf(result.current[0]), result.current) catch return .{};
+    const exact = allocator.dupe(@TypeOf(result.exact[0]), result.exact) catch {
+        allocator.free(current);
+        return .{};
+    };
+    return .{ .coverage = result.coverage, .current = current, .exact = exact };
 }
 
 fn optionalQueue(graphql: anytype, pr: watch.PrKey, head: watch.Digest, base: watch.Base) error{Cancelled}!?watch.QueueMembership {
@@ -489,6 +610,28 @@ test "PRW-15 rate limits expose only bounded retry times" {
     try std.testing.expectError(error.AccessDenied, responseStatus(&response, 1000, &retry));
 }
 
+test "PRW-ACTIONS optional REST and GraphQL rate limits defer only reads using their cooldown" {
+    const now = 1000;
+    const response: struct { retry_after: ?[]const u8 = "120", rate_reset: ?[]const u8 = null } = .{};
+    const reads = [_]workflow.Read{
+        .{ .rest = .{ .runs = .{ .head = @splat(0), .page = 1 } } },
+        .{ .rest = .{ .candidates = .{ .source_owner = "alice", .source_ref = "branch", .page = 1 } } },
+        .{ .rest = .{ .exact_attempt = .{ .run = @fromBackingInt(1), .number = @fromBackingInt(1) } } },
+        .{ .rollup = .{ .page = 1, .after = null } },
+    };
+    for (reads) |limited| {
+        var optional: OptionalState = .{};
+        var graphql: SourceBackoff = .{};
+        optional.actionsBackoff(limited, &graphql).limited(&response, now);
+        for (reads) |next| {
+            const backoff = optional.actionsBackoff(next, &graphql);
+            try std.testing.expectEqual((limited == .rollup) != (next == .rollup), backoff.canRead(now + 119));
+            try std.testing.expect(backoff.canRead(now + 120));
+        }
+        try std.testing.expectEqual(limited != .rollup, graphql.canRead(now));
+    }
+}
+
 const Fixture = struct {
     const Mode = enum { normal, stale, partial, pages, checks_limit, oversized_page, redirected, cancelled, rate_limited, unreachable_network };
     const Response = struct {
@@ -506,7 +649,7 @@ const Fixture = struct {
     pr_calls: usize = 0,
     review_calls: usize = 0,
     check_calls: usize = 0,
-    fn acquire(_: *Fixture) bool {
+    fn acquireOptional(_: *Fixture) bool {
         return true;
     }
 
@@ -582,7 +725,7 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
     inline for (.{ Fixture.Mode.normal, .partial, .pages, .checks_limit, .oversized_page, .redirected }) |mode| {
         var fixture: Fixture = .{ .mode = mode, .full_page = full.items, .check_pages = &check_pages };
         var retry: ?i64 = null;
-        var graphql_backoff: GraphqlBackoff = .{};
+        var graphql_backoff: SourceBackoff = .{};
         var result = try fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &graphql_backoff, &retry);
         defer result.deinit(allocator);
         const runs_coverage: watch.Coverage = if (mode == .checks_limit or mode == .oversized_page) .partial else .complete;
@@ -605,7 +748,7 @@ test "PRW-16 fetch rejects stale heads and bounds incomplete collections" {
             .unreachable_network => error.RequestFailed,
             else => unreachable,
         };
-        var graphql_backoff: GraphqlBackoff = .{};
+        var graphql_backoff: SourceBackoff = .{};
         try std.testing.expectError(expected, fetchInternal(false, &fixture, allocator, std.testing.io, &secret, "alice", pr, 1, deadline, &cancelled, "", &metadata_sets, &graphql_backoff, &retry));
         if (mode == .rate_limited) try std.testing.expect(retry != null);
     }
@@ -650,6 +793,7 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
     const head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const pull_path = "/repos/org/repo/pulls/1";
     const base_path = "/repos/org/repo/commits/" ++ head;
+    const actions_path = "/repos/org/repo/actions/runs?event=pull_request&head_sha=" ++ head ++ "&per_page=100&page=1";
     const ordered = [_][]const u8{ "/user", pull_path, base_path ++ "/check-runs?per_page=100&page=1&filter=all", base_path ++ "/status?per_page=100&page=1", pull_path ++ "/reviews?per_page=100&page=1", pull_path, "/graphql" };
     const Case = struct {
         status: u16 = 200,
@@ -664,6 +808,8 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         cached_rest: bool = false,
         base_missing: bool = false,
         terminal: bool = false,
+        actions: bool = false,
+        terminal_discussion: bool = false,
     };
     const Loopback = struct {
         case: Case,
@@ -682,17 +828,24 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
             const self: *@This() = @ptrCast(@alignCast(peer.options.context.?));
             const index = self.seen;
             self.seen += 1;
-            if (index >= ordered.len or !std.mem.eql(u8, stream.path.items, ordered[index]) or
+            const terminal_discussion = self.case.terminal_discussion and !self.case.deferred_queue;
+            const actions = self.case.actions and index == 6 + 2 * @as(usize, @intFromBool(terminal_discussion));
+            const path = if (actions) actions_path else if (terminal_discussion and index == 7) "/graphql" else if (index < ordered.len) ordered[index] else "";
+            if (!std.mem.eql(u8, stream.path.items, path) or
                 !std.mem.eql(u8, stream.authorization.items, "Bearer bound-watch-credential") or
-                !std.mem.eql(u8, stream.method.items, if (index == 6) "POST" else "GET"))
+                !std.mem.eql(u8, stream.method.items, if (index >= 6 and !actions) "POST" else "GET"))
             {
                 self.agrees = false;
                 return peer.respond(stream, 404, "{}");
             }
+            if (actions) return peer.respond(stream, 200, "{\"total_count\":0,\"workflow_runs\":[]}");
+            if (index == 6 and terminal_discussion) return peer.respond(stream, 200, "{\"data\":{\"repository\":{\"pullRequest\":{\"__typename\":\"PullRequest\",\"id\":\"PR_fixture\",\"headRefOid\":\"" ++ head ++ "\"}}}}");
             const metadata_with_base = ",\"draft\":false,\"requested_reviewers\":[],\"requested_teams\":[],\"mergeable\":true,\"base\":{\"repo\":{\"id\":7},\"ref\":\"main\",\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}";
+            const actions_pull = "{\"number\":1,\"head\":{\"sha\":\"" ++ head ++ "\",\"ref\":\"topic\",\"repo\":{\"id\":8,\"owner\":{\"login\":\"alice\"}}},";
             const pull = "{\"head\":{\"sha\":\"" ++ head ++ "\"},";
             const open_prefix = pull ++ "\"state\":\"open\",\"merged_at\":null";
             const open_pull = if (self.case.base_missing) open_prefix ++ ",\"draft\":false,\"requested_reviewers\":[],\"requested_teams\":[],\"mergeable\":true}" else open_prefix ++ metadata_with_base;
+            if (index == 7 and terminal_discussion) return peer.respond(stream, 200, "{}");
             if (index == 6) return peer.respond(stream, self.case.status, self.case.queue_json);
             const body = switch (index) {
                 0 => "{\"login\":\"Alice\"}",
@@ -700,7 +853,7 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
                 2 => "{\"total_count\":0,\"check_runs\":[]}",
                 3 => "{\"sha\":\"" ++ head ++ "\",\"total_count\":0,\"statuses\":[]}",
                 4 => "[]",
-                5 => if (self.case.terminal) pull ++ "\"state\":\"closed\",\"merged_at\":\"yes\"" ++ metadata_with_base else open_pull,
+                5 => if (self.case.actions) actions_pull ++ "\"state\":\"closed\",\"merged_at\":\"yes\"" ++ metadata_with_base else if (self.case.terminal) pull ++ "\"state\":\"closed\",\"merged_at\":\"yes\"" ++ metadata_with_base else open_pull,
                 else => unreachable,
             };
             if (index == 1 and self.case.cached_rest) return peer.respondHeaders(stream, 200, body, &.{.{ .name = "etag", .value = "\"first-pull\"" }});
@@ -711,15 +864,16 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
             peer.respond(stream, 200, body);
         }
 
-        fn read(self: *@This(), origin: []const u8, deadline: transport.Deadline, cancelled: *std.atomic.Value(bool), metadata: *watch.MetadataSets, backoff: *GraphqlBackoff, retry: *?i64) anyerror!Result {
+        fn read(self: *@This(), origin: []const u8, deadline: transport.Deadline, cancelled: *std.atomic.Value(bool), metadata: *watch.MetadataSets, backoff: *SourceBackoff, retry: *?i64) anyerror!Result {
             defer self.done.store(true, .release);
             var cache: pressure.Cache = .{};
             defer cache.deinit(allocator);
             var token = "bound-watch-credential".*;
             const secret: transport.Secret = .{ .bytes = &token };
-            const budget: Budget = .{ .context = self, .acquire = allow };
-            var schedule: DiscussionSchedule = .{};
-            return fetchForTest(allocator, io, &secret, "alice", .{ .owner = "org", .repo = "repo", .number = 1 }, 1, deadline, cancelled, origin, &cache, &budget, metadata, &schedule, .open_only, backoff, retry);
+            const budget: Budget = .{ .context = self, .acquire = allow, .acquireOptional = allow };
+            var optional: OptionalState = .{};
+            const tracker: watch.AttemptTracker = .{};
+            return fetchForTest(allocator, io, &secret, "alice", .{ .owner = "org", .repo = "repo", .number = 1 }, 1, deadline, cancelled, origin, &cache, &budget, metadata, &optional, if (self.case.terminal_discussion) .include_terminal else .open_only, &tracker, backoff, retry);
         }
 
         const Pump = struct {
@@ -747,6 +901,9 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         .{ .requests = 6, .acquires = 6, .rest_exhausted = true, .cached_rest = true, .base_missing = true },
         .{ .requests = 6, .acquires = 6, .terminal = true },
         .{ .requests = 6, .acquires = 6, .terminal = true, .deferred_queue = true },
+        .{ .requests = 9, .acquires = 9, .grants = 9, .terminal = true, .terminal_discussion = true, .actions = true },
+        .{ .requests = 7, .acquires = 7, .terminal = true, .terminal_discussion = true, .deferred_queue = true, .actions = true },
+        .{ .requests = 7, .acquires = 7, .terminal = true, .actions = true },
     }) |case| {
         var fixture: Loopback = .{ .case = case };
         const peer = try Peer.start(allocator, .{ .context = &fixture, .on_request = Loopback.respond });
@@ -757,7 +914,7 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         const metadata = try allocator.create(watch.MetadataSets);
         defer allocator.destroy(metadata);
         var retry: ?i64 = null;
-        var backoff: GraphqlBackoff = .{ .retry_at = if (case.deferred_queue) std.math.maxInt(i64) else null };
+        var backoff: SourceBackoff = .{ .retry_at = if (case.deferred_queue) std.math.maxInt(i64) else null };
         var pending = try std.Io.concurrent(io, Loopback.read, .{ &fixture, origin, deadline, &cancelled, metadata, &backoff, &retry });
         var joined = false;
         defer if (!joined) {
@@ -782,6 +939,8 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         try std.testing.expectEqual(if (case.terminal) watch.Lifecycle.merged else .open, observed.observation.lifecycle);
         try std.testing.expectEqual(if (case.queue_absent) @as(?watch.QueueMembership, .absent) else null, observed.observation.metadata.queue);
         try std.testing.expectEqual(case.rest_exhausted, retry != null);
+        try std.testing.expectEqual(case.terminal_discussion and !case.deferred_queue, observed.observation.discussion_samples.len > 0);
+        try std.testing.expectEqual(if (case.actions) watch.Coverage.complete else .partial, observed.observation.attempts.coverage);
         try std.testing.expectEqual(case.rate_hint or case.deferred_queue, backoff.retry_at != null);
     }
 }
