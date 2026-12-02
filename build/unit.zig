@@ -243,6 +243,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     product.configurePauses(b, logic_tests, false);
     product.configureTerminalEditor(b, logic_tests);
     logic_tests.root_module.addImport("url", product.addUrl(b));
+    logic_tests.root_module.addImport("http1", product.addHttp1(b));
     logic_tests.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
     const run_logic_tests = ci.run(logic_tests);
     run_logic_tests.has_side_effects = true;
@@ -274,6 +275,7 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
             .test_runner = runner,
         });
         parser_fuzz.root_module.addImport("url", product.addUrl(b));
+        parser_fuzz.root_module.addImport("http1", product.addHttp1(b));
         parser_fuzz.root_module.addImport("mysql_limits", product.addMysqlLimits(b));
         const run = ci.run(parser_fuzz);
         run.has_side_effects = true;
@@ -331,6 +333,17 @@ pub fn add(b: *std.Build, ci: CiArtifacts, target: std.Build.ResolvedTarget, pin
     run_os_tests.has_side_effects = true;
     test_step.dependOn(&run_os_tests.step);
     native_step.dependOn(&run_os_tests.step);
+
+    // The HTTP/1.1 wire grammar is a module of its own for the same reason;
+    // its tests ran with the logic cores before it became one.
+    const run_http1_tests = ci.run(b.addTest(.{
+        .name = "unit-http1",
+        .use_llvm = if (target.result.cpu.arch == .x86_64) false else null,
+        .root_module = product.addHttp1Root(b, target),
+    }));
+    run_http1_tests.has_side_effects = true;
+    logic_test_step.dependOn(&run_http1_tests.step);
+    logic_only_step.dependOn(&run_http1_tests.step);
 
     for ([_]struct { []const u8, *std.Build.Step }{
         .{ root(.native).target, native_step },

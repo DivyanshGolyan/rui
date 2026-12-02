@@ -412,7 +412,7 @@ test "MCP full output hints follow the frozen Bash offer despite later settings"
         const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
         var server_name = "docs".*;
         var token = "t".*;
-        var configs = [_]Server{.{ .name = &server_name, .url = url, .token = &token, .target = try @import("http1/request.zig").parseTarget(url), .timeout_ms = 10_000 }};
+        var configs = [_]Server{.{ .name = &server_name, .url = url, .token = &token, .target = try @import("http1").request.parseTarget(url), .timeout_ms = 10_000 }};
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var used: std.atomic.Value(u64) = .init(0);
@@ -494,7 +494,7 @@ test "MCP call of a prefixed tool sends the name its server listed" {
     const url = try std.fmt.bufPrint(&url_buffer, "http://127.0.0.1:{d}/mcp", .{script.port});
     var server_name = "docs".*;
     var token = "t".*;
-    var configs = [_]Server{.{ .name = &server_name, .url = url, .token = &token, .target = try @import("http1/request.zig").parseTarget(url), .timeout_ms = 10_000 }};
+    var configs = [_]Server{.{ .name = &server_name, .url = url, .token = &token, .target = try @import("http1").request.parseTarget(url), .timeout_ms = 10_000 }};
     var root_buffer: [protocol.max_store_bytes]u8 = undefined;
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var used: std.atomic.Value(u64) = .init(0);
@@ -555,7 +555,7 @@ test "MCP ordinary custody covers preparation failure init failure stop shutdown
         var oversized_token: [40 * 1024]u8 = @splat('t');
         var name = "docs".*;
         var url = "http://127.0.0.1:1/mcp".*;
-        var configs = [_]Server{.{ .name = &name, .url = &url, .token = &oversized_token, .target = try @import("http1/request.zig").parseTarget(&url), .timeout_ms = 30_000 }};
+        var configs = [_]Server{.{ .name = &name, .url = &url, .token = &oversized_token, .target = try @import("http1").request.parseTarget(&url), .timeout_ms = 30_000 }};
         var root_buffer: [protocol.max_store_bytes]u8 = undefined;
         const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
         var used: std.atomic.Value(u64) = .init(0);
@@ -662,7 +662,7 @@ const adapter_test_retention = @import("output_retention.zig");
 const adapter_test_script = @import("mcp/test_server.zig");
 
 fn adapterTestInput(port: u16) Running.Input {
-    var target = @import("http1/request.zig").parseTarget("http://127.0.0.1:1/mcp") catch unreachable;
+    var target = @import("http1").request.parseTarget("http://127.0.0.1:1/mcp") catch unreachable;
     target.port = port;
     return .{
         .server = .{ .target = target, .bearer_token = "t" },
