@@ -345,15 +345,15 @@ class TerminalProcessTest(unittest.TestCase):
         for gap_width in (5, 90):
             with self.subTest(gap_width=gap_width):
                 gap = " " * gap_width
-                dialog = ("\n     Chats  Archived" + " " * 30 + "│  Rui" + gap + "│"
-                          + "\n" + " " * 20 + "│  Settings" + gap + "esc │"
-                          + "\n     Settings            26 MB")
+                dialog = ("\n" + " " * 20 + "╭─ Settings " + "─" * gap_width + "╮"
+                          + "\n" + " " * 20 + "│  Rui" + gap + "      │"
+                          + "\n" + " " * 20 + "╰" + "─" * gap_width + "──── esc ─╯")
                 self.assertFalse(overview_title(dialog))
         for text in ("   Settings esc regression", " Settings esc extra", " Model esc"):
             with self.subTest(chat=text):
                 self.assertTrue(overview_title(closed + "\n" + text))
 
-    def test_app_settings_open_recognizes_only_the_settings_pane_footer(self):
+    def test_app_settings_open_recognizes_only_the_settings_dialog_box(self):
         from human_cli_fixture import app_settings_open
 
         with patch("human_cli_fixture.overview_frame") as overview, \
@@ -362,15 +362,16 @@ class TerminalProcessTest(unittest.TestCase):
         self.assertEqual(overview.call_args.args[2], b"\x1b[F")
         self.assertEqual(panel.call_args.args[2], b"\r")
         accept = panel.call_args.args[1]
-        for width, sidebar in ((50, ""), (161, " Memory 2 GB".ljust(40) + "│")):
-            with self.subTest(width=width):
-                pane_width = width - len(sidebar)
-                def frame(footer):
-                    return "body\n" + sidebar + footer.ljust(pane_width)
-                self.assertTrue(accept(frame(" Settings     esc")))
-                for footer in (" Settings", " esc", " Settings esc extra", " Model esc", ""):
-                    self.assertFalse(accept(frame(footer)))
-        self.assertFalse(accept("body\n" + " Settings esc".ljust(40) + "│ Other esc"))
+        for unicode in (True, False):
+            def frame(top, bottom):
+                drawn = " " * 10 + top + "\n" + " " * 10 + "│   Rui" + " " * 20 + "│\n" + " " * 10 + bottom + "  "
+                return drawn if unicode else drawn.translate(str.maketrans("─╭╮│╰╯", "-++|++"))
+            with self.subTest(unicode=unicode):
+                self.assertTrue(accept(frame("╭─ Settings ───────────────╮", "╰───────────────────── esc ─╯")))
+                for top, bottom in (("╭─ Settings ───╮", "╰────────────╯"), ("╭──────────────╮", "╰──────── esc ─╯"),
+                                    ("╭─ Keys ───────╮", "╰──────── esc ─╯"), ("╭─ Settings extra ─╮", "╰──── esc ─╯")):
+                    self.assertFalse(accept(frame(top, bottom)))
+        self.assertFalse(accept("body\n Settings     esc"))
 
     def test_overview_retained_notice_requires_explicit_relaxation_and_complete_list(self):
         from human_cli_fixture import overview_frame

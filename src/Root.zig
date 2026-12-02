@@ -599,15 +599,8 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
 fn settingsDialog(self: *Self, ctx: vxfw.DrawContext, size: vxfw.Size) std.mem.Allocator.Error!vxfw.Surface {
     const look: Dialog.Look = .of(self.appCaps());
     const fit = Dialog.bound(size);
-    const footer_height: u16 = @intFromBool(fit.height > 1);
-    const body = try self.settings_page.widget().draw(ctx.withConstraints(.{}, .{ .width = fit.width, .height = fit.height - footer_height }));
-    var content = try vxfw.Surface.init(ctx.cell_arena, self.backgroundWidget(), .{ .width = fit.width, .height = body.size.height + footer_height });
-    @memset(content.buffer, .{ .style = look.ground });
-    const parts = try ctx.arena.alloc(vxfw.SubSurface, @as(usize, 1) + footer_height);
-    parts[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = body };
-    if (footer_height == 1) parts[1] = .{ .origin = .{ .row = @intCast(body.size.height), .col = 0 }, .surface = try self.settings_page.footerWidget().draw(ctx.withConstraints(.{}, .{ .width = fit.width, .height = 1 })) };
-    content.children = parts;
-    return Dialog.lay(ctx, self.backgroundWidget(), look, content, size);
+    const content = try self.settings_page.widget().draw(ctx.withConstraints(.{}, .{ .width = fit.width, .height = fit.height }));
+    return Dialog.lay(ctx, self.backgroundWidget(), look, content, size, AppSettings.edges);
 }
 
 fn backgroundWidget(self: *Self) vxfw.Widget {

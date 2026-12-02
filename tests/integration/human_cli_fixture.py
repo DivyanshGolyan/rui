@@ -205,8 +205,14 @@ def keyed_frame(master, keys, accept, timeout=15, *, chat=None):
     return found[0]
 
 
+SETTINGS_TOP = re.compile(r"[╭+][─-] Settings [─-]+[╮+]")
+SETTINGS_BOTTOM = re.compile(r"[╰+][─-]+ esc [─-][╯+]")
+
+
 def settings_dialog_open(frame):
-    return any(dialog_content(row).split() == ["Settings", "esc"] for row in frame.split("\n"))
+    # The Settings dialog's box carries its name on the top edge and esc on the bottom edge.
+    rows = [row.strip() for row in frame.split("\n")]
+    return any(SETTINGS_TOP.fullmatch(row) for row in rows) and any(SETTINGS_BOTTOM.fullmatch(row) for row in rows)
 
 
 def overview_title(frame):
