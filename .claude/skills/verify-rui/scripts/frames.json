@@ -4275,6 +4275,33 @@
       ]
     },
     {
+      "name": "chat-unreachable",
+      "note": "A model call that never reaches its provider ends as 'Retries ran out' with the last cause and the connection after it",
+      "open": "Dropped connection witness",
+      "cast": [
+        {
+          "label": "Dropped connection witness",
+          "workspace": "code/rui",
+          "mode": "bypass",
+          "effort": "high",
+          "messages": [
+            "The upload test fails one run in ten. (provider drops)"
+          ]
+        }
+      ],
+      "steps": [
+        {
+          "wait": "Retries ran out \u00b7 codex: connection"
+        }
+      ],
+      "absent": [
+        "asks before Bash/MCP"
+      ],
+      "absent_sidebar_regex": [
+        "^ *\u25cb [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "approval",
       "note": "17-approval: clipped requests retain a quiet remaining-row count; no key hint",
       "open": "Schema migration",
