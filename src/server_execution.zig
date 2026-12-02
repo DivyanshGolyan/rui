@@ -547,8 +547,8 @@ fn moveSlot(
 
 const TestParts = if (@import("builtin").is_test) @import("server_host_testing.zig").TestParts else void;
 
-const testing_parts = if (@import("builtin").is_test) struct {
-    fn sharedOf(host: *Fixture) Shared {
+pub const testing_parts = if (@import("builtin").is_test) struct {
+    pub fn sharedOf(host: *Fixture) Shared {
         return .{
             .io = host.io,
             .allocator = host.allocator,
@@ -564,7 +564,7 @@ const testing_parts = if (@import("builtin").is_test) struct {
         };
     }
 
-    fn settingsOf(host: *const Fixture) Settings {
+    pub fn settingsOf(host: *const Fixture) Settings {
         return .{
             .limits = host.limits,
             .providers = host.providers,
