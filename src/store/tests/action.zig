@@ -1115,6 +1115,56 @@ test "native promotion preserves old Turn approval discovery without launching b
     }.run);
 }
 
+test "a background Action alone leaves its Session and attached parent settled, with stop offered" {
+    try store_testing.forEachEngine(struct {
+        fn expectWork(storage: *Store, tmp: *std.testing.TmpDir, session: []const u8, kind: []const u8, stop: bool) !void {
+            _ = try shared_fixtures.expectOneWork(storage, tmp, session, kind);
+            const bytes = try testingSessionReport(storage, tmp, session, 1024 * 1024);
+            defer std.testing.allocator.free(bytes);
+            var report = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, bytes, .{});
+            defer report.deinit();
+            try std.testing.expectEqual(stop, report.value.object.get("work").?.object.get("actions").?.object.get("stop").?.bool);
+        }
+
+        fn run(case: *store_testing.Case) !void {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var storage: Store = undefined;
+            try store_testing.testingStore(case, &storage, &tmp, std.testing.io);
+            defer storage.close() catch unreachable;
+            const root = try shared_fixtures.configureTestSessionWithMode(&storage, "root", "bypass");
+            var request: wire_request.ConfigureCommand = .{};
+            try request.key.set("attached-child");
+            request.configuration = try shared_fixtures.testingAgentSpec(&.{"bash"}, "bypass");
+            request.configuration.parent.state = .value;
+            try request.configuration.parent.value.set(root.slice());
+            const child = (try storage.configure(&request, .{})).accepted.session;
+
+            _ = try NativePromotion.promoted(&storage, &tmp, child.slice());
+            const binding = (try storage.admitNextActionAttempt(.{ .free_credit = .multiple, .mcp_open = true }, 30_000, .{})).?.permit.binding;
+            try expectWork(&storage, &tmp, child.slice(), "bash", true);
+            try expectWork(&storage, &tmp, root.slice(), "working", true);
+            const continuation = (try storage.admitNextModelAttempt(.{})).?.permit.binding;
+            try NativePromotion.finishModel(&storage, &tmp, continuation);
+            try expectWork(&storage, &tmp, child.slice(), "finished", true);
+            try expectWork(&storage, &tmp, root.slice(), "working", true);
+            const child_turn = try store_testing.queryU64(&storage, "SELECT max(turn_id) FROM turn WHERE session_ref=?1", .{child.slice()});
+            try std.testing.expect(try storage.deliverChildEnding(child_turn, .{}));
+            while (try store_testing.queryU64(&storage, "SELECT count(*) FROM session_forward WHERE position IS NULL", .{}) != 0) {
+                const forward = try store_testing.queryU64(&storage, "SELECT min(forward_id) FROM session_forward WHERE position IS NULL", .{});
+                try std.testing.expect(try storage.deliverSessionForward(forward, .{}));
+            }
+            while (try storage.admitNextModelAttempt(.{})) |admitted| try NativePromotion.finishModel(&storage, &tmp, admitted.permit.binding);
+            try expectWork(&storage, &tmp, child.slice(), "finished", true);
+            try expectWork(&storage, &tmp, root.slice(), "finished", false);
+
+            _ = try storage.settleActionAttempt(binding, .succeeded, "Final evidence", .{});
+            try expectWork(&storage, &tmp, child.slice(), "pending", true);
+            try expectWork(&storage, &tmp, root.slice(), "working", true);
+        }
+    }.run);
+}
+
 test "native promotion Session stop reaches old background Actions through attached descendants but not standalone Sessions" {
     try store_testing.forEachEngine(struct {
         fn run(case: *store_testing.Case) !void {

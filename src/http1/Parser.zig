@@ -205,16 +205,21 @@ fn statusLine(line: []const u8) Error!u16 {
     if (line.len < prefix.len + 4 or !std.mem.startsWith(u8, line, prefix)) return error.InvalidHead;
     const code = line[prefix.len..][0..3];
     if (line[prefix.len + 3] != ' ') return error.InvalidHead;
-    var status: u16 = 0;
-    for (code) |digit| {
-        if (!std.ascii.isDigit(digit)) return error.InvalidHead;
-        status = status * 10 + (digit - '0');
-    }
-    if (status < 100) return error.InvalidHead;
+    const status = parseStatusCode(code) orelse return error.InvalidHead;
     for (line[prefix.len + 4 ..]) |byte| {
         if (byte != '\t' and (byte < ' ' or byte == 0x7f)) return error.InvalidHead;
     }
     return status;
+}
+
+pub fn parseStatusCode(bytes: []const u8) ?u16 {
+    if (bytes.len != 3) return null;
+    var status: u16 = 0;
+    for (bytes) |digit| {
+        if (!std.ascii.isDigit(digit)) return null;
+        status = status * 10 + (digit - '0');
+    }
+    return if (status >= 100 and status <= 599) status else null;
 }
 
 pub const FieldLine = struct { name: []const u8, value: []const u8 };
@@ -422,7 +427,6 @@ test "a malformed head is refused" {
         "HTTP/1.0 200 OK\r\n\r\n",
         "HTTP/1.1 20 OK\r\n\r\n",
         "HTTP/1.1 2000 OK\r\n\r\n",
-        "HTTP/1.1 099 Low\r\n\r\n",
         "HTTP/1.1 200\r\n\r\n",
         "HTTP/1.1 200 O\x01K\r\n\r\n",
         "HTTP/1.1 200 OK\r\nNo-Colon\r\n\r\n",
@@ -433,6 +437,27 @@ test "a malformed head is refused" {
         "HTTP/1.1 200 OK\r\nX: a\x7f\r\n\r\n",
     };
     for (heads) |head| try expectRefused(head, error.InvalidHead);
+}
+
+test "a response status must be in the HTTP status range" {
+    var buffer: [48]u8 = undefined;
+    for (0..1000) |status| {
+        const response = try std.fmt.bufPrint(&buffer, "HTTP/1.1 {d:0>3} Status\r\n\r\n", .{status});
+        if (status < 100 or status > 599) {
+            try expectRefused(response, error.InvalidHead);
+        } else if (status == 101) {
+            try expectRefused(response, error.UnexpectedUpgrade);
+        } else {
+            var parser: Parser = .{};
+            const step = try parser.next(response);
+            if (status < 200) {
+                try std.testing.expect(step.event == .more);
+            } else {
+                try std.testing.expect(step.event == .head);
+                try std.testing.expectEqual(@as(u16, @intCast(status)), step.event.head.status);
+            }
+        }
+    }
 }
 
 test "ambiguous framing is refused" {

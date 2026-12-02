@@ -345,8 +345,8 @@ class TerminalProcessTest(unittest.TestCase):
         for gap_width in (5, 90):
             with self.subTest(gap_width=gap_width):
                 gap = " " * gap_width
-                dialog = ("\n     Chats  Archived" + " " * 30 + "▕  Rui" + gap + "▏"
-                          + "\n" + " " * 20 + "▕  Settings" + gap + "esc ▏"
+                dialog = ("\n     Chats  Archived" + " " * 30 + "│  Rui" + gap + "│"
+                          + "\n" + " " * 20 + "│  Settings" + gap + "esc │"
                           + "\n     Settings            26 MB")
                 self.assertFalse(overview_title(dialog))
         for text in ("   Settings esc regression", " Settings esc extra", " Model esc"):
