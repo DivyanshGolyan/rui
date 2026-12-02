@@ -632,6 +632,30 @@ pub const Store = struct {
         if (!found.get()) return error.SessionNotFound;
     }
 
+
+    /// Each directory the Session captured, with its latest capture, oldest first. Allocates from `arena`.
+    pub fn readAgentsMdLatest(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
+        return self.queue().run(readAgentsMdLatestHeld, .{ self, arena, session });
+    }
+
+    fn readAgentsMdLatestHeld(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
+        const entry = try enter(self, .none);
+        defer entry.release();
+        var access: Access(.read, error{SessionNotFound}) = .open(&entry);
+        defer access.deinit();
+        const workspace = try arena.create(Bounded(workspace_path.max_bytes));
+        var row: agents_md_domain.workspace.Row = .{ .workspace = workspace };
+        var found: store_access.Found = .missing;
+        access.readInto(agents_md_domain.workspace, .{ .session = session }, &row, &found);
+        const latest = try arena.create(agents_md_domain.LatestList);
+        latest.* = .{ .arena = arena };
+        access.readEach(agents_md_domain.latest, .{ .session = session }, std.math.maxInt(u64), latest);
+        try entry.finish(error{SessionNotFound}, access.run());
+        if (!found.get()) return error.SessionNotFound;
+        if (latest.failed) return error.OutOfMemory;
+        return latest.items.items;
+    }
+
     pub fn configure(
         self: *Store,
         command: *const content_custody.ConfigureCommand,

@@ -7,11 +7,12 @@ const Allocator = std.mem.Allocator;
 pub const file_name = "AGENTS.md";
 pub const max_file_bytes = 64 * 1024;
 
-/// Oversized and non-UTF-8 files carry their size instead.
+/// Oversized and non-UTF-8 files carry their size instead; a reload that finds no file says it was removed.
 pub const Text = union(enum) {
     bytes: []const u8,
     too_large: u64,
     invalid_utf8: u64,
+    removed,
 };
 
 /// `path` is the canonical real path of the AGENTS.md file. `directory` is the
@@ -36,9 +37,45 @@ pub const Limits = struct {
     }
 };
 
+/// The rendered bytes one door's transaction saves at most, past its first file.
+const door_bytes = 256 * 1024;
+
 /// What a Bash call's settlement reads: a slow disk delays the call's result by about the deadline plus one file.
 pub fn bashLimits(io: std.Io) Limits {
-    return .{ .bytes = 256 * 1024, .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(100), .clock = .awake }) };
+    return .{ .bytes = door_bytes, .deadline = std.Io.Clock.Timestamp.now(io, .awake).addDuration(.{ .raw = .fromMilliseconds(100), .clock = .awake }) };
+}
+
+/// The Session's captured AGENTS.md files whose text changed since their latest capture, re-read for a reload, in
+/// capture order. A file no longer there becomes a removal notice; an unreadable one keeps its earlier text. Unchanged
+/// files are not charged to the byte limit and the first changed file is always taken, so every reload makes progress;
+/// the rest wait for the next reload. Null when the Session is gone.
+pub fn changed(arena: Allocator, io: std.Io, database: *store.Store, session: []const u8) !?[]const store.AgentsMdCandidate {
+    const latest = database.readAgentsMdLatest(arena, session) catch |err| switch (err) {
+        error.SessionNotFound => return null,
+        else => return err,
+    };
+    const limits: Limits = .{ .bytes = door_bytes };
+    var found: std.ArrayList(store.AgentsMdCandidate) = .empty;
+    var bytes: usize = 0;
+    for (latest) |capture| {
+        if (found.items.len > 0 and limits.reached(io, bytes)) break;
+        const text = try reread(arena, io, capture.directory) orelse continue;
+        if (capture.holds(text)) continue;
+        bytes += text.len;
+        try found.append(arena, .{ .directory = capture.directory, .text = text });
+    }
+    return found.items;
+}
+
+/// A captured directory's file as a reload renders it: a removal notice when the file or its directory is gone, null
+/// when it cannot be read.
+fn reread(arena: Allocator, io: std.Io, directory: []const u8) !?[]const u8 {
+    const file = readGoverning(arena, io, directory) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        error.FileNotFound, error.NotDir => null,
+        else => return null,
+    } orelse File{ .path = try std.fs.path.join(arena, &.{ directory, file_name }), .directory = directory, .text = .removed };
+    return try render(arena, file);
 }
 
 /// The Store answers at most this many directories in one read, so a door with more asks in batches.
@@ -134,12 +171,14 @@ fn chainDirectories(arena: Allocator, io: std.Io, path: []const u8) ![]const []c
 }
 
 /// The file as the model reads it, in the wording Codex uses: a heading naming the directory the file governs, then the
-/// file's text inside INSTRUCTIONS tags. A file Rui would not load says so, with its size, and asks the model to read it.
+/// file's text inside INSTRUCTIONS tags. A file Rui would not load says so, with its size, and asks the model to read it;
+/// a removed file says its instructions no longer apply.
 pub fn render(allocator: Allocator, file: File) ![]const u8 {
     return switch (file.text) {
         .bytes => |bytes| std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\n{s}\n</INSTRUCTIONS>", .{ file.directory, bytes }),
         .too_large => |size| std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\nRui did not load {s}: it is {d} bytes, over the {d} byte limit. Read it with Bash before working in {s}.\n</INSTRUCTIONS>", .{ file.directory, file.path, size, max_file_bytes, file.directory }),
         .invalid_utf8 => |size| std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\nRui did not load {s}: its {d} bytes are not UTF-8 text. Read it with Bash before working in {s}.\n</INSTRUCTIONS>", .{ file.directory, file.path, size, file.directory }),
+        .removed => std.fmt.allocPrint(allocator, "# AGENTS.md instructions for {s}\n\n<INSTRUCTIONS>\n{s} was removed. Its earlier instructions for {s} no longer apply.\n</INSTRUCTIONS>", .{ file.directory, file.path, file.directory }),
     };
 }
 
@@ -497,4 +536,48 @@ test "agents md unshown asks the Store about every directory a door visits, past
         try std.testing.expectEqualStrings(root, found[0].directory);
         try std.testing.expectEqualStrings(deep, found[1].directory);
     }
+}
+
+test "agents md changed re-reads captured files: edited ones and removed ones come back, unchanged ones do not" {
+    const wire_request = @import("wire_request.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer memory.deinit();
+    const arena = memory.allocator();
+    try writeFixture(tmp.dir, ".git/HEAD", "ref: refs/heads/main\n");
+    try writeFixture(tmp.dir, "AGENTS.md", "root rules");
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules");
+    try writeFixture(tmp.dir, "gone/AGENTS.md", "gone rules");
+    const root = try skills.fixturePath(arena, tmp.dir);
+    const sub = try std.fs.path.join(arena, &.{ root, "sub" });
+    const gone = try std.fs.path.join(arena, &.{ root, "gone" });
+
+    var database: store.Store = undefined;
+    try store.testingStoreWith(&.{ .engine = .sqlite }, &database, &tmp, io, .{});
+    defer database.close() catch unreachable;
+    var create = try store.testingCompleteConfiguration("agents-changed", "", root, "model-a");
+    const session = (try database.configure(&create, .{})).accepted.session;
+    try std.testing.expectEqual(@as(usize, 0), (try changed(arena, io, &database, session.slice())).?.len);
+    const found = try candidates(arena, io, &.{ sub, gone }, .{});
+    try std.testing.expectEqual(@as(usize, 3), found.len);
+    try store.testing.submitTestMessageBound(&database, &tmp, "agents-changed-text", "agents-changed-message", session.slice(), "hello", .{ .agents_md = found });
+    try std.testing.expectEqual(@as(usize, 0), (try changed(arena, io, &database, session.slice())).?.len);
+
+    try writeFixture(tmp.dir, "sub/AGENTS.md", "sub rules, edited");
+    try tmp.dir.deleteFile(io, "gone/AGENTS.md");
+    const edits = (try changed(arena, io, &database, session.slice())).?;
+    try std.testing.expectEqual(@as(usize, 2), edits.len);
+    try std.testing.expectEqualStrings(sub, edits[0].directory);
+    try std.testing.expect(std.mem.indexOf(u8, edits[0].text, "sub rules, edited") != null);
+    try std.testing.expectEqualStrings(gone, edits[1].directory);
+    try std.testing.expect(std.mem.indexOf(u8, edits[1].text, "was removed. Its earlier instructions for ") != null);
+
+    var reload: wire_request.ConfigureCommand = .{ .session = session, .reload_skills = true };
+    try reload.key.set("agents-changed-reload");
+    const capture: store.CapturedSkill = .{ .reload = .{ .catalog = .{ .entries = &.{} }, .agents_md = edits } };
+    try std.testing.expect(try database.configureWithCapturedSkills(&reload, null, null, &capture, std.testing.allocator, .{}) == .accepted);
+    try std.testing.expectEqual(@as(usize, 0), (try changed(arena, io, &database, session.slice())).?.len);
+    try std.testing.expectEqual(null, try changed(arena, io, &database, "zzzzzz"));
 }
