@@ -2113,7 +2113,7 @@ fn drawHostNotice(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Erro
     });
     // Inside the card the mark sits in the list's mark column when the whole line still fits; the words come first.
     const room = ctx.max.width.? -| @import("display_text.zig").width(words, .terminal);
-    const inset: u16 = if (self.state.card) @min(3, room) else 0;
+    const inset: u16 = if (self.state.card and room >= 3) 3 else 0;
     const text = try std.mem.concat(ctx.arena, u8, &.{ "   "[0..inset], words });
     const label: vxfw.Text = .{ .text = text, .softwrap = false, .style = @import("widget_style.zig").of(self.caps, .{ .colour = switch (mark.tone) {
         .ink => .ink,
@@ -7287,6 +7287,36 @@ test "Overview mouse Host start and retry hover preserve foreground selection an
         try std.testing.expect(hostNotice(overview) == null);
         try std.testing.expectEqual(@as(usize, 0), overview.app_host_hover.targets.len);
     };
+}
+
+test "Overview Host line inside the card starts in the mark column or the left edge, never between" {
+    const ops = HostRecovery.operations();
+    HostRecovery.availability = .stopped;
+    var cancellation: client.Cancellation = .{};
+    const rig = try Rig.open(.{ .store = "/store", .workspace = "/work", .home = "/home", .directory = "/requests" }, ops, &cancellation);
+    defer rig.close();
+    const overview = rig.overview;
+    overview.queue(.{ .host = null });
+    try std.testing.expect(try rig.settle() == null);
+    const host_widget = hostNotice(overview).?;
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const wide: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 200, .height = 1 }, .cell_size = .{} };
+    overview.state.card = false;
+    const plain = try host_widget.draw(wide);
+    var words: u16 = 0;
+    for (0..plain.size.width) |col| if (!std.mem.eql(u8, plain.readCell(@intCast(col), 0).char.grapheme, " ")) {
+        words = @intCast(col + 1);
+    };
+    overview.state.card = true;
+    // Room after the words of 0, 1, 2, 3 and more: the mark is in column 0 until three cells are free, then in column 3.
+    for (0..6) |room| {
+        const width: u16 = words + @as(u16, @intCast(room));
+        const drawn = try host_widget.draw(wide.withConstraints(.{}, .{ .width = width, .height = 1 }));
+        const mark: u16 = if (room >= 3) 3 else 0;
+        for (0..mark) |col| try std.testing.expectEqualStrings(" ", drawn.readCell(@intCast(col), 0).char.grapheme);
+        try std.testing.expectEqualStrings(plain.readCell(0, 0).char.grapheme, drawn.readCell(mark, 0).char.grapheme);
+    }
 }
 
 test "Overview mouse Host line without a start or retry has no hover or click action" {
