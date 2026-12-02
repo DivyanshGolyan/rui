@@ -150,9 +150,9 @@ class OverviewTests(unittest.TestCase):
             def wait(self, predicate, *, label):
                 assert predicate(), label
 
-        frame = "   + New chat\n     TD4 saved conversation\n     Settings"
+        frame = "     Chats  Archived  ⌕  +\n     TD4 saved conversation\n     Settings"
         escaped_overview(Terminal(frame), "TD4 saved conversation")
-        for marker in ("+ New chat", "TD4 saved conversation", "Settings"):
+        for marker in ("Chats  Archived", "TD4 saved conversation", "Settings"):
             with self.subTest(missing=marker), self.assertRaisesRegex(AssertionError, "overview after expired standalone Esc"):
                 escaped_overview(Terminal(frame.replace(marker, "missing")), "TD4 saved conversation")
         with self.assertRaisesRegex(AssertionError, "overview after expired standalone Esc"):

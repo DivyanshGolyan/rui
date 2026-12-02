@@ -130,7 +130,7 @@ def leave(tty):
 
 def escaped_overview(tty, conversation):
     tty.wait(lambda: all(marker in tty.screen.completed for marker in
-                         ("+ New chat", conversation, "Settings")),
+                         ("Chats  Archived", conversation, "Settings")),
              label="overview after expired standalone Esc")
     assert "What shall we work on?" not in tty.screen.completed, ("overview has an editor", tty.screen.completed)
     assert not composer_shown(tty.screen.completed), ("overview has a composer", tty.screen.completed)
