@@ -1406,9 +1406,11 @@ test "SUI-187 a change of connection draws one quiet line naming it and no other
     try std.testing.expectEqual(@as(usize, 0), out.end);
 }
 
-fn workEnded(sink: anytype, ended: protocol.TurnEnding, code: []const u8, provider: ?@import("connection.zig").Name, report: []const u8, colour: bool) !void {
+fn workEnded(sink: anytype, ended: protocol.TurnEnding, code: []const u8, provider: ?@import("connection.zig").Name, report: *const @import("failure_report.zig").Report, colour: bool) !void {
     const cause = marks.cause(code, provider);
-    const detail: ?[]const u8 = if (cause.detail and report.len != 0) report else null;
+    var line: [@import("outcome_code.zig").max_report_bytes]u8 = undefined;
+    const text = report.joined(&line);
+    const detail: ?[]const u8 = if (cause.detail and text.len != 0) text else null;
     try ending(sink, .{ .mark = if (ended.sign() == .stopped) .stopped else .failed, .words = ended.words() orelse cause.words, .place = cause.place, .detail = detail }, colour);
 }
 
@@ -1466,7 +1468,7 @@ test "an ended Turn shows one plain cause line for every failure class, and its 
         var buffer: [512]u8 = undefined;
         var out = std.Io.Writer.fixed(&buffer);
         var sink: Sink = .{ .out = &out };
-        try workEnded(&sink, if (comptime std.mem.eql(u8, case[0], "cancelled")) .interrupted else .failed, case[0], case[1], "", false);
+        try workEnded(&sink, if (comptime std.mem.eql(u8, case[0], "cancelled")) .interrupted else .failed, case[0], case[1], &.empty, false);
         try std.testing.expectEqualStrings(case[2] ++ "\n", row_text.visible(out.buffered()));
     }
     try std.testing.expect(seen.eql(.full));
@@ -1482,8 +1484,8 @@ test "turn and agent ending marks use their table tones" {
     var buffer: [512]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     var sink: Sink = .{ .out = &out };
-    try workEnded(&sink, .failed, "malformed_provider_output", null, "", true);
-    try workEnded(&sink, .interrupted, "cancelled", null, "", true);
+    try workEnded(&sink, .failed, "malformed_provider_output", null, &.empty, true);
+    try workEnded(&sink, .interrupted, "cancelled", null, &.empty, true);
     try agentEnded(&sink, "9f8e7d", .failed, "malformed_provider_output", true);
     try agentEnded(&sink, "9f8e7d", .interrupted, "cancelled", true);
     try std.testing.expectEqualStrings("\x1b[91m×\x1b[39m The model's reply didn't come through\n" ++
@@ -1492,25 +1494,39 @@ test "turn and agent ending marks use their table tones" {
         "\x1b[39m▪\x1b[39m Agent 9f8e7d stopped\n", row_text.visible(out.buffered()));
 }
 
-test "an unreachable or retried-out ending shows the report stored with its turn, escaped" {
+test "an unreachable or retried-out ending shows the whole report stored with its turn, escaped" {
+    const Report = @import("failure_report.zig").Report;
     const Sink = struct {
         out: *std.Io.Writer,
         pub fn feed(self: *@This(), bytes: []const u8) !void {
             try self.out.writeAll(bytes);
         }
     };
-    var buffer: [512]u8 = undefined;
+    var buffer: [1024]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     var sink: Sink = .{ .out = &out };
     const openai = @import("connection.zig").Name.parse("openai");
-    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, "codex: connection refused", false);
-    try workEnded(&sink, .failed, "provider_transport_permanent", null, "certificate not trusted", false);
-    try workEnded(&sink, .failed, "provider_transport_permanent", openai, "", false);
-    try workEnded(&sink, .failed, "provider_quota", openai, "ignored words", false);
-    try workEnded(&sink, .failed, "provider_transport_permanent", openai, "bad\x1b[2Jtext", false);
+    var code_only: Report = .{};
+    code_only.code.text.set("server_is_overloaded") catch unreachable;
+    var combined: Report = .ofMessage("Try again later.");
+    combined.code.text.set("server_is_overloaded") catch unreachable;
+    var cut: Report = .ofMessage("Try again la");
+    cut.message.cut = true;
+    // The chat's current connection (openai) never appears: the stored report names the connection that failed.
+    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &.ofMessage("codex: connection refused"), false);
+    try workEnded(&sink, .failed, "provider_transport_permanent", null, &.ofMessage("certificate not trusted"), false);
+    try workEnded(&sink, .failed, "provider_transport_permanent", openai, &.empty, false);
+    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &code_only, false);
+    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &combined, false);
+    try workEnded(&sink, .provider_unavailable, "retry_exhausted", openai, &cut, false);
+    try workEnded(&sink, .failed, "provider_quota", openai, &.ofMessage("ignored words"), false);
+    try workEnded(&sink, .failed, "provider_transport_permanent", openai, &.ofMessage("bad\x1b[2Jtext"), false);
     try std.testing.expectEqualStrings("× Retries ran out · codex: connection refused\n" ++
         "× Provider unreachable · certificate not trusted\n" ++
         "× Provider unreachable\n" ++
+        "× Retries ran out · server_is_overloaded\n" ++
+        "× Retries ran out · server_is_overloaded: Try again later.\n" ++
+        "× Retries ran out · Try again la…\n" ++
         "× Out of quota · Settings\n" ++
         "× Provider unreachable · bad\\x1b[2Jtext\n", row_text.visible(out.buffered()));
 }
@@ -1525,7 +1541,7 @@ test "an ending's place is quiet and joined after its words" {
     var buffer: [256]u8 = undefined;
     var out = std.Io.Writer.fixed(&buffer);
     var sink: Sink = .{ .out = &out };
-    try workEnded(&sink, .provider_refused, "provider_http_401", null, "", true);
+    try workEnded(&sink, .provider_refused, "provider_http_401", null, &.empty, true);
     try std.testing.expectEqualStrings("\x1b[91m×\x1b[39m Sign-in expired\x1b[90m · Settings\x1b[39m\n", row_text.visible(out.buffered()));
     out.end = 0;
     try ending(&sink, .{ .mark = .failed, .words = "Cause", .place = "Place" }, false);
@@ -1600,7 +1616,7 @@ pub fn renderWith(reads: client.SessionReads, scratch: std.Io.File, provider: ?@
             if (ended.ending.sign() == .finished) return false;
             if (!std.mem.eql(u8, ended.session.slice(), reads.sessionId())) {
                 try agentEnded(sink, ended.session.slice(), ended.ending, ended.code.slice(), colour);
-            } else try workEnded(sink, ended.ending, ended.code.slice(), provider, ended.report.message.text.slice(), colour);
+            } else try workEnded(sink, ended.ending, ended.code.slice(), provider, &ended.report, colour);
         },
         .stop => |stop| {
             const excluded = try excludedAtStop(reads, scratch, item, sink, colour);
