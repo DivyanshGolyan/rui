@@ -901,7 +901,7 @@ test "INS-5 activity content stream native delivery reads each byte once and clo
     var path_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     const expected = @as([8189]u8, @splat('x')) ++ @as([257 * "é中🙂\n\\\"/".len]u8, @bitCast(@as([257]["é中🙂\n\\\"/".len]u8, @splat("é中🙂\n\\\"/".*)))) ++ "tail";
     const projected = try store_module.testingPublicProjection(&storage, &tmp, &.{
@@ -999,7 +999,7 @@ test "presets seed configure before Store validation and idempotency" {
     var path_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     var memory: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer memory.deinit();
@@ -1440,7 +1440,7 @@ test "SH-61 Host submits a sealed ordered input through Message admission" {
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     const configure = try store_module.testingCompleteConfiguration("parts-host-config", "", root, "model-a");
     const configured = try storage.configure(&configure, .{});
@@ -1674,7 +1674,7 @@ test "SH-123 report scratch is sealed whole or discarded whole within the shared
     try lease.paths.scratch.set(root);
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
     var host_parts: TestParts = undefined;

@@ -1681,7 +1681,7 @@ test "real preparation consumes the configured allowance across multiple advance
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
     var storage: store.Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try store.opening.open(&storage, std.testing.io, database, root);
     defer storage.close() catch unreachable;
 
     var workspace_buffer: [protocol.max_workspace_bytes]u8 = undefined;
@@ -1824,7 +1824,7 @@ const PreparationTestSetup = struct {
         self.root = self.root_buffer[0..root_length];
         var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
         const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{self.root});
-        try self.storage.open(std.testing.io, database, self.root);
+        try store.opening.open(&self.storage, std.testing.io, database, self.root);
         errdefer self.storage.close() catch unreachable;
         var directory = try std.Io.Dir.cwd().openDir(std.testing.io, ".", .{});
         defer directory.close(std.testing.io);
@@ -1954,7 +1954,7 @@ test "Codex affinity separates Sessions and Stores and survives reopening" {
     try setup.storage.close();
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{setup.root});
-    try setup.storage.open(std.testing.io, database, setup.root);
+    try store.opening.open(&setup.storage, std.testing.io, database, setup.root);
     var reopened: store.testing.TestingPage = undefined;
     reopened.open(&setup.storage, binding_a);
     try reopened.settings(&settings);
@@ -2461,7 +2461,7 @@ test "request preparation retains the allocated ID across reopen and replacement
             try setup.storage.close();
             var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
             const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{setup.root});
-            try setup.storage.open(std.testing.io, database, setup.root);
+            try store.opening.open(&setup.storage, std.testing.io, database, setup.root);
             var replacement = (try setup.storage.tryAdmitNextModelRetry(store.ActiveOperationFilter.empty(), .{}, null)).?;
             binding = try replacement.permit.consume();
             try std.testing.expectEqual(original.turn_id, binding.turn_id);
@@ -4203,7 +4203,7 @@ test "a legacy null Session continues with its earlier Operation effort" {
     storage_open = false;
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{setup.root});
-    try setup.storage.open(std.testing.io, database, setup.root);
+    try store.opening.open(&setup.storage, std.testing.io, database, setup.root);
     storage_open = true;
     const second = (try setup.storage.admitNextModelAttempt(.{})).?.permit.binding;
     const continued = try prepareMemoForTesting(&setup, second, null, .{});
@@ -5459,7 +5459,7 @@ test "skills native conversation is append-only across invoke reload replay and 
     try setup.tmp.dir.deleteFile(std.testing.io, ".agents/skills/demo/SKILL.md");
     try setup.storage.close();
     const database = try std.fmt.allocPrint(arena, "{s}/store.sqlite3", .{setup.root});
-    try setup.storage.open(std.testing.io, database, setup.root);
+    try store.opening.open(&setup.storage, std.testing.io, database, setup.root);
     const reopened = try prepareMemoWithAllowanceForTesting(&setup, binding, null, .{}, 1024);
     defer std.testing.allocator.free(reopened.bytes);
     try std.testing.expectEqualStrings(third.bytes, reopened.bytes);
@@ -5669,7 +5669,7 @@ test "MCP projected offers preserve request prefixes and memo rebuilds" {
     var digests: [records.len][32]u8 = undefined;
     for (&records, &digests) |*record, *digest| digest.* = tools.recordDigest(record);
     const host_tool_set: tools.HostToolSet = .{ .records = &records, .digests = &digests };
-    try setup.storage.saveHostToolSet(&host_tool_set);
+    try store.opening.saveHostToolSet(&setup.storage, &host_tool_set);
     const session = try setup.configure("refresh-memo-config");
     var update: wire_request.ConfigureCommand = .{};
     try update.key.set("refresh-memo-tools");
@@ -5686,11 +5686,11 @@ test "MCP projected offers preserve request prefixes and memo rebuilds" {
             records[host_tool_set.find("fetch_page").?].description = "reworded page";
             records[host_tool_set.find("fetch_page").?].input_schema = "{\"type\":\"object\"}";
             for (&records, &digests) |*record, *digest| digest.* = tools.recordDigest(record);
-            try setup.storage.saveHostToolSet(&host_tool_set);
+            try store.opening.saveHostToolSet(&setup.storage, &host_tool_set);
         } else if (round == 2) {
-            try setup.storage.saveHostToolSet(&tools.built_in_tool_set);
+            try store.opening.saveHostToolSet(&setup.storage, &tools.built_in_tool_set);
         } else if (round == 3) {
-            try setup.storage.saveHostToolSet(&host_tool_set);
+            try store.opening.saveHostToolSet(&setup.storage, &host_tool_set);
         }
         var key: [32]u8 = undefined;
         const message_key = try std.fmt.bufPrint(&key, "refresh-memo-{d}", .{round});
@@ -6459,7 +6459,7 @@ test "canonical ordered Message bypasses an existing Text memo but retains prefi
     phase = "close Store";
     try setup.storage.close();
     phase = "reopen Store";
-    try setup.storage.open(std.testing.io, database, setup.root);
+    try store.opening.open(&setup.storage, std.testing.io, database, setup.root);
     phase = "cold reopened rebuild";
     const reopened = try prepareMemoForTesting(&setup, binding, null, .{});
     defer std.testing.allocator.free(reopened.bytes);
@@ -6559,7 +6559,7 @@ test "canonical ordered Message payload corruption fences after cancellation and
         var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
         const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{setup.root});
         try setup.storage.close();
-        try setup.storage.open(std.testing.io, database, setup.root);
+        try store.opening.open(&setup.storage, std.testing.io, database, setup.root);
         try store.testing.zeroContent(&setup.storage, "SELECT part_content_id FROM content_part WHERE content_id=" ++
             "(SELECT primary_content_id FROM core_command WHERE command_key='ordered-payload') AND ordinal=1");
         prep.page.open(binding);
@@ -6653,7 +6653,7 @@ test "canonical ordered Action Resolution lowers Text PNG JPEG and one Text on e
             var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
             const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{setup.root});
             try setup.storage.close();
-            try setup.storage.open(std.testing.io, database, setup.root);
+            try store.opening.open(&setup.storage, std.testing.io, database, setup.root);
             const reopened = try prepareMemoForTesting(&setup, binding, null, .{});
             defer std.testing.allocator.free(reopened.bytes);
             try std.testing.expectEqualStrings(result.bytes, reopened.bytes);
@@ -6786,7 +6786,7 @@ test "canonical ordered Action Resolution cancellation releases readers and reop
             var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
             const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{setup.root});
             try setup.storage.close();
-            try setup.storage.open(std.testing.io, database, setup.root);
+            try store.opening.open(&setup.storage, std.testing.io, database, setup.root);
             try store.testing.zeroContent(&setup.storage, "SELECT part_content_id FROM content_part WHERE content_id=" ++
                 "(SELECT resolution_content_id FROM action_operation) AND ordinal=" ++ std.fmt.comptimePrint("{d}", .{ordinal}));
             prep.page.open(binding);
@@ -6969,7 +6969,7 @@ test "old text request retries unchanged across later image message and final ac
         var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
         const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{setup.root});
         try setup.storage.close();
-        try setup.storage.open(std.testing.io, database, setup.root);
+        try store.opening.open(&setup.storage, std.testing.io, database, setup.root);
         const retry = (try store.admitRetryForTesting(&setup.storage)).?.permit.binding;
         try std.testing.expectEqual(original.operation_id, retry.operation_id);
         const after = try prepareMemoForTesting(&setup, retry, null, .{});

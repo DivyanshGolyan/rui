@@ -1,3 +1,4 @@
+const opening = @import("domain/opening.zig");
 const action_domain = @import("domain/action.zig");
 const ActionExecutionInput = action_domain.ActionExecutionInput;
 const ActiveOperationFilter = action_domain.ActiveOperationFilter;
@@ -1592,7 +1593,7 @@ fn sh110_each_store_entry_point_takes_its_round(case: *store_testing.Case) !void
     }
     try meter.stop(.readOpenAiModelIds);
     meter.start();
-    try storage.saveHostToolSet(&tool_defs.built_in_tool_set);
+    try opening.saveHostToolSet(&storage, &tool_defs.built_in_tool_set);
     try meter.stop(.saveHostToolSet);
     meter.start();
     const saved = (try replies.keep(storage.readHostToolSetSet())).?;

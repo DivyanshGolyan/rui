@@ -1,3 +1,4 @@
+const opening = @import("domain/opening.zig");
 const std = @import("std");
 pub const Store = @import("Store.zig").Store;
 const testing = @import("testing.zig");
@@ -204,7 +205,7 @@ pub fn installBuiltFixture(io: std.Io, name: []const u8) !void {
 
 pub fn openBuilt(storage: *Store, io: std.Io, name: []const u8, selector: []const u8, options: testing.TestingStoreOptions) !void {
     const config = (try dialect.rootConfig()).?;
-    try storage.openTarget(io, .{ .mysql = .{ .address = .{ .unix_socket = config.socket }, .user = config.conformance_user, .password = "rui_conformance", .database = name } }, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set });
+    try opening.openTarget(storage, io, .{ .mysql = .{ .address = .{ .unix_socket = config.socket }, .user = config.conformance_user, .password = "rui_conformance", .database = name } }, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set });
     var name_buffer: [40]u8 = @splat(0);
     @memcpy(name_buffer[0..name.len], name);
     storage.engine.mysql.state.testing_database = name_buffer;

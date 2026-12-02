@@ -1,3 +1,4 @@
+const opening = @import("domain/opening.zig");
 const std = @import("std");
 const platform = @import("../store_path.zig");
 const tool_defs = @import("../tools.zig");
@@ -266,7 +267,7 @@ pub fn testingStoreToolSet(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io
     const root = root_buffer[0..root_length];
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
-    return storage.openTarget(io, .{ .sqlite = database }, root, .{ .host_tool_set = host_tool_set });
+    return opening.openTarget(storage, io, .{ .sqlite = database }, root, .{ .host_tool_set = host_tool_set });
 }
 
 pub fn testingSqliteStore(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io) !void {
@@ -287,7 +288,7 @@ fn openSqlite(storage: *Store, tmp: *std.testing.TmpDir, io: std.Io, options: Te
         else => return err,
     };
     var mismatch: @import("schema.zig").IdentityMismatch = .{};
-    return storage.openTarget(io, .{ .sqlite = database }, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set, .identity_mismatch = &mismatch }) catch |err| {
+    return opening.openTarget(storage, io, .{ .sqlite = database }, selector, .{ .served = options.served, .host_tool_set = options.host_tool_set, .identity_mismatch = &mismatch }) catch |err| {
         std.debug.print("testing Store open failed: {s}, selector={s}, saved={s}\n", .{ @errorName(err), selector, mismatch.saved_selector.slice() });
         return err;
     };
@@ -310,7 +311,7 @@ const Template = struct {
         const root = root_buffer[0..try tmp.dir.realPath(io, &root_buffer)];
         var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
         var storage: Store = undefined;
-        try storage.open(io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root}), root);
+        try opening.open(&storage, io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root}), root);
         try storage.close();
         bytes = try tmp.dir.readFileAlloc(io, "store.sqlite3", std.heap.page_allocator, .unlimited);
         state.store(2, .release);

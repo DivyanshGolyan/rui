@@ -30,6 +30,7 @@ test "Store entry points queue and fence only through canonical access" {
     const sources = .{
         @embedFile("../Store.zig"),
         @embedFile("../access.zig"),
+        @embedFile("../domain/opening.zig"),
         @embedFile("../archive_tests.zig"),
         @embedFile("../pin_tests.zig"),
         @embedFile("../creator_tests.zig"),

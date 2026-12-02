@@ -1,3 +1,4 @@
+const opening = @import("../domain/opening.zig");
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
@@ -407,7 +408,7 @@ test "MCP calls in one Session run at once and recover without replay" {
     var replacement_digests: [mcp_records.len][32]u8 = undefined;
     for (&replacement_records, &replacement_digests) |*record, *digest| digest.* = tool_defs.recordDigest(record);
     const replacement_tool_set: tool_defs.HostToolSet = .{ .records = &replacement_records, .digests = &replacement_digests };
-    try storage.saveHostToolSet(&replacement_tool_set);
+    try opening.saveHostToolSet(&storage, &replacement_tool_set);
     const first = (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id;
     try std.testing.expectEqual(first, (try storage.nextCoreWork(.{ .free_credit = .one, .mcp_open = true })).?.mcp.action_id);
     const binding = (try storage.admitActionAttempt(.{ .action_id = first, .runner = .mcp }, 1234, .{})).?.permit.binding;

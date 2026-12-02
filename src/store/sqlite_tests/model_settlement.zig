@@ -1,3 +1,4 @@
+const opening = @import("../domain/opening.zig");
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
@@ -151,7 +152,8 @@ test "Core classifies trustworthy calls atomically without Action-shaped rejecti
     const root_length = try tmp.dir.realPath(std.testing.io, &root);
     var database: [platform.max_database_path_bytes]u8 = undefined;
     var reopened: Store = undefined;
-    try reopened.open(
+    try opening.open(
+        &reopened,
         std.testing.io,
         try std.fmt.bufPrint(&database, "{s}/store.sqlite3", .{root[0..root_length]}),
         root[0..root_length],

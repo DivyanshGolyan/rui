@@ -1,3 +1,4 @@
+const opening = @import("../domain/opening.zig");
 const shared_fixtures = @import("../sqlite_tests.zig");
 const std = @import("std");
 const platform = @import("../../store_path.zig");
@@ -22,7 +23,7 @@ test "fresh Store uses current schema and rejects the prior version" {
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
 
     var storage: Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try opening.open(&storage, std.testing.io, database, root);
     try std.testing.expectEqual(schema_version, try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA user_version"));
     {
         const removed_index = try sqlite.prepare(
@@ -69,7 +70,7 @@ test "fresh Store uses current schema and rejects the prior version" {
 
     try std.testing.expectError(
         error.WrongStoreVersion,
-        refused.open(std.testing.io, database, root),
+        opening.open(&refused, std.testing.io, database, root),
     );
     const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, database, std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(after);
@@ -86,11 +87,11 @@ test "existing Store strictly validates current format metadata and keeps no wir
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
     var storage: Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try opening.open(&storage, std.testing.io, database, root);
     try std.testing.expectEqual(@as(u64, schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT CAST(meta_value AS INTEGER) FROM store_meta WHERE meta_key='format'", .{}));
     try std.testing.expectEqual(@as(u64, 0), try store_testing.sqlite_only.queryU64(&storage, "SELECT count(*) FROM store_meta WHERE meta_key='wire_version'", .{}));
     try storage.close();
-    try storage.open(std.testing.io, database, root);
+    try opening.open(&storage, std.testing.io, database, root);
     try storage.close();
     const Case = struct { sql: [:0]const u8, refusal: anyerror };
     const cases = [_]Case{
@@ -107,7 +108,7 @@ test "existing Store strictly validates current format metadata and keeps no wir
         const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, database, std.testing.allocator, .unlimited);
         defer std.testing.allocator.free(before);
         var refused: Store = undefined;
-        try std.testing.expectError(case.refusal, refused.open(std.testing.io, database, root));
+        try std.testing.expectError(case.refusal, opening.open(&refused, std.testing.io, database, root));
         const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, database, std.testing.allocator, .unlimited);
         defer std.testing.allocator.free(after);
         try std.testing.expectEqualSlices(u8, before, after);
@@ -116,7 +117,7 @@ test "existing Store strictly validates current format metadata and keeps no wir
         try sqlite.exec(raw.?, std.fmt.comptimePrint("INSERT INTO store_meta(meta_key,meta_value) VALUES('format','{d}')", .{schema_version}));
         _ = c.sqlite3_close(raw);
     }
-    try storage.open(std.testing.io, database, root);
+    try opening.open(&storage, std.testing.io, database, root);
     try storage.close();
 }
 
@@ -129,14 +130,14 @@ test "SQLite selector mismatch retains caller-owned evidence after failed open" 
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
     const saved_selector = "/" ++ @as([protocol.max_store_bytes - 1]u8, @splat('s'));
     var storage: Store = undefined;
-    try storage.open(std.testing.io, database, saved_selector);
+    try opening.open(&storage, std.testing.io, database, saved_selector);
     try storage.close();
     var refused: Store = undefined;
-    try std.testing.expectError(error.StoreIdentityMismatch, refused.open(std.testing.io, database, root));
+    try std.testing.expectError(error.StoreIdentityMismatch, opening.open(&refused, std.testing.io, database, root));
     var evidence: store_schema.IdentityMismatch = .{};
-    try std.testing.expectError(error.StoreIdentityMismatch, refused.openTarget(std.testing.io, .{ .sqlite = database }, root, .{ .identity_mismatch = &evidence }));
+    try std.testing.expectError(error.StoreIdentityMismatch, opening.openTarget(&refused, std.testing.io, .{ .sqlite = database }, root, .{ .identity_mismatch = &evidence }));
     try std.testing.expectEqualStrings(saved_selector, evidence.saved_selector.slice());
-    try refused.open(std.testing.io, database, saved_selector);
+    try opening.open(&refused, std.testing.io, database, saved_selector);
     try refused.close();
     try std.testing.expectEqualStrings(saved_selector, evidence.saved_selector.slice());
 }
@@ -149,7 +150,7 @@ test "SQLite selector mismatch retains migration evidence and rolls back metadat
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
     var storage: Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try opening.open(&storage, std.testing.io, database, root);
     try storage.close();
     const original_id = try storeId(database);
     {
@@ -199,7 +200,7 @@ test "SQLite invalid identity metadata is not a selector mismatch" {
         var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
         const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
         var storage: Store = undefined;
-        try storage.open(std.testing.io, database, root);
+        try opening.open(&storage, std.testing.io, database, root);
         try storage.close();
         {
             const raw = try openRaw(database);
@@ -210,7 +211,7 @@ test "SQLite invalid identity metadata is not a selector mismatch" {
             var evidence: store_schema.IdentityMismatch = .{};
             try evidence.saved_selector.set("unchanged");
             var refused: Store = undefined;
-            try std.testing.expectError(case[1], refused.openTarget(std.testing.io, .{ .sqlite = database }, selector, .{ .identity_mismatch = &evidence }));
+            try std.testing.expectError(case[1], opening.openTarget(&refused, std.testing.io, .{ .sqlite = database }, selector, .{ .identity_mismatch = &evidence }));
             try std.testing.expectEqualStrings("unchanged", evidence.saved_selector.slice());
         }
     }
@@ -226,13 +227,13 @@ test "a new Store draws its own Store id, keeps it, and is refused without it" {
     var second_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const second = try std.fmt.bufPrint(&second_buffer, "{s}/second.sqlite3", .{root});
     var storage: Store = undefined;
-    try storage.open(std.testing.io, first, root);
+    try opening.open(&storage, std.testing.io, first, root);
     try storage.close();
-    try storage.open(std.testing.io, second, root);
+    try opening.open(&storage, std.testing.io, second, root);
     try storage.close();
     const id = try storeId(first);
     try std.testing.expect(!std.mem.eql(u8, &id, &try storeId(second)));
-    try storage.open(std.testing.io, first, root);
+    try opening.open(&storage, std.testing.io, first, root);
     try storage.close();
     try std.testing.expectEqualStrings(&id, &try storeId(first));
     for ([_][:0]const u8{ "UPDATE store_meta SET meta_value=upper(meta_value) WHERE meta_key='store_id'", "DELETE FROM store_meta WHERE meta_key='store_id'" }) |damage| {
@@ -242,7 +243,7 @@ test "a new Store draws its own Store id, keeps it, and is refused without it" {
             try sqlite.exec(raw, damage);
         }
         var refused: Store = undefined;
-        try std.testing.expectError(error.WrongStoreIdentity, refused.open(std.testing.io, first, root));
+        try std.testing.expectError(error.WrongStoreIdentity, opening.open(&refused, std.testing.io, first, root));
     }
 }
 
@@ -254,7 +255,7 @@ test "existing Store rejects a table rebuilt without one of its CHECKs, and stay
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
     var storage: Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try opening.open(&storage, std.testing.io, database, root);
     try storage.close();
     const original = comptime for (store_schema.objects(.sqlite)) |object| {
         if (std.mem.eql(u8, object.name, "content")) break object.sql;
@@ -282,13 +283,13 @@ test "existing Store rejects a table rebuilt without one of its CHECKs, and stay
         }
     };
     try Rebuild.run(database, original);
-    try storage.open(std.testing.io, database, root);
+    try opening.open(&storage, std.testing.io, database, root);
     try storage.close();
     try Rebuild.run(database, unchecked);
     const before = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, database, std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(before);
     var refused: Store = undefined;
-    try std.testing.expectError(error.WrongStoreSchema, refused.open(std.testing.io, database, root));
+    try std.testing.expectError(error.WrongStoreSchema, opening.open(&refused, std.testing.io, database, root));
     const after = try std.Io.Dir.cwd().readFileAlloc(std.testing.io, database, std.testing.allocator, .unlimited);
     defer std.testing.allocator.free(after);
     try std.testing.expectEqualSlices(u8, before, after);
@@ -304,7 +305,7 @@ test "existing Store rejects noncanonical durable authority" {
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite3", .{root});
 
     var storage: Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try opening.open(&storage, std.testing.io, database, root);
     try sqlite.exec(storage.sqliteDatabase(), "CREATE TABLE tool_result_authority(call_id INTEGER PRIMARY KEY, result_content_id INTEGER NOT NULL)");
     try storage.close();
 
@@ -312,6 +313,6 @@ test "existing Store rejects noncanonical durable authority" {
 
     try std.testing.expectError(
         error.WrongStoreSchema,
-        refused.open(std.testing.io, database, root),
+        opening.open(&refused, std.testing.io, database, root),
     );
 }

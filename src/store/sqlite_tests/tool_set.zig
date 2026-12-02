@@ -1,3 +1,4 @@
+const opening = @import("../domain/opening.zig");
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
@@ -123,7 +124,7 @@ test "a prefixed MCP tool keeps the name its server listed through a save and re
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, null);
-    try storage.saveHostToolSet(&prefixed_set);
+    try opening.saveHostToolSet(&storage, &prefixed_set);
     try storage.close();
 
     try testingStoreToolSet(&storage, &tmp, std.testing.io, null);
@@ -147,13 +148,13 @@ test "a saved MCP tool with no remote name keeps its digest and is found again, 
     defer tmp.cleanup();
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, null);
-    try storage.saveHostToolSet(&set);
+    try opening.saveHostToolSet(&storage, &set);
     try storage.close();
 
     try testingStoreToolSet(&storage, &tmp, std.testing.io, null);
     defer storage.close() catch unreachable;
     const before = try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record", .{});
-    try storage.saveHostToolSet(&set);
+    try opening.saveHostToolSet(&storage, &set);
     try std.testing.expectEqual(before, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_record", .{}));
     var saved = (try storage.readHostToolSet(std.testing.allocator)).?;
     defer saved.deinit(std.testing.allocator);
@@ -166,7 +167,7 @@ test "a Store opened without a tool set reads back the last one saved, an MCP se
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, null);
     try std.testing.expect(try storage.readHostToolSet(std.testing.allocator) == null);
-    try storage.saveHostToolSet(&mcp_tool_set);
+    try opening.saveHostToolSet(&storage, &mcp_tool_set);
     try storage.close();
 
     try testingStoreToolSet(&storage, &tmp, std.testing.io, null);
@@ -175,16 +176,16 @@ test "a Store opened without a tool set reads back the last one saved, an MCP se
         defer saved.deinit(std.testing.allocator);
         try expectHostToolSet(&mcp_tool_set, &saved);
         const read = saved.toolSet();
-        try storage.saveHostToolSet(&read);
+        try opening.saveHostToolSet(&storage, &read);
     }
-    try storage.saveHostToolSet(&testing_tool_set);
+    try opening.saveHostToolSet(&storage, &testing_tool_set);
     {
         var saved = (try storage.readHostToolSet(std.testing.allocator)).?;
         defer saved.deinit(std.testing.allocator);
         try expectHostToolSet(&testing_tool_set, &saved);
     }
     const sets = try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{});
-    try storage.saveHostToolSet(&mcp_tool_set);
+    try opening.saveHostToolSet(&storage, &mcp_tool_set);
     try std.testing.expectEqual(sets, try store_testing.queryU64(&storage, "SELECT count(*) FROM tool_set", .{}));
     var saved = (try storage.readHostToolSet(std.testing.allocator)).?;
     defer saved.deinit(std.testing.allocator);
@@ -198,7 +199,7 @@ test "a saved tool set whose text no longer matches its digest fences the Store"
     var storage: Store = undefined;
     try testingStoreToolSet(&storage, &tmp, std.testing.io, null);
     defer storage.close() catch unreachable;
-    try storage.saveHostToolSet(&mcp_tool_set);
+    try opening.saveHostToolSet(&storage, &mcp_tool_set);
     try sqlite.exec(storage.sqliteDatabase(), "UPDATE content SET payload=CAST(upper(CAST(payload AS TEXT)) AS BLOB) WHERE content_id=(SELECT description_content_id FROM tool_record WHERE owner='mcp')");
     try std.testing.expectError(error.CorruptStore, storage.readHostToolSet(std.testing.allocator));
     try std.testing.expect(storage.isFenced());
