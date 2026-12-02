@@ -156,7 +156,7 @@ live: struct {
     queued_line: ?queued_line.Shown = null,
 } = .{},
 new_below: usize = 0,
-open_group: ?u64 = null,
+open_group: @import("activity_group.zig").OpenGroup = .{},
 expansion: struct {
     queued: union(enum) { none, after_frame, ready: OpenRequest } = .none,
     reading: ?OpenRequest = null,
@@ -902,7 +902,7 @@ fn appFold(raw: *anyopaque, ctx: *vxfw.EventContext, hit: feed_window.FoldHit) !
 fn appGroup(raw: *anyopaque, ctx: *vxfw.EventContext, operation: u64) !void {
     const self: *Self = @ptrCast(@alignCast(raw));
     if (self.presence != .here or self.pagePlace() == .elsewhere) return;
-    self.open_group = ActivityBlock.toggled(self.open_group, operation);
+    self.open_group = self.open_group.clicked(operation);
     ctx.redraw = true;
     try self.afterInput(ctx);
 }
@@ -7310,14 +7310,14 @@ test "App Session tail click opens its batch group and a click on the group clos
     const tail_frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
     const tail = screenTextPoint(tail_frame, "Read b.zig", 0, 0) orelse return error.MissingTailRow;
     try Pointer.mouse(&fixture.ctx, tail_frame, .{ .col = tail.col, .row = tail.row, .button = .left, .type = .press, .mods = .{} });
-    try std.testing.expectEqual(@as(?u64, 7), self.open_group);
+    try std.testing.expectEqual(@as(?u64, 7), self.open_group.operation);
     const open = try fixture.rows();
     try std.testing.expect(Rows.has(&open, "Read a.zig"));
     try std.testing.expect(Rows.has(&open, "Read b.zig"));
     const group_frame = try fixture.widget.draw(.{ .arena = arena, .cell_arena = arena, .min = .{}, .max = .{ .width = 80, .height = 24 }, .cell_size = .{} });
     const member = screenTextPoint(group_frame, "Read a.zig", 0, 0) orelse return error.MissingGroupRow;
     try Pointer.mouse(&fixture.ctx, group_frame, .{ .col = member.col, .row = member.row, .button = .left, .type = .press, .mods = .{} });
-    try std.testing.expectEqual(@as(?u64, null), self.open_group);
+    try std.testing.expectEqual(@as(?u64, null), self.open_group.operation);
     const reclosed = try fixture.rows();
     try std.testing.expect(!Rows.has(&reclosed, "Read a.zig"));
     try std.testing.expect(Rows.has(&reclosed, "Read b.zig"));

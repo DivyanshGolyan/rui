@@ -2,6 +2,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const session_view = @import("session_view.zig");
+const activity_group = @import("activity_group.zig");
 const session_line = @import("session_line.zig");
 const work_line = @import("work_line.zig");
 const queued_line = @import("queued_line.zig");
@@ -26,7 +27,7 @@ pub const Styles = struct {
 /// Where the tail has no room for that, the bubble is its one tinted line.
 const bubble_rows = 4;
 
-/// A click on the tail call's row names its operation; the owner decides with `toggled` whether that group is open.
+/// A click on the tail call's row names its operation; the owner decides with `activity_group.OpenGroup.clicked` whether that group is open.
 pub const Handler = struct {
     userdata: *anyopaque,
     on_group: *const fn (*anyopaque, *vxfw.EventContext, u64) anyerror!void,
@@ -40,15 +41,9 @@ pub const View = struct {
     queued_note: ?Say = null,
     method: vaxis.gwidth.Method = .unicode,
     styles: Styles = .{},
-    /// The operation whose batch group is open. The tail shows the group only while this names the tail call's operation.
-    open_group: ?u64 = null,
+    open_group: activity_group.OpenGroup = .{},
     on_group: ?Handler = null,
 };
-
-/// The open batch group after a click on `clicked`: a click on the open group closes it, any other click opens its group.
-pub fn toggled(open: ?u64, clicked: u64) ?u64 {
-    return if (open == clicked) null else clicked;
-}
 
 /// The call rows the last draw showed at the top of the block, and the operation a click on them names.
 const CallHit = struct { rows: usize, operation: u64 };
@@ -182,7 +177,7 @@ fn callGroup(self: *const Self, call: usize, room: usize) Group {
         if (index == call) position = members;
         members += 1;
     }
-    const open = self.view.open_group == operation;
+    const open = self.view.open_group.shows(operation);
     const shown = if (open) @max(1, @min(members, room)) else 1;
     return .{ .from = @min(members - shown, position), .rows = shown };
 }
@@ -637,13 +632,6 @@ fn tailPriorityDomain() !void {
     };
 }
 
-fn toggledDomain() !void {
-    try std.testing.expectEqual(@as(?u64, 7), toggled(null, 7));
-    try std.testing.expectEqual(@as(?u64, 8), toggled(7, 8));
-    try std.testing.expectEqual(@as(?u64, null), toggled(7, 7));
-    try std.testing.expectEqual(@as(?u64, 7), toggled(null, 7));
-}
-
 /// The tail call's batch group, for every open state, group size, running member and height, with and without a bubble and
 /// the recovery note. Closed, the tail call alone shows. Open, the group shows the newest members that fit above the bubbles,
 /// ascending, and the tail call's row is among them; the note appears only when the whole plan fits; the tail's row carries
@@ -654,7 +642,7 @@ fn groupDomain() !void {
     for ([_]bool{ false, true }) |open| for (1..names.len + 1) |members| for (0..members + 1) |running| for (0..9) |height| for ([_]bool{ false, true }) |queued| for ([_]bool{ false, true }) |noted| {
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
-        var block: Self = .{ .view = .{ .open_group = if (open) 7 else null } };
+        var block: Self = .{ .view = .{ .open_group = .{ .operation = if (open) 7 else null } } };
         // One call of another operation leads, so the group is picked by operation and not by position.
         block.view.live.entries[0] = entry(9, 1, "Grep other", .succeeded);
         for (0..members) |member| {
@@ -703,7 +691,6 @@ fn groupDomain() !void {
 }
 
 pub fn testActivityDomain() !void {
-    try toggledDomain();
     try groupDomain();
     try tailPriorityDomain();
     try wideClusterDomain();
