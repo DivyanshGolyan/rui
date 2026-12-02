@@ -778,7 +778,7 @@ test "App settings sign-in and effort choices reflect saved values without assum
     fixture.values.reasoning_effort = .max;
     page.select(.effort);
     try press(&page, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqual(@as(?usize, null), page.panel.choice.?.current);
+    try std.testing.expectEqual(@as(?usize, null), page.panel.choice.?.current.one);
     page.cancelChoice();
 }
 
@@ -824,7 +824,7 @@ test "App settings Permissions choices save both modes and display the saved wor
     for ([_]protocol.PermissionMode{ .ask, .bypass }) |mode| {
         try press(&page, &ctx, vaxis.Key.enter);
         try std.testing.expect(page.hasChoice());
-        try std.testing.expectEqual(@as(?usize, if (page.permissionMode() == .bypass) 0 else 1), page.panel.choice.?.current);
+        try std.testing.expectEqual(@as(?usize, if (page.permissionMode() == .bypass) 0 else 1), page.panel.choice.?.current.one);
         try std.testing.expectEqualStrings("run without asking", page.panel.choice.?.labels[0]);
         try std.testing.expectEqualStrings("ask first", page.panel.choice.?.labels[1]);
         page.panel.choice.?.selected = if (mode == .bypass) 0 else 1;
