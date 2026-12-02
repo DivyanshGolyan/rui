@@ -611,7 +611,7 @@ test "every reply renders its exact worst-case bound from the shape it writes" {
     try std.testing.expectEqual(activity_reply.ItemJson.max_json_bytes, longest_item_bytes);
     var facts: protocol.ActivityFacts = .{ .end = max, .direction = Worst.tag(@FieldType(protocol.ActivityPage, "direction")), .count = 16, .more = false };
     @memset(&facts.items, longest_item);
-    var aggregates: activity_facts.Aggregates = .{ .as_of = max, .call_activity = .{ .total = max, .count = 3 } };
+    var aggregates: activity_facts.Aggregates = .{ .as_of = max, .call_activity = .{ .total = max, .count = activity_facts.CallActivity.max_entries } };
     @memset(&aggregates.call_activity.entries, .{ .operation = max, .ordinal = max, .presentation = presentation });
     aggregates.queued = .{ .count = max, .oldest_position = max, .newest_admission = max, .newest_position = max, .newest_content = .{ .parts = .{ .identity = .{ .length = max, .digest = @splat(0xff) }, .owner = .{ .message = max } } } };
     facts.aggregates = aggregates;

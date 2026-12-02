@@ -421,6 +421,8 @@ fn settleFailure(self: *Engine, connection: *Connection, failure: ?Connection.Fa
     switch (applied) {
         .setup => |cause| self.setupFailed(connection, cause),
         .lost => |lost| self.lose(connection, lost),
+        // Nothing was sent on this connection, so no stream settles; the next drive opens HTTP/1.1 connections.
+        .redial => connection.close(.abrupt),
     }
 }
 
@@ -470,7 +472,7 @@ fn submitPending(self: *Engine) void {
         for (self.active()) |*connection| {
             if (connection.origin == origin_index and connection.settingUp()) setting_up += 1;
         }
-        var opening = policy.connectionsToOpen(pending.len, setting_up, origin.learned_max_streams);
+        var opening = policy.connectionsToOpen(pending.len, setting_up, origin.maxStreams());
         while (opening > 0 and pending.len > 0) : (opening -= 1) {
             const connection = self.freeConnection() orelse break;
             self.connection_serial += 1;

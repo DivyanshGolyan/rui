@@ -9,6 +9,7 @@ const cores = .{
     .{ "action_value_limits.zig", @import("action_value_limits.zig") },
     .{ "ActionConsent.zig", @import("ActionConsent.zig") },
     .{ "activity_facts.zig", @import("activity_facts.zig") },
+    .{ "activity_group.zig", @import("activity_group.zig") },
     .{ "activity_read.zig", @import("activity_read.zig") },
     .{ "activity_reply.zig", @import("activity_reply.zig") },
     .{ "answer_link_click.zig", @import("answer_link_click.zig") },

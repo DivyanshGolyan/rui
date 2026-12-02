@@ -45,7 +45,7 @@ ping_sent_ns: ?u64,
 idle_since_ns: ?u64,
 
 pub const Lost = policy.Lost;
-pub const Failure = union(enum) { setup: policy.Cause, lost: Lost };
+pub const Failure = union(enum) { setup: policy.Cause, lost: Lost, redial };
 
 pub fn vacant(env: *const Env, index: u32) Connection {
     return .{
@@ -308,7 +308,7 @@ fn connected(self: *Connection) ?Failure {
     self.next_attempt_ns = 0;
     self.stopUsingLookup();
     const origin = self.originOf();
-    if (origin.scheme == .http) return self.startSession(.{ .h2 = .{} });
+    if (origin.scheme == .http) return self.startSession(if (origin.cleartextProtocol() == .http1) .{ .http1 = .{} } else .{ .h2 = .{} });
     if (origin.via != null) return self.startTunnel();
     return self.startTls();
 }
@@ -469,9 +469,13 @@ fn apply(self: *Connection, before: Mark, report: Env.Report) ?Failure {
         self.last_inbound_ns = time;
         self.ping_sent_ns = null;
     }
-    if (report.settings) |streams| self.originOf().learned_max_streams = streams;
+    if (report.learned) |fact| {
+        self.originOf().learn(fact);
+        // A cleartext peer that answered the h2c preface in HTTP/1 is spoken to over HTTP/1.1 from now on.
+        if (std.meta.activeTag(fact) == .http1 and std.meta.activeTag(self.session.?) == .h2) return .redial;
+    }
     const was = self.state;
-    self.state = lifecycle.afterReport(was, .{ .settings = report.settings != null, .drain = report.drain });
+    self.state = lifecycle.afterReport(was, .{ .settings = report.learned != null, .drain = report.drain });
     if (was == .awaiting_settings and self.state != .awaiting_settings) {
         self.idle_since_ns = time;
         self.last_inbound_ns = time;

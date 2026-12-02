@@ -444,16 +444,14 @@ test "SUI-185 a model choice uses the inputs it was last given, all of them at o
     try std.testing.expectEqualStrings("v", drawn.readCell(3, 2).char.grapheme);
     try std.testing.expectEqual(quiet, drawn.readCell(3, 2).style);
 
-    const picked_first = menu.entries[choice.focus.selected().?].id;
     try press(&choice, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqualStrings(picked_first, first.picked.?);
+    try std.testing.expectEqualStrings("gpt-5.4", first.picked.?);
     choice.present(.{ .userdata = &second, .on_pick = Second.pickModel });
     choice.open(&menu, provider_route.nameOf(.codex), "gpt-5.2");
     try press(&choice, &ctx, vaxis.Key.up);
-    const picked_second = menu.entries[choice.focus.selected().?].id;
     try press(&choice, &ctx, vaxis.Key.enter);
-    try std.testing.expectEqualStrings(picked_second, second.picked.?);
-    try std.testing.expectEqualStrings(picked_first, first.picked.?);
+    try std.testing.expectEqualStrings("gpt-5.1", second.picked.?);
+    try std.testing.expectEqualStrings("gpt-5.4", first.picked.?);
 
     choice.open(&menu, provider_route.nameOf(.codex), "gpt-5.5");
     try press(&choice, &ctx, vaxis.Key.up);
@@ -510,7 +508,7 @@ test "Model choice marks the current value in quiet ink on its row's own backgro
     try std.testing.expectEqualStrings("g", drawn.readCell(5, 1).char.grapheme);
 }
 
-test "Model choice lights the row Enter picks from the moment it opens, while typing filters, and after moving" {
+test "SUI-246 Model choice lights the row Enter picks from the moment it opens, while typing filters, and after moving" {
     const ids = [_][]const u8{ "gpt-5.1", "gpt-5.2", "gpt-5.3" };
     var entries: [ids.len]picker.Entry = undefined;
     for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
