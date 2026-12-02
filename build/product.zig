@@ -356,6 +356,18 @@ pub fn addHttp1Root(b: *std.Build, target: std.Build.ResolvedTarget) *std.Build.
     return module;
 }
 
+/// A module rooted at a `src/` file that reaches `host_settings.zig` outside the product build, such as an
+/// integration client. The named imports that file needs are listed here once, so every such module gains a new one
+/// together instead of each hand-listed set breaking separately.
+pub fn addSettingsReader(b: *std.Build, root: []const u8, target: std.Build.ResolvedTarget) *std.Build.Module {
+    const module = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = .ReleaseSafe });
+    configurePosix(b, module);
+    module.addImport("url", addUrl(b));
+    module.addImport("mysql_limits", addMysqlLimits(b));
+    module.addImport("http1", addHttp1(b));
+    return module;
+}
+
 /// The MySQL credential bounds. A named module because the `mysql_connection` module roots at
 /// `src/store/wire`, where a relative import cannot reach `src/`.
 pub fn addMysqlLimits(b: *std.Build) *std.Build.Module {
