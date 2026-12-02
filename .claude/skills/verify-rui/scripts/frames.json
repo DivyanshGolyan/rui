@@ -4041,6 +4041,21 @@
       ]
     },
     {
+      "name": "background-count",
+      "note": "Two calls still running after the Host backgrounds them (30 s default): the composer's bottom edge counts them as & 2 in quiet ink while the chat is idle",
+      "open": "Watch the release PR",
+      "steps": [
+        {"send": {"to": "Watch the release PR", "text": "Start the background watchers for the release.", "wait": false}},
+        {"wait": "Watch PR #2761"},
+        {"wait": "& 2", "timeout": 75}
+      ],
+      "expect": ["& 2"],
+      "cast": [{"label": "Watch the release PR", "workspace": "code/rui", "mode": "bypass", "effort": "high", "messages": ["Ready."]}],
+      "absent_sidebar_regex": [
+        "^ *○ [0123456789abcdefghjkmnpqrstvwxyz]{6} +(?:now|[0-9]+[mhd]) *$"
+      ]
+    },
+    {
       "name": "stop",
       "note": "The first settled chat frame and its list row agree: Stopped, with no old answer preview",
       "open": "Stop the slow job",
