@@ -1253,7 +1253,8 @@ pub const Binding = struct {
 
 pub const Size = struct { width: u16 = 0, height: u16 = 0 };
 
-pub const Laid = struct { size: Size, sidebar_rule: ?u16 = null, host_line: bool = false };
+/// `card`: the list is drawn as the sidebar card, its tabs on the top edge and Settings on the bottom edge.
+pub const Laid = struct { size: Size, card: bool = false, host_line: bool = false };
 
 pub const SignedIn = struct { at_s: u64, binding: ?Default, default_failed: bool };
 
@@ -1466,7 +1467,7 @@ pub const State = struct {
     default: ?Default = null,
 
     size: Size = .{},
-    sidebar_rule: ?u16 = null,
+    card: bool = false,
     startup: Startup = .{},
 
     host_line: bool = false,
@@ -2341,7 +2342,7 @@ fn stepEvent(state: *State, event: Event) error{OutOfMemory}!Effects {
         },
         .layout => |frame| {
             state.size = frame.size;
-            state.sidebar_rule = frame.sidebar_rule;
+            state.card = frame.card;
             state.host_line = frame.host_line;
         },
         .presentation_start => |now_ms| state.started(.{ .presentation_start = now_ms }),
@@ -3689,7 +3690,8 @@ pub const Layout = struct {
 pub fn layout(state: *const State) Layout {
     const height = state.size.height;
     if (height == 0 or state.size.width == 0) return .{};
-    const settings = state.sidebar_rule orelse (@import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height);
+    // The card's Settings row is its bottom edge; the whole overview keeps a rule above Settings on the input's top rule.
+    const settings = if (state.card) height - 1 else @import("draft_layout.zig").fixedBottom(height, 0, .overview).rule orelse height;
     const top: u16 = @intCast(@min(topRows(state), settings));
     const footer_rows: u16 = @intFromBool(footerShown(state));
     const input = @max(top, settings -| (statusRows(state) + footer_rows));
@@ -3705,8 +3707,10 @@ fn statusRows(state: *const State) u16 {
     return @intCast(noticeRows(line.drawn(&drawn), state.size.width, .{}, &rows).len);
 }
 
+/// The band, then the tabs and the blank row under them; the whole overview also keeps a blank row above the tabs, which
+/// the card does not need because its tabs sit on its top edge.
 fn topRows(state: *const State) usize {
-    return @as(usize, @intFromBool(band(state) != null)) + 3;
+    return @as(usize, @intFromBool(band(state) != null)) + @as(usize, if (state.card) 2 else 3);
 }
 
 const Spans = struct {
@@ -11522,25 +11526,27 @@ test "SUI-5 stop_intent" {
 
 test "a layout event decides the reserved rows and a later one replaces them whole" {
     const default_rule = @import("draft_layout.zig").fixedBottom(30, 0, .overview).rule orelse 30;
-    const Case = struct { width: u16, rule: ?u16, host: bool };
+    const Case = struct { width: u16, card: bool, host: bool };
     var state = try opened(&.{});
     defer state.deinit();
     const revision = state.presentation_revision;
     for ([_]Case{
-        .{ .width = 0, .rule = null, .host = false },
-        .{ .width = 80, .rule = null, .host = false },
-        .{ .width = 80, .rule = null, .host = true },
-        .{ .width = 80, .rule = 22, .host = false },
-        .{ .width = 80, .rule = 26, .host = true },
-        .{ .width = 80, .rule = null, .host = false },
+        .{ .width = 0, .card = false, .host = false },
+        .{ .width = 80, .card = false, .host = false },
+        .{ .width = 80, .card = false, .host = true },
+        .{ .width = 80, .card = true, .host = false },
+        .{ .width = 80, .card = true, .host = true },
+        .{ .width = 80, .card = false, .host = false },
     }) |case| {
-        try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = .{ .width = case.width, .height = 30 }, .sidebar_rule = case.rule, .host_line = case.host } }));
+        try expectEffects(&.{}, try step(&state, .{ .layout = .{ .size = .{ .width = case.width, .height = 30 }, .card = case.card, .host_line = case.host } }));
         const rows = layout(&state);
         if (case.width == 0) {
             try std.testing.expectEqual(Layout{}, rows);
             continue;
         }
-        try std.testing.expectEqual(case.rule orelse default_rule, rows.settings.start);
+        // The card's Settings is its bottom edge, one row; the whole overview's starts at the rule above it.
+        try std.testing.expectEqual(if (case.card) @as(u16, 29) else default_rule, rows.settings.start);
+        try std.testing.expectEqual(if (case.card) @as(u16, 2) else 3, rows.top);
         try std.testing.expectEqual(@as(u16, 30), rows.settings.end);
         try std.testing.expectEqual(@intFromBool(case.host), rows.host.len());
     }

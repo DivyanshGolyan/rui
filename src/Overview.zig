@@ -1154,15 +1154,19 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         return ground;
     }
     const host = if (part == .list) null else hostNotice(self);
+    // Beside a chat the list is a card like the composer: a closed box whose sides take a column each, with the tabs on its
+    // top edge and Settings on its bottom edge. Its edge turns indigo while the keyboard is in the list or on Settings.
+    const card: ?OverviewLines.Edge = if (part == .list and size.width >= 2) .{ .lit = self.root.input.listFocused() or self.root.input.area == .settings_row } else null;
+    const inner: vxfw.Size = if (card != null) .{ .width = size.width - 2, .height = size.height } else size;
     _ = try view.step(&self.state, .{ .layout = .{
-        .size = .{ .width = size.width, .height = size.height },
-        .sidebar_rule = if (part == .list) self.root.bottom.rule else null,
+        .size = .{ .width = inner.width, .height = inner.height },
+        .card = card != null,
         .host_line = host != null,
     } });
     const awake_ms = self.animationMs();
     const frame = awake_ms / view.spin_interval_ms;
     const rows = try ctx.arena.create(SessionRows);
-    rows.* = .{ .state = &self.state, .width = @import("widgets/RowInset.zig").contentWidth(size.width), .caps = self.caps, .frame = frame };
+    rows.* = .{ .state = &self.state, .width = @import("widgets/RowInset.zig").contentWidth(inner.width), .caps = self.caps, .frame = frame };
     self.app_sessions.present(.{
         .selected = if (view.Lines.highlighted(&self.state, self.root.input.listFocused() or self.root.session == null)) |line| @intCast(line) else null,
         .kept = self.root.session != null and !self.root.input.listFocused(),
@@ -1178,16 +1182,20 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
         .run = self.state.upgrade.run,
         .available = self.state.upgrade.available,
         .caps = self.caps,
+        .edge = card,
     });
     self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
     self.app_new_session.caps = self.caps;
-    const header = try ctx.arena.create(@import("widgets/Stack.zig"));
-    header.* = .{ .priority = .top, .children = try ctx.arena.dupe(@import("widgets/Stack.zig").Child, &.{
+    self.app_new_session.edge = card;
+    const Stack = @import("widgets/Stack.zig");
+    const header = try ctx.arena.create(Stack);
+    const header_rows: []const Stack.Child = &.{
         .{ .widget = list_top_space.widget() },
         .{ .widget = self.app_new_session.widget() },
         .{ .widget = self.app_header.widget() },
-    }) };
+    };
+    header.* = .{ .priority = .top, .children = try ctx.arena.dupe(Stack.Child, if (card != null) header_rows[1..] else header_rows) };
     self.app_screen.header = header.widget();
     defer {
         self.app_sessions.endFrame();
@@ -1196,14 +1204,20 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     }
     self.app_screen.host = host;
     self.app_header.drawn = false;
-    var surface = try self.app_screen.drawPart(ctx, .whole);
+    var surface = try self.app_screen.drawPart(ctx.withConstraints(.{}, .{ .width = inner.width, .height = inner.height }), .whole);
     self.app_redraw_at = view.nextRedrawAt(&self.state, .{
         .first = self.app_sessions.shown.first,
         .end = self.app_sessions.shown.end,
         .header = self.app_header.drawn,
     }, self.caps, awake_ms);
     surface.widget = if (part == .list) self.listWidget() else self.widget();
-    return surface;
+    const edge = card orelse return surface;
+    // The box's corners and sides sit in the card's outer columns; the tabs and Settings rows draw its top and bottom edges.
+    var boxed = try vxfw.Surface.init(ctx.cell_arena, self.listWidget(), size);
+    @memset(boxed.buffer, .{ .style = normal });
+    @import("widget_style.zig").box(boxed, self.caps, edge.lit);
+    boxed.children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 1 }, .surface = surface }});
+    return boxed;
 }
 
 const app_empty: vxfw.Text = .{ .text = "" };
@@ -5600,7 +5614,8 @@ test "App overview prepares full-width list rows and splits only beside a Sessio
     try overview.root.openSession(&ctx, chat.widget(), null);
     const wide = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 40 }, .cell_size = .{} });
     const panes = wide.children[0].surface.children;
-    try std.testing.expectEqual(@as(u16, 40), overview.state.size.width);
+    // The list lays out inside the sidebar card, one column in from each side.
+    try std.testing.expectEqual(@as(u16, 38), overview.state.size.width);
     try std.testing.expectEqual(@as(u16, 40), panes[0].surface.size.width);
     try std.testing.expectEqual(@as(u16, 99), panes[2].surface.size.width);
     try std.testing.expectEqual(@as(usize, 1), Find.count(panes[0].surface, header));
@@ -5688,10 +5703,11 @@ test "SUI-41 sidebar stays live and wheels route to their pane" {
     overview.state.cursor.selected = .{ .session = "b4n8wd".* };
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
-    const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 8 }, .cell_size = .{} };
+    // Six rows leave the card three list rows, fewer than the listed chats, so the wheel has somewhere to scroll.
+    const draw: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 140, .height = 6 }, .cell_size = .{} };
     const frame = try overview.root.widget().draw(draw);
     const selected = overview.app_sessions.props.selected.?;
-    const target = (try view.Lines.at(arena.allocator(), &overview.state, selected, 40, overview.caps, 0)).?.target.?;
+    const target = (try view.Lines.at(arena.allocator(), &overview.state, selected, 38, overview.caps, 0)).?.target.?;
     try std.testing.expectEqualStrings("k7m2qx", &target.open);
     try std.testing.expectEqualStrings("b4n8wd", &overview.state.cursor.selected.session);
     const before = overview.app_sessions.list.scroll;
@@ -5716,7 +5732,7 @@ test "SUI-41 sidebar stays live and wheels route to their pane" {
     try std.testing.expect(overview.state.presentation_revision != revision);
     _ = try overview.root.widget().draw(draw);
     try std.testing.expectEqual(@as(usize, 2), overview.state.rows.items.len);
-    try std.testing.expectEqual(@as(u16, 40), overview.state.size.width);
+    try std.testing.expectEqual(@as(u16, 38), overview.state.size.width);
     try std.testing.expect(overview.root.session.?.eql(peer.widget()));
 }
 test "App overview list press follows only after the open child settles and opens once" {
@@ -5894,7 +5910,7 @@ test "a chat row pressed in the list and released on the Archived tab archives i
     }
 }
 
-test "App shell divider follows overview locale across layouts and screen selection" {
+test "App sidebar card follows overview locale across layouts and screen selection" {
     const rig = try openOverview();
     defer rig.close();
     try rig.environ.put("NO_COLOR", "1");
@@ -5920,9 +5936,10 @@ test "App shell divider follows overview locale across layouts and screen select
                     const surface = try overview.root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 24 }, .cell_size = .{} });
                     const layout = surface.children[0].surface;
                     if (open and width >= Root.split_at) {
-                        const divider = layout.children[1].surface;
-                        for (divider.buffer) |cell| try std.testing.expectEqualStrings(case.glyph, cell.char.grapheme);
-                        try std.testing.expectEqualDeep(@import("widget_style.zig").line(overview.caps, .vertical).style, divider.buffer[0].style);
+                        const gap = layout.children[1].surface;
+                        for (gap.buffer) |cell| try std.testing.expectEqualStrings(" ", cell.char.grapheme);
+                        const card = layout.children[0].surface;
+                        try std.testing.expectEqualStrings(case.glyph, card.buffer[@as(usize, 5) * card.size.width].char.grapheme);
                     } else try std.testing.expect(layout.widget.eql(if (open) session.widget() else overview.widget()));
                     var screen: vaxis.Screen = try .init(arena.allocator(), .{ .cols = width, .rows = 24, .x_pixel = 0, .y_pixel = 0 });
                     const window: vaxis.Window = .{ .x_off = 0, .y_off = 0, .parent_x_off = 0, .parent_y_off = 0, .width = width, .height = 24, .screen = &screen };
@@ -6513,7 +6530,7 @@ fn sidebarControls() !void {
         try std.testing.expectEqual(width == 140, std.mem.indexOf(u8, text, "Archived") != null);
         if (width == 140) {
             const line = rig.overview.app_sessions.props.selected.?;
-            const target = (try view.Lines.at(shown.arena.allocator(), &rig.overview.state, line, 40, rig.overview.caps, 0)).?.target.?;
+            const target = (try view.Lines.at(shown.arena.allocator(), &rig.overview.state, line, 38, rig.overview.caps, 0)).?.target.?;
             try std.testing.expectEqualStrings(&selected, &target.open);
         }
     }
@@ -6607,10 +6624,12 @@ fn sidebarLateListing() !void {
             if (!panel) try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(box_left + 1, last_row + 1 - box_rows).?.char.grapheme);
             try std.testing.expectEqualStrings(if (unicode) "╰" else "+", shown.screen.readCell(box_left, last_row).?.char.grapheme);
             if (width >= Root.split_at) {
-                // The sidebar divider stays on the row above the typing row, whatever the draft.
-                try std.testing.expectEqualStrings(if (unicode) "─" else "-", shown.screen.readCell(0, last_row - 2).?.char.grapheme);
-                try std.testing.expectEqualStrings(if (unicode) "│" else "|", shown.screen.readCell(Root.list_width, last_row - 2).?.char.grapheme);
-                try std.testing.expect(std.mem.startsWith(u8, try shown.line(last_row - 1), "     Settings"));
+                // The sidebar card ends on the composer's bottom row, whatever the draft, with Settings on its edge and
+                // page ground (no rule) between the card and the chat.
+                try std.testing.expectEqualStrings(if (unicode) "╰" else "+", shown.screen.readCell(0, last_row).?.char.grapheme);
+                try std.testing.expectEqualStrings(if (unicode) "╯" else "+", shown.screen.readCell(Root.list_width - 1, last_row).?.char.grapheme);
+                try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, last_row).?.char.grapheme);
+                try std.testing.expectEqualStrings("S", shown.screen.readCell(6, last_row).?.char.grapheme);
             }
             try std.testing.expectEqualStrings(draft, frontend.input.composition().bytes);
         };
@@ -6619,7 +6638,7 @@ fn sidebarLateListing() !void {
     var focus_ctx = rig.context();
     defer focus_ctx.cmds.deinit(std.testing.allocator);
     try overview.root.focusChat(&focus_ctx);
-    try std.testing.expect(try rig.click(6, 28, 140, 30) == null);
+    try std.testing.expect(try rig.click(6, 29, 140, 30) == null);
     try std.testing.expect(overview.root.input.layer.settingsOpen());
     try std.testing.expect(try rig.press("\x1b") == null);
     try std.testing.expect(frontend.input.editors[frontend.input.active].set("", 0) == null);
@@ -6646,10 +6665,11 @@ fn sidebarLateListing() !void {
         if (mode == .unconfirmed) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Decision not confirmed") != null);
         if (mode == .rejected) try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "Rejected") != null);
         if (width >= Root.split_at) {
-            try std.testing.expectEqual(row, view.layout(&overview.state).settings.start);
-            try std.testing.expectEqualStrings("─", shown.screen.readCell(0, row).?.char.grapheme);
-            try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
-            try std.testing.expect(std.mem.startsWith(u8, try shown.line(row + 1), "     Settings"));
+            // Settings is the card's bottom edge, on the composer's bottom row whatever sits above the box.
+            try std.testing.expectEqual(@as(u16, 29), view.layout(&overview.state).settings.start);
+            try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, 29).?.char.grapheme);
+            try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
+            try std.testing.expect(std.mem.indexOf(u8, try shown.line(29), "Settings") != null);
         }
     };
     frontend.info_open = false;
@@ -6665,11 +6685,10 @@ fn sidebarLateListing() !void {
             // The open line box's bottom rule runs along the feed column, from its left edge: 41 + 8 at 140 columns (the 99-cell chat pane, inset 2, 84 cells centred).
             const box_left: u16 = 49;
             try std.testing.expectEqualStrings(if (overview.caps.unicode) "─" else "-", shown.screen.readCell(box_left + 1, row).?.char.grapheme);
-            try std.testing.expectEqualStrings("─", shown.screen.readCell(0, row).?.char.grapheme);
-            try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, row).?.char.grapheme);
-        } else {
-            for (0..height) |row| try std.testing.expectEqualStrings("│", shown.screen.readCell(Root.list_width, @intCast(row)).?.char.grapheme);
         }
+        // However short the screen, the card closes on its last row and no rule stands between it and the chat.
+        for (0..height) |row| try std.testing.expectEqualStrings(" ", shown.screen.readCell(Root.list_width, @intCast(row)).?.char.grapheme);
+        if (height >= 2) try std.testing.expectEqualStrings("╰", shown.screen.readCell(0, height - 1).?.char.grapheme);
     };
     frontend.submission.intent = null;
     frontend.info_open = false;
@@ -7808,7 +7827,7 @@ const EmptySessionOwner = struct {
     cancellation: client.Cancellation = .{},
 
     const references = [_]view.Reference{ "e2m4pt".*, "f3n5qw".* };
-    const message = "Name the admitted empty chat";
+    const message = "Name the empty chat";
     var rows: [references.len]protocol.SessionRow = undefined;
     var efforts: [references.len]?model_capability.ReasoningEffort = @splat(.high);
     var count: usize = 0;
@@ -9154,8 +9173,10 @@ test "wide launch draws late listing after presentation deadline without flashin
         try std.testing.expect(overview.root.listVisible());
         var split = try rig.shown(140, 40);
         defer split.deinit();
-        const divider = split.screen.readCell(Root.list_width, 0).?.char.grapheme;
-        try std.testing.expect(std.mem.eql(u8, divider, "│") or std.mem.eql(u8, divider, "|"));
+        // The sidebar is a card: its corner opens the top row and page ground, not a rule, separates it from the chat.
+        const corner = split.screen.readCell(0, 0).?.char.grapheme;
+        try std.testing.expect(std.mem.eql(u8, corner, "╭") or std.mem.eql(u8, corner, "+"));
+        try std.testing.expectEqualStrings(" ", split.screen.readCell(Root.list_width, 0).?.char.grapheme);
         try std.testing.expect(std.mem.indexOf(u8, try split.text(), "Chats  Archived") != null);
         try std.testing.expect(std.mem.indexOf(u8, try split.text(), "enter open") == null);
     }
@@ -9329,8 +9350,10 @@ test "wide launch creates a focused empty chat and Escape returns to overview" {
     try std.testing.expect(overview.root.listVisible());
     var split = try rig.shown(140, 40);
     defer split.deinit();
-    const divider = split.screen.readCell(Root.list_width, 0).?.char.grapheme;
-    try std.testing.expect(std.mem.eql(u8, divider, "│") or std.mem.eql(u8, divider, "|"));
+    // The sidebar is a card: its corner opens the top row and page ground, not a rule, separates it from the chat.
+    const corner = split.screen.readCell(0, 0).?.char.grapheme;
+    try std.testing.expect(std.mem.eql(u8, corner, "╭") or std.mem.eql(u8, corner, "+"));
+    try std.testing.expectEqualStrings(" ", split.screen.readCell(Root.list_width, 0).?.char.grapheme);
     try std.testing.expect(std.mem.indexOf(u8, try split.text(), "enter open") == null);
     try std.testing.expect(try rig.press("\x1b[D") == null);
     try std.testing.expect(overview.root.input.listFocused());

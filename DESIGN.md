@@ -39,7 +39,7 @@ A clock that ticks every second is motion with no news, so times read "now" for 
 ## 5. Tint is what you said, lines are where you act
 
 A tinted message band means a message the person sent. List selection and hover use tint to show where the person can act.
-The open input box at the bottom of a chat holds the live area on the page ground: its top and bottom rules are the lines, its text sits between them with a `│` at the right, and the rules turn indigo while the keyboard is on the input.
+The input at the bottom of a chat is a closed rounded box on the page ground, and the sidebar beside it is the same box: labels live on its edges (the chat name on the input's top edge, the tabs and `+` on the sidebar's top edge, Settings and memory on its bottom edge), both boxes end on the same row, and a box's line turns indigo while the keyboard is inside it, so one box at a time is indigo.
 Panels opened from the input appear between those two rules, with no box of their own and no tint.
 So a glance answers two questions: what did I say (tint), and where do I type or choose (between the lines).
 

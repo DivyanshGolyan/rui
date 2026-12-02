@@ -205,6 +205,14 @@ class TerminalProcessTest(unittest.TestCase):
                 self.assertEqual(split_pane_row(left + glyph + " pane", column), (left, glyph, " pane"))
                 self.assertEqual(split_pane_row(left + glyph + " pane", column - 1), ("", "", left + glyph + " pane"))
         self.assertEqual(split_pane_row("中" + " " * 38 + "| pane"), ("中" + " " * 38, "|", " pane"))
+        # Beside the sidebar card: its right edge and the ground after it separate the card from the chat pane.
+        for left, right in (("╭", "╮"), ("│", "│"), ("╰", "╯"), ("+", "+"), ("|", "|")):
+            card = left + "─ Chats ".ljust(38) + right
+            for split in (None, 39):
+                self.assertEqual(split_pane_row(card + " " + "  ╭─ pane", split), (card[:-1], right + " ", "  ╭─ pane"))
+            self.assertEqual(split_pane_row(card), ("", "", card))
+            self.assertEqual(split_pane_row(card + "x pane"), ("", "", card + "x pane"))
+        self.assertEqual(split_pane_row("│ " + "中" * 18 + " │  pane"), ("│ " + "中" * 18 + " ", "│ ", " pane"))
         for text in (" › literal │ + ┼ ┤", " > literal │ +", "   + New chat", "plain | text",
                      "   │ ◌ Second peer task" + " " * 60 + "now", "   ╰ ◜ First peer task",
                      "   │ │ ╰ ◌ nested", "  ┆ a quoted line in a full-width chat",

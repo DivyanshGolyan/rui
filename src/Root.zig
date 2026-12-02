@@ -633,8 +633,8 @@ fn appCaps(self: *const Self) Caps {
 /// The rule between list and main pane in the app's look; the Split default while no settings backend gives the look.
 fn divider(self: *const Self) ?Split.Divider {
     const backend = self.settings_page.backend orelse return null;
-    const cell = @import("widget_style.zig").line(backend.caps(backend.context), .vertical);
-    return .{ .grapheme = cell.char.grapheme, .style = cell.style };
+    // The sidebar is its own card, so the gap between it and the chat is page ground, not a rule.
+    return .{ .grapheme = " ", .style = @import("widget_style.zig").of(backend.caps(backend.context), .{}) };
 }
 
 fn inert(owner: vxfw.Widget) bool {
@@ -1743,7 +1743,7 @@ test "Root routes Keys scrolling to Settings over a retained multiline draft" {
     }
 }
 
-test "Root draws the split rule in the look its settings backend gives" {
+test "Root leaves a ground gap, not a rule, between the sidebar card and the chat" {
     const Backend = struct {
         fn read(_: *anyopaque) !@import("preferences.zig").Values {
             return .{};
@@ -1772,5 +1772,7 @@ test "Root draws the split rule in the look its settings backend gives" {
     defer arena.deinit();
     root.input.area = .main;
     const frame = try root.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = split_at, .height = 26 }, .cell_size = .{} });
-    try std.testing.expectEqualStrings("|", frame.children[0].surface.children[1].surface.buffer[0].char.grapheme);
+    const gap = frame.children[0].surface.children[1].surface.buffer[0];
+    try std.testing.expectEqualStrings(" ", gap.char.grapheme);
+    try std.testing.expectEqual(@import("widget_style.zig").of(.{ .unicode = false }, .{}).bg, gap.style.bg);
 }
