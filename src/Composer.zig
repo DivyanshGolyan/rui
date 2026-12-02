@@ -373,7 +373,7 @@ fn composerTheme() !void {
                     composer.present(.{ .caps = caps, .editor = &editor, .placeholder = placeholder, .caret = caret });
                     const surface = try composer.widget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 10 }, .cell_size = .{} });
                     try std.testing.expectEqual(@as(u16, if (has_draft) 5 else 3), surface.size.height);
-                    // The closed line box sits on the page ground: no cell takes a raised fill.
+                    // The closed line box sits on the page ground: no cell takes a fill of its own.
                     for (0..width) |col| for (0..surface.size.height) |row| {
                         try std.testing.expectEqual(ground.bg, surface.readCell(col, row).style.bg);
                     };

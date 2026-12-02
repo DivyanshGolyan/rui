@@ -1191,20 +1191,26 @@ test "SessionChrome empty chat footer preserves model effort folder at both widt
 
 test "SessionChrome footer folder yields to the whole model and effort, never squeezing them" {
     const long = "/tmp/rui-upgrade-dg0b1bqu/startup-resume-unreadable-no-credentials-implicit";
-    for ([_]u16{ 46, 100, 140 }) |width| for ([_]?@import("model_capability.zig").ReasoningEffort{ null, .low }) |effort| {
+    const folder_cells = long.len + 2;
+    for (40..141) |columns| for ([_]?@import("model_capability.zig").ReasoningEffort{ null, .low }) |effort| for ([_]bool{ false, true }) |visible| for ([_]@import("protocol.zig").SessionArchiveState{ .active, .archived }) |archive| {
+        const width: u16 = @intCast(columns);
         var recorder: Recorder = .{};
         var self: Self = .init(recorder.actions());
+        self.list_visible = visible;
         self.keys = chrome.footerKeys(.closed);
-        self.facts.identity = .{ .current = .{ .model = "gpt-6-terra", .effort = effort, .folder = long, .home = "/home/u" } };
+        self.facts.identity = .{ .current = .{ .model = "gpt-6-terra", .effort = effort, .folder = long, .home = "/home/u" }, .archive = archive };
         var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer arena.deinit();
         const footer = try drawFooter(&self, .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
         var text: std.ArrayList(u8) = .empty;
         for (0..width) |col| try text.appendSlice(arena.allocator(), footer.readCell(col, 0).char.grapheme);
         const trimmed = trimFill(text.items);
-        const identity: []const u8 = if (effort == null) "gpt-6-terra" else "gpt-6-terra · low";
-        try std.testing.expect(std.mem.indexOf(u8, trimmed, identity) != null);
-        // The folder shows only where it fits beside the whole identity.
-        try std.testing.expectEqual(width >= 100, std.mem.endsWith(u8, trimmed, long));
+        var bytes: [chrome.facts_bytes]u8 = undefined;
+        const identity = self.facts.identity.fit(&bytes, 1 << 10, .unicode);
+        const prefix: usize = if (visible) 2 else 4;
+        const identity_cells = std.unicode.utf8CountCodepoints(identity) catch unreachable;
+        // The identity shows whole wherever it fits at all; the folder only beside it.
+        if (columns >= prefix + identity_cells) try std.testing.expect(std.mem.indexOf(u8, trimmed, identity) != null);
+        try std.testing.expectEqual(columns >= prefix + identity_cells + 1 + folder_cells, std.mem.indexOf(u8, trimmed, long) != null);
     };
 }

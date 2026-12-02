@@ -6293,7 +6293,8 @@ fn sui4SettingsEntry() !void {
                 try std.testing.expect(overview.root.session.?.eql(widget_));
                 try std.testing.expect(overview.app_session.?.frontend.? == frontend.?);
                 try std.testing.expectEqualStrings("retained draft", frontend.?.input.composition().bytes);
-                try std.testing.expectEqual(@as(usize, 0), opened.children[0].surface.children.len);
+                // The chat behind Settings keeps its draft but is not shown while the dialog is open.
+                try std.testing.expect(std.mem.indexOf(u8, try shown.text(), "retained draft") == null);
             } else try std.testing.expect(overview.root.session == null);
             try std.testing.expectEqual(@as(usize, 0), Seen.now.conversations);
             try std.testing.expectEqual(@as(usize, 0), overview.retired.items.len);

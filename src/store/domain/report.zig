@@ -757,7 +757,7 @@ pub const work_columns = latestColumnsSql("work_turn", "work_operation", work_se
     "work_queued.admission_id AS queued_admission,work_queued.admitted_at AS queued_at,work_queued.admission_position AS queued_position," ++
     "work_excluded.admission_id AS excluded_admission," ++
     "work_stop.command_key IS NOT NULL AS stop_found,work_stop.position AS stop_position,work_stop.stopped_at AS stop_at," ++
-    "work_session.obligation_since AS owed_since";
+    "work_session.obligation_since AS owed_since," ++ obligation.backgroundSql(work_session_ref) ++ " AS background";
 
 pub const work_joins = "LEFT JOIN turn work_turn ON work_turn.turn_id=(SELECT t.turn_id " ++ latestTurnFromSql(work_session_ref) ++ ") " ++
     "LEFT JOIN model_operation work_operation ON work_operation.operation_id=work_turn.operation_id " ++
@@ -847,6 +847,7 @@ pub const WorkRow = struct {
     stop_position: ?u64,
     stop_at: ?u64,
     owed_since: ?u64,
+    background: ?bool,
 };
 
 pub fn WithWork(comptime Head: type) type {
@@ -1024,6 +1025,7 @@ pub const WorkRead = struct {
             excluded.stop_at = row.stopped_at.get();
         } else if (Row == obligation.read.Row) {
             w.inputs.owed_since = optional(row.owed_since);
+            w.inputs.background = row.background;
         } else @compileError("WorkRead reads no " ++ @typeName(Row));
     }
 
@@ -1199,7 +1201,7 @@ pub const WorkRead = struct {
     }
 
     fn owedRow(row: anytype) error{CorruptStore}!obligation.read.Row {
-        return .{ .owed_since = try optionalPositive(row.owed_since) };
+        return .{ .owed_since = try optionalPositive(row.owed_since), .background = row.background orelse return error.CorruptStore };
     }
 };
 
