@@ -18,7 +18,12 @@ esac
 build_root=$(mktemp -d "${TMPDIR:-/tmp}/rui-transport-headers.XXXXXX")
 log="$build_root/build.log"
 cleanup() {
-    rm -rf "$build_root"
+    status=$?
+    rm -rf "$build_root" || {
+        cleanup_status=$?
+        if [ "$status" -eq 0 ]; then exit "$cleanup_status"; fi
+    }
+    exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -27,13 +32,14 @@ generated=$(cd "$openssl_source" && for template in include/openssl/*.h.in; do
     printf '%s ' "${template%.in}"
 done)
 (
-    cd "$build_root"
+    cd "$build_root" || exit "$?"
     perl "$openssl_source/Configure" "$openssl_target" \
-        no-shared no-tests no-apps no-docs
-    make $generated
+        no-shared no-tests no-apps no-docs || exit "$?"
+    make $generated || exit "$?"
 ) >>"$log" 2>&1 || {
-    tail -100 "$log" >&2
-    exit 1
+    status=$?
+    tail -100 "$log" >&2 || :
+    exit "$status"
 }
 
 mkdir -p "$prefix/include/openssl" "$prefix/include/nghttp2"

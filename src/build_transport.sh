@@ -48,7 +48,12 @@ nghttp2_build="$build_root/nghttp2"
 log="$build_root/build.log"
 
 cleanup() {
-    rm -rf "$build_root"
+    status=$?
+    rm -rf "$build_root" || {
+        cleanup_status=$?
+        if [ "$status" -eq 0 ]; then exit "$cleanup_status"; fi
+    }
+    exit "$status"
 }
 trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
@@ -113,30 +118,32 @@ if [ "${sdk:-}" ]; then
 fi
 
 (
-    cd "$openssl_build"
+    cd "$openssl_build" || exit "$?"
     CC="$cc" AR="$zig ar" RANLIB="$zig ranlib" \
     perl "$openssl_source/Configure" "$openssl_target" \
         no-shared no-tests no-apps no-docs \
-        --prefix="$prefix" --openssldir="$openssl_dir" --libdir=lib
-    make -j4 build_sw
-    make install_sw
+        --prefix="$prefix" --openssldir="$openssl_dir" --libdir=lib || exit "$?"
+    make -j4 build_sw || exit "$?"
+    make install_sw || exit "$?"
 ) >>"$log" 2>&1 || {
-    tail -100 "$log" >&2
-    exit 1
+    status=$?
+    tail -100 "$log" >&2 || :
+    exit "$status"
 }
 
 (
-    cd "$nghttp2_build"
+    cd "$nghttp2_build" || exit "$?"
     CC="$cc" AR="$zig ar" RANLIB="$zig ranlib" PKG_CONFIG="$no_packages" \
     sh "$nghttp2_source/configure" --host="$host" \
-        --prefix="$prefix" --enable-lib-only --disable-shared --enable-static
+        --prefix="$prefix" --enable-lib-only --disable-shared --enable-static || exit "$?"
     # The pinned release includes generated Autotools files. Archive extraction
     # can reorder mtimes and spuriously request a local aclocal/automake.
-    make -j4 ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true
-    make install ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true
+    make -j4 ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true || exit "$?"
+    make install ACLOCAL=true AUTOMAKE=true AUTOCONF=true AUTOHEADER=true || exit "$?"
 ) >>"$log" 2>&1 || {
-    tail -100 "$log" >&2
-    exit 1
+    status=$?
+    tail -100 "$log" >&2 || :
+    exit "$status"
 }
 
 grep '^# *define OPENSSL_VERSION_STR "3.6.5"' "$prefix/include/openssl/opensslv.h" >/dev/null
