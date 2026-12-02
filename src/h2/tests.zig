@@ -771,7 +771,7 @@ test "a read cap defers expiry only for streams on that connection" {
         }
     };
     const busy_socket = for (h2.test_access.engineOf(&harness.client).connections[0..h2.test_access.engineOf(&harness.client).connections_len]) |*connection| {
-        if (connection.streams == busy.len) break connection.socket;
+        if (connection.streams == busy.len) break connection.wire.socket;
     } else return error.TestUnexpectedResult;
     try test_poll.waitUntil(std.testing.io, test_poll.after(std.testing.io, .fromSeconds(3)), busy_socket, Busy.queued);
     try harness.client.drive(&harness.receiver);

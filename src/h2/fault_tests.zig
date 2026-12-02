@@ -488,7 +488,7 @@ test "seeded faults: a stream the peer reads after queueing GOAWAY above its las
         try peer.pump();
         try client.wait(1);
     }
-    try Peer.awaitSocketDelivery(h2.test_access.engineOf(&client).connections[0].socket);
+    try Peer.awaitSocketDelivery(h2.test_access.engineOf(&client).connections[0].wire.socket);
     try std.testing.expectEqual(@as(usize, 0), peer.streams.items.len);
     run.goaway(peer, peer.connections.items[0]);
     try std.testing.expectEqual(@as(i32, 0), run.goaways.items[0].last);
