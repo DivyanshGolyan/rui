@@ -241,15 +241,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     session_list_client.root_module.link_libc = true;
-    const read_client = b.createModule(.{
-        .root_source_file = b.path("src/client.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-    });
-    product.configurePosix(b, read_client);
-    read_client.addImport("url", product.addUrl(b));
-    read_client.addImport("mysql_limits", product.addMysqlLimits(b));
-    read_client.addImport("http1", product.addHttp1(b));
+    const read_client = product.addSettingsReader(b, "src/client.zig", target);
     session_list_client.root_module.addImport("rui_client", read_client);
     const session_list_integration = b.addSystemCommand(&.{"python3"});
     session_list_integration.addFileArg(b.path("tests/integration/session_list_integration.py"));
@@ -329,14 +321,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     preference_policy_actor.root_module.link_libc = true;
-    const preferences_module = b.createModule(.{
-        .root_source_file = b.path("src/preferences.zig"),
-        .target = target,
-        .optimize = .ReleaseSafe,
-    });
-    product.configurePosix(b, preferences_module);
-    preferences_module.addImport("url", product.addUrl(b));
-    preferences_module.addImport("mysql_limits", product.addMysqlLimits(b));
+    const preferences_module = product.addSettingsReader(b, "src/preferences.zig", target);
     preference_policy_actor.root_module.addImport("preferences", preferences_module);
     const preference_policy_integration = b.addSystemCommand(&.{"python3"});
     preference_policy_integration.addFileArg(b.path("tests/integration/preference_policy_integration.py"));
