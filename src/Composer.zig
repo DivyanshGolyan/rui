@@ -110,7 +110,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
         surface.writeCell(@intCast(col + side), @intCast(row + text_row), cell);
     };
     // The top and bottom rules meet the sides at ╭ ╮ and ╰ ╯; each side is │ on the rows between.
-    if (boxed) widget_style.box(surface, self.caps, self.caret);
+    if (boxed) @import("card_box.zig").box(surface, self.caps, self.caret);
     var screen: vaxis.Screen = .{
         .width = surface.size.width,
         .height = surface.size.height,

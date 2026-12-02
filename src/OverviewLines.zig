@@ -33,7 +33,7 @@ pub const Edge = struct { lit: bool };
 /// Draws row `row` of a drawn surface tree as a card edge, in every buffer that covers it.
 fn edgeRow(surface: vxfw.Surface, row: i32, caps: Caps, edge: Edge) void {
     if (row < 0 or row >= surface.size.height) return;
-    if (surface.buffer.len != 0) widget_style.edge(surface, @intCast(row), caps, edge.lit);
+    if (surface.buffer.len != 0) @import("card_box.zig").edge(surface, @intCast(row), caps, edge.lit);
     for (surface.children) |child| edgeRow(child.surface, row - child.origin.row, caps, edge);
 }
 
@@ -49,6 +49,12 @@ pub const SessionControls = struct {
 
     pub fn widget(self: *SessionControls) vxfw.Widget {
         return .{ .userdata = self, .drawFn = draw, .eventHandler = event };
+    }
+
+    /// Sets how the next frame draws the tabs: the terminal's capabilities, and whether they are the list card's top edge.
+    pub fn present(self: *SessionControls, caps: Caps, edge: ?Edge) void {
+        self.caps = caps;
+        self.edge = edge;
     }
 
     fn event(raw: *anyopaque, ctx: *vxfw.EventContext, value: vxfw.Event) !void {
@@ -218,7 +224,7 @@ pub const Settings = struct {
                 self.hover.targets = try ctx.arena.dupe(Hover.Rect, &.{ target, hit });
             }
         }
-        if (self.props.edge) |edge| widget_style.edge(surface, 0, self.props.caps, edge.lit);
+        if (self.props.edge) |edge| @import("card_box.zig").edge(surface, 0, self.props.caps, edge.lit);
         return surface;
     }
 };

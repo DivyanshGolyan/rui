@@ -1186,8 +1186,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     });
     self.app_screen.input = if (part == .whole) self.bottomWidget() else self.settingsWidget();
     self.app_header.caps = self.caps;
-    self.app_new_session.caps = self.caps;
-    self.app_new_session.edge = card;
+    self.app_new_session.present(self.caps, card);
     const Stack = @import("widgets/Stack.zig");
     const header = try ctx.arena.create(Stack);
     const header_rows: []const Stack.Child = &.{
@@ -1215,7 +1214,7 @@ fn drawPart(self: *Self, ctx: vxfw.DrawContext, part: AppScreen.Overview.Part) s
     // The box's corners and sides sit in the card's outer columns; the tabs and Settings rows draw its top and bottom edges.
     var boxed = try vxfw.Surface.init(ctx.cell_arena, self.listWidget(), size);
     @memset(boxed.buffer, .{ .style = normal });
-    @import("widget_style.zig").box(boxed, self.caps, edge.lit);
+    @import("card_box.zig").box(boxed, self.caps, edge.lit);
     boxed.children = try ctx.arena.dupe(vxfw.SubSurface, &.{.{ .origin = .{ .row = 0, .col = 1 }, .surface = surface }});
     return boxed;
 }
@@ -1265,7 +1264,7 @@ fn create(init: std.process.Init, options: Options, hooks: Hooks, ops: Operation
     self.root.sign_in = self.sign_in.widget();
     self.app_screen = .{ .content = &self.app_sessions, .input = self.bottomWidget(), .userdata = self, .on_event = appEvent };
     self.app_header = .{ .state = &self.state };
-    self.app_new_session = .{ .state = &self.state, .caps = self.caps, .userdata = self, .on_click = appClick, .on_pointer = .{ .userdata = self, .moved = appPointer } };
+    self.app_new_session = .{ .state = &self.state, .userdata = self, .on_click = appClick, .on_pointer = .{ .userdata = self, .moved = appPointer } };
     self.app_settings_line = .{ .props = .{ .caps = self.caps }, .userdata = self, .on_click = appClick };
     self.app_sessions.present(.{ .caps = self.caps, .on_press = .{ .userdata = self, .pressed = appClick }, .on_pointer = .{ .userdata = self, .moved = appPointer } });
     self.app_sessions.on_presence = .{ .userdata = self, .changed = appPresence };
