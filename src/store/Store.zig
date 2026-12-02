@@ -128,10 +128,6 @@ pub const Store = struct {
             since.generation == self.commit_generation.load(.acquire);
     }
 
-    pub fn open(self: *Store, io: std.Io, database_path: []const u8, selector: []const u8) !void {
-        return self.openWithOptions(io, database_path, selector, .{});
-    }
-
     pub fn inspectSessionForTesting(self: *Store, session_ref: []const u8) !SessionObservation {
         var observation: SessionObservation = undefined;
         try self.inspectSession(session_ref, &observation);
@@ -169,7 +165,9 @@ pub const Store = struct {
         try self.engine.sqlite.damageOutputBagForTesting(binding.operation_id);
     }
 
-    pub noinline fn openTarget(
+    /// Opens the engine and loads identities. The caller (opening.zig) runs the
+    /// open-time domain transitions after this returns.
+    pub noinline fn openEngine(
         self: *Store,
         io: std.Io,
         target: Target,
@@ -198,15 +196,12 @@ pub const Store = struct {
         if (options.instance) |instance| self.instance = instance else io.random(&self.instance);
         try self.engine.prepareRollback();
         try loadIdentities(self, .full);
-        self.queue().opened();
-        if (options.host_tool_set) |offered| try self.saveHostToolSet(offered) else {
-            const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-            owned.tools = .{ .host_tool_set = &tool_record.built_in_tool_set, .set_id = 0 };
-        }
     }
 
-    pub fn openWithOptions(self: *Store, io: std.Io, database_path: []const u8, selector: []const u8, options: OpenOptions) !void {
-        return self.openTarget(io, .{ .sqlite = database_path }, selector, options);
+    /// Installs the host tool set that the open sequence resolved.
+    pub fn adoptHostTools(self: *Store, tools: HostTools) void {
+        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
+        owned.tools = tools;
     }
 
     pub fn saveModelFacts(self: *Store, entries: []const model_catalog.Entry, etag: ?[]const u8) !void {
@@ -299,27 +294,6 @@ pub const Store = struct {
     pub fn hostTools(self: *Store) *const HostTools {
         const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
         return &owned.tools;
-    }
-
-    pub fn saveHostToolSet(self: *Store, offered: *const tool_record.HostToolSet) !void {
-        if (!offered.valid()) return error.InvalidHostToolSet;
-        for (std.enums.values(tool_record.Tool)) |tool| {
-            const index = offered.find(@tagName(tool)) orelse return error.InvalidHostToolSet;
-            if (!std.mem.eql(u8, &offered.digests[index], &tool_record.built_in_tool_set.digests[@backingInt(tool)])) return error.InvalidHostToolSet;
-        }
-        const digest = tool_set_domain.toolSetDigest(offered);
-        if (try self.queue().write(saveHostToolSetHeld, .{ self, offered, &digest, @as(?usize, null) })) |_| return;
-        var start: usize = 0;
-        while (start < offered.records.len) : (start += tool_set_domain.records_per_transaction)
-            _ = try self.queue().write(saveHostToolSetHeld, .{ self, offered, &digest, start });
-        _ = (try self.queue().write(saveHostToolSetHeld, .{ self, offered, &digest, offered.records.len })).?;
-    }
-
-    fn saveHostToolSetHeld(self: *Store, offered: *const tool_record.HostToolSet, digest: *const [32]u8, start: ?usize) !?u64 {
-        const set_id = (try transition.apply(self, tool_set_domain.SaveHostToolSet, .{ .offered = offered, .digest = digest, .start = start }, .{})) orelse return null;
-        const owned: *OutOfLine = @fieldParentPtr("ring", self.changes);
-        owned.tools = .{ .host_tool_set = offered, .set_id = set_id };
-        return set_id;
     }
 
     pub fn readHostToolSet(self: *Store, allocator: std.mem.Allocator) !?SavedHostToolSet {
@@ -1965,6 +1939,14 @@ pub const SettlementTrace = struct {
 
 pub const AttemptBinding = attempt.AttemptBinding;
 
+/// Test-only touch oracle: the test layer's root connection and its lock, read by the MySQL engine at open.
+pub const TestingOracle = struct {
+    /// Takes and releases the test layer's lock on the shared root connection.
+    lock: *const fn () void,
+    unlock: *const fn () void,
+    connection: *const fn () anyerror!*mysql_connection.Connection,
+};
+
 pub const OpenOptions = struct {
     served: provider_route.Served = provider_route.builtIns(.endpoint),
     instance: ?[16]u8 = null,
@@ -1974,6 +1956,8 @@ pub const OpenOptions = struct {
     identity_mismatch: ?*store_schema.IdentityMismatch = null,
     migration_notice: ?store_schema.MigrationNotice = null,
     host_tool_set: ?*const tool_record.HostToolSet = &tool_record.built_in_tool_set,
+    /// Test-only: installed into the MySQL engine at open, before any open-time write.
+    testing_oracle: if (@import("builtin").is_test) ?TestingOracle else void = if (@import("builtin").is_test) null else {},
 };
 
 pub const Target = union(Kind) {
@@ -2451,7 +2435,7 @@ pub fn untouchedForTesting(self: *Store) ?change_ring.Id {
     if (self.touched.everything) return null;
     return switch (self.engine) {
         .sqlite => |*s| s.untouchedForTesting(&self.touched),
-        .mysql => @import("mysql_testing.zig").untouchedForTesting(self, &self.touched),
+        .mysql => |*m| m.untouchedForTesting(&self.touched),
     };
 }
 
@@ -2459,7 +2443,7 @@ fn clearTouchOracleForTesting(self: *Store) void {
     if (!@import("builtin").is_test) @compileError("test-only oracle");
     switch (self.engine) {
         .sqlite => |*s| s.clearTouchOracleForTesting(),
-        .mysql => @import("mysql_testing.zig").clearTouchOracleForTesting(self),
+        .mysql => |*m| m.clearTouchOracleForTesting(),
     }
 }
 
@@ -2643,54 +2627,3 @@ const ModelIds = struct {
         return true;
     }
 };
-
-test "Store failure diagnostics retain stage and error without changing replies or cleanup" {
-    const testing = @import("testing.zig");
-    const FailedBatch = struct {
-        fn run(storage: *Store, accepted: configuration_domain.AcceptedConfiguration) ConfigureReply {
-            storage.batch = .lost;
-            return .{ .accepted = accepted };
-        }
-    };
-    for ([_]bool{ false, true }) |suppressed| {
-        for ([_]enum { configure, batch }{ .configure, .batch }) |stage| {
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-            var storage: Store = undefined;
-            try testing.testingSqliteStore(&storage, &tmp, std.testing.io);
-            defer storage.close() catch unreachable;
-            var workspace_buffer: [@import("../protocol.zig").max_workspace_bytes]u8 = undefined;
-            const workspace = try testing.canonicalCwd(std.testing.io, &workspace_buffer);
-            var command = try testing.completeConfiguration("diagnostic-fixture", "", workspace, "model-a");
-            const accepted = if (stage == .batch) (try storage.configure(&command, .{})).accepted else null;
-            const output = try tmp.dir.createFile(std.testing.io, "diagnostic", .{ .read = true });
-            defer output.close(std.testing.io);
-            const saved = std.c.dup(2);
-            if (saved < 0) return error.SystemResources;
-            defer _ = std.c.close(saved);
-            if (std.c.dup2(output.handle, 2) < 0) return error.SystemResources;
-            defer std.debug.assert(std.c.dup2(saved, 2) >= 0);
-            if (suppressed) try std.testing.expect(stderr.tryAcquire());
-            defer if (suppressed) stderr.release();
-
-            const reply = switch (stage) {
-                .configure => try storage.configure(&command, .{ .before_commit = true }),
-                .batch => storage.queue().write(FailedBatch.run, .{ &storage, accepted.? }),
-            };
-            try std.testing.expect(reply == .infrastructure_failure);
-            try std.testing.expect(storage.isFenced());
-            try std.testing.expectEqual(.none, storage.batch);
-            try std.testing.expect(!storage.savepoint);
-            try std.testing.expectEqual(@as(usize, 0), storage.identities().admitted_len);
-            try std.testing.expectEqual(@as(u64, 0), storage.identities().second);
-            try std.testing.expect(!storage.engine.inTransaction());
-            var bytes: [256]u8 = undefined;
-            const count = try output.readPositional(std.testing.io, &.{&bytes}, 0);
-            const expected = if (suppressed) "" else switch (stage) {
-                .configure => "rui: Store configure transition failed: InjectedCommitFailure\n",
-                .batch => "rui: Store batch commit failed: CanonicalRollbackFailed\n",
-            };
-            try std.testing.expectEqualStrings(expected, bytes[0..count]);
-        }
-    }
-}

@@ -1413,7 +1413,7 @@ noinline fn openStoreForHost(
     else
         .{ .sqlite = lease.paths.database.slice() };
     const selector = if (mysql_url) |url| url.options().database else lease.paths.store_identity.slice();
-    storage.openTarget(io, target, selector, store_options) catch |err| {
+    store_module.opening.openTarget(storage, io, target, selector, store_options) catch |err| {
         if (mysql_url == null) {
             if (err == error.WrongStoreVersion) {
                 try reportWrongStoreVersion(lease.paths.store_identity.slice(), found_schema_version);
@@ -1911,7 +1911,7 @@ test "a line upgrades on the Host, takes its leftover watch, hears each commit t
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     storage.instance = @splat(0xab);
 
@@ -2098,7 +2098,7 @@ test "inline skills binding under heap exhaustion answers 503 without key admiss
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     const database = try std.fmt.bufPrint(&database_buffer, "{s}/pressure.sqlite", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, database, root);
+    try store_module.opening.open(&storage, std.testing.io, database, root);
     defer storage.close() catch unreachable;
     const configure = try store_module.testingCompleteConfiguration("pressure-config", "", root, "model-a");
     const configured = try storage.configureWithInitialSkills(&configure, null, &.{ .ready = .{ .encoded = initial.encoded, .instruction = initial.instruction } }, .{});
@@ -2286,7 +2286,7 @@ test "activity page both unchanged tiers render byte exactly with independent re
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     storage.instance = @splat(0xab);
     var configure = try store_module.testingCompleteConfiguration("page-tier-create", "", root, "model-a");
@@ -2324,7 +2324,7 @@ test "command observation full and both unchanged tiers render byte exactly with
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var path_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     storage.instance = @splat(0xab);
     var configure = try store_module.testingCompleteConfiguration("tier-create", "", root, "model-a");
@@ -3193,7 +3193,7 @@ test "blocked ingress file work leaves controls discovery and shutdown responsiv
         var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
         const database = try std.fmt.bufPrint(&database_buffer, "{s}/{s}.sqlite", .{ root, @tagName(phase) });
         var storage: store_module.Store = undefined;
-        try storage.open(std.testing.io, database, root);
+        try store_module.opening.open(&storage, std.testing.io, database, root);
         defer storage.close() catch unreachable;
         var configure: wire_request.ConfigureCommand = .{};
         try configure.key.set("config");
@@ -3521,7 +3521,7 @@ test "only a fresh Message changes its Session's environment; a replay or a reje
     try lease.paths.store_identity.set("s");
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     var configure: wire_request.ConfigureCommand = .{};
     try configure.key.set("config");
@@ -3748,7 +3748,7 @@ test "creation receipt survives dropped and failed reply allocation" {
     var path_buffer: [platform.max_scratch_path_bytes]u8 = undefined;
     const path = try std.fmt.bufPrint(&path_buffer, "{s}/store.sqlite", .{root});
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, path, root);
+    try store_module.opening.open(&storage, std.testing.io, path, root);
     defer storage.close() catch unreachable;
     var lease: platform.StoreLease = undefined;
     lease.paths = .{};
@@ -3869,7 +3869,7 @@ test "inline skills suggestions answer heap exhaustion as busy, not a catalog re
     try lease.paths.store_identity.set("s");
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     var host = Fixture{ .io = std.testing.io, .allocator = std.testing.allocator, .lease = &lease, .store = &storage };
     var host_parts: TestParts = undefined;
@@ -3928,7 +3928,7 @@ test "SH-51 a route that cannot serve a parts value refuses it as ordinary and l
     try lease.paths.store_identity.set("s");
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -4052,7 +4052,7 @@ test "INS-11 public part content windows" {
     try lease.paths.store_identity.set("s");
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena_state.deinit();
@@ -4978,7 +4978,7 @@ test "SH-65 Host wire admits image bytes in order and preserves refusal identity
     const root = root_buffer[0..try tmp.dir.realPath(std.testing.io, &root_buffer)];
     var database_buffer: [platform.max_database_path_bytes]u8 = undefined;
     var storage: store_module.Store = undefined;
-    try storage.open(std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
+    try store_module.opening.open(&storage, std.testing.io, try std.fmt.bufPrint(&database_buffer, "{s}/store.sqlite", .{root}), root);
     defer storage.close() catch unreachable;
     const configure = try store_module.testingCompleteConfiguration("wire-parts-config", "", root, "model-a");
     const configured = try storage.configure(&configure, .{});

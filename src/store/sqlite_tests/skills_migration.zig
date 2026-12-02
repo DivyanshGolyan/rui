@@ -1,3 +1,4 @@
+const opening = @import("../opening.zig");
 const shared_fixtures = @import("../sqlite_tests.zig");
 const tests = @import("../tests.zig");
 const std = @import("std");
@@ -49,7 +50,7 @@ test "skills schema 56 wire 9 upgrades populated rows to the current Store" {
     }
     {
         var storage: Store = undefined;
-        try storage.open(std.testing.io, migrated, root);
+        try opening.open(&storage, std.testing.io, migrated, root);
         defer storage.close() catch unreachable;
         try std.testing.expectEqual(store_schema.schema_version, try sqlite.pragmaInt(storage.sqliteDatabase(), "PRAGMA user_version"));
         try std.testing.expectEqual(@as(u64, store_schema.schema_version), try store_testing.sqlite_only.queryU64(&storage, "SELECT CAST(meta_value AS INTEGER) FROM store_meta WHERE meta_key='format'", .{}));
@@ -160,7 +161,7 @@ test "skills schema 58 wire 10 upgrades populated archive and refusal rows to th
     }
     for (0..2) |_| {
         var storage: Store = undefined;
-        try storage.open(std.testing.io, migrated, root);
+        try opening.open(&storage, std.testing.io, migrated, root);
         defer storage.close() catch unreachable;
         try Extra.expectSaved(storage.sqliteDatabase(), &archive, &refused, Extra.archive_saved_after_85, false);
         const archive_replay = storage.archiveSession(&archive, .{});
