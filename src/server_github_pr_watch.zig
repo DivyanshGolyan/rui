@@ -191,10 +191,11 @@ const Worker = struct {
     fn fetchOnce(self: *Worker, secret: *const transport.Secret, login: []const u8, pr: watch.PrKey, retry_at: *?i64) !fetch.Result {
         const now: i64 = @intCast(std.Io.Clock.real.now(self.io).toSeconds());
         const deadline = self.stepDeadline();
+        const discussion_window: fetch.DiscussionWindow = if (self.watch_state.hasDiscussionObservation()) .include_terminal else .open_only;
         if (comptime test_hooks) if (self.origin) |origin| {
-            return fetch.fetchForTest(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, origin, &self.cache, &self.budget, &self.metadata_sets, &self.discussion_schedule, &self.graphql_backoff, retry_at);
+            return fetch.fetchForTest(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, origin, &self.cache, &self.budget, &self.metadata_sets, &self.discussion_schedule, discussion_window, &self.graphql_backoff, retry_at);
         };
-        return fetch.fetch(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, &self.cache, &self.budget, &self.metadata_sets, &self.discussion_schedule, &self.graphql_backoff, retry_at);
+        return fetch.fetch(self.allocator, self.io, secret, login, pr, now, deadline, &self.cancel, &self.cache, &self.budget, &self.metadata_sets, &self.discussion_schedule, discussion_window, &self.graphql_backoff, retry_at);
     }
 
     fn stepDeadline(self: *const Worker) std.Io.Clock.Timestamp {

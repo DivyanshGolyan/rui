@@ -312,6 +312,10 @@ pub const Watch = struct {
         self.status_keys.deinit();
     }
 
+    pub fn hasDiscussionObservation(self: *const Watch) bool {
+        return self.discussion_state != null;
+    }
+
     pub fn step(self: *Watch, event: Event) Decision {
         switch (event) {
             .expired => return .{ .end = self.expire() },

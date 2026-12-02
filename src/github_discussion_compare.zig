@@ -161,10 +161,20 @@ fn cursorDigest(cursor: ?[]const u8) ?[32]u8 {
 }
 
 pub const State = struct {
+    const Baseline = enum {
+        provisional,
+        gapped,
+        complete,
+
+        fn withoutCoverage(self: Baseline) Baseline {
+            return if (self == .complete) .gapped else self;
+        }
+    };
+
     const Collection = struct {
         scope: Scope,
         visibility: u64,
-        complete: bool,
+        baseline: Baseline,
         records: []Record,
         ids: []u8,
     };
@@ -208,25 +218,25 @@ pub const State = struct {
             if (discussion.equal(sample.scope, collection.scope)) break i;
         } else self.len;
         const old = if (index < self.len) self.collections[index] else null;
-        if (sample.coverage == .unavailable) {
-            if (old != null) self.collections[index].complete = false;
-            return output[0..0];
-        }
         const same_visibility = old != null and old.?.visibility == sample.visibility;
-        if (!same_visibility and sample.coverage != .complete) {
-            if (old != null) self.collections[index].complete = false;
+        if (sample.coverage == .unavailable or
+            (sample.coverage == .partial and if (old == null) sample.records.len == 0 else !same_visibility))
+        {
+            if (old) |value| self.collections[index].baseline = value.baseline.withoutCoverage();
             return output[0..0];
         }
         const prior: []const Record = if (same_visibility) old.?.records else &.{};
+        const baseline: Baseline = if (same_visibility) old.?.baseline else .provisional;
+        const next_baseline = if (sample.coverage == .complete) .complete else baseline.withoutCoverage();
         if (same_visibility and prior.len == sample.records.len and recordsEqual(prior, sample.records)) {
-            self.collections[index].complete = sample.coverage == .complete;
+            self.collections[index].baseline = next_baseline;
             return output[0..0];
         }
         if (sample.scope == .decision and sample.records.len != 1) return error.InvalidSample;
         for (sample.records, 0..) |record, i| {
             if (!discussion.equal(sample.scope, record.scope()) or find(sample.records[0..i], record) != null) return error.InvalidSample;
         }
-        const confirm_removal = sample.coverage == .complete and same_visibility and old.?.complete;
+        const confirm_removal = sample.coverage == .complete and baseline == .complete;
         const retain_missing = sample.coverage == .partial;
         var count = sample.records.len;
         if (retain_missing) for (prior) |record| {
@@ -234,7 +244,7 @@ pub const State = struct {
         };
         const occupied = self.record_count - if (old) |value| value.records.len else 0;
         if ((old == null and self.len == self.collections.len) or count > self.record_limit - occupied) {
-            if (old != null) self.collections[index].complete = false;
+            if (old) |value| self.collections[index].baseline = value.baseline.withoutCoverage();
             return error.DiscussionCapacity;
         }
         var measured: discussion.IdBytes = .{ .buffer = null };
@@ -245,7 +255,7 @@ pub const State = struct {
         };
         const occupied_bytes = self.byte_count - if (old) |value| value.ids.len else 0;
         if (measured.used > self.byte_limit - occupied_bytes) {
-            if (old != null) self.collections[index].complete = false;
+            if (old) |value| self.collections[index].baseline = value.baseline.withoutCoverage();
             return error.DiscussionCapacity;
         }
         var events: usize = 0;
@@ -255,7 +265,7 @@ pub const State = struct {
                     for (changes(previous, record)) |maybe_change| {
                         if (maybe_change) |change| try emit(output, &events, change, record);
                     }
-                } else if (record != .decision and !(record == .review and record.review.state == .pending)) {
+                } else if (baseline != .provisional and record != .decision and !(record == .review and record.review.state == .pending)) {
                     try emit(output, &events, if (record == .review) .review_submitted else .added, record);
                 }
             }
@@ -285,13 +295,17 @@ pub const State = struct {
         // before the old baseline can be retired and the queue made visible.
         for (batch) |*event| event.* = pending_ids.copy(event.*) catch unreachable;
         if (old == null) self.len += 1;
-        self.collections[index] = .{ .scope = scope, .visibility = sample.visibility, .complete = sample.coverage == .complete, .records = next, .ids = bytes };
+        self.collections[index] = .{ .scope = scope, .visibility = sample.visibility, .baseline = next_baseline, .records = next, .ids = bytes };
         self.record_count = occupied + count;
         self.byte_count = occupied_bytes + bytes.len;
-        if (confirm_removal) for (prior) |record| {
-            if (find(sample.records, record) == null) self.retireChildren(record);
-        };
-        if (old) |value| self.release(value);
+        if (old) |value| {
+            // A complete replacement drops obsolete child baselines even when
+            // the previous coverage cannot authorize a removal event.
+            if (sample.coverage == .complete) for (value.records) |record| {
+                if (find(next, record) == null) self.retireChildren(record);
+            };
+            self.release(value);
+        }
         return batch;
     }
 
@@ -304,13 +318,13 @@ pub const State = struct {
         for (self.collections[0..self.len]) |*collection| {
             for (submitted) |sample| {
                 if (discussion.equal(sample.scope, collection.scope)) break;
-            } else collection.complete = false;
+            } else collection.baseline = collection.baseline.withoutCoverage();
         }
     }
 
     pub fn disarm(self: *State, scope: Scope) void {
         for (self.collections[0..self.len]) |*collection| {
-            if (discussion.equal(scope, collection.scope)) collection.complete = false;
+            if (discussion.equal(scope, collection.scope)) collection.baseline = collection.baseline.withoutCoverage();
         }
     }
 

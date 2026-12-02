@@ -110,7 +110,7 @@ pub fn mergeQueue(root: Value, head: watch.Digest, base: Base) Invalid!watch.Que
     } } };
 }
 
-pub fn mergeQueueRateLimited(root: Value) bool {
+pub fn graphqlRateLimited(root: Value) bool {
     const errors = array(field(root, "errors") catch return false) catch return false;
     for (errors) |item| {
         const kind = string(field(item, "type") catch continue) catch continue;

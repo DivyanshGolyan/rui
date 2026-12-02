@@ -212,3 +212,73 @@ test "PRW-3 omitted scopes disarm removals and an authoritative disappearance re
     try expectEvents(&.{c.Event.project(.removed, parent)}, try state.observe(sample(conversation, .complete, &.{}), &out, &ids));
     try t.expectEqual(0, (try state.observe(sample(reaction, .complete, &.{}), &out, &ids)).len);
 }
+
+test "PRW-3 complete parent replacements reclaim held descendants across coverage gaps" {
+    const pull = try d.PullId.parse("pull");
+    const thread = try d.ThreadId.parse("thread");
+    const inline_id = try d.InlineId.parse("inline");
+    const threads: c.Scope = .{ .thread = pull };
+    const comments: c.Scope = .{ .inline_comment = thread };
+    const target: d.ReactionTarget = .{ .inline_comment = inline_id };
+    const reactions: c.Scope = .{ .reaction = target };
+    const spare: c.Scope = .{ .conversation = pull };
+    const parent: c.Record = .{ .thread = .{ .id = thread, .pull = pull, .resolved = false, .outdated = false, .resolved_by = null } };
+    const child: c.Record = .{ .inline_comment = .{ .id = inline_id, .thread = thread, .review = null, .reply_to = null, .author = null, .edited_at = null } };
+    const reaction: c.Record = .{ .reaction = .{ .id = try @FieldType(d.Reaction, "id").parse("reaction"), .target = target, .emoji = .heart, .actor = null } };
+
+    const Gap = enum { partial_gap, unavailable_gap, changed_visibility, provisional };
+    for (std.enums.values(Gap)) |gap| {
+        var state = try c.State.init(t.allocator, 3, 3, 128);
+        defer state.deinit();
+        var out: [3]c.Event = undefined;
+        var bytes: [128]u8 = undefined;
+        var ids: d.IdBytes = .{ .buffer = &bytes };
+        try expectEvents(&.{}, try state.observe(sample(threads, if (gap == .provisional) .partial else .complete, &.{parent}), &out, &ids));
+        try expectEvents(&.{}, try state.observe(sample(comments, .complete, &.{child}), &out, &ids));
+        try expectEvents(&.{}, try state.observe(sample(reactions, .complete, &.{reaction}), &out, &ids));
+        var replacement = sample(threads, .complete, &.{});
+        switch (gap) {
+            .partial_gap => try expectEvents(&.{}, try state.observe(sample(threads, .partial, &.{}), &out, &ids)),
+            .unavailable_gap => try expectEvents(&.{}, try state.observe(sample(threads, .unavailable, &.{}), &out, &ids)),
+            .changed_visibility => {
+                replacement.visibility = 2;
+                var partial = replacement;
+                partial.coverage = .partial;
+                try expectEvents(&.{}, try state.observe(partial, &out, &ids));
+            },
+            .provisional => {},
+        }
+        try t.expectError(error.DiscussionCapacity, state.observe(sample(spare, .complete, &.{}), &out, &ids));
+        try expectEvents(&.{}, try state.observe(replacement, &out, &ids));
+        try expectEvents(&.{}, try state.observe(sample(spare, .complete, &.{ try comment(pull, "one"), try comment(pull, "two"), try comment(pull, "three") }), &out, &ids));
+        // A previously held reaction would emit a removal here if it survived the replacement.
+        try expectEvents(&.{}, try state.observe(sample(reactions, .complete, &.{}), &out, &ids));
+    }
+}
+
+test "PRW-3 partial baselines report known changes and seed historical identities silently" {
+    var state = try c.State.init(t.allocator, 1, 3, 128);
+    defer state.deinit();
+    var out: [3]c.Event = undefined;
+    var bytes: [128]u8 = undefined;
+    var ids: d.IdBytes = .{ .buffer = &bytes };
+    const pull = try d.PullId.parse("pull");
+    const scope: c.Scope = .{ .review = pull };
+    var known: c.Record = .{ .review = .{ .id = try d.ReviewId.parse("known"), .pull = pull, .state = .pending, .author = null, .submitted_at = null, .edited_at = null } };
+    var historical = known;
+    historical.review.id = try d.ReviewId.parse("historical");
+    historical.review.state = .approved;
+    var complete_only = historical;
+    complete_only.review.id = try d.ReviewId.parse("complete-only");
+    var later = historical;
+    later.review.id = try d.ReviewId.parse("later");
+
+    try expectEvents(&.{}, try state.observe(sample(scope, .partial, &.{known}), &out, &ids));
+    try expectEvents(&.{}, try state.observe(sample(scope, .partial, &.{historical}), &out, &ids));
+    known.review.state = .approved;
+    known.review.edited_at = .{ .utc = 1 };
+    try expectEvents(&.{ c.Event.project(.review_submitted, known), c.Event.project(.edited, known) }, try state.observe(sample(scope, .partial, &.{known}), &out, &ids));
+    known.review.state = .dismissed;
+    try expectEvents(&.{c.Event.project(.review_dismissed, known)}, try state.observe(sample(scope, .complete, &.{ known, complete_only }), &out, &ids));
+    try expectEvents(&.{c.Event.project(.review_submitted, later)}, try state.observe(sample(scope, .partial, &.{later}), &out, &ids));
+}

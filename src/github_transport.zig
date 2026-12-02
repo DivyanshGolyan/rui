@@ -16,7 +16,7 @@ pub const max_body = 2 * 1024 * 1024;
 pub const max_accounts = 100;
 pub const max_login_bytes = descriptor.max_login_bytes;
 
-fn check(io: std.Io, deadline: Deadline, cancel: Cancel) !void {
+pub fn check(io: std.Io, deadline: Deadline, cancel: Cancel) !void {
     if (cancel.load(.acquire)) return error.Cancelled;
     if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return error.Timeout;
 }
@@ -332,35 +332,36 @@ fn getAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, endpoi
     return send(allocator, io, secret, origin, suffix, .{ .get = etag }, deadline, cancel, proxy);
 }
 
-pub fn readMergeQueue(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, pr: watch.PrKey, deadline: Deadline, cancel: Cancel) !Response {
-    return readMergeQueueAt(allocator, io, secret, pr, deadline, cancel, github_origin, http.proxyFromEnvironment());
+pub const GraphqlRequest = union(enum) {
+    merge_queue: watch.PrKey,
+    discussion: @import("github_discussion_request.zig").Request,
+};
+
+pub fn readGraphql(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, request: GraphqlRequest, deadline: Deadline, cancel: Cancel) !Response {
+    return readGraphqlAt(allocator, io, secret, request, deadline, cancel, github_origin, http.proxyFromEnvironment());
+}
+
+pub const readGraphqlForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) readGraphqlLoopback else {};
+
+fn readGraphqlLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, request: GraphqlRequest, deadline: Deadline, cancel: Cancel, origin: []const u8) !Response {
+    try @import("github_watch_origin.zig").validateLoopback(origin);
+    return readGraphqlAt(allocator, io, secret, request, deadline, cancel, origin, null);
+}
+
+fn readGraphqlAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, request: GraphqlRequest, deadline: Deadline, cancel: Cancel, origin: []const u8, proxy: ?http.Proxy) !Response {
+    try check(io, deadline, cancel);
+    const body = switch (request) {
+        .merge_queue => |pr| try mergeQueueBody(allocator, pr),
+        .discussion => |query| try query.body(allocator),
+    };
+    defer allocator.free(body);
+    return send(allocator, io, secret, origin, "/graphql", .{ .graphql = body }, deadline, cancel, proxy);
 }
 
 pub const readMergeQueueForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) readMergeQueueLoopback else {};
 
 fn readMergeQueueLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, pr: watch.PrKey, deadline: Deadline, cancel: Cancel, origin: []const u8) !Response {
-    try @import("github_watch_origin.zig").validateLoopback(origin);
-    return readMergeQueueAt(allocator, io, secret, pr, deadline, cancel, origin, null);
-}
-
-fn readMergeQueueAt(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, pr: watch.PrKey, deadline: Deadline, cancel: Cancel, origin: []const u8, proxy: ?http.Proxy) !Response {
-    try check(io, deadline, cancel);
-    const body = try mergeQueueBody(allocator, pr);
-    defer allocator.free(body);
-    return send(allocator, io, secret, origin, "/graphql", .{ .graphql = body }, deadline, cancel, proxy);
-}
-
-pub fn readDiscussion(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, body: []const u8, deadline: Deadline, cancel: Cancel) !Response {
-    try check(io, deadline, cancel);
-    return send(allocator, io, secret, github_origin, "/graphql", .{ .graphql = body }, deadline, cancel, http.proxyFromEnvironment());
-}
-
-pub const readDiscussionForTest = if (@import("builtin").is_test or @import("build_options").test_pauses) readDiscussionLoopback else {};
-
-fn readDiscussionLoopback(allocator: std.mem.Allocator, io: std.Io, secret: *const Secret, body: []const u8, deadline: Deadline, cancel: Cancel, origin: []const u8) !Response {
-    try @import("github_watch_origin.zig").validateLoopback(origin);
-    try check(io, deadline, cancel);
-    return send(allocator, io, secret, origin, "/graphql", .{ .graphql = body }, deadline, cancel, null);
+    return readGraphqlLoopback(allocator, io, secret, .{ .merge_queue = pr }, deadline, cancel, origin);
 }
 
 const Request = union(enum) {

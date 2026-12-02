@@ -77,8 +77,10 @@ class GitHub(TestHTTPServer):
         with self.lock:
             self.rerun_succeeded = True
 
-    def merge(self):
+    def merge(self, *, edit_discussion=False):
         with self.lock:
+            if edit_discussion:
+                self.discussion_state = "terminal_edit"
             self.merged = True
 
     def set_queue_state(self, state):
@@ -127,6 +129,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with self.server.lock:
             state = self.server.queue_state
             discussion = self.server.discussion_state
+            if discussion == "terminal_edit":
+                final_pr = next(request for request in reversed(self.server.requests) if "merged" in request)
+                if not final_pr["merged"]:
+                    discussion = "empty"
             observed = {"path": self.path, "authorized": authorized, "operation": operation}
             if operation == "queue":
                 observed["queue_state"] = state
@@ -145,7 +151,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif request.get("variables") != {"owner": "org", "repo": "repo", "number": 42}:
             return self.reply(400, {})
         if operation in ("discussion", "continuation"):
-            comments = [] if discussion == "empty" else [{
+            comments = [] if discussion in ("empty", "terminal_edit") else [{
                 "id": COMMENT_ID, "author": None, "createdAt": "2025-01-01T00:00:00Z",
                 "lastEditedAt": "2025-01-01T00:01:00Z" if discussion == "edited" else None,
                 "body": COMMENT_BODY,
@@ -154,7 +160,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             info = {"hasNextPage": False}
             if self.server.paged_discussion and operation == "discussion":
                 comments = [{"id": "fixture-baseline", "author": None, "createdAt": "2025-01-01T00:00:00Z",
-                             "lastEditedAt": None}]
+                             "lastEditedAt": "2025-01-01T00:02:00Z" if discussion == "terminal_edit" else None}]
                 if total > 1:
                     info = {"hasNextPage": True, "endCursor": "fixture-comment-cursor"}
             connection = {"nodes": comments, "totalCount": total, "pageInfo": info}
@@ -175,12 +181,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         }}}})
 
     def do_GET(self):
+        path = self.path.split("?")[0]
         with self.server.lock:
             head = FIRST_HEAD
             rerun_succeeded = self.server.rerun_succeeded
             merged = self.server.merged
-            self.server.requests.append({"path": self.path, "authorized": self.headers.get("Authorization") == f"Bearer {TOKEN}"})
-        path = self.path.split("?")[0]
+            request = {"path": self.path, "authorized": self.headers.get("Authorization") == f"Bearer {TOKEN}"}
+            if path == "/repos/org/repo/pulls/42":
+                request["merged"] = merged
+            self.server.requests.append(request)
         if self.headers.get("Authorization") != f"Bearer {TOKEN}":
             status, body = 401, {}
         elif path == "/user":
@@ -251,6 +260,8 @@ def prove_watch(state, mode):
            for i in range(3)] if mode == "discussion" else
           [fixture.sse_answer("change", "change-r", "change-m", "rerun received")[0]] if mode != "stop" else []),
         *([] if mode == "stop" else [fixture.sse_answer("woken", "woken-r", "woken-m", "watch result received")[0]]),
+        *([fixture.sse_answer("terminal-followup", "terminal-followup-r", "terminal-followup-m", "watch result received")[0]]
+          if mode == "discussion" else []),
         fixture.sse_answer("barrier", "barrier-r", "barrier-m", "barrier complete")[0],
     ])
     thread = threading.Thread(target=provider.serve_forever, daemon=True)
@@ -361,16 +372,36 @@ def prove_watch(state, mode):
                 # Observe a whole later REST poll before merging, without waiting for Retry-After.
                 after_limit = github.poll_start_count()
                 wait(lambda: github.poll_start_count() >= after_limit + 2, "mandatory REST poll during queue cooldown")
-            github.merge()
+            github.merge(edit_discussion=mode == "discussion")
             wait(lambda: fixture.completed_observation(store, final_key), "merge ends the watch")
             assert fixture.read_result(store, final_key) == b"watch result received"
             final = fixture.command("action", "read", "--store", store, "--session", session, "--action", action)
             assert final["state"] == "resolved" and final["final"]["code"] == "succeeded", final
-            woken = json.loads(provider.requests[-1])
-            message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
-            assert message[0]["text"] == f"[Rui: background Action {action} reached its final Resolution. The result follows.]\n", message
-            assert json.loads(message[1]["text"]) == {"outcome": "merged"}, message
-            assert len(provider.requests) == (6 if mode in ("queue", "discussion") else 4), provider.requests
+            terminal_envelope = f"[Rui: background Action {action} reached its final Resolution. The result follows.]\n"
+            if mode == "discussion":
+                edit_envelope = f"[Rui: background Action {action} published value 4. The value follows.]\n"
+                deliveries = {}
+                for request in provider.requests:
+                    for item in json.loads(request)["input"]:
+                        if item.get("role") != "user" or len(item["content"]) != 2:
+                            continue
+                        envelope, payload = (part.get("text") for part in item["content"])
+                        if envelope in (edit_envelope, terminal_envelope):
+                            assert deliveries.setdefault(envelope, payload) == payload
+                assert list(deliveries) == [edit_envelope, terminal_envelope], deliveries
+                edit = json.loads(deliveries[edit_envelope])
+                assert edit == {"outcome": "changed", "event": {
+                    "kind": "discussion", "observed_at": edit["event"]["observed_at"], "head_sha": FIRST_HEAD,
+                    "change": "edited", "subject": "conversation", "details": {"id": "fixture-baseline"},
+                }}, edit
+                assert json.loads(final["values"]["items"][-1]["text"]) == edit, final
+                assert json.loads(deliveries[terminal_envelope]) == {"outcome": "merged"}, deliveries
+            else:
+                woken = json.loads(provider.requests[-1])
+                message = [item for item in woken["input"] if item.get("role") == "user"][-1]["content"]
+                assert message[0]["text"] == terminal_envelope, message
+                assert json.loads(message[1]["text"]) == {"outcome": "merged"}, message
+                assert len(provider.requests) == (6 if mode == "queue" else 4), provider.requests
         elif mode == "stop":
             stopped = fixture.command("action", "stop", "--store", store, "--session", session, "--action", action,
                                       "--key", "stop", "--record", case / "stop.json")
@@ -402,7 +433,8 @@ def prove_watch(state, mode):
         fixture.message(case, store, "barrier", session, "Continue after the watch")
         wait(lambda: fixture.completed_observation(store, "barrier"), "post-settlement Turn")
         barrier_result = fixture.read_result(store, "barrier")
-        assert barrier_result == b"barrier complete", (mode, barrier_result, len(provider.requests))
+        allowed = (b"barrier complete", b"watch result received") if mode == "discussion" else (b"barrier complete",)
+        assert barrier_result in allowed, (mode, barrier_result, len(provider.requests))
         wait(lambda: execution_custody_idle(store, session), "post-settlement cleanup")
         assert github.request_count() == settled and len(gh_calls(gh)) == calls_after
         visible = b"\n".join(provider.requests) + json.dumps(final).encode()
