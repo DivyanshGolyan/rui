@@ -400,13 +400,6 @@ fn startSession(self: *Connection) ?Failure {
     return self.apply((&self.session.?).start(self.env, &self.wire));
 }
 
-fn becomeReady(self: *Connection) void {
-    const time = self.env.clock.now();
-    self.advance(.ready);
-    self.idle_since_ns = time;
-    self.last_inbound_ns = time;
-}
-
 pub fn submit(self: *Connection, record: *Record, origin: *const Origin, path: []const u8) ?i32 {
     std.debug.assert(self.hasRoom());
     return (&self.session.?).submit(record, origin, path);
@@ -436,16 +429,19 @@ pub fn readReady(self: *Connection) ?Failure {
 
 /// The one place that turns what the session read into Connection state.
 fn apply(self: *Connection, report: H2Session.Report) ?Failure {
+    const time = self.env.clock.now();
     if (report.inbound) {
-        self.last_inbound_ns = self.env.clock.now();
+        self.last_inbound_ns = time;
         self.ping_sent_ns = null;
     }
-    if (report.settings) |streams| {
-        self.originOf().learned_max_streams = streams;
-        if (self.state == .awaiting_settings) self.becomeReady();
+    if (report.settings) |streams| self.originOf().learned_max_streams = streams;
+    const was = self.state;
+    self.state = lifecycle.afterReport(was, .{ .settings = report.settings != null, .drain = report.goaway });
+    if (was == .awaiting_settings and self.state != .awaiting_settings) {
+        self.idle_since_ns = time;
+        self.last_inbound_ns = time;
     }
-    if (report.goaway and self.state == .ready) self.advance(.drain);
-    if (report.went_idle) self.idle_since_ns = self.env.clock.now();
+    if (report.went_idle) self.idle_since_ns = time;
     return if (report.failure) |cause| self.failure(cause) else null;
 }
 
