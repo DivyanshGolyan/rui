@@ -982,6 +982,13 @@ test "App settings mouse hover and click use the same field choices as Enter" {
         try std.testing.expectEqual(page.panel.style().selection.bg, surface.children[0].surface.readCell(1, 1).style.bg);
         try std.testing.expectEqual(@as(usize, 0), page.panel.selected);
         try std.testing.expectEqual(@as(?preferences.Edit, null), fixture.last_edit);
+        // A key hides the hover, so only the keyboard's row stays lit.
+        try page.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.down } });
+        surface = try page.widget().draw(draw_ctx);
+        try std.testing.expectEqual(page.panel.style().ground.bg, surface.children[0].surface.readCell(1, permissions_row).style.bg);
+        try std.testing.expectEqual(page.panel.style().selection.bg, surface.children[0].surface.readCell(1, 2).style.bg);
+        try page.widget().handleEvent(&events, .{ .key_press = .{ .codepoint = vaxis.Key.up } });
+        try page.widget().handleEvent(&events, .{ .mouse = mouse });
         try page.widget().handleEvent(&events, .mouse_leave);
         surface = try page.widget().draw(draw_ctx);
         try std.testing.expectEqual(page.panel.style().ground.bg, surface.children[0].surface.readCell(1, permissions_row).style.bg);
