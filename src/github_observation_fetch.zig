@@ -179,16 +179,13 @@ fn fetchInternal(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     defer last_json.deinit();
     const last = try parse.pull(last_json.value);
     if (!std.mem.eql(u8, &first.head, &last.head)) return error.HeadChanged;
+    const open = last.lifecycle == .open or last.lifecycle == .draft;
+    const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
+    const rest_exhausted = exhausted(&last_response);
+    if (open and rest_exhausted) optionalRateLimit(&last_response, now, retry_at);
     var metadata = parse.metadata(last_json.value, metadata_sets);
-    if (last.lifecycle == .open or last.lifecycle == .draft) {
-        if (metadata.base) |base| {
-            const now: i64 = @intCast(std.Io.Clock.real.now(io).toSeconds());
-            if (exhausted(&last_response)) {
-                optionalRateLimit(&last_response, now, retry_at);
-            } else if (queue_backoff.canRead(now)) {
-                metadata.queue = try optionalQueue(test_mode, backend, allocator, io, secret, pr, last.head, base, deadline, cancel, origin, queue_backoff);
-            }
-        }
+    if (open and !rest_exhausted and queue_backoff.canRead(now)) {
+        if (metadata.base) |base| metadata.queue = try optionalQueue(test_mode, backend, allocator, io, secret, pr, last.head, base, deadline, cancel, origin, queue_backoff);
     }
     return .{ .checks = check_buffer, .reviews = review_buffer, .observation = .{
         .observed_at = observed_at,
@@ -210,8 +207,8 @@ fn optionalQueue(comptime test_mode: bool, backend: anytype, allocator: std.mem.
     if (deadline.durationFromNow(io).raw.nanoseconds <= 0) return null;
     var response = backend.readQueue(test_mode, allocator, io, secret, pr, deadline, cancel, origin) catch |err| switch (err) {
         error.Cancelled => return err,
-        // Local exhaustion in the optional request must not erase the completed REST observation.
-        error.OutOfMemory => return null,
+        // This optional read cannot confirm membership on budget denial, timeout,
+        // allocation or other transport failure. None invalidates the finished REST poll.
         else => return null,
     };
     defer response.deinit(allocator);
@@ -558,6 +555,9 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         queue_absent: bool = false,
         rate_hint: bool = false,
         deferred_queue: bool = false,
+        rest_exhausted: bool = false,
+        cached_rest: bool = false,
+        base_missing: bool = false,
         terminal: bool = false,
     };
     const Loopback = struct {
@@ -584,18 +584,25 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
                 self.agrees = false;
                 return peer.respond(stream, 404, "{}");
             }
-            const metadata = ",\"draft\":false,\"requested_reviewers\":[],\"requested_teams\":[],\"mergeable\":true,\"base\":{\"repo\":{\"id\":7},\"ref\":\"main\",\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}";
+            const metadata_with_base = ",\"draft\":false,\"requested_reviewers\":[],\"requested_teams\":[],\"mergeable\":true,\"base\":{\"repo\":{\"id\":7},\"ref\":\"main\",\"sha\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"}}";
             const pull = "{\"head\":{\"sha\":\"" ++ head ++ "\"},";
+            const open_prefix = pull ++ "\"state\":\"open\",\"merged_at\":null";
+            const open_pull = if (self.case.base_missing) open_prefix ++ ",\"draft\":false,\"requested_reviewers\":[],\"requested_teams\":[],\"mergeable\":true}" else open_prefix ++ metadata_with_base;
             if (index == 6) return peer.respond(stream, self.case.status, self.case.queue_json);
             const body = switch (index) {
                 0 => "{\"login\":\"Alice\"}",
-                1 => pull ++ "\"state\":\"open\",\"merged_at\":null" ++ metadata,
+                1 => open_pull,
                 2 => "{\"total_count\":0,\"check_runs\":[]}",
                 3 => "{\"sha\":\"" ++ head ++ "\",\"total_count\":0,\"statuses\":[]}",
                 4 => "[]",
-                5 => if (self.case.terminal) pull ++ "\"state\":\"closed\",\"merged_at\":\"yes\"" ++ metadata else pull ++ "\"state\":\"open\",\"merged_at\":null" ++ metadata,
+                5 => if (self.case.terminal) pull ++ "\"state\":\"closed\",\"merged_at\":\"yes\"" ++ metadata_with_base else open_pull,
                 else => unreachable,
             };
+            if (index == 1 and self.case.cached_rest) return peer.respondHeaders(stream, 200, body, &.{.{ .name = "etag", .value = "\"first-pull\"" }});
+            if (index == 5 and self.case.rest_exhausted) return peer.respondHeaders(stream, if (self.case.cached_rest) 304 else 200, if (self.case.cached_rest) "" else body, &.{
+                .{ .name = "x-ratelimit-remaining", .value = "0" },
+                .{ .name = "retry-after", .value = "120" },
+            });
             peer.respond(stream, 200, body);
         }
 
@@ -628,6 +635,10 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         .{ .queue_json = "not json" },
         .{ .requests = 6, .grants = 6 },
         .{ .requests = 6, .deferred_queue = true },
+        .{ .requests = 6, .rest_exhausted = true },
+        .{ .requests = 6, .rest_exhausted = true, .base_missing = true },
+        .{ .requests = 6, .rest_exhausted = true, .cached_rest = true },
+        .{ .requests = 6, .rest_exhausted = true, .cached_rest = true, .base_missing = true },
         .{ .requests = 6, .terminal = true, .deferred_queue = true },
     }) |case| {
         var fixture: Loopback = .{ .case = case };
@@ -652,15 +663,18 @@ test "PRW-209 an optional queue read preserves the REST observation within the s
         try test_poll.waitUntil(io, deadline, Loopback.Pump{ .peer = peer, .done = &fixture.done }, Loopback.Pump.step);
         const result = pending.await(io);
         joined = true;
-        var observed = try result;
+        var observed = result catch |err| {
+            std.debug.print("queue fixture failed: cached={} exhausted={} base_missing={} seen={} err={s}\n", .{ case.cached_rest, case.rest_exhausted, case.base_missing, fixture.seen, @errorName(err) });
+            return err;
+        };
         defer observed.deinit(allocator);
         try std.testing.expect(fixture.agrees);
         try std.testing.expectEqual(case.requests, fixture.seen);
-        try std.testing.expectEqual(if (case.terminal or case.deferred_queue) @as(usize, 6) else ordered.len, fixture.acquires);
+        try std.testing.expectEqual(if (case.terminal or case.deferred_queue or case.rest_exhausted) @as(usize, 6) else ordered.len, fixture.acquires);
         try std.testing.expectEqual(@as(?bool, true), observed.observation.metadata.mergeable);
         try std.testing.expectEqual(if (case.terminal) watch.Lifecycle.merged else .open, observed.observation.lifecycle);
         try std.testing.expectEqual(if (case.queue_absent) @as(?watch.QueueMembership, .absent) else null, observed.observation.metadata.queue);
-        try std.testing.expectEqual(@as(?i64, null), retry);
+        try std.testing.expectEqual(case.rest_exhausted, retry != null);
         try std.testing.expectEqual(case.rate_hint or case.deferred_queue, backoff.retry_at != null);
     }
 }
