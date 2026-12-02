@@ -632,7 +632,6 @@ pub const Store = struct {
         if (!found.get()) return error.SessionNotFound;
     }
 
-
     /// Each directory the Session captured, with its latest capture, oldest first. Allocates from `arena`.
     pub fn readAgentsMdLatest(self: *Store, arena: std.mem.Allocator, session: []const u8) ![]const agents_md_domain.Latest {
         return self.queue().run(readAgentsMdLatestHeld, .{ self, arena, session });
