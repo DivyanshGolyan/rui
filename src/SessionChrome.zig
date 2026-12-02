@@ -260,12 +260,15 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
         }
     };
     const keys_shown = notice_line == null and right.items.len != 0;
+    const buffer = try ctx.arena.create([chrome.facts_bytes]u8);
+    // The identity on the left takes its room first; the folder or context words yield to it.
+    const identity_cells = ctx.stringWidth(self.facts.identity.fit(buffer, key_room, self.facts.method));
     const right_text: []const u8 = if (notice_line) |line|
         try std.fmt.allocPrint(ctx.arena, " {s} ", .{line})
     else if (keys_shown)
         try std.fmt.allocPrint(ctx.arena, " {s} ", .{right.items})
     else
-        try rightFacts(ctx, self.facts.identity.current, key_room);
+        try rightFacts(ctx, self.facts.identity.current, key_room -| identity_cells -| 1);
     const footer = try ctx.arena.create(Footer);
     footer.* = .{ .left = "", .right = right_text, .notice = if (notice_line != null) right_text else null, .style = self.facts.style, .fill = self.facts.fill };
     if (notice) |text| {
@@ -280,7 +283,6 @@ fn drawFooter(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vx
     const right_width = size.width - right_col;
     const gap: u16 = @intFromBool(right_width != 0);
     const room = right_col -| gap -| @as(u16, @intCast(ctx.stringWidth(prefix)));
-    const buffer = try ctx.arena.create([chrome.facts_bytes]u8);
     const spans = self.facts.identity.spans(buffer, room, self.facts.method);
     footer.left = try std.fmt.allocPrint(ctx.arena, "{s}{s} ", .{ prefix["─".len..], spans.text });
     var surface = try footer.widget().draw(ctx);
@@ -1130,5 +1132,31 @@ test "SessionChrome empty chat footer preserves model effort folder at both widt
         try std.testing.expect(std.mem.indexOf(u8, trimmed, "gpt-6.1-sol · low") != null);
         try std.testing.expect(std.mem.endsWith(u8, trimmed, "~/code/rui"));
         try std.testing.expect(std.mem.indexOf(u8, trimmed, "reference") == null);
+    };
+}
+
+test "SessionChrome footer folder yields to the whole model and effort, never squeezing them" {
+    const long = "/tmp/rui-upgrade-dg0b1bqu/startup-resume-unreadable-no-credentials-implicit";
+    const folder_cells = long.len + 2;
+    for (40..141) |columns| for ([_]?@import("model_capability.zig").ReasoningEffort{ null, .low }) |effort| for ([_]bool{ false, true }) |visible| for ([_]@import("protocol.zig").SessionArchiveState{ .active, .archived }) |archive| {
+        const width: u16 = @intCast(columns);
+        var recorder: Recorder = .{};
+        var self: Self = .init(recorder.actions());
+        self.list_visible = visible;
+        self.keys = chrome.footerKeys(.closed);
+        self.facts.identity = .{ .current = .{ .model = "gpt-6-terra", .effort = effort, .folder = long, .home = "/home/u" }, .archive = archive };
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const footer = try drawFooter(&self, .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
+        var text: std.ArrayList(u8) = .empty;
+        for (0..width) |col| try text.appendSlice(arena.allocator(), footer.readCell(col, 0).char.grapheme);
+        const trimmed = trimFill(text.items);
+        var bytes: [chrome.facts_bytes]u8 = undefined;
+        const identity = self.facts.identity.fit(&bytes, 1 << 10, .unicode);
+        const prefix: usize = if (visible) 2 else 4;
+        const identity_cells = std.unicode.utf8CountCodepoints(identity) catch unreachable;
+        // The identity shows whole wherever it fits at all; the folder only beside it.
+        if (columns >= prefix + identity_cells) try std.testing.expect(std.mem.indexOf(u8, trimmed, identity) != null);
+        try std.testing.expectEqual(columns >= prefix + identity_cells + 1 + folder_cells, std.mem.indexOf(u8, trimmed, long) != null);
     };
 }
