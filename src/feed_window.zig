@@ -72,8 +72,6 @@ pub const Presentation = struct {
     message_note: ?MessageNote = null,
     /// Whether the terminal draws the Unicode fold glyphs (ASCII stand-ins otherwise).
     unicode: bool = true,
-    /// Whether a run is still going: its trailing steps stay unfolded until it settles.
-    steps_running: bool = false,
 };
 
 const NoteLine = struct {
@@ -355,15 +353,15 @@ pub const Window = struct {
     /// through here, so an anchor on an entry this presentation folds away first moves to its run's header (line 0,
     /// row 0): the view stays on the run instead of jumping past it.
     pub fn anchored(self: *Window, anchor: *Feed, layout: viewport.Layout, presentation: Presentation) []const Feed.Entry {
-        if (anchor.anchor == .at) if (self.indexOf(anchor.anchor.at.key)) |index| if (self.foldedInto(index, presentation)) |head| {
+        if (anchor.anchor == .at) if (self.indexOf(anchor.anchor.at.key)) |index| if (self.foldedInto(index)) |head| {
             anchor.anchor = .{ .at = .{ .key = self.entries[head].key } };
         };
         return self.layoutEntriesWith(layout, presentation);
     }
 
-    /// The first entry of the closed run that hides entry `index` under `presentation`, if one does.
-    fn foldedInto(self: *const Window, index: usize, presentation: Presentation) ?usize {
-        return switch (self.roleOf(index, presentation)) {
+    /// The first entry of the closed run that hides entry `index`, if one does.
+    fn foldedInto(self: *const Window, index: usize) ?usize {
+        return switch (self.roleOf(index)) {
             .hidden => |head| head,
             else => null,
         };
@@ -384,7 +382,7 @@ pub const Window = struct {
         var at = first.offset;
         var anchor_row = row;
         // A hidden line anchors to the run's header, line 0, row 0.
-        if (self.foldedInto(index, presentation)) |head| {
+        if (self.foldedInto(index)) |head| {
             index = head;
             at = 0;
             anchor_row = 0;
@@ -704,8 +702,8 @@ pub const Window = struct {
     }
 
     /// The gap after an entry's last shown line, derived from its fold role.
-    pub fn gapAfter(self: *const Window, index: usize, presentation: Presentation) u1 {
-        return gapFor(self, index, self.roleOf(index, presentation));
+    pub fn gapAfter(self: *const Window, index: usize) u1 {
+        return gapFor(self, index, self.roleOf(index));
     }
 
     fn gapFor(self: *const Window, index: usize, role: Role) u1 {
@@ -737,29 +735,20 @@ pub const Window = struct {
     }
 
     /// What a row is in a fold run, derived from the window's facts at draw time.
-    fn roleOf(self: *const Window, index: usize, presentation: Presentation) Role {
+    fn roleOf(self: *const Window, index: usize) Role {
         const entry = self.entries[index];
         if (entry.length == 0 or entry.step == null) return .plain;
         const group = tool_fold.groupAround(self.foldRows(), index) orelse return .plain;
-        if (presentation.steps_running and self.reachesEnd(group.last)) return .plain;
         const open = self.groupOpen(self.entries[group.first].key);
         if (index == group.first) return .{ .first = .{ .group = group, .open = open } };
         if (!open) return .{ .hidden = group.first };
         return .{ .member = .{ .last = index == group.last } };
     }
 
-    /// Whether no step text follows `last` in the window: a trailing run is still the live one.
-    fn reachesEnd(self: *const Window, last: usize) bool {
-        for (self.entries[last + 1 .. self.count]) |entry| {
-            if (entry.length != 0) return false;
-        }
-        return true;
-    }
-
     /// The fold an entry draws, from its role. Every line count and every draw reads this one value.
     fn foldFor(self: *const Window, index: usize, layout: viewport.Layout, presentation: Presentation) Fold {
         const entry = self.entries[index];
-        const role = self.roleOf(index, presentation);
+        const role = self.roleOf(index);
         const gap = gapFor(self, index, role);
         const end = entry.offset + entry.length;
         return switch (role) {
@@ -850,7 +839,7 @@ pub const Window = struct {
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (entry.length == 0 or entry.offset != position.offset) continue;
             const fold = self.foldFor(i, layout, presentation);
-            switch (self.roleOf(i, presentation)) {
+            switch (self.roleOf(i)) {
                 .first => |head| {
                     if (!head.open) return .{ .group = self.entries[head.group.first].key };
                     if (fold.prefix) |*prefix| {
@@ -1765,8 +1754,8 @@ test "feed_window consecutive tool rows stay adjacent folded or open across ever
             try window.prepend(&.{.{ .key = .{ .position = 20 }, .text = .{ .bytes = "" }, .provisional = true }});
             try window.prepend(&.{.{ .key = .{ .position = 10 }, .text = Text.fromDocument(&first), .tight = a == .succeeded }});
             try window.append(&.{.{ .key = .{ .position = 40 }, .text = Text.fromDocument(&second), .tight = b == .succeeded }});
-            try testing.expectEqual(@as(u1, 0), window.gapAfter(0, .{}));
-            try testing.expectEqual(@as(u1, 0), window.gapAfter(2, .{}));
+            try testing.expectEqual(@as(u1, 0), window.gapAfter(0));
+            try testing.expectEqual(@as(u1, 0), window.gapAfter(2));
             _ = window.heights(.{ .width = 40, .method = .unicode });
             var screen: TestScreen = .{};
             window.draw(.{ .first = 0 }, screen.window(40, 8), false, .{}, .{}, null);
@@ -1788,8 +1777,8 @@ test "feed_window consecutive tool rows stay adjacent folded or open across ever
             .{ .key = .{ .position = 2 }, .text = Text.fromDocument(&tool) },
             .{ .key = .{ .position = 3 }, .text = .{ .bytes = message } },
         });
-        try testing.expectEqual(@as(u1, 1), window.gapAfter(0, .{}));
-        try testing.expectEqual(@as(u1, 1), window.gapAfter(1, .{}));
+        try testing.expectEqual(@as(u1, 1), window.gapAfter(0));
+        try testing.expectEqual(@as(u1, 1), window.gapAfter(1));
     }
 }
 
@@ -1820,8 +1809,8 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     var window: Window = .{};
     try window.append(&entries);
     _ = window.heights(.{ .width = 40, .method = .unicode });
-    try testing.expectEqual(@as(u1, 0), window.gapAfter(1, .{}));
-    try testing.expectEqual(@as(u1, 0), window.gapAfter(2, .{}));
+    try testing.expectEqual(@as(u1, 0), window.gapAfter(1));
+    try testing.expectEqual(@as(u1, 0), window.gapAfter(2));
 
     var screen: TestScreen = .{};
     var storage: [128]u8 = undefined;
@@ -1875,22 +1864,21 @@ test "feed_window tool steps fold to one group row and open to one row per step"
     const red = coloured.screen.readCell(14, 1).?;
     try testing.expect(!std.meta.eql(grey.style.fg, red.style.fg));
 
-    // A run still going (steps_running) stays unfolded: its steps draw as plain rows.
+    // The live run, with nothing after it yet, folds as soon as it has two steps, and a new step joins its row.
     var live: Window = .{};
-    try live.append(entries[0..4]);
-    _ = live.heights(.{ .width = 33, .method = .unicode });
+    try live.append(entries[0..3]);
+    _ = live.heights(.{ .width = 40, .method = .unicode });
     var running: TestScreen = .{};
-    try live.drawWith(.{ .first = 0 }, running.window(33, 5), false, .{}, .{}, .{ .steps_running = true }, arena.allocator());
-    // The first step wraps at width 33; the steps still have no group row.
+    try live.drawWith(.{ .first = 0 }, running.window(40, 3), false, .{}, .{}, .{}, arena.allocator());
     try testing.expectEqualStrings("user", running.row(0, &storage));
-    try testing.expectEqualStrings("Read the project configuration", running.row(1, &storage));
-    try testing.expectEqualStrings("file", running.row(2, &storage));
-    try testing.expectEqualStrings("Run zig build", running.row(3, &storage));
-    try testing.expectEqualStrings("Edit b.zig", running.row(4, &storage));
-    // Once the run settles it folds again.
-    var settled: TestScreen = .{};
-    try live.drawWith(.{ .first = 0 }, settled.window(40, 3), false, .{}, .{}, .{}, arena.allocator());
-    try testing.expectEqualStrings("✓ 3 steps · 1m · 1 failed", settled.row(1, &storage));
+    try testing.expectEqualStrings("✓ 2 steps · 15s · 1 failed", running.row(1, &storage));
+    try testing.expectEqualStrings("", running.row(2, &storage));
+    try live.append(entries[3..4]);
+    _ = live.heights(.{ .width = 40, .method = .unicode });
+    var grown: TestScreen = .{};
+    try live.drawWith(.{ .first = 0 }, grown.window(40, 3), false, .{}, .{}, .{}, arena.allocator());
+    try testing.expectEqualStrings("✓ 3 steps · 1m · 1 failed", grown.row(1, &storage));
+    try testing.expectEqualStrings("", grown.row(2, &storage));
 }
 
 test "feed_window steps fold matrix: rows agree at every width and open level, and headers keep their text" {
@@ -2093,7 +2081,6 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
     };
     const answer: Entry = .{ .key = .{ .position = 50 }, .text = .{ .bytes = "assistant\n" }, .tight = true, .at = 170 };
     const layout: viewport.Layout = .{ .width = 40, .method = .unicode };
-    const Change = enum { running_to_finished, open_to_closed };
     // Each pin: the first step's heading and output, a later step's heading and output, and the last step.
     const pins = [_]Feed.Pin{
         .{ .key = .{ .position = 20 } },
@@ -2106,29 +2093,18 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var storage: [128]u8 = undefined;
-    for (std.enums.values(Change)) |change| for (pins) |pin| {
+    for (pins) |pin| {
         var window: Window = .{};
         try window.append(&.{user});
         try window.append(&steps);
-        var presentation: Presentation = .{};
-        switch (change) {
-            .running_to_finished => presentation.steps_running = true,
-            .open_to_closed => {
-                try window.append(&.{answer});
-                try window.toggleGroup(.{ .position = 20 });
-            },
-        }
+        try window.append(&.{answer});
+        try window.toggleGroup(.{ .position = 20 });
+        const presentation: Presentation = .{};
         var feed: Feed = .{ .anchor = .{ .at = pin } };
         const shown = feed.visible(window.anchored(&feed, layout, presentation), 4);
         try testing.expectEqualDeep(Feed.Anchor{ .at = pin }, feed.anchor);
         try testing.expectEqual(window.indexOf(pin.key).?, shown.first);
-        switch (change) {
-            .running_to_finished => {
-                try window.append(&.{answer});
-                presentation.steps_running = false;
-            },
-            .open_to_closed => try window.toggleGroup(.{ .position = 20 }),
-        }
+        try window.toggleGroup(.{ .position = 20 });
         const entries = window.anchored(&feed, layout, presentation);
         const visible = feed.visible(entries, 4);
         try testing.expectEqual(Feed.Visible{ .first = 1 }, visible);
@@ -2137,7 +2113,7 @@ test "feed_window anchored keeps a pin on a step that folds away on its run's he
         try window.drawWith(visible, screen.window(40, 2), false, .{}, .{}, presentation, arena.allocator());
         try testing.expectEqualStrings("✓ 3 steps · 1m · 1 failed", screen.row(0, &storage));
         try testing.expectEqualStrings("assistant", screen.row(1, &storage));
-    };
+    }
 }
 
 test "feed message identity survives display replacement and trimming" {

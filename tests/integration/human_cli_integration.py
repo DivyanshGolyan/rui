@@ -855,7 +855,7 @@ def chatgpt_method(master):
 
 def sign_in_focus(master, keys, previous, target):
     capture = terminal_capture(master)
-    items = [row.lstrip().removeprefix("▕") for row in capture.completed.splitlines()]
+    items = [row.lstrip().removeprefix("│").removeprefix("▕") for row in capture.completed.splitlines()]
     rows = [item for item in items if item.lstrip().startswith(previous + " ")]
     assert len(rows) == 1, (previous, capture.completed)
     column = len(rows[0]) - len(rows[0].lstrip())
