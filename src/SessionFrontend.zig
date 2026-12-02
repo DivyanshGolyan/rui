@@ -7250,8 +7250,9 @@ test "App Session shows one tail row above the input: while the model thinks, ca
     try fixture.init();
     defer fixture.deinit();
     const self = fixture.self;
-    self.live.view.entries = .{ ChromeFixture.call(7, 1, "Read src/overview_view.zig"), ChromeFixture.call(7, 2, "Run zig build test"), ChromeFixture.call(7, 3, "Read docs/using-rui.md") };
-    self.live.view.count = 3;
+    const running = [_]View.Live.Entry{ ChromeFixture.call(7, 1, "Read src/overview_view.zig"), ChromeFixture.call(7, 2, "Run zig build test"), ChromeFixture.call(7, 3, "Read docs/using-rui.md") };
+    for (running, 0..) |entry, index| self.live.view.entries[index] = entry;
+    self.live.view.count = running.len;
     self.live.view.total = 5;
     self.live.work.state = .{ .working = .{ .since = ChromeFixture.now() / 1000 - 12 } };
     self.live.work.actions.stop = true;
