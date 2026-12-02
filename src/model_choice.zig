@@ -340,23 +340,34 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
     const limited = if (self.menu == &fallback) connection_names.NameSet{} else if (self.source) |source| source.read(source.context).limited else connection_names.NameSet{};
     for (shown, 0..) |at, y| {
         const entry = self.menu.entries[at];
-        const line = try picker_view.modelLine(ctx.arena, entry, self.row(entry).?, widest, RowInset.bounds(size.width).end -| 3, self.props.unicode);
-        // Enter picks the selected row whether the keyboard is on the filter or on the list, so it is lit in both.
-        const style = switch (lit.row(.{ .live = .{ .cursor = if (self.focus.selected() == at) .enter else .none, .hovered = self.hover.contains(targets[y]) } })) {
+        const picked = self.row(entry).?;
+        const facts: lit.Row = .{
+            .live = .{
+                // Enter picks the selected row whether the keyboard is on the filter or on the list, so it is lit in both.
+                .cursor = if (self.focus.selected() == at) .enter else .none,
+                .hovered = self.hover.contains(targets[y]),
+                .current = picked.current,
+            },
+        };
+        const style = switch (lit.row(facts)) {
             .plain, .kept => self.props.ground,
             .cursor => self.props.selection,
             .hover => self.props.hover_style,
         };
         for (0..size.width) |x| surface.writeCell(@intCast(x), @intCast(y), .{ .style = style });
         const inset = RowInset.bounds(size.width);
-        paint(ctx, surface, line.text, @intCast(y), @min(3, inset.end), inset.end, style);
+        const mark_col: u16 = @min(3, inset.end);
+        const text_col: u16 = mark_col + 2;
+        const line = try picker_view.modelLine(ctx.arena, entry, widest, inset.end -| text_col, self.props.unicode);
+        paint(ctx, surface, lit.mark(facts, self.props.unicode), @intCast(y), mark_col, inset.end, Panel.quietOn(self.props.quiet, style));
+        paint(ctx, surface, line, @intCast(y), text_col, inset.end, style);
         const note_bytes = try ctx.arena.alloc(u8, picker.max_limit_note);
         const note = picker.limitNote(note_bytes[0..picker.max_limit_note], entry.providers, self.provider, limited, self.props.unicode) orelse picker.refusedNote(entry.refused, self.provider);
         if (note) |text| {
             var dim = style;
             dim.dim = true;
             const gap = 2;
-            const start = @min(3, inset.end) + ctx.stringWidth(line.text) + gap;
+            const start: usize = @as(usize, text_col) + ctx.stringWidth(line) + gap;
             if (start < inset.end) paint(ctx, surface, text, @intCast(y), @intCast(start), inset.end, dim);
         }
     }
@@ -453,6 +464,48 @@ test "SUI-185 a model choice uses the inputs it was last given, all of them at o
     drawn = try choice.widget().draw(draw_ctx);
     try std.testing.expect(!std.mem.eql(u8, "↓", drawn.readCell(3, 2).char.grapheme));
     try std.testing.expectEqual(@as(usize, 2), styledRows(drawn, (Props{}).ground));
+}
+
+test "Model choice marks the current value in quiet ink on its row's own background, never the row's tint" {
+    const ids = [_][]const u8{ "gpt-5.1", "gpt-5.2", "gpt-5.3" };
+    var entries: [ids.len]picker.Entry = undefined;
+    for (ids, &entries) |id, *entry| entry.* = .{ .id = id, .known = true, .catalogued = true, .providers = connection_names.NameSet.of(&provider_route.built_in_names) };
+    const menu: picker.Menu = .{ .entries = &entries };
+    var fixture: Fixture = .{};
+    var choice: Self = .{};
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
+    const draw_ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 3 }, .cell_size = .{} };
+    const ground: vaxis.Style = .{ .bg = .{ .index = 1 } };
+    const selection: vaxis.Style = .{ .bg = .{ .index = 2 } };
+    const quiet: vaxis.Style = .{ .fg = .{ .index = 5 }, .dim = true };
+    choice.present(.{ .unicode = true, .userdata = &fixture, .on_pick = Fixture.pickModel, .ground = ground, .selection = selection, .quiet = quiet });
+    choice.open(&menu, provider_route.nameOf(.codex), "gpt-5.2");
+    // The cursor opens on the current value (row 1): its mark is quiet ink on the selection tint, and the id is at column 5.
+    var drawn = try choice.widget().draw(draw_ctx);
+    var on_selection = quiet;
+    on_selection.bg = selection.bg;
+    try std.testing.expectEqualStrings("✓", drawn.readCell(3, 1).char.grapheme);
+    try std.testing.expectEqual(on_selection, drawn.readCell(3, 1).style);
+    try std.testing.expectEqualStrings("g", drawn.readCell(5, 1).char.grapheme);
+    try std.testing.expectEqual(selection, drawn.readCell(5, 1).style);
+    // Moved down, the current row is not lit: its mark keeps the ground and nothing else is tinted by it.
+    try press(&choice, &ctx, vaxis.Key.down);
+    drawn = try choice.widget().draw(draw_ctx);
+    var on_ground = quiet;
+    on_ground.bg = ground.bg;
+    try std.testing.expectEqualStrings("✓", drawn.readCell(3, 1).char.grapheme);
+    try std.testing.expectEqual(on_ground, drawn.readCell(3, 1).style);
+    try std.testing.expectEqual(ground, drawn.readCell(5, 1).style);
+    try std.testing.expectEqualStrings(" ", drawn.readCell(3, 2).char.grapheme);
+    try std.testing.expectEqual(selection, drawn.readCell(5, 2).style);
+    // ASCII shows the same mark column with a plus.
+    choice.present(.{ .unicode = false, .userdata = &fixture, .on_pick = Fixture.pickModel, .ground = ground, .selection = selection, .quiet = quiet });
+    choice.open(&menu, provider_route.nameOf(.codex), "gpt-5.2");
+    drawn = try choice.widget().draw(draw_ctx);
+    try std.testing.expectEqualStrings("+", drawn.readCell(3, 1).char.grapheme);
+    try std.testing.expectEqualStrings("g", drawn.readCell(5, 1).char.grapheme);
 }
 
 test "SUI-246 Model choice lights the row Enter picks from the moment it opens, while typing filters, and after moving" {
@@ -865,6 +918,11 @@ test "Model choice Panel field keeps its input visible and compacts indented mat
             try std.testing.expectEqualStrings(" ", screen.readCell(0, @intCast(7 + y)).?.char.grapheme);
             try std.testing.expectEqualStrings(if (std.mem.eql(u8, entries[index].id, choice.current)) "✓" else " ", screen.readCell(3, @intCast(7 + y)).?.char.grapheme);
             try std.testing.expectEqualStrings("m", screen.readCell(5, @intCast(7 + y)).?.char.grapheme);
+            // The mark is quiet ink on its row's background, and the id starts two cells after the mark, at column 5.
+            const mark_style = screen.readCell(3, @intCast(7 + y)).?.style;
+            try std.testing.expectEqual(choice.props.quiet.dim, mark_style.dim);
+            try std.testing.expectEqual(choice.props.quiet.fg, mark_style.fg);
+            try std.testing.expectEqual(screen.readCell(5, @intCast(7 + y)).?.style.bg, mark_style.bg);
         }
         var ctx: vxfw.EventContext = .{ .io = std.testing.io, .alloc = arena.allocator(), .cmds = .empty };
         if (count > 8) {

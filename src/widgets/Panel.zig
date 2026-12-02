@@ -19,7 +19,20 @@ pub fn valueWidth(width: u16) u16 {
 }
 
 pub const Field = struct { label: []const u8, value: []const u8, tail: ?[]const u8 = null, right: ?[]const u8 = null, selectable: bool = true, visible: bool = true };
-pub const Choice = struct { field: usize, labels: []const []const u8, current: ?usize, selected: usize };
+/// Which rows hold the value in force: one value for a single-choice picker (null when none does), or a flag per row for
+/// a checklist, where several rows can be on.
+pub const Current = union(enum) {
+    one: ?usize,
+    each: []const bool,
+
+    pub fn has(self: Current, at: usize) bool {
+        return switch (self) {
+            .one => |current| current == at,
+            .each => |checked| at < checked.len and checked[at],
+        };
+    }
+};
+pub const Choice = struct { field: usize, labels: []const []const u8, current: Current, selected: usize };
 pub const CustomChoice = struct {
     field: usize,
     widget: vxfw.Widget,
@@ -103,9 +116,18 @@ pub fn widget(self: *Self) vxfw.Widget {
 }
 
 pub fn openChoice(self: *Self, labels: []const []const u8, current: ?usize) void {
-    if (self.selected >= self.props.fields.len or (!self.props.fields[self.selected].selectable or !self.props.fields[self.selected].visible) or labels.len == 0) return;
     const checked = if (current) |at| if (at < labels.len) current else null else null;
-    self.choice = .{ .field = self.selected, .labels = labels, .current = checked, .selected = checked orelse 0 };
+    self.openWith(labels, .{ .one = checked }, checked orelse 0);
+}
+
+/// A checklist: `checked[at]` marks row `at`, and several rows can be on.
+pub fn openChecklist(self: *Self, labels: []const []const u8, checked: []const bool) void {
+    self.openWith(labels, .{ .each = checked }, 0);
+}
+
+fn openWith(self: *Self, labels: []const []const u8, current: Current, selected: usize) void {
+    if (self.selected >= self.props.fields.len or (!self.props.fields[self.selected].selectable or !self.props.fields[self.selected].visible) or labels.len == 0) return;
+    self.choice = .{ .field = self.selected, .labels = labels, .current = current, .selected = selected };
 }
 
 pub fn selectChoice(self: *Self, index: usize) void {
@@ -332,7 +354,7 @@ fn draw(raw: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Sur
                 const row = self.visible(self.rowOf(index) + 1 + at) orelse continue;
                 const cell_style = self.look(at == choice.selected, .{ .row = row, .width = size.width });
                 fillRow(surface, row, cell_style);
-                _ = paintTo(ctx, surface, if (choice.current == at) (if (self.props.unicode) "✓" else "+") else " ", 5, row, cell_style, RowInset.bounds(size.width).end);
+                self.drawMark(ctx, surface, choice.current.has(at), 5, row, cell_style, RowInset.bounds(size.width).end);
                 _ = paintTo(ctx, surface, try displayText(ctx.arena, label, self.props.unicode), 7, row, cell_style, RowInset.bounds(size.width).end);
                 try targets.append(.{ .row = row, .start = 0, .end = size.width, .index = at, .choice = true });
             }
@@ -381,13 +403,7 @@ fn drawFieldValue(self: *Self, ctx: vxfw.DrawContext, surface: *vxfw.Surface, in
         const tail = try displayText(ctx.arena, field.tail orelse "", self.props.unicode);
         const limit: u16 = @intCast(valueEnd(surface.size.width) -| ctx.stringWidth(tail));
         const end = paintTo(ctx, surface.*, try displayText(ctx.arena, field.value, self.props.unicode), start, row, cell_style, limit);
-        if (tail.len > 0) {
-            var quiet = self.props.style.quiet;
-            quiet.bg = cell_style.bg;
-            quiet.reverse = cell_style.reverse;
-            quiet.ul_style = cell_style.ul_style;
-            _ = paintTo(ctx, surface.*, tail, end, row, quiet, valueEnd(surface.size.width));
-        }
+        if (tail.len > 0) _ = paintTo(ctx, surface.*, tail, end, row, quietOn(self.props.style.quiet, cell_style), valueEnd(surface.size.width));
     }
     if (field.selectable) try targets.append(.{ .row = row, .start = 0, .end = surface.size.width, .index = index });
 }
@@ -444,7 +460,7 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
             const rect: Hover.Rect = .{ .row = row, .width = size.width };
             const cell_style = self.look(at == choice.selected, rect);
             fillRow(surface, row, cell_style);
-            _ = paintTo(ctx, surface, if (choice.current == at) (if (self.props.unicode) "✓" else "+") else " ", 3, row, cell_style, RowInset.bounds(size.width).end);
+            self.drawMark(ctx, surface, choice.current.has(at), 3, row, cell_style, RowInset.bounds(size.width).end);
             _ = paintTo(ctx, surface, try displayText(ctx.arena, choice.labels[at], self.props.unicode), 5, row, cell_style, RowInset.bounds(size.width).end);
             try targets.append(.{ .row = row, .start = 0, .end = size.width, .index = at, .choice = true });
         }
@@ -456,6 +472,21 @@ pub fn drawChoice(self: *Self, ctx: vxfw.DrawContext, index: usize) std.mem.Allo
     try self.bindTargets(ctx.arena, targets.items);
     surface.children = children.items;
     return surface;
+}
+
+/// Quiet ink over the row's own background, reverse and underline, so a tail or a picker's mark is never tinted apart
+/// from its row. Every picker's mark column paints in it.
+pub fn quietOn(quiet: vaxis.Style, row: vaxis.Style) vaxis.Style {
+    var drawn = quiet;
+    drawn.bg = row.bg;
+    drawn.reverse = row.reverse;
+    drawn.ul_style = row.ul_style;
+    return drawn;
+}
+
+/// The mark column of a picker row: ✓ on the value in force, a space elsewhere (lit.mark), in quiet ink on the row.
+fn drawMark(self: *const Self, ctx: vxfw.DrawContext, surface: vxfw.Surface, current: bool, col: u16, row: u16, cell_style: vaxis.Style, end: u16) void {
+    _ = paintTo(ctx, surface, lit.mark(.{ .live = .{ .current = current } }, self.props.unicode), col, row, quietOn(self.props.style.quiet, cell_style), end);
 }
 
 /// The style of a row: `selected` says whether it is the row Enter acts on, and null marks a row nothing can choose.
@@ -1197,6 +1228,78 @@ test "Panel hover highlights fields choices and actions without changing keyboar
     try std.testing.expect(!panel.hover.pointing);
 }
 
+fn findGrapheme(surface: vxfw.Surface, text: []const u8) ?[2]u16 {
+    for (0..surface.size.height) |row| for (0..surface.size.width) |col| {
+        if (std.mem.eql(u8, surface.readCell(@intCast(col), @intCast(row)).char.grapheme, text)) return .{ @intCast(col), @intCast(row) };
+    };
+    return null;
+}
+
+test "Panel marks the value in force in quiet ink on its own row, and a current row that is not the cursor stays plain" {
+    var panel: Self = .{ .props = .{ .title = "Settings", .fields = &.{.{ .label = "Effort", .value = "high" }}, .style = .{ .ground = .{ .bg = .{ .index = 1 } }, .selection = .{ .bg = .{ .index = 2 }, .reverse = true }, .quiet = .{ .fg = .{ .index = 3 } } } } };
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 10 }, .cell_size = .{} };
+    panel.openChoice(&.{ "low", "high", "xhigh" }, 1);
+
+    // The cursor on the value in force: its mark takes the cursor row's tint and reverse, in quiet ink.
+    var surface = try panel.widget().draw(ctx);
+    const on_cursor = findGrapheme(surface, "✓") orelse return error.TestUnexpectedResult;
+    const cursor_mark = surface.readCell(on_cursor[0], on_cursor[1]).style;
+    const cursor_label = surface.readCell(on_cursor[0] + 2, on_cursor[1]).style;
+    try std.testing.expectEqual(panel.style().quiet.fg, cursor_mark.fg);
+    try std.testing.expectEqual(panel.style().selection.bg, cursor_mark.bg);
+    try std.testing.expect(cursor_mark.reverse);
+    try std.testing.expectEqual(cursor_label.bg, cursor_mark.bg);
+    try std.testing.expectEqual(cursor_label.reverse, cursor_mark.reverse);
+
+    // The cursor elsewhere: the value in force is marked in the plain row style, not tinted by the cursor row above it.
+    panel.selectChoice(0);
+    surface = try panel.widget().draw(ctx);
+    const plain_at = findGrapheme(surface, "✓") orelse return error.TestUnexpectedResult;
+    const plain_mark = surface.readCell(plain_at[0], plain_at[1]).style;
+    const plain_label = surface.readCell(plain_at[0] + 2, plain_at[1]).style;
+    try std.testing.expectEqual(panel.style().quiet.fg, plain_mark.fg);
+    try std.testing.expectEqual(panel.style().ground.bg, plain_mark.bg);
+    try std.testing.expect(!plain_mark.reverse);
+    try std.testing.expectEqual(panel.style().ground.bg, plain_label.bg);
+    try std.testing.expect(!plain_label.reverse);
+    // The cursor row keeps its tint, and its blank mark takes that tint too.
+    const cursor_row = plain_at[1] - 1;
+    try std.testing.expectEqualStrings(" ", surface.readCell(5, cursor_row).char.grapheme);
+    try std.testing.expectEqual(panel.style().selection.bg, surface.readCell(5, cursor_row).style.bg);
+
+    // The choice-only page draws its mark column the same way, at its own column.
+    const drawn = try panel.drawChoice(ctx, 0);
+    try std.testing.expectEqualStrings("✓", drawn.readCell(3, 2).char.grapheme);
+    try std.testing.expectEqual(panel.style().quiet.fg, drawn.readCell(3, 2).style.fg);
+    try std.testing.expectEqual(panel.style().ground.bg, drawn.readCell(3, 2).style.bg);
+    try std.testing.expectEqual(panel.style().selection.bg, drawn.readCell(3, 1).style.bg);
+}
+
+test "Panel checklist marks every checked row and shares the choice guard" {
+    var panel: Self = .{ .props = .{ .title = "Tools", .fields = &.{ .{ .label = "Tools", .value = "2" }, .{ .label = "Heading", .value = "", .selectable = false } } }, .selected = 1 };
+    const labels = [_][]const u8{ "bash", "web search", "skill" };
+    const checked = [_]bool{ true, false, true };
+    panel.openChecklist(&labels, &checked);
+    try std.testing.expect(panel.choice == null);
+
+    panel.select(0);
+    panel.openChecklist(&labels, &checked);
+    try std.testing.expectEqual(@as(usize, 0), panel.choice.?.selected);
+    for (checked, 0..) |want, at| try std.testing.expectEqual(want, panel.choice.?.current.has(at));
+    try std.testing.expect(!panel.choice.?.current.has(3));
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const ctx: vxfw.DrawContext = .{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = 40, .height = 10 }, .cell_size = .{} };
+    const drawn = try panel.drawChoice(ctx, 0);
+    try std.testing.expectEqualStrings("✓", drawn.readCell(3, 1).char.grapheme);
+    try std.testing.expectEqualStrings(" ", drawn.readCell(3, 2).char.grapheme);
+    try std.testing.expectEqualStrings("✓", drawn.readCell(3, 3).char.grapheme);
+    try std.testing.expectEqualStrings("w", drawn.readCell(5, 2).char.grapheme);
+}
+
 test "SUI-247 a Panel action is underlined under the keyboard, never reversed, and only the pointer tints it" {
     var fixture: Fixture = .{};
     var panel: Self = .{ .props = .{ .title = "Settings", .fields = &.{ .{ .label = "One", .value = "1" }, .{ .label = "Two", .value = "2" } }, .actions = &.{ "Rename", "Archive" }, .userdata = &fixture, .on_activate = Fixture.activateRow, .on_pick = Fixture.pickRow, .style = .{ .ground = .{ .bg = .{ .index = 1 } }, .selection = .{ .bg = .{ .index = 2 } }, .hover = .{ .bg = .{ .index = 5 } } } } };
@@ -1509,7 +1612,7 @@ test "SUI-184 a Panel keeps its selection and open choice fitted to its inputs, 
     panel.closeChoice();
 
     panel.select(4);
-    panel.choice = .{ .field = 3, .labels = &.{ "x", "y" }, .current = null, .selected = 0 };
+    panel.choice = .{ .field = 3, .labels = &.{ "x", "y" }, .current = .{ .one = null }, .selected = 0 };
     panel.present(.{ .fields = fields[0..4], .actions = &.{"Save"} });
     try std.testing.expect(panel.choice != null);
     try std.testing.expectEqual(@as(usize, 4), panel.selectedIndex());
