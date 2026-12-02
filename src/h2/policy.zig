@@ -34,6 +34,8 @@ pub fn identityOnly(content_encoding: []const u8) bool {
     return true;
 }
 
+pub const Lost = struct { cause: Cause, goaway_last_stream_id: ?u32 };
+
 pub const max_unprocessed_replays = 4;
 
 pub const ConnectionView = struct {
