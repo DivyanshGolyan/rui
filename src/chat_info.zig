@@ -649,11 +649,15 @@ fn drawFooterContents(raw: *anyopaque, ctx: vxfw.DrawContext) !vxfw.Surface {
     const self: *Self = @ptrCast(@alignCast(raw));
     const caps = self.backend.caps(self.backend.context);
     const name = try safe(ctx.arena, self.title());
+    // The footer sits on the composer box's bottom edge, so it reads like the chat footer there: the box's line between
+    // and around the labels, one ground cell either side of each. The box is unlit while chat info is open, the
+    // keyboard being out of the draft.
     const footer: Footer = .{
-        .left = try Panel.displayText(ctx.arena, name, caps.unicode),
-        .right = "esc",
+        .left = try std.fmt.allocPrint(ctx.arena, " {s} ", .{try Panel.displayText(ctx.arena, name, caps.unicode)}),
+        .right = " esc ",
         .left_inset = 1,
         .style = widget_style.of(caps, .{ .colour = .quiet }),
+        .fill = widget_style.frame(caps, .horizontal, false),
     };
     var surface = try footer.widget().draw(ctx);
     surface.widget = self.footerWidget();
@@ -1314,7 +1318,7 @@ test "Chat info shared ASCII capability reaches tools model rename failures and 
     }
 }
 
-test "Chat info footer stays plain in both themes and widths" {
+test "Chat info footer reads like an edge of the composer box: its line between quiet labels, in both themes and widths" {
     var fixture: Fixture = .{};
     fixture.init();
     var page: Self = .{ .backend = fixture.backend() };
@@ -1323,13 +1327,20 @@ test "Chat info footer stays plain in both themes and widths" {
     defer arena.deinit();
     for ([_]?view.Rgb{ null, .{ 255, 255, 255 } }) |background| for ([_]u16{ 140, 46 }) |width| {
         fixture.background = background;
+        const caps = fixture.backend().caps(&fixture);
         const surface = try page.footerWidget().draw(.{ .arena = arena.allocator(), .cell_arena = arena.allocator(), .min = .{}, .max = .{ .width = width, .height = 1 }, .cell_size = .{} });
-        const plain = widget_style.of(fixture.backend().caps(&fixture), .{ .colour = .quiet });
-        for (surface.buffer, 0..) |cell, col| {
-            try std.testing.expectEqual(plain, cell.style);
-            const expected = if (col > 0 and col <= page.title().len) page.title()[col - 1] else if (col >= width - 3) "esc"[col - (width - 3)] else ' ';
-            try std.testing.expectEqual(expected, cell.char.grapheme[0]);
-        }
+        const expected = try std.fmt.allocPrint(arena.allocator(), "\u{2500} {s} ", .{page.title()});
+        var shown: std.ArrayList(u8) = .empty;
+        for (0..width) |col| try shown.appendSlice(arena.allocator(), surface.readCell(@intCast(col), 0).char.grapheme);
+        try std.testing.expect(std.mem.startsWith(u8, shown.items, expected));
+        try std.testing.expect(std.mem.endsWith(u8, shown.items, "\u{2500} esc "));
+        const line = widget_style.frame(caps, .horizontal, false);
+        const quiet = widget_style.of(caps, .{ .colour = .quiet });
+        try std.testing.expect(surface.readCell(0, 0).style.eql(line.style));
+        try std.testing.expect(surface.readCell(2, 0).style.eql(quiet));
+        try std.testing.expect(surface.readCell(width - 2, 0).style.eql(quiet));
+        // Between the labels is the box's line, never blank ground.
+        for (page.title().len + 4..width - 5) |col| try std.testing.expectEqualDeep(line, surface.readCell(@intCast(col), 0));
     };
 }
 
