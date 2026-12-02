@@ -171,8 +171,10 @@ pub const Item = struct {
 };
 
 pub const CallActivity = struct {
+    /// The newest calls awaiting presentation, enough to hold a running batch for the activity tail and its group.
+    pub const max_entries = 16;
     pub const Entry = struct { operation: u64, ordinal: u64, presentation: ToolPresentation };
-    entries: [3]Entry = undefined,
+    entries: [max_entries]Entry = undefined,
     count: usize = 0,
     total: u64 = 0,
 };
