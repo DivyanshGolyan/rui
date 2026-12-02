@@ -1,6 +1,5 @@
 from terminal_screen import (VERTICAL_DIVIDER, chat_footer_row, composer_box, composer_empty,
-                             composer_ready, composer_shown, card_inside, footer_text, names_chat, pane_content,
-                             split_pane_row)
+                             composer_ready, composer_shown, footer_text, names_chat, pane_content, split_pane_row)
 import errno
 import fcntl
 import json
@@ -165,8 +164,6 @@ DIALOG_EDGES = "\u2502\u2595\u258f\u2506|"
 
 
 def dialog_content(row):
-    # A dialog over the full list sits inside the list card, whose sides are | in ASCII like the dialog's own edges.
-    row = card_inside(row)
     edges = [index for index, char in enumerate(row) if char in DIALOG_EDGES]
     if len(edges) < 2:
         return pane_content(row)
